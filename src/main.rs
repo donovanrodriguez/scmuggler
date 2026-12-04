@@ -1,0 +1,69 @@
+mod auth;
+mod client;
+mod config;
+mod diff;
+mod export;
+mod import;
+mod snapshot;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+/// scmuggler: smuggles Palo Alto Strata Cloud Manager configs across tenant borders.
+#[derive(Parser)]
+#[command(name = "scmuggler", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List tenants defined in the scmuggler config file
+    Tenants,
+    /// Export a tenant's config to a snapshot directory
+    Export {
+        /// Tenant name from the config file
+        #[arg(long)]
+        tenant: String,
+        /// Output snapshot directory (created if missing)
+        #[arg(long, default_value = "./snapshot")]
+        out: String,
+    },
+    /// Diff two snapshots (or a snapshot against a live tenant)
+    Diff {
+        /// Left side: snapshot directory or tenant:<name>
+        a: String,
+        /// Right side: snapshot directory or tenant:<name>
+        b: String,
+    },
+    /// Import a snapshot into a tenant (dry-run by default)
+    Import {
+        /// Target tenant name from the config file
+        #[arg(long)]
+        tenant: String,
+        /// Snapshot directory to import from
+        #[arg(long)]
+        from: String,
+        /// Actually apply changes. Without this flag, prints the plan only.
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let cfg = config::load()?;
+
+    match cli.command {
+        Command::Tenants => {
+            for t in cfg.tenant_names() {
+                println!("{t}");
+            }
+            Ok(())
+        }
+        Command::Export { tenant, out } => export::run(&cfg, &tenant, &out),
+        Command::Diff { a, b } => diff::run(&cfg, &a, &b),
+        Command::Import { tenant, from, apply } => import::run(&cfg, &tenant, &from, apply),
+    }
+}
