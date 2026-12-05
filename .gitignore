@@ -2,6 +2,7 @@
 
 # Snapshots can contain real tenant config
 snapshots/
+snapshot/
 *.snapshot/
 
 # Real tenant config and secrets; see config.example.toml

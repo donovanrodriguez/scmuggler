@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"action": "allow", "allow_url_category": [{"name": "example-category", "position": "pre"}], "allow_web_application": [{"app_id": "example-app", "name": "example-app", "position": "pre"}], "description": "Synthetic post rule", "devices": ["any"], "folder": "Shared", "id": "00000000-0000-4000-8000-000000000701", "log_settings": {"log_sessions": true}, "name": "example-web-security-rule", "policy_type": "Security", "position": "post", "security_settings": {"anti_spyware": "yes", "virus_and_wildfire_analysis": "yes", "vulnerability": "yes"}, "source": ["any"], "source_user": ["any"], "tag": ["example-tag"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

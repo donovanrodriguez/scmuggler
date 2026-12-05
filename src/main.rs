@@ -5,10 +5,12 @@ mod diff;
 mod export;
 mod http;
 mod import;
+mod probe;
 mod snapshot;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
 const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n\n", include_str!("logo.txt"));
 
@@ -16,6 +18,9 @@ const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n\n", include_st
 #[derive(Parser)]
 #[command(name = "scmuggler", version, long_version = LONG_VERSION, about)]
 struct Cli {
+    /// Config file to use instead of ~/.config/scmuggler/config.toml
+    #[arg(short, long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -29,6 +34,16 @@ enum Command {
         /// Tenant name from the config file
         #[arg(long)]
         tenant: String,
+    },
+    /// Make one small read-only request per endpoint and print the response
+    /// structure (status, field names, types) without config values
+    Probe {
+        /// Tenant name from the config file
+        #[arg(long)]
+        tenant: String,
+        /// Folder to query collections in
+        #[arg(long, default_value = "Shared")]
+        folder: String,
     },
     /// Export a tenant's config to a snapshot directory
     Export {
@@ -62,7 +77,7 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cfg = config::load()?;
+    let cfg = config::load(cli.config.as_deref())?;
 
     match cli.command {
         Command::Tenants => {
@@ -81,6 +96,7 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Probe { tenant, folder } => probe::run(&cfg, &tenant, &folder),
         Command::Export { tenant, out } => export::run(&cfg, &tenant, &out),
         Command::Diff { a, b } => diff::run(&cfg, &a, &b),
         Command::Import {

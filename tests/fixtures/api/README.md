@@ -1,0 +1,19 @@
+# API response fixtures
+
+Synthetic SCM list responses for fake-transport tests. Field names, nesting,
+and JSON types match what `scmuggler probe` reported from a live tenant on
+2026-12-04. Every value is invented: names start with `example-`, UUIDs are
+zero-filled, and addresses come from the RFC 5737 documentation range.
+
+| File | Endpoint | Shape source |
+|---|---|---|
+| `folders.json` | `GET /config/setup/v1/folders` | live, including optional `display_name`, `snippets`, the on-prem device fields, and root `parent` `""`. Like the live listing, it has no `Shared` entry |
+| `addresses.json` | `GET /config/objects/v1/addresses` | live (`fqdn` item); `ip_netmask` item from the OpenAPI spec |
+| `address-groups.json` | `GET /config/objects/v1/address-groups` | OpenAPI spec only; the live tenant had none |
+| `services.json` | `GET /config/objects/v1/services` | live; predefined services come back without `id` |
+| `service-groups.json` | `GET /config/objects/v1/service-groups` | OpenAPI spec only; the live tenant had none |
+| `tags.json` | `GET /config/objects/v1/tags` | live, including the `override_*` fields |
+| `security-rules-pre.json` | `GET /config/security/v1/security-rules?position=pre` | live, including stub rules that carry only `folder`, `id`, `name`, `policy_type`; the API returns most rules this way and the cause is unknown (CLAUDE.md, roadmap item 9), so the stub shape is not a complete rule |
+| `security-rules-post.json` | `GET /config/security/v1/security-rules?position=post` | live; exported as the `security-rules-post` collection |
+
+Each file is a single page: `data`, `limit`, `offset`, `total`.

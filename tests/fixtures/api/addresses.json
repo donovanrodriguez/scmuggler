@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"description": "Synthetic FQDN object", "folder": "All", "fqdn": "updates.example.com", "id": "00000000-0000-4000-8000-000000000101", "name": "example-fqdn", "snippet": "default"},
+    {"description": "Synthetic host", "folder": "Shared", "id": "00000000-0000-4000-8000-000000000102", "ip_netmask": "192.0.2.10/32", "name": "example-host"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

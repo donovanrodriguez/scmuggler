@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000000201", "name": "example-static-group", "static": ["example-host", "example-fqdn"], "tag": ["example-tag"]},
+    {"description": "Synthetic dynamic group", "dynamic": {"filter": "'example-tag'"}, "folder": "Shared", "id": "00000000-0000-4000-8000-000000000202", "name": "example-dynamic-group"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

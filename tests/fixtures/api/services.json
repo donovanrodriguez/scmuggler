@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"folder": "All", "name": "example-predefined-http", "protocol": {"tcp": {"port": "80,8080"}}, "snippet": "example-predefined"},
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000000301", "name": "example-tcp-8443", "protocol": {"tcp": {"port": "8443"}}}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

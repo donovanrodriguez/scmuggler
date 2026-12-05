@@ -1,0 +1,10 @@
+{
+  "data": [
+    {"color": "Red", "folder": "Shared", "id": "00000000-0000-4000-8000-000000000501", "name": "example-tag"},
+    {"color": "Blue", "folder": "All", "id": "00000000-0000-4000-8000-000000000502", "name": "example-snippet-tag", "snippet": "example-snippet"},
+    {"folder": "All", "id": "00000000-0000-4000-8000-000000000503", "name": "example-override-tag", "override_id": "00000000-0000-4000-8000-000000000599", "override_loc": "example-snippet", "override_type": "snippet", "snippet": "example-snippet"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 3
+}

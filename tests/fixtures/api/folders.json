@@ -1,0 +1,12 @@
+{
+  "data": [
+    {"id": "00000000-0000-4000-8000-000000000001", "name": "All", "parent": "", "type": "container"},
+    {"display_name": "Example Firewalls", "id": "00000000-0000-4000-8000-000000000002", "name": "example-firewalls", "parent": "All", "type": "container"},
+    {"id": "00000000-0000-4000-8000-000000000003", "name": "example-branch", "parent": "example-firewalls", "snippets": ["example-snippet"], "type": "container"},
+    {"display_name": "Example Prisma Access", "id": "00000000-0000-4000-8000-000000000004", "name": "example-cloud", "parent": "All", "type": "cloud"},
+    {"device_only": true, "display_name": "example-fw-01", "id": "00000000-0000-4000-8000-000000000005", "model": "example-model", "name": "000000000000001", "parent": "example-branch", "serial_number": "000000000000001", "type": "on-prem"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 5
+}

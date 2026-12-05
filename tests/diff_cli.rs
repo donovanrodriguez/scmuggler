@@ -63,8 +63,37 @@ fn header_shows_both_tsg_ids() {
 }
 
 #[test]
-#[ignore = "known bug, roadmap item 7: a folder present in both manifests is diffed twice"]
+#[ignore = "known bug, roadmap item 11: a folder present in both manifests is diffed twice"]
 fn each_change_is_reported_once() {
     let out = diff("snap_a", "snap_b");
     assert_eq!(out.matches("M Shared/addresses/web-01").count(), 1, "{out}");
+}
+
+#[test]
+fn change_to_inherited_same_name_object_is_reported() {
+    let out = diff("snap_dup_a", "snap_dup_b");
+    assert!(out.contains("M Shared/tags/x (folder All)"), "{out}");
+    assert!(out.contains(r#"+  "color": "Green","#), "{out}");
+    assert!(!out.contains("Shared/tags/x\n"), "{out}");
+}
+
+#[test]
+fn deleting_inherited_same_name_object_is_reported() {
+    let out = diff("snap_dup_a", "snap_dup_c");
+    assert!(out.contains("D Shared/tags/x (folder All)"), "{out}");
+    assert!(!out.contains("no differences"), "{out}");
+}
+
+#[test]
+fn duplicate_object_keys_fail_instead_of_hiding_one() {
+    let out = Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+        .args(["diff"])
+        .arg(fixture("snap_dup_key"))
+        .arg(fixture("snap_dup_key"))
+        .env("XDG_CONFIG_HOME", empty_config_home())
+        .output()
+        .expect("run scmuggler");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("duplicate"), "{err}");
 }

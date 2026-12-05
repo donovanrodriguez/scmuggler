@@ -7,8 +7,10 @@
 //! ```
 //!
 //! Canonicalization rules (so diffs are stable):
-//! - arrays sorted by object "name" (fallback "id")
-//! - server-assigned/volatile keys stripped: id, folder, snippet metadata
+//! - arrays sorted by "name", then "folder", then "snippet", then the whole
+//!   item's JSON text, so ties and nameless items never keep server order
+//! - server-assigned keys stripped: id only (`folder` and `snippet` are kept;
+//!   see roadmap item 10)
 //! - two-space indent, trailing newline
 
 use anyhow::{Context, Result};
@@ -35,16 +37,25 @@ pub fn canonicalize(mut items: Vec<Value>) -> Vec<Value> {
             }
         }
     }
-    items.sort_by_key(sort_key);
+    items.sort_by_cached_key(sort_key);
     items
 }
 
-fn sort_key(v: &Value) -> String {
-    v.get("name")
-        .or_else(|| v.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
+/// Sort key computed after stripping, so it depends only on content that is
+/// written out. serde_json's map is ordered by key, so the JSON text is stable.
+fn sort_key(v: &Value) -> (String, String, String, String) {
+    let field = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    (
+        field("name"),
+        field("folder"),
+        field("snippet"),
+        v.to_string(),
+    )
 }
 
 pub fn write_collection(dir: &Path, name: &str, items: &[Value]) -> Result<()> {
@@ -119,6 +130,34 @@ mod tests {
         assert_eq!(bytes_a, bytes_b);
         assert!(bytes_a.ends_with(b"\n"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn canonical_bytes(items: Vec<Value>) -> String {
+        serde_json::to_string(&canonicalize(items)).unwrap()
+    }
+
+    #[test]
+    fn nameless_items_sort_the_same_in_any_order() {
+        let a = vec![json!({"id": "1", "v": 1}), json!({"id": "2", "v": 2})];
+        let b = vec![json!({"id": "2", "v": 2}), json!({"id": "1", "v": 1})];
+        assert_eq!(canonical_bytes(a), canonical_bytes(b));
+    }
+
+    #[test]
+    fn same_name_items_sort_the_same_in_any_order() {
+        let all = json!({"name": "x", "folder": "All", "value": "a"});
+        let shared = json!({"name": "x", "folder": "Shared", "value": "b"});
+        let snip = json!({"name": "x", "folder": "Shared", "snippet": "s", "value": "c"});
+        let a = vec![all.clone(), shared.clone(), snip.clone()];
+        let b = vec![snip, shared, all];
+        let out = canonical_bytes(a);
+        assert_eq!(out, canonical_bytes(b));
+        let folders: Vec<Value> = serde_json::from_str::<Vec<Value>>(&out)
+            .unwrap()
+            .into_iter()
+            .map(|v| v["folder"].clone())
+            .collect();
+        assert_eq!(folders, [json!("All"), json!("Shared"), json!("Shared")]);
     }
 
     #[test]
