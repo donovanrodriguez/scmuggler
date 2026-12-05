@@ -35,7 +35,7 @@ pub fn canonicalize(mut items: Vec<Value>) -> Vec<Value> {
             }
         }
     }
-    items.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    items.sort_by_key(sort_key);
     items
 }
 
@@ -57,8 +57,7 @@ pub fn write_collection(dir: &Path, name: &str, items: &[Value]) -> Result<()> {
 
 pub fn read_collection(dir: &Path, name: &str) -> Result<Vec<Value>> {
     let path = dir.join(format!("{name}.json"));
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("read {}", path.display()))?;
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
 }
 
@@ -72,4 +71,78 @@ pub fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
 pub fn read_manifest(dir: &Path) -> Result<Manifest> {
     let raw = std::fs::read_to_string(dir.join("manifest.json")).context("read manifest.json")?;
     serde_json::from_str(&raw).context("parse manifest.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("scmuggler-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn canonicalize_strips_ids() {
+        let out = canonicalize(vec![json!({"id": "abc-123", "name": "web-01"})]);
+        assert_eq!(out, vec![json!({"name": "web-01"})]);
+    }
+
+    #[test]
+    fn canonicalize_sorts_by_name() {
+        let out = canonicalize(vec![
+            json!({"name": "web-02"}),
+            json!({"name": "app-01"}),
+            json!({"name": "db-01"}),
+        ]);
+        let names: Vec<_> = out.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["app-01", "db-01", "web-02"]);
+    }
+
+    #[test]
+    fn same_state_in_any_order_writes_identical_bytes() {
+        let a = vec![
+            json!({"id": "1", "name": "web-01", "ip_netmask": "10.0.0.1/32"}),
+            json!({"id": "2", "name": "db-01", "ip_netmask": "10.0.0.2/32"}),
+        ];
+        let b = vec![
+            json!({"id": "9", "name": "db-01", "ip_netmask": "10.0.0.2/32"}),
+            json!({"id": "8", "name": "web-01", "ip_netmask": "10.0.0.1/32"}),
+        ];
+        let dir = scratch_dir("determinism");
+        write_collection(&dir.join("a"), "addresses", &canonicalize(a)).unwrap();
+        write_collection(&dir.join("b"), "addresses", &canonicalize(b)).unwrap();
+        let bytes_a = std::fs::read(dir.join("a/addresses.json")).unwrap();
+        let bytes_b = std::fs::read(dir.join("b/addresses.json")).unwrap();
+        assert_eq!(bytes_a, bytes_b);
+        assert!(bytes_a.ends_with(b"\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn collection_round_trips() {
+        let items = canonicalize(vec![json!({"name": "prod", "color": "Red"})]);
+        let dir = scratch_dir("roundtrip");
+        write_collection(&dir, "tags", &items).unwrap();
+        assert_eq!(read_collection(&dir, "tags").unwrap(), items);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn manifest_round_trips() {
+        let m = Manifest {
+            tsg_id: "1234567890".into(),
+            exported_at: "unix:0".into(),
+            tool_version: "0.1.0".into(),
+            folders: vec!["Shared".into()],
+        };
+        let dir = scratch_dir("manifest");
+        write_manifest(&dir, &m).unwrap();
+        let back = read_manifest(&dir).unwrap();
+        assert_eq!(back.tsg_id, m.tsg_id);
+        assert_eq!(back.folders, m.folders);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

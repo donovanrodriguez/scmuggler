@@ -11,7 +11,7 @@ const FOLDERS: &[&str] = &["Shared"];
 
 pub fn run(cfg: &Config, tenant_name: &str, out: &str) -> Result<()> {
     let tenant = cfg.tenant(tenant_name)?;
-    let client = ScmClient::connect(tenant)?;
+    let mut client = ScmClient::connect(tenant)?;
     let out = Path::new(out);
 
     for folder in FOLDERS {

@@ -1,0 +1,15 @@
+# Example scmuggler config. Copy to ~/.config/scmuggler/config.toml
+# (or $XDG_CONFIG_HOME/scmuggler/config.toml) and fill in your tenants.
+#
+# Secrets never go in this file. client_secret_env names the environment
+# variable that holds each service account's client secret.
+
+[tenants.prod]
+tsg_id = "1234567890"
+client_id = "svc-scmuggler@1234567890.iam.panserviceaccount.com"
+client_secret_env = "SCMUGGLER_PROD_SECRET"
+
+[tenants.lab]
+tsg_id = "0987654321"
+client_id = "svc-scmuggler@0987654321.iam.panserviceaccount.com"
+client_secret_env = "SCMUGGLER_LAB_SECRET"

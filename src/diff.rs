@@ -46,7 +46,10 @@ fn load(root: &Path, folder: &str, name: &str) -> BTreeMap<String, Value> {
 }
 
 fn key(v: &Value) -> String {
-    v.get("name").and_then(Value::as_str).unwrap_or("?").to_string()
+    v.get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+        .to_string()
 }
 
 fn diff_collection(label: &str, a: BTreeMap<String, Value>, b: BTreeMap<String, Value>) -> bool {

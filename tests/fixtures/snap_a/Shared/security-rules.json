@@ -1,0 +1,12 @@
+[
+  {
+    "action": "allow",
+    "destination": [
+      "web-01"
+    ],
+    "name": "allow-web",
+    "source": [
+      "any"
+    ]
+  }
+]

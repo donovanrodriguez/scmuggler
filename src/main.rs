@@ -3,6 +3,7 @@ mod client;
 mod config;
 mod diff;
 mod export;
+mod http;
 mod import;
 mod snapshot;
 
@@ -21,6 +22,12 @@ struct Cli {
 enum Command {
     /// List tenants defined in the scmuggler config file
     Tenants,
+    /// Check a tenant's credentials by fetching an OAuth2 token
+    Check {
+        /// Tenant name from the config file
+        #[arg(long)]
+        tenant: String,
+    },
     /// Export a tenant's config to a snapshot directory
     Export {
         /// Tenant name from the config file
@@ -62,8 +69,22 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Check { tenant } => {
+            let t = cfg.tenant(&tenant)?;
+            let info = client::ScmClient::for_tenant(t)?.authenticate()?;
+            println!(
+                "tenant {tenant} (tsg {}): token ok, valid for {}s",
+                t.tsg_id,
+                info.lifetime.as_secs()
+            );
+            Ok(())
+        }
         Command::Export { tenant, out } => export::run(&cfg, &tenant, &out),
         Command::Diff { a, b } => diff::run(&cfg, &a, &b),
-        Command::Import { tenant, from, apply } => import::run(&cfg, &tenant, &from, apply),
+        Command::Import {
+            tenant,
+            from,
+            apply,
+        } => import::run(&cfg, &tenant, &from, apply),
     }
 }

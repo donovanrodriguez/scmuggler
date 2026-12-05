@@ -11,28 +11,18 @@ scmuggler import --tenant lab --from ./snapshots/prod --apply  # actually do it
 
 ## Status
 
-Scaffold. Export and diff have working skeletons; import is a stub.
-Written offline; `cargo build` has not been run against this code yet.
+Early development. Authentication and snapshot diffing are tested offline;
+export has not yet been run against a live tenant, and import is a stub. See
+the roadmap in `CLAUDE.md`.
 
 ## Setup
 
 1. Create a service account per tenant in SCM (Identity & Access > Service Accounts).
-2. Config file at `~/.config/scmuggler/config.toml`:
-
-```toml
-[tenants.prod]
-tsg_id = "1234567890"
-client_id = "svc-scmuggler@1234567890.iam.panserviceaccount.com"
-client_secret_env = "SCMUGGLER_PROD_SECRET"
-
-[tenants.lab]
-tsg_id = "0987654321"
-client_id = "..."
-client_secret_env = "SCMUGGLER_LAB_SECRET"
-```
-
-3. Export the secrets named above into your environment. Secrets never live in
-   the config file or this repo.
+2. Copy `config.example.toml` to `~/.config/scmuggler/config.toml` and fill in
+   each tenant's TSG ID and client ID.
+3. Export the secrets named by `client_secret_env` into your environment.
+   Secrets never live in the config file or this repo.
+4. Check the credentials: `scmuggler check --tenant prod`
 
 ## Snapshot format
 
