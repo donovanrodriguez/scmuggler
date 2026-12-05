@@ -1,12 +1,13 @@
 //! Diff two snapshots: per-collection, object-level (added / removed / changed),
-//! with a unified JSON text diff for changed objects.
+//! with a unified diff of the YAML text for changed objects.
 
 use crate::client::EXPORT_PATHS;
 use crate::config::Config;
 use crate::error::{bail, Result};
-use crate::json::{self, Value};
+use crate::json::Value;
 use crate::snapshot;
 use crate::text::printable;
+use crate::yaml;
 use similar::TextDiff;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -25,7 +26,7 @@ pub fn run(_cfg: &Config, a: &str, b: &str) -> Result<()> {
         for folder in &man.folders {
             if !root.join(folder).is_dir() {
                 bail!(
-                    "{}: manifest.json lists folder {}, but the snapshot has no such \
+                    "{}: manifest.yaml lists folder {}, but the snapshot has no such \
                      directory; the snapshot is incomplete, so export it again",
                     root.display(),
                     printable(folder)
@@ -126,8 +127,8 @@ fn diff_collection(
             }
             Some(va) if va != vb => {
                 println!("M {label}/{}", k.label(folder));
-                let ta = json::to_string_pretty(va) + "\n";
-                let tb = json::to_string_pretty(vb) + "\n";
+                let ta = yaml::emit(va);
+                let tb = yaml::emit(vb);
                 let text = TextDiff::from_lines(&ta, &tb)
                     .unified_diff()
                     .context_radius(2)

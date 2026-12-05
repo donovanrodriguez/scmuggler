@@ -519,44 +519,24 @@ impl Parser<'_> {
 /// Compact JSON: no whitespace, object keys in sorted order.
 pub fn to_string(v: &Value) -> String {
     let mut out = String::new();
-    write_value(&mut out, v, None);
+    write_value(&mut out, v);
     out
 }
 
-/// Two-space indented JSON with `"key": value` and `[]`/`{}` for empty
-/// containers, without a trailing newline.
-pub fn to_string_pretty(v: &Value) -> String {
-    let mut out = String::new();
-    write_value(&mut out, v, Some(0));
-    out
-}
-
-fn newline(out: &mut String, indent: Option<usize>) {
-    if let Some(level) = indent {
-        out.push('\n');
-        out.extend(std::iter::repeat_n("  ", level));
-    }
-}
-
-fn write_value(out: &mut String, v: &Value, indent: Option<usize>) {
-    let inner = indent.map(|l| l + 1);
+fn write_value(out: &mut String, v: &Value) {
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&n.0),
         Value::String(s) => write_string(out, s),
-        Value::Array(a) if a.is_empty() => out.push_str("[]"),
-        Value::Object(m) if m.is_empty() => out.push_str("{}"),
         Value::Array(a) => {
             out.push('[');
             for (i, item) in a.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                newline(out, inner);
-                write_value(out, item, inner);
+                write_value(out, item);
             }
-            newline(out, indent);
             out.push(']');
         }
         Value::Object(m) => {
@@ -565,12 +545,10 @@ fn write_value(out: &mut String, v: &Value, indent: Option<usize>) {
                 if i > 0 {
                     out.push(',');
                 }
-                newline(out, inner);
                 write_string(out, k);
-                out.push_str(if indent.is_some() { ": " } else { ":" });
-                write_value(out, item, inner);
+                out.push(':');
+                write_value(out, item);
             }
-            newline(out, indent);
             out.push('}');
         }
     }
@@ -896,18 +874,6 @@ mod tests {
     }
 
     #[test]
-    fn pretty_output_matches_known_bytes() {
-        let v = parse(
-            r#"[{"name": "x", "tag": ["a", "b"], "members": [], "meta": {}, "n": {"k": 1}}]"#,
-        )
-        .unwrap();
-        let expected = "[\n  {\n    \"members\": [],\n    \"meta\": {},\n    \"n\": {\n      \"k\": 1\n    },\n    \"name\": \"x\",\n    \"tag\": [\n      \"a\",\n      \"b\"\n    ]\n  }\n]";
-        assert_eq!(to_string_pretty(&v), expected);
-        assert_eq!(to_string_pretty(&Value::Array(vec![])), "[]");
-        assert_eq!(to_string_pretty(&s("x")), "\"x\"");
-    }
-
-    #[test]
     fn object_keys_are_written_in_sorted_order() {
         let v = parse(r#"{"z": 1, "a": 2, "M": 3, "é": 4, "_": 5}"#).unwrap();
         assert_eq!(to_string(&v), r#"{"M":3,"_":5,"a":2,"z":1,"é":4}"#);
@@ -939,7 +905,6 @@ mod tests {
         for input in inputs {
             let v = parse(input).unwrap();
             assert_eq!(parse(&to_string(&v)).unwrap(), v, "compact {input}");
-            assert_eq!(parse(&to_string_pretty(&v)).unwrap(), v, "pretty {input}");
             assert_eq!(to_string(&parse(&to_string(&v)).unwrap()), to_string(&v));
         }
     }

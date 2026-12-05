@@ -10,6 +10,8 @@ mod json;
 mod probe;
 mod snapshot;
 mod text;
+mod toml;
+mod yaml;
 
 use clap::{Parser, Subcommand};
 use error::Result;
