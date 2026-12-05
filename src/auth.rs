@@ -152,6 +152,7 @@ impl Authenticator {
     /// Fetches a new token unconditionally and reports its lifetime.
     pub fn fetch(&mut self, transport: &dyn Transport) -> Result<TokenInfo, AuthError> {
         let req = Request::post(TOKEN_URL)
+            .retry_safe()
             .header(
                 "Authorization",
                 http::basic_auth(&self.client_id, self.client_secret.expose()),
@@ -260,6 +261,7 @@ mod tests {
 
         let req = &t.requests()[0];
         assert_eq!(req.method, Method::Post);
+        assert!(req.retry_safe, "the token POST may be repeated");
         assert_eq!(
             req.url,
             "https://auth.apps.paloaltonetworks.com/oauth2/access_token"

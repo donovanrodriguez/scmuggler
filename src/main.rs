@@ -5,11 +5,14 @@ mod diff;
 mod error;
 mod export;
 mod http;
+mod http1;
 mod import;
 mod json;
 mod probe;
+mod retry;
 mod snapshot;
 mod text;
+mod tls;
 mod toml;
 mod yaml;
 

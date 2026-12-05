@@ -44,6 +44,37 @@ their content for a reason that is still unknown. See the roadmap in
    Secrets never live in the config file or this repo.
 4. Check the credentials: `scmuggler check --tenant prod`
 
+## Network access
+
+scmuggler talks to `auth.apps.paloaltonetworks.com` and
+`api.strata.paloaltonetworks.com` over HTTPS with its own small HTTP/1.1
+client on top of rustls.
+
+- The server certificate is always checked against the Mozilla root
+  certificates built into the binary and against the host name. There is no
+  option to skip the check or to add a root certificate, so scmuggler does not
+  work behind a proxy that decrypts TLS with a private CA.
+- Set `HTTPS_PROXY` (or `https_proxy`) to `http://host:port` or
+  `http://user:password@host:port` to go through a forward proxy with CONNECT.
+  `NO_PROXY` takes a comma-separated list of host names (subdomains match) or
+  `*`. An entry may be written as `.example.com`, `*.example.com`, or
+  `example.com:443`; the port is ignored, and IP ranges are not understood.
+  `https://` and SOCKS proxies are not supported.
+- The proxy user and password are sent to the proxy without encryption,
+  because the connection to the proxy is plain HTTP. The tenant credentials
+  and the token travel inside TLS and the proxy cannot read them.
+- A connect attempt may take 10 seconds, a single read or write 30 seconds,
+  and one request 60 seconds in total. Looking up the host name is not
+  counted and has no time limit of its own.
+- Read requests and the token request are tried up to four times after HTTP
+  429, 500, 502, 503, or 504 and after a network error, with a growing pause
+  that follows `Retry-After` when the server sends one. Each retry prints a
+  line to stderr.
+- Redirects are reported as errors and are never followed.
+
+Building needs a C compiler, because the TLS library's cryptography
+(aws-lc-rs) is compiled from C.
+
 ## Snapshot format
 
 A git-friendly directory: `manifest.yaml` plus one canonicalized, name-sorted

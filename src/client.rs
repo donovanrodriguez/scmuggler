@@ -12,8 +12,10 @@
 use crate::auth::{AuthError, Authenticator, Secret, SystemClock, TokenInfo};
 use crate::config::Tenant;
 use crate::error;
-use crate::http::{self, HttpError, Request, ReqwestTransport, Response, Transport};
+use crate::http::{self, HttpError, Request, Response, Transport};
 use crate::json::{self, Value};
+use crate::retry::RetryTransport;
+use crate::tls::TlsTransport;
 use std::fmt;
 
 const BASE_URL: &str = "https://api.strata.paloaltonetworks.com";
@@ -132,6 +134,14 @@ impl From<AuthError> for ClientError {
     }
 }
 
+/// The transport the CLI uses: the TLS client with the proxy settings from
+/// `lookup` (the environment), wrapped in the retry layer.
+fn production_transport(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<RetryTransport<TlsTransport>, HttpError> {
+    Ok(RetryTransport::new(TlsTransport::from_lookup(lookup)?))
+}
+
 pub struct ScmClient {
     transport: Box<dyn Transport>,
     auth: Authenticator,
@@ -148,7 +158,8 @@ impl ScmClient {
             &tenant.tsg_id,
             Box::new(SystemClock),
         );
-        Ok(Self::new(Box::new(ReqwestTransport::new()?), auth))
+        let transport = production_transport(|name| std::env::var_os(name))?;
+        Ok(Self::new(Box::new(transport), auth))
     }
 
     /// Builds a client and fetches a token, so bad credentials fail early.
@@ -345,6 +356,27 @@ mod tests {
     use crate::json::json;
 
     const PATH: &str = "/config/objects/v1/addresses";
+
+    #[test]
+    fn the_production_transport_retries_with_the_default_policy() {
+        use crate::retry::RetryPolicy;
+        use std::ffi::OsString;
+        use std::time::Duration;
+        let lookup = |name: &str| (name == "HTTPS_PROXY").then(|| OsString::from("http://p:1"));
+        let transport = production_transport(lookup).unwrap();
+        let policy = transport.policy();
+        assert_eq!(policy, RetryPolicy::default());
+        assert_eq!(policy.max_attempts, 4);
+        assert_eq!(policy.base_delay, Duration::from_millis(500));
+        assert_eq!(policy.max_delay, Duration::from_secs(30));
+        assert_eq!(policy.max_retry_after, Duration::from_secs(60));
+        assert_eq!(transport.inner().proxy_for("api.test"), Some(("p", 1)));
+        let bad = |name: &str| (name == "HTTPS_PROXY").then(|| OsString::from("socks5://p:1"));
+        assert!(matches!(
+            production_transport(bad),
+            Err(HttpError::Proxy(_))
+        ));
+    }
 
     fn client(t: &FakeTransport, page_size: usize) -> ScmClient {
         let mut c = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));

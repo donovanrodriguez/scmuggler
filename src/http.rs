@@ -1,10 +1,10 @@
 //! Minimal HTTP abstraction. Everything that talks to the network goes through
-//! `Transport`, so tests can substitute a fake. The reqwest-backed transport is
-//! temporary; roadmap item 6 replaces it with an in-tree HTTP/1.1 client.
+//! `Transport`, so tests can substitute a fake. The real transport is
+//! `tls::TlsTransport` (HTTP/1.1 from `http1.rs` over rustls), wrapped in
+//! `retry::RetryTransport`.
 
 use crate::text::printable;
 use std::fmt;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -18,6 +18,9 @@ pub struct Request {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Whether sending this request twice is harmless, so the retry layer may
+    /// repeat it. True for GET; a POST must opt in with `retry_safe()`.
+    pub retry_safe: bool,
 }
 
 impl Request {
@@ -27,14 +30,21 @@ impl Request {
             url: url.into(),
             headers: Vec::new(),
             body: Vec::new(),
+            retry_safe: true,
         }
     }
 
     pub fn post(url: impl Into<String>) -> Self {
         Self {
             method: Method::Post,
+            retry_safe: false,
             ..Self::get(url)
         }
+    }
+
+    pub fn retry_safe(mut self) -> Self {
+        self.retry_safe = true;
+        self
     }
 
     pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
@@ -59,10 +69,19 @@ impl Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
 impl Response {
+    /// First value of a header, matched without regard to case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
     }
@@ -81,14 +100,75 @@ impl Response {
 
 #[derive(Debug)]
 pub enum HttpError {
-    /// The request never produced a response: DNS, connect, TLS, timeout.
+    /// The exchange failed in a way that may pass on its own: DNS, connect,
+    /// timeout, or a connection that closed early. The retry layer repeats
+    /// these.
     Network(String),
+    /// The TLS handshake or record layer failed, including a certificate
+    /// that does not verify.
+    Tls(String),
+    /// The server sent something that is not a valid HTTP/1.1 response.
+    Protocol(String),
+    /// A 3xx answer. Redirects are never followed.
+    Redirect {
+        status: u16,
+        location: Option<String>,
+    },
+    TooLarge {
+        limit: usize,
+    },
+    /// The URL or a header cannot be sent. Nothing reached the network.
+    InvalidRequest(String),
+    Proxy(String),
+}
+
+impl HttpError {
+    pub fn is_transient(&self) -> bool {
+        matches!(self, HttpError::Network(_))
+    }
+
+    pub fn closed_early() -> Self {
+        HttpError::Network("the connection closed before the response was complete".into())
+    }
+
+    /// Classifies an I/O error from a socket or a rustls stream. rustls
+    /// reports its own failures as an `io::Error` that wraps `rustls::Error`.
+    pub fn from_io(e: &std::io::Error) -> Self {
+        use std::io::ErrorKind;
+        if let Some(tls) = e
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        {
+            return HttpError::Tls(printable(&tls.to_string()));
+        }
+        match e.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => {
+                HttpError::Network("timed out waiting for the server".into())
+            }
+            ErrorKind::UnexpectedEof => Self::closed_early(),
+            _ => HttpError::Network(e.to_string()),
+        }
+    }
 }
 
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HttpError::Network(msg) => write!(f, "network error: {msg}"),
+            HttpError::Tls(msg) => write!(f, "TLS error: {msg}"),
+            HttpError::Protocol(msg) => write!(f, "malformed HTTP response: {msg}"),
+            HttpError::Redirect { status, location } => {
+                write!(f, "server answered HTTP {status}, a redirect")?;
+                if let Some(location) = location {
+                    write!(f, " to {location}")?;
+                }
+                f.write_str("; redirects are not followed")
+            }
+            HttpError::TooLarge { limit } => {
+                write!(f, "response body is larger than the {limit} byte limit")
+            }
+            HttpError::InvalidRequest(msg) => write!(f, "cannot send request: {msg}"),
+            HttpError::Proxy(msg) => write!(f, "proxy error: {msg}"),
         }
     }
 }
@@ -97,44 +177,6 @@ impl std::error::Error for HttpError {}
 
 pub trait Transport {
     fn send(&self, req: &Request) -> Result<Response, HttpError>;
-}
-
-pub struct ReqwestTransport {
-    http: reqwest::blocking::Client,
-}
-
-impl ReqwestTransport {
-    pub fn new() -> Result<Self, HttpError> {
-        let http = reqwest::blocking::Client::builder()
-            .user_agent(concat!("scmuggler/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| HttpError::Network(e.to_string()))?;
-        Ok(Self { http })
-    }
-}
-
-impl Transport for ReqwestTransport {
-    fn send(&self, req: &Request) -> Result<Response, HttpError> {
-        let method = match req.method {
-            Method::Get => reqwest::Method::GET,
-            Method::Post => reqwest::Method::POST,
-        };
-        let mut builder = self.http.request(method, &req.url);
-        for (k, v) in &req.headers {
-            builder = builder.header(k, v);
-        }
-        let resp = builder
-            .body(req.body.clone())
-            .send()
-            .map_err(|e| HttpError::Network(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let body = resp
-            .bytes()
-            .map_err(|e| HttpError::Network(e.to_string()))?
-            .to_vec();
-        Ok(Response { status, body })
-    }
 }
 
 /// Percent-encode for form bodies and query strings. Only RFC 3986 unreserved
@@ -208,17 +250,32 @@ pub mod fake {
         }
 
         pub fn respond_bytes(&self, status: u16, body: &[u8]) -> &Self {
+            self.respond_with_headers(status, &[], body)
+        }
+
+        pub fn respond_with_headers(
+            &self,
+            status: u16,
+            headers: &[(&str, &str)],
+            body: &[u8],
+        ) -> &Self {
             self.responses.borrow_mut().push_back(Ok(Response {
                 status,
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
                 body: body.to_vec(),
             }));
             self
         }
 
         pub fn fail(&self, msg: &str) -> &Self {
-            self.responses
-                .borrow_mut()
-                .push_back(Err(HttpError::Network(msg.to_string())));
+            self.fail_with(HttpError::Network(msg.to_string()))
+        }
+
+        pub fn fail_with(&self, e: HttpError) -> &Self {
+            self.responses.borrow_mut().push_back(Err(e));
             self
         }
 
@@ -274,6 +331,14 @@ mod tests {
     }
 
     #[test]
+    fn only_get_is_retry_safe_by_default() {
+        assert!(Request::get("https://x").retry_safe);
+        assert!(!Request::post("https://x").retry_safe);
+        assert!(!Request::post("https://x").form(&[("a", "b")]).retry_safe);
+        assert!(Request::post("https://x").retry_safe().retry_safe);
+    }
+
+    #[test]
     fn form_sets_body_and_content_type() {
         let req = Request::post("https://x")
             .form(&[("grant_type", "client_credentials"), ("scope", "tsg_id:1")]);
@@ -288,6 +353,7 @@ mod tests {
     fn body_snippet_truncates_long_bodies() {
         let resp = Response {
             status: 500,
+            headers: Vec::new(),
             body: "x".repeat(1000).into_bytes(),
         };
         let s = resp.body_snippet();
@@ -299,6 +365,7 @@ mod tests {
     fn body_snippet_escapes_characters_unsafe_for_a_terminal() {
         let resp = Response {
             status: 500,
+            headers: Vec::new(),
             body: "bad\u{1b}[2K\r\ngateway\u{202e}\u{9b}".as_bytes().to_vec(),
         };
         assert_eq!(
@@ -307,6 +374,7 @@ mod tests {
         );
         let long = Response {
             status: 500,
+            headers: Vec::new(),
             body: "\u{1b}".repeat(301).into_bytes(),
         };
         let s = long.body_snippet();
