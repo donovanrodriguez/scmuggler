@@ -10,9 +10,11 @@ mod snapshot;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n\n", include_str!("logo.txt"));
+
 /// scmuggler: smuggles Palo Alto Strata Cloud Manager configs across tenant borders.
 #[derive(Parser)]
-#[command(name = "scmuggler", version, about)]
+#[command(name = "scmuggler", version, long_version = LONG_VERSION, about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

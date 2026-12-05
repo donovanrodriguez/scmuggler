@@ -1,5 +1,20 @@
 # scmuggler
 
+```text
+          ,_
+        ,/##
+      ,/###/
+    _#####/ \
+  _######/  #\
+_#######`   ###.
+"\#####`    ####.
+  "###`     #####.
+    "\######
+      '\####
+        '\##
+          '"
+```
+
 Smuggles Palo Alto Strata Cloud Manager (SCM) configs across tenant borders.
 
 ```
