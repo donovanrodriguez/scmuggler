@@ -2,14 +2,17 @@ mod auth;
 mod client;
 mod config;
 mod diff;
+mod error;
 mod export;
 mod http;
 mod import;
+mod json;
 mod probe;
 mod snapshot;
+mod text;
 
-use anyhow::Result;
 use clap::{Parser, Subcommand};
+use error::Result;
 use std::path::PathBuf;
 
 const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n\n", include_str!("logo.txt"));

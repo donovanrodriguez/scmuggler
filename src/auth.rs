@@ -6,6 +6,7 @@
 //! one shortly before expiry or when the caller reports a 401.
 
 use crate::http::{self, HttpError, Request, Transport};
+use crate::json::{self, Value};
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,10 @@ pub const TOKEN_URL: &str = "https://auth.apps.paloaltonetworks.com/oauth2/acces
 
 /// Used when the token response has no usable `expires_in`.
 const DEFAULT_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
+/// Upper bound on a server-stated lifetime, so a huge `expires_in` cannot
+/// overflow `Instant` arithmetic.
+const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Refresh this long before the server-stated expiry, so a token never
 /// expires between being handed out and the request reaching the API.
@@ -183,19 +188,20 @@ impl Authenticator {
 }
 
 fn parse_token_response(body: &[u8]) -> Result<(String, Duration), AuthError> {
-    let v: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| AuthError::InvalidResponse(e.to_string()))?;
+    let v = json::parse_bytes(body).map_err(|e| AuthError::InvalidResponse(e.to_string()))?;
     let token = v
         .get("access_token")
         .and_then(|t| t.as_str())
         .filter(|t| !t.is_empty())
         .ok_or_else(|| AuthError::InvalidResponse("missing access_token".into()))?;
     let secs = match v.get("expires_in") {
-        Some(serde_json::Value::Number(n)) => n.as_u64(),
-        Some(serde_json::Value::String(s)) => s.parse().ok(),
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.parse().ok(),
         _ => None,
     };
-    let lifetime = secs.map(Duration::from_secs).unwrap_or(DEFAULT_LIFETIME);
+    let lifetime = secs
+        .map(|s| Duration::from_secs(s).min(MAX_LIFETIME))
+        .unwrap_or(DEFAULT_LIFETIME);
     Ok((token.to_string(), lifetime))
 }
 
@@ -318,6 +324,24 @@ mod tests {
     }
 
     #[test]
+    fn huge_expires_in_is_capped_instead_of_overflowing() {
+        for body in [
+            token_body("tok-1", u64::MAX),
+            r#"{"access_token":"tok-1","expires_in":"18446744073709551615"}"#.to_string(),
+        ] {
+            let t = FakeTransport::default();
+            t.respond(200, &body);
+            t.respond(200, &token_body("tok-2", 899));
+            let clock = FakeClock::new();
+            let mut auth = authenticator(&clock);
+            assert_eq!(auth.fetch(&t).unwrap().lifetime, MAX_LIFETIME);
+            clock.advance(MAX_LIFETIME);
+            auth.token(&t).unwrap();
+            assert_eq!(t.requests().len(), 2, "capped token must still expire");
+        }
+    }
+
+    #[test]
     fn bad_credentials_are_reported_as_rejected() {
         let t = FakeTransport::default();
         t.respond(401, r#"{"error":"invalid_client"}"#);
@@ -363,6 +387,16 @@ mod tests {
                 "{body}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn token_response_that_is_not_utf8_is_invalid() {
+        let t = FakeTransport::default();
+        t.respond_bytes(200, b"{\"access_token\": \"tok\xff\", \"expires_in\": 900}");
+        let clock = FakeClock::new();
+        let err = authenticator(&clock).token(&t).unwrap_err();
+        assert!(matches!(err, AuthError::InvalidResponse(_)), "{err:?}");
+        assert!(err.to_string().contains("UTF-8"), "{err}");
     }
 
     #[test]

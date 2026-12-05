@@ -11,8 +11,9 @@
 
 use crate::auth::{AuthError, Authenticator, Secret, SystemClock, TokenInfo};
 use crate::config::Tenant;
+use crate::error;
 use crate::http::{self, HttpError, Request, ReqwestTransport, Response, Transport};
-use serde_json::Value;
+use crate::json::{self, Value};
 use std::fmt;
 
 const BASE_URL: &str = "https://api.strata.paloaltonetworks.com";
@@ -140,7 +141,7 @@ pub struct ScmClient {
 
 impl ScmClient {
     /// Builds a client for a configured tenant without contacting the network.
-    pub fn for_tenant(tenant: &Tenant) -> anyhow::Result<Self> {
+    pub fn for_tenant(tenant: &Tenant) -> error::Result<Self> {
         let auth = Authenticator::new(
             &tenant.client_id,
             Secret::new(tenant.client_secret()?),
@@ -151,7 +152,7 @@ impl ScmClient {
     }
 
     /// Builds a client and fetches a token, so bad credentials fail early.
-    pub fn connect(tenant: &Tenant) -> anyhow::Result<Self> {
+    pub fn connect(tenant: &Tenant) -> error::Result<Self> {
         let mut client = Self::for_tenant(tenant)?;
         client.authenticate()?;
         Ok(client)
@@ -183,6 +184,8 @@ impl ScmClient {
     /// Offset paging shifts if objects are created or deleted mid-listing, so a
     /// `total` that changes between pages or an `id` seen twice is also an
     /// error; the caller can retry the whole listing.
+    /// An item in `data` that is not a JSON object is an error too, because a
+    /// snapshot holding one could not be read back.
     ///
     /// `extra` query pairs go between `folder` and the paging parameters.
     pub fn list_all(
@@ -259,6 +262,12 @@ impl ScmClient {
                     )));
                 }
             }
+            if let Some(i) = page.iter().position(|v| v.as_object().is_none()) {
+                return Err(ClientError::InvalidJson {
+                    path: path.to_string(),
+                    msg: format!("item {} in \"data\" is not an object", offset + i),
+                });
+            }
             let got = page.len();
             items.extend_from_slice(&page);
             let done = match total {
@@ -285,7 +294,7 @@ impl ScmClient {
             format!("{BASE_URL}{path}?{}", http::encode_pairs(query))
         };
         let resp = self.get(path, &url)?;
-        serde_json::from_slice(&resp.body).map_err(|e| ClientError::InvalidJson {
+        json::parse_bytes(&resp.body).map_err(|e| ClientError::InvalidJson {
             path: path.to_string(),
             msg: e.to_string(),
         })
@@ -333,7 +342,7 @@ mod tests {
     use super::*;
     use crate::auth::test_support::{authenticator, token_body, FakeClock};
     use crate::http::fake::FakeTransport;
-    use serde_json::json;
+    use crate::json::json;
 
     const PATH: &str = "/config/objects/v1/addresses";
 
@@ -344,7 +353,7 @@ mod tests {
     }
 
     fn page(names: &[&str]) -> String {
-        let data: Vec<_> = names.iter().map(|n| json!({ "name": n })).collect();
+        let data: Vec<_> = names.iter().map(|n| json!({ "name": (*n) })).collect();
         json!({ "data": data }).to_string()
     }
 
@@ -453,11 +462,21 @@ mod tests {
     }
 
     #[test]
+    fn body_that_is_not_utf8_is_invalid_json() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond_bytes(200, b"{\"data\": [{\"name\": \"a\xffb\"}]}");
+        let err = client(&t, 2).list_all(PATH, "Shared", &[]).unwrap_err();
+        assert!(matches!(err, ClientError::InvalidJson { .. }), "{err:?}");
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+    }
+
+    #[test]
     fn every_export_path_fixture_parses_through_list_all() {
         for c in EXPORT_PATHS {
             let (name, path) = (c.name, c.path);
             let body = fixture_for(name);
-            let fixture: Value = serde_json::from_str(&body).unwrap();
+            let fixture = json::parse(&body).unwrap();
             let total = fixture["total"].as_u64().unwrap() as usize;
 
             let t = FakeTransport::default();
@@ -467,7 +486,7 @@ mod tests {
 
             assert_eq!(items.len(), total, "{name}");
             assert!(
-                items.iter().all(|i| i["name"].is_string()),
+                items.iter().all(|i| i["name"].as_str().is_some()),
                 "{name}: every item has a name"
             );
             assert_eq!(t.requests().len(), 2, "{name}: one page is enough");
@@ -517,7 +536,7 @@ mod tests {
         let device = &folders[4];
         assert_eq!(device["type"], "on-prem");
         assert_eq!(device["device_only"], true);
-        assert!(device["model"].is_string() && device["serial_number"].is_string());
+        assert!(device["model"].as_str().is_some() && device["serial_number"].as_str().is_some());
         assert_eq!(
             t.requests()[1].url,
             "https://api.strata.paloaltonetworks.com/config/setup/v1/folders?limit=200"
@@ -535,8 +554,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn item_that_is_not_an_object_is_an_error() {
+        for (pages, index) in [
+            (vec![r#"{"data": [1], "total": 1}"#], 0),
+            (vec![r#"{"data": [{"name": "a"}, "stray"], "total": 2}"#], 1),
+            (
+                vec![
+                    r#"{"data": [{"name": "a"}, {"name": "b"}], "total": 4}"#,
+                    r#"{"data": [{"name": "c"}, null], "total": 4}"#,
+                ],
+                3,
+            ),
+            (vec![r#"{"data": [[{"name": "a"}]], "total": 1}"#], 0),
+        ] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            for body in &pages {
+                t.respond(200, body);
+            }
+            let err = client(&t, 2).list_all(PATH, "Shared", &[]).unwrap_err();
+            assert!(matches!(err, ClientError::InvalidJson { .. }), "{err:?}");
+            let text = err.to_string();
+            assert!(text.contains(PATH), "{text}");
+            assert!(text.contains(&format!("item {index} ")), "{text}");
+            assert!(!text.contains("stray"), "{text}");
+        }
+    }
+
     fn page_with_total(names: &[&str], total: usize) -> String {
-        let data: Vec<_> = names.iter().map(|n| json!({ "name": n })).collect();
+        let data: Vec<_> = names.iter().map(|n| json!({ "name": (*n) })).collect();
         json!({ "data": data, "total": total }).to_string()
     }
 
@@ -627,11 +674,11 @@ mod tests {
         t.respond(200, &token_body("tok-1", 900))
             .respond(
                 200,
-                &json!({"data": [item("1", "a"), item("2", "b")], "total": 4}).to_string(),
+                &json!({"data": [(item("1", "a")), (item("2", "b"))], "total": 4}).to_string(),
             )
             .respond(
                 200,
-                &json!({"data": [item("2", "b"), item("3", "c")], "total": 4}).to_string(),
+                &json!({"data": [(item("2", "b")), (item("3", "c"))], "total": 4}).to_string(),
             );
         let err = client(&t, 2).list_all(PATH, "Shared", &[]).unwrap_err();
         assert!(matches!(err, ClientError::Pagination { .. }), "{err:?}");
@@ -692,5 +739,28 @@ mod tests {
             matches!(err, ClientError::Auth(AuthError::Rejected { .. })),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn error_text_escapes_control_and_bidi_characters_from_the_server_body() {
+        for status in [401, 500] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond(status, "oops\u{1b}[31m\u{202e}\u{2028}end");
+            if status == 401 {
+                t.respond(200, &token_body("tok-2", 900));
+                t.respond(status, "oops\u{1b}[31m\u{202e}\u{2028}end");
+            }
+            let err = client(&t, 200).list_all(PATH, "Shared", &[]).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.ends_with(r"oops\u{1b}[31m\u{202e}\u{2028}end"),
+                "{text:?}"
+            );
+            assert!(
+                !text.chars().any(crate::text::is_unsafe_for_terminal),
+                "{text:?}"
+            );
+        }
     }
 }

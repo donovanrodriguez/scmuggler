@@ -14,7 +14,7 @@
 //! client_secret_env = "SCMUGGLER_LAB_SECRET"
 //! ```
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Error, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -66,12 +66,12 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("cannot read config file {}", path.display()))?;
     toml::from_str(&raw).map_err(|e| {
-        anyhow::anyhow!(
+        Error::msg(format!(
             "invalid config file {}: TOML error at {} (details are not shown because the file \
              may hold secrets)",
             path.display(),
             location(&raw, e.span())
-        )
+        ))
     })
 }
 

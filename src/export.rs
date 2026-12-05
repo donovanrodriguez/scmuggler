@@ -2,9 +2,9 @@
 
 use crate::client::{ScmClient, EXPORT_PATHS};
 use crate::config::Config;
+use crate::error::{bail, Context, Result};
+use crate::json::Value;
 use crate::snapshot::{self, Manifest};
-use anyhow::{bail, Context, Result};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// Folders exported by default. TODO: discover folders via the API instead.
@@ -138,7 +138,7 @@ fn chrono_free_timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::json::json;
 
     use crate::auth::test_support::{authenticator, token_body, FakeClock};
     use crate::http::fake::FakeTransport;
@@ -211,6 +211,52 @@ mod tests {
             .collect()
     }
 
+    /// Client that answers every collection with `items`, in the given order.
+    fn client_listing(items: &[Value]) -> ScmClient {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        for _ in EXPORT_PATHS {
+            let total = items.len();
+            t.respond(
+                200,
+                &json!({"data": (items.to_vec()), "total": total}).to_string(),
+            );
+        }
+        ScmClient::new(Box::new(t), authenticator(&FakeClock::new()))
+    }
+
+    #[test]
+    fn export_canonicalizes_so_server_order_and_ids_do_not_change_the_files() {
+        let base = scratch("canonical");
+        let first = [
+            json!({"id": "id-1", "name": "web-01", "folder": "Shared"}),
+            json!({"id": "id-2", "name": "db-01", "folder": "Shared"}),
+            json!({"id": "id-3", "name": "app-01", "folder": "All"}),
+        ];
+        let second = [
+            json!({"id": "id-9", "name": "app-01", "folder": "All"}),
+            json!({"id": "id-8", "name": "web-01", "folder": "Shared"}),
+            json!({"id": "id-7", "name": "db-01", "folder": "Shared"}),
+        ];
+        export(&mut client_listing(&first), "0", &base.join("a")).unwrap();
+        export(&mut client_listing(&second), "0", &base.join("b")).unwrap();
+
+        for c in EXPORT_PATHS {
+            let file = format!("Shared/{}.json", c.name);
+            let a = std::fs::read_to_string(base.join("a").join(&file)).unwrap();
+            let b = std::fs::read_to_string(base.join("b").join(&file)).unwrap();
+            assert_eq!(a, b, "{file}");
+            assert_eq!(
+                a,
+                "[\n  {\n    \"folder\": \"All\",\n    \"name\": \"app-01\"\n  },\n  \
+                 {\n    \"folder\": \"Shared\",\n    \"name\": \"db-01\"\n  },\n  \
+                 {\n    \"folder\": \"Shared\",\n    \"name\": \"web-01\"\n  }\n]\n",
+                "{file}"
+            );
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn failed_reexport_leaves_previous_snapshot_unchanged() {
         let base = scratch("failed-reexport");
@@ -223,6 +269,29 @@ mod tests {
             assert_eq!(names(&out, c.name), [json!("old")], "{}", c.name);
         }
         assert!(snapshot::read_manifest(&out).is_ok());
+        let leftovers: Vec<_> = std::fs::read_dir(&base).unwrap().collect();
+        assert_eq!(leftovers.len(), 1, "staging dir left behind");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn non_object_item_fails_the_export_and_keeps_the_previous_snapshot() {
+        let base = scratch("non-object-item");
+        let out = base.join("snap");
+        export(&mut client_with("old", None), "0", &out).unwrap();
+
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        for _ in EXPORT_PATHS {
+            t.respond(200, r#"{"data": [{"name": "new"}, "stray"], "total": 2}"#);
+        }
+        let mut client = ScmClient::new(Box::new(t), authenticator(&FakeClock::new()));
+        let err = export(&mut client, "0", &out).unwrap_err();
+
+        assert!(format!("{err:#}").contains("item 1 "), "{err:#}");
+        for c in EXPORT_PATHS {
+            assert_eq!(names(&out, c.name), [json!("old")], "{}", c.name);
+        }
         let leftovers: Vec<_> = std::fs::read_dir(&base).unwrap().collect();
         assert_eq!(leftovers.len(), 1, "staging dir left behind");
         std::fs::remove_dir_all(&base).unwrap();

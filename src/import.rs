@@ -11,7 +11,7 @@
 //!   UI until we trust this tool with it
 
 use crate::config::Config;
-use anyhow::{bail, Result};
+use crate::error::{bail, Result};
 
 pub fn run(cfg: &Config, tenant_name: &str, from: &str, apply: bool) -> Result<()> {
     let _tenant = cfg.tenant(tenant_name)?;

@@ -2,6 +2,7 @@
 //! `Transport`, so tests can substitute a fake. The reqwest-backed transport is
 //! temporary; roadmap item 6 replaces it with an in-tree HTTP/1.1 client.
 
+use crate::text::printable;
 use std::fmt;
 use std::time::Duration;
 
@@ -66,13 +67,14 @@ impl Response {
         (200..300).contains(&self.status)
     }
 
-    /// Body as text, truncated for use in error messages.
+    /// Body as text for use in error messages: truncated, and escaped with
+    /// `text::printable` because it ends up on the terminal.
     pub fn body_snippet(&self) -> String {
         const MAX: usize = 300;
         let text = String::from_utf8_lossy(&self.body);
         match text.char_indices().nth(MAX) {
-            Some((i, _)) => format!("{}...", &text[..i]),
-            None => text.into_owned(),
+            Some((i, _)) => format!("{}...", printable(&text[..i])),
+            None => printable(&text),
         }
     }
 }
@@ -202,9 +204,13 @@ pub mod fake {
 
     impl FakeTransport {
         pub fn respond(&self, status: u16, body: &str) -> &Self {
+            self.respond_bytes(status, body.as_bytes())
+        }
+
+        pub fn respond_bytes(&self, status: u16, body: &[u8]) -> &Self {
             self.responses.borrow_mut().push_back(Ok(Response {
                 status,
-                body: body.as_bytes().to_vec(),
+                body: body.to_vec(),
             }));
             self
         }
@@ -287,5 +293,23 @@ mod tests {
         let s = resp.body_snippet();
         assert_eq!(s.len(), 303);
         assert!(s.ends_with("..."));
+    }
+
+    #[test]
+    fn body_snippet_escapes_characters_unsafe_for_a_terminal() {
+        let resp = Response {
+            status: 500,
+            body: "bad\u{1b}[2K\r\ngateway\u{202e}\u{9b}".as_bytes().to_vec(),
+        };
+        assert_eq!(
+            resp.body_snippet(),
+            r"bad\u{1b}[2K\u{d}\u{a}gateway\u{202e}\u{9b}"
+        );
+        let long = Response {
+            status: 500,
+            body: "\u{1b}".repeat(301).into_bytes(),
+        };
+        let s = long.body_snippet();
+        assert_eq!(s, format!("{}...", r"\u{1b}".repeat(300)));
     }
 }

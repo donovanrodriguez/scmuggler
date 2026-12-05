@@ -8,11 +8,13 @@
 
 use crate::client::{ClientError, ScmClient, EXPORT_PATHS, FOLDERS_PATH};
 use crate::config::Config;
+use crate::error::{bail, Result};
 use crate::http;
-use serde_json::Value;
+use crate::json::Value;
+use crate::text::printable;
 use std::io::Write;
 
-pub fn run(cfg: &Config, tenant_name: &str, folder: &str) -> anyhow::Result<()> {
+pub fn run(cfg: &Config, tenant_name: &str, folder: &str) -> Result<()> {
     let tenant = cfg.tenant(tenant_name)?;
     let mut client = ScmClient::for_tenant(tenant)?;
     probe(&mut client, folder, &mut std::io::stdout().lock())
@@ -20,7 +22,7 @@ pub fn run(cfg: &Config, tenant_name: &str, folder: &str) -> anyhow::Result<()> 
 
 /// Prints a report for every endpoint, then fails if any endpoint failed so
 /// scripts can tell a broken probe from a good one.
-pub fn probe(client: &mut ScmClient, folder: &str, out: &mut dyn Write) -> anyhow::Result<()> {
+pub fn probe(client: &mut ScmClient, folder: &str, out: &mut dyn Write) -> Result<()> {
     let info = client.authenticate()?;
     writeln!(out, "token: ok, valid for {}s", info.lifetime.as_secs())?;
 
@@ -58,7 +60,7 @@ pub fn probe(client: &mut ScmClient, folder: &str, out: &mut dyn Write) -> anyho
     }
 
     if failed > 0 {
-        anyhow::bail!("probe: {failed} of {endpoints} endpoints failed");
+        bail!("probe: {failed} of {endpoints} endpoints failed");
     }
     Ok(())
 }
@@ -95,7 +97,7 @@ fn report(
         for item in items.into_iter().flatten() {
             let ty = item.get("type").and_then(Value::as_str).unwrap_or("(none)");
             *shapes
-                .entry((ty.to_string(), describe_fields(item)))
+                .entry((printable(ty), describe_fields(item)))
                 .or_default() += 1;
         }
         for ((ty, fields), n) in &shapes {
@@ -111,13 +113,17 @@ fn report(
             .iter()
             .filter_map(|v| v.get("name").and_then(Value::as_str))
             .collect();
-        writeln!(out, "  names: {}", names.join(", "))?;
+        writeln!(out, "  names: {}", printable(&names.join(", ")))?;
         let roots: Vec<&str> = named
             .iter()
             .filter(|v| v.get("parent").and_then(Value::as_str) == Some(""))
             .filter_map(|v| v.get("name").and_then(Value::as_str))
             .collect();
-        writeln!(out, "  roots (parent \"\"): {}", roots.join(", "))?;
+        writeln!(
+            out,
+            "  roots (parent \"\"): {}",
+            printable(&roots.join(", "))
+        )?;
         if !other.is_empty() {
             writeln!(
                 out,
@@ -136,6 +142,7 @@ pub fn describe_top(v: &Value) -> String {
         return format!("(not an object: {})", type_name(v));
     };
     obj.iter()
+        .map(|(k, v)| (printable(k), v))
         .map(|(k, v)| match v {
             Value::Number(n) if matches!(k.as_str(), "limit" | "offset" | "total") => {
                 format!("{k}={n}")
@@ -151,7 +158,7 @@ pub fn describe_fields(v: &Value) -> String {
     match v.as_object() {
         Some(obj) => obj
             .iter()
-            .map(|(k, v)| format!("{k}: {}", type_name(v)))
+            .map(|(k, v)| format!("{}: {}", printable(k), type_name(v)))
             .collect::<Vec<_>>()
             .join(", "),
         None => type_name(v),
@@ -179,7 +186,7 @@ mod tests {
     use super::*;
     use crate::auth::test_support::{authenticator, token_body, FakeClock};
     use crate::http::fake::FakeTransport;
-    use serde_json::json;
+    use crate::json::json;
 
     #[test]
     fn type_name_hides_values() {
@@ -358,5 +365,36 @@ mod tests {
         let err = probe(&mut client, "Shared", &mut Vec::new()).unwrap_err();
         assert!(err.to_string().contains("rejected"), "{err}");
         assert_eq!(t.requests().len(), 1);
+    }
+
+    #[test]
+    fn server_text_in_the_report_is_escaped() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.respond(
+            200,
+            &json!({"data": [
+                {"name": "Al\u{202e}l", "parent": "", "type": "container", "k\u{1b}[2Key": 1},
+                {"name": "x", "type": "clo\u{9b}ud"}
+            ], "to\u{2028}tal": 2})
+            .to_string(),
+        );
+        t.respond(503, "down\u{1b}[31m\u{2066}");
+        for _ in 1..EXPORT_PATHS.len() {
+            t.respond(200, &page(json!({"name": "x"})));
+        }
+        let mut client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+        let mut out = Vec::new();
+        assert!(probe(&mut client, "Shared", &mut out).is_err());
+        let out = String::from_utf8(out).unwrap();
+
+        assert!(out.contains(r"names: Al\u{202e}l"), "{out:?}");
+        assert!(out.contains(r#"roots (parent ""): Al\u{202e}l"#), "{out:?}");
+        assert!(out.contains(r"k\u{1b}[2Key: number"), "{out:?}");
+        assert!(out.contains(r"1x clo\u{9b}ud: "), "{out:?}");
+        assert!(out.contains(r"to\u{2028}tal: number"), "{out:?}");
+        assert!(out.contains(r"HTTP 503: down\u{1b}[31m\u{2066}"), "{out:?}");
+        let unsafe_char = |c: char| c != '\n' && crate::text::is_unsafe_for_terminal(c);
+        assert!(!out.chars().any(unsafe_char), "{out:?}");
     }
 }

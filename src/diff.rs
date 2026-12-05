@@ -3,9 +3,10 @@
 
 use crate::client::EXPORT_PATHS;
 use crate::config::Config;
+use crate::error::{bail, Result};
+use crate::json::{self, Value};
 use crate::snapshot;
-use anyhow::{bail, Result};
-use serde_json::Value;
+use crate::text::printable;
 use similar::TextDiff;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -20,8 +21,20 @@ pub fn run(_cfg: &Config, a: &str, b: &str) -> Result<()> {
     let (a, b) = (Path::new(a), Path::new(b));
     let man_a = snapshot::read_manifest(a)?;
     let man_b = snapshot::read_manifest(b)?;
-    println!("--- {} (tsg {})", a.display(), man_a.tsg_id);
-    println!("+++ {} (tsg {})", b.display(), man_b.tsg_id);
+    for (root, man) in [(a, &man_a), (b, &man_b)] {
+        for folder in &man.folders {
+            if !root.join(folder).is_dir() {
+                bail!(
+                    "{}: manifest.json lists folder {}, but the snapshot has no such \
+                     directory; the snapshot is incomplete, so export it again",
+                    root.display(),
+                    printable(folder)
+                );
+            }
+        }
+    }
+    println!("--- {} (tsg {})", a.display(), printable(&man_a.tsg_id));
+    println!("+++ {} (tsg {})", b.display(), printable(&man_b.tsg_id));
 
     let mut dirty = false;
     for folder in man_a.folders.iter().chain(man_b.folders.iter()) {
@@ -29,7 +42,8 @@ pub fn run(_cfg: &Config, a: &str, b: &str) -> Result<()> {
             let name = c.name;
             let la = load(a, folder, name)?;
             let lb = load(b, folder, name)?;
-            dirty |= diff_collection(folder, &format!("{folder}/{name}"), la, lb);
+            let label = format!("{}/{name}", printable(folder));
+            dirty |= diff_collection(folder, &label, la, lb);
         }
     }
     if !dirty {
@@ -43,17 +57,20 @@ pub fn run(_cfg: &Config, a: &str, b: &str) -> Result<()> {
 /// name can appear once per defining `folder`/`snippet`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
-    name: String,
-    folder: Option<String>,
+    /// `None` for an object without a string `name`.
+    name: Option<String>,
+    folder: String,
     snippet: Option<String>,
 }
 
 impl Key {
-    fn of(v: &Value) -> Self {
+    /// An object without a string `folder` counts as defined in the listed
+    /// folder, so it pairs with a copy that names that folder.
+    fn of(v: &Value, listed_folder: &str) -> Self {
         let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
         Key {
-            name: field("name").unwrap_or_else(|| "?".to_string()),
-            folder: field("folder"),
+            name: field("name"),
+            folder: field("folder").unwrap_or_else(|| listed_folder.to_string()),
             snippet: field("snippet"),
         }
     }
@@ -61,28 +78,31 @@ impl Key {
     /// Object name, qualified when it is defined outside the listed folder.
     fn label(&self, listed_folder: &str) -> String {
         let mut quals = Vec::new();
-        if let Some(f) = self.folder.as_deref().filter(|f| *f != listed_folder) {
-            quals.push(format!("folder {f}"));
+        if self.folder != listed_folder {
+            quals.push(format!("folder {}", self.folder));
         }
         if let Some(s) = &self.snippet {
             quals.push(format!("snippet {s}"));
         }
-        if quals.is_empty() {
-            self.name.clone()
+        let name = self.name.as_deref().unwrap_or("(no name)");
+        let label = if quals.is_empty() {
+            name.to_string()
         } else {
-            format!("{} ({})", self.name, quals.join(", "))
-        }
+            format!("{name} ({})", quals.join(", "))
+        };
+        printable(&label)
     }
 }
 
 fn load(root: &Path, folder: &str, name: &str) -> Result<BTreeMap<Key, Value>> {
     let mut map = BTreeMap::new();
-    for v in snapshot::read_collection(&root.join(folder), name).unwrap_or_default() {
-        let k = Key::of(&v);
+    for v in snapshot::read_collection_if_present(&root.join(folder), name)?.unwrap_or_default() {
+        let k = Key::of(&v, folder);
         if map.contains_key(&k) {
             bail!(
-                "{}: duplicate object {folder}/{name}/{} in one collection; diff cannot tell the copies apart",
+                "{}: duplicate object {}/{name}/{} in one collection; diff cannot tell the copies apart",
                 root.display(),
+                printable(folder),
                 k.label(folder)
             );
         }
@@ -106,14 +126,14 @@ fn diff_collection(
             }
             Some(va) if va != vb => {
                 println!("M {label}/{}", k.label(folder));
-                let ta = serde_json::to_string_pretty(va).unwrap_or_default();
-                let tb = serde_json::to_string_pretty(vb).unwrap_or_default();
+                let ta = json::to_string_pretty(va) + "\n";
+                let tb = json::to_string_pretty(vb) + "\n";
                 let text = TextDiff::from_lines(&ta, &tb)
                     .unified_diff()
                     .context_radius(2)
                     .to_string();
                 for line in text.lines() {
-                    println!("  {line}");
+                    println!("  {}", printable(line));
                 }
                 dirty = true;
             }
