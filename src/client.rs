@@ -8,11 +8,20 @@
 //! The paths in EXPORT_PATHS and the list response shape were verified against
 //! a live tenant (see "SCM API facts" in CLAUDE.md). Verify new collections the
 //! same way, or against the pan.dev OpenAPI specs, before adding them.
+//!
+//! The write operations (`create`, `update`, `delete`, `move_security_rule`)
+//! follow the OpenAPI specs only and have never been sent to a tenant:
+//!   POST   /config/objects/v1/addresses            body: the object with `folder`
+//!   PUT    /config/objects/v1/addresses/{id}       body: the object with `folder`
+//!   DELETE /config/objects/v1/addresses/{id}
+//!   POST   /config/security/v1/security-rules?position=pre
+//!   POST   /config/security/v1/security-rules/{id}:move
+//! None of them is marked `retry_safe`, so the retry layer sends each once.
 
 use crate::auth::{AuthError, Authenticator, Secret, SystemClock, TokenInfo};
 use crate::config::Tenant;
 use crate::error;
-use crate::http::{self, HttpError, Request, Response, Transport};
+use crate::http::{self, HttpError, Method, Request, Response, Transport};
 use crate::json::{self, Value};
 use crate::retry::RetryTransport;
 use crate::tls::TlsTransport;
@@ -70,27 +79,63 @@ pub const EXPORT_PATHS: &[Collection] = &[
     },
 ];
 
+/// Rulebase of a security rule, as the `position` query value and the
+/// `rulebase` field of a move request spell it.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rulebase {
+    Pre,
+    Post,
+}
+
+impl Rulebase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Rulebase::Pre => "pre",
+            Rulebase::Post => "post",
+        }
+    }
+}
+
+/// Where a moved security rule goes. `Before` and `After` hold the id of an
+/// existing rule in the same container.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveTo {
+    Top,
+    Bottom,
+    Before(String),
+    After(String),
+}
+
 #[derive(Debug)]
 pub enum ClientError {
     Auth(AuthError),
     Network {
+        method: Method,
         path: String,
         source: HttpError,
     },
     /// The API answered 401 even with a freshly fetched token.
     Unauthorized {
+        method: Method,
         path: String,
         body: String,
     },
     Status {
+        method: Method,
         path: String,
         status: u16,
         body: String,
     },
     InvalidJson {
+        method: Method,
         path: String,
         msg: String,
     },
+    /// The caller passed something that cannot be sent. Nothing reached the
+    /// network.
+    BadArgument(String),
     /// Pagination did not add up, so the listing would be incomplete or wrong.
     Pagination {
         path: String,
@@ -101,18 +146,73 @@ pub enum ClientError {
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ClientError::Auth(e) => write!(f, "{e}"),
-            ClientError::Network { path, source } => write!(f, "GET {path}: {source}"),
-            ClientError::Unauthorized { path, body } => write!(
+            ClientError::Auth(e) => write!(f, "{e}")?,
+            ClientError::Network {
+                method,
+                path,
+                source,
+            } => write!(f, "{method} {path}: {source}")?,
+            ClientError::Unauthorized { method, path, body } => write!(
                 f,
-                "GET {path}: HTTP 401 with a fresh token; the service account may lack \
+                "{method} {path}: HTTP 401 with a fresh token; the service account may lack \
                  permission for this API. Server said: {body}"
-            ),
-            ClientError::Status { path, status, body } => {
-                write!(f, "GET {path}: HTTP {status}: {body}")
+            )?,
+            ClientError::Status {
+                method,
+                path,
+                status,
+                body,
+            } => write!(f, "{method} {path}: HTTP {status}: {body}")?,
+            ClientError::InvalidJson { method, path, msg } => {
+                write!(f, "{method} {path}: invalid JSON: {msg}")?
             }
-            ClientError::InvalidJson { path, msg } => write!(f, "GET {path}: invalid JSON: {msg}"),
-            ClientError::Pagination { path, msg } => write!(f, "GET {path}: pagination: {msg}"),
+            ClientError::BadArgument(msg) => write!(f, "request not sent: {msg}")?,
+            ClientError::Pagination { path, msg } => write!(f, "GET {path}: pagination: {msg}")?,
+        }
+        match self.write_outcome() {
+            WriteOutcome::Unknown => f.write_str(
+                ". The change may or may not have been applied and was not sent again; check \
+                 the tenant before repeating it",
+            ),
+            WriteOutcome::Applied => f.write_str(
+                ". The server accepted the change, so do not send it again; only its answer \
+                 could not be read",
+            ),
+            WriteOutcome::NotApplied => Ok(()),
+        }
+    }
+}
+
+/// What a failed request left behind in the tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// Nothing changed: the request was a read, was never sent, or was
+    /// refused with a 4xx.
+    NotApplied,
+    /// The server answered 2xx, so the change is in place.
+    Applied,
+    /// The request was sent and no clear answer came back.
+    Unknown,
+}
+
+impl ClientError {
+    /// Says whether the write behind this error took effect. A network
+    /// failure after the request left, or a 5xx, leaves that open.
+    pub fn write_outcome(&self) -> WriteOutcome {
+        match self {
+            ClientError::Network { method, source, .. } if *method != Method::Get => match source {
+                HttpError::InvalidRequest(_) | HttpError::Proxy(_) => WriteOutcome::NotApplied,
+                _ => WriteOutcome::Unknown,
+            },
+            ClientError::Status { method, status, .. }
+                if *method != Method::Get && *status >= 500 =>
+            {
+                WriteOutcome::Unknown
+            }
+            ClientError::InvalidJson { method, .. } if *method != Method::Get => {
+                WriteOutcome::Applied
+            }
+            _ => WriteOutcome::NotApplied,
         }
     }
 }
@@ -205,6 +305,21 @@ impl ScmClient {
         folder: &str,
         extra: &[(&str, &str)],
     ) -> Result<Vec<Value>, ClientError> {
+        let mut query = vec![("folder", folder)];
+        query.extend_from_slice(extra);
+        self.list_paged(path, &query)
+    }
+
+    /// Lists every folder the setup API returns, devices included (they are
+    /// `on-prem` entries), with the same paging checks as `list_all`. The
+    /// request takes no `folder` parameter.
+    #[allow(dead_code)]
+    pub fn list_folders(&mut self) -> Result<Vec<Value>, ClientError> {
+        self.list_paged(FOLDERS_PATH, &[])
+    }
+
+    /// Pages through `path` with `limit` and `offset` appended to `base`.
+    fn list_paged(&mut self, path: &str, base: &[(&str, &str)]) -> Result<Vec<Value>, ClientError> {
         let fail = |msg: String| ClientError::Pagination {
             path: path.to_string(),
             msg,
@@ -217,8 +332,7 @@ impl ScmClient {
             let offset = items.len();
             let limit = self.page_size.to_string();
             let off = offset.to_string();
-            let mut query = vec![("folder", folder)];
-            query.extend_from_slice(extra);
+            let mut query = base.to_vec();
             query.extend([("limit", limit.as_str()), ("offset", off.as_str())]);
             let mut body = self.get_json(path, &query)?;
             let total = body.get("total").and_then(Value::as_u64);
@@ -243,6 +357,7 @@ impl ScmClient {
                 Some(Value::Array(page)) => page,
                 _ => {
                     return Err(ClientError::InvalidJson {
+                        method: Method::Get,
                         path: path.to_string(),
                         msg: "response has no \"data\" array".to_string(),
                     })
@@ -275,6 +390,7 @@ impl ScmClient {
             }
             if let Some(i) = page.iter().position(|v| v.as_object().is_none()) {
                 return Err(ClientError::InvalidJson {
+                    method: Method::Get,
                     path: path.to_string(),
                     msg: format!("item {} in \"data\" is not an object", offset + i),
                 });
@@ -299,28 +415,132 @@ impl ScmClient {
 
     /// GET one URL and parse the body as JSON, without pagination.
     pub fn get_json(&mut self, path: &str, query: &[(&str, &str)]) -> Result<Value, ClientError> {
+        let resp = self.send(Method::Get, path, query, None)?;
+        parse_body(Method::Get, path, &resp)
+    }
+
+    /// Creates `object` in `folder` and returns the object the server stored,
+    /// which carries the new `id`.
+    ///
+    /// `POST <collection path>` with the collection's fixed query, which is
+    /// `position=pre` or `position=post` for security rules and empty
+    /// otherwise. The container is not a query parameter here: the spec puts
+    /// `folder` in the body, so it is written there. See `write_body` for
+    /// what is refused. The request is sent once; a name that already exists
+    /// is a 409 per the spec.
+    #[allow(dead_code)]
+    pub fn create(
+        &mut self,
+        collection: &Collection,
+        folder: &str,
+        object: &Value,
+    ) -> Result<Value, ClientError> {
+        let body = write_body(folder, object)?;
+        let resp = self.send(Method::Post, collection.path, collection.query, Some(&body))?;
+        parse_object(Method::Post, collection.path, &resp)
+    }
+
+    /// Replaces the object `id` with `object` and returns the stored object.
+    ///
+    /// `PUT <collection path>/<id>` with no query (the spec lists none, also
+    /// for security rules). The body is built as for `create`.
+    #[allow(dead_code)]
+    pub fn update(
+        &mut self,
+        collection: &Collection,
+        id: &str,
+        folder: &str,
+        object: &Value,
+    ) -> Result<Value, ClientError> {
+        let path = item_path(collection.path, id)?;
+        let body = write_body(folder, object)?;
+        let resp = self.send(Method::Put, &path, &[], Some(&body))?;
+        parse_object(Method::Put, &path, &resp)
+    }
+
+    /// Deletes the object `id`: `DELETE <collection path>/<id>` with no query
+    /// and no body. The spec describes the 200 answer without content, so
+    /// the body is ignored. An object that is still referenced is a 409.
+    #[allow(dead_code)]
+    pub fn delete(&mut self, collection: &Collection, id: &str) -> Result<(), ClientError> {
+        let path = item_path(collection.path, id)?;
+        self.send(Method::Delete, &path, &[], None)?;
+        Ok(())
+    }
+
+    /// Moves the security rule `id` inside `rulebase`:
+    /// `POST /config/security/v1/security-rules/<id>:move` with a body of
+    /// `destination`, `rulebase`, and for before/after `destination_rule`.
+    #[allow(dead_code)]
+    pub fn move_security_rule(
+        &mut self,
+        id: &str,
+        rulebase: Rulebase,
+        to: &MoveTo,
+    ) -> Result<(), ClientError> {
+        let path = format!("{}:move", item_path(SECURITY_RULES, id)?);
+        let (destination, anchor) = match to {
+            MoveTo::Top => ("top", None),
+            MoveTo::Bottom => ("bottom", None),
+            MoveTo::Before(rule) => ("before", Some(rule)),
+            MoveTo::After(rule) => ("after", Some(rule)),
+        };
+        let mut body = json::Map::new();
+        body.insert("destination".to_string(), Value::from(destination));
+        body.insert("rulebase".to_string(), Value::from(rulebase.as_str()));
+        if let Some(rule) = anchor {
+            if !is_uuid(rule) {
+                return Err(ClientError::BadArgument(
+                    "the rule to move next to must be given as a UUID".to_string(),
+                ));
+            }
+            if rule.eq_ignore_ascii_case(id) {
+                return Err(ClientError::BadArgument(
+                    "a rule cannot be moved next to itself".to_string(),
+                ));
+            }
+            body.insert("destination_rule".to_string(), Value::from(rule.as_str()));
+        }
+        self.send(Method::Post, &path, &[], Some(&Value::from(body)))?;
+        Ok(())
+    }
+
+    /// Sends one authenticated request. On 401 it drops the cached token and
+    /// sends the request once more: a 401 means the server refused it before
+    /// acting, so that repeat is safe for a write too. Nothing else is
+    /// repeated here, and a write is not marked `retry_safe`, so the retry
+    /// layer leaves it alone as well.
+    fn send(
+        &mut self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<Response, ClientError> {
         let url = if query.is_empty() {
             format!("{BASE_URL}{path}")
         } else {
             format!("{BASE_URL}{path}?{}", http::encode_pairs(query))
         };
-        let resp = self.get(path, &url)?;
-        json::parse_bytes(&resp.body).map_err(|e| ClientError::InvalidJson {
-            path: path.to_string(),
-            msg: e.to_string(),
-        })
-    }
-
-    /// Sends an authenticated GET. On 401, drops the cached token and retries once.
-    fn get(&mut self, path: &str, url: &str) -> Result<Response, ClientError> {
         let mut retried = false;
         loop {
             let token = self.auth.token(self.transport.as_ref())?;
-            let req = Request::get(url).header("Authorization", format!("Bearer {token}"));
+            let req = match method {
+                Method::Get => Request::get(&url),
+                Method::Post => Request::post(&url),
+                Method::Put => Request::put(&url),
+                Method::Delete => Request::delete(&url),
+            };
+            let req = req.header("Authorization", format!("Bearer {token}"));
+            let req = match body {
+                Some(body) => req.json(body),
+                None => req,
+            };
             let resp = self
                 .transport
                 .send(&req)
                 .map_err(|source| ClientError::Network {
+                    method,
                     path: path.to_string(),
                     source,
                 })?;
@@ -331,6 +551,7 @@ impl ScmClient {
                 }
                 401 => {
                     return Err(ClientError::Unauthorized {
+                        method,
                         path: path.to_string(),
                         body: resp.body_snippet(),
                     })
@@ -338,6 +559,7 @@ impl ScmClient {
                 _ if resp.is_success() => return Ok(resp),
                 status => {
                     return Err(ClientError::Status {
+                        method,
                         path: path.to_string(),
                         status,
                         body: resp.body_snippet(),
@@ -346,6 +568,77 @@ impl ScmClient {
             }
         }
     }
+}
+
+fn parse_body(method: Method, path: &str, resp: &Response) -> Result<Value, ClientError> {
+    json::parse_bytes(&resp.body).map_err(|e| ClientError::InvalidJson {
+        method,
+        path: path.to_string(),
+        msg: e.to_string(),
+    })
+}
+
+/// Parses the answer to a create or update, which is the stored object.
+fn parse_object(method: Method, path: &str, resp: &Response) -> Result<Value, ClientError> {
+    let value = parse_body(method, path, resp)?;
+    if value.as_object().is_none() {
+        return Err(ClientError::InvalidJson {
+            method,
+            path: path.to_string(),
+            msg: "the response is not an object".to_string(),
+        });
+    }
+    Ok(value)
+}
+
+/// Object ids are UUIDs (spec `format: uuid`, and every id seen live). The
+/// id becomes a path segment, so anything else is refused before it can add
+/// a `/`, a `?`, or a `:` to the URL.
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+fn item_path(collection_path: &str, id: &str) -> Result<String, ClientError> {
+    if !is_uuid(id) {
+        return Err(ClientError::BadArgument(
+            "the object id must be a UUID".to_string(),
+        ));
+    }
+    Ok(format!("{collection_path}/{id}"))
+}
+
+/// Builds the body of a create or update: `object` with `folder` set and
+/// without `id`, which the spec marks read-only.
+///
+/// The spec requires exactly one of `folder`, `snippet`, and `device` in the
+/// body, so an object that names a snippet or a device is refused, and so is
+/// one whose own `folder` differs from the target, because writing it
+/// elsewhere would be a silent move. Messages never quote the object.
+fn write_body(folder: &str, object: &Value) -> Result<Value, ClientError> {
+    let bad = |msg: &str| Err(ClientError::BadArgument(msg.to_string()));
+    let Some(map) = object.as_object() else {
+        return bad("the object to write must be a JSON object");
+    };
+    if folder.is_empty() {
+        return bad("the folder name is empty");
+    }
+    if map.contains_key("snippet") || map.contains_key("device") {
+        return bad("the object is defined in a snippet or on a device, not in a folder");
+    }
+    match map.get("folder") {
+        None => {}
+        Some(Value::String(own)) if own == folder => {}
+        Some(_) => return bad("the object's folder field does not name the target folder"),
+    }
+    let mut map = map.clone();
+    map.remove("id");
+    map.insert("folder".to_string(), Value::from(folder));
+    Ok(Value::from(map))
 }
 
 #[cfg(test)]
@@ -794,5 +1087,676 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    const ID: &str = "00000000-0000-4000-8000-0000000000a1";
+    const OTHER_ID: &str = "00000000-0000-4000-8000-0000000000B2";
+    const API: &str = "https://api.strata.paloaltonetworks.com";
+
+    fn collection_named(name: &str) -> &'static Collection {
+        EXPORT_PATHS.iter().find(|c| c.name == name).unwrap()
+    }
+
+    fn address() -> Value {
+        json!({"name": "example-host", "ip_netmask": "192.0.2.10/32", "tag": ["example-tag"]})
+    }
+
+    fn stored(object: &Value) -> String {
+        let mut map = object.as_object().unwrap().clone();
+        map.insert("id".to_string(), Value::from(ID));
+        map.insert("folder".to_string(), Value::from("Shared"));
+        Value::from(map).to_string()
+    }
+
+    fn body_text(req: &Request) -> &str {
+        std::str::from_utf8(&req.body).unwrap()
+    }
+
+    #[test]
+    fn create_posts_the_object_with_folder_in_the_body() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(201, &stored(&address()));
+        let created = client(&t, 200)
+            .create(collection_named("addresses"), "Shared", &address())
+            .unwrap();
+
+        assert_eq!(created["id"], ID);
+        assert_eq!(created["name"], "example-host");
+        let reqs = t.requests();
+        assert_eq!(reqs.len(), 2);
+        let req = &reqs[1];
+        assert_eq!(req.method, Method::Post);
+        assert_eq!(req.url, format!("{API}/config/objects/v1/addresses"));
+        assert_eq!(req.header_value("authorization"), Some("Bearer tok-1"));
+        assert_eq!(req.header_value("content-type"), Some("application/json"));
+        assert_eq!(req.headers.len(), 2);
+        assert_eq!(
+            body_text(req),
+            r#"{"folder":"Shared","ip_netmask":"192.0.2.10/32","name":"example-host","tag":["example-tag"]}"#
+        );
+        assert!(!req.retry_safe, "a create must not be repeated");
+    }
+
+    #[test]
+    fn create_drops_id_and_accepts_a_matching_folder_field() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(201, &stored(&address()));
+        let object = json!({"id": OTHER_ID, "folder": "My Folder", "name": "a"});
+        client(&t, 200)
+            .create(collection_named("tags"), "My Folder", &object)
+            .unwrap();
+        assert_eq!(
+            body_text(&t.requests()[1]),
+            r#"{"folder":"My Folder","name":"a"}"#
+        );
+    }
+
+    #[test]
+    fn create_sends_the_rulebase_as_the_position_query() {
+        for (name, query) in [
+            ("security-rules", "?position=pre"),
+            ("security-rules-post", "?position=post"),
+        ] {
+            let t = FakeTransport::default();
+            let rule = json!({"name": "example-rule", "action": "allow"});
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(201, &stored(&rule));
+            client(&t, 200)
+                .create(collection_named(name), "Shared", &rule)
+                .unwrap();
+            let req = &t.requests()[1];
+            assert_eq!(req.method, Method::Post);
+            assert_eq!(
+                req.url,
+                format!("{API}/config/security/v1/security-rules{query}")
+            );
+            assert_eq!(
+                body_text(req),
+                r#"{"action":"allow","folder":"Shared","name":"example-rule"}"#
+            );
+        }
+    }
+
+    #[test]
+    fn write_urls_for_every_export_collection() {
+        for c in EXPORT_PATHS {
+            let t = FakeTransport::default();
+            let object = json!({"name": "a"});
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(201, &stored(&object))
+                .respond(200, &stored(&object))
+                .respond(200, "");
+            let mut client = client(&t, 200);
+            client.create(c, "Shared", &object).unwrap();
+            client.update(c, ID, "Shared", &object).unwrap();
+            client.delete(c, ID).unwrap();
+
+            let reqs = t.requests();
+            let seen: Vec<_> = reqs[1..]
+                .iter()
+                .map(|r| (r.method, r.url.clone(), r.retry_safe))
+                .collect();
+            let position = match c.name {
+                "security-rules" => "?position=pre",
+                "security-rules-post" => "?position=post",
+                _ => "",
+            };
+            assert_eq!(
+                seen,
+                [
+                    (Method::Post, format!("{API}{}{position}", c.path), false),
+                    (Method::Put, format!("{API}{}/{ID}", c.path), false),
+                    (Method::Delete, format!("{API}{}/{ID}", c.path), false),
+                ],
+                "{}",
+                c.name
+            );
+            assert!(
+                reqs.iter().all(|r| !r.url.contains("folder=")),
+                "folder is never a query parameter on a write"
+            );
+        }
+    }
+
+    #[test]
+    fn update_puts_the_object_to_its_id() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, &stored(&address()));
+        let mut object = address();
+        object
+            .as_object_mut()
+            .unwrap()
+            .insert("id".to_string(), Value::from(ID));
+        let updated = client(&t, 200)
+            .update(collection_named("addresses"), ID, "Shared", &object)
+            .unwrap();
+
+        assert_eq!(updated["id"], ID);
+        let req = &t.requests()[1];
+        assert_eq!(req.method, Method::Put);
+        assert_eq!(req.url, format!("{API}/config/objects/v1/addresses/{ID}"));
+        assert_eq!(req.header_value("authorization"), Some("Bearer tok-1"));
+        assert_eq!(req.header_value("content-type"), Some("application/json"));
+        assert_eq!(
+            body_text(req),
+            r#"{"folder":"Shared","ip_netmask":"192.0.2.10/32","name":"example-host","tag":["example-tag"]}"#
+        );
+        assert!(!req.retry_safe);
+    }
+
+    #[test]
+    fn delete_sends_no_body_and_ignores_the_answer_body() {
+        for answer in ["", "{}", "deleted", r#"{"id": "x"}"#] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(200, answer);
+            client(&t, 200)
+                .delete(collection_named("tags"), ID)
+                .unwrap();
+            let req = &t.requests()[1];
+            assert_eq!(req.method, Method::Delete);
+            assert_eq!(req.url, format!("{API}/config/objects/v1/tags/{ID}"));
+            assert!(req.body.is_empty());
+            assert_eq!(req.header_value("authorization"), Some("Bearer tok-1"));
+            assert_eq!(req.header_value("content-type"), None);
+            assert!(!req.retry_safe);
+        }
+    }
+
+    #[test]
+    fn move_security_rule_posts_destination_and_rulebase() {
+        let cases = [
+            (
+                Rulebase::Pre,
+                MoveTo::Top,
+                r#"{"destination":"top","rulebase":"pre"}"#.to_string(),
+            ),
+            (
+                Rulebase::Post,
+                MoveTo::Bottom,
+                r#"{"destination":"bottom","rulebase":"post"}"#.to_string(),
+            ),
+            (
+                Rulebase::Pre,
+                MoveTo::Before(OTHER_ID.to_string()),
+                format!(
+                    r#"{{"destination":"before","destination_rule":"{OTHER_ID}","rulebase":"pre"}}"#
+                ),
+            ),
+            (
+                Rulebase::Post,
+                MoveTo::After(OTHER_ID.to_string()),
+                format!(
+                    r#"{{"destination":"after","destination_rule":"{OTHER_ID}","rulebase":"post"}}"#
+                ),
+            ),
+        ];
+        for (rulebase, to, body) in cases {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900)).respond(200, "");
+            client(&t, 200)
+                .move_security_rule(ID, rulebase, &to)
+                .unwrap();
+            let req = &t.requests()[1];
+            assert_eq!(req.method, Method::Post);
+            assert_eq!(
+                req.url,
+                format!("{API}/config/security/v1/security-rules/{ID}:move")
+            );
+            assert_eq!(body_text(req), body);
+            assert_eq!(req.header_value("content-type"), Some("application/json"));
+            assert_eq!(req.header_value("authorization"), Some("Bearer tok-1"));
+            assert!(!req.retry_safe, "a move must not be repeated");
+        }
+    }
+
+    #[test]
+    fn move_refuses_a_bad_anchor_before_sending() {
+        let t = FakeTransport::default();
+        let mut c = client(&t, 200);
+        for to in [
+            MoveTo::Before("not-a-uuid".to_string()),
+            MoveTo::After(String::new()),
+            MoveTo::Before(ID.to_string()),
+            MoveTo::After(ID.to_ascii_uppercase()),
+        ] {
+            let err = c.move_security_rule(ID, Rulebase::Pre, &to).unwrap_err();
+            assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+            assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+        }
+        assert!(t.requests().is_empty(), "not even a token request");
+    }
+
+    #[test]
+    fn an_id_that_is_not_a_uuid_never_reaches_the_url() {
+        let bad_ids = [
+            "",
+            "x",
+            "../addresses",
+            "00000000-0000-4000-8000-0000000000a1/",
+            "00000000-0000-4000-8000-0000000000a1?x=1",
+            "00000000-0000-4000-8000-0000000000a1:move",
+            "00000000-0000-4000-8000-0000000000a",
+            "00000000-0000-4000-8000-0000000000a11",
+            "00000000 0000-4000-8000-0000000000a1",
+            "00000000-0000-4000-8000_0000000000a1",
+            "0000000-00000-4000-8000-0000000000a1",
+            "g0000000-0000-4000-8000-0000000000a1",
+            "00000000-0000-4000-8000-0000000000\u{e9}",
+            "\u{ff10}0000000-0000-4000-8000-0000000000a1",
+        ];
+        let t = FakeTransport::default();
+        let mut c = client(&t, 200);
+        let col = collection_named("addresses");
+        for id in bad_ids {
+            let errors = [
+                c.update(col, id, "Shared", &address()).unwrap_err(),
+                c.delete(col, id).unwrap_err(),
+                c.move_security_rule(id, Rulebase::Pre, &MoveTo::Top)
+                    .unwrap_err(),
+            ];
+            for err in errors {
+                assert!(
+                    matches!(err, ClientError::BadArgument(_)),
+                    "{id:?}: {err:?}"
+                );
+                let text = err.to_string();
+                assert!(text.starts_with("request not sent: "), "{text}");
+                assert!(id.is_empty() || !text.contains(id), "{text}");
+            }
+        }
+        assert!(t.requests().is_empty());
+        assert!(is_uuid(ID) && is_uuid(OTHER_ID) && is_uuid(&ID.to_ascii_uppercase()));
+    }
+
+    #[test]
+    fn objects_that_cannot_be_written_to_the_folder_are_refused() {
+        let cases = [
+            (json!(["a"]), "Shared", "must be a JSON object"),
+            (json!("a"), "Shared", "must be a JSON object"),
+            (json!({"name": "a"}), "", "folder name is empty"),
+            (json!({"name": "a", "snippet": "s"}), "Shared", "snippet"),
+            (json!({"name": "a", "device": "d"}), "Shared", "device"),
+            (
+                json!({"name": "a", "folder": "Shared", "snippet": "s"}),
+                "Shared",
+                "snippet",
+            ),
+            (
+                json!({"name": "secret-name", "folder": "All"}),
+                "Shared",
+                "does not name the target folder",
+            ),
+            (
+                json!({"name": "a", "folder": 1}),
+                "Shared",
+                "does not name the target folder",
+            ),
+            (
+                json!({"name": "a", "folder": "shared"}),
+                "Shared",
+                "does not name the target folder",
+            ),
+        ];
+        let t = FakeTransport::default();
+        let mut c = client(&t, 200);
+        let col = collection_named("addresses");
+        for (object, folder, expected) in cases {
+            for err in [
+                c.create(col, folder, &object).unwrap_err(),
+                c.update(col, ID, folder, &object).unwrap_err(),
+            ] {
+                assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+                let text = err.to_string();
+                assert!(text.contains(expected), "{text}");
+                assert!(!text.contains("secret-name"), "{text}");
+                assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+            }
+        }
+        assert!(t.requests().is_empty());
+    }
+
+    type Write = fn(&mut ScmClient) -> Result<(), ClientError>;
+
+    /// Every write operation with its method and path as errors print them.
+    fn writes() -> [(Write, &'static str); 4] {
+        [
+            (
+                |c| {
+                    c.create(collection_named("addresses"), "Shared", &address())
+                        .map(drop)
+                },
+                "POST /config/objects/v1/addresses",
+            ),
+            (
+                |c| {
+                    c.update(collection_named("addresses"), ID, "Shared", &address())
+                        .map(drop)
+                },
+                "PUT /config/objects/v1/addresses/00000000-0000-4000-8000-0000000000a1",
+            ),
+            (
+                |c| c.delete(collection_named("addresses"), ID),
+                "DELETE /config/objects/v1/addresses/00000000-0000-4000-8000-0000000000a1",
+            ),
+            (
+                |c| c.move_security_rule(ID, Rulebase::Pre, &MoveTo::Top),
+                "POST /config/security/v1/security-rules/00000000-0000-4000-8000-0000000000a1:move",
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_401_on_a_write_refreshes_the_token_and_sends_it_once_more() {
+        for (write, label) in writes() {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(401, "expired")
+                .respond(200, &token_body("tok-2", 900))
+                .respond(200, &stored(&address()));
+            write(&mut client(&t, 200)).unwrap();
+
+            let reqs = t.requests();
+            assert_eq!(reqs.len(), 4, "{label}");
+            assert_eq!(reqs[1].header_value("authorization"), Some("Bearer tok-1"));
+            assert_eq!(reqs[3].header_value("authorization"), Some("Bearer tok-2"));
+            assert_eq!(reqs[1].method, reqs[3].method);
+            assert_eq!(reqs[1].url, reqs[3].url);
+            assert_eq!(reqs[1].body, reqs[3].body);
+            assert!(!reqs[3].retry_safe);
+        }
+    }
+
+    #[test]
+    fn a_second_401_on_a_write_is_unauthorized() {
+        for (write, label) in writes() {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(401, "no")
+                .respond(200, &token_body("tok-2", 900))
+                .respond(401, "still no");
+            let err = write(&mut client(&t, 200)).unwrap_err();
+            assert!(matches!(err, ClientError::Unauthorized { .. }), "{err:?}");
+            assert_eq!(t.requests().len(), 4);
+            let text = err.to_string();
+            assert!(text.starts_with(&format!("{label}: HTTP 401")), "{text}");
+            assert!(text.ends_with("still no"), "{text}");
+            assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+        }
+    }
+
+    #[test]
+    fn a_refused_write_reports_method_status_and_server_text() {
+        let conflict = r#"{"_errors":[{"code":"API_I00013","message":"Name Not Unique","details":{}}],"_request_id":"00000000-0000-4000-8000-000000000000"}"#;
+        for (write, label) in writes() {
+            for status in [400, 403, 404, 409, 429] {
+                let t = FakeTransport::default();
+                t.respond(200, &token_body("tok-1", 900))
+                    .respond(status, conflict);
+                let err = write(&mut client(&t, 200)).unwrap_err();
+                match &err {
+                    ClientError::Status { status: s, .. } => assert_eq!(*s, status),
+                    other => panic!("{other:?}"),
+                }
+                assert_eq!(
+                    err.to_string(),
+                    format!("{label}: HTTP {status}: {conflict}")
+                );
+                assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+                assert_eq!(t.requests().len(), 2, "sent once");
+            }
+        }
+    }
+
+    const UNKNOWN_NOTE: &str = "may or may not have been applied";
+
+    #[test]
+    fn a_server_error_on_a_write_is_not_repeated_and_leaves_the_outcome_open() {
+        for (write, label) in writes() {
+            for status in [500, 502, 503, 504] {
+                let t = FakeTransport::default();
+                t.respond(200, &token_body("tok-1", 900))
+                    .respond(status, "upstream\u{1b}[2J");
+                let err = write(&mut client(&t, 200)).unwrap_err();
+                assert_eq!(err.write_outcome(), WriteOutcome::Unknown);
+                let text = err.to_string();
+                assert!(
+                    text.starts_with(&format!("{label}: HTTP {status}: upstream\\u{{1b}}[2J. ")),
+                    "{text}"
+                );
+                assert!(text.contains(UNKNOWN_NOTE), "{text}");
+                assert_eq!(t.requests().len(), 2, "sent once");
+            }
+        }
+    }
+
+    #[test]
+    fn a_network_failure_on_a_write_is_not_repeated_and_leaves_the_outcome_open() {
+        for (write, label) in writes() {
+            for (failure, outcome) in [
+                (HttpError::closed_early(), WriteOutcome::Unknown),
+                (
+                    HttpError::Network("timed out".into()),
+                    WriteOutcome::Unknown,
+                ),
+                (HttpError::Tls("bad record".into()), WriteOutcome::Unknown),
+                (
+                    HttpError::Protocol("no status".into()),
+                    WriteOutcome::Unknown,
+                ),
+                (HttpError::TooLarge { limit: 1 }, WriteOutcome::Unknown),
+                (
+                    HttpError::Redirect {
+                        status: 307,
+                        location: None,
+                    },
+                    WriteOutcome::Unknown,
+                ),
+                (
+                    HttpError::InvalidRequest("bad header".into()),
+                    WriteOutcome::NotApplied,
+                ),
+                (HttpError::Proxy("refused".into()), WriteOutcome::NotApplied),
+            ] {
+                let t = FakeTransport::default();
+                let cause = failure.to_string();
+                t.respond(200, &token_body("tok-1", 900)).fail_with(failure);
+                let err = write(&mut client(&t, 200)).unwrap_err();
+                assert!(matches!(err, ClientError::Network { .. }), "{err:?}");
+                assert_eq!(err.write_outcome(), outcome, "{cause}");
+                let text = err.to_string();
+                assert!(text.starts_with(&format!("{label}: {cause}")), "{text}");
+                assert_eq!(
+                    text.contains(UNKNOWN_NOTE),
+                    outcome == WriteOutcome::Unknown,
+                    "{text}"
+                );
+                assert_eq!(t.requests().len(), 2, "sent once");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_token_request_before_a_write_sends_no_write() {
+        for (write, _) in writes() {
+            let t = FakeTransport::default();
+            t.respond(401, "invalid_client");
+            let err = write(&mut client(&t, 200)).unwrap_err();
+            assert!(matches!(err, ClientError::Auth(_)), "{err:?}");
+            assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+            assert!(!err.to_string().contains(UNKNOWN_NOTE));
+            assert_eq!(t.requests().len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_answer_to_an_accepted_write_says_the_change_is_in_place() {
+        let col = collection_named("addresses");
+        for body in ["", "<html>", "[]", "null", "\"ok\""] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(201, body)
+                .respond(200, body);
+            let mut c = client(&t, 200);
+            for err in [
+                c.create(col, "Shared", &address()).unwrap_err(),
+                c.update(col, ID, "Shared", &address()).unwrap_err(),
+            ] {
+                assert!(matches!(err, ClientError::InvalidJson { .. }), "{err:?}");
+                assert_eq!(err.write_outcome(), WriteOutcome::Applied);
+                let text = err.to_string();
+                assert!(text.contains("do not send it again"), "{text}");
+                assert!(!text.contains(UNKNOWN_NOTE), "{text}");
+            }
+            assert_eq!(t.requests().len(), 3);
+        }
+    }
+
+    #[test]
+    fn read_errors_carry_no_note_about_a_change() {
+        let failures: [fn(&FakeTransport); 4] = [
+            |t| {
+                t.respond(500, "boom");
+            },
+            |t| {
+                t.fail("reset");
+            },
+            |t| {
+                t.respond(200, "<html>");
+            },
+            |t| {
+                t.respond(404, "none");
+            },
+        ];
+        for queue in failures {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            queue(&t);
+            let err = client(&t, 2).list_all(PATH, "Shared", &[]).unwrap_err();
+            assert_eq!(err.write_outcome(), WriteOutcome::NotApplied, "{err:?}");
+            let text = err.to_string();
+            assert!(
+                text.starts_with("GET /config/objects/v1/addresses: "),
+                "{text}"
+            );
+            assert!(!text.contains("change"), "{text}");
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingEnv {
+        sleeps: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl crate::retry::RetryEnv for CountingEnv {
+        fn sleep(&self, _: std::time::Duration) {
+            self.sleeps.set(self.sleeps.get() + 1);
+        }
+
+        fn unix_now(&self) -> u64 {
+            0
+        }
+
+        fn notice(&self, _: &str) {}
+    }
+
+    /// A client wired like production: the retry layer around the transport.
+    fn retrying_client(t: &FakeTransport, env: &CountingEnv) -> ScmClient {
+        let retry = RetryTransport::with(
+            t.clone(),
+            crate::retry::RetryPolicy::default(),
+            Box::new(env.clone()),
+        );
+        ScmClient::new(Box::new(retry), authenticator(&FakeClock::new()))
+    }
+
+    #[test]
+    fn the_retry_layer_repeats_reads_but_never_a_write() {
+        for (write, label) in writes() {
+            let t = FakeTransport::default();
+            let env = CountingEnv::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond_with_headers(503, &[("Retry-After", "1")], b"busy");
+            let err = write(&mut retrying_client(&t, &env)).unwrap_err();
+            assert!(
+                matches!(err, ClientError::Status { status: 503, .. }),
+                "{label}: {err:?}"
+            );
+            assert_eq!(t.requests().len(), 2, "{label}: the write went out once");
+            assert_eq!(env.sleeps.get(), 0);
+
+            let t = FakeTransport::default();
+            let env = CountingEnv::default();
+            t.respond(200, &token_body("tok-1", 900)).fail("reset");
+            let err = write(&mut retrying_client(&t, &env)).unwrap_err();
+            assert!(
+                matches!(err, ClientError::Network { .. }),
+                "{label}: {err:?}"
+            );
+            assert_eq!(t.requests().len(), 2, "{label}: the write went out once");
+            assert_eq!(env.sleeps.get(), 0);
+        }
+
+        let t = FakeTransport::default();
+        let env = CountingEnv::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(503, "busy")
+            .respond(200, &page(&["a"]));
+        let items = retrying_client(&t, &env)
+            .list_all(PATH, "Shared", &[])
+            .unwrap();
+        assert_eq!(names(&items), ["a"]);
+        assert_eq!(env.sleeps.get(), 1, "the GET was retried");
+    }
+
+    #[test]
+    fn list_folders_pages_without_a_folder_parameter() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, &api_fixture("folders.json"));
+        let folders = client(&t, 200).list_folders().unwrap();
+        assert_eq!(
+            names(&folders),
+            [
+                "All",
+                "example-firewalls",
+                "example-branch",
+                "example-cloud",
+                "000000000000001"
+            ]
+        );
+        let reqs = t.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1].method, Method::Get);
+        assert_eq!(
+            reqs[1].url,
+            format!("{API}/config/setup/v1/folders?limit=200&offset=0")
+        );
+        assert!(reqs[1].retry_safe);
+
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, &page_with_total(&["All", "a"], 3))
+            .respond(200, &page_with_total(&["b"], 3));
+        let folders = client(&t, 2).list_folders().unwrap();
+        assert_eq!(names(&folders), ["All", "a", "b"]);
+        assert_eq!(
+            t.requests()[2].url,
+            format!("{API}/config/setup/v1/folders?limit=2&offset=2")
+        );
+    }
+
+    #[test]
+    fn list_folders_fails_on_a_listing_that_does_not_add_up() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, &page_with_total(&["All"], 3))
+            .respond(200, &page_with_total(&[], 3));
+        let err = client(&t, 200).list_folders().unwrap_err();
+        assert!(matches!(err, ClientError::Pagination { .. }), "{err:?}");
+        assert!(err.to_string().contains(FOLDERS_PATH), "{err}");
     }
 }

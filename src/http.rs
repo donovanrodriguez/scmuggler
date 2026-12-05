@@ -3,6 +3,7 @@
 //! `tls::TlsTransport` (HTTP/1.1 from `http1.rs` over rustls), wrapped in
 //! `retry::RetryTransport`.
 
+use crate::json::Value;
 use crate::text::printable;
 use std::fmt;
 
@@ -10,6 +11,25 @@ use std::fmt;
 pub enum Method {
     Get,
     Post,
+    Put,
+    Delete,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+        }
+    }
+}
+
+impl fmt::Display for Method {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +39,8 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// Whether sending this request twice is harmless, so the retry layer may
-    /// repeat it. True for GET; a POST must opt in with `retry_safe()`.
+    /// repeat it. True for GET; a POST, PUT, or DELETE must opt in with
+    /// `retry_safe()`.
     pub retry_safe: bool,
 }
 
@@ -42,6 +63,20 @@ impl Request {
         }
     }
 
+    pub fn put(url: impl Into<String>) -> Self {
+        Self {
+            method: Method::Put,
+            ..Self::post(url)
+        }
+    }
+
+    pub fn delete(url: impl Into<String>) -> Self {
+        Self {
+            method: Method::Delete,
+            ..Self::post(url)
+        }
+    }
+
     pub fn retry_safe(mut self) -> Self {
         self.retry_safe = true;
         self
@@ -55,6 +90,11 @@ impl Request {
     pub fn form(mut self, fields: &[(&str, &str)]) -> Self {
         self.body = encode_pairs(fields).into_bytes();
         self.header("Content-Type", "application/x-www-form-urlencoded")
+    }
+
+    pub fn json(mut self, body: &Value) -> Self {
+        self.body = body.to_string().into_bytes();
+        self.header("Content-Type", "application/json")
     }
 
     #[cfg(test)]
@@ -334,6 +374,11 @@ mod tests {
     fn only_get_is_retry_safe_by_default() {
         assert!(Request::get("https://x").retry_safe);
         assert!(!Request::post("https://x").retry_safe);
+        assert!(!Request::put("https://x").retry_safe);
+        assert!(!Request::delete("https://x").retry_safe);
+        let body = crate::json::json!({"a": 1});
+        assert!(!Request::post("https://x").json(&body).retry_safe);
+        assert!(!Request::put("https://x").json(&body).retry_safe);
         assert!(!Request::post("https://x").form(&[("a", "b")]).retry_safe);
         assert!(Request::post("https://x").retry_safe().retry_safe);
     }
@@ -347,6 +392,30 @@ mod tests {
             req.header_value("content-type"),
             Some("application/x-www-form-urlencoded")
         );
+    }
+
+    #[test]
+    fn constructors_set_the_method_and_its_name() {
+        let cases = [
+            (Request::get("https://x"), Method::Get, "GET"),
+            (Request::post("https://x"), Method::Post, "POST"),
+            (Request::put("https://x"), Method::Put, "PUT"),
+            (Request::delete("https://x"), Method::Delete, "DELETE"),
+        ];
+        for (req, method, name) in cases {
+            assert_eq!(req.method, method);
+            assert_eq!(req.method.as_str(), name);
+            assert_eq!(req.method.to_string(), name);
+            assert!(req.body.is_empty() && req.headers.is_empty());
+        }
+    }
+
+    #[test]
+    fn json_sets_compact_body_and_content_type() {
+        let body = crate::json::json!({"name": "a", "folder": "Shared"});
+        let req = Request::post("https://x").json(&body);
+        assert_eq!(req.body, br#"{"folder":"Shared","name":"a"}"#);
+        assert_eq!(req.header_value("content-type"), Some("application/json"));
     }
 
     #[test]

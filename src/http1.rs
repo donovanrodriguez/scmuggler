@@ -137,10 +137,7 @@ fn is_field_value_byte(b: u8) -> bool {
 /// CR, LF, or other control character) or that the encoder owns. Messages
 /// name the header but never its value, which may be a credential.
 pub fn encode_request(req: &Request, url: &Url) -> Result<Vec<u8>, HttpError> {
-    let method = match req.method {
-        Method::Get => "GET",
-        Method::Post => "POST",
-    };
+    let method = req.method.as_str();
     let mut head = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\n\
          Accept-Encoding: identity\r\nConnection: close\r\n",
@@ -178,7 +175,7 @@ pub fn encode_request(req: &Request, url: &Url) -> Result<Vec<u8>, HttpError> {
         }
         head.push_str(&format!("{name}: {value}\r\n"));
     }
-    if req.method == Method::Post || !req.body.is_empty() {
+    if matches!(req.method, Method::Post | Method::Put) || !req.body.is_empty() {
         head.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
     }
     head.push_str("\r\n");
@@ -671,6 +668,34 @@ mod tests {
         let empty = Request::post("https://h/");
         let text = String::from_utf8(encode_request(&empty, &url(&empty.url)).unwrap()).unwrap();
         assert!(text.ends_with("Content-Length: 0\r\n\r\n"));
+    }
+
+    #[test]
+    fn put_and_delete_requests_use_their_method_names() {
+        let body = crate::json::json!({"name": "a"});
+        let put = Request::put("https://h/config/objects/v1/addresses/1").json(&body);
+        let text = String::from_utf8(encode_request(&put, &url(&put.url)).unwrap()).unwrap();
+        assert!(text.starts_with("PUT /config/objects/v1/addresses/1 HTTP/1.1\r\n"));
+        assert!(text.ends_with(
+            "Content-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"name\":\"a\"}"
+        ));
+
+        let empty = Request::put("https://h/x");
+        let text = String::from_utf8(encode_request(&empty, &url(&empty.url)).unwrap()).unwrap();
+        assert!(text.ends_with("Content-Length: 0\r\n\r\n"));
+
+        let delete = Request::delete("https://h/config/objects/v1/addresses/1");
+        let text = String::from_utf8(encode_request(&delete, &url(&delete.url)).unwrap()).unwrap();
+        assert!(text.starts_with("DELETE /config/objects/v1/addresses/1 HTTP/1.1\r\n"));
+        assert!(!text.contains("Content-Length"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn a_colon_in_the_path_is_sent_as_it_is() {
+        let req = Request::post("https://h/config/security/v1/security-rules/1:move");
+        let text = String::from_utf8(encode_request(&req, &url(&req.url)).unwrap()).unwrap();
+        assert!(text.starts_with("POST /config/security/v1/security-rules/1:move HTTP/1.1\r\n"));
     }
 
     #[test]

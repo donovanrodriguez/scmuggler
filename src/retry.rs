@@ -1,11 +1,12 @@
 //! Retry with exponential backoff around any `Transport`.
 //!
 //! Only a request marked `retry_safe` is repeated: every GET, and the token
-//! POST, which opts in. It is repeated after HTTP 429, 500, 502, 503, or 504
+//! POST, which opts in. The SCM write requests (POST, PUT, DELETE) are not
+//! marked, so they are sent once. A marked request is repeated after HTTP 429, 500, 502, 503, or 504
 //! and after a transient network error (`HttpError::is_transient`). A TLS
 //! failure, a malformed response, and a redirect are returned at once.
 
-use crate::http::{HttpError, Method, Request, Response, Transport};
+use crate::http::{HttpError, Request, Response, Transport};
 use crate::text::printable;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -100,12 +101,8 @@ fn is_retryable_status(status: u16) -> bool {
 
 /// The URL without its query, escaped for the terminal.
 fn describe(req: &Request) -> String {
-    let method = match req.method {
-        Method::Get => "GET",
-        Method::Post => "POST",
-    };
     let url = req.url.split('?').next().unwrap_or_default();
-    format!("{method} {}", printable(url))
+    format!("{} {}", req.method, printable(url))
 }
 
 impl<T: Transport> Transport for RetryTransport<T> {
@@ -372,6 +369,53 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(t.requests().len(), 5);
         assert_eq!(env.sleeps.borrow().len(), 2);
+    }
+
+    #[test]
+    fn write_requests_are_sent_once_whatever_the_failure() {
+        let body = crate::json::json!({"name": "a"});
+        let writes = [
+            Request::post("https://h/addresses").json(&body),
+            Request::put("https://h/addresses/1").json(&body),
+            Request::delete("https://h/addresses/1"),
+            Request::post("https://h/security-rules/1:move").json(&body),
+        ];
+        for req in writes {
+            for status in [429, 500, 502, 503, 504] {
+                let (t, env, retry) = setup();
+                t.respond_with_headers(status, &[("Retry-After", "1")], b"busy");
+                assert_eq!(retry.send(&req).unwrap().status, status);
+                assert_eq!(t.requests().len(), 1, "{} {status}", req.method);
+                assert!(env.sleeps.borrow().is_empty());
+                assert!(env.notices.borrow().is_empty());
+            }
+            let (t, env, retry) = setup();
+            t.fail_with(HttpError::closed_early());
+            assert!(retry.send(&req).unwrap_err().is_transient());
+            assert_eq!(t.requests().len(), 1, "{}", req.method);
+            assert!(env.sleeps.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_retry_notice_names_put_and_delete() {
+        for (req, name) in [
+            (Request::put("https://h/x?folder=a").retry_safe(), "PUT"),
+            (
+                Request::delete("https://h/x?folder=a").retry_safe(),
+                "DELETE",
+            ),
+        ] {
+            let (t, env, retry) = setup();
+            t.respond(503, "busy").respond(200, "ok");
+            assert_eq!(retry.send(&req).unwrap().status, 200);
+            let notices = env.notices.borrow();
+            assert!(
+                notices[0].contains(&format!("{name} https://h/x")),
+                "{notices:?}"
+            );
+            assert!(!notices[0].contains("folder"), "{notices:?}");
+        }
     }
 
     #[test]
