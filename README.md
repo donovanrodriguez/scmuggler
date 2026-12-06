@@ -22,6 +22,8 @@ scmuggler folders --tenant prod                                # list the folder
 scmuggler export --tenant prod --out ./snapshots/prod          # every folder
 scmuggler export --tenant prod --out ./snapshots/prod --folder Shared --folder "Mobile Users"
 scmuggler diff ./snapshots/prod ./snapshots/lab
+scmuggler diff ./snapshots/prod tenant:prod                    # snapshot against the live tenant
+scmuggler diff tenant:prod tenant:lab                          # two live tenants
 scmuggler import --tenant lab --from ./snapshots/prod          # dry-run plan
 scmuggler import --tenant lab --from ./snapshots/prod --apply  # actually do it
 ```
@@ -120,6 +122,33 @@ the folder for single collections, and `skipped_folders` for a folder with
 nothing to export. A folder you name with `--folder` that has nothing to
 export is an error. Any other failure stops the export and leaves the previous
 snapshot as it was.
+
+Each side of `diff` is a snapshot directory or `tenant:<name>`, a tenant from
+the config file. A tenant side is read from the API with the same requests and
+the same canonical form as an export, and it is held in memory, so no file is
+written. Without `--folder` it reads every folder of the tenant. The one
+exception is a snapshot on the other side that was exported with `--folder`:
+then only the folders that snapshot holds are read, and a note on stderr says
+so. A tenant that lists no folder at all fails the diff. The config
+file is read only when a side names a tenant, so two snapshot directories can
+be compared on a machine that has no config. A directory whose name starts
+with `tenant:` can be given as `./tenant:x`.
+
+The exit status of `diff` is 0 when there are no differences, 1 when there are
+differences or when something could not be compared (a line that starts with
+`?`), and 2 when `diff` fails. Nothing is printed on stdout when it fails.
+When the reader of a pipe stops early (`scmuggler diff a b | head -1`), the
+exit status is still 0 or 1.
+
+An object without a `name` is matched by its whole content. A changed one is
+therefore shown as a delete and an add, each followed by the object's content,
+and `diff` prints a warning on stderr that says how many such objects a
+collection holds.
+
+A snapshot's manifest lists the collections it holds (`collections`). When a
+listed collection has no file, `diff` fails and says the snapshot is
+incomplete. A snapshot from an older version has no such list, so a missing
+file there gives a `?` line and is not compared.
 
 `diff` does not compare data that one of the snapshots does not have. A
 collection marked `unavailable`, a folder under `skipped_folders`, and a

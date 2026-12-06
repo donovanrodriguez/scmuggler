@@ -44,7 +44,7 @@ impl Config {
     pub fn tenant(&self, name: &str) -> Result<&Tenant> {
         self.tenants
             .get(name)
-            .with_context(|| format!("tenant '{name}' not found in config"))
+            .with_context(|| format!("tenant '{}' not found in config", text::printable(name)))
     }
 
     /// Reads the `[tenants.<name>]` tables. Keys this version does not know
@@ -351,5 +351,15 @@ mod tests {
         assert_eq!(config_dir(None, None), None);
         assert_eq!(config_dir(os(""), os("")), None);
         assert_eq!(config_dir(None, os("relative")), None);
+    }
+
+    #[test]
+    fn an_unknown_tenant_name_is_escaped_in_the_error() {
+        let config = Config {
+            tenants: BTreeMap::new(),
+        };
+        let e = config.tenant("a\u{1b}[31mRED\rX").unwrap_err().to_string();
+        assert_eq!(e, r"tenant 'a\u{1b}[31mRED\u{d}X' not found in config");
+        assert!(!e.chars().any(text::is_unsafe_for_terminal), "{e}");
     }
 }

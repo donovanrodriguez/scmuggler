@@ -33,6 +33,7 @@
 use crate::client::Collection;
 use crate::error::{bail, Context, Result};
 use crate::json::{self, Value};
+use crate::text;
 use crate::yaml;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -144,6 +145,13 @@ pub struct Manifest {
     /// sorted every collection by name, so its files say nothing about
     /// rule order and `diff` does not compare it.
     pub ordered_collections: Vec<String>,
+    /// Every collection the export asked for in each folder. A listed
+    /// collection has a file in every folder that does not name it under
+    /// `unavailable`, so a missing file means a damaged snapshot. Empty in
+    /// a snapshot written before item 11; there a missing file can also
+    /// mean the export did not know the collection, so `diff` does not
+    /// compare it.
+    pub collections: Vec<String>,
     /// True when `folders` was read in the form used before item 8, a list
     /// of bare strings. Such an export covered only the folders it lists,
     /// so, as with `filter`, a folder it lacks was not exported. Never
@@ -170,6 +178,9 @@ impl Manifest {
                 "ordered_collections".into(),
                 strings(&self.ordered_collections),
             );
+        }
+        if !self.collections.is_empty() {
+            m.insert("collections".into(), strings(&self.collections));
         }
         Value::Object(m)
     }
@@ -216,9 +227,21 @@ impl Manifest {
                     string_list(list).context("\"ordered_collections\" is not a list of strings")?
                 }
             },
+            collections: match v.get("collections") {
+                None => Vec::new(),
+                Some(list) => {
+                    string_list(list).context("\"collections\" is not a list of strings")?
+                }
+            },
         };
         check_folders(&m.folders)?;
         Ok(m)
+    }
+
+    /// False only when the manifest lists its collections and `collection`
+    /// is not one of them.
+    pub fn may_hold(&self, collection: &str) -> bool {
+        self.collections.is_empty() || self.collections.iter().any(|c| c == collection)
     }
 
     /// True when the file of `collection` is in the server's order.
@@ -436,6 +459,12 @@ pub const MANIFEST: &str = "manifest.yaml";
 /// Manifest file name of snapshots written before item 5.
 pub const OLD_MANIFEST: &str = "manifest.json";
 
+/// A path as error messages print it, with control and bidi characters
+/// escaped.
+fn shown(path: impl AsRef<Path>) -> String {
+    text::printable(&path.as_ref().display().to_string())
+}
+
 fn collection_path(dir: &Path, name: &str) -> std::path::PathBuf {
     dir.join(format!("{name}.yaml"))
 }
@@ -444,13 +473,13 @@ pub fn write_collection(dir: &Path, name: &str, items: &[Value]) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = collection_path(dir, name);
     let out = yaml::emit(&Value::Array(items.to_vec()));
-    std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))
+    std::fs::write(&path, out).with_context(|| format!("write {}", shown(&path)))
 }
 
 #[cfg(test)]
 pub fn read_collection(dir: &Path, name: &str) -> Result<Vec<Value>> {
     let path = collection_path(dir, name);
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", shown(&path)))?;
     parse_collection(&path, &raw)
 }
 
@@ -468,30 +497,29 @@ pub fn read_collection_if_present(dir: &Path, name: &str) -> Result<Option<Vec<V
                 bail!(
                     "read {}: not found, but {} is there, so this folder holds JSON files \
                      from an older scmuggler; snapshots are YAML now, so export it again",
-                    path.display(),
-                    old.display()
+                    shown(&path),
+                    shown(&old)
                 );
             }
             return Ok(None);
         }
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        Err(e) => return Err(e).with_context(|| format!("read {}", shown(&path))),
     };
     parse_collection(&path, &raw).map(Some)
 }
 
 fn parse_collection(path: &Path, raw: &str) -> Result<Vec<Value>> {
-    let Value::Array(items) =
-        yaml::parse(raw).with_context(|| format!("parse {}", path.display()))?
+    let Value::Array(items) = yaml::parse(raw).with_context(|| format!("parse {}", shown(path)))?
     else {
         bail!(
             "parse {}: expected a YAML sequence of mappings",
-            path.display()
+            shown(path)
         );
     };
     if let Some(i) = items.iter().position(|v| v.as_object().is_none()) {
         bail!(
             "parse {}: expected a YAML sequence of mappings, but item {i} is not a mapping",
-            path.display()
+            shown(path)
         );
     }
     Ok(items)
@@ -511,12 +539,12 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
             bail!(
                 "read {}: not found, but {OLD_MANIFEST} is there, so this is a JSON snapshot \
                  from an older scmuggler; snapshots are YAML now, so export it again",
-                path.display()
+                shown(&path)
             );
         }
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        Err(e) => return Err(e).with_context(|| format!("read {}", shown(&path))),
     };
-    let parse_context = || format!("parse {}", path.display());
+    let parse_context = || format!("parse {}", shown(&path));
     let v = yaml::parse(&raw).with_context(parse_context)?;
     Manifest::from_value(&v).with_context(parse_context)
 }
@@ -526,8 +554,8 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
 /// `export` can tell an old snapshot from an unrelated directory.
 pub fn read_old_manifest(dir: &Path) -> Result<Manifest> {
     let path = dir.join(OLD_MANIFEST);
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let parse_context = || format!("parse {}", path.display());
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", shown(&path)))?;
+    let parse_context = || format!("parse {}", shown(&path));
     let v = json::parse(&raw).with_context(parse_context)?;
     Manifest::from_value(&v).with_context(parse_context)
 }
@@ -555,10 +583,8 @@ mod tests {
         sets: &["source", "profile.members", "entries.tag"],
     };
 
-    fn scratch_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("scmuggler-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    fn scratch_dir(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new(name)
     }
 
     #[test]
@@ -958,6 +984,7 @@ mod tests {
             skipped_folders: Vec::new(),
             filter: Vec::new(),
             ordered_collections: vec!["security-rules".into(), "security-rules-post".into()],
+            collections: Vec::new(),
             before_discovery: false,
         };
         write_manifest(&dir, &m).unwrap();
@@ -1118,6 +1145,7 @@ mod tests {
             skipped_folders: vec!["Colo Connect".into()],
             filter: vec!["Shared".into(), "a/b".into()],
             ordered_collections: Vec::new(),
+            collections: vec!["addresses".into(), "tags".into()],
             before_discovery: false,
         };
         let dir = scratch_dir("manifest");
@@ -1125,7 +1153,8 @@ mod tests {
         assert_eq!(read_manifest(&dir).unwrap(), m);
         assert_eq!(
             std::fs::read_to_string(dir.join("manifest.yaml")).unwrap(),
-            "exported_at: \"2026-12-04T10:20:30Z\"\nfilter:\n  - Shared\n  - a/b\n\
+            "collections:\n  - addresses\n  - tags\n\
+             exported_at: \"2026-12-04T10:20:30Z\"\nfilter:\n  - Shared\n  - a/b\n\
              folders:\n  - dir: Shared\n    listed_as: Prisma Access\n    name: Shared\n  \
              - dir: a%2Fb\n    name: a/b\n    unavailable:\n      - security-rules\n      \
              - security-rules-post\nskipped_folders:\n  - Colo Connect\n\
@@ -1462,6 +1491,7 @@ mod tests {
             skipped_folders: Vec::new(),
             filter: Vec::new(),
             ordered_collections: Vec::new(),
+            collections: Vec::new(),
             before_discovery: false,
         }
     }

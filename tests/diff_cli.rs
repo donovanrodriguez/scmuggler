@@ -7,19 +7,18 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// The CLI loads config.toml before dispatching, so point it at an empty one.
-/// Written once per test binary: tests run in parallel, and rewriting the file
-/// for each one lets a child process read it half-written.
-fn empty_config_home() -> PathBuf {
-    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    HOME.get_or_init(|| {
-        let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("xdg-config");
-        let dir = home.join("scmuggler");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.toml"), "[tenants]\n").unwrap();
-        home
-    })
-    .clone()
+/// A config home with no scmuggler directory in it. A diff of two snapshot
+/// directories must not read a config file, so every test here runs without
+/// one, and `HOME` points at the same empty place.
+fn no_config_home() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("diff-cli-no-config")
+}
+
+fn scmuggler() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scmuggler"));
+    cmd.env("XDG_CONFIG_HOME", no_config_home())
+        .env("HOME", no_config_home());
+    cmd
 }
 
 /// Writes a scratch snapshot with one `Shared` folder under the target tmpdir.
@@ -51,26 +50,40 @@ fn manifest(tsg_id: &str, folder: &str) -> String {
     )
 }
 
+/// Exit status 2: `diff` failed.
+fn errored(out: &std::process::Output) -> bool {
+    out.status.code() == Some(2)
+}
+
+/// `diff` ran to the end: exit status 0 with `no differences` as the last
+/// line, or 1 with any other last line.
+fn finished(out: &std::process::Output) -> bool {
+    let clean = String::from_utf8_lossy(&out.stdout).ends_with("\nno differences\n");
+    match out.status.code() {
+        Some(0) => clean,
+        Some(1) => !clean,
+        _ => false,
+    }
+}
+
 fn run_diff(a: &Path, b: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+    scmuggler()
         .args(["diff"])
         .arg(a)
         .arg(b)
-        .env("XDG_CONFIG_HOME", empty_config_home())
         .output()
         .expect("run scmuggler")
 }
 
 fn diff(a: &str, b: &str) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+    let out = scmuggler()
         .args(["diff"])
         .arg(fixture(a))
         .arg(fixture(b))
-        .env("XDG_CONFIG_HOME", empty_config_home())
         .output()
         .expect("run scmuggler");
     assert!(
-        out.status.success(),
+        finished(&out),
         "diff failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -130,28 +143,26 @@ fn deleting_inherited_same_name_object_is_reported() {
 
 #[test]
 fn duplicate_object_keys_fail_instead_of_hiding_one() {
-    let out = Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+    let out = scmuggler()
         .args(["diff"])
         .arg(fixture("snap_dup_key"))
         .arg(fixture("snap_dup_key"))
-        .env("XDG_CONFIG_HOME", empty_config_home())
         .output()
         .expect("run scmuggler");
-    assert!(!out.status.success());
+    assert!(errored(&out));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("duplicate"), "{err}");
 }
 
 fn diff_failure(a: &str, b: &str) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+    let out = scmuggler()
         .args(["diff"])
         .arg(fixture(a))
         .arg(fixture(b))
-        .env("XDG_CONFIG_HOME", empty_config_home())
         .output()
         .expect("run scmuggler");
     assert!(
-        !out.status.success(),
+        errored(&out),
         "diff should fail: {}",
         String::from_utf8_lossy(&out.stdout)
     );
@@ -183,7 +194,7 @@ fn manifest_folder_without_a_directory_fails_instead_of_listing_deletes() {
         let out = run_diff(a, b);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{stdout}");
+        assert!(errored(&out), "{stdout}");
         assert!(!stdout.contains("D Shared/"), "{stdout}");
         assert!(!stdout.contains("A Shared/"), "{stdout}");
         assert!(stderr.contains("nodir-truncated"), "{stderr}");
@@ -194,21 +205,96 @@ fn manifest_folder_without_a_directory_fails_instead_of_listing_deletes() {
     std::fs::remove_dir_all(truncated).unwrap();
 }
 
+/// A manifest from before item 11 does not list its collections, so a file
+/// that is not there may never have been written or may be lost. Neither
+/// means the collection is empty, so the other side's objects are not
+/// reported as added.
 #[test]
-fn missing_collection_file_in_an_existing_folder_reads_as_empty() {
+fn a_missing_collection_file_is_not_compared_when_the_manifest_lists_no_collections() {
     let old = scratch_snapshot("nofile-old", Some("[]\n"));
     std::fs::remove_file(old.join("Shared/tags.yaml")).unwrap();
     let new = scratch_snapshot("nofile-new", Some("- name: prod\n"));
-    let out = run_diff(&old, &new);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("A Shared/tags/prod"), "{stdout}");
+    for (a, b) in [(&old, &new), (&new, &old)] {
+        let out = run_diff(a, b);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            changes(&out),
+            [
+                format!(
+                    "? Shared/tags: no file in {} (its manifest is from before collections \
+                     were listed, so the file was never written or is lost), not compared",
+                    old.display()
+                ),
+                "no differences in what was compared; 1 marked `?` not compared".to_string()
+            ]
+        );
+    }
+    let neither = run_diff(&old, &old);
+    assert_eq!(neither.status.code(), Some(0));
+    assert_eq!(changes(&neither), ["no differences"]);
     std::fs::remove_dir_all(old).unwrap();
     std::fs::remove_dir_all(new).unwrap();
+}
+
+/// Adds the `collections` list an export writes since item 11.
+fn list_collections(snapshot: &Path, names: &[&str]) {
+    let path = snapshot.join("manifest.yaml");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("collections:\n");
+    for name in names {
+        text.push_str(&format!("  - {name}\n"));
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+/// When the manifest lists a collection, its file must be there. A missing
+/// one means the snapshot is damaged, and reading it as empty would report
+/// every object of the other side as added or deleted.
+#[test]
+fn a_missing_file_of_a_collection_the_manifest_lists_fails() {
+    let damaged = scratch_snapshot("listed-nofile", Some("[]\n"));
+    list_collections(&damaged, &["tags"]);
+    std::fs::remove_file(damaged.join("Shared/tags.yaml")).unwrap();
+    let whole = scratch_snapshot("listed-whole", Some("- name: prod\n"));
+    for (a, b) in [(&damaged, &whole), (&whole, &damaged)] {
+        let out = run_diff(a, b);
+        assert!(errored(&out));
+        assert!(out.stdout.is_empty(), "nothing is printed before a failure");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("listed-nofile"), "{stderr}");
+        assert!(stderr.contains("lists the collection tags"), "{stderr}");
+        assert!(stderr.contains("folder Shared has no file"), "{stderr}");
+    }
+    std::fs::remove_dir_all(damaged).unwrap();
+    std::fs::remove_dir_all(whole).unwrap();
+}
+
+/// A collection the manifest's own list leaves out was not exported. That
+/// is the one case where a missing file is expected, and it is still not
+/// read as empty.
+#[test]
+fn a_collection_the_manifest_does_not_list_is_not_compared() {
+    let narrow = scratch_snapshot("unlisted-narrow", None);
+    std::fs::create_dir_all(narrow.join("Shared")).unwrap();
+    std::fs::write(narrow.join("Shared/addresses.yaml"), "[]\n").unwrap();
+    list_collections(&narrow, &["addresses"]);
+    let full = scratch_snapshot("unlisted-full", Some("- name: prod\n"));
+    std::fs::write(full.join("Shared/addresses.yaml"), "- name: a\n").unwrap();
+    let out = run_diff(&narrow, &full);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        changes(&out),
+        [
+            "A Shared/addresses/a".to_string(),
+            format!(
+                "? Shared/tags: not exported to {} (its manifest does not list this \
+                 collection), not compared",
+                narrow.display()
+            ),
+        ]
+    );
+    std::fs::remove_dir_all(narrow).unwrap();
+    std::fs::remove_dir_all(full).unwrap();
 }
 
 #[test]
@@ -217,7 +303,7 @@ fn collection_item_that_is_not_an_object_fails() {
     let bad = scratch_snapshot("scalar-bad", Some("- oops\n"));
     let out = run_diff(&good, &bad);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success());
+    assert!(errored(&out));
     assert!(stderr.contains("tags.yaml"), "{stderr}");
     assert!(stderr.contains("item 0"), "{stderr}");
     std::fs::remove_dir_all(good).unwrap();
@@ -238,7 +324,7 @@ fn numbers_spelled_differently_are_reported_as_modified() {
     );
     let out = run_diff(&a, &b);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success());
+    assert!(finished(&out));
     assert!(stdout.contains("M Shared/tags/t"), "{stdout}");
     assert!(
         stdout.contains("  -count: 100\n  +count: 1e2\n"),
@@ -264,7 +350,7 @@ fn control_characters_in_labels_are_escaped() {
         ),
     );
     let out = run_diff(&a, &b);
-    assert!(out.status.success());
+    assert!(finished(&out));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.contains(
@@ -286,7 +372,7 @@ fn control_characters_in_labels_are_escaped() {
         Some("- name: \"d\\u001b[2K\"\n  v: 1\n- name: \"d\\u001b[2K\"\n  v: 2\n"),
     );
     let out = run_diff(&a, &dup);
-    assert!(!out.status.success());
+    assert!(errored(&out));
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains(r"d\u{1b}[2K"), "{stderr:?}");
     assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
@@ -322,7 +408,7 @@ fn control_characters_in_a_modified_object_body_are_escaped() {
         ),
     );
     let out = run_diff(&a, &b);
-    assert!(out.status.success());
+    assert!(finished(&out));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("M Shared/tags/t"), "{stdout:?}");
     assert!(
@@ -345,7 +431,7 @@ fn bidi_and_line_separator_characters_in_labels_are_escaped() {
         Some("- name: \"a\\u2028D Shared/tags/fake\\u202e\\u2066\\u200f\"\n"),
     );
     let out = run_diff(&a, &b);
-    assert!(out.status.success());
+    assert!(finished(&out));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.contains(r"A Shared/tags/a\u{2028}D Shared/tags/fake\u{202e}\u{2066}\u{200f}"),
@@ -368,7 +454,7 @@ fn control_characters_in_the_tsg_id_header_are_escaped() {
     .unwrap();
     for (x, y, sign) in [(&a, &b, "+++"), (&b, &a, "---")] {
         let out = run_diff(x, y);
-        assert!(out.status.success());
+        assert!(finished(&out));
         let stdout = String::from_utf8(out.stdout).unwrap();
         let header = stdout
             .lines()
@@ -387,14 +473,69 @@ fn object_named_question_mark_does_not_collide_with_a_nameless_one() {
     let a = scratch_snapshot("qmark-a", Some("- name: \"?\"\n  v: 1\n- v: 2\n"));
     let b = scratch_snapshot("qmark-b", Some("- name: \"?\"\n  v: 1\n- v: 3\n"));
     let out = run_diff(&a, &b);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(finished(&out), "{}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("M Shared/tags/(no name)"), "{stdout}");
+    assert!(stdout.contains("Shared/tags/(no name)"), "{stdout}");
     assert!(!stdout.contains("Shared/tags/?"), "{stdout}");
+    for dir in [a, b] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Objects without a name are matched by their whole content, so several of
+/// them in one file do not collide, the order of the file does not matter,
+/// and identical copies are counted. A changed one is a delete and an add,
+/// each printed with its content, and stderr says how they were matched.
+#[test]
+fn objects_without_a_name_are_matched_by_content() {
+    let a = scratch_snapshot(
+        "nameless-a",
+        Some("- v: 1\n- v: 2\n- v: 2\n- name: named\n- v: 4\n"),
+    );
+    let b = scratch_snapshot(
+        "nameless-b",
+        Some("- v: 4\n- name: named\n- v: 2\n- v: 3\n- v: 1\n"),
+    );
+    let out = run_diff(&a, &b);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        changes(&out),
+        [
+            "A Shared/tags/(no name)",
+            "  +v: 3",
+            "D Shared/tags/(no name)",
+            "  -v: 2"
+        ]
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for side in [&a, &b] {
+        let warning = format!(
+            "warning: {}: Shared/tags holds 4 object(s) without a name",
+            side.display()
+        );
+        assert!(stderr.contains(&warning), "{stderr}");
+    }
+
+    let same = run_diff(&a, &a);
+    assert_eq!(same.status.code(), Some(0));
+    assert_eq!(changes(&same), ["no differences"]);
+    for dir in [a, b] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// The content of a nameless object is escaped like every other line.
+#[test]
+fn the_content_of_a_nameless_object_is_escaped() {
+    let a = scratch_snapshot("nameless-esc-a", Some("[]\n"));
+    let b = scratch_snapshot("nameless-esc-b", Some("- v: \"a\\u001b[2Jb\"\n"));
+    let out = run_diff(&a, &b);
+    let stdout = String::from_utf8(out.stdout.clone()).unwrap();
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert_eq!(
+        changes(&out),
+        ["A Shared/tags/(no name)", "  +v: \"a\\u001b[2Jb\""]
+    );
     for dir in [a, b] {
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -414,7 +555,7 @@ fn manifest_error_names_the_snapshot_that_failed() {
         (&broken, &good, "man-broken"),
     ] {
         let out = run_diff(a, b);
-        assert!(!out.status.success());
+        assert!(errored(&out));
         let stderr = String::from_utf8_lossy(&out.stderr);
         let first = stderr.lines().next().unwrap_or_default();
         assert!(first.contains(bad), "{stderr}");
@@ -436,7 +577,7 @@ fn unreadable_collection_file_fails_instead_of_listing_deletes() {
         let out = run_diff(&whole, bad);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{stdout}");
+        assert!(errored(&out), "{stdout}");
         assert!(!stdout.contains("D Shared/"), "{stdout}");
         assert!(stderr.contains("tags.yaml"), "{stderr}");
     }
@@ -459,9 +600,9 @@ fn bidi_and_line_separator_characters_in_a_manifest_folder_name_never_reach_the_
         }
         for (x, y) in [(&a, &b), (&b, &a)] {
             let out = run_diff(x, y);
+            assert!(errored(&out));
             let stdout = String::from_utf8(out.stdout).unwrap();
             let stderr = String::from_utf8(out.stderr).unwrap();
-            assert!(!out.status.success(), "{stdout:?}");
             assert!(stderr.contains("manifest.yaml"), "{stderr:?}");
             assert!(stderr.contains("folders[0]"), "{stderr:?}");
             assert!(!stdout.chars().any(unsafe_for_terminal), "{stdout:?}");
@@ -478,7 +619,7 @@ fn modified_object_has_no_missing_newline_marker() {
     let a = scratch_snapshot("nonl-a", Some("- name: t\n  z: 1\n"));
     let b = scratch_snapshot("nonl-b", Some("- name: t\n  z: 2\n"));
     let out = run_diff(&a, &b);
-    assert!(out.status.success());
+    assert!(finished(&out));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("M Shared/tags/t\n"), "{stdout}");
     assert!(
@@ -497,7 +638,7 @@ fn object_defined_in_the_listed_folder_has_no_folder_qualifier() {
     let a = scratch_snapshot("own-folder-a", Some("[]\n"));
     let b = scratch_snapshot("own-folder-b", Some("- name: t\n  folder: Shared\n"));
     let out = run_diff(&a, &b);
-    assert!(out.status.success());
+    assert!(finished(&out));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.lines().any(|l| l == "A Shared/tags/t"), "{stdout}");
     assert!(!stdout.contains("(folder"), "{stdout}");
@@ -511,7 +652,7 @@ fn object_without_a_folder_field_pairs_with_the_copy_naming_the_listed_folder() 
     let a = scratch_snapshot("nofolder-a", Some("- name: t\n  folder: Shared\n"));
     let b = scratch_snapshot("nofolder-b", Some("- name: t\n"));
     let out = run_diff(&a, &b);
-    assert!(out.status.success());
+    assert!(finished(&out));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.lines().any(|l| l == "M Shared/tags/t"), "{stdout}");
     assert!(stdout.contains("  -folder: Shared\n"), "{stdout}");
@@ -529,7 +670,7 @@ fn object_with_and_without_the_listed_folder_in_one_file_is_a_duplicate() {
         Some("- name: t\n  folder: Shared\n- name: t\n"),
     );
     let out = run_diff(&a, &a);
-    assert!(!out.status.success());
+    assert!(errored(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("duplicate object Shared/tags/t "),
@@ -547,7 +688,7 @@ fn folder_with_json_collection_files_fails_instead_of_listing_deletes() {
     for (left, right) in [(&a, &half), (&half, &a)] {
         let out = run_diff(left, right);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{stderr}");
+        assert!(errored(&out), "{stderr}");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!stdout.contains("Shared/tags/"), "{stdout}");
         assert!(stderr.contains("tags.json"), "{stderr}");
@@ -591,22 +732,17 @@ fn listed(names: &[&str]) -> String {
 }
 
 fn diff_with(a: &Path, b: &Path, extra: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+    scmuggler()
         .args(["diff"])
         .arg(a)
         .arg(b)
         .args(extra)
-        .env("XDG_CONFIG_HOME", empty_config_home())
         .output()
         .expect("run scmuggler")
 }
 
 fn stdout_of(out: &std::process::Output) -> String {
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(finished(out), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout.clone()).unwrap()
 }
 
@@ -741,7 +877,7 @@ fn the_folder_filter_limits_the_diff_and_rejects_unknown_names() {
     );
 
     let out = diff_with(&a, &b, &["--folder", "shared"]);
-    assert!(!out.status.success());
+    assert!(errored(&out));
     assert!(out.stdout.is_empty(), "nothing printed before the error");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--folder `shared`"), "{stderr}");
@@ -763,7 +899,7 @@ fn a_mapped_folder_without_its_directory_fails_and_names_both() {
         &[],
     );
     let out = run_diff(&whole, &broken);
-    assert!(!out.status.success());
+    assert!(errored(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("lists folder a/b"), "{stderr}");
     assert!(stderr.contains("no directory a%2Fb"), "{stderr}");
@@ -876,14 +1012,14 @@ fn a_folder_both_exports_skipped_is_no_difference_and_cannot_be_named() {
     let b = multi_folder_snapshot("skipped-both-b", folders, &[("All", "- name: one\n")]);
     assert_eq!(changes(&run_diff(&a, &b)), ["no differences"]);
     let out = diff_with(&a, &b, &["--folder", "links"]);
-    assert!(!out.status.success());
+    assert!(errored(&out));
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("--folder `links` was skipped by the export"),
         "{stderr}"
     );
-    assert!(!stderr.contains("neither snapshot;"), "{stderr}");
+    assert!(!stderr.contains("on neither side;"), "{stderr}");
     std::fs::remove_dir_all(a).unwrap();
     std::fs::remove_dir_all(b).unwrap();
 }
@@ -942,7 +1078,7 @@ fn the_folder_filter_accepts_the_listed_name_a_manifest_records() {
         );
     }
     let out = diff_with(&b, &b, &["--folder", "Prisma Access"]);
-    assert!(!out.status.success());
+    assert!(errored(&out));
     std::fs::remove_dir_all(a).unwrap();
     std::fs::remove_dir_all(b).unwrap();
 }
@@ -1061,9 +1197,9 @@ fn a_moved_rule_is_reported_as_an_order_change() {
             "  @@ -3,4 +3,4 @@",
             "   r3",
             "   r4",
-            "  +r6",
-            "   r5",
-            "  -r6",
+            "  -r5",
+            "   r6",
+            "  +r5",
         ]
     );
     std::fs::remove_dir_all(a).unwrap();
@@ -1119,10 +1255,10 @@ fn an_order_change_is_reported_next_to_adds_changes_and_deletes() {
             "D Shared/security-rules/old [was position 2 of 3, after r1]",
             "O Shared/security-rules: order changed",
             "  @@ -1,3 +1,3 @@",
-            "  +r2",
-            "   r1",
+            "  -r1",
             "  -old",
-            "  -r2",
+            "   r2",
+            "  +r1",
             "  +new",
         ]
     );
@@ -1286,7 +1422,7 @@ fn an_order_change_between_rules_with_the_same_label_names_both() {
             "nameless",
             "- action: allow\n",
             "- name: (no name)\n",
-            "(no name) {\"name\":null}",
+            "(no name) {\"content\":{\"action\":\"allow\"},\"name\":null}",
             "(no name) {\"name\":\"(no name)\"}",
         ),
         (
@@ -1328,9 +1464,9 @@ fn an_order_change_between_rules_with_the_same_label_names_both() {
             [
                 "O Shared/security-rules: order changed".to_string(),
                 "  @@ -1,3 +1,3 @@".to_string(),
-                format!("  +{second_line}"),
-                format!("   {first_line}"),
-                format!("  -{second_line}"),
+                format!("  -{first_line}"),
+                format!("   {second_line}"),
+                format!("  +{first_line}"),
                 "   z".to_string(),
             ],
             "{tag}"
@@ -1346,24 +1482,34 @@ fn an_order_change_between_rules_with_the_same_label_names_both() {
 #[test]
 fn a_rule_named_like_another_rules_order_line_is_still_told_apart() {
     let nameless = "- action: allow\n";
-    let mimic = "- name: \"(no name) {\\\"name\\\":null}\"\n";
+    let nameless_line = r#"(no name) {"content":{"action":"allow"},"name":null}"#;
+    let mimic = format!("- name: {}\n", double_quoted(nameless_line));
     let tail = "- name: (no name)\n";
     let a = rules_snapshot("mimic-a", true, &format!("{nameless}{mimic}{tail}"));
     let b = rules_snapshot("mimic-b", true, &format!("{mimic}{nameless}{tail}"));
-    let mimic_line = r#"(no name) {"name":null} {"name":"(no name) {\"name\":null}"}"#;
+    let mimic_line = format!(
+        "{nameless_line} {{\"name\":{}}}",
+        double_quoted(nameless_line)
+    );
     assert_eq!(
         changes(&run_diff(&a, &b)),
         [
             "O Shared/security-rules: order changed".to_string(),
             "  @@ -1,3 +1,3 @@".to_string(),
-            format!("  +{mimic_line}"),
-            "   (no name) {\"name\":null}".to_string(),
-            format!("  -{mimic_line}"),
+            format!("  -{nameless_line}"),
+            format!("   {mimic_line}"),
+            format!("  +{nameless_line}"),
             "   (no name) {\"name\":\"(no name)\"}".to_string(),
         ]
     );
     std::fs::remove_dir_all(a).unwrap();
     std::fs::remove_dir_all(b).unwrap();
+}
+
+/// `text` as a double-quoted string, which reads the same in YAML and JSON
+/// for text whose only special characters are `"` and `\`.
+fn double_quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn write_post_rules(snapshot: &Path, dir: &str, text: &str) {
@@ -1414,4 +1560,186 @@ fn order_is_compared_only_for_the_collections_a_manifest_lists() {
         .any(|l| l.starts_with("O Shared/security-rules-post")));
     std::fs::remove_dir_all(a).unwrap();
     std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn the_exit_status_is_0_for_no_differences_1_for_differences_and_2_for_an_error() {
+    let same = scmuggler()
+        .args(["diff"])
+        .arg(fixture("snap_a"))
+        .arg(fixture("snap_a"))
+        .output()
+        .unwrap();
+    assert_eq!(same.status.code(), Some(0));
+    assert!(same.stderr.is_empty());
+
+    let different = scmuggler()
+        .args(["diff"])
+        .arg(fixture("snap_a"))
+        .arg(fixture("snap_b"))
+        .output()
+        .unwrap();
+    assert_eq!(different.status.code(), Some(1));
+    assert!(different.stderr.is_empty());
+
+    let failed = scmuggler()
+        .args(["diff"])
+        .arg(fixture("snap_a"))
+        .arg(fixture("no-such-snapshot"))
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(2));
+    assert!(failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).starts_with("Error: "));
+}
+
+fn diff_args(a: &str, b: &str, extra: &[&str]) -> std::process::Output {
+    scmuggler()
+        .args(extra)
+        .args(["diff", a, b])
+        .output()
+        .expect("run scmuggler")
+}
+
+/// The config file is read only for a tenant side, and only after every
+/// directory side was opened.
+#[test]
+fn a_tenant_side_needs_the_config_file_and_a_directory_side_is_checked_first() {
+    let snap = fixture("snap_a");
+    let snap = snap.to_str().unwrap();
+
+    let out = diff_args(snap, "tenant:lab", &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("config.toml"), "{stderr}");
+
+    let missing = fixture("no-such-snapshot");
+    let out = diff_args("tenant:lab", missing.to_str().unwrap(), &[]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no-such-snapshot"), "{stderr}");
+    assert!(!stderr.contains("config.toml"), "{stderr}");
+}
+
+#[test]
+fn a_tenant_side_with_no_name_or_an_unknown_name_fails_before_any_connection() {
+    let config = Path::new(env!("CARGO_TARGET_TMPDIR")).join("diff-cli-tenants.toml");
+    std::fs::write(
+        &config,
+        "[tenants.lab]\ntsg_id = \"1\"\nclient_id = \"a\"\nclient_secret_env = \"SCMUGGLER_TEST_UNSET\"\n",
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let snap = fixture("snap_a");
+    let snap = snap.to_str().unwrap();
+
+    let out = diff_args(snap, "tenant:", &["-c", config]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("needs a tenant name"), "{stderr}");
+
+    let out = diff_args("tenant:nope", snap, &["-c", config]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nope"), "{stderr}");
+
+    let out = scmuggler()
+        .args(["-c", config, "diff", "tenant:lab", "tenant:lab"])
+        .env_remove("SCMUGGLER_TEST_UNSET")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("SCMUGGLER_TEST_UNSET"), "{stderr}");
+}
+
+/// A directory whose name starts with `tenant:` can still be named with a
+/// path prefix.
+#[test]
+fn a_directory_named_like_a_tenant_side_is_read_through_a_path() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("diff-cli-colon");
+    let _ = std::fs::remove_dir_all(&dir);
+    let snap = dir.join("tenant:x");
+    std::fs::create_dir_all(snap.join("Shared")).unwrap();
+    std::fs::write(snap.join("manifest.yaml"), manifest("\"1\"", "Shared")).unwrap();
+    let out = scmuggler()
+        .current_dir(&dir)
+        .args(["diff", "./tenant:x", "./tenant:x"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The directory name comes from the command line, but it may be one the
+/// user was handed (an unpacked archive), so it is escaped like snapshot
+/// content.
+#[cfg(unix)]
+#[test]
+fn control_characters_in_a_snapshot_path_are_escaped() {
+    let plain = scratch_snapshot("path-plain", Some("- name: only-here\n"));
+    let odd = scratch_snapshot("path-\u{1b}[31mred\rX", Some("[]\n"));
+    let filtered = format!("{}filter:\n  - Shared\n", manifest("\"1\"", "Other"));
+    std::fs::write(odd.join("manifest.yaml"), filtered).unwrap();
+    std::fs::create_dir_all(odd.join("Other")).unwrap();
+    let out = run_diff(&odd, &plain);
+    assert!(finished(&out), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("--- "), "{stdout:?}");
+    assert!(
+        stdout.contains(r"path-\u{1b}[31mred\u{d}X (tsg 1)"),
+        "{stdout:?}"
+    );
+    assert!(
+        stdout.contains(r"? Shared: not exported to ") && stdout.contains(r"red\u{d}X (that"),
+        "{stdout:?}"
+    );
+    assert!(
+        !stdout.chars().any(|c| c.is_control() && c != '\n'),
+        "{stdout:?}"
+    );
+    for dir in [plain, odd] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// The same holds for errors: a folder directory the manifest lists but the
+/// snapshot lacks, and a manifest that cannot be read.
+#[cfg(unix)]
+#[test]
+fn control_characters_in_a_snapshot_path_are_escaped_in_errors() {
+    let plain = scratch_snapshot("path-err-plain", Some("[]\n"));
+    let odd = scratch_snapshot("path-err-\u{1b}[31mred\rX", Some("[]\n"));
+    std::fs::remove_dir_all(odd.join("Shared")).unwrap();
+    let mut errors = Vec::new();
+    for remove_manifest in [false, true] {
+        if remove_manifest {
+            std::fs::remove_file(odd.join("manifest.yaml")).unwrap();
+        }
+        let out = run_diff(&odd, &plain);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(r"path-err-\u{1b}[31mred\u{d}X"),
+            "{stderr:?}"
+        );
+        assert!(
+            !stderr.chars().any(|c| c.is_control() && c != '\n'),
+            "{stderr:?}"
+        );
+        errors.push(stderr);
+    }
+    assert!(errors[0].contains("lists folder Shared"), "{}", errors[0]);
+    assert!(errors[1].contains("manifest.yaml"), "{}", errors[1]);
+    for dir in [plain, odd] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

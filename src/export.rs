@@ -145,6 +145,77 @@ fn write_snapshot(
     only: &[String],
     previous: Option<&Manifest>,
 ) -> Result<IdMap> {
+    let pulled = pull(client, tsg_id, only, Purpose::Export { previous })?;
+    for (dir, collection, items) in &pulled.files {
+        snapshot::write_collection(&out.join(dir), collection, items)?;
+    }
+    if let Some(previous) = previous {
+        let written: Vec<String> = pulled
+            .manifest
+            .folders
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        let dropped = folders_left_out(previous, &written);
+        if !dropped.is_empty() {
+            eprintln!(
+                "warning: the previous snapshot also held {}; this export does not, so {} \
+                 removed from --out",
+                quoted(&dropped),
+                if dropped.len() == 1 {
+                    "its directory is"
+                } else {
+                    "their directories are"
+                }
+            );
+        }
+    }
+    snapshot::write_manifest(out, &pulled.manifest)?;
+    if let Some(w) = id_warning(pulled.ids.ambiguous()) {
+        eprintln!("{w}");
+    }
+    Ok(pulled.ids)
+}
+
+/// A tenant's config as an export writes it, held in memory.
+pub struct Pulled {
+    pub manifest: Manifest,
+    /// One entry per collection file: the folder's directory name, the
+    /// collection name, and the canonical items.
+    pub files: Vec<(String, &'static str, Vec<Value>)>,
+    pub ids: IdMap,
+}
+
+/// What a pull is for. The requests and the canonical form are the same;
+/// the two differ in how `--folder` names are treated.
+pub enum Purpose<'a> {
+    /// `only` must name folders the tenant lists and the API serves, and
+    /// must not narrow the snapshot in `previous`. The manifest records
+    /// `only` as its `filter`.
+    Export { previous: Option<&'a Manifest> },
+    /// For `diff tenant:<name>`. A name in `only` that the tenant does not
+    /// list is left out without an error, because the other side may hold
+    /// that folder and the diff should say so. A tenant that lists no
+    /// config folder at all is still an error, and so is one that refuses
+    /// every folder when `only` is empty. The manifest has no `filter`:
+    /// the folders `diff` asks about were all looked for, so one that is
+    /// missing is missing from the tenant.
+    Diff,
+}
+
+/// Lists the tenant's folders and every collection in `EXPORT_PATHS` for
+/// each selected one, canonicalized. Writes nothing to disk; progress and
+/// warnings go to stderr.
+pub fn pull(
+    client: &mut ScmClient,
+    tsg_id: &str,
+    only: &[String],
+    purpose: Purpose,
+) -> Result<Pulled> {
+    let (previous, lenient, verb, purpose_noun) = match purpose {
+        Purpose::Export { previous } => (previous, false, "exporting", "this snapshot"),
+        Purpose::Diff => (None, true, "reading", "this tenant side"),
+    };
     let listing = client.list_folders().context("list the tenant's folders")?;
     let found = folders::discover(&listing)?;
     for kind in &found.unknown_types {
@@ -153,12 +224,32 @@ fn write_snapshot(
             text::printable(kind)
         );
     }
-    let selected = folders::select(&found.folders, only)?;
-    if selected.is_empty() {
+    let selected = if lenient && !only.is_empty() {
+        let listed: Vec<String> = only
+            .iter()
+            .filter(|o| {
+                found
+                    .folders
+                    .iter()
+                    .any(|f| f.name == **o || f.listed_as.as_deref() == Some(o.as_str()))
+            })
+            .cloned()
+            .collect();
+        match listed.is_empty() {
+            true => Vec::new(),
+            false => folders::select(&found.folders, &listed)?,
+        }
+    } else {
+        folders::select(&found.folders, only)?
+    };
+    // An empty listing says nothing about the folders a diff asks for, so
+    // it is refused whatever the purpose.
+    if found.folders.is_empty() || (selected.is_empty() && !lenient) {
         bail!("the tenant's folder listing has no container or cloud folder to export");
     }
     let filter: Vec<String> = match only {
         [] => Vec::new(),
+        _ if lenient => Vec::new(),
         _ => selected.iter().map(|f| f.name.clone()).collect(),
     };
     if let Some(previous) = previous {
@@ -177,6 +268,7 @@ fn write_snapshot(
     let dirs = folders::dir_names(selected.iter().map(|f| f.name.as_str()))?;
 
     let mut entries = Vec::new();
+    let mut files = Vec::new();
     let mut skipped_folders = Vec::new();
     let mut ids = IdMap::default();
     for (folder, dir) in selected.iter().zip(dirs) {
@@ -185,7 +277,7 @@ fn write_snapshot(
         let mut unavailable = Vec::new();
         let mut rule_listings = None;
         for c in EXPORT_PATHS {
-            eprint!("exporting {shown}/{} ... ", c.name);
+            eprint!("{verb} {shown}/{} ... ", c.name);
             let listed = if rulebase(c).is_some() {
                 let listings = rule_listings.get_or_insert_with(|| list_rulebases(client, name));
                 match listings.iter().position(|(n, _)| *n == c.name) {
@@ -228,13 +320,13 @@ fn write_snapshot(
             if let Some(note) = position_note {
                 eprintln!("{note}");
             }
-            if let Some(w) = content_warning(c.name, &items) {
+            if let Some(w) = content_warning(c.name, &items, purpose_noun) {
                 eprintln!("{w}");
             }
-            snapshot::write_collection(&out.join(&dir), c.name, &items)?;
+            files.push((dir.clone(), c.name, items));
         }
         if unavailable.len() == EXPORT_PATHS.len() {
-            if !only.is_empty() {
+            if !only.is_empty() && !lenient {
                 bail!(
                     "folder `{shown}` was named with --folder, but the API lists no \
                      collection for it"
@@ -258,47 +350,31 @@ fn write_snapshot(
             unavailable,
         });
     }
-    if entries.is_empty() {
+    if entries.is_empty() && (!lenient || only.is_empty()) {
         bail!("the API lists no collection for any of the tenant's folders");
     }
-    if let Some(previous) = previous {
-        let written: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-        let dropped = folders_left_out(previous, &written);
-        if !dropped.is_empty() {
-            eprintln!(
-                "warning: the previous snapshot also held {}; this export does not, so {} \
-                 removed from --out",
-                quoted(&dropped),
-                if dropped.len() == 1 {
-                    "its directory is"
-                } else {
-                    "their directories are"
-                }
-            );
-        }
-    }
-
-    snapshot::write_manifest(
-        out,
-        &Manifest {
+    let names = |ordered_only: bool| -> Vec<String> {
+        EXPORT_PATHS
+            .iter()
+            .filter(|c| c.ordered || !ordered_only)
+            .map(|c| c.name.to_string())
+            .collect()
+    };
+    Ok(Pulled {
+        manifest: Manifest {
             tsg_id: tsg_id.to_string(),
             exported_at: rfc3339_utc(unix_now()),
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             folders: entries,
             skipped_folders,
             filter,
-            ordered_collections: EXPORT_PATHS
-                .iter()
-                .filter(|c| c.ordered)
-                .map(|c| c.name.to_string())
-                .collect(),
+            ordered_collections: names(true),
+            collections: names(false),
             before_discovery: false,
         },
-    )?;
-    if let Some(w) = id_warning(ids.ambiguous()) {
-        eprintln!("{w}");
-    }
-    Ok(ids)
+        files,
+        ids,
+    })
 }
 
 /// Two ids under one name, folder, and snippet in one collection mean the
@@ -599,14 +675,14 @@ fn position_warning(collection: &str, folder_shown: &str, inferred: usize) -> Op
 /// The live API (and a GET by id) returns some rules with only `folder`,
 /// `name`, and `policy_type`; the cause is unknown (roadmap item 9.5). Post rules
 /// have a different schema and are not checked.
-fn content_warning(collection: &str, items: &[Value]) -> Option<String> {
+fn content_warning(collection: &str, items: &[Value], holder: &str) -> Option<String> {
     if collection != "security-rules" {
         return None;
     }
     let missing = items.iter().filter(|i| i.get("action").is_none()).count();
     (missing > 0).then(|| {
         format!(
-            "warning: {missing} of {} security-rules have no `action`, so this snapshot does \
+            "warning: {missing} of {} security-rules have no `action`, so {holder} does \
              not hold their rule content (roadmap item 9.5)",
             items.len()
         )
@@ -674,8 +750,7 @@ mod tests {
             t.respond(200, &json!({"data": data, "total": total}).to_string());
         }
         let mut client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
-        let dir = std::env::temp_dir().join(format!("scmuggler-{}-export", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("export");
 
         export(&mut client, "0", &dir, &[]).unwrap();
 
@@ -945,10 +1020,8 @@ mod tests {
         json!({"data": data, "limit": 200, "offset": 0, "total": total}).to_string()
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("scmuggler-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    fn scratch(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new(name)
     }
 
     /// Client whose first `ok` collections return one item named `item`;
@@ -1199,6 +1272,8 @@ mod tests {
             manifest.ordered_collections,
             ["security-rules", "security-rules-post"]
         );
+        let every: Vec<&str> = EXPORT_PATHS.iter().map(|c| c.name).collect();
+        assert_eq!(manifest.collections, every);
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1465,7 +1540,7 @@ mod tests {
         std::fs::write(base.join("keep.txt"), "mine").unwrap();
         let file = base.join("keep.txt");
 
-        for out in [&base, &file] {
+        for out in [&*base, file.as_path()] {
             let mut connected = false;
             let err = run_with(out, "0", &[], || {
                 connected = true;
@@ -1822,6 +1897,7 @@ mod tests {
             skipped_folders: strings(&["skipped"]),
             filter: Vec::new(),
             ordered_collections: Vec::new(),
+            collections: Vec::new(),
             before_discovery: false,
         };
         assert_eq!(
@@ -2273,7 +2349,10 @@ mod tests {
     #[test]
     fn post_rules_are_not_checked_for_action() {
         let rule = json!({"name": "a", "allow_url_category": []});
-        assert_eq!(content_warning("security-rules-post", &[rule]), None);
+        assert_eq!(
+            content_warning("security-rules-post", &[rule], "this snapshot"),
+            None
+        );
     }
 
     #[test]
@@ -2284,9 +2363,16 @@ mod tests {
             json!({"name": "c", "folder": "All", "policy_type": "Security"}),
         ];
         assert_eq!(
-            content_warning("security-rules", &items).as_deref(),
+            content_warning("security-rules", &items, "this snapshot").as_deref(),
             Some(
                 "warning: 2 of 3 security-rules have no `action`, so this snapshot does \
+             not hold their rule content (roadmap item 9.5)"
+            )
+        );
+        assert_eq!(
+            content_warning("security-rules", &items, "this tenant side").as_deref(),
+            Some(
+                "warning: 2 of 3 security-rules have no `action`, so this tenant side does \
              not hold their rule content (roadmap item 9.5)"
             )
         );
@@ -2295,8 +2381,11 @@ mod tests {
     #[test]
     fn no_warning_for_complete_rules_or_other_collections() {
         let stub = json!({"name": "a", "folder": "Shared", "policy_type": "Security"});
-        assert_eq!(content_warning("addresses", &[stub]), None);
+        assert_eq!(content_warning("addresses", &[stub], "this snapshot"), None);
         let full = json!({"name": "b", "action": "deny"});
-        assert_eq!(content_warning("security-rules", &[full]), None);
+        assert_eq!(
+            content_warning("security-rules", &[full], "this snapshot"),
+            None
+        );
     }
 }

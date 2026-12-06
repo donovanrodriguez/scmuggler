@@ -291,7 +291,7 @@ fn read_manifest(manifest: &str) -> Manifest {
 
 /// The crates the dependency table in CLAUDE.md lists. A new direct
 /// dependency fails this test until it is added here and there.
-const ALLOWED: [&str; 3] = ["clap", "reqwest", "similar"];
+const ALLOWED: [&str; 2] = ["clap", "reqwest"];
 
 fn manifest_problems(manifest: &str) -> Vec<String> {
     let Manifest {
