@@ -13,6 +13,7 @@ use crate::error::{bail, Context, Result};
 use crate::export::{self, Pulled, Purpose};
 use crate::json::{self, Value};
 use crate::linediff;
+use crate::scope::{self, TenantApi, TenantCollection};
 use crate::snapshot::{self, FolderEntry, Manifest, ObjectKey, SnippetEntry};
 use crate::text::printable;
 use crate::yaml;
@@ -136,6 +137,16 @@ impl Snapshot {
                      directory {} for it; the snapshot is incomplete, so export it again",
                     printable(&snippet.name),
                     printable(&snapshot::snippet_dir(&snippet.dir))
+                );
+            }
+        }
+        for entry in manifest.tenant.iter().flatten().filter(|t| t.has_dir()) {
+            if !root.join(snapshot::tenant_dir(&entry.api)).is_dir() {
+                bail!(
+                    "{shown}: manifest.yaml lists tenant-level config of {}, but the snapshot has \
+                     no directory {} for it; the snapshot is incomplete, so export it again",
+                    printable(&entry.api),
+                    printable(&snapshot::tenant_dir(&entry.api))
                 );
             }
         }
@@ -269,6 +280,13 @@ impl Snapshot {
                 items,
             );
         }
+        for api in scope::TENANT_APIS {
+            for c in api.collections {
+                if let TenantHave::Items(items) = self.tenant_have(api, c)? {
+                    files.insert((snapshot::tenant_dir(api.name), c.name.to_string()), items);
+                }
+            }
+        }
         let mut manifest = self.manifest;
         if let Some(snippets) = &mut manifest.snippets {
             let mut attached: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -350,6 +368,49 @@ impl Snapshot {
     pub fn snippet_rules(&self, name: &str) -> Result<Option<Vec<Value>>> {
         let entry = self.manifest.snippets.as_ref().and_then(|s| s.entry(name));
         entry.map(|e| self.snippet_items(e)).transpose()
+    }
+
+    /// What this side holds for one collection of a tenant-level API. A
+    /// collection the manifest says it holds must have its file.
+    fn tenant_have(&self, api: &TenantApi, c: &TenantCollection) -> Result<TenantHave> {
+        if self.manifest.tenant.is_none() {
+            return Ok(TenantHave::NoTenantData);
+        }
+        let Some(entry) = self.manifest.tenant_entry(api.name) else {
+            return Ok(TenantHave::ApiNotExported);
+        };
+        if entry.unavailable.iter().any(|u| u == c.name) {
+            return Ok(TenantHave::Not(NoData::Refused));
+        }
+        if !entry.collections.iter().any(|n| n == c.name) {
+            return Ok(TenantHave::Not(NoData::NotExported));
+        }
+        let dir = snapshot::tenant_dir(api.name);
+        let found = match &self.source {
+            Source::Dir(root) => snapshot::read_collection_if_present(&root.join(&dir), c.name)?,
+            Source::Memory(files) => files.get(&(dir, c.name.to_string())).cloned(),
+        };
+        let items = found.with_context(|| {
+            format!(
+                "{}: manifest.yaml lists the tenant-level collection {}/{}, but the snapshot has \
+                 no file for it; the snapshot is incomplete, so export it again",
+                self.shown, api.name, c.name
+            )
+        })?;
+        Ok(TenantHave::Items(items))
+    }
+
+    /// The current objects of one tenant-level collection, or `None` when
+    /// this side holds no data for it.
+    pub fn tenant_listing(
+        &self,
+        api: &TenantApi,
+        c: &TenantCollection,
+    ) -> Result<Option<Vec<Value>>> {
+        Ok(match self.tenant_have(api, c)? {
+            TenantHave::Items(items) => Some(items),
+            _ => None,
+        })
     }
 
     /// The snippets whose rules matter for a comparison of `folders`: with
@@ -443,7 +504,7 @@ impl Snapshot {
         let place = Place {
             folder: folder.to_string(),
             collection: c.name,
-            snippet: false,
+            scope: Scope::Folder,
         };
         self.load(items, &place, flag_markers && c.ordered, warnings)
             .map(Have::Items)
@@ -463,9 +524,19 @@ impl Snapshot {
         let mut copies: BTreeMap<String, usize> = BTreeMap::new();
         let mut nameless = 0usize;
         for v in items {
-            let mut object = ObjectKey::of(&v, place.listed());
+            let mut object = match place.tenant_collection() {
+                // A tenant-level object has its own name key and no folder.
+                Some(c) => ObjectKey {
+                    name: c.name_of(&v).map(str::to_string),
+                    folder: String::new(),
+                    snippet: None,
+                },
+                None => ObjectKey::of(&v, place.listed()),
+            };
             // Every rule of a snippet's file names that snippet.
-            if place.snippet && object.snippet.as_deref() == Some(place.folder.as_str()) {
+            if place.scope == Scope::Snippet
+                && object.snippet.as_deref() == Some(place.folder.as_str())
+            {
                 object.snippet = None;
             }
             let content = match object.name {
@@ -506,6 +577,17 @@ impl Snapshot {
         }
         Ok(loaded)
     }
+}
+
+/// What a side holds for one collection of a tenant-level API.
+enum TenantHave {
+    Items(Vec<Value>),
+    /// The manifest has no `tenant` key: an older snapshot, or an export
+    /// limited with `--folder`.
+    NoTenantData,
+    /// The manifest has tenant-level data, but none of this API.
+    ApiNotExported,
+    Not(NoData),
 }
 
 /// What a side holds for the rules of one snippet.
@@ -558,31 +640,60 @@ pub enum Which {
     B,
 }
 
-/// A collection of a folder, or the rules of a snippet.
+/// The kind of place config lives in (see `scope.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Folder,
+    Snippet,
+    /// A tenant-level API; the place's `folder` holds the API's name.
+    Tenant,
+}
+
+/// A collection of a folder, the rules of a snippet, or a collection of a
+/// tenant-level API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
-    /// The folder's name, or the snippet's when `snippet` is true.
+    /// The folder's name, the snippet's, or the tenant-level API's.
     pub folder: String,
     pub collection: &'static str,
-    pub snippet: bool,
+    pub scope: Scope,
 }
 
 impl Place {
     /// The folder an object of this place counts as defined in when it
-    /// names none. A snippet's rules name no folder.
+    /// names none. A snippet's rules and tenant-level objects name no
+    /// folder.
     pub fn listed(&self) -> &str {
-        match self.snippet {
-            true => "",
-            false => &self.folder,
+        match self.scope {
+            Scope::Folder => &self.folder,
+            Scope::Snippet | Scope::Tenant => "",
         }
     }
 
-    /// The folder name, or `snippet <name>`, escaped.
+    /// The folder name, `snippet <name>`, or `tenant <api>`, escaped.
     pub fn shown(&self) -> String {
-        match self.snippet {
-            true => format!("snippet {}", printable(&self.folder)),
-            false => printable(&self.folder),
+        match self.scope {
+            Scope::Folder => printable(&self.folder),
+            Scope::Snippet => format!("snippet {}", printable(&self.folder)),
+            Scope::Tenant => tenant_subject(&self.folder, None),
         }
+    }
+
+    /// The tenant-level collection this place is, if it is one.
+    pub fn tenant_collection(&self) -> Option<&'static TenantCollection> {
+        match self.scope {
+            Scope::Tenant => scope::api(&self.folder)?.collection(self.collection),
+            _ => None,
+        }
+    }
+}
+
+/// The subject of a line about tenant-level config: `tenant <api>` or
+/// `tenant <api>/<collection>`.
+pub fn tenant_subject(api: &str, collection: Option<&str>) -> String {
+    match collection {
+        None => format!("tenant {}", printable(api)),
+        Some(c) => format!("tenant {}/{c}", printable(api)),
     }
 }
 
@@ -614,6 +725,15 @@ pub enum Why {
     SnippetNotHeld(Which),
     /// The side's export recorded the snippet under `skipped_snippets`.
     SnippetSkipped(Which),
+    /// The side holds no tenant-level config at all: it was written before
+    /// that was exported, or by an export limited with `--folder`.
+    TenantNotExported(Which),
+    /// The side holds tenant-level config, but its export did not know
+    /// this API.
+    TenantApiNotExported(Which),
+    /// The side holds files of a tenant-level API that this version does
+    /// not know, so they are not read.
+    TenantApiUnknown(Which),
 }
 
 /// One line (or block) of a diff report.
@@ -629,6 +749,12 @@ pub enum Item {
     /// `None`.
     SnippetNotCompared {
         snippet: Option<String>,
+        why: Why,
+    },
+    /// A tenant-level API, or one collection of it.
+    TenantNotCompared {
+        api: String,
+        collection: Option<&'static str>,
         why: Why,
     },
     FolderOnlyIn {
@@ -682,7 +808,9 @@ impl Report {
             .filter(|i| {
                 matches!(
                     i,
-                    Item::NotCompared { .. } | Item::SnippetNotCompared { .. }
+                    Item::NotCompared { .. }
+                        | Item::SnippetNotCompared { .. }
+                        | Item::TenantNotCompared { .. }
                 )
             })
             .count()
@@ -734,7 +862,7 @@ pub fn compare(a: &Snapshot, b: &Snapshot, only: &[String]) -> Result<Report> {
             let place = Place {
                 folder: folder.to_string(),
                 collection: c.name,
-                snippet: false,
+                scope: Scope::Folder,
             };
             // A folder only one side lists gets no note per collection.
             let lacking = |items: &mut Vec<Item>, no: NoData, side: Which| {
@@ -787,6 +915,11 @@ pub fn compare(a: &Snapshot, b: &Snapshot, only: &[String]) -> Result<Report> {
         }
     }
     compare_snippets(a, b, &folders, !only.is_empty(), &mut items, &mut warnings)?;
+    // Tenant-level config belongs to no folder, so a comparison limited to
+    // some folders leaves it out.
+    if only.is_empty() {
+        compare_tenant(a, b, &mut items, &mut warnings)?;
+    }
     Ok(Report {
         a: (a.shown.clone(), man_a.tsg_id.clone()),
         b: (b.shown.clone(), man_b.tsg_id.clone()),
@@ -853,13 +986,114 @@ fn compare_snippets(
         let place = Place {
             folder: name.clone(),
             collection: SNIPPET_RULES.name,
-            snippet: true,
+            scope: Scope::Snippet,
         };
         let mut la = a.load(rules_a, &place, false, warnings)?;
         let mut lb = b.load(rules_b, &place, false, warnings)?;
         pair_copies(&mut la, &mut lb);
         diff_collection(&place, &la, &lb, (true, true), items);
         diff_order(&place, &la, &lb, items);
+    }
+    Ok(())
+}
+
+/// Compares the collections of every tenant-level API by object name. Data
+/// a side does not hold is never reported as added or deleted: a side
+/// without any tenant-level data, or without this API, gets one
+/// `TenantNotCompared` item for the API when the other side holds
+/// something of it, and a collection only one side holds gets one of its
+/// own. Nothing is reported for data both sides lack.
+fn compare_tenant(
+    a: &Snapshot,
+    b: &Snapshot,
+    items: &mut Vec<Item>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    for api in scope::TENANT_APIS {
+        let mut held: Vec<(&'static TenantCollection, TenantHave, TenantHave)> = Vec::new();
+        for c in api.collections {
+            held.push((c, a.tenant_have(api, c)?, b.tenant_have(api, c)?));
+        }
+        // The first collection says whether a side has the API at all.
+        let whole = |have: &TenantHave, side: Which| match have {
+            TenantHave::NoTenantData => Some(Why::TenantNotExported(side)),
+            TenantHave::ApiNotExported => Some(Why::TenantApiNotExported(side)),
+            _ => None,
+        };
+        let holds = |pick: &dyn Fn(&(&TenantCollection, TenantHave, TenantHave)) -> bool| {
+            held.iter().any(pick)
+        };
+        let Some((_, first_a, first_b)) = held.first() else {
+            continue;
+        };
+        let lacking = match (whole(first_a, Which::A), whole(first_b, Which::B)) {
+            (Some(_), Some(_)) => continue,
+            (Some(why), None) => Some((why, holds(&|h| matches!(h.2, TenantHave::Items(_))))),
+            (None, Some(why)) => Some((why, holds(&|h| matches!(h.1, TenantHave::Items(_))))),
+            (None, None) => None,
+        };
+        if let Some((why, other_holds)) = lacking {
+            if other_holds {
+                items.push(Item::TenantNotCompared {
+                    api: api.name.to_string(),
+                    collection: None,
+                    why,
+                });
+            }
+            continue;
+        }
+        for (c, have_a, have_b) in held {
+            let lack = |have: &TenantHave| match have {
+                TenantHave::Not(no) => *no,
+                _ => NoData::NotExported,
+            };
+            let (items_a, items_b) = match (have_a, have_b) {
+                (TenantHave::Items(items_a), TenantHave::Items(items_b)) => (items_a, items_b),
+                (TenantHave::Items(_), other) => {
+                    items.push(Item::TenantNotCompared {
+                        api: api.name.to_string(),
+                        collection: Some(c.name),
+                        why: Why::Collection(lack(&other), Which::B),
+                    });
+                    continue;
+                }
+                (other, TenantHave::Items(_)) => {
+                    items.push(Item::TenantNotCompared {
+                        api: api.name.to_string(),
+                        collection: Some(c.name),
+                        why: Why::Collection(lack(&other), Which::A),
+                    });
+                    continue;
+                }
+                _ => continue,
+            };
+            let place = Place {
+                folder: api.name.to_string(),
+                collection: c.name,
+                scope: Scope::Tenant,
+            };
+            let la = a.load(items_a, &place, false, warnings)?;
+            let lb = b.load(items_b, &place, false, warnings)?;
+            diff_collection(&place, &la, &lb, (false, false), items);
+        }
+    }
+    // Files of an API this version does not know are not read, and that
+    // must not look like agreement.
+    let mut unknown: Vec<(&str, Which)> = Vec::new();
+    for (snapshot, side) in [(a, Which::A), (b, Which::B)] {
+        for entry in snapshot.manifest.tenant.iter().flatten() {
+            let known = scope::api(&entry.api).is_some();
+            if !known && entry.has_dir() && !unknown.iter().any(|(api, _)| *api == entry.api) {
+                unknown.push((&entry.api, side));
+            }
+        }
+    }
+    for (api, side) in unknown {
+        items.push(Item::TenantNotCompared {
+            api: api.to_string(),
+            collection: None,
+            why: Why::TenantApiUnknown(side),
+        });
     }
     Ok(())
 }
@@ -1230,6 +1464,19 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
             "not available in {} (the API did not list it), not compared",
             shown(s)
         ),
+        Why::TenantNotExported(s) => format!(
+            "not exported to {} (written before tenant-level config was exported, or limited \
+             with --folder), not compared",
+            shown(s)
+        ),
+        Why::TenantApiNotExported(s) => format!(
+            "not exported to {} (its manifest does not list this API), not compared",
+            shown(s)
+        ),
+        Why::TenantApiUnknown(s) => format!(
+            "{} holds it, and this version of scmuggler does not know that API, not compared",
+            shown(s)
+        ),
     }
 }
 
@@ -1310,6 +1557,17 @@ pub fn render(report: &Report) -> String {
             Item::SnippetNotCompared { snippet, why } => {
                 let reason = why_not_compared(why, &shown);
                 out.push_str(&format!("? {}: {reason}\n", snippet_subject(snippet)));
+            }
+            Item::TenantNotCompared {
+                api,
+                collection,
+                why,
+            } => {
+                let reason = why_not_compared(why, &shown);
+                out.push_str(&format!(
+                    "? {}: {reason}\n",
+                    tenant_subject(api, *collection)
+                ));
             }
             Item::FolderOnlyIn { folder, side } => {
                 out.push_str(&format!(
@@ -1873,6 +2131,7 @@ mod tests {
             collections: files.iter().map(|(_, c, _)| c.to_string()).collect(),
             before_discovery: false,
             snippets: None,
+            tenant: None,
         };
         Snapshot::pulled(
             shown,
@@ -1882,6 +2141,7 @@ mod tests {
                 ids: Default::default(),
                 tree: Default::default(),
                 warnings: Vec::new(),
+                tenant_warnings: Vec::new(),
             },
         )
     }
@@ -1904,7 +2164,7 @@ mod tests {
         let place = Place {
             folder: "Shared".to_string(),
             collection: "tags",
-            snippet: false,
+            scope: Scope::Folder,
         };
         let key = |name: &str| Key {
             object: ObjectKey::of(&json!({"name": name}), "Shared"),
@@ -1945,7 +2205,7 @@ mod tests {
         let place = Place {
             folder: "F\u{1b}".to_string(),
             collection: "security-rules",
-            snippet: false,
+            scope: Scope::Folder,
         };
         let key = Key {
             object: ObjectKey::of(&json!({"name": "r2"}), "F\u{1b}"),
@@ -2865,5 +3125,489 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    mod tenant_scope {
+        use super::*;
+        use crate::snapshot::TenantEntry;
+
+        const TOPICS: &str = include_str!("../tests/fixtures/api/airs-topics.json");
+        const PROFILES: &str = include_str!("../tests/fixtures/api/airs-profiles.json");
+
+        fn entry(unavailable: &[&str]) -> Vec<TenantEntry> {
+            vec![TenantEntry {
+                api: "airs".to_string(),
+                collections: vec!["topics".to_string(), "profiles".to_string()],
+                unavailable: unavailable.iter().map(|s| s.to_string()).collect(),
+            }]
+        }
+
+        /// A side with the folder `Shared`, no folder objects, and the given
+        /// tenant-level data.
+        fn side(
+            shown: &str,
+            tenant: Option<Vec<TenantEntry>>,
+            topics: Option<Vec<Value>>,
+            profiles: Option<Vec<Value>>,
+        ) -> Snapshot {
+            let mut snap = memory(shown, Vec::new());
+            snap.manifest.tenant = tenant;
+            let Source::Memory(files) = &mut snap.source else {
+                panic!("memory builds a snapshot in memory")
+            };
+            for (name, items) in [("topics", topics), ("profiles", profiles)] {
+                if let Some(items) = items {
+                    files.insert(("tenant/airs".to_string(), name.to_string()), items);
+                }
+            }
+            snap
+        }
+
+        fn full(shown: &str, topics: Vec<Value>, profiles: Vec<Value>) -> Snapshot {
+            side(shown, Some(entry(&[])), Some(topics), Some(profiles))
+        }
+
+        fn topic(name: &str, description: &str) -> Value {
+            json!({"topic_name": name, "description": description, "examples": ["e"]})
+        }
+
+        fn profile(name: &str, latency: u64) -> Value {
+            json!({"profile_name": name, "active": true,
+                   "policy": {"latency": latency}})
+        }
+
+        fn body(report: &Report) -> Vec<String> {
+            render(report).lines().skip(2).map(str::to_string).collect()
+        }
+
+        #[test]
+        fn tenant_objects_are_compared_by_name_and_shown_under_tenant_and_api() {
+            let a = full(
+                "left",
+                vec![topic("kept", "d"), topic("old", "d")],
+                vec![profile("p", 5)],
+            );
+            let b = full(
+                "right",
+                vec![topic("kept", "d"), topic("new", "d")],
+                vec![profile("p", 6)],
+            );
+            let report = compare(&a, &b, &[]).unwrap();
+            assert_eq!((report.differences(), report.not_compared()), (3, 0));
+            assert_eq!(
+                body(&report),
+                [
+                    "A tenant airs/topics/new",
+                    "D tenant airs/topics/old",
+                    "M tenant airs/profiles/p",
+                    "  @@ -1,4 +1,4 @@",
+                    "   active: true",
+                    "   policy:",
+                    "  -  latency: 5",
+                    "  +  latency: 6",
+                    "   profile_name: p",
+                ]
+            );
+            let Item::Added { place, key, .. } = &report.items[0] else {
+                panic!("{:?}", report.items[0])
+            };
+            assert_eq!(place.scope, Scope::Tenant);
+            assert_eq!(
+                (place.folder.as_str(), place.collection),
+                ("airs", "topics")
+            );
+            assert_eq!(key.object.name.as_deref(), Some("new"));
+            assert_eq!(key.object.folder, "");
+        }
+
+        #[test]
+        fn equal_tenant_config_in_another_file_order_has_no_differences() {
+            let a = full("left", vec![topic("a", "d"), topic("b", "d")], vec![]);
+            let b = full("right", vec![topic("b", "d"), topic("a", "d")], vec![]);
+            let report = compare(&a, &b, &[]).unwrap();
+            assert!(report.clean(), "{}", render(&report));
+        }
+
+        #[test]
+        fn a_side_without_tenant_data_gets_one_line_and_no_adds_or_deletes() {
+            let old = side("old-snapshot", None, None, None);
+            let new = full("tenant:lab", vec![topic("t", "d")], vec![profile("p", 5)]);
+            for (a, b) in [(&old, &new), (&new, &old)] {
+                let report = compare(a, b, &[]).unwrap();
+                assert_eq!((report.differences(), report.not_compared()), (0, 1));
+                assert!(!report.clean());
+                assert_eq!(
+                    body(&report),
+                    [
+                        "? tenant airs: not exported to old-snapshot (written before tenant-level \
+                         config was exported, or limited with --folder), not compared",
+                        "no differences in what was compared; 1 marked `?` not compared",
+                    ]
+                );
+            }
+        }
+
+        #[test]
+        fn nothing_is_printed_for_tenant_data_both_sides_lack() {
+            let none = || side("a", None, None, None);
+            let refused = || side("b", Some(entry(&["topics", "profiles"])), None, None);
+            let unknown_api = || side("c", Some(Vec::new()), None, None);
+            let pairs = [
+                (none(), none()),
+                (none(), refused()),
+                (refused(), none()),
+                (refused(), refused()),
+                (unknown_api(), none()),
+                (unknown_api(), refused()),
+            ];
+            for (a, b) in pairs {
+                let report = compare(&a, &b, &[]).unwrap();
+                assert!(report.clean(), "{}", render(&report));
+            }
+        }
+
+        #[test]
+        fn a_side_whose_export_did_not_know_the_api_gets_one_line() {
+            let a = side("older", Some(Vec::new()), None, None);
+            let b = full("newer", vec![topic("t", "d")], vec![]);
+            let report = compare(&a, &b, &[]).unwrap();
+            assert_eq!(
+                body(&report)[0],
+                "? tenant airs: not exported to older (its manifest does not list this API), not \
+                 compared"
+            );
+            assert_eq!(report.differences(), 0);
+        }
+
+        #[test]
+        fn a_collection_one_side_was_refused_is_not_compared_and_the_other_one_is() {
+            let a = side(
+                "tenant:lab",
+                Some(entry(&["profiles"])),
+                Some(vec![topic("t", "now")]),
+                None,
+            );
+            let b = full("snap", vec![topic("t", "then")], vec![profile("p", 5)]);
+            let report = compare(&a, &b, &[]).unwrap();
+            let text = render(&report);
+            assert!(text.contains("M tenant airs/topics/t\n"), "{text}");
+            assert!(
+                text.contains(
+                    "? tenant airs/profiles: not available in tenant:lab (the API did not list \
+                     it), not compared\n"
+                ),
+                "{text}"
+            );
+            assert!(!text.contains("tenant airs/profiles/p"), "{text}");
+            assert_eq!((report.differences(), report.not_compared()), (1, 1));
+        }
+
+        #[test]
+        fn a_collection_a_manifest_does_not_list_is_not_compared() {
+            let mut partial = entry(&[]);
+            partial[0].collections = vec!["topics".to_string()];
+            let a = side("older", Some(partial), Some(vec![]), None);
+            let b = full("newer", vec![], vec![profile("p", 5)]);
+            let report = compare(&a, &b, &[]).unwrap();
+            assert_eq!(
+                body(&report)[0],
+                "? tenant airs/profiles: not exported to older (its manifest does not list this \
+                 collection), not compared"
+            );
+            assert_eq!(report.differences(), 0);
+        }
+
+        /// The side that holds the data comes first here, so neither arm
+        /// of the comparison may take the missing side for an empty one.
+        #[test]
+        fn a_collection_only_the_first_side_holds_is_not_compared_either() {
+            let a = full("snap", vec![topic("t", "then")], vec![profile("p", 5)]);
+            let refused = side(
+                "tenant:lab",
+                Some(entry(&["profiles"])),
+                Some(vec![topic("t", "then")]),
+                None,
+            );
+            let report = compare(&a, &refused, &[]).unwrap();
+            assert_eq!(
+                body(&report),
+                [
+                    "? tenant airs/profiles: not available in tenant:lab (the API did not list \
+                     it), not compared",
+                    "no differences in what was compared; 1 marked `?` not compared",
+                ]
+            );
+
+            let mut partial = entry(&[]);
+            partial[0].collections = vec!["topics".to_string()];
+            let older = side("older", Some(partial), Some(vec![topic("t", "then")]), None);
+            let report = compare(&a, &older, &[]).unwrap();
+            assert_eq!(
+                body(&report),
+                [
+                    "? tenant airs/profiles: not exported to older (its manifest does not list \
+                     this collection), not compared",
+                    "no differences in what was compared; 1 marked `?` not compared",
+                ]
+            );
+        }
+
+        #[test]
+        fn files_of_an_api_this_version_does_not_know_get_one_line_naming_the_side() {
+            let mut future = entry(&[]);
+            future.push(TenantEntry {
+                api: "future-api".to_string(),
+                collections: vec!["things".to_string()],
+                unavailable: Vec::new(),
+            });
+            let newer = || side("newer", Some(future.clone()), Some(vec![]), Some(vec![]));
+            let mine = || full("mine", vec![], vec![]);
+            for (a, b) in [(newer(), mine()), (mine(), newer()), (newer(), newer())] {
+                let report = compare(&a, &b, &[]).unwrap();
+                assert_eq!(
+                    body(&report),
+                    [
+                        "? tenant future-api: newer holds it, and this version of scmuggler does \
+                         not know that API, not compared",
+                        "no differences in what was compared; 1 marked `?` not compared",
+                    ]
+                );
+            }
+            // An unknown API the export was refused holds no data.
+            future[1].unavailable = vec!["things".to_string()];
+            let refused = side("newer", Some(future.clone()), Some(vec![]), Some(vec![]));
+            assert!(compare(&refused, &mine(), &[]).unwrap().clean());
+        }
+
+        #[test]
+        fn a_folder_filter_leaves_tenant_config_out() {
+            let a = full("left", vec![topic("old", "d")], vec![]);
+            let b = full("right", vec![topic("new", "d")], vec![]);
+            let report = compare(&a, &b, &["Shared".to_string()]).unwrap();
+            assert!(report.clean(), "{}", render(&report));
+        }
+
+        #[test]
+        fn names_from_tenant_config_are_escaped() {
+            let a = full("left", vec![], vec![]);
+            let b = full("right", vec![topic("x\u{1b}[2K\u{202e}", "d\u{7}")], vec![]);
+            let text = render(&compare(&a, &b, &[]).unwrap());
+            assert!(
+                text.contains("A tenant airs/topics/x\\u{1b}[2K\\u{202e}\n"),
+                "{text:?}"
+            );
+            assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'));
+        }
+
+        #[test]
+        fn two_objects_with_one_name_in_a_tenant_file_fail_the_diff() {
+            let a = full("left", vec![topic("t", "1"), topic("t", "2")], vec![]);
+            let b = full("right", vec![], vec![]);
+            let err = compare(&a, &b, &[]).unwrap_err().to_string();
+            assert_eq!(
+                err,
+                "left: duplicate object tenant airs/topics/t in one collection; diff cannot tell \
+                 the copies apart"
+            );
+        }
+
+        #[test]
+        fn an_object_without_a_name_is_keyed_by_its_content() {
+            let a = full("left", vec![json!({"description": "x"})], vec![]);
+            let b = full("right", vec![json!({"description": "y"})], vec![]);
+            let report = compare(&a, &b, &[]).unwrap();
+            assert_eq!(report.differences(), 2);
+            assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+            assert!(
+                report.warnings[0].contains("tenant airs/topics holds 1 object(s) without a name")
+            );
+        }
+
+        #[test]
+        fn a_rename_of_a_folder_keeps_the_tenant_config() {
+            let a = full("left", vec![topic("t", "d")], vec![profile("p", 5)])
+                .renamed(&[("Shared".to_string(), "Other".to_string())])
+                .unwrap();
+            let api = &scope::AIRS;
+            let topics = a
+                .tenant_listing(api, api.collection("topics").unwrap())
+                .unwrap();
+            assert_eq!(topics.unwrap().len(), 1);
+            let profiles = a
+                .tenant_listing(api, api.collection("profiles").unwrap())
+                .unwrap();
+            assert_eq!(profiles.unwrap().len(), 1);
+        }
+
+        fn written(name: &str, tenant: Option<Vec<TenantEntry>>) -> Scratch {
+            let dir = scratch(name);
+            let mut m = memory("x", Vec::new()).manifest;
+            m.tenant = tenant;
+            snapshot::write_manifest(&dir, &m).unwrap();
+            snapshot::write_collection(&dir.join("Shared"), "tags", &[]).unwrap();
+            dir
+        }
+
+        #[test]
+        fn a_snapshot_directory_with_tenant_files_is_read() {
+            let dir = written("tenant-dir", Some(entry(&[])));
+            let at = dir.join("tenant/airs");
+            snapshot::write_collection(&at, "topics", &[topic("t", "d")]).unwrap();
+            snapshot::write_collection(&at, "profiles", &[]).unwrap();
+            let a = Snapshot::open(&dir).unwrap();
+            let b = full("right", vec![topic("t", "changed")], vec![]);
+            let text = render(&compare(&a, &b, &[]).unwrap());
+            assert!(text.contains("M tenant airs/topics/t\n"), "{text}");
+        }
+
+        #[test]
+        fn a_snapshot_whose_manifest_lists_tenant_config_must_have_the_files() {
+            let dir = written("tenant-no-dir", Some(entry(&[])));
+            let err = Snapshot::open(&dir).err().unwrap().to_string();
+            assert!(
+                err.ends_with(
+                    "manifest.yaml lists tenant-level config of airs, but the snapshot has no \
+                     directory tenant/airs for it; the snapshot is incomplete, so export it again"
+                ),
+                "{err}"
+            );
+
+            let at = dir.join("tenant/airs");
+            snapshot::write_collection(&at, "topics", &[]).unwrap();
+            let a = Snapshot::open(&dir).unwrap();
+            let b = full("right", vec![], vec![]);
+            let err = compare(&a, &b, &[]).unwrap_err().to_string();
+            assert!(
+                err.ends_with(
+                    "manifest.yaml lists the tenant-level collection airs/profiles, but the \
+                     snapshot has no file for it; the snapshot is incomplete, so export it again"
+                ),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn a_snapshot_whose_tenant_api_was_refused_needs_no_directory() {
+            let dir = written("tenant-refused", Some(entry(&["topics", "profiles"])));
+            let a = Snapshot::open(&dir).unwrap();
+            let b = side("right", None, None, None);
+            assert!(compare(&a, &b, &[]).unwrap().clean());
+        }
+
+        #[test]
+        fn a_corrupt_tenant_file_fails_the_diff() {
+            let dir = written("tenant-corrupt", Some(entry(&[])));
+            let at = dir.join("tenant/airs");
+            snapshot::write_collection(&at, "topics", &[]).unwrap();
+            std::fs::write(at.join("profiles.yaml"), "- [\n").unwrap();
+            let a = Snapshot::open(&dir).unwrap();
+            let b = full("right", vec![], vec![profile("p", 5)]);
+            let err = format!("{:#}", compare(&a, &b, &[]).unwrap_err());
+            assert!(err.contains("profiles.yaml"), "{err}");
+        }
+
+        /// A fake tenant with the folder `Shared` and tenant-level answers.
+        fn lab(t: &FakeTransport) {
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+        }
+
+        #[test]
+        fn a_snapshot_against_the_tenant_it_was_exported_from_has_no_differences() {
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let base = scratch("tenant-round-trip");
+            let snap = base.join("snap");
+            let (mut exporter, t) = tenant.client(&["Shared"]);
+            lab(&t);
+            export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+            let before = tree(&base);
+
+            let (client, t) = tenant.client(&["Shared"]);
+            lab(&t);
+            let side = snap.to_str().unwrap();
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(result.unwrap(), "{out}");
+            assert_eq!(lines(&out)[2], "no differences");
+            assert_eq!(tree(&base), before, "a tenant side writes no file");
+            assert_eq!(t.tenant_requests().len(), 2);
+            assert!(t.all_requests()[1..]
+                .iter()
+                .all(|r| r.method == Method::Get));
+        }
+
+        #[test]
+        fn a_changed_profile_in_the_tenant_is_reported_against_the_snapshot() {
+            let tenant = Tenant::shared("tags", vec![]);
+            let base = scratch("tenant-changed");
+            let snap = base.join("snap");
+            let (mut exporter, t) = tenant.client(&["Shared"]);
+            lab(&t);
+            export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+
+            // The tenant now holds revision 3 with another latency, and no topic.
+            let changed = PROFILES
+                .replacen(
+                    "\"revision\": 2,\n      \"tsg_id\"",
+                    "\"revision\": 3,\n      \"tsg_id\"",
+                    1,
+                )
+                .replacen("\"max-inline-latency\": 5", "\"max-inline-latency\": 9", 1);
+            assert_ne!(changed, PROFILES);
+            let (client, t) = tenant.client(&["Shared"]);
+            t.respond_tenant(
+                200,
+                r#"{"custom_topics": [], "next_offset": 0, "pagination": {"total_items": 0}}"#,
+            )
+            .respond_tenant(200, &changed);
+            let side = snap.to_str().unwrap();
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(!result.unwrap(), "{out}");
+            assert!(
+                out.contains("D tenant airs/topics/example-internal-projects\n"),
+                "{out}"
+            );
+            assert!(
+                out.contains("M tenant airs/profiles/example-profile\n"),
+                "{out}"
+            );
+            let changed_line = |sign: &str, value: u8| {
+                let end = format!("max-inline-latency: {value}");
+                out.lines()
+                    .any(|l| l.starts_with(sign) && l.ends_with(&end))
+            };
+            assert!(changed_line("  -", 5) && changed_line("  +", 9), "{out}");
+            assert!(!out.contains("revision"), "{out}");
+        }
+
+        #[test]
+        fn an_older_snapshot_against_a_tenant_with_tenant_config_gets_one_question_mark_line() {
+            let tenant = Tenant::shared("tags", vec![]);
+            let base = scratch("tenant-older");
+            let snap = base.join("snap");
+            let (mut exporter, _) = tenant.client(&["Shared"]);
+            export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+            // An older export wrote no `tenant` key at all.
+            let manifest = snap.join("manifest.yaml");
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            let at = text.find("tenant:\n").unwrap();
+            let end = text.find("tool_version:").unwrap();
+            std::fs::write(&manifest, format!("{}{}", &text[..at], &text[end..])).unwrap();
+
+            let (client, t) = tenant.client(&["Shared"]);
+            lab(&t);
+            let side = snap.to_str().unwrap();
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(!result.unwrap(), "{out}");
+            assert_eq!(
+                lines(&out)[2..],
+                [
+                    format!(
+                        "? tenant airs: not exported to {side} (written before tenant-level \
+                         config was exported, or limited with --folder), not compared"
+                    )
+                    .as_str(),
+                    "no differences in what was compared; 1 marked `?` not compared",
+                ]
+            );
+        }
     }
 }

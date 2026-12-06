@@ -294,7 +294,8 @@ impl Tree {
 /// different names never give the same result and the result has no path
 /// separator, no leading `.`, and only printable ASCII. A name Windows
 /// reserves (`CON`, `NUL`, `COM1`, ...) or that equals a manifest file name
-/// or the snippet directory (`snippets`) gets its first character encoded.
+/// or the snippet or tenant directory (`snippets`, `tenant`) gets its first
+/// character encoded.
 pub fn dir_name(name: &str) -> Result<String> {
     if name.is_empty() {
         bail!("a folder name is empty, so it cannot become a directory name");
@@ -333,13 +334,14 @@ fn push_encoded(out: &mut String, c: char) {
     }
 }
 
-/// Names that cannot be used as they are: the manifest files, the directory
-/// that holds the snippet rules, and the device names Windows reserves with
-/// or without an extension.
+/// Names that cannot be used as they are: the manifest files, the
+/// directories that hold the snippet rules and the tenant-level config, and
+/// the device names Windows reserves with or without an extension.
 fn is_reserved(dir: &str) -> bool {
     if dir.eq_ignore_ascii_case(crate::snapshot::MANIFEST)
         || dir.eq_ignore_ascii_case(crate::snapshot::OLD_MANIFEST)
         || dir.eq_ignore_ascii_case(crate::snapshot::SNIPPETS_DIR)
+        || dir.eq_ignore_ascii_case(crate::snapshot::TENANT_DIR)
     {
         return true;
     }
@@ -887,6 +889,8 @@ mod tests {
             ("Manifest.JSON", "%4Danifest.JSON"),
             ("snippets", "%73nippets"),
             ("Snippets", "%53nippets"),
+            ("tenant", "%74enant"),
+            ("Tenant", "%54enant"),
             ("CON", "%43ON"),
             ("nul", "%6Eul"),
             ("com1.txt", "%63om1.txt"),

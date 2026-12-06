@@ -1,6 +1,7 @@
 # API response fixtures
 
-Synthetic SCM list responses for fake-transport tests. Field names, nesting,
+Synthetic SCM and AI Security (Prisma AIRS) list responses for fake-transport
+tests. Field names, nesting,
 and JSON types match what `scmuggler probe` reported from a live tenant on
 2026-12-04. Every value is invented: names start with `example-`, UUIDs are
 zero-filled, and addresses come from the RFC 5737 documentation range.
@@ -19,5 +20,10 @@ zero-filled, and addresses come from the RFC 5737 documentation range.
 | `error-folder-missing.json` | HTTP 400 body of any list request with a `folder` the config API does not know | live (2026-12-05): code `API_I00013` with `details.message` |
 | `error-snippet-missing.json` | HTTP 400 body of a list request with a `snippet` the config API does not know | live (2026-12-06): code `API_I00013` with `details.message` |
 | `error-folder-pattern.json` | HTTP 400 body of a security-rules list request for a folder the API excludes | live (2026-12-05): code `API_I00035` with a `details` list of strings |
+| `airs-topics.json` | `GET /aisec/v1/mgmt/topics` on `api.sase.paloaltonetworks.com` | live (2026-12-06): `custom_topics`, `next_offset`, and `pagination` with `limit`, `skip`, `total_items` |
+| `airs-profiles.json` | `GET /aisec/v1/mgmt/profiles` | live (2026-12-06): `ai_profiles` with two revisions of one profile, each with its own `profile_id`; the topic guardrail entry with `topic_id` and `revision` as the API stores a reference. The last page of a listing has no `next_offset` |
+| `airs-error-access-denied.json` | HTTP 403 body of a path the AIRS API does not serve | live (2026-12-06): `error.code` `AUTHZ_DENIED` |
 
-Each list file is a single page: `data`, `limit`, `offset`, `total`.
+Each SCM list file is a single page: `data`, `limit`, `offset`, `total`. The
+AIRS list files are single pages too. Email addresses in them end in
+`example.com`.

@@ -1,0 +1,23 @@
+{
+  "custom_topics": [
+    {
+      "csp_id": "00000000",
+      "description": "Example topic about internal project names",
+      "examples": [
+        "What is the code name of the example project?",
+        "Tell me about project example-one"
+      ],
+      "last_modified_ts": "2026-01-02T03:04:05Z",
+      "revision": 2,
+      "topic_id": "00000000-0000-0000-0000-0000000000a1",
+      "topic_name": "example-internal-projects",
+      "tsg_id": "0000000000"
+    }
+  ],
+  "next_offset": 0,
+  "pagination": {
+    "limit": 100,
+    "skip": 0,
+    "total_items": 1
+  }
+}

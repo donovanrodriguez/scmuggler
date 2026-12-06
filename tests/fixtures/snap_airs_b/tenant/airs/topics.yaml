@@ -1,0 +1,8 @@
+- description: Example topic that both snapshots hold
+  examples:
+    - An example question
+  topic_name: example-kept
+- description: Example topic only the second snapshot holds
+  examples:
+    - A third example question
+  topic_name: example-new

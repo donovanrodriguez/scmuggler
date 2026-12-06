@@ -1,0 +1,19 @@
+- active: true
+  policy:
+    ai-security-profiles:
+      - model-configuration:
+          latency:
+            inline-timeout-action: block
+            max-inline-latency: 6
+          model-protection:
+            - action: block
+              name: topic-guardrails
+              severity: medium
+              topic-list:
+                - action: block
+                  topic:
+                    - severity: medium
+                      topic_name: example-kept
+        model-type: default
+    dlp-data-profiles: []
+  profile_name: example-profile

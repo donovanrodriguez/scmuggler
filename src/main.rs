@@ -12,6 +12,7 @@ mod linediff;
 mod probe;
 mod reqwest_transport;
 mod retry;
+mod scope;
 #[cfg(test)]
 mod scratch;
 mod snapshot;

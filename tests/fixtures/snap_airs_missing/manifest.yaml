@@ -1,0 +1,13 @@
+collections:
+  - tags
+exported_at: "2026-12-06T00:00:00Z"
+folders:
+  - dir: Shared
+    name: Shared
+tenant:
+  - api: airs
+    collections:
+      - topics
+      - profiles
+tool_version: "0.1.0"
+tsg_id: "1111111111"

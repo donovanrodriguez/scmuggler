@@ -33,6 +33,7 @@ use crate::export::{self, Purpose};
 use crate::folders::Tree;
 use crate::json::{self, Value};
 use crate::linediff;
+use crate::scope::{self, TenantApi, TenantCollection};
 use crate::snapshot::{self, IdLookup, IdMap, Manifest, ObjectKey};
 use crate::text::printable;
 use crate::yaml;
@@ -121,8 +122,20 @@ fn references<'v>(collection: &str, value: &'v Value) -> Vec<(&'static Reference
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub collection: &'static str,
+    /// Empty for a tenant-level object, which is in no folder.
     pub folder: String,
     pub name: String,
+    /// Set for an object of a tenant-level API.
+    pub tenant: Option<TenantAt>,
+}
+
+/// Where a tenant-level object is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantAt {
+    pub api: &'static str,
+    /// For the delete of one stored revision of an object whose API keeps
+    /// every revision: the revision this operation deletes.
+    pub revision: Option<u64>,
 }
 
 /// Where a moved rule goes.
@@ -173,7 +186,15 @@ pub struct Plan {
     /// One line for each thing that was not planned, without the `? `.
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
+    /// The id and revision the tenant listed for the current revision of
+    /// each tenant-level object. A write that names such an object carries
+    /// both, and `execute` replaces an entry with the answer of a create or
+    /// update.
+    pub tenant_ids: TenantIds,
 }
+
+/// Id and revision of tenant-level objects by API, collection, and name.
+pub type TenantIds = BTreeMap<(&'static str, &'static str, String), scope::Known>;
 
 /// The value as a write sends it: in today's canonical form, also when the
 /// snapshot was written before an export stripped or sorted a field, and
@@ -248,6 +269,13 @@ fn at_of(op: &Op) -> &Target {
 }
 
 fn target_label(at: &Target) -> String {
+    if let Some(tenant) = &at.tenant {
+        let subject = diff::tenant_subject(tenant.api, Some(at.collection));
+        return match tenant.revision {
+            Some(revision) => format!("{subject}/{} (revision {revision})", printable(&at.name)),
+            None => format!("{subject}/{}", printable(&at.name)),
+        };
+    }
     format!(
         "{}/{}/{}",
         printable(&at.folder),
@@ -503,7 +531,18 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                     diff::why_not_compared(why, &shown)
                 ));
             }
-            Item::OrderChanged { place, .. } if place.snippet => {
+            Item::TenantNotCompared {
+                api,
+                collection,
+                why,
+            } => {
+                notes.push(format!(
+                    "{}: {}",
+                    diff::tenant_subject(api, *collection),
+                    diff::why_not_compared(why, &shown)
+                ));
+            }
+            Item::OrderChanged { place, .. } if place.scope == diff::Scope::Snippet => {
                 *snippet_changes.entry(place.folder.as_str()).or_default() += 1;
             }
             Item::OrderChanged { place, .. } => {
@@ -547,8 +586,12 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             Item::Deleted { place, key, .. } => (place, key, Kind::Delete),
             _ => continue,
         };
-        if place.snippet {
+        if place.scope == diff::Scope::Snippet {
             *snippet_changes.entry(place.folder.as_str()).or_default() += 1;
+            continue;
+        }
+        // Tenant-level objects are planned in `plan_tenant`.
+        if place.scope == diff::Scope::Tenant {
             continue;
         }
         if one_sided.contains(place.folder.as_str()) {
@@ -616,6 +659,7 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             collection: c.name,
             folder: place.folder.clone(),
             name: name.clone(),
+            tenant: None,
         };
         let label = target_label(&at);
         let id = |problems: &mut Vec<String>, verb: &str| match ids.get(c.name, &key.object) {
@@ -1276,6 +1320,7 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                         collection: c.name,
                         folder: folder.name.clone(),
                         name: name_of(key),
+                        tenant: None,
                     },
                     id,
                     to,
@@ -1451,10 +1496,15 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             ));
         }
     }
+    // Tenant-level objects are in no folder. Their writes come first and
+    // their deletes last, so that a folder object that names one finds it.
+    let tenant = plan_tenant(&report, live, ids, &mut notes, &mut problems)?;
     let mut ops: Vec<Op> = Vec::new();
+    ops.extend(tenant.writes);
     ops.extend(write_order.into_iter().map(|i| writes[i].op.clone()));
     ops.extend(moves);
     ops.extend(delete_order.into_iter().map(|i| deletes[i].op.clone()));
+    ops.extend(tenant.deletes);
 
     if !problems.is_empty() {
         problems.sort();
@@ -1472,7 +1522,370 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
         ops,
         notes,
         warnings: report.warnings,
+        tenant_ids: tenant.ids,
     })
+}
+
+/// The tenant-level part of a plan.
+struct TenantPlan {
+    /// Creates and updates, each collection after the ones it refers to.
+    writes: Vec<Op>,
+    /// Deletes, each collection before the ones it refers to.
+    deletes: Vec<Op>,
+    ids: TenantIds,
+}
+
+/// Plans the tenant-level changes of `report` (see `scope.rs`).
+///
+/// An added object is created, a changed one is updated by the id of its
+/// current revision, and a deleted one is deleted. Where the API keeps
+/// every revision of an object, a delete removes each stored revision with
+/// one operation, lowest revision first, so that a run that stops half way
+/// leaves the current revision in place.
+///
+/// A create or update that names an object the tenant will not have after
+/// the plan is not planned, because the API drops a reference it cannot
+/// resolve (seen live). A delete of an object that an object the plan
+/// leaves or writes still names is a problem, as for folder objects. A
+/// delete that only stored older revisions of a remaining object block is
+/// left out with a note: the API refuses it (seen live), and scmuggler does
+/// not delete single revisions of an object it keeps.
+fn plan_tenant(
+    report: &diff::Report,
+    live: &Snapshot,
+    ids: &IdMap,
+    notes: &mut Vec<String>,
+    problems: &mut Vec<String>,
+) -> Result<TenantPlan> {
+    let mut plan = TenantPlan {
+        writes: Vec::new(),
+        deletes: Vec::new(),
+        ids: TenantIds::new(),
+    };
+    for api in scope::TENANT_APIS.iter().copied() {
+        plan_tenant_api(api, report, live, ids, notes, problems, &mut plan)?;
+    }
+    Ok(plan)
+}
+
+/// A change to one named tenant-level object.
+struct TenantChange<'r> {
+    c: &'static TenantCollection,
+    name: &'r str,
+    kind: Kind,
+    /// The snapshot's object for a create or update.
+    wanted: Option<&'r Value>,
+    /// The tenant's object for an update or delete.
+    current: Option<&'r Value>,
+}
+
+fn plan_tenant_api(
+    api: &'static TenantApi,
+    report: &diff::Report,
+    live: &Snapshot,
+    ids: &IdMap,
+    notes: &mut Vec<String>,
+    problems: &mut Vec<String>,
+    plan: &mut TenantPlan,
+) -> Result<()> {
+    let label = |c: &TenantCollection, name: &str| {
+        format!(
+            "{}/{}",
+            diff::tenant_subject(api.name, Some(c.name)),
+            printable(name)
+        )
+    };
+    let at = |c: &'static TenantCollection, name: &str, revision: Option<u64>| Target {
+        collection: c.name,
+        folder: String::new(),
+        name: name.to_string(),
+        tenant: Some(TenantAt {
+            api: api.name,
+            revision,
+        }),
+    };
+    let mut changes: Vec<TenantChange> = Vec::new();
+    let mut nameless: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for item in &report.items {
+        let (place, key, kind, current, wanted) = match item {
+            Item::Added {
+                place, key, value, ..
+            } => (place, key, Kind::Create, None, Some(value)),
+            Item::Modified {
+                place,
+                key,
+                before,
+                after,
+            } => (place, key, Kind::Update, Some(before), Some(after)),
+            Item::Deleted {
+                place, key, value, ..
+            } => (place, key, Kind::Delete, Some(value), None),
+            _ => continue,
+        };
+        if place.scope != diff::Scope::Tenant || place.folder != api.name {
+            continue;
+        }
+        let Some(c) = place.tenant_collection() else {
+            continue;
+        };
+        match key.object.name.as_deref().filter(|_| key.content.is_none()) {
+            Some(name) => changes.push(TenantChange {
+                c,
+                name,
+                kind,
+                wanted,
+                current,
+            }),
+            None => *nameless.entry(c.name).or_default() += 1,
+        }
+    }
+    for (collection, count) in &nameless {
+        notes.push(format!(
+            "{}: {count} change(s) to objects without a name, which cannot be addressed; not \
+             planned",
+            diff::tenant_subject(api.name, Some(collection))
+        ));
+    }
+
+    // What the tenant holds now, by collection: `None` when it listed none.
+    let mut held: BTreeMap<&'static str, Option<BTreeSet<String>>> = BTreeMap::new();
+    for c in api.collections {
+        let names = live.tenant_listing(api, c)?.map(|items| {
+            items
+                .iter()
+                .filter_map(|v| c.name_of(v))
+                .map(str::to_string)
+                .collect()
+        });
+        held.insert(c.name, names);
+        for (name, revisions) in ids.tenant_objects(api.name, c.name) {
+            if let Some(latest) = revisions.last() {
+                let known = (latest.id.clone(), latest.revision);
+                plan.ids.insert((api.name, c.name, name.to_string()), known);
+            }
+        }
+    }
+    let usable = |c: &TenantCollection, name: &str| {
+        let revisions = ids.revisions(api.name, c.name, name);
+        !revisions.is_empty() && revisions.iter().all(|l| client::is_uuid(&l.id))
+    };
+
+    // Writes, collection by collection, so that a reference is checked
+    // against what the earlier collections will hold after the plan.
+    let mut after: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    let mut written: Vec<&TenantChange> = Vec::new();
+    for c in api.collections {
+        let mut names = held[c.name].clone().unwrap_or_default();
+        let deleted = changes
+            .iter()
+            .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind == Kind::Delete);
+        for change in deleted {
+            names.remove(change.name);
+        }
+        let mut mine: Vec<&TenantChange> = changes
+            .iter()
+            .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind != Kind::Delete)
+            .collect();
+        mine.sort_by_key(|ch| ch.name);
+        for change in mine {
+            let wanted = change
+                .wanted
+                .expect("a create or update has the wanted object");
+            let label = label(c, change.name);
+            let verb = match change.kind {
+                Kind::Create => "create",
+                _ => "update",
+            };
+            let body = c.canonicalize(vec![wanted.clone()]).remove(0);
+            if let Err(why) = c.write_body(wanted, &|_, _| Some((String::new(), None))) {
+                notes.push(format!(
+                    "{label}: a write request cannot carry this object ({why}); not planned"
+                ));
+                continue;
+            }
+            let missing = c.referenced(wanted).into_iter().find(|(reference, name)| {
+                let there = after.get(reference.to).is_some_and(|n| n.contains(*name));
+                let existing = held[reference.to]
+                    .as_ref()
+                    .is_some_and(|n| n.contains(*name));
+                !there || (existing && !usable_in(api, ids, reference.to, name))
+            });
+            if let Some((reference, name)) = missing {
+                notes.push(format!(
+                    "{label}: names `{}` of {}, which the tenant will not have with a usable id \
+                     after this plan, and the API drops a reference it cannot resolve; the \
+                     {verb} is not planned",
+                    printable(name),
+                    diff::tenant_subject(api.name, Some(reference.to))
+                ));
+                continue;
+            }
+            match change.kind {
+                Kind::Create => {
+                    plan.writes.push(Op::Create {
+                        at: at(c, change.name, None),
+                        body,
+                    });
+                    names.insert(change.name.to_string());
+                }
+                _ => {
+                    let current = change.current.expect("an update has the tenant's object");
+                    let before = c.canonicalize(vec![current.clone()]).remove(0);
+                    if before == body {
+                        notes.push(format!(
+                            "{label}: differs only in fields a write does not send; not planned"
+                        ));
+                        continue;
+                    }
+                    let latest = ids.revisions(api.name, c.name, change.name).last();
+                    let Some(id) = latest.map(|l| &l.id).filter(|id| client::is_uuid(id)) else {
+                        problems.push(format!(
+                            "cannot update {label}: the tenant listed no usable id for it"
+                        ));
+                        continue;
+                    };
+                    plan.writes.push(Op::Update {
+                        at: at(c, change.name, None),
+                        id: id.clone(),
+                        before,
+                        body,
+                    });
+                }
+            }
+            written.push(change);
+        }
+        after.insert(c.name, names);
+    }
+
+    // Deletes, the last collection first.
+    let deleting: BTreeSet<(&'static str, &str)> = changes
+        .iter()
+        .filter(|ch| ch.kind == Kind::Delete)
+        .map(|ch| (ch.c.name, ch.name))
+        .collect();
+    for c in api.collections.iter().rev() {
+        let mut mine: Vec<&TenantChange> = changes
+            .iter()
+            .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind == Kind::Delete)
+            .collect();
+        mine.sort_by_key(|ch| ch.name);
+        for change in mine {
+            let label = label(c, change.name);
+            // Objects the plan writes or leaves as they are that name this one.
+            let mut named_by: Vec<String> = Vec::new();
+            // Stored revisions of remaining objects that name it.
+            let mut revisions_naming: Vec<String> = Vec::new();
+            let mut unread: Vec<&'static str> = Vec::new();
+            for referrer in api.collections {
+                if !referrer.refs.iter().any(|r| r.to == c.name) {
+                    continue;
+                }
+                let Some(items) = live.tenant_listing(api, referrer)? else {
+                    unread.push(referrer.name);
+                    continue;
+                };
+                let names_it = |v: &Value| {
+                    referrer
+                        .referenced(v)
+                        .iter()
+                        .any(|(r, n)| r.to == c.name && *n == change.name)
+                };
+                for item in &items {
+                    let Some(name) = referrer.name_of(item) else {
+                        continue;
+                    };
+                    if deleting.contains(&(referrer.name, name)) {
+                        continue;
+                    }
+                    // A write that names an object the plan deletes is never
+                    // planned, so a written referrer no longer names it.
+                    let rewritten = written
+                        .iter()
+                        .any(|w| std::ptr::eq(w.c, referrer) && w.name == name);
+                    if !rewritten && names_it(item) {
+                        named_by.push(label_of(api, referrer, name));
+                        continue;
+                    }
+                    for stored in ids.revisions(api.name, referrer.name, name) {
+                        if stored
+                            .names
+                            .iter()
+                            .any(|(to, n)| *to == c.name && n == change.name)
+                        {
+                            revisions_naming.push(match stored.revision {
+                                Some(r) => {
+                                    format!("revision {r} of {}", label_of(api, referrer, name))
+                                }
+                                None => label_of(api, referrer, name),
+                            });
+                        }
+                    }
+                }
+            }
+            let shown = |found: &[String]| {
+                let mut names: Vec<String> = found.iter().take(REFERRERS_SHOWN).cloned().collect();
+                if found.len() > REFERRERS_SHOWN {
+                    names.push(format!("{} more", found.len() - REFERRERS_SHOWN));
+                }
+                names.join(", ")
+            };
+            if !named_by.is_empty() {
+                problems.push(format!(
+                    "cannot delete {label}: still named by {}, which the plan leaves in place; \
+                     remove the reference in the snapshot's source or keep the object",
+                    shown(&named_by)
+                ));
+                continue;
+            }
+            if !revisions_naming.is_empty() {
+                notes.push(format!(
+                    "{label}: still named by {}; the API keeps every revision of an object and \
+                     refuses this delete while one of them names it, so it is not planned",
+                    shown(&revisions_naming)
+                ));
+                continue;
+            }
+            for referrer in unread {
+                notes.push(format!(
+                    "{}: {} did not list it, so references from it to {label} were not checked",
+                    diff::tenant_subject(api.name, Some(referrer)),
+                    live.shown()
+                ));
+            }
+            if !usable(c, change.name) {
+                problems.push(format!(
+                    "cannot delete {label}: the tenant listed no usable id for it"
+                ));
+                continue;
+            }
+            for stored in ids.revisions(api.name, c.name, change.name) {
+                let revision = match c.every_revision_listed {
+                    true => stored.revision,
+                    false => None,
+                };
+                plan.deletes.push(Op::Delete {
+                    at: at(c, change.name, revision),
+                    id: stored.id.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn label_of(api: &TenantApi, c: &TenantCollection, name: &str) -> String {
+    format!(
+        "{}/{}",
+        diff::tenant_subject(api.name, Some(c.name)),
+        printable(name)
+    )
+}
+
+/// True when the tenant listed the object with ids that can be sent.
+fn usable_in(api: &TenantApi, ids: &IdMap, collection: &str, name: &str) -> bool {
+    ids.revisions(api.name, collection, name)
+        .last()
+        .is_some_and(|l| client::is_uuid(&l.id))
 }
 
 /// The plan as text. The same plan always gives the same bytes. Everything
@@ -1522,6 +1935,12 @@ pub fn render(plan: &Plan) -> String {
     for note in &plan.notes {
         out.push_str(&format!("? {note}\n"));
     }
+    if let Some(apis) = tenant_apis_of(&plan.ops) {
+        out.push_str(&format!(
+            "note: the operations on {apis} are not candidate config; each one is in effect as \
+             soon as it is applied\n"
+        ));
+    }
     let left_out = plan.notes.len();
     match (plan.ops.is_empty(), left_out) {
         (true, 0) => out.push_str("nothing to do: the tenant matches the snapshot\n"),
@@ -1540,6 +1959,22 @@ pub fn render(plan: &Plan) -> String {
         }
     }
     out
+}
+
+/// The tenant-level APIs the operations write to, as `tenant <api>` joined
+/// with commas, or `None` when there is no such operation. Those APIs have
+/// no push: a write changes the tenant at once.
+fn tenant_apis_of(ops: &[Op]) -> Option<String> {
+    let apis: BTreeSet<&str> = ops
+        .iter()
+        .filter_map(|op| at_of(op).tenant.as_ref())
+        .map(|t| t.api)
+        .collect();
+    let shown: Vec<String> = apis
+        .iter()
+        .map(|api| diff::tenant_subject(api, None))
+        .collect();
+    (!shown.is_empty()).then(|| shown.join(", "))
 }
 
 /// Splits each `--map-folder` value at its first `=` into the snapshot's
@@ -1613,6 +2048,61 @@ pub struct Applied {
 /// The id a created rule got, by collection, folder, and name.
 type Created = BTreeMap<(&'static str, String, String), String>;
 
+/// Sends one operation on a tenant-level object. The body gets the id and
+/// revision of every object it names from `known`, and the answer of a
+/// create or update replaces the entry of the written object there.
+fn send_tenant(
+    client: &mut ScmClient,
+    op: &Op,
+    tenant: &TenantAt,
+    known: &mut TenantIds,
+) -> Result<(), ClientError> {
+    let at = at_of(op);
+    let found = scope::api(tenant.api).and_then(|api| Some((api, api.collection(at.collection)?)));
+    let Some((api, c)) = found else {
+        return Err(ClientError::BadArgument(
+            "the plan names a tenant-level collection this version does not know".to_string(),
+        ));
+    };
+    let lookup = |known: &TenantIds, collection: &str, name: &str| {
+        let to = api.collection(collection)?;
+        known.get(&(api.name, to.name, name.to_string())).cloned()
+    };
+    let record = |known: &mut TenantIds, stored: &Value| {
+        let key = (api.name, c.name, at.name.clone());
+        let revision = c
+            .revision_key
+            .and_then(|k| stored.get(k))
+            .and_then(Value::as_u64);
+        // An answer without an id leaves what the tenant listed in place.
+        if let Some(id) = stored.get(c.id_key).and_then(Value::as_str) {
+            known.insert(key, (id.to_string(), revision));
+        }
+    };
+    match op {
+        Op::Create { body, .. } => {
+            let body = c
+                .write_body(body, &|collection, name| lookup(known, collection, name))
+                .map_err(ClientError::BadArgument)?;
+            let stored = client.tenant_create(api, c, &body)?;
+            record(known, &stored);
+            Ok(())
+        }
+        Op::Update { id, body, .. } => {
+            let body = c
+                .write_body(body, &|collection, name| lookup(known, collection, name))
+                .map_err(ClientError::BadArgument)?;
+            let stored = client.tenant_update(api, c, id, &body)?;
+            record(known, &stored);
+            Ok(())
+        }
+        Op::Delete { id, .. } => client.tenant_delete(api, c, id),
+        Op::Move { .. } => Err(ClientError::BadArgument(
+            "a tenant-level object cannot be moved".to_string(),
+        )),
+    }
+}
+
 fn rulebase_of(collection: &str) -> Rulebase {
     if collection == "security-rules-post" {
         Rulebase::Post
@@ -1623,7 +2113,15 @@ fn rulebase_of(collection: &str) -> Rulebase {
 
 /// Sends one operation. A move of a created rule, or to below one, takes
 /// that rule's id from `created`, where the answer to its create put it.
-fn send(client: &mut ScmClient, op: &Op, created: &mut Created) -> Result<(), ClientError> {
+fn send(
+    client: &mut ScmClient,
+    op: &Op,
+    created: &mut Created,
+    known: &mut TenantIds,
+) -> Result<(), ClientError> {
+    if let Some(tenant) = &at_of(op).tenant {
+        return send_tenant(client, op, tenant, known);
+    }
     let (_, c) = collection_named(at_of(op).collection);
     let created_id = |created: &Created, at: &Target, name: &str| {
         created
@@ -1673,6 +2171,7 @@ fn send(client: &mut ScmClient, op: &Op, created: &mut Created) -> Result<(), Cl
 pub fn execute(plan: &Plan, client: &mut ScmClient, progress: &mut dyn Write) -> Applied {
     let total = plan.ops.len();
     let mut created = Created::new();
+    let mut known = plan.tenant_ids.clone();
     let mut say = |line: String| {
         progress
             .write_all(line.as_bytes())
@@ -1697,7 +2196,7 @@ pub fn execute(plan: &Plan, client: &mut ScmClient, progress: &mut dyn Write) ->
                 }),
             };
         }
-        if let Err(e) = send(client, op, &mut created) {
+        if let Err(e) = send(client, op, &mut created, &mut known) {
             let outcome = e.write_outcome();
             return Applied {
                 applied: index + usize::from(outcome == WriteOutcome::Applied),
@@ -1729,8 +2228,31 @@ fn state_of(outcome: WriteOutcome) -> &'static str {
 /// which one failed and how, and every operation that was never sent.
 pub fn report(plan: &Plan, applied: &Applied) -> String {
     let total = plan.ops.len();
-    let pushed = "Nothing was pushed: scmuggler never pushes config, so review and push the \
-                  changes in SCM.\n";
+    // Tenant-level writes need no push. The applied ones are in effect, and
+    // one whose outcome is unknown may be.
+    let sent = &plan.ops[..applied.applied.min(total)];
+    let unknown = applied
+        .failure
+        .as_ref()
+        .filter(|f| f.outcome == WriteOutcome::Unknown)
+        .and_then(|f| plan.ops.get(f.index))
+        .and_then(|op| tenant_apis_of(std::slice::from_ref(op)));
+    let mut pushed = "Nothing was pushed: scmuggler never pushes config, so review and push the \
+                      changes in SCM."
+        .to_string();
+    if let Some(apis) = tenant_apis_of(sent) {
+        pushed.push_str(&format!(
+            " The changes to {apis} need no push and are already in effect."
+        ));
+    }
+    if let Some(api) = unknown {
+        pushed.push_str(&format!(
+            " The change to {api} whose outcome is unknown needs no push and may already be in \
+             effect."
+        ));
+    }
+    pushed.push('\n');
+    let pushed = pushed.as_str();
     let Some(failure) = &applied.failure else {
         return format!("applied all {total} operation(s). {pushed}");
     };
@@ -1774,9 +2296,15 @@ fn unseen_report(plan: &Plan, applied: &Applied, report: &str) -> String {
 
 /// Asks for a `y` on `notices` and reads the answer from `input`.
 fn confirmed(plan: &Plan, input: &mut dyn BufRead, notices: &mut dyn Write) -> Result<bool> {
+    let at_once = match tenant_apis_of(&plan.ops) {
+        Some(apis) => {
+            format!(" The operations on {apis} take effect as soon as they are applied.")
+        }
+        None => String::new(),
+    };
     write!(
         notices,
-        "Apply these {} operation(s) to {} (tsg {})? [y/N] ",
+        "Apply these {} operation(s) to {} (tsg {})?{at_once} [y/N] ",
         plan.ops.len(),
         plan.target.0,
         printable(&plan.target.1)
@@ -1935,6 +2463,7 @@ mod tests {
             collections: names(false),
             before_discovery: false,
             snippets: None,
+            tenant: None,
         }
     }
 
@@ -1979,6 +2508,7 @@ mod tests {
             ids: IdMap::default(),
             tree: Tree::default(),
             warnings: Vec::new(),
+            tenant_warnings: Vec::new(),
         };
         (Snapshot::pulled(shown, pulled), ids)
     }
@@ -2051,6 +2581,7 @@ mod tests {
                 ids: IdMap::default(),
                 tree: Tree::default(),
                 warnings: Vec::new(),
+                tenant_warnings: Vec::new(),
             },
         )
     }
@@ -2149,6 +2680,7 @@ mod tests {
             collection: "addresses",
             folder: "Shared".to_string(),
             name: name.to_string(),
+            tenant: None,
         };
         assert_eq!(
             plan.ops,
@@ -3032,7 +3564,8 @@ mod tests {
                 at: Target {
                     collection: "security-rules",
                     folder: "All".to_string(),
-                    name: "a".to_string()
+                    name: "a".to_string(),
+                    tenant: None,
                 },
                 id: Some(id(1)),
                 to: Anchor::After {
@@ -3058,6 +3591,7 @@ mod tests {
             collection: "security-rules-post",
             folder: "Shared".to_string(),
             name: name.to_string(),
+            tenant: None,
         };
         assert_eq!(
             plan.ops[1..],
@@ -3206,7 +3740,8 @@ mod tests {
                 at: Target {
                     collection: "tags",
                     folder: "Lab".to_string(),
-                    name: "prod".to_string()
+                    name: "prod".to_string(),
+                    tenant: None,
                 },
                 body: json!({"name": "prod", "folder": "Lab", "color": "Red"}),
             }]
@@ -3830,7 +4365,7 @@ mod tests {
     }
 
     fn writes_sent(t: &FakeTransport) -> usize {
-        t.requests()[1..]
+        t.all_requests()[1..]
             .iter()
             .filter(|r| r.method != Method::Get)
             .count()
@@ -4408,6 +4943,7 @@ mod tests {
             collection,
             folder: "Shared".to_string(),
             name: name.to_string(),
+            tenant: None,
         }
     }
 
@@ -4418,6 +4954,7 @@ mod tests {
             ops,
             notes: Vec::new(),
             warnings: Vec::new(),
+            tenant_ids: TenantIds::new(),
         }
     }
 
@@ -7924,5 +8461,1067 @@ mod tests {
         );
         assert!(out.contains("plan: 1 to create, 0 to update, 0 to move, 0 to delete; 2 marked"));
         assert!(out.contains("applied all 1 operation(s)"), "{out}");
+    }
+
+    mod tenant_scope {
+        use super::*;
+
+        const T1: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+        const P1: &str = "bbbbbbbb-0000-4000-8000-000000000001";
+        const P2: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+        const NEW_T: &str = "cccccccc-0000-4000-8000-000000000001";
+        const NEW_P: &str = "dddddddd-0000-4000-8000-000000000001";
+
+        fn raw_topic(name: &str, id: &str, revision: u64, description: &str) -> Value {
+            json!({"topic_name": name, "topic_id": id, "revision": revision,
+                   "description": description, "examples": ["e"],
+                   "tsg_id": "1", "csp_id": "2", "last_modified_ts": "2026-01-01T00:00:00Z"})
+        }
+
+        /// A profile revision as the API lists it; `topics` are the names
+        /// its topic guardrail holds, each with the id `T1`.
+        fn raw_profile(
+            name: &str,
+            id: &str,
+            revision: u64,
+            latency: u64,
+            topics: &[&str],
+        ) -> Value {
+            let refs: Vec<Value> = topics
+                .iter()
+                .map(|t| json!({"topic_name": (*t), "topic_id": T1, "revision": 1, "severity": "medium"}))
+                .collect();
+            json!({"profile_name": name, "profile_id": id, "revision": revision, "active": true,
+            "tsg_id": "1", "csp_id": "2", "created_by": "a@example.com",
+            "updated_by": "a@example.com", "last_modified_ts": "2026-01-01T00:00:00Z",
+            "policy": {"dlp-data-profiles": [], "ai-security-profiles": [{
+                "model-type": "default",
+                "model-configuration": {
+                    "latency": {"max-inline-latency": latency},
+                    "model-protection": [{"name": "topic-guardrails", "action": "block",
+                        "topic-list": [{"action": "block", "topic": refs}]}]
+                }}]}})
+        }
+
+        fn page(key: &str, items: &[Value]) -> String {
+            let total = items.len();
+            let mut body = json!({"next_offset": 0,
+                   "pagination": {"limit": 100, "skip": 0, "total_items": total}});
+            let fields = body.as_object_mut().expect("an object");
+            fields.insert(key.to_string(), Value::Array(items.to_vec()));
+            body.to_string()
+        }
+
+        /// A fake tenant with an empty folder `Shared` and the given
+        /// tenant-level listings.
+        fn lab(topics: &[Value], profiles: &[Value]) -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            t.respond_tenant(200, &page("custom_topics", topics))
+                .respond_tenant(200, &page("ai_profiles", profiles));
+            (client, t)
+        }
+
+        /// A snapshot of a tenant with the given tenant-level listings.
+        fn exported(base: &Scratch, topics: &[Value], profiles: &[Value]) -> std::path::PathBuf {
+            let dir = base.join("snap");
+            let (mut exporter, _) = lab(topics, profiles);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            dir
+        }
+
+        fn sent(t: &FakeTransport) -> Vec<(Method, String, Value)> {
+            t.tenant_requests()
+                .iter()
+                .filter(|r| r.method != Method::Get)
+                .map(|r| {
+                    let path = r
+                        .url
+                        .strip_prefix("https://api.sase.paloaltonetworks.com")
+                        .expect("a tenant API request")
+                        .to_string();
+                    let body = match r.body.is_empty() {
+                        true => Value::Null,
+                        false => crate::json::parse_bytes(&r.body).unwrap(),
+                    };
+                    (r.method, path, body)
+                })
+                .collect()
+        }
+
+        fn topic_refs(body: &Value) -> String {
+            body["policy"]["ai-security-profiles"][0]["model-configuration"]["model-protection"][0]
+                ["topic-list"][0]["topic"]
+                .to_string()
+        }
+
+        #[test]
+        fn a_snapshot_imported_into_the_tenant_it_came_from_has_nothing_to_do() {
+            let topics = [raw_topic("t", T1, 1, "d")];
+            let profiles = [
+                raw_profile("p", P1, 1, 5, &[]),
+                raw_profile("p", P2, 2, 6, &["t"]),
+            ];
+            let base = Scratch::new("import-tenant-same");
+            let snap = exported(&base, &topics, &profiles);
+            let (importer, t) = lab(&topics, &profiles);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap();
+            assert!(
+                out.ends_with("nothing to do: the tenant matches the snapshot\n"),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_new_topic_and_a_profile_that_names_it_are_created_in_that_order() {
+            let base = Scratch::new("import-tenant-create");
+            let snap = exported(
+                &base,
+                &[raw_topic("t", T1, 4, "d")],
+                &[raw_profile("p", P1, 1, 5, &["t"])],
+            );
+            let (importer, t) = lab(&[], &[]);
+            t.respond_tenant(200, &raw_topic("t", NEW_T, 1, "d").to_string())
+                .respond_tenant(200, &raw_profile("p", NEW_P, 1, 5, &["t"]).to_string());
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap();
+
+            let plan_end = out.find("plan: 2 to create, 0 to update, 0 to move, 0 to delete\n");
+            let first_send = out.find("sending create tenant airs/topics/t (1 of 2)\n");
+            assert!(plan_end.unwrap() < first_send.unwrap(), "{out}");
+            assert!(
+                out.starts_with(&format!(
+                    "import {} (tsg tsg-src) into tenant:lab (tsg tsg-lab)\n\
+                     create tenant airs/topics/t\n  +description: d\n  +examples:\n  +  - e\n  \
+                     +topic_name: t\ncreate tenant airs/profiles/p\n  +active: true\n",
+                    snap.display()
+                )),
+                "{out}"
+            );
+            assert!(!out[..plan_end.unwrap()].contains("topic_id"), "{out}");
+            assert!(
+                out.contains("applied create tenant airs/profiles/p\n"),
+                "{out}"
+            );
+            assert!(
+                out.ends_with(
+                    "applied all 2 operation(s). Nothing was pushed: scmuggler never pushes \
+                     config, so review and push the changes in SCM. The changes to tenant airs \
+                     need no push and are already in effect.\n"
+                ),
+                "{out}"
+            );
+
+            let requests = sent(&t);
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].0, Method::Post);
+            assert_eq!(requests[0].1, "/aisec/v1/mgmt/topic");
+            assert_eq!(
+                requests[0].2,
+                json!({"description": "d", "examples": ["e"], "topic_name": "t"})
+            );
+            assert_eq!(requests[1].0, Method::Post);
+            assert_eq!(requests[1].1, "/aisec/v1/mgmt/profile");
+            assert_eq!(
+                topic_refs(&requests[1].2),
+                format!(
+                    r#"[{{"revision":1,"severity":"medium","topic_id":"{NEW_T}","topic_name":"t"}}]"#
+                )
+            );
+            assert!(requests[1].2.get("profile_id").is_none());
+            assert_eq!(requests[1].2["profile_name"], "p");
+            // Until the plan was printed only list requests were sent.
+            let all = t.all_requests();
+            let first_write = all
+                .iter()
+                .position(|r| r.method != Method::Get && !r.url.contains("oauth2"));
+            assert_eq!(first_write, Some(all.len() - 2));
+            assert!(t
+                .tenant_requests()
+                .iter()
+                .all(|r| r.method == Method::Get || !r.retry_safe));
+        }
+
+        #[test]
+        fn a_dry_run_sends_no_write() {
+            let base = Scratch::new("import-tenant-dry");
+            let snap = exported(&base, &[raw_topic("t", T1, 4, "d")], &[]);
+            let (importer, t) = lab(&[], &[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            result.unwrap();
+            assert!(out.contains("create tenant airs/topics/t\n"), "{out}");
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_changed_topic_and_profile_are_updated_by_the_id_of_the_current_revision() {
+            let base = Scratch::new("import-tenant-update");
+            let snap = exported(
+                &base,
+                &[raw_topic("t", T1, 9, "new text")],
+                &[raw_profile("p", P1, 1, 7, &["t"])],
+            );
+            let (importer, t) = lab(
+                &[raw_topic("t", T1, 3, "old text")],
+                &[
+                    raw_profile("p", P1, 1, 5, &[]),
+                    raw_profile("p", P2, 2, 6, &["t"]),
+                ],
+            );
+            t.respond_tenant(200, &raw_topic("t", T1, 4, "new text").to_string())
+                .respond_tenant(200, &raw_profile("p", NEW_P, 3, 7, &["t"]).to_string());
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains(
+                    "update tenant airs/topics/t\n  @@ -1,3 +1,3 @@\n  -description: old text\n  \
+                     +description: new text\n   examples:\n     - e\n"
+                ),
+                "{out}"
+            );
+            assert!(out.contains("update tenant airs/profiles/p\n"), "{out}");
+            assert!(out.contains("plan: 0 to create, 2 to update, 0 to move, 0 to delete\n"));
+
+            let requests = sent(&t);
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].0, Method::Put);
+            assert_eq!(requests[0].1, format!("/aisec/v1/mgmt/topic/uuid/{T1}"));
+            assert_eq!(requests[1].0, Method::Put);
+            assert_eq!(requests[1].1, format!("/aisec/v1/mgmt/profile/uuid/{P2}"));
+            // The reference carries the revision the topic update answered with.
+            assert_eq!(
+                topic_refs(&requests[1].2),
+                format!(
+                    r#"[{{"revision":4,"severity":"medium","topic_id":"{T1}","topic_name":"t"}}]"#
+                )
+            );
+        }
+
+        #[test]
+        fn a_profile_is_deleted_revision_by_revision_before_the_topic_it_names() {
+            let base = Scratch::new("import-tenant-delete");
+            let snap = exported(&base, &[], &[]);
+            let (importer, t) = lab(
+                &[raw_topic("t", T1, 3, "d")],
+                &[
+                    raw_profile("p", P2, 2, 6, &["t"]),
+                    raw_profile("p", P1, 1, 5, &[]),
+                ],
+            );
+            for _ in 0..3 {
+                t.respond_tenant(200, "\"successfully deleted\"");
+            }
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains(
+                    "delete tenant airs/profiles/p (revision 1)\ndelete tenant airs/profiles/p \
+                     (revision 2)\ndelete tenant airs/topics/t\nnote: the operations on tenant airs \
+                     are not candidate config; each one is in effect as soon as it is \
+                     applied\nplan: 0 to create, 0 to update, 0 to move, 3 to delete\n"
+                ),
+                "{out}"
+            );
+            let requests = sent(&t);
+            let paths: Vec<&str> = requests.iter().map(|r| r.1.as_str()).collect();
+            assert_eq!(
+                paths,
+                [
+                    format!("/aisec/v1/mgmt/profile/{P1}"),
+                    format!("/aisec/v1/mgmt/profile/{P2}"),
+                    format!("/aisec/v1/mgmt/topic/{T1}"),
+                ]
+            );
+            assert!(requests
+                .iter()
+                .all(|r| r.0 == Method::Delete && r.2 == Value::Null));
+        }
+
+        #[test]
+        fn a_topic_that_a_kept_profile_names_cannot_be_deleted() {
+            let base = Scratch::new("import-tenant-dangling");
+            let snap = exported(&base, &[], &[raw_profile("p", P1, 1, 5, &[])]);
+            // The snapshot keeps the profile with its reference to `t` and
+            // holds neither topic, so the plan would delete `t` and `u`.
+            let kept = raw_profile("p", P1, 1, 5, &["t"]);
+            let (importer, t) = lab(
+                &[raw_topic("t", T1, 3, "d"), raw_topic("u", NEW_T, 1, "d")],
+                &[kept],
+            );
+            let snap_profiles = snap.join("tenant/airs/profiles.yaml");
+            let text = std::fs::read_to_string(&snap_profiles).unwrap();
+            let with_ref = text.replace(
+                "                  topic: []\n",
+                "                  topic:\n                    - severity: medium\n                      topic_name: t\n",
+            );
+            assert_ne!(text, with_ref);
+            std::fs::write(&snap_profiles, with_ref).unwrap();
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            let e = result.unwrap_err().to_string();
+            assert!(
+                e.contains(
+                    "cannot delete tenant airs/topics/t: still named by tenant airs/profiles/p, \
+                     which the plan leaves in place"
+                ),
+                "{e}"
+            );
+            assert!(!e.contains("airs/topics/u"), "{e}");
+            assert_eq!(out, "");
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_topic_only_an_older_revision_names_is_not_deleted_and_the_plan_says_so() {
+            let base = Scratch::new("import-tenant-old-revision");
+            let snap = exported(&base, &[], &[raw_profile("p", P2, 2, 6, &[])]);
+            let (importer, t) = lab(
+                &[raw_topic("t", T1, 3, "d")],
+                &[
+                    raw_profile("p", P1, 1, 6, &["t"]),
+                    raw_profile("p", P2, 2, 6, &[]),
+                ],
+            );
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains(
+                    "? tenant airs/topics/t: still named by revision 1 of tenant airs/profiles/p; \
+                     the API keeps every revision of an object and refuses this delete while one \
+                     of them names it, so it is not planned\nnothing to do in what was planned; 1 \
+                     marked `?` not planned\n"
+                ),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_profile_that_names_a_topic_the_tenant_will_not_have_is_not_written() {
+            let base = Scratch::new("import-tenant-unresolved");
+            let snap = exported(
+                &base,
+                &[raw_topic("t", T1, 1, "d")],
+                &[raw_profile("p", P1, 1, 5, &["t"])],
+            );
+            std::fs::write(snap.join("tenant/airs/topics.yaml"), "[]\n").unwrap();
+            let (importer, t) = lab(&[], &[]);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains(
+                    "? tenant airs/profiles/p: names `t` of tenant airs/topics, which the tenant \
+                     will not have with a usable id after this plan, and the API drops a \
+                     reference it cannot resolve; the create is not planned\n"
+                ),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_snapshot_without_tenant_data_never_deletes_the_tenant_config() {
+            let base = Scratch::new("import-tenant-older");
+            let snap = exported(&base, &[], &[]);
+            let manifest = snap.join("manifest.yaml");
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            let (at, end) = (
+                text.find("tenant:\n").unwrap(),
+                text.find("tool_version:").unwrap(),
+            );
+            std::fs::write(&manifest, format!("{}{}", &text[..at], &text[end..])).unwrap();
+            std::fs::remove_dir_all(snap.join("tenant")).unwrap();
+
+            let (importer, t) = lab(
+                &[raw_topic("t", T1, 3, "d")],
+                &[raw_profile("p", P1, 1, 5, &["t"])],
+            );
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains(&format!(
+                    "? tenant airs: not exported to {} (written before tenant-level config was \
+                     exported, or limited with --folder), not compared\nnothing to do in what was \
+                     planned; 1 marked `?` not planned\n",
+                    snap.display()
+                )),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_tenant_that_does_not_serve_the_api_gets_no_tenant_operation() {
+            let base = Scratch::new("import-tenant-unavailable");
+            let snap = exported(
+                &base,
+                &[raw_topic("t", T1, 1, "d")],
+                &[raw_profile("p", P1, 1, 5, &["t"])],
+            );
+            let (importer, t) = client(&FOLDERS[1..], &Vec::new());
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains(
+                    "? tenant airs/topics: not available in tenant:lab (the API did not list it), \
+                     not compared\n? tenant airs/profiles: not available in tenant:lab (the API \
+                     did not list it), not compared\nnothing to do in what was planned; 2 marked \
+                     `?` not planned\n"
+                ),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn the_first_failure_stops_the_run_and_the_report_names_what_was_not_sent() {
+            let base = Scratch::new("import-tenant-stop");
+            let snap = exported(
+                &base,
+                &[raw_topic("t", T1, 4, "d"), raw_topic("u", NEW_P, 4, "d")],
+                &[raw_profile("p", P1, 1, 5, &["t"])],
+            );
+            let (importer, t) = lab(&[], &[]);
+            t.respond_tenant(200, &raw_topic("t", NEW_T, 1, "d").to_string())
+                .respond_tenant(409, "\"Custom topic already exists with name u\"");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            let e = result.unwrap_err().to_string();
+            assert_eq!(
+                e,
+                "the import stopped at operation 2 of 3: 1 applied, 1 failed and was not applied, \
+                 1 not sent"
+            );
+            assert!(
+                out.contains(
+                    "FAILED create tenant airs/topics/u: POST /aisec/v1/mgmt/topic: HTTP 409: \
+                     \"Custom topic already exists with name u\"\napplied 1 of 3 operation(s); 1 \
+                     failed and was not applied; 1 not sent\nnot sent: create tenant \
+                     airs/profiles/p\n"
+                ),
+                "{out}"
+            );
+            assert_eq!(sent(&t).len(), 2);
+        }
+
+        #[test]
+        fn a_create_answer_without_an_id_stops_the_write_that_needs_it_before_it_is_sent() {
+            let base = Scratch::new("import-tenant-no-id");
+            let snap = exported(
+                &base,
+                &[raw_topic("t", T1, 4, "d")],
+                &[raw_profile("p", P1, 1, 5, &["t"])],
+            );
+            let (importer, t) = lab(&[], &[]);
+            t.respond_tenant(200, r#"{"topic_name": "t"}"#);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_err());
+            assert!(
+                out.contains(
+                    "FAILED create tenant airs/profiles/p: request not sent: a reference under"
+                ),
+                "{out}"
+            );
+            assert_eq!(sent(&t).len(), 1);
+        }
+
+        #[test]
+        fn an_unknown_outcome_of_a_tenant_write_is_reported_as_unknown() {
+            let base = Scratch::new("import-tenant-unknown");
+            let snap = exported(&base, &[raw_topic("t", T1, 4, "d")], &[]);
+            let (importer, t) = lab(&[], &[]);
+            t.respond_tenant(503, "\"busy\"");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_err());
+            assert!(
+                out.contains("UNKNOWN create tenant airs/topics/t: "),
+                "{out}"
+            );
+            assert_eq!(sent(&t).len(), 1, "a write is never repeated");
+        }
+
+        #[test]
+        fn names_from_tenant_config_are_escaped_in_the_plan() {
+            let base = Scratch::new("import-tenant-escape");
+            let snap = exported(&base, &[raw_topic("x\u{1b}[2K", T1, 4, "d\u{202e}")], &[]);
+            let (importer, _) = lab(&[], &[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains("create tenant airs/topics/x\\u{1b}[2K\n"),
+                "{out:?}"
+            );
+            assert!(
+                !out.contains('\u{1b}') && !out.contains('\u{202e}'),
+                "{out:?}"
+            );
+        }
+
+        #[test]
+        fn a_tenant_object_without_a_usable_id_cannot_be_updated_or_deleted() {
+            let base = Scratch::new("import-tenant-bad-id");
+            let snap = exported(&base, &[raw_topic("t", T1, 4, "new")], &[]);
+            let (importer, t) = lab(
+                &[
+                    raw_topic("t", "not-a-uuid/../x", 1, "old"),
+                    raw_topic("gone", "also bad", 1, "d"),
+                ],
+                &[],
+            );
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            let e = result.unwrap_err().to_string();
+            assert!(
+                e.contains(
+                    "cannot update tenant airs/topics/t: the tenant listed no usable id for it"
+                ),
+                "{e}"
+            );
+            assert!(
+                e.contains(
+                    "cannot delete tenant airs/topics/gone: the tenant listed no usable id for it"
+                ),
+                "{e}"
+            );
+            assert_eq!(out, "");
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn tenant_writes_come_before_folder_writes_and_tenant_deletes_after_folder_deletes() {
+            let base = Scratch::new("import-tenant-order");
+            let dir = base.join("snap");
+            let source: Files = vec![("Shared", "tags", vec![tag(1, "new-tag", "Shared")])];
+            let (mut exporter, t) = client(&FOLDERS[1..], &source);
+            t.respond_tenant(
+                200,
+                &page("custom_topics", &[raw_topic("new-topic", T1, 1, "d")]),
+            )
+            .respond_tenant(200, &page("ai_profiles", &[]));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+
+            let target: Files = vec![("Shared", "tags", vec![tag(2, "old-tag", "Shared")])];
+            let (importer, t) = client(&FOLDERS[1..], &target);
+            t.respond_tenant(
+                200,
+                &page("custom_topics", &[raw_topic("old-topic", P1, 1, "d")]),
+            )
+            .respond_tenant(200, &page("ai_profiles", &[]));
+            let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+            result.unwrap();
+            let ops: Vec<&str> = out
+                .lines()
+                .filter(|l| l.starts_with("create ") || l.starts_with("delete "))
+                .collect();
+            assert_eq!(
+                ops,
+                [
+                    "create tenant airs/topics/new-topic",
+                    "create Shared/tags/new-tag",
+                    "delete Shared/tags/old-tag",
+                    "delete tenant airs/topics/old-topic",
+                ]
+            );
+        }
+
+        fn tenant_op(collection: &'static str, name: &str, revision: Option<u64>) -> Target {
+            Target {
+                collection,
+                folder: String::new(),
+                name: name.to_string(),
+                tenant: Some(TenantAt {
+                    api: "airs",
+                    revision,
+                }),
+            }
+        }
+
+        fn create_topic(name: &str) -> Op {
+            Op::Create {
+                at: tenant_op("topics", name, None),
+                body: json!({"topic_name": name}),
+            }
+        }
+
+        fn delete_topic(name: &str) -> Op {
+            Op::Delete {
+                at: tenant_op("topics", name, None),
+                id: T1.to_string(),
+            }
+        }
+
+        fn create_tag(name: &str) -> Op {
+            Op::Create {
+                at: at("tags", name),
+                body: json!({"name": name}),
+            }
+        }
+
+        fn delete_tag(name: &str) -> Op {
+            Op::Delete {
+                at: at("tags", name),
+                id: T1.to_string(),
+            }
+        }
+
+        fn stopped(applied: usize, index: usize, outcome: WriteOutcome) -> Applied {
+            Applied {
+                applied,
+                failure: Some(Failure {
+                    index,
+                    outcome,
+                    message: "why".to_string(),
+                }),
+            }
+        }
+
+        const PUSH: &str = "Nothing was pushed: scmuggler never pushes config, so review and \
+                            push the changes in SCM.";
+
+        #[test]
+        fn a_tenant_write_that_was_refused_first_leaves_nothing_to_push_or_check() {
+            let plan = plan_of(vec![create_topic("t"), create_tag("x")]);
+            assert_eq!(
+                report(&plan, &stopped(0, 0, WriteOutcome::NotApplied)),
+                "FAILED create tenant airs/topics/t: why\napplied 0 of 2 operation(s); 1 failed \
+                 and was not applied; 1 not sent\nnot sent: create Shared/tags/x\n"
+            );
+        }
+
+        #[test]
+        fn a_tenant_write_with_an_unknown_outcome_may_already_be_in_effect() {
+            let plan = plan_of(vec![create_topic("t"), create_tag("x")]);
+            assert_eq!(
+                report(&plan, &stopped(0, 0, WriteOutcome::Unknown)),
+                format!(
+                    "UNKNOWN create tenant airs/topics/t: why\napplied 0 of 2 operation(s); the \
+                     outcome of 1 is unknown; 1 not sent\nnot sent: create Shared/tags/x\n{PUSH} \
+                     The change to tenant airs whose outcome is unknown needs no push and may \
+                     already be in effect.\n"
+                )
+            );
+        }
+
+        #[test]
+        fn an_applied_tenant_write_is_named_as_in_effect_when_a_folder_write_fails_after_it() {
+            let plan = plan_of(vec![create_topic("t"), create_tag("x"), delete_topic("u")]);
+            assert_eq!(
+                report(&plan, &stopped(1, 1, WriteOutcome::NotApplied)),
+                format!(
+                    "FAILED create Shared/tags/x: why\napplied 1 of 3 operation(s); 1 failed and \
+                     was not applied; 1 not sent\nnot sent: delete tenant airs/topics/u\n{PUSH} \
+                     The changes to tenant airs need no push and are already in effect.\n"
+                )
+            );
+        }
+
+        #[test]
+        fn a_tenant_operation_that_failed_or_was_never_sent_is_not_named_as_in_effect() {
+            let plan = plan_of(vec![create_tag("x"), delete_tag("y"), delete_topic("u")]);
+            // The folder delete fails; the tenant delete was never sent.
+            assert_eq!(
+                report(&plan, &stopped(1, 1, WriteOutcome::NotApplied)),
+                format!(
+                    "FAILED delete Shared/tags/y: why\napplied 1 of 3 operation(s); 1 failed and \
+                     was not applied; 1 not sent\nnot sent: delete tenant airs/topics/u\n{PUSH}\n"
+                )
+            );
+            // The tenant delete is refused; nothing of that API changed.
+            assert_eq!(
+                report(&plan, &stopped(2, 2, WriteOutcome::NotApplied)),
+                format!(
+                    "FAILED delete tenant airs/topics/u: why\napplied 2 of 3 operation(s); 1 \
+                     failed and was not applied; 0 not sent\n{PUSH}\n"
+                )
+            );
+            // An applied tenant write and a later tenant write of unknown outcome.
+            let plan = plan_of(vec![create_topic("t"), create_topic("v")]);
+            assert_eq!(
+                report(&plan, &stopped(1, 1, WriteOutcome::Unknown)),
+                format!(
+                    "UNKNOWN create tenant airs/topics/v: why\napplied 1 of 2 operation(s); the \
+                     outcome of 1 is unknown; 0 not sent\n{PUSH} The changes to tenant airs need \
+                     no push and are already in effect. The change to tenant airs whose outcome \
+                     is unknown needs no push and may already be in effect.\n"
+                )
+            );
+        }
+
+        #[test]
+        fn an_update_answer_without_an_id_keeps_the_id_the_tenant_listed() {
+            let base = Scratch::new("import-tenant-keep-id");
+            let snap = exported(
+                &base,
+                &[raw_topic("t", T1, 9, "new text")],
+                &[raw_profile("p", P1, 1, 7, &["t"])],
+            );
+            let (importer, t) = lab(
+                &[raw_topic("t", T1, 3, "old text")],
+                &[raw_profile("p", P1, 1, 5, &["t"])],
+            );
+            t.respond_tenant(200, r#"{"topic_name": "t"}"#)
+                .respond_tenant(200, &raw_profile("p", NEW_P, 2, 7, &["t"]).to_string());
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap_or_else(|e| panic!("{e}\n{out}"));
+            let requests = sent(&t);
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                topic_refs(&requests[1].2),
+                format!(
+                    r#"[{{"revision":3,"severity":"medium","topic_id":"{T1}","topic_name":"t"}}]"#
+                )
+            );
+        }
+
+        #[test]
+        fn the_question_says_that_tenant_level_changes_take_effect_at_once() {
+            let base = Scratch::new("import-tenant-prompt");
+            let snap = exported(&base, &[raw_topic("t", T1, 4, "d")], &[]);
+            let (importer, t) = lab(&[], &[]);
+            let mut input = answer("n\n");
+            let (result, _, notices) = apply_with(&snap, Consent::Ask(&mut input), importer, &t);
+            assert!(result.is_err());
+            assert!(
+                notices.ends_with(
+                    "Apply these 1 operation(s) to tenant:lab (tsg tsg-lab)? The operations on \
+                     tenant airs take effect as soon as they are applied. [y/N] "
+                ),
+                "{notices}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn the_plan_is_complete_on_the_output_before_the_first_tenant_write() {
+            let base = Scratch::new("import-tenant-watched");
+            let snap = exported(&base, &[raw_topic("t", T1, 4, "d")], &[]);
+            let (importer, t) = lab(&[], &[]);
+            t.respond_tenant(200, &raw_topic("t", NEW_T, 1, "d").to_string());
+            let (result, out, _) = apply_with(&snap, Consent::Yes, importer, &t);
+            result.unwrap();
+            let text = out.text();
+            let plan_end = text.find("plan: 1 to create").unwrap();
+            let line_end = plan_end + text[plan_end..].find('\n').unwrap() + 1;
+            assert_eq!(out.writes_sent_by(line_end), 0);
+            let sending = text
+                .find("sending create tenant airs/topics/t (1 of 1)\n")
+                .unwrap();
+            assert_eq!(out.writes_sent_by(sending + 10), 0);
+            assert_eq!(out.writes_sent_by(text.len()), 1);
+            assert_eq!(writes_sent(&t), 1);
+        }
+
+        #[test]
+        fn a_profile_write_carries_the_id_and_revision_of_a_topic_the_plan_does_not_touch() {
+            let topics = [raw_topic("t", T1, 3, "d")];
+            let base = Scratch::new("import-tenant-untouched-topic");
+            let snap = exported(&base, &topics, &[raw_profile("p", P1, 1, 5, &["t"])]);
+            let (importer, t) = lab(&topics, &[]);
+            t.respond_tenant(200, &raw_profile("p", NEW_P, 1, 5, &["t"]).to_string());
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap_or_else(|e| panic!("{e}\n{out}"));
+            let requests = sent(&t);
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                topic_refs(&requests[0].2),
+                format!(
+                    r#"[{{"revision":3,"severity":"medium","topic_id":"{T1}","topic_name":"t"}}]"#
+                )
+            );
+        }
+
+        #[test]
+        fn dropping_a_topic_from_a_profile_updates_the_profile_and_leaves_the_topic_with_a_note() {
+            let base = Scratch::new("import-tenant-drop-topic");
+            let snap = exported(&base, &[], &[raw_profile("p", P1, 1, 5, &[])]);
+            let (importer, t) = lab(
+                &[raw_topic("t", T1, 3, "d")],
+                &[raw_profile("p", P1, 1, 5, &["t"])],
+            );
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            result.unwrap_or_else(|e| panic!("{e}\n{out}"));
+            assert!(out.contains("update tenant airs/profiles/p\n"), "{out}");
+            assert!(!out.contains("delete tenant airs/topics/t"), "{out}");
+            assert!(
+                out.contains(
+                    "? tenant airs/topics/t: still named by revision 1 of tenant \
+                     airs/profiles/p; the API keeps every revision"
+                ),
+                "{out}"
+            );
+            assert!(
+                out.contains("plan: 0 to create, 1 to update, 0 to move, 0 to delete; 1 marked")
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_new_profile_that_names_a_topic_the_plan_deletes_is_not_written_and_the_topic_goes() {
+            let base = Scratch::new("import-tenant-write-names-deleted");
+            let snap = exported(
+                &base,
+                &[raw_topic("t", T1, 1, "d")],
+                &[raw_profile("p", P1, 1, 5, &["t"])],
+            );
+            std::fs::write(snap.join("tenant/airs/topics.yaml"), "[]\n").unwrap();
+            let (importer, t) = lab(&[raw_topic("t", T1, 3, "d")], &[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            result.unwrap_or_else(|e| panic!("{e}\n{out}"));
+            assert!(
+                out.ends_with(
+                    "delete tenant airs/topics/t\n? tenant airs/profiles/p: names `t` of tenant \
+                     airs/topics, which the tenant will not have with a usable id after this \
+                     plan, and the API drops a reference it cannot resolve; the create is not \
+                     planned\nnote: the operations on tenant airs are not candidate config; each \
+                     one is in effect as soon as it is applied\nplan: 0 to create, 0 to update, 0 \
+                     to move, 1 to delete; 1 marked `?` not planned\n"
+                ),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_topic_delete_says_when_the_profiles_that_could_name_it_were_not_listed() {
+            let base = Scratch::new("import-tenant-unread-referrers");
+            let snap = exported(&base, &[], &[]);
+            let (importer, t) = client(&FOLDERS[1..], &Vec::new());
+            t.respond_tenant(200, &page("custom_topics", &[raw_topic("t", T1, 3, "d")]))
+                .respond_tenant(403, "\"no\"");
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            result.unwrap_or_else(|e| panic!("{e}\n{out}"));
+            assert!(out.contains("delete tenant airs/topics/t\n"), "{out}");
+            assert!(
+                out.contains(
+                    "? tenant airs/profiles: tenant:lab did not list it, so references from it \
+                     to tenant airs/topics/t were not checked\n"
+                ),
+                "{out}"
+            );
+        }
+
+        #[test]
+        fn a_snapshot_that_was_refused_a_collection_plans_nothing_for_it() {
+            let base = Scratch::new("import-tenant-snapshot-refused");
+            let dir = base.join("snap");
+            let (mut exporter, t) = client(&FOLDERS[1..], &Vec::new());
+            t.respond_tenant(200, &page("custom_topics", &[]))
+                .respond_tenant(404, "\"no\"");
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let (importer, t) = lab(&[], &[raw_profile("p", P1, 1, 5, &[])]);
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            result.unwrap_or_else(|e| panic!("{e}\n{out}"));
+            assert!(
+                out.ends_with(&format!(
+                    "? tenant airs/profiles: not available in {} (the API did not list it), not \
+                     compared\nnothing to do in what was planned; 1 marked `?` not planned\n",
+                    dir.display()
+                )),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_delete_needs_a_usable_id_for_every_revision() {
+            let base = Scratch::new("import-tenant-one-bad-revision");
+            let snap = exported(&base, &[], &[]);
+            let (importer, t) = lab(
+                &[],
+                &[
+                    raw_profile("p", P1, 1, 5, &[]),
+                    raw_profile("p", "bad id", 2, 5, &[]),
+                ],
+            );
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            let e = result.unwrap_err().to_string();
+            assert!(
+                e.contains("cannot delete tenant airs/profiles/p: the tenant listed no usable id"),
+                "{e}"
+            );
+            assert_eq!(out, "");
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn an_object_the_tenant_listed_without_an_id_cannot_be_deleted() {
+            let base = Scratch::new("import-tenant-no-id-delete");
+            let snap = exported(&base, &[], &[]);
+            let bare = json!({"topic_name": "t", "description": "d", "examples": []});
+            let (importer, t) = lab(&[bare], &[]);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            let e = result.unwrap_err().to_string();
+            assert!(
+                e.contains("cannot delete tenant airs/topics/t: the tenant listed no usable id"),
+                "{e}"
+            );
+            assert_eq!(out, "");
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_profile_that_names_a_topic_listed_with_a_bad_id_is_not_written() {
+            let base = Scratch::new("import-tenant-bad-topic-id");
+            let snap = exported(
+                &base,
+                &[raw_topic("t", T1, 3, "d")],
+                &[raw_profile("p", P1, 1, 5, &["t"])],
+            );
+            let (importer, t) = lab(&[raw_topic("t", "x/../y", 3, "d")], &[]);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap_or_else(|e| panic!("{e}\n{out}"));
+            assert!(
+                out.contains(
+                    "? tenant airs/profiles/p: names `t` of tenant airs/topics, which the tenant \
+                     will not have with a usable id after this plan"
+                ),
+                "{out}"
+            );
+            assert!(
+                out.contains("nothing to do in what was planned; 1 marked"),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_snapshot_object_that_differs_only_in_server_keys_gives_a_note_and_no_request() {
+            let profiles = [raw_profile("p", P1, 1, 5, &["t"])];
+            let topics = [raw_topic("t", T1, 3, "d")];
+            let base = Scratch::new("import-tenant-noop-update");
+            let snap = exported(&base, &topics, &profiles);
+            let file = snap.join("tenant/airs/profiles.yaml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            let edited = text
+                .replace("  profile_name: p\n", "  profile_name: p\n  revision: 7\n")
+                .replace(
+                    "                      topic_name: t\n",
+                    "                      topic_id: from-another-tenant\n                      topic_name: t\n",
+                );
+            assert!(edited.contains("revision: 7"), "{edited}");
+            assert!(edited.contains("topic_id: from-another-tenant"), "{edited}");
+            std::fs::write(&file, edited).unwrap();
+            let (importer, t) = lab(&topics, &profiles);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap_or_else(|e| panic!("{e}\n{out}"));
+            assert!(
+                out.ends_with(
+                    "? tenant airs/profiles/p: differs only in fields a write does not send; not \
+                     planned\nnothing to do in what was planned; 1 marked `?` not planned\n"
+                ),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn names_are_escaped_in_revision_deletes_and_in_the_notes_about_references() {
+            let bad = "p\u{1b}[2K";
+            let topic = "t\u{202e}";
+            let base = Scratch::new("import-tenant-escape-more");
+            let snap = exported(&base, &[], &[]);
+            let (importer, _) = lab(&[], &[raw_profile(bad, P1, 1, 5, &[])]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains("delete tenant airs/profiles/p\\u{1b}[2K (revision 1)\n"),
+                "{out:?}"
+            );
+
+            // A kept profile names the topic to delete: the problem names both.
+            let (importer, _) = lab(
+                &[raw_topic(topic, T1, 1, "d")],
+                &[raw_profile(bad, P1, 1, 5, &[topic])],
+            );
+            let kept = Scratch::new("import-tenant-escape-kept");
+            let snap = exported(&kept, &[], &[raw_profile(bad, P1, 1, 5, &[topic])]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            let e = result.unwrap_err().to_string();
+            assert!(
+                e.contains(
+                    "cannot delete tenant airs/topics/t\\u{202e}: still named by tenant \
+                     airs/profiles/p\\u{1b}[2K, which"
+                ),
+                "{e:?}"
+            );
+            assert_eq!(out, "");
+
+            // A new profile names a topic the tenant will not have.
+            let (importer, _) = lab(&[], &[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains(
+                    "? tenant airs/profiles/p\\u{1b}[2K: names `t\\u{202e}` of tenant airs/topics,"
+                ),
+                "{out:?}"
+            );
+            assert!(
+                !out.contains('\u{1b}') && !out.contains('\u{202e}'),
+                "{out:?}"
+            );
+        }
+
+        #[test]
+        fn changes_to_tenant_objects_without_a_name_get_one_note() {
+            let base = Scratch::new("import-tenant-nameless");
+            let snap = exported(&base, &[], &[]);
+            let bare = json!({"topic_id": T1, "description": "d", "examples": []});
+            let (importer, t) = lab(&[bare], &[]);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap_or_else(|e| panic!("{e}\n{out}"));
+            assert!(
+                out.ends_with(
+                    "? tenant airs/topics: 1 change(s) to objects without a name, which cannot \
+                     be addressed; not planned\nnothing to do in what was planned; 1 marked `?` \
+                     not planned\n"
+                ),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn an_object_a_write_cannot_carry_gets_a_note_and_no_request() {
+            let base = Scratch::new("import-tenant-empty-name");
+            let snap = exported(&base, &[raw_topic("", T1, 1, "d")], &[]);
+            let (importer, t) = lab(&[], &[]);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap_or_else(|e| panic!("{e}\n{out}"));
+            assert!(
+                out.contains(
+                    "? tenant airs/topics/: a write request cannot carry this object (the object \
+                     has no `topic_name`); not planned\n"
+                ),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
+
+        #[test]
+        fn a_snapshot_with_an_api_this_version_does_not_know_gets_a_note() {
+            let base = Scratch::new("import-tenant-unknown-api");
+            let snap = exported(&base, &[], &[]);
+            let manifest = snap.join("manifest.yaml");
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            let edited = text.replace(
+                "tenant:\n",
+                "tenant:\n  - api: future-api\n    collections:\n      - things\n",
+            );
+            assert_ne!(edited, text);
+            std::fs::write(&manifest, edited).unwrap();
+            std::fs::create_dir_all(snap.join("tenant/future-api")).unwrap();
+            let (importer, t) = lab(&[], &[]);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            result.unwrap_or_else(|e| panic!("{e}\n{out}"));
+            assert!(
+                out.ends_with(&format!(
+                    "? tenant future-api: {} holds it, and this version of scmuggler does not \
+                     know that API, not compared\nnothing to do in what was planned; 1 marked `?` \
+                     not planned\n",
+                    snap.display()
+                )),
+                "{out}"
+            );
+            assert!(sent(&t).is_empty());
+        }
     }
 }

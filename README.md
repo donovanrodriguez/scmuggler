@@ -17,7 +17,9 @@ _#######`   ###.
 
 scmuggler smuggles Palo Alto Strata Cloud Manager (SCM) configs across tenant
 borders. It exports a tenant's config to a directory of YAML files, compares two
-snapshots or live tenants, and imports a snapshot into another tenant.
+snapshots or live tenants, and imports a snapshot into another tenant. Next to
+the folder config it handles the tenant-level AI Security (Prisma AIRS)
+profiles and custom topics.
 
 ```
 scmuggler folders --tenant prod                                # list the folders
@@ -39,14 +41,26 @@ tested.
 | `export` | Yes, read-only | Two exports in a row give byte-identical files |
 | `diff` | Yes, read-only | Snapshot against tenant and tenant against itself |
 | `import` (dry run) | Yes, read-only | Sends list requests only |
-| `import --apply` | No | Tested against a fake API only. It has never written to a real tenant |
+| `import --apply` | Yes, on test objects in one lab tenant | Creates, updates, moves, and deletes were applied and removed again. See the list below for what was not tried |
 
-One part of the tool is not proven:
+`import --apply` ran against the lab tenant on 2026-12-06 with objects named
+`scmuggler-test-*`: tags, addresses, an address group, a service, a service
+group, and pre security rules in one leaf folder, with moves to the top and
+after another rule, and an AI Security topic and profile. Every plan applied
+as printed, the diffs afterwards were clean apart from defaults the server
+adds, and the tenant was restored.
 
-- `import --apply` builds its write requests from the published OpenAPI
-  specs. No write request has been sent to a real tenant, so the first real
-  run can find differences. Try it on a throwaway object in a test folder
-  first.
+These parts of `import --apply` were not tried against a real tenant:
+
+- the HTTP 409 answers for folder config (an existing name, a delete of a
+  referenced object)
+- an update that changes more than one field, so whether SCM replaces or
+  merges the object is not known
+- writes to a post rulebase, and a rule that changes rulebase
+- a failure in the middle of a plan, which was tested against a fake API only
+- a profile that names DLP data profiles, and a tenant without AI Security
+
+Try a new kind of change on a test object first.
 
 Everything was verified on one lab tenant on Linux. macOS and Windows were not
 tried.
@@ -173,6 +187,12 @@ folders are not included.
 Seven collections are exported per folder: `addresses`, `address-groups`,
 `services`, `service-groups`, `tags`, `security-rules` (the pre rulebase), and
 `security-rules-post`.
+
+An export of every folder also reads the tenant-level AI Security (Prisma
+AIRS) config, which belongs to no folder: the custom topics and the security
+profiles, written to `tenant/airs/topics.yaml` and
+`tenant/airs/profiles.yaml`. See "AI Security" below. An export limited with
+`--folder` leaves it out.
 
 A folder's listing includes the objects it inherits from its parent folders,
 so a full export repeats those objects in the files of every folder below
@@ -406,6 +426,8 @@ A snapshot is a directory with `manifest.yaml` and one directory per folder,
 which holds one YAML file per collection (`Shared/addresses.yaml`, and so on).
 The directory `snippets` holds one directory per snippet with that snippet's
 `security-rules.yaml`.
+The directory `tenant` holds one directory per tenant-level API with one file
+per collection (`tenant/airs/topics.yaml` and `tenant/airs/profiles.yaml`).
 The same tenant state always gives the same bytes, so you can commit a
 snapshot to git and read config history with `git diff`. Only `exported_at`
 in the manifest changes between two exports of an unchanged tenant.
@@ -467,6 +489,7 @@ tsg_id: "1234567890"
 | `attached_snippets` | The snippets attached to each folder of the tenant, sorted by name, for every folder that has one, exported or not. `diff` and `import` use it to tell a snippet marker from a rule. A snapshot written before snippet rules were exported has no such key |
 | `snippets` | One entry per snippet whose rules the snapshot holds, with its `name` and its directory under `snippets/` |
 | `skipped_snippets` | Attached snippets whose rules the API refused to list. They have no directory |
+| `tenant` | One entry per tenant-level API the export asked, with its `api` name (`airs`), the `collections` it asked for, and `unavailable` for the ones the API refused. The key is absent after an export with `--folder` and in a snapshot from an older version |
 
 A folder name made of letters, digits, `-`, `_`, inner spaces, and inner dots
 is used as the directory name. Any other character is written as `%XX` for
@@ -474,13 +497,13 @@ each of its bytes, so `a/b` becomes `a%2Fb` and `.git` becomes `%2Egit`. Two
 folders whose names differ only in letter case cannot be exported together,
 because they would share a directory on a file system that ignores case.
 Export them separately with `--folder`. A snippet's directory name follows
-the same rules, and a folder that is named `snippets` gets the directory
-`%73nippets`.
+the same rules, and a folder that is named `snippets` or `tenant` gets the
+directory `%73nippets` or `%74enant`.
 
 Snapshots written by older versions still load when they are YAML. A manifest
-that lacks `collections`, `ordered_collections`, `attached_snippets`, or the
-mapping form of `folders` makes `diff` print `?` lines for what that snapshot
-cannot answer.
+that lacks `collections`, `ordered_collections`, `attached_snippets`, `tenant`,
+or the mapping form of `folders` makes `diff` print `?` lines for what that
+snapshot cannot answer.
 JSON snapshots from the first versions are not read. Export again in both
 cases.
 
@@ -538,6 +561,70 @@ with an exponent, such as `1e5` or `1.5e5`, is a float for YAML 1.2 readers.
 YAML 1.1 readers such as PyYAML read it as a string unless it has both a
 decimal point and a signed exponent (`1.5e+5`). A mapping key longer than
 1024 characters is rejected by libyaml-based readers.
+
+## AI Security
+
+scmuggler exports, compares, and imports two kinds of Prisma AIRS management
+config: custom topics and AI security profiles. They belong to the tenant and
+to no folder, so they live in their own part of a snapshot:
+
+```text
+tenant/airs/topics.yaml
+tenant/airs/profiles.yaml
+```
+
+```yaml
+- description: Questions about unreleased products
+  examples:
+    - When does the next model ship?
+  topic_name: unreleased-products
+```
+
+The points below describe how scmuggler treats this config.
+
+- No extra setup is needed. The service account and token of the tenant are
+  used. When the API answers HTTP 403 or 404, the export prints a warning,
+  records AI Security as not available in the manifest, and goes on. That is
+  what a tenant without the product is expected to answer; it was not seen
+  on a real tenant. A re-export into a snapshot that already holds AI
+  Security files fails on such an answer and leaves the snapshot as it was,
+  because a passing authorization failure looks the same. Export to another
+  directory if the tenant no longer has the product.
+- A topic or profile is identified by its name. Ids, revision numbers,
+  timestamps, and the names of the users who changed it are not written to
+  the snapshot.
+- The API keeps every revision of a profile. The snapshot holds the latest
+  one. An update through `import` adds a revision, as the API does for every
+  change. A delete removes every revision, the oldest first, and the plan
+  shows one `delete ... (revision N)` line for each.
+- A profile names its custom topics. `import` creates a topic before the
+  profile that names it and deletes it after that profile. The API refuses
+  to delete a topic while any stored revision of a profile names it, so
+  `import` does not plan such a delete and prints a `?` line that says why.
+- `diff` and `import` print these objects as
+  `tenant airs/profiles/<name>` and `tenant airs/topics/<name>`. A snapshot
+  from an older version has no AI Security data, so `diff` prints one line
+  that starts with `? tenant airs` and `import` plans nothing for it.
+- `--folder` on `export` or `diff` leaves AI Security out.
+- AI Security changes take effect when they are applied. There is no
+  candidate config and no push for them. The plan, the confirmation
+  question, and the closing report say so, and the report says that a change
+  whose outcome is unknown may already be in effect.
+- A snapshot from a newer version can hold files of an API this version does
+  not know. `diff` and `import` print a `? tenant <api>` line for them and
+  do not read them.
+
+These limits apply.
+
+- API keys are never read or exported. Customer apps, DLP profiles, and
+  deployment profiles are not exported.
+- A profile that names DLP data profiles carries their ids as the source
+  tenant has them. Importing such a profile into another tenant was not
+  tried.
+- No flag exports or imports only the AI Security config.
+- `probe` does not ask the AI Security endpoints.
+- Where the SCM config API manages the "AI Security profile" that a security
+  profile group can name was not found, and profile groups are not exported.
 
 ## Exit codes
 
@@ -607,6 +694,9 @@ An apply works like this:
 - Nothing is rolled back. Run the import again and it plans what is left.
 - scmuggler never pushes config. The changes are candidate config until you
   review and push them in SCM.
+- AI Security changes are the exception: that API has no candidate config,
+  so a topic or profile is changed as soon as its operation is applied. The
+  plan says so in a `note:` line when it holds such an operation.
 
 What an apply does not protect against:
 
@@ -617,9 +707,10 @@ What an apply does not protect against:
 
 ## Network access
 
-scmuggler talks to `auth.apps.paloaltonetworks.com` and
-`api.strata.paloaltonetworks.com` over HTTPS with the `reqwest` crate and
-rustls.
+scmuggler talks to `auth.apps.paloaltonetworks.com`,
+`api.strata.paloaltonetworks.com`, and, for AI Security,
+`api.sase.paloaltonetworks.com` over HTTPS with the `reqwest` crate and
+rustls. The same token is used for both API hosts.
 
 - The server certificate is always checked against the operating system's
   trust store and against the host name. There is no option to skip the
@@ -650,11 +741,13 @@ rustls.
 
 ## Limitations
 
-- `import --apply` has never run against a real tenant, and every write
-  request follows the OpenAPI spec only.
-- Only the seven collections listed under `export` are handled. Applications,
-  profiles, HIP objects, external dynamic lists, and every other kind of
-  config are neither exported nor imported.
+- `import --apply` ran against one lab tenant on test objects only. The
+  "Status" section lists what was not tried.
+- Only the seven folder collections listed under `export` and the two AI
+  Security collections are handled. Applications, security profiles, profile
+  groups, HIP objects, external dynamic lists, and every other kind of config
+  are neither exported nor imported.
+- AI Security: see the limits at the end of the "AI Security" section.
 - Of a snippet, only the security rules are exported, and only when the
   snippet is attached to an exported folder or to a folder above it. A
   snippet that is attached nowhere is not read.

@@ -5,6 +5,7 @@
 //!   manifest.yaml              # tsg_id, timestamp, tool version, folders
 //!   <dir>/<collection>.yaml    # sorted sequence, one file per collection
 //!   snippets/<dir>/security-rules.yaml   # the rules of one snippet
+//!   tenant/<api>/<collection>.yaml       # tenant-level config of one API
 //! ```
 //!
 //! `<dir>` is the folder's directory name; the manifest maps each folder
@@ -34,6 +35,7 @@
 use crate::client::Collection;
 use crate::error::{bail, Context, Result};
 use crate::json::{self, Value};
+use crate::scope;
 use crate::text;
 use crate::yaml;
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,6 +157,31 @@ impl Snippets {
     }
 }
 
+/// What a snapshot holds of one tenant-level API (`scope::TenantApi`), in
+/// `tenant/<api>/<collection>.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantEntry {
+    pub api: String,
+    /// Every collection the export asked the API for.
+    pub collections: Vec<String>,
+    /// The ones the API refused to list. They have no file, and that does
+    /// not mean the collection is empty.
+    pub unavailable: Vec<String>,
+}
+
+impl TenantEntry {
+    /// True when the snapshot has a file for `collection`.
+    pub fn holds(&self, collection: &str) -> bool {
+        self.collections.iter().any(|c| c == collection)
+            && !self.unavailable.iter().any(|c| c == collection)
+    }
+
+    /// True when the entry has a directory: the API listed something.
+    pub fn has_dir(&self) -> bool {
+        self.collections.iter().any(|c| self.holds(c))
+    }
+}
+
 /// Keys a snippet marker can carry in a raw listing. `id` and `position`
 /// are stripped before a snapshot is written.
 const MARKER_KEYS: &[&str] = &["folder", "id", "name", "policy_type", "position"];
@@ -221,6 +248,11 @@ pub struct Manifest {
     /// it holds no snippet rules, and its rule files cannot tell a snippet
     /// marker from a rule the API listed without content.
     pub snippets: Option<Snippets>,
+    /// Tenant-level config, one entry per API the export asked, written
+    /// since item 16. `None` in an older snapshot and in an export limited
+    /// with `--folder`: such a snapshot holds no tenant-level data, which
+    /// says nothing about the tenant.
+    pub tenant: Option<Vec<TenantEntry>>,
 }
 
 impl Manifest {
@@ -267,6 +299,18 @@ impl Manifest {
                 m.insert("skipped_snippets".into(), strings(&snippets.skipped));
             }
         }
+        if let Some(tenant) = &self.tenant {
+            let entries = tenant.iter().map(|t| {
+                let mut e = json::Map::new();
+                e.insert("api".into(), t.api.as_str().into());
+                e.insert("collections".into(), strings(&t.collections));
+                if !t.unavailable.is_empty() {
+                    e.insert("unavailable".into(), strings(&t.unavailable));
+                }
+                Value::Object(e)
+            });
+            m.insert("tenant".into(), Value::Array(entries.collect()));
+        }
         Value::Object(m)
     }
 
@@ -284,6 +328,7 @@ impl Manifest {
             .is_some_and(|a| a.iter().any(|e| e.as_str().is_some()));
         let m = Manifest {
             snippets: snippets_from(v)?,
+            tenant: tenant_from(v)?,
             before_discovery,
             tsg_id: field("tsg_id")?,
             exported_at: field("exported_at")?,
@@ -322,6 +367,7 @@ impl Manifest {
         };
         check_folders(&m.folders)?;
         check_snippets(&m)?;
+        check_tenant(&m)?;
         Ok(m)
     }
 
@@ -348,6 +394,79 @@ impl Manifest {
     pub fn folder(&self, name: &str) -> Option<&FolderEntry> {
         self.folders.iter().find(|f| f.name == name)
     }
+
+    /// The entry for the tenant-level API called `api`.
+    pub fn tenant_entry(&self, api: &str) -> Option<&TenantEntry> {
+        self.tenant.iter().flatten().find(|t| t.api == api)
+    }
+}
+
+/// Reads `tenant`: a list of mappings with a string `api`, a list of
+/// strings `collections`, and an optional list of strings `unavailable`.
+fn tenant_from(v: &Value) -> Result<Option<Vec<TenantEntry>>> {
+    let Some(list) = v.get("tenant") else {
+        return Ok(None);
+    };
+    let shape = "a mapping with a string \"api\", a list of strings \"collections\", and, when \
+                 present, a list of strings \"unavailable\"";
+    let entries = list
+        .as_array()
+        .with_context(|| format!("\"tenant\" is not a list; each entry is {shape}"))?;
+    let mut found = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let entry = (|| {
+            Some(TenantEntry {
+                api: e.get("api")?.as_str()?.to_string(),
+                collections: string_list(e.get("collections")?)?,
+                unavailable: match e.get("unavailable") {
+                    None => Vec::new(),
+                    Some(list) => string_list(list)?,
+                },
+            })
+        })();
+        found.push(entry.with_context(|| format!("tenant[{i}] is not {shape}"))?);
+    }
+    Ok(Some(found))
+}
+
+/// An API's name becomes a directory name under `tenant/`, so it may hold
+/// only lower-case ASCII letters, digits, and `-`, which is what every name
+/// in `scope::TENANT_APIS` is made of. Two entries may not share a name.
+/// When the snapshot holds tenant-level data, no folder may use the
+/// directory `tenant`; `folders::dir_name` never writes that name.
+fn check_tenant(m: &Manifest) -> Result<()> {
+    let Some(tenant) = &m.tenant else {
+        return Ok(());
+    };
+    for (i, entry) in tenant.iter().enumerate() {
+        let plain = !entry.api.is_empty()
+            && entry
+                .api
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !plain {
+            bail!(
+                "tenant[{i}] has an `api` that is not a plain name (lower-case ASCII letters, \
+                 digits, and `-`)"
+            );
+        }
+        if tenant[..i].iter().any(|earlier| earlier.api == entry.api) {
+            bail!("tenant[{i}] repeats the `api` of an earlier entry");
+        }
+    }
+    if tenant.iter().any(TenantEntry::has_dir) {
+        if let Some(i) = m
+            .folders
+            .iter()
+            .position(|f| f.dir.eq_ignore_ascii_case(TENANT_DIR))
+        {
+            bail!(
+                "folders[{i}] uses the directory `{TENANT_DIR}`, which holds the tenant-level \
+                 config of this snapshot"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Reads `attached_snippets`, `snippets`, and `skipped_snippets`. The first
@@ -582,6 +701,9 @@ pub enum IdLookup<'a> {
 #[derive(Debug, Default)]
 pub struct IdMap {
     ids: BTreeMap<(String, ObjectKey), BTreeSet<String>>,
+    /// The revisions the tenant listed for each tenant-level object, by
+    /// API, collection, and name, lowest revision first.
+    tenant: BTreeMap<(String, String, String), Vec<scope::Listed>>,
 }
 
 impl IdMap {
@@ -609,6 +731,35 @@ impl IdMap {
             (Some(id), None) => IdLookup::Known(id),
             (Some(_), Some(_)) => IdLookup::Ambiguous,
         }
+    }
+
+    /// Records one listed revision of a tenant-level object.
+    pub fn record_tenant(&mut self, api: &str, collection: &str, listed: scope::Listed) {
+        let key = (api.to_string(), collection.to_string(), listed.name.clone());
+        let revisions = self.tenant.entry(key).or_default();
+        revisions.push(listed);
+        revisions.sort_by_key(|l| l.revision);
+    }
+
+    /// Every revision the tenant listed for a tenant-level object, lowest
+    /// first; the last one is the current object. Empty when the tenant did
+    /// not list the name with an id.
+    pub fn revisions(&self, api: &str, collection: &str, name: &str) -> &[scope::Listed] {
+        let key = (api.to_string(), collection.to_string(), name.to_string());
+        self.tenant.get(&key).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every tenant-level object of one collection with the revisions the
+    /// tenant listed for it.
+    pub fn tenant_objects<'a>(
+        &'a self,
+        api: &'a str,
+        collection: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a [scope::Listed])> {
+        self.tenant
+            .iter()
+            .filter(move |((a, c, _), _)| a == api && c == collection)
+            .map(|((_, _, name), revisions)| (name.as_str(), revisions.as_slice()))
     }
 
     /// Number of objects with a known or ambiguous id.
@@ -653,6 +804,17 @@ pub const SNIPPETS_DIR: &str = "snippets";
 /// has no `/`, so the two never collide.
 pub fn snippet_dir(dir: &str) -> String {
     format!("{SNIPPETS_DIR}/{dir}")
+}
+
+/// Directory under the snapshot root that holds one directory per
+/// tenant-level API. `folders::dir_name` encodes a folder of this name, so no
+/// folder directory can take its place.
+pub const TENANT_DIR: &str = "tenant";
+
+/// The directory of an API's files relative to the snapshot root, also the
+/// key of those files in a snapshot held in memory.
+pub fn tenant_dir(api: &str) -> String {
+    format!("{TENANT_DIR}/{api}")
 }
 
 /// Manifest file name of snapshots written before item 5.
@@ -727,6 +889,7 @@ fn parse_collection(path: &Path, raw: &str) -> Result<Vec<Value>> {
 pub fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
     check_folders(&m.folders).context("write manifest.yaml")?;
     check_snippets(m).context("write manifest.yaml")?;
+    check_tenant(m).context("write manifest.yaml")?;
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join(MANIFEST), yaml::emit(&m.to_value())).context("write manifest.yaml")
 }
@@ -1187,6 +1350,7 @@ mod tests {
             collections: Vec::new(),
             before_discovery: false,
             snippets: None,
+            tenant: None,
         };
         write_manifest(&dir, &m).unwrap();
         let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
@@ -1349,6 +1513,7 @@ mod tests {
             collections: vec!["addresses".into(), "tags".into()],
             before_discovery: false,
             snippets: None,
+            tenant: None,
         };
         let dir = scratch_dir("manifest");
         write_manifest(&dir, &m).unwrap();
@@ -1507,6 +1672,134 @@ mod tests {
             err.contains("folders[0] uses the directory `snippets`"),
             "{err}"
         );
+    }
+
+    fn tenant_data() -> Vec<TenantEntry> {
+        vec![TenantEntry {
+            api: "airs".to_string(),
+            collections: vec!["topics".to_string(), "profiles".to_string()],
+            unavailable: vec!["profiles".to_string()],
+        }]
+    }
+
+    #[test]
+    fn manifest_tenant_data_round_trips_with_exact_bytes() {
+        let mut m = manifest_with_folders(&["All"]);
+        m.tenant = Some(tenant_data());
+        let dir = scratch_dir("manifest-tenant");
+        write_manifest(&dir, &m).unwrap();
+        let text = std::fs::read_to_string(dir.join("manifest.yaml")).unwrap();
+        assert!(
+            text.contains(
+                "tenant:\n  - api: airs\n    collections:\n      - topics\n      - profiles\n    \
+                 unavailable:\n      - profiles\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(read_manifest(&dir).unwrap(), m);
+        let entry = m.tenant_entry("airs").unwrap();
+        assert!(entry.holds("topics") && !entry.holds("profiles") && !entry.holds("other"));
+        assert!(entry.has_dir());
+        assert!(m.tenant_entry("other").is_none());
+    }
+
+    #[test]
+    fn a_manifest_without_the_tenant_key_has_no_tenant_data_and_an_empty_list_has() {
+        let mut m = manifest_with_folders(&["All"]);
+        let dir = scratch_dir("manifest-tenant-none");
+        write_manifest(&dir, &m).unwrap();
+        let text = std::fs::read_to_string(dir.join("manifest.yaml")).unwrap();
+        assert!(!text.contains("tenant"), "{text}");
+        assert_eq!(read_manifest(&dir).unwrap().tenant, None);
+        m.tenant = Some(Vec::new());
+        write_manifest(&dir, &m).unwrap();
+        assert_eq!(read_manifest(&dir).unwrap().tenant, Some(Vec::new()));
+    }
+
+    #[test]
+    fn bad_tenant_data_in_a_manifest_is_refused() {
+        let base = "exported_at: x\nfolders:\n  - dir: All\n    name: All\ntool_version: x\n";
+        let cases = [
+            ("tenant: x\n", "\"tenant\" is not a list"),
+            ("tenant:\n  - api: airs\n", "tenant[0] is not a mapping"),
+            (
+                "tenant:\n  - api: airs\n    collections: x\n",
+                "tenant[0] is not a mapping",
+            ),
+            (
+                "tenant:\n  - api: ../x\n    collections: []\n",
+                "tenant[0] has an `api` that is not a plain name",
+            ),
+            (
+                "tenant:\n  - api: Airs\n    collections: []\n",
+                "tenant[0] has an `api` that is not a plain name",
+            ),
+            (
+                "tenant:\n  - api: \"\"\n    collections: []\n",
+                "tenant[0] has an `api` that is not a plain name",
+            ),
+            (
+                "tenant:\n  - api: airs\n    collections: []\n  - api: airs\n    collections: []\n",
+                "tenant[1] repeats the `api` of an earlier entry",
+            ),
+            (
+                "tenant:\n  - api: airs\n    collections: []\n    unavailable: x\n",
+                "tenant[0] is not a mapping",
+            ),
+        ];
+        for (extra, want) in cases {
+            let dir = scratch_dir("manifest-bad-tenant");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("manifest.yaml"),
+                format!("{base}{extra}tsg_id: x\n"),
+            )
+            .unwrap();
+            let err = format!("{:#}", read_manifest(&dir).unwrap_err());
+            assert!(err.contains(want), "{extra:?}: {err}");
+            assert!(!err.contains("../x"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_folder_directory_named_tenant_is_refused_only_next_to_tenant_files() {
+        let mut m = manifest_with_folders(&["Tenant"]);
+        let dir = scratch_dir("manifest-tenant-dir");
+        write_manifest(&dir, &m).unwrap();
+        let mut refused = tenant_data();
+        refused[0].unavailable = refused[0].collections.clone();
+        m.tenant = Some(refused);
+        write_manifest(&dir, &m).unwrap();
+        m.tenant = Some(tenant_data());
+        let err = format!("{:#}", write_manifest(&dir, &m).unwrap_err());
+        assert!(
+            err.contains("folders[0] uses the directory `tenant`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_id_map_keeps_every_revision_of_a_tenant_object_lowest_first() {
+        let listed = |revision: u64| scope::Listed {
+            name: "p".to_string(),
+            id: format!("id-{revision}"),
+            revision: Some(revision),
+            names: Vec::new(),
+        };
+        let mut ids = IdMap::default();
+        for revision in [3, 1, 2] {
+            ids.record_tenant("airs", "profiles", listed(revision));
+        }
+        let found: Vec<&str> = ids
+            .revisions("airs", "profiles", "p")
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect();
+        assert_eq!(found, ["id-1", "id-2", "id-3"]);
+        assert!(ids.revisions("airs", "topics", "p").is_empty());
+        assert!(ids.revisions("other", "profiles", "p").is_empty());
+        assert_eq!(ids.tenant_objects("airs", "profiles").count(), 1);
+        assert_eq!(ids.tenant_objects("airs", "topics").count(), 0);
     }
 
     #[test]
@@ -1890,6 +2183,7 @@ mod tests {
             collections: Vec::new(),
             before_discovery: false,
             snippets: None,
+            tenant: None,
         }
     }
 

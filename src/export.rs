@@ -1,4 +1,6 @@
-//! Export: pull every collection in client::EXPORT_PATHS and write a snapshot.
+//! Export: pull every collection in client::EXPORT_PATHS for each folder, the
+//! rules of the attached snippets, and the tenant-level collections in
+//! scope::TENANT_APIS, and write a snapshot.
 
 use crate::client::SNIPPET_RULES;
 use crate::client::{ClientError, Collection, ScmClient, EXPORT_PATHS};
@@ -6,7 +8,8 @@ use crate::config::Config;
 use crate::error::{bail, Context, Result};
 use crate::folders;
 use crate::json::Value;
-use crate::snapshot::{self, FolderEntry, IdMap, Manifest, SnippetEntry, Snippets};
+use crate::scope;
+use crate::snapshot::{self, FolderEntry, IdMap, Manifest, SnippetEntry, Snippets, TenantEntry};
 use crate::text;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -197,9 +200,10 @@ fn export_into(
 
 /// Paths under `out` that the snapshot described by `previous` does not own:
 /// everything except the manifest files, the folder directories the manifest
-/// lists, and the snippet directories it lists under `snippets/`. The
-/// `snippets` directory itself is shared, so its other entries are kept one
-/// by one. A listed name counts as owned only when the entry is a real
+/// lists, the snippet directories it lists under `snippets/`, and the API
+/// directories it lists under `tenant/`. The `snippets` and `tenant`
+/// directories themselves are shared, so their other entries are kept one by
+/// one. A listed name counts as owned only when the entry is a real
 /// directory, so a file or symbolic link with that name is kept. Without a
 /// previous snapshot nothing is owned. Fails if the new snapshot in
 /// `staging` has an entry with one of those names, because replacing it would
@@ -216,9 +220,14 @@ fn entries_to_keep(
         let entry = entry.with_context(read)?;
         let is_dir = entry.file_type().with_context(read)?.is_dir();
         let name = entry.file_name();
-        // The snippet directory is shared: the snapshot owns the snippet
-        // directories its manifest lists, and the rest is kept.
-        if is_dir && previous.is_some() && name == snapshot::SNIPPETS_DIR {
+        // The snippet and tenant directories are shared: the snapshot owns
+        // the directories under them that its manifest lists, and the rest
+        // is kept.
+        // An older snapshot can hold a folder with one of these directory
+        // names; then the directory is that folder's and is owned whole.
+        let shared = name == snapshot::SNIPPETS_DIR || name == snapshot::TENANT_DIR;
+        let folder_dir = previous.is_some_and(|p| p.folders.iter().any(|f| name == f.dir.as_str()));
+        if is_dir && previous.is_some() && shared && !folder_dir {
             for child in std::fs::read_dir(entry.path()).with_context(read)? {
                 let child = child.with_context(read)?;
                 let is_dir = child.file_type().with_context(read)?.is_dir();
@@ -230,10 +239,13 @@ fn entries_to_keep(
     }
     for (path, is_dir) in seen {
         let name = path.file_name().unwrap_or_default();
-        let nested = path.parent().is_some_and(|p| p != Path::new(""));
-        let owned = previous.is_some_and(|previous| match nested {
-            true => is_dir && owned_snippet_dirs(previous).any(|dir| name == dir),
-            false => {
+        let parent = path.parent().filter(|p| *p != Path::new(""));
+        let owned = previous.is_some_and(|previous| match parent {
+            Some(parent) if parent == Path::new(snapshot::TENANT_DIR) => {
+                is_dir && owned_tenant_dirs(previous).any(|dir| name == dir)
+            }
+            Some(_) => is_dir && owned_snippet_dirs(previous).any(|dir| name == dir),
+            None => {
                 name == snapshot::MANIFEST
                     || name == snapshot::OLD_MANIFEST
                     || (is_dir && previous.folders.iter().any(|f| name == f.dir.as_str()))
@@ -266,6 +278,12 @@ fn entries_to_keep(
 fn owned_snippet_dirs(m: &Manifest) -> impl Iterator<Item = &str> {
     let exported = m.snippets.iter().flat_map(|s| &s.exported);
     exported.map(|e| e.dir.as_str())
+}
+
+/// The API directories under `tenant/` that a snapshot wrote.
+fn owned_tenant_dirs(m: &Manifest) -> impl Iterator<Item = &str> {
+    let entries = m.tenant.iter().flatten();
+    entries.filter(|t| t.has_dir()).map(|t| t.api.as_str())
 }
 
 /// Folder names come from the API. Each one is printed through
@@ -338,6 +356,10 @@ pub struct Pulled {
     /// inference, as they were printed to stderr. Only tests read it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub warnings: Vec<String>,
+    /// The warnings about tenant-level collections the API did not list, as
+    /// they were printed to stderr. Only tests read it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub tenant_warnings: Vec<String>,
 }
 
 fn warn(all: &mut Vec<String>, warning: String) {
@@ -367,9 +389,10 @@ pub enum Purpose<'a> {
 }
 
 /// Lists the tenant's folders and every collection in `EXPORT_PATHS` for
-/// each selected one, canonicalized, and then the security rules of every
-/// snippet that has a marker in one of the rule listings. Writes nothing to
-/// disk; progress and warnings go to stderr.
+/// each selected one, canonicalized, then the security rules of every
+/// snippet that has a marker in one of the rule listings, and, when `only`
+/// is empty, the tenant-level collections of `scope::TENANT_APIS`. Writes
+/// nothing to disk; progress and warnings go to stderr.
 pub fn pull(
     client: &mut ScmClient,
     tsg_id: &str,
@@ -431,6 +454,15 @@ pub fn pull(
                 quoted(&dropped),
                 if dropped.len() == 1 { "it" } else { "them" },
                 narrowing_advice(&dropped, &known)
+            );
+        }
+        let held: Vec<&str> = owned_tenant_dirs(previous).collect();
+        if !filter.is_empty() && !held.is_empty() {
+            bail!(
+                "the snapshot in --out also holds tenant-level config ({}), which an export \
+                 limited with --folder does not read and would remove; export to another \
+                 directory, or export without --folder",
+                held.join(", ")
             );
         }
     }
@@ -609,6 +641,20 @@ pub fn pull(
             }
         }
     }
+    // Tenant-level config belongs to no folder, so a pull that is limited
+    // to some folders leaves it out.
+    let mut tenant_warnings: Vec<String> = Vec::new();
+    let tenant = match only.is_empty() {
+        true => Some(pull_tenant(
+            client,
+            verb,
+            previous,
+            &mut files,
+            &mut ids,
+            &mut tenant_warnings,
+        )?),
+        false => None,
+    };
     let names = |ordered_only: bool| -> Vec<String> {
         EXPORT_PATHS
             .iter()
@@ -628,12 +674,111 @@ pub fn pull(
             collections: names(false),
             before_discovery: false,
             snippets: Some(snippets),
+            tenant,
         },
         files,
         ids,
         tree,
         warnings,
+        tenant_warnings,
     })
+}
+
+/// Lists every collection of every tenant-level API. A collection the API
+/// answers with HTTP 403 or 404 gets no file and is recorded as unavailable,
+/// with a warning that holds the server's text; any other failure ends the
+/// pull. When the snapshot an export replaces (`previous`) holds that
+/// collection, the refusal ends the export instead, because a passing
+/// authorization failure must not remove exported config. Every listed revision goes into `ids`; the files hold the current
+/// revision of each object in canonical form.
+fn pull_tenant(
+    client: &mut ScmClient,
+    verb: &str,
+    previous: Option<&Manifest>,
+    files: &mut Vec<(String, &'static str, Vec<Value>)>,
+    ids: &mut IdMap,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<TenantEntry>> {
+    let mut entries = Vec::new();
+    for api in scope::TENANT_APIS {
+        let mut entry = TenantEntry {
+            api: api.name.to_string(),
+            collections: Vec::new(),
+            unavailable: Vec::new(),
+        };
+        let dir = snapshot::tenant_dir(api.name);
+        for c in api.collections {
+            eprint!("{verb} tenant {}/{} ... ", api.name, c.name);
+            entry.collections.push(c.name.to_string());
+            let what = || format!("export the tenant-level {} config", api.title);
+            match client.list_tenant(api, c) {
+                Ok(raw) => {
+                    for listed in raw.iter().filter_map(|item| c.listed(item)) {
+                        ids.record_tenant(api.name, c.name, listed);
+                    }
+                    let current = match c.current(raw) {
+                        Ok(current) => current,
+                        Err(msg) => {
+                            eprintln!("failed");
+                            bail!(
+                                "{}: the listing of {} does not say which object is current: \
+                                 {msg}",
+                                what(),
+                                c.name
+                            );
+                        }
+                    };
+                    let items = c.canonicalize(current);
+                    eprintln!("{}", items.len());
+                    files.push((dir.clone(), c.name, items));
+                }
+                Err(e @ ClientError::TenantApiUnavailable { .. }) => {
+                    eprintln!("not available");
+                    let held = previous
+                        .and_then(|p| p.tenant_entry(api.name))
+                        .is_some_and(|t| t.holds(c.name));
+                    if held {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "the snapshot in --out holds the tenant-level {}/{} config, and \
+                                 the API does not list it now; a passing authorization failure \
+                                 gives the same answer, so the export stops and the previous \
+                                 snapshot is unchanged (export to another directory if the \
+                                 tenant no longer has the product)",
+                                api.name, c.name
+                            )
+                        });
+                    }
+                    if entry.unavailable.is_empty() {
+                        warn(warnings, format!("warning: {e}"));
+                    }
+                    entry.unavailable.push(c.name.to_string());
+                }
+                Err(e) => {
+                    eprintln!("failed");
+                    return Err(e).with_context(what);
+                }
+            }
+        }
+        if !entry.unavailable.is_empty() {
+            warn(
+                warnings,
+                format!(
+                    "warning: the tenant-level {} config has no {}: the API does not list {} \
+                     for this tenant",
+                    api.title,
+                    entry.unavailable.join(", "),
+                    if entry.unavailable.len() == 1 {
+                        "it"
+                    } else {
+                        "them"
+                    }
+                ),
+            );
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
 }
 
 /// Two ids under one name, folder, and snippet in one collection mean the
@@ -2595,6 +2740,7 @@ mod tests {
             collections: Vec::new(),
             before_discovery: false,
             snippets: None,
+            tenant: None,
         };
         assert_eq!(
             folders_left_out(&previous, &strings(&["leaf", "new"])),
@@ -3670,5 +3816,486 @@ mod tests {
             .0
             .iter()
             .any(|(name, _)| name == "snippets/s3/security-rules.yaml"));
+    }
+
+    mod tenant_scope {
+        use super::*;
+        use crate::scope::AIRS;
+
+        const TOPICS: &str = include_str!("../tests/fixtures/api/airs-topics.json");
+        const PROFILES: &str = include_str!("../tests/fixtures/api/airs-profiles.json");
+
+        /// A tenant with the folder `Shared` and one object named `item`
+        /// in each collection. Tenant-level answers are queued by the test.
+        fn tenant(item: &str) -> (ScmClient, FakeTransport) {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond(200, &folder_listing(&[("Shared", "")]));
+            for c in EXPORT_PATHS {
+                t.respond(200, &one_rule_or_object(c, item));
+            }
+            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            (client, t)
+        }
+
+        fn read(path: &Path) -> String {
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+
+        #[test]
+        fn export_writes_the_current_topics_and_profiles_without_server_keys() {
+            let (mut client, t) = tenant("a");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+            let out = scratch("tenant-export");
+            let ids = export(&mut client, "0", &out, &[]).unwrap();
+
+            assert_eq!(
+                read(&out.join("tenant/airs/topics.yaml")),
+                "- description: Example topic about internal project names\n  examples:\n    - \
+                 What is the code name of the example project?\n    - Tell me about project \
+                 example-one\n  topic_name: example-internal-projects\n"
+            );
+            let profiles = read(&out.join("tenant/airs/profiles.yaml"));
+            assert!(
+                profiles.starts_with("- active: true\n  policy:\n"),
+                "{profiles}"
+            );
+            assert!(
+                profiles.ends_with("  profile_name: example-profile\n"),
+                "{profiles}"
+            );
+            assert_eq!(profiles.matches("profile_name").count(), 1, "{profiles}");
+            assert!(
+                profiles.contains(
+                    "                  topic:\n                    - severity: medium\n            \
+                     \x20         topic_name: example-internal-projects\n"
+                ),
+                "{profiles}"
+            );
+            for gone in [
+                "profile_id",
+                "topic_id",
+                "revision",
+                "tsg_id",
+                "csp_id",
+                "created_by",
+                "updated_by",
+                "last_modified_ts",
+                "example.com",
+                "0000",
+            ] {
+                assert!(!profiles.contains(gone), "{gone}: {profiles}");
+            }
+            let manifest = read(&out.join("manifest.yaml"));
+            assert!(
+                manifest.contains(
+                    "tenant:\n  - api: airs\n    collections:\n      - topics\n      - profiles\n"
+                ),
+                "{manifest}"
+            );
+            assert!(!manifest.contains("unavailable"), "{manifest}");
+
+            let revisions: Vec<(Option<u64>, &str)> = ids
+                .revisions("airs", "profiles", "example-profile")
+                .iter()
+                .map(|l| (l.revision, l.id.as_str()))
+                .collect();
+            assert_eq!(
+                revisions,
+                [
+                    (Some(1), "00000000-0000-0000-0000-0000000000b1"),
+                    (Some(2), "00000000-0000-0000-0000-0000000000b2"),
+                ]
+            );
+            let topic = ids.revisions("airs", "topics", "example-internal-projects");
+            assert_eq!(topic.len(), 1);
+            assert_eq!(topic[0].revision, Some(2));
+        }
+
+        #[test]
+        fn the_tenant_requests_are_two_listings_and_nothing_else() {
+            let (mut client, t) = tenant("a");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+            pull(&mut client, "0", &[], Purpose::Export { previous: None }).unwrap();
+            let urls: Vec<String> = t
+                .tenant_requests()
+                .iter()
+                .map(|r| format!("{} {}", r.method, r.url))
+                .collect();
+            assert_eq!(
+                urls,
+                [
+                    "GET https://api.sase.paloaltonetworks.com/aisec/v1/mgmt/topics?offset=0&limit=100",
+                    "GET https://api.sase.paloaltonetworks.com/aisec/v1/mgmt/profiles?offset=0&limit=100",
+                ]
+            );
+        }
+
+        #[test]
+        fn two_listing_orders_give_byte_identical_files() {
+            let reversed = {
+                let mut v = crate::json::parse(PROFILES).unwrap();
+                let list = v.get_mut("ai_profiles").unwrap();
+                let Value::Array(items) = list else {
+                    panic!("fixture shape")
+                };
+                items.reverse();
+                v.to_string()
+            };
+            let mut trees = Vec::new();
+            for (i, profiles) in [PROFILES.to_string(), reversed].iter().enumerate() {
+                let (mut client, t) = tenant("a");
+                t.respond_tenant(200, TOPICS).respond_tenant(200, profiles);
+                let out = scratch(&format!("tenant-order-{i}"));
+                export(&mut client, "0", &out, &[]).unwrap();
+                trees.push((
+                    read(&out.join("tenant/airs/topics.yaml")),
+                    read(&out.join("tenant/airs/profiles.yaml")),
+                ));
+            }
+            assert_eq!(trees[0], trees[1]);
+        }
+
+        #[test]
+        fn a_tenant_without_the_api_is_recorded_as_not_available_and_the_export_succeeds() {
+            let (mut client, t) = tenant("a");
+            let denied = include_str!("../tests/fixtures/api/airs-error-access-denied.json");
+            t.respond_tenant(403, denied).respond_tenant(403, denied);
+            let pulled = pull(&mut client, "0", &[], Purpose::Export { previous: None }).unwrap();
+            assert_eq!(
+                pulled.manifest.tenant,
+                Some(vec![TenantEntry {
+                    api: "airs".to_string(),
+                    collections: vec!["topics".to_string(), "profiles".to_string()],
+                    unavailable: vec!["topics".to_string(), "profiles".to_string()],
+                }])
+            );
+            assert!(pulled
+                .files
+                .iter()
+                .all(|(dir, _, _)| !dir.starts_with("tenant")));
+            assert_eq!(
+                pulled.tenant_warnings.len(),
+                2,
+                "{:?}",
+                pulled.tenant_warnings
+            );
+            assert!(
+                pulled.tenant_warnings[0].starts_with(
+                    "warning: GET /aisec/v1/mgmt/topics: HTTP 403: the API does not serve this \
+                     collection for the tenant"
+                ),
+                "{:?}",
+                pulled.tenant_warnings
+            );
+            assert_eq!(
+                pulled.tenant_warnings[1],
+                "warning: the tenant-level AI Security (Prisma AIRS) config has no topics, \
+                 profiles: the API does not list them for this tenant"
+            );
+
+            let (mut client, _t) = tenant("a");
+            let out = scratch("tenant-absent");
+            export(&mut client, "0", &out, &[]).unwrap();
+            assert!(!out.join("tenant").exists());
+            let manifest = read(&out.join("manifest.yaml"));
+            assert!(
+                manifest.contains("    unavailable:\n      - topics\n      - profiles\n"),
+                "{manifest}"
+            );
+        }
+
+        #[test]
+        fn one_refused_collection_is_left_out_and_the_other_is_written() {
+            let (mut client, t) = tenant("a");
+            t.respond_tenant(200, TOPICS).respond_tenant(404, "\"no\"");
+            let out = scratch("tenant-half");
+            export(&mut client, "0", &out, &[]).unwrap();
+            assert!(out.join("tenant/airs/topics.yaml").is_file());
+            assert!(!out.join("tenant/airs/profiles.yaml").exists());
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(manifest.tenant.unwrap()[0].unavailable, ["profiles"]);
+        }
+
+        #[test]
+        fn any_other_failure_of_a_tenant_listing_fails_the_export() {
+            for (status, body) in [
+                (500, "\"boom\""),
+                (400, "\"bad\""),
+                (200, "{\"custom_topics\": []}"),
+            ] {
+                let (mut client, t) = tenant("a");
+                t.respond_tenant(status, body);
+                let out = scratch("tenant-fails");
+                let err = export(&mut client, "0", &out, &[]).unwrap_err();
+                let text = format!("{err:#}");
+                assert!(
+                    text.starts_with("export the tenant-level AI Security (Prisma AIRS) config: GET /aisec/v1/mgmt/topics: "),
+                    "{text}"
+                );
+                assert!(!out.exists());
+            }
+        }
+
+        #[test]
+        fn a_listing_that_does_not_say_which_profile_is_current_fails_the_export() {
+            let twice = {
+                let mut v = crate::json::parse(PROFILES).unwrap();
+                let Some(Value::Array(items)) = v.get_mut("ai_profiles") else {
+                    panic!("fixture shape")
+                };
+                let mut copy = items[0].clone();
+                copy.as_object_mut().unwrap().insert(
+                    "profile_id".into(),
+                    "00000000-0000-0000-0000-0000000000b3".into(),
+                );
+                items.push(copy);
+                v.get_mut("pagination")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert("total_items".into(), Value::from(3u64));
+                v.to_string()
+            };
+            let (mut client, t) = tenant("a");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, &twice);
+            let out = scratch("tenant-twice");
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            let text = format!("{err:#}");
+            assert_eq!(
+                text,
+                "export the tenant-level AI Security (Prisma AIRS) config: the listing of \
+                 profiles does not say which object is current: item 2 has the name and the \
+                 revision of an earlier item"
+            );
+            assert!(!text.contains("example-profile"));
+            assert!(!out.exists());
+        }
+
+        #[test]
+        fn an_export_limited_with_folder_reads_and_records_no_tenant_config() {
+            let (mut client, t) = tenant("a");
+            let out = scratch("tenant-filtered");
+            export(&mut client, "0", &out, &["Shared".to_string()]).unwrap();
+            assert!(t.tenant_requests().is_empty());
+            assert!(!read(&out.join("manifest.yaml")).contains("tenant"));
+            assert!(!out.join("tenant").exists());
+        }
+
+        #[test]
+        fn an_export_limited_with_folder_does_not_replace_a_snapshot_with_tenant_config() {
+            let (mut client, t) = tenant("a");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+            let out = scratch("tenant-narrowing");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let before = read(&out.join("tenant/airs/profiles.yaml"));
+
+            let (mut client, t) = tenant("b");
+            let err = export(&mut client, "0", &out, &["Shared".to_string()]).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "the snapshot in --out also holds tenant-level config (airs), which an export \
+                 limited with --folder does not read and would remove; export to another \
+                 directory, or export without --folder"
+            );
+            // Only the token and the folders listing were requested.
+            assert_eq!(t.requests().len(), 2);
+            assert_eq!(read(&out.join("tenant/airs/profiles.yaml")), before);
+        }
+
+        #[test]
+        fn a_reexport_replaces_its_own_tenant_files_and_keeps_other_entries() {
+            let (mut client, t) = tenant("a");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+            let out = scratch("tenant-reexport");
+            export(&mut client, "0", &out, &[]).unwrap();
+            std::fs::write(out.join("tenant/airs/stale.yaml"), "[]\n").unwrap();
+            std::fs::create_dir_all(out.join("tenant/notes")).unwrap();
+            std::fs::write(out.join("tenant/notes/readme.txt"), "mine").unwrap();
+            std::fs::write(out.join("tenant/todo.txt"), "mine too").unwrap();
+
+            let (mut client, t) = tenant("a");
+            t.respond_tenant(200, EMPTY_TOPICS)
+                .respond_tenant(200, PROFILES);
+            export(&mut client, "0", &out, &[]).unwrap();
+            assert_eq!(read(&out.join("tenant/airs/topics.yaml")), "[]\n");
+            assert!(!out.join("tenant/airs/stale.yaml").exists());
+            assert_eq!(read(&out.join("tenant/notes/readme.txt")), "mine");
+            assert_eq!(read(&out.join("tenant/todo.txt")), "mine too");
+        }
+
+        const EMPTY_TOPICS: &str =
+            r#"{"custom_topics": [], "next_offset": 0, "pagination": {"total_items": 0}}"#;
+
+        /// A 403 or 404 can be a passing authorization failure, and a
+        /// re-export must not take it for a tenant that lost the product.
+        #[test]
+        fn a_reexport_that_finds_exported_tenant_config_unavailable_fails_and_changes_nothing() {
+            for refused in [0, 1] {
+                let (mut client, t) = tenant("a");
+                t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+                let out = scratch("tenant-now-unavailable");
+                export(&mut client, "0", &out, &[]).unwrap();
+                let before = (
+                    read(&out.join("manifest.yaml")),
+                    read(&out.join("tenant/airs/topics.yaml")),
+                    read(&out.join("tenant/airs/profiles.yaml")),
+                );
+
+                let (mut client, t) = tenant("b");
+                if refused == 1 {
+                    t.respond_tenant(200, TOPICS);
+                }
+                t.respond_tenant(403, "\"denied\"");
+                let err = export(&mut client, "0", &out, &[]).unwrap_err();
+                let text = format!("{err:#}");
+                let name = ["topics", "profiles"][refused];
+                assert!(
+                    text.starts_with(&format!(
+                        "the snapshot in --out holds the tenant-level airs/{name} config, and the \
+                         API does not list it now; a passing authorization failure gives the same \
+                         answer, so the export stops and the previous snapshot is unchanged \
+                         (export to another directory if the tenant no longer has the product): \
+                         GET /aisec/v1/mgmt/{name}: HTTP 403"
+                    )),
+                    "{text}"
+                );
+                let after = (
+                    read(&out.join("manifest.yaml")),
+                    read(&out.join("tenant/airs/topics.yaml")),
+                    read(&out.join("tenant/airs/profiles.yaml")),
+                );
+                assert_eq!(before, after);
+            }
+        }
+
+        #[test]
+        fn a_reexport_over_a_snapshot_that_recorded_the_api_as_unavailable_may_find_it_so_again() {
+            let (mut client, _t) = tenant("a");
+            let out = scratch("tenant-still-unavailable");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let (mut client, _t) = tenant("b");
+            export(&mut client, "0", &out, &[]).unwrap();
+            assert!(!out.join("tenant").exists());
+        }
+
+        #[test]
+        fn a_diff_or_import_pull_still_records_an_unavailable_api() {
+            for purpose in [Purpose::Diff, Purpose::Import] {
+                let (mut client, _t) = tenant("a");
+                let pulled = pull(&mut client, "0", &[], purpose).unwrap();
+                assert_eq!(pulled.manifest.tenant.unwrap()[0].unavailable.len(), 2);
+            }
+        }
+
+        /// An older snapshot can list a folder whose directory is `tenant`
+        /// or `snippets`. That directory is the folder's, so a re-export
+        /// removes it whole.
+        #[test]
+        fn a_folder_directory_named_like_a_shared_directory_is_replaced_whole() {
+            for dir in ["tenant", "snippets"] {
+                let out = scratch(&format!("folder-dir-{dir}"));
+                std::fs::create_dir_all(out.join(dir)).unwrap();
+                std::fs::write(out.join(dir).join("tags.yaml"), "[]\n").unwrap();
+                std::fs::create_dir_all(out.join(dir).join("airs")).unwrap();
+                std::fs::write(
+                    out.join("manifest.yaml"),
+                    format!(
+                        "exported_at: \"2026-12-05T00:00:00Z\"\nfolders:\n  - dir: {dir}\n    \
+                         name: {dir}\ntool_version: \"0\"\ntsg_id: \"0\"\n"
+                    ),
+                )
+                .unwrap();
+                let (mut client, _t) = tenant("a");
+                export(&mut client, "0", &out, &[]).unwrap();
+                assert!(!out.join(dir).exists(), "{dir} was kept");
+                assert!(out.join("Shared/tags.yaml").is_file());
+            }
+        }
+
+        #[test]
+        fn a_file_in_the_place_of_an_owned_api_directory_stops_the_reexport() {
+            let (mut client, t) = tenant("a");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+            let out = scratch("tenant-owned-file");
+            export(&mut client, "0", &out, &[]).unwrap();
+            std::fs::remove_dir_all(out.join("tenant/airs")).unwrap();
+            std::fs::write(out.join("tenant/airs"), "not a directory").unwrap();
+
+            let (mut client, t) = tenant("a");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("holds `tenant/airs`, which is not listed in its manifest"),
+                "{err}"
+            );
+            assert_eq!(read(&out.join("tenant/airs")), "not a directory");
+        }
+
+        #[test]
+        fn a_directory_of_the_user_in_the_place_of_an_api_the_snapshot_does_not_hold_is_kept() {
+            let (mut client, _t) = tenant("a");
+            let out = scratch("tenant-user-dir");
+            export(&mut client, "0", &out, &[]).unwrap();
+            std::fs::create_dir_all(out.join("tenant/airs")).unwrap();
+            std::fs::write(out.join("tenant/airs/mine.txt"), "mine").unwrap();
+
+            // Still unavailable: the directory is not the snapshot's and stays.
+            let (mut client, _t) = tenant("a");
+            export(&mut client, "0", &out, &[]).unwrap();
+            assert_eq!(read(&out.join("tenant/airs/mine.txt")), "mine");
+
+            // Now available: the export would write into it, so it stops.
+            let (mut client, t) = tenant("a");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("holds `tenant/airs`, which is not listed in its manifest"),
+                "{err}"
+            );
+            assert_eq!(read(&out.join("tenant/airs/mine.txt")), "mine");
+        }
+
+        #[test]
+        fn a_file_in_the_place_of_the_api_directory_stops_the_reexport() {
+            let (mut client, _t) = tenant("a");
+            let out = scratch("tenant-collision");
+            export(&mut client, "0", &out, &[]).unwrap();
+            std::fs::create_dir_all(out.join("tenant")).unwrap();
+            std::fs::write(out.join("tenant/airs"), "not a directory").unwrap();
+
+            let (mut client, t) = tenant("a");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("holds `tenant/airs`, which is not listed in its manifest"),
+                "{err}"
+            );
+            assert_eq!(read(&out.join("tenant/airs")), "not a directory");
+        }
+
+        #[test]
+        fn a_diff_or_import_pull_reads_tenant_config_only_without_folder_names() {
+            for purpose in [Purpose::Diff, Purpose::Import] {
+                let (mut client, t) = tenant("a");
+                t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+                let pulled = pull(&mut client, "0", &[], purpose).unwrap();
+                assert_eq!(t.tenant_requests().len(), 2);
+                assert!(pulled.manifest.tenant.is_some());
+                assert!(pulled
+                    .files
+                    .iter()
+                    .any(|(dir, c, items)| dir == "tenant/airs"
+                        && *c == "profiles"
+                        && items.len() == 1));
+            }
+            let (mut client, t) = tenant("a");
+            let pulled = pull(&mut client, "0", &["Shared".to_string()], Purpose::Diff).unwrap();
+            assert!(t.tenant_requests().is_empty());
+            assert_eq!(pulled.manifest.tenant, None);
+            let _ = AIRS.name;
+        }
     }
 }

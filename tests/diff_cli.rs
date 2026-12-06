@@ -1838,3 +1838,91 @@ fn a_snapshot_without_snippet_data_is_not_compared_with_snippet_rules() {
         "no differences in what was compared; 1 marked `?` not compared"
     );
 }
+
+fn stdout(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn tenant_level_objects_are_diffed_with_added_modified_and_deleted_lines() {
+    let (a, b) = (fixture("snap_airs_a"), fixture("snap_airs_b"));
+    let out = run_diff(&a, &b);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().skip(2).collect();
+    assert_eq!(
+        lines,
+        [
+            "A tenant airs/topics/example-new",
+            "D tenant airs/topics/example-old",
+            "M tenant airs/profiles/example-profile",
+            "  @@ -5,5 +5,5 @@",
+            "           latency:",
+            "             inline-timeout-action: block",
+            "  -          max-inline-latency: 5",
+            "  +          max-inline-latency: 6",
+            "           model-protection:",
+            "             - action: block",
+        ]
+    );
+}
+
+#[test]
+fn a_snapshot_with_tenant_level_files_equals_itself() {
+    let a = fixture("snap_airs_a");
+    let out = run_diff(&a, &a);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).ends_with("\nno differences\n"));
+}
+
+#[test]
+fn a_snapshot_without_the_tenant_key_gets_one_question_mark_line_and_exit_status_1() {
+    let old = scratch_snapshot("airs-older", Some("[]\n"));
+    let new = fixture("snap_airs_a");
+    let out = run_diff(&old, &new);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().skip(2).collect();
+    assert_eq!(
+        lines,
+        [
+            format!(
+                "? tenant airs: not exported to {} (written before tenant-level config was \
+                 exported, or limited with --folder), not compared",
+                old.display()
+            )
+            .as_str(),
+            "no differences in what was compared; 1 marked `?` not compared",
+        ]
+    );
+}
+
+#[test]
+fn a_folder_filter_leaves_the_tenant_level_files_out_of_the_diff() {
+    let old = scratch_snapshot("airs-older-filtered", Some("[]\n"));
+    for other in [fixture("snap_airs_a"), fixture("snap_airs_b")] {
+        let out = scmuggler()
+            .arg("diff")
+            .arg(&old)
+            .arg(&other)
+            .args(["--folder", "Shared"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+        assert!(stdout(&out).ends_with("\nno differences\n"));
+    }
+}
+
+#[test]
+fn a_manifest_that_lists_tenant_level_files_without_their_directory_is_an_error() {
+    let out = run_diff(&fixture("snap_airs_missing"), &fixture("snap_airs_a"));
+    assert!(errored(&out));
+    assert_eq!(stdout(&out), "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(
+            "lists tenant-level config of airs, but the snapshot has no directory tenant/airs"
+        ),
+        "{err}"
+    );
+}

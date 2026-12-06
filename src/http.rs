@@ -258,10 +258,27 @@ pub mod fake {
 
     /// Returns queued responses in order and records every request sent.
     /// Clones share state, so a test can keep one handle and give another away.
+    ///
+    /// Requests to a tenant-level API (a host in `scope::TENANT_APIS`) have
+    /// a queue and a request list of their own, so a test of the folder
+    /// config does not have to queue answers for them. With nothing queued,
+    /// a GET to such a host is answered with HTTP 404, which is what a
+    /// tenant without that product is taken to send, and any other request
+    /// to it panics.
     #[derive(Clone, Default)]
     pub struct FakeTransport {
         responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
         requests: Rc<RefCell<Vec<Request>>>,
+        tenant_responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
+        tenant_requests: Rc<RefCell<Vec<Request>>>,
+        all_requests: Rc<RefCell<Vec<Request>>>,
+    }
+
+    fn is_tenant_api(url: &str) -> bool {
+        crate::scope::TENANT_APIS.iter().any(|a| {
+            url.strip_prefix(a.base_url)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 
     impl FakeTransport {
@@ -299,13 +316,54 @@ pub mod fake {
             self
         }
 
+        /// Queues an answer for the next request to a tenant-level API.
+        pub fn respond_tenant(&self, status: u16, body: &str) -> &Self {
+            self.tenant_responses.borrow_mut().push_back(Ok(Response {
+                status,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            }));
+            self
+        }
+
+        pub fn fail_tenant(&self, msg: &str) -> &Self {
+            self.tenant_responses
+                .borrow_mut()
+                .push_back(Err(HttpError::Network(msg.to_string())));
+            self
+        }
+
+        /// The requests sent to the token host and the SCM config API.
         pub fn requests(&self) -> Vec<Request> {
             self.requests.borrow().clone()
+        }
+
+        /// The requests sent to tenant-level APIs.
+        pub fn tenant_requests(&self) -> Vec<Request> {
+            self.tenant_requests.borrow().clone()
+        }
+
+        /// Every request in the order it was sent.
+        pub fn all_requests(&self) -> Vec<Request> {
+            self.all_requests.borrow().clone()
         }
     }
 
     impl Transport for FakeTransport {
         fn send(&self, req: &Request) -> Result<Response, HttpError> {
+            self.all_requests.borrow_mut().push(req.clone());
+            if is_tenant_api(&req.url) {
+                self.tenant_requests.borrow_mut().push(req.clone());
+                let queued = self.tenant_responses.borrow_mut().pop_front();
+                return queued.unwrap_or_else(|| match req.method {
+                    Method::Get => Ok(Response {
+                        status: 404,
+                        headers: Vec::new(),
+                        body: b"\"not found\"".to_vec(),
+                    }),
+                    _ => panic!("unexpected request: {:?} {}", req.method, req.url),
+                });
+            }
             self.requests.borrow_mut().push(req.clone());
             self.responses
                 .borrow_mut()

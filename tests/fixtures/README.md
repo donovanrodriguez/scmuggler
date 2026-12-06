@@ -15,6 +15,11 @@ real tenant, so field names only approximate the SCM schema.
 - `snap_dup_a`, `snap_dup_b`, and `snap_dup_c` hold an inherited tag and a
   local tag with the same name. `snap_dup_key` holds two tags with the same
   name, folder, and snippet, which `diff` rejects.
+- `snap_airs_a` and `snap_airs_b` hold tenant-level AI Security files under
+  `tenant/airs`: the topic `example-old` is only in the first, `example-new`
+  only in the second, and `example-profile` differs in `max-inline-latency`.
+  `snap_airs_missing` has the same manifest and no `tenant` directory, which
+  `diff` must refuse.
 
 The snapshot files were converted from the earlier JSON fixtures with the
 in-tree emitter, except `snap_bad_yaml`, which is written by hand because the

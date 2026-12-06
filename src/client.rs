@@ -10,13 +10,18 @@
 //! same way, or against the pan.dev OpenAPI specs, before adding them.
 //!
 //! The write operations (`create`, `update`, `delete`, `move_security_rule`)
-//! follow the OpenAPI specs only and have never been sent to a tenant:
+//! follow the OpenAPI specs and ran against a lab tenant on 2026-12-06
+//! through `import --apply` (see "Write requests" in CLAUDE.md):
 //!   POST   /config/objects/v1/addresses            body: the object with `folder`
 //!   PUT    /config/objects/v1/addresses/{id}       body: the object with `folder`
 //!   DELETE /config/objects/v1/addresses/{id}
 //!   POST   /config/security/v1/security-rules?position=pre
 //!   POST   /config/security/v1/security-rules/{id}:move
 //! None of them is marked `retry_safe`, so the retry layer sends each once.
+//!
+//! Tenant-level APIs (`scope::TenantApi`) have another host and their own
+//! list shape. `list_tenant`, `tenant_create`, `tenant_update`, and
+//! `tenant_delete` send to them with the same token and the same rules.
 
 use crate::auth::{AuthError, Authenticator, Secret, SystemClock, TokenInfo};
 use crate::config::Tenant;
@@ -25,6 +30,7 @@ use crate::http::{self, HttpError, Method, Request, Response, Transport};
 use crate::json::{self, Value};
 use crate::reqwest_transport::ReqwestTransport;
 use crate::retry::RetryTransport;
+use crate::scope::{Paging, TenantApi, TenantCollection};
 use std::fmt;
 
 const BASE_URL: &str = "https://api.strata.paloaltonetworks.com";
@@ -200,6 +206,15 @@ pub enum ClientError {
         path: String,
         body: String,
     },
+    /// A list request of a tenant-level API was answered with HTTP 403 or
+    /// 404. That is what a tenant without the product, or a service account
+    /// without a role for it, is taken to get (not seen live), so the
+    /// export records the collection as not available instead of failing.
+    TenantApiUnavailable {
+        path: String,
+        status: u16,
+        body: String,
+    },
     /// The caller passed something that cannot be sent. Nothing reached the
     /// network.
     BadArgument(String),
@@ -242,6 +257,12 @@ impl fmt::Display for ClientError {
                 f,
                 "GET {path}: HTTP 400: the API does not list this collection for the snippet. \
                  Server said: {body}"
+            )?,
+            ClientError::TenantApiUnavailable { path, status, body } => write!(
+                f,
+                "GET {path}: HTTP {status}: the API does not serve this collection for the \
+                 tenant (the product may not be licensed, or the service account may lack a \
+                 role for it). Server said: {body}"
             )?,
             ClientError::BadArgument(msg) => write!(f, "request not sent: {msg}")?,
             ClientError::Pagination { path, msg } => write!(f, "GET {path}: pagination: {msg}")?,
@@ -321,6 +342,8 @@ pub struct ScmClient {
     auth: Authenticator,
     page_size: usize,
     max_pages: usize,
+    /// Page size for tenant-level APIs in place of `TenantApi::page_size`.
+    tenant_page_size: Option<usize>,
 }
 
 impl ScmClient {
@@ -349,6 +372,7 @@ impl ScmClient {
             auth,
             page_size: PAGE_SIZE,
             max_pages: MAX_PAGES,
+            tenant_page_size: None,
         }
     }
 
@@ -588,11 +612,198 @@ impl ScmClient {
         Ok(())
     }
 
-    /// Sends one authenticated request. On 401 it drops the cached token and
-    /// sends the request once more: a 401 means the server refused it before
-    /// acting, so that repeat is safe for a write too. Nothing else is
-    /// repeated here, and a write is not marked `retry_safe`, so the retry
-    /// layer leaves it alone as well.
+    /// Lists every item of a tenant-level collection.
+    ///
+    /// The checks match `list_all`: the listing is complete or it is an
+    /// error. The answer must hold `pagination.total_items`; paging goes on
+    /// until that many items have arrived. An echoed `pagination.skip` that
+    /// differs from the requested offset, a total that changes between
+    /// pages, an empty page before the total is reached, a page identical
+    /// to the previous one, an id seen twice, more items than the total, a
+    /// `next_offset` that does not point right behind the items read, and a
+    /// `next_offset` other than 0 after the last item are all errors. An
+    /// item that is not a JSON object is an error too.
+    ///
+    /// HTTP 403 and 404 on the first page become
+    /// `ClientError::TenantApiUnavailable`; on a later page they are an
+    /// ordinary error, because the API answered before.
+    pub fn list_tenant(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+    ) -> Result<Vec<Value>, ClientError> {
+        let Paging::OffsetWithTotalItems = api.paging;
+        let path = c.list_path;
+        let fail = |msg: String| ClientError::Pagination {
+            path: path.to_string(),
+            msg,
+        };
+        let invalid = |msg: String| ClientError::InvalidJson {
+            method: Method::Get,
+            path: path.to_string(),
+            msg,
+        };
+        let limit = self.tenant_page_size.unwrap_or(api.page_size).to_string();
+        let mut items: Vec<Value> = Vec::new();
+        let mut prev: Vec<Value> = Vec::new();
+        let mut first_total: Option<u64> = None;
+        let mut seen_ids = std::collections::HashSet::new();
+        for _ in 0..self.max_pages {
+            let offset = items.len();
+            let off = offset.to_string();
+            let query = [("offset", off.as_str()), ("limit", limit.as_str())];
+            let resp = match self.send_to(api.base_url, Method::Get, path, &query, None) {
+                // Only the first page can say that the API is not there.
+                Err(ClientError::Status {
+                    status: status @ (403 | 404),
+                    body,
+                    ..
+                }) if offset == 0 => {
+                    return Err(ClientError::TenantApiUnavailable {
+                        path: path.to_string(),
+                        status,
+                        body,
+                    })
+                }
+                other => other?,
+            };
+            let mut body = parse_body(Method::Get, path, &resp)?;
+            let pagination = body.get("pagination");
+            let total = pagination
+                .and_then(|p| p.get("total_items"))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| fail("the response has no pagination.total_items".to_string()))?;
+            match first_total {
+                None => first_total = Some(total),
+                Some(first) if first != total => {
+                    return Err(fail(format!(
+                        "total_items changed from {first} to {total} during the listing; the \
+                         collection changed while it was being read, so retry"
+                    )))
+                }
+                Some(_) => {}
+            }
+            if let Some(skip) = pagination
+                .and_then(|p| p.get("skip"))
+                .and_then(Value::as_u64)
+            {
+                if skip != offset as u64 {
+                    return Err(fail(format!(
+                        "requested offset {offset} but the response says skip {skip}"
+                    )));
+                }
+            }
+            let next = body.get("next_offset").and_then(Value::as_u64);
+            let page = match body.get_mut(c.list_key).map(Value::take) {
+                Some(Value::Array(page)) => page,
+                _ => return Err(invalid(format!("response has no \"{}\" array", c.list_key))),
+            };
+            if let Some(i) = page.iter().position(|v| v.as_object().is_none()) {
+                return Err(invalid(format!(
+                    "item {} in \"{}\" is not an object",
+                    offset + i,
+                    c.list_key
+                )));
+            }
+            if page.is_empty() {
+                return match (offset as u64) < total {
+                    true => Err(fail(format!(
+                        "server returned an empty page after {offset} of {total} items"
+                    ))),
+                    false => Ok(items),
+                };
+            }
+            if page == prev {
+                return Err(fail(format!(
+                    "page at offset {offset} repeats the previous page; the server may be \
+                     ignoring offset"
+                )));
+            }
+            for id in page
+                .iter()
+                .filter_map(|i| i.get(c.id_key).and_then(Value::as_str))
+            {
+                if !seen_ids.insert(id.to_string()) {
+                    return Err(fail(format!(
+                        "an item id appeared more than once by offset {offset}; the collection \
+                         changed while it was being read, so retry"
+                    )));
+                }
+            }
+            items.extend_from_slice(&page);
+            let got = items.len() as u64;
+            if got > total {
+                return Err(fail(format!(
+                    "{got} items arrived, but the response says total_items {total}"
+                )));
+            }
+            if got == total {
+                return match next {
+                    Some(n) if n != 0 => Err(fail(format!(
+                        "all {total} items arrived, but the response says next_offset {n}"
+                    ))),
+                    _ => Ok(items),
+                };
+            }
+            if let Some(n) = next.filter(|n| *n != got) {
+                return Err(fail(format!(
+                    "{got} of {total} items arrived, but the response says next_offset {n}"
+                )));
+            }
+            prev = page;
+        }
+        Err(fail(format!(
+            "stopped after {} pages and {} items without reaching the end",
+            self.max_pages,
+            items.len()
+        )))
+    }
+
+    /// Creates an object in a tenant-level collection and returns the
+    /// object the server stored, which carries the new id.
+    /// `POST <create_path>` with `body` as it is; the caller builds it with
+    /// `TenantCollection::write_body`. Sent once.
+    pub fn tenant_create(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        body: &Value,
+    ) -> Result<Value, ClientError> {
+        tenant_body(body)?;
+        let resp = self.send_to(api.base_url, Method::Post, c.create_path, &[], Some(body))?;
+        parse_object(Method::Post, c.create_path, &resp)
+    }
+
+    /// Replaces the object `id` of a tenant-level collection and returns
+    /// the stored object: `PUT <update_path>/<id>`. Sent once.
+    pub fn tenant_update(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        id: &str,
+        body: &Value,
+    ) -> Result<Value, ClientError> {
+        let path = item_path(c.update_path, id)?;
+        tenant_body(body)?;
+        let resp = self.send_to(api.base_url, Method::Put, &path, &[], Some(body))?;
+        parse_object(Method::Put, &path, &resp)
+    }
+
+    /// Deletes the object `id` of a tenant-level collection:
+    /// `DELETE <delete_path>/<id>` with no query and no body. The answer's
+    /// body is ignored. Sent once.
+    pub fn tenant_delete(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        id: &str,
+    ) -> Result<(), ClientError> {
+        let path = item_path(c.delete_path, id)?;
+        self.send_to(api.base_url, Method::Delete, &path, &[], None)?;
+        Ok(())
+    }
+
+    /// Sends one authenticated request to the SCM config API.
     fn send(
         &mut self,
         method: Method,
@@ -600,10 +811,26 @@ impl ScmClient {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<Response, ClientError> {
+        self.send_to(BASE_URL, method, path, query, body)
+    }
+
+    /// Sends one authenticated request. On 401 it drops the cached token and
+    /// sends the request once more: a 401 means the server refused it before
+    /// acting, so that repeat is safe for a write too. Nothing else is
+    /// repeated here, and a write is not marked `retry_safe`, so the retry
+    /// layer leaves it alone as well.
+    fn send_to(
+        &mut self,
+        base: &str,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<Response, ClientError> {
         let url = if query.is_empty() {
-            format!("{BASE_URL}{path}")
+            format!("{base}{path}")
         } else {
-            format!("{BASE_URL}{path}?{}", http::encode_pairs(query))
+            format!("{base}{path}?{}", http::encode_pairs(query))
         };
         let mut retried = false;
         loop {
@@ -743,6 +970,15 @@ fn parse_object(method: Method, path: &str, resp: &Response) -> Result<Value, Cl
         });
     }
     Ok(value)
+}
+
+fn tenant_body(body: &Value) -> Result<(), ClientError> {
+    match body.as_object() {
+        Some(_) => Ok(()),
+        None => Err(ClientError::BadArgument(
+            "the object to write must be a JSON object".to_string(),
+        )),
+    }
 }
 
 /// Object ids are UUIDs (spec `format: uuid`, and every id seen live). The
@@ -2152,5 +2388,443 @@ mod tests {
             matches!(err, ClientError::Status { status: 400, .. }),
             "{err:?}"
         );
+    }
+
+    mod tenant_api {
+        use super::*;
+        use crate::scope::AIRS;
+
+        const ID: &str = "00000000-0000-0000-0000-0000000000a1";
+
+        fn topics() -> &'static TenantCollection {
+            AIRS.collection("topics").unwrap()
+        }
+
+        fn profiles() -> &'static TenantCollection {
+            AIRS.collection("profiles").unwrap()
+        }
+
+        fn tenant_client(t: &FakeTransport, page_size: usize) -> ScmClient {
+            t.respond(200, &token_body("tok-1", 900));
+            let mut c = client(t, 200);
+            c.tenant_page_size = Some(page_size);
+            c
+        }
+
+        /// One page of topics as the live API shapes it: `next_offset`
+        /// points behind the page while items remain and is 0 at the end.
+        fn page(skip: usize, names: &[&str], total: usize) -> String {
+            let items: Vec<Value> = names
+                .iter()
+                .map(
+                    |n| json!({"topic_name": (*n), "topic_id": (format!("id-{n}")), "revision": 1}),
+                )
+                .collect();
+            let end = skip + names.len();
+            let next = if end < total { end } else { 0 };
+            json!({
+                "custom_topics": items,
+                "next_offset": next,
+                "pagination": {"limit": 2, "skip": skip, "total_items": total}
+            })
+            .to_string()
+        }
+
+        fn names(items: &[Value]) -> Vec<&str> {
+            items
+                .iter()
+                .map(|v| v["topic_name"].as_str().unwrap())
+                .collect()
+        }
+
+        fn pagination_error(err: ClientError) -> String {
+            match err {
+                ClientError::Pagination { path, msg } => {
+                    assert_eq!(path, "/aisec/v1/mgmt/topics");
+                    msg
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_listing_goes_to_the_api_host_with_the_token_offset_and_limit() {
+            let t = FakeTransport::default();
+            t.respond_tenant(200, &page(0, &["a"], 1));
+            let items = tenant_client(&t, 2).list_tenant(&AIRS, topics()).unwrap();
+            assert_eq!(names(&items), ["a"]);
+            let reqs = t.tenant_requests();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].method, Method::Get);
+            assert_eq!(
+                reqs[0].url,
+                "https://api.sase.paloaltonetworks.com/aisec/v1/mgmt/topics?offset=0&limit=2"
+            );
+            assert_eq!(reqs[0].header_value("authorization"), Some("Bearer tok-1"));
+            assert!(reqs[0].retry_safe);
+        }
+
+        #[test]
+        fn a_listing_follows_pages_until_total_items_arrived() {
+            let t = FakeTransport::default();
+            t.respond_tenant(200, &page(0, &["a", "b"], 3))
+                .respond_tenant(200, &page(2, &["c"], 3));
+            let items = tenant_client(&t, 2).list_tenant(&AIRS, topics()).unwrap();
+            assert_eq!(names(&items), ["a", "b", "c"]);
+            let urls: Vec<String> = t.tenant_requests().iter().map(|r| r.url.clone()).collect();
+            assert!(urls[1].ends_with("?offset=2&limit=2"), "{urls:?}");
+        }
+
+        #[test]
+        fn the_fixtures_list_in_full() {
+            let t = FakeTransport::default();
+            t.respond_tenant(200, &api_fixture("airs-topics.json"))
+                .respond_tenant(200, &api_fixture("airs-profiles.json"));
+            let mut c = tenant_client(&t, 100);
+            assert_eq!(c.list_tenant(&AIRS, topics()).unwrap().len(), 1);
+            let listed = c.list_tenant(&AIRS, profiles()).unwrap();
+            assert_eq!(listed.len(), 2);
+            assert_eq!(profiles().current(listed).unwrap().len(), 1);
+        }
+
+        #[test]
+        fn an_empty_listing_is_empty() {
+            let t = FakeTransport::default();
+            t.respond_tenant(200, &page(0, &[], 0));
+            let items = tenant_client(&t, 2).list_tenant(&AIRS, topics()).unwrap();
+            assert!(items.is_empty());
+        }
+
+        #[test]
+        fn a_listing_without_total_items_is_an_error() {
+            let t = FakeTransport::default();
+            t.respond_tenant(200, r#"{"custom_topics": [], "next_offset": 0}"#);
+            let err = tenant_client(&t, 2)
+                .list_tenant(&AIRS, topics())
+                .unwrap_err();
+            assert_eq!(
+                pagination_error(err),
+                "the response has no pagination.total_items"
+            );
+        }
+
+        #[test]
+        fn a_listing_that_does_not_add_up_is_an_error_and_never_a_short_list() {
+            let shifted = json!({"custom_topics": [{"topic_name": "c", "topic_id": "id-c"}],
+                "pagination": {"limit": 2, "skip": 0, "total_items": 3}})
+            .to_string();
+            let early_next = json!({"custom_topics": [{"topic_name": "a", "topic_id": "id-a"}],
+                "next_offset": 5, "pagination": {"limit": 2, "skip": 0, "total_items": 3}})
+            .to_string();
+            let late_next = json!({"custom_topics": [{"topic_name": "a", "topic_id": "id-a"}],
+                "next_offset": 1, "pagination": {"limit": 2, "skip": 0, "total_items": 1}})
+            .to_string();
+            let cases: Vec<(Vec<String>, &str)> = vec![
+                (
+                    vec![page(0, &["a", "b"], 3), page(2, &[], 3)],
+                    "server returned an empty page after 2 of 3 items",
+                ),
+                (
+                    vec![page(0, &["a", "b"], 3), shifted],
+                    "requested offset 2 but the response says skip 0",
+                ),
+                (
+                    vec![page(0, &["a", "b"], 4), page(2, &["c"], 5)],
+                    "total_items changed from 4 to 5 during the listing; the collection changed \
+                     while it was being read, so retry",
+                ),
+                (
+                    vec![page(0, &["a", "b"], 4), page(2, &["b", "c"], 4)],
+                    "an item id appeared more than once by offset 2; the collection changed \
+                     while it was being read, so retry",
+                ),
+                (
+                    vec![page(0, &["a", "b", "c"], 2)],
+                    "3 items arrived, but the response says total_items 2",
+                ),
+                (
+                    vec![early_next],
+                    "1 of 3 items arrived, but the response says next_offset 5",
+                ),
+                (
+                    vec![late_next],
+                    "all 1 items arrived, but the response says next_offset 1",
+                ),
+            ];
+            for (pages, want) in cases {
+                let t = FakeTransport::default();
+                for p in &pages {
+                    t.respond_tenant(200, p);
+                }
+                let err = tenant_client(&t, 2)
+                    .list_tenant(&AIRS, topics())
+                    .unwrap_err();
+                assert_eq!(pagination_error(err), want);
+            }
+        }
+
+        #[test]
+        fn a_page_that_repeats_the_previous_one_is_an_error() {
+            let same = json!({"custom_topics": [{"topic_name": "a"}],
+                "pagination": {"limit": 1, "total_items": 3}})
+            .to_string();
+            let t = FakeTransport::default();
+            t.respond_tenant(200, &same).respond_tenant(200, &same);
+            let err = tenant_client(&t, 1)
+                .list_tenant(&AIRS, topics())
+                .unwrap_err();
+            assert!(pagination_error(err).starts_with("page at offset 1 repeats the previous page"));
+        }
+
+        #[test]
+        fn a_listing_stops_after_max_pages() {
+            let t = FakeTransport::default();
+            for i in 0..3 {
+                let name = format!("n{i}");
+                t.respond_tenant(200, &page(i, &[name.as_str()], 100));
+            }
+            let mut c = tenant_client(&t, 1);
+            c.max_pages = 3;
+            let err = c.list_tenant(&AIRS, topics()).unwrap_err();
+            assert_eq!(
+                pagination_error(err),
+                "stopped after 3 pages and 3 items without reaching the end"
+            );
+        }
+
+        #[test]
+        fn a_listing_without_the_item_array_or_with_a_non_object_item_is_invalid() {
+            for (body, want) in [
+                (
+                    r#"{"ai_profiles": [], "pagination": {"total_items": 0}}"#,
+                    "response has no \"custom_topics\" array",
+                ),
+                (
+                    r#"{"custom_topics": [{"topic_name": "a"}, 7], "pagination": {"total_items": 2}}"#,
+                    "item 1 in \"custom_topics\" is not an object",
+                ),
+            ] {
+                let t = FakeTransport::default();
+                t.respond_tenant(200, body);
+                let err = tenant_client(&t, 2)
+                    .list_tenant(&AIRS, topics())
+                    .unwrap_err();
+                match err {
+                    ClientError::InvalidJson { method, path, msg } => {
+                        assert_eq!(method, Method::Get);
+                        assert_eq!(path, "/aisec/v1/mgmt/topics");
+                        assert_eq!(msg, want);
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn a_403_or_404_on_a_listing_means_the_api_is_not_available() {
+            let denied = api_fixture("airs-error-access-denied.json");
+            for status in [403, 404] {
+                let t = FakeTransport::default();
+                t.respond_tenant(status, &denied);
+                let err = tenant_client(&t, 2)
+                    .list_tenant(&AIRS, topics())
+                    .unwrap_err();
+                match &err {
+                    ClientError::TenantApiUnavailable {
+                        path,
+                        status: s,
+                        body,
+                    } => {
+                        assert_eq!(path, "/aisec/v1/mgmt/topics");
+                        assert_eq!(*s, status);
+                        assert!(body.contains("AUTHZ_DENIED"), "{body}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+                assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+                assert!(err.to_string().starts_with(&format!(
+                    "GET /aisec/v1/mgmt/topics: HTTP {status}: the API does not serve this \
+                     collection for the tenant"
+                )));
+            }
+        }
+
+        /// Once a page was read the API is there, so a refusal of a later
+        /// page is a failure and not a tenant without the product.
+        #[test]
+        fn a_403_or_404_on_a_later_page_is_an_error_and_not_unavailable() {
+            for status in [403, 404] {
+                let t = FakeTransport::default();
+                t.respond_tenant(200, &page(0, &["a", "b"], 3))
+                    .respond_tenant(status, "\"no\"");
+                let err = tenant_client(&t, 2)
+                    .list_tenant(&AIRS, topics())
+                    .unwrap_err();
+                assert!(
+                    matches!(err, ClientError::Status { status: s, .. } if s == status),
+                    "{err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn any_other_failed_listing_is_an_ordinary_error() {
+            for status in [400, 429, 500] {
+                let t = FakeTransport::default();
+                t.respond_tenant(status, "\"no\"");
+                let err = tenant_client(&t, 2)
+                    .list_tenant(&AIRS, topics())
+                    .unwrap_err();
+                assert!(
+                    matches!(err, ClientError::Status { status: s, .. } if s == status),
+                    "{err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_403_on_a_write_stays_an_ordinary_error() {
+            let t = FakeTransport::default();
+            t.respond_tenant(403, "\"no\"");
+            let err = tenant_client(&t, 2)
+                .tenant_create(&AIRS, topics(), &json!({"topic_name": "a"}))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ClientError::Status {
+                        status: 403,
+                        method: Method::Post,
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+
+        #[test]
+        fn a_listing_refreshes_the_token_once_after_a_401() {
+            let t = FakeTransport::default();
+            t.respond_tenant(401, "\"expired\"")
+                .respond_tenant(200, &page(0, &["a"], 1));
+            let mut c = tenant_client(&t, 2);
+            t.respond(200, &token_body("tok-2", 900));
+            assert_eq!(c.list_tenant(&AIRS, topics()).unwrap().len(), 1);
+            let reqs = t.tenant_requests();
+            assert_eq!(reqs[1].header_value("authorization"), Some("Bearer tok-2"));
+        }
+
+        #[test]
+        fn create_posts_the_body_as_given_and_returns_the_stored_object() {
+            let t = FakeTransport::default();
+            t.respond_tenant(
+                200,
+                &json!({"topic_name": "a", "topic_id": ID, "revision": 1}).to_string(),
+            );
+            let body = json!({"topic_name": "a", "description": "d", "examples": ["e"]});
+            let stored = tenant_client(&t, 2)
+                .tenant_create(&AIRS, topics(), &body)
+                .unwrap();
+            assert_eq!(stored["topic_id"], ID);
+            let reqs = t.tenant_requests();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].method, Method::Post);
+            assert_eq!(
+                reqs[0].url,
+                "https://api.sase.paloaltonetworks.com/aisec/v1/mgmt/topic"
+            );
+            assert_eq!(reqs[0].body, body.to_string().into_bytes());
+            assert_eq!(
+                reqs[0].header_value("content-type"),
+                Some("application/json")
+            );
+            assert!(!reqs[0].retry_safe);
+        }
+
+        #[test]
+        fn update_puts_to_the_uuid_path_and_delete_goes_to_the_plain_path() {
+            let t = FakeTransport::default();
+            t.respond_tenant(
+                200,
+                &json!({"profile_name": "p", "profile_id": ID, "revision": 2}).to_string(),
+            )
+            .respond_tenant(200, "\"successfully deleted profileId: x\"");
+            let mut c = tenant_client(&t, 2);
+            let body = json!({"profile_name": "p", "policy": {}});
+            c.tenant_update(&AIRS, profiles(), ID, &body).unwrap();
+            c.tenant_delete(&AIRS, profiles(), ID).unwrap();
+            let reqs = t.tenant_requests();
+            assert_eq!(reqs[0].method, Method::Put);
+            assert_eq!(
+                reqs[0].url,
+                format!("https://api.sase.paloaltonetworks.com/aisec/v1/mgmt/profile/uuid/{ID}")
+            );
+            assert_eq!(reqs[0].body, body.to_string().into_bytes());
+            assert_eq!(reqs[1].method, Method::Delete);
+            assert_eq!(
+                reqs[1].url,
+                format!("https://api.sase.paloaltonetworks.com/aisec/v1/mgmt/profile/{ID}")
+            );
+            assert!(reqs[1].body.is_empty());
+            assert!(reqs.iter().all(|r| !r.retry_safe));
+        }
+
+        #[test]
+        fn an_id_that_is_not_a_uuid_or_a_body_that_is_no_object_sends_nothing() {
+            let t = FakeTransport::default();
+            let mut c = client(&t, 2);
+            let body = json!({"profile_name": "p"});
+            for err in [
+                c.tenant_update(&AIRS, profiles(), "x/../y", &body)
+                    .unwrap_err(),
+                c.tenant_delete(&AIRS, profiles(), "").unwrap_err(),
+                c.tenant_create(&AIRS, profiles(), &json!([1])).unwrap_err(),
+                c.tenant_update(&AIRS, profiles(), ID, &json!("p"))
+                    .unwrap_err(),
+            ] {
+                assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+            }
+            assert!(t.all_requests().is_empty());
+        }
+
+        #[test]
+        fn a_write_is_sent_once_after_a_5xx_or_a_network_error_and_its_outcome_is_unknown() {
+            let t = FakeTransport::default();
+            t.respond_tenant(503, "\"busy\"").fail_tenant("reset");
+            let mut c = tenant_client(&t, 2);
+            let body = json!({"topic_name": "a"});
+            let e = c.tenant_create(&AIRS, topics(), &body).unwrap_err();
+            assert_eq!(e.write_outcome(), WriteOutcome::Unknown);
+            let e = c.tenant_delete(&AIRS, topics(), ID).unwrap_err();
+            assert_eq!(e.write_outcome(), WriteOutcome::Unknown);
+            assert!(e
+                .to_string()
+                .starts_with(&format!("DELETE /aisec/v1/mgmt/topic/{ID}: ")));
+            assert_eq!(t.tenant_requests().len(), 2);
+        }
+
+        #[test]
+        fn a_409_names_the_method_and_path_and_was_not_applied() {
+            let t = FakeTransport::default();
+            t.respond_tenant(409, "\"Custom topic already exists with name a\"");
+            let e = tenant_client(&t, 2)
+                .tenant_create(&AIRS, topics(), &json!({"topic_name": "a"}))
+                .unwrap_err();
+            assert_eq!(e.write_outcome(), WriteOutcome::NotApplied);
+            assert_eq!(
+                e.to_string(),
+                "POST /aisec/v1/mgmt/topic: HTTP 409: \"Custom topic already exists with name a\""
+            );
+        }
+
+        #[test]
+        fn a_2xx_answer_to_a_create_that_is_no_object_counts_as_applied() {
+            let t = FakeTransport::default();
+            t.respond_tenant(200, "\"ok\"");
+            let e = tenant_client(&t, 2)
+                .tenant_create(&AIRS, topics(), &json!({"topic_name": "a"}))
+                .unwrap_err();
+            assert_eq!(e.write_outcome(), WriteOutcome::Applied);
+        }
     }
 }
