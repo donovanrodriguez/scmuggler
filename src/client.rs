@@ -46,6 +46,10 @@ pub struct Collection {
     pub name: &'static str,
     pub path: &'static str,
     pub query: &'static [(&'static str, &'static str)],
+    /// True when the order of the listing is part of the config (a
+    /// rulebase). The snapshot then keeps the server's order instead of
+    /// sorting by name, and `diff` reports a change of order.
+    pub ordered: bool,
 }
 
 const SECURITY_RULES: &str = "/config/security/v1/security-rules";
@@ -55,12 +59,14 @@ const fn collection(name: &'static str, path: &'static str) -> Collection {
         name,
         path,
         query: &[],
+        ordered: false,
     }
 }
 
 /// Config collections exported per snapshot, in dependency order (objects
 /// before the policies that reference them). Security rules are split by
-/// `position` because the API lists the pre and post rulebases separately.
+/// `position` because the API lists the pre and post rulebases separately,
+/// and both are `ordered`: a rulebase is evaluated top to bottom.
 pub const EXPORT_PATHS: &[Collection] = &[
     collection("addresses", "/config/objects/v1/addresses"),
     collection("address-groups", "/config/objects/v1/address-groups"),
@@ -71,11 +77,13 @@ pub const EXPORT_PATHS: &[Collection] = &[
         name: "security-rules",
         path: SECURITY_RULES,
         query: &[("position", "pre")],
+        ordered: true,
     },
     Collection {
         name: "security-rules-post",
         path: SECURITY_RULES,
         query: &[("position", "post")],
+        ordered: true,
     },
 ];
 
@@ -1221,6 +1229,16 @@ mod tests {
                 r#"{"action":"allow","folder":"Shared","name":"example-rule"}"#
             );
         }
+    }
+
+    #[test]
+    fn only_the_two_rulebases_are_ordered_collections() {
+        let ordered: Vec<&str> = EXPORT_PATHS
+            .iter()
+            .filter(|c| c.ordered)
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(ordered, ["security-rules", "security-rules-post"]);
     }
 
     #[test]

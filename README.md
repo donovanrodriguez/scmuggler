@@ -135,9 +135,32 @@ so a full export repeats those objects in every folder below them.
 
 ## Snapshot format
 
-A git-friendly directory: `manifest.yaml` plus one canonicalized, name-sorted
-YAML file per collection per folder (`Shared/addresses.yaml`, ...). Commit a
-snapshot to git and `git diff` gives you config history for free.
+A git-friendly directory: `manifest.yaml` plus one canonicalized YAML file per
+collection per folder (`Shared/addresses.yaml`, ...). Commit a snapshot to git
+and `git diff` gives you config history for free.
+
+Objects are sorted by name. Security rules are the exception, because a
+rulebase is evaluated from top to bottom: `security-rules.yaml` (the pre
+rulebase) and `security-rules-post.yaml` keep the order in which the API lists
+the rules, and the manifest names both files under `ordered_collections`. A
+folder's listing puts the rules inherited from parent folders first. Some
+folders (`Mobile Users` and `Remote Networks`, for example) answer both the
+pre and the post request with the same list of all their rules. Export
+recognizes that by comparing the two answers and splits the list by each
+rule's own `position` field. A rule in such a list that has no `position` field is
+taken as a pre rule when it comes before the first post rule and as a post
+rule after it, and export prints a warning with the count, because that
+placement is inferred. A `position` value other than `pre` or `post` fails
+the export.
+
+`diff` reports a rule that moved as `O <folder>/<collection>: order changed`,
+followed by a unified diff of the rule names from top to bottom. A rule that
+was only added or deleted is not an order change, but its line shows where it
+sits: `A Shared/security-rules/new [position 1 of 3, at the top]`, or
+`[position 3 of 3, after deny]`, and `[was position ...]` on a `D` line. A
+snapshot exported before rule order was kept has its rules sorted by name, so
+`diff` does not compare order against it and prints a `?` line instead; export
+it again.
 
 Exporting to a directory that already holds a snapshot replaces the manifest
 and the folder directories listed in it, including any file you added inside

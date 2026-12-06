@@ -1,6 +1,6 @@
 //! Export: pull every collection in client::EXPORT_PATHS and write a snapshot.
 
-use crate::client::{ClientError, ScmClient, EXPORT_PATHS};
+use crate::client::{ClientError, Collection, ScmClient, EXPORT_PATHS};
 use crate::config::Config;
 use crate::error::{bail, Context, Result};
 use crate::folders;
@@ -177,10 +177,31 @@ fn write_snapshot(
         let name = &folder.name;
         let shown = text::printable(name);
         let mut unavailable = Vec::new();
+        let mut rule_listings = None;
         for c in EXPORT_PATHS {
             eprint!("exporting {shown}/{} ... ", c.name);
-            let items = match client.list_all(c.path, name, c.query) {
-                Ok(items) => snapshot::canonicalize(items),
+            let listed = if rulebase(c).is_some() {
+                let listings = rule_listings.get_or_insert_with(|| list_rulebases(client, name));
+                match listings.iter().position(|(n, _)| *n == c.name) {
+                    Some(at) => listings.swap_remove(at).1,
+                    None => client
+                        .list_all(c.path, name, c.query)
+                        .map(|items| split_position(c, items)),
+                }
+            } else {
+                client
+                    .list_all(c.path, name, c.query)
+                    .map(|items| Ok((items, 0)))
+            };
+            let (items, position_note) = match listed {
+                Ok(Ok((items, inferred))) => (
+                    snapshot::canonicalize(items, c.ordered),
+                    position_warning(c.name, &shown, inferred),
+                ),
+                Ok(Err(e)) => {
+                    eprintln!("failed");
+                    return Err(e).with_context(|| format!("export folder `{shown}`"));
+                }
                 Err(e @ ClientError::FolderUnavailable { .. }) => {
                     eprintln!("not available");
                     if unavailable.is_empty() {
@@ -195,6 +216,9 @@ fn write_snapshot(
                 }
             };
             eprintln!("{}", items.len());
+            if let Some(note) = position_note {
+                eprintln!("{note}");
+            }
             if let Some(w) = content_warning(c.name, &items) {
                 eprintln!("{w}");
             }
@@ -254,6 +278,11 @@ fn write_snapshot(
             folders: entries,
             skipped_folders,
             filter,
+            ordered_collections: EXPORT_PATHS
+                .iter()
+                .filter(|c| c.ordered)
+                .map(|c| c.name.to_string())
+                .collect(),
             before_discovery: false,
         },
     )?;
@@ -395,9 +424,156 @@ fn replace_dir(staging: &Path, out: &Path, keep: &[OsString]) -> Result<()> {
     std::fs::remove_dir_all(&backup).with_context(|| format!("remove {}", backup.display()))
 }
 
+/// The items kept for one rulebase file, and how many of them were placed
+/// by inference.
+type Split = (Vec<Value>, usize);
+
+/// A listing after the position split. The outer error is the client's.
+type Listed = std::result::Result<Result<Split>, ClientError>;
+
+/// The `position` value a collection is listed with, if it has one.
+fn rulebase(c: &Collection) -> Option<&'static str> {
+    c.query
+        .iter()
+        .find(|(k, _)| *k == "position")
+        .map(|(_, v)| *v)
+}
+
+/// Lists every `position` collection of `folder`, in `EXPORT_PATHS` order,
+/// and splits the answers with `split_listings`. It stops after the first
+/// answer that would end the export, so no request follows a failure.
+fn list_rulebases(client: &mut ScmClient, folder: &str) -> Vec<(&'static str, Listed)> {
+    let mut listings = Vec::new();
+    for c in EXPORT_PATHS.iter().filter(|c| rulebase(c).is_some()) {
+        let answer = client.list_all(c.path, folder, c.query);
+        let fatal =
+            matches!(&answer, Err(e) if !matches!(e, ClientError::FolderUnavailable { .. }));
+        listings.push((c, answer));
+        if fatal {
+            break;
+        }
+    }
+    split_listings(listings)
+}
+
+/// Splits the rule listings of one folder into its rulebase files.
+///
+/// Some folders (seen live for `Mobile Users`, `Remote Networks`, and
+/// `Mobile Users Explicit Proxy`) ignore the `position` query and answer
+/// both requests with the whole rulebase, pre rules first. When the two
+/// answers are the same list and not empty, the folder is such a merged one
+/// and both files come from one partition of that list (`split_merged`),
+/// also when no item in it is marked. A folder that honors `position` cannot
+/// give the same items twice, because a rule is in one rulebase. Otherwise
+/// each answer is judged alone by `split_position`.
+fn split_listings(
+    listings: Vec<(
+        &'static Collection,
+        std::result::Result<Vec<Value>, ClientError>,
+    )>,
+) -> Vec<(&'static str, Listed)> {
+    let merged = match listings.as_slice() {
+        [(_, Ok(a)), (_, Ok(b))] => !a.is_empty() && a == b,
+        _ => false,
+    };
+    listings
+        .into_iter()
+        .map(|(c, answer)| {
+            let split = answer.map(|items| match merged {
+                true => split_merged(c, items),
+                false => split_position(c, items),
+            });
+            (c.name, split)
+        })
+        .collect()
+}
+
+fn position_of(item: &Value) -> Option<&str> {
+    item.get("position").and_then(Value::as_str)
+}
+
+/// A `position` string other than `pre` or `post` is an error, because the
+/// rule would match neither request and be missing from the snapshot.
+fn check_positions(c: &Collection, items: &[Value]) -> Result<()> {
+    let unknown = items
+        .iter()
+        .filter(|i| position_of(i).is_some_and(|p| p != "pre" && p != "post"))
+        .count();
+    if unknown > 0 {
+        bail!(
+            "{unknown} of {} {} have a `position` that is neither `pre` nor `post`, so the \
+             export cannot tell which rulebase they belong to",
+            items.len(),
+            c.name
+        );
+    }
+    Ok(())
+}
+
+/// Keeps the items of one listing that belong to the rulebase of `c`, in
+/// listed order. A listing that holds an item marked with the other
+/// position is a merged list even when the other answer differs from it, and
+/// is split by `split_merged`. Any other listing is kept whole.
+fn split_position(c: &Collection, items: Vec<Value>) -> Result<Split> {
+    let Some(wanted) = rulebase(c) else {
+        return Ok((items, 0));
+    };
+    check_positions(c, &items)?;
+    if items
+        .iter()
+        .any(|i| position_of(i).is_some_and(|p| p != wanted))
+    {
+        return split_merged(c, items);
+    }
+    Ok((items, 0))
+}
+
+/// The part of a merged list that belongs to the rulebase of `c`. An item
+/// keeps the rulebase its `position` field names. An item without the field
+/// counts as a pre rule when it comes before the first `position: post` item
+/// and as a post rule after it, so every rule lands in one file. That is an
+/// inference from the list layout, so the count of such items is returned
+/// and the caller warns with it.
+fn split_merged(c: &Collection, items: Vec<Value>) -> Result<Split> {
+    let Some(wanted) = rulebase(c) else {
+        return Ok((items, 0));
+    };
+    check_positions(c, &items)?;
+    let mut kept = Vec::new();
+    let mut inferred = 0;
+    let mut place = "pre";
+    for item in items {
+        let own = position_of(&item).map(str::to_string);
+        if own.as_deref() == Some("post") {
+            place = "post";
+        }
+        match own {
+            Some(p) if p == wanted => kept.push(item),
+            None if place == wanted => {
+                inferred += 1;
+                kept.push(item);
+            }
+            _ => {}
+        }
+    }
+    Ok((kept, inferred))
+}
+
+/// Warns that `inferred` rules of a merged listing were put in this
+/// rulebase by their place in the list, not by a `position` field.
+fn position_warning(collection: &str, folder_shown: &str, inferred: usize) -> Option<String> {
+    (inferred > 0).then(|| {
+        format!(
+            "warning: {inferred} of the {collection} in `{folder_shown}` have no `position` \
+             field in a listing that holds both rulebases; they were placed by where they sit \
+             in that listing"
+        )
+    })
+}
+
 /// Warns about pre-rulebase security rules the API returned without content.
 /// The live API (and a GET by id) returns some rules with only `folder`,
-/// `name`, and `policy_type`; the cause is unknown (roadmap item 9). Post rules
+/// `name`, and `policy_type`; the cause is unknown (roadmap item 9.5). Post rules
 /// have a different schema and are not checked.
 fn content_warning(collection: &str, items: &[Value]) -> Option<String> {
     if collection != "security-rules" {
@@ -407,7 +583,7 @@ fn content_warning(collection: &str, items: &[Value]) -> Option<String> {
     (missing > 0).then(|| {
         format!(
             "warning: {missing} of {} security-rules have no `action`, so this snapshot does \
-             not hold their rule content (roadmap item 9)",
+             not hold their rule content (roadmap item 9.5)",
             items.len()
         )
     })
@@ -494,6 +670,245 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn names_in(base: &Path, collection: &str) -> Vec<String> {
+        snapshot::read_collection(&base.join("Shared"), collection)
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Some folders answer both `position` values with the whole rulebase,
+    /// pre rules first, and say on each inherited item which rulebase it is
+    /// in. A rule without the field belongs to the rulebase its place in the
+    /// list puts it in, so no rule is written to both files.
+    #[test]
+    fn a_merged_rule_listing_is_split_so_each_rule_lands_in_one_rulebase() {
+        let merged = [
+            json!({"name": "pre-1", "position": "pre"}),
+            json!({"name": "unmarked"}),
+            json!({"name": "pre-2", "position": "pre"}),
+            json!({"name": "post-1", "position": "post"}),
+            json!({"name": "late"}),
+        ];
+        let base = scratch("merged-rulebase");
+        export(&mut client_listing(&merged), "0", &base, &[]).unwrap();
+
+        assert_eq!(
+            names_in(&base, "security-rules"),
+            ["pre-1", "unmarked", "pre-2"]
+        );
+        assert_eq!(names_in(&base, "security-rules-post"), ["post-1", "late"]);
+        assert_eq!(names_in(&base, "tags").len(), 5);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_merged_listing_without_a_post_rule_leaves_the_post_rulebase_empty() {
+        let merged = [
+            json!({"name": "pre-1", "position": "pre"}),
+            json!({"name": "local"}),
+        ];
+        let base = scratch("merged-no-post");
+        export(&mut client_listing(&merged), "0", &base, &[]).unwrap();
+
+        assert_eq!(names_in(&base, "security-rules"), ["pre-1", "local"]);
+        assert!(names_in(&base, "security-rules-post").is_empty());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A folder that ignores `position` and whose pre rules carry no mark
+    /// gives the post request nothing to recognize the merged list by, so
+    /// the two answers are compared instead.
+    #[test]
+    fn a_merged_listing_without_a_pre_mark_still_puts_each_rule_in_one_rulebase() {
+        let merged = [
+            json!({"name": "local-pre"}),
+            json!({"name": "post-1", "position": "post"}),
+            json!({"name": "late"}),
+        ];
+        let base = scratch("merged-no-pre-mark");
+        export(&mut client_listing(&merged), "0", &base, &[]).unwrap();
+
+        assert_eq!(names_in(&base, "security-rules"), ["local-pre"]);
+        assert_eq!(names_in(&base, "security-rules-post"), ["post-1", "late"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_merged_listing_without_any_mark_is_written_to_the_pre_rulebase_only() {
+        let merged = [json!({"name": "one"}), json!({"name": "two"})];
+        let base = scratch("merged-no-mark");
+        export(&mut client_listing(&merged), "0", &base, &[]).unwrap();
+
+        assert_eq!(names_in(&base, "security-rules"), ["one", "two"]);
+        assert!(names_in(&base, "security-rules-post").is_empty());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A folder that honors `position` lists only that rulebase, and most of
+    /// its rules have no `position` field.
+    #[test]
+    fn a_rule_without_position_stays_in_the_rulebase_that_listed_it() {
+        let rules = |c: &Collection| {
+            split_position(
+                c,
+                vec![
+                    json!({"name": "first"}),
+                    json!({"name": "marked", "position": (c.query[0].1)}),
+                    json!({"name": "last"}),
+                ],
+            )
+        };
+        for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+            let (kept, inferred) = rules(c).unwrap();
+            let names: Vec<&str> = kept.iter().map(|v| v["name"].as_str().unwrap()).collect();
+            assert_eq!(names, ["first", "marked", "last"], "{}", c.name);
+            assert_eq!(inferred, 0, "{}", c.name);
+        }
+    }
+
+    #[test]
+    fn split_position_counts_the_rules_it_placed_by_their_place_in_a_merged_list() {
+        let merged = vec![
+            json!({"name": "pre-1", "position": "pre"}),
+            json!({"name": "unmarked"}),
+            json!({"name": "post-1", "position": "post"}),
+            json!({"name": "late"}),
+            json!({"name": "later"}),
+        ];
+        let by_name = |n: &str| EXPORT_PATHS.iter().find(|c| c.name == n).unwrap();
+        let (pre, n_pre) = split_position(by_name("security-rules"), merged.clone()).unwrap();
+        let (post, n_post) =
+            split_position(by_name("security-rules-post"), merged.clone()).unwrap();
+        assert_eq!((pre.len(), n_pre), (2, 1));
+        assert_eq!((post.len(), n_post), (3, 2));
+        let (tags, n_tags) = split_position(by_name("tags"), merged).unwrap();
+        assert_eq!((tags.len(), n_tags), (5, 0));
+    }
+
+    #[test]
+    fn position_warning_gives_the_count_the_collection_and_the_folder() {
+        assert_eq!(position_warning("security-rules", "Mobile Users", 0), None);
+        assert_eq!(
+            position_warning("security-rules-post", "Mobile Users", 2).unwrap(),
+            "warning: 2 of the security-rules-post in `Mobile Users` have no `position` field \
+             in a listing that holds both rulebases; they were placed by where they sit in \
+             that listing"
+        );
+    }
+
+    fn rule_collections() -> Vec<&'static Collection> {
+        EXPORT_PATHS.iter().filter(|c| c.ordered).collect()
+    }
+
+    fn split_names(split: &(&'static str, Listed)) -> (Vec<String>, usize) {
+        let (items, inferred) = split.1.as_ref().unwrap().as_ref().unwrap();
+        let names = items
+            .iter()
+            .map(|v| v["name"].as_str().unwrap().to_string())
+            .collect();
+        (names, *inferred)
+    }
+
+    #[test]
+    fn two_equal_rule_listings_are_one_merged_list_and_the_placed_rules_are_counted() {
+        let merged = vec![
+            json!({"id": "1", "name": "local-pre"}),
+            json!({"id": "2", "name": "post-1", "position": "post"}),
+            json!({"id": "3", "name": "late"}),
+        ];
+        let cols = rule_collections();
+        let split = split_listings(vec![
+            (cols[0], Ok(merged.clone())),
+            (cols[1], Ok(merged.clone())),
+        ]);
+        assert_eq!(split[0].0, "security-rules");
+        assert_eq!(split_names(&split[0]), (vec!["local-pre".to_string()], 1));
+        assert_eq!(split[1].0, "security-rules-post");
+        assert_eq!(
+            split_names(&split[1]),
+            (vec!["post-1".to_string(), "late".to_string()], 1)
+        );
+    }
+
+    /// A folder that honors `position` gives two different lists, and a
+    /// local post rule without the field stays in the post file.
+    #[test]
+    fn two_different_rule_listings_are_each_kept_whole() {
+        let pre = vec![
+            json!({"id": "1", "name": "a"}),
+            json!({"id": "2", "name": "b"}),
+        ];
+        let post = vec![
+            json!({"id": "3", "name": "local-post"}),
+            json!({"id": "4", "name": "inherited", "position": "post"}),
+        ];
+        let cols = rule_collections();
+        let split = split_listings(vec![(cols[0], Ok(pre)), (cols[1], Ok(post))]);
+        assert_eq!(
+            split_names(&split[0]),
+            (vec!["a".to_string(), "b".to_string()], 0)
+        );
+        assert_eq!(
+            split_names(&split[1]),
+            (vec!["local-post".to_string(), "inherited".to_string()], 0)
+        );
+    }
+
+    #[test]
+    fn a_failed_pre_listing_is_not_followed_by_the_post_request() {
+        let mut answers: Vec<(u16, String)> = EXPORT_PATHS
+            .iter()
+            .filter(|c| rulebase(c).is_none())
+            .map(|c| (200, one_rule_or_object(c, "x")))
+            .collect();
+        answers.push((403, "denied".to_string()));
+        let (mut client, t) = client_for(&folder_listing(&[("Shared", "")]), answers);
+        let base = scratch("pre-fails");
+
+        let err = export(&mut client, "0", &base, &[]).unwrap_err();
+
+        assert!(format!("{err:#}").contains("HTTP 403"), "{err:#}");
+        let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
+        assert!(urls.last().unwrap().contains("position=pre"), "{urls:?}");
+        assert!(
+            !urls.iter().any(|u| u.contains("position=post")),
+            "{urls:?}"
+        );
+        assert!(!base.exists());
+    }
+
+    #[test]
+    fn two_empty_rule_listings_stay_empty() {
+        let cols = rule_collections();
+        let split = split_listings(vec![(cols[0], Ok(vec![])), (cols[1], Ok(vec![]))]);
+        assert_eq!(split_names(&split[0]), (vec![], 0));
+        assert_eq!(split_names(&split[1]), (vec![], 0));
+    }
+
+    /// A value that is neither `pre` nor `post` matches neither request, so
+    /// the rule would be missing from both files.
+    #[test]
+    fn a_rule_with_an_unknown_position_fails_the_export() {
+        let listing = [
+            json!({"name": "r1", "position": "pre"}),
+            json!({"name": "r2", "position": "Pre\u{1b}"}),
+        ];
+        let base = scratch("unknown-position");
+        let err = export(&mut client_listing(&listing), "0", &base, &[]).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("export folder `Shared`"), "{text}");
+        assert!(
+            text.contains(
+                "1 of 2 security-rules have a `position` that is neither `pre` nor `post`"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("Pre"), "{text}");
+        assert!(!base.exists());
+    }
+
     /// A folders listing of containers, as `(name, parent)` pairs.
     fn folder_listing(folders: &[(&str, &str)]) -> String {
         let data: Vec<Value> = folders
@@ -518,15 +933,46 @@ mod tests {
         let t = FakeTransport::default();
         t.respond(200, &token_body("tok-1", 900));
         t.respond(200, &folder_listing(&[("Shared", "")]));
-        for (i, _) in EXPORT_PATHS.iter().enumerate() {
+        for (i, c) in EXPORT_PATHS.iter().enumerate() {
             if Some(i) == fail_at {
                 t.respond(503, "unavailable");
                 break;
             }
-            t.respond(
-                200,
-                &json!({"data": [{"name": item}], "total": 1}).to_string(),
-            );
+            t.respond(200, &one_rule_or_object(c, item));
+        }
+        ScmClient::new(Box::new(t), authenticator(&FakeClock::new()))
+    }
+
+    /// A listing with one item named `name`. The post rulebase marks its
+    /// item, so the two rule listings differ as they do for a folder that
+    /// honors `position`.
+    fn one_rule_or_object(c: &Collection, name: &str) -> String {
+        let item = match rulebase(c) {
+            Some("post") => json!({"name": name, "position": "post"}),
+            _ => json!({"name": name}),
+        };
+        json!({"data": [item], "total": 1}).to_string()
+    }
+
+    /// Client that answers the pre rulebase and every other collection with
+    /// `items`, and the post rulebase with the same items marked
+    /// `position: post`.
+    fn client_listing_both_rulebases(items: &[Value]) -> ScmClient {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.respond(200, &folder_listing(&[("Shared", "")]));
+        for c in EXPORT_PATHS {
+            let mut data = items.to_vec();
+            if rulebase(c) == Some("post") {
+                for item in &mut data {
+                    let Value::Object(fields) = item else {
+                        panic!("items must be objects");
+                    };
+                    fields.insert("position".to_string(), Value::from("post"));
+                }
+            }
+            let total = data.len();
+            t.respond(200, &json!({"data": data, "total": total}).to_string());
         }
         ScmClient::new(Box::new(t), authenticator(&FakeClock::new()))
     }
@@ -570,7 +1016,7 @@ mod tests {
         export(&mut client_listing(&first), "0", &base.join("a"), &[]).unwrap();
         export(&mut client_listing(&second), "0", &base.join("b"), &[]).unwrap();
 
-        for c in EXPORT_PATHS {
+        for c in EXPORT_PATHS.iter().filter(|c| !c.ordered) {
             let file = format!("Shared/{}.yaml", c.name);
             let a = std::fs::read_to_string(base.join("a").join(&file)).unwrap();
             let b = std::fs::read_to_string(base.join("b").join(&file)).unwrap();
@@ -582,6 +1028,61 @@ mod tests {
                 "{file}"
             );
         }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn export_keeps_the_server_order_of_the_rulebases_and_records_it() {
+        let base = scratch("rule-order");
+        let listed = [
+            json!({"id": "id-1", "name": "web-01", "folder": "Shared"}),
+            json!({"id": "id-2", "name": "db-01", "folder": "Shared"}),
+            json!({"id": "id-3", "name": "app-01", "folder": "All"}),
+        ];
+        let same_order_new_ids = [
+            json!({"id": "id-7", "name": "web-01", "folder": "Shared"}),
+            json!({"id": "id-8", "name": "db-01", "folder": "Shared"}),
+            json!({"id": "id-9", "name": "app-01", "folder": "All"}),
+        ];
+        let mut moved = listed.clone();
+        moved.swap(0, 1);
+        let export_to = |items: &[Value], out: &Path| {
+            export(&mut client_listing_both_rulebases(items), "0", out, &[]).unwrap();
+        };
+        export_to(&listed, &base.join("a"));
+        export_to(&same_order_new_ids, &base.join("again"));
+        export_to(&moved, &base.join("moved"));
+
+        let read = |snap: &str, c: &str| {
+            std::fs::read_to_string(base.join(snap).join(format!("Shared/{c}.yaml"))).unwrap()
+        };
+        for (c, mark) in [
+            ("security-rules", ""),
+            ("security-rules-post", "  position: post\n"),
+        ] {
+            assert_eq!(
+                read("a", c),
+                format!(
+                    "- folder: Shared\n  name: web-01\n{mark}- folder: Shared\n  name: db-01\n\
+                     {mark}- folder: All\n  name: app-01\n{mark}"
+                ),
+                "{c}"
+            );
+            assert_eq!(read("again", c), read("a", c), "{c}");
+            assert_eq!(
+                read("moved", c),
+                format!(
+                    "- folder: Shared\n  name: db-01\n{mark}- folder: Shared\n  name: web-01\n\
+                     {mark}- folder: All\n  name: app-01\n{mark}"
+                ),
+                "{c}"
+            );
+        }
+        let manifest = snapshot::read_manifest(&base.join("a")).unwrap();
+        assert_eq!(
+            manifest.ordered_collections,
+            ["security-rules", "security-rules-post"]
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -967,7 +1468,11 @@ mod tests {
     fn full_answers(folders: &[&str]) -> Vec<(u16, String)> {
         folders
             .iter()
-            .flat_map(|f| EXPORT_PATHS.iter().map(move |_| one_item(f)))
+            .flat_map(|f| {
+                EXPORT_PATHS
+                    .iter()
+                    .map(move |c| (200, one_rule_or_object(c, f)))
+            })
             .collect()
     }
 
@@ -1033,7 +1538,8 @@ mod tests {
         for folder in order {
             for c in EXPORT_PATHS {
                 let items = snapshot::read_collection(&out.join(folder), c.name).unwrap();
-                assert_eq!(items, vec![json!({"name": folder})], "{folder}/{}", c.name);
+                assert_eq!(items.len(), 1, "{folder}/{}", c.name);
+                assert_eq!(items[0]["name"], folder, "{folder}/{}", c.name);
             }
         }
         std::fs::remove_dir_all(&out).unwrap();
@@ -1199,6 +1705,7 @@ mod tests {
                 .collect(),
             skipped_folders: strings(&["skipped"]),
             filter: Vec::new(),
+            ordered_collections: Vec::new(),
             before_discovery: false,
         };
         assert_eq!(
@@ -1664,7 +2171,7 @@ mod tests {
             content_warning("security-rules", &items).as_deref(),
             Some(
                 "warning: 2 of 3 security-rules have no `action`, so this snapshot does \
-             not hold their rule content (roadmap item 9)"
+             not hold their rule content (roadmap item 9.5)"
             )
         );
     }

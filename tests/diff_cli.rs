@@ -1021,3 +1021,397 @@ fn an_unavailable_collection_in_a_folder_only_one_snapshot_lists_gets_no_note() 
     std::fs::remove_dir_all(a).unwrap();
     std::fs::remove_dir_all(b).unwrap();
 }
+
+/// A scratch snapshot with one folder `Shared` and the given
+/// `security-rules.yaml` text. With `records_order`, the manifest lists the
+/// rulebases under `ordered_collections`, as an export does since item 9.
+fn rules_snapshot(name: &str, records_order: bool, rules: &str) -> PathBuf {
+    let mut folders = listed(&["Shared"]);
+    if records_order {
+        folders.push_str("ordered_collections:\n  - security-rules\n  - security-rules-post\n");
+    }
+    let dir = multi_folder_snapshot(name, &folders, &[("Shared", "[]\n")]);
+    write_rules(&dir, "Shared", rules);
+    dir
+}
+
+fn rule_list(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|n| format!("- action: allow\n  name: {n}\n"))
+        .collect()
+}
+
+#[test]
+fn a_moved_rule_is_reported_as_an_order_change() {
+    let a = rules_snapshot(
+        "order-a",
+        true,
+        &rule_list(&["r1", "r2", "r3", "r4", "r5", "r6"]),
+    );
+    let b = rules_snapshot(
+        "order-b",
+        true,
+        &rule_list(&["r1", "r2", "r3", "r4", "r6", "r5"]),
+    );
+    assert_eq!(
+        changes(&run_diff(&a, &b)),
+        [
+            "O Shared/security-rules: order changed",
+            "  @@ -3,4 +3,4 @@",
+            "   r3",
+            "   r4",
+            "  +r6",
+            "   r5",
+            "  -r6",
+        ]
+    );
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn the_same_rule_order_is_no_difference() {
+    let a = rules_snapshot("order-same-a", true, &rule_list(&["r2", "r1"]));
+    let b = rules_snapshot("order-same-b", true, &rule_list(&["r2", "r1"]));
+    assert_eq!(changes(&run_diff(&a, &b)), ["no differences"]);
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn an_added_and_a_deleted_rule_alone_are_not_an_order_change() {
+    let a = rules_snapshot("order-add-a", true, &rule_list(&["r1", "old", "r2"]));
+    let b = rules_snapshot("order-add-b", true, &rule_list(&["new", "r1", "r2"]));
+    assert_eq!(
+        changes(&run_diff(&a, &b)),
+        [
+            "A Shared/security-rules/new [position 1 of 3, at the top]",
+            "D Shared/security-rules/old [was position 2 of 3, after r1]"
+        ]
+    );
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn an_order_change_is_reported_next_to_adds_changes_and_deletes() {
+    let a = rules_snapshot("order-mix-a", true, &rule_list(&["r1", "old", "r2"]));
+    let b = rules_snapshot(
+        "order-mix-b",
+        true,
+        "- action: allow\n  name: r2\n- action: deny\n  name: r1\n- action: allow\n  name: new\n",
+    );
+    let lines = changes(&run_diff(&a, &b));
+    assert_eq!(
+        lines[0],
+        "A Shared/security-rules/new [position 3 of 3, after r1]"
+    );
+    assert_eq!(lines[1], "M Shared/security-rules/r1");
+    let rest: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .skip_while(|l| !l.starts_with("D "))
+        .collect();
+    assert_eq!(
+        rest,
+        [
+            "D Shared/security-rules/old [was position 2 of 3, after r1]",
+            "O Shared/security-rules: order changed",
+            "  @@ -1,3 +1,3 @@",
+            "  +r2",
+            "   r1",
+            "  -old",
+            "  -r2",
+            "  +new",
+        ]
+    );
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn the_file_order_of_a_collection_that_is_not_a_rulebase_is_ignored() {
+    let folders = format!(
+        "{}ordered_collections:\n  - security-rules\n  - tags\n",
+        listed(&["Shared"])
+    );
+    let a = multi_folder_snapshot(
+        "order-tags-a",
+        &folders,
+        &[("Shared", "- name: t1\n- name: t2\n")],
+    );
+    let b = multi_folder_snapshot(
+        "order-tags-b",
+        &folders,
+        &[("Shared", "- name: t2\n- name: t1\n")],
+    );
+    assert_eq!(changes(&run_diff(&a, &b)), ["no differences"]);
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn rule_order_is_not_compared_with_a_snapshot_that_does_not_record_it() {
+    let sorted = rules_snapshot("order-old", false, &rule_list(&["r1", "r2"]));
+    let ordered = rules_snapshot("order-new", true, &rule_list(&["r2", "r1"]));
+    let note = format!(
+        "? Shared/security-rules: order not compared ({} was exported before rule order \
+         was kept; export it again)",
+        sorted.display()
+    );
+    for (a, b) in [(&sorted, &ordered), (&ordered, &sorted)] {
+        assert_eq!(
+            changes(&run_diff(a, b)),
+            [
+                note.as_str(),
+                "no differences in what was compared; 1 marked `?` not compared"
+            ]
+        );
+    }
+    let neither = "? Shared/security-rules: order not compared (neither snapshot records \
+                   rule order; export them again)";
+    assert_eq!(
+        changes(&run_diff(&sorted, &sorted)),
+        [
+            neither,
+            "no differences in what was compared; 1 marked `?` not compared"
+        ]
+    );
+    std::fs::remove_dir_all(sorted).unwrap();
+    std::fs::remove_dir_all(ordered).unwrap();
+}
+
+#[test]
+fn fewer_than_two_shared_rules_have_no_order_to_compare() {
+    let old = rules_snapshot("order-one-old", false, &rule_list(&["r1", "gone"]));
+    let new = rules_snapshot("order-one-new", true, &rule_list(&["added", "r1"]));
+    assert_eq!(
+        changes(&run_diff(&old, &new)),
+        [
+            "A Shared/security-rules/added [position 1 of 2, at the top]",
+            "D Shared/security-rules/gone"
+        ]
+    );
+    std::fs::remove_dir_all(old).unwrap();
+    std::fs::remove_dir_all(new).unwrap();
+}
+
+#[test]
+fn rule_names_in_an_order_change_are_escaped() {
+    let a = rules_snapshot("order-esc-a", true, "- name: \"a\\u001b[31m\"\n- name: b\n");
+    let b = rules_snapshot("order-esc-b", true, "- name: b\n- name: \"a\\u001b[31m\"\n");
+    let out = stdout_of(&run_diff(&a, &b));
+    assert!(
+        out.contains("O Shared/security-rules: order changed"),
+        "{out}"
+    );
+    assert!(out.contains("a\\u{1b}[31m"), "{out}");
+    assert!(!out.contains('\u{1b}'), "{out}");
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+/// Where a new rule sits decides whether it takes effect, so the same rule
+/// added above and below the others must not look alike.
+#[test]
+fn an_added_rule_is_reported_with_its_place_in_the_rulebase() {
+    let before = rules_snapshot("place-a", true, &rule_list(&["allow", "deny"]));
+    let top = rules_snapshot("place-top", true, &rule_list(&["new", "allow", "deny"]));
+    let bottom = rules_snapshot("place-bot", true, &rule_list(&["allow", "deny", "new"]));
+    assert_eq!(
+        changes(&run_diff(&before, &top)),
+        ["A Shared/security-rules/new [position 1 of 3, at the top]"]
+    );
+    assert_eq!(
+        changes(&run_diff(&before, &bottom)),
+        ["A Shared/security-rules/new [position 3 of 3, after deny]"]
+    );
+    assert_eq!(
+        changes(&run_diff(&top, &before)),
+        ["D Shared/security-rules/new [was position 1 of 3, at the top]"]
+    );
+    for dir in [before, top, bottom] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A snapshot from before item 9 holds its rules sorted by name, so a place
+/// in it says nothing about the rulebase.
+#[test]
+fn a_place_is_not_reported_from_a_snapshot_that_does_not_record_order() {
+    let old = rules_snapshot("place-old", false, &rule_list(&["gone", "r1"]));
+    let new = rules_snapshot("place-new", true, &rule_list(&["r1", "added"]));
+    assert_eq!(
+        changes(&run_diff(&old, &new)),
+        [
+            "A Shared/security-rules/added [position 2 of 2, after r1]",
+            "D Shared/security-rules/gone"
+        ]
+    );
+    assert_eq!(
+        changes(&run_diff(&new, &old)),
+        [
+            "A Shared/security-rules/gone",
+            "D Shared/security-rules/added [was position 2 of 2, after r1]"
+        ]
+    );
+    std::fs::remove_dir_all(old).unwrap();
+    std::fs::remove_dir_all(new).unwrap();
+}
+
+#[test]
+fn an_object_outside_a_rulebase_is_reported_without_a_place() {
+    let folders = format!(
+        "{}ordered_collections:\n  - security-rules\n  - security-rules-post\n",
+        listed(&["Shared"])
+    );
+    let a = multi_folder_snapshot("place-tags-a", &folders, &[("Shared", "- name: t1\n")]);
+    let b = multi_folder_snapshot(
+        "place-tags-b",
+        &folders,
+        &[("Shared", "- name: t1\n- name: t2\n")],
+    );
+    assert_eq!(changes(&run_diff(&a, &b)), ["A Shared/tags/t2"]);
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+/// Two different rules can print the same label. The order listing must
+/// still show which one moved.
+#[test]
+fn an_order_change_between_rules_with_the_same_label_names_both() {
+    let cases = [
+        (
+            "nameless",
+            "- action: allow\n",
+            "- name: (no name)\n",
+            "(no name) {\"name\":null}",
+            "(no name) {\"name\":\"(no name)\"}",
+        ),
+        (
+            "qualified",
+            "- folder: All\n  name: x\n",
+            "- name: x (folder All)\n",
+            "x (folder All) {\"folder\":\"All\",\"name\":\"x\"}",
+            "x (folder All) {\"name\":\"x (folder All)\"}",
+        ),
+        (
+            "snippet",
+            "- name: x\n  snippet: s\n",
+            "- name: x (snippet s)\n",
+            "x (snippet s) {\"name\":\"x\",\"snippet\":\"s\"}",
+            "x (snippet s) {\"name\":\"x (snippet s)\"}",
+        ),
+        (
+            "bidi",
+            "- folder: All\n  name: \"x\\u202e\"\n",
+            "- name: \"x\\u202e (folder All)\"\n",
+            "x\\u{202e} (folder All) {\"folder\":\"All\",\"name\":\"x\\u{202e}\"}",
+            "x\\u{202e} (folder All) {\"name\":\"x\\u{202e} (folder All)\"}",
+        ),
+    ];
+    for (tag, first, second, first_line, second_line) in cases {
+        let tail = "- name: z\n";
+        let a = rules_snapshot(
+            &format!("same-label-{tag}-a"),
+            true,
+            &format!("{first}{second}{tail}"),
+        );
+        let b = rules_snapshot(
+            &format!("same-label-{tag}-b"),
+            true,
+            &format!("{second}{first}{tail}"),
+        );
+        assert_eq!(
+            changes(&run_diff(&a, &b)),
+            [
+                "O Shared/security-rules: order changed".to_string(),
+                "  @@ -1,3 +1,3 @@".to_string(),
+                format!("  +{second_line}"),
+                format!("   {first_line}"),
+                format!("  -{second_line}"),
+                "   z".to_string(),
+            ],
+            "{tag}"
+        );
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
+    }
+}
+
+/// A rule whose name imitates the line of another rule (label plus JSON key)
+/// gets its own key appended too, so the two lines differ and a swap of the
+/// two rules shows in the body.
+#[test]
+fn a_rule_named_like_another_rules_order_line_is_still_told_apart() {
+    let nameless = "- action: allow\n";
+    let mimic = "- name: \"(no name) {\\\"name\\\":null}\"\n";
+    let tail = "- name: (no name)\n";
+    let a = rules_snapshot("mimic-a", true, &format!("{nameless}{mimic}{tail}"));
+    let b = rules_snapshot("mimic-b", true, &format!("{mimic}{nameless}{tail}"));
+    let mimic_line = r#"(no name) {"name":null} {"name":"(no name) {\"name\":null}"}"#;
+    assert_eq!(
+        changes(&run_diff(&a, &b)),
+        [
+            "O Shared/security-rules: order changed".to_string(),
+            "  @@ -1,3 +1,3 @@".to_string(),
+            format!("  +{mimic_line}"),
+            "   (no name) {\"name\":null}".to_string(),
+            format!("  -{mimic_line}"),
+            "   (no name) {\"name\":\"(no name)\"}".to_string(),
+        ]
+    );
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+fn write_post_rules(snapshot: &Path, dir: &str, text: &str) {
+    std::fs::write(snapshot.join(dir).join("security-rules-post.yaml"), text).unwrap();
+}
+
+#[test]
+fn a_moved_rule_in_the_post_rulebase_is_reported() {
+    let a = rules_snapshot("post-order-a", true, &rule_list(&["r1", "r2"]));
+    let b = rules_snapshot("post-order-b", true, &rule_list(&["r1", "r2"]));
+    write_post_rules(&a, "Shared", &rule_list(&["p1", "p2"]));
+    write_post_rules(&b, "Shared", &rule_list(&["p2", "p1"]));
+    let lines = changes(&run_diff(&a, &b));
+    assert_eq!(lines[0], "O Shared/security-rules-post: order changed");
+    assert!(
+        !lines.iter().any(|l| l.contains("security-rules:")),
+        "{lines:?}"
+    );
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+/// `ordered_collections` is read per collection: a manifest that lists only
+/// the pre rulebase says nothing about the order of the post file.
+#[test]
+fn order_is_compared_only_for_the_collections_a_manifest_lists() {
+    let pre_only = format!(
+        "{}ordered_collections:\n  - security-rules\n",
+        listed(&["Shared"])
+    );
+    let a = multi_folder_snapshot("per-collection-a", &pre_only, &[("Shared", "[]\n")]);
+    let b = rules_snapshot("per-collection-b", true, &rule_list(&["r2", "r1"]));
+    write_rules(&a, "Shared", &rule_list(&["r1", "r2"]));
+    write_post_rules(&a, "Shared", &rule_list(&["p1", "p2"]));
+    write_post_rules(&b, "Shared", &rule_list(&["p2", "p1"]));
+    let lines = changes(&run_diff(&a, &b));
+    assert_eq!(lines[0], "O Shared/security-rules: order changed");
+    assert_eq!(
+        lines.last().unwrap(),
+        &format!(
+            "? Shared/security-rules-post: order not compared ({} was exported before rule \
+             order was kept; export it again)",
+            a.display()
+        )
+    );
+    assert!(!lines
+        .iter()
+        .any(|l| l.starts_with("O Shared/security-rules-post")));
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}

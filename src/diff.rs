@@ -1,15 +1,16 @@
 //! Diff two snapshots: per-collection, object-level (added / removed / changed),
-//! with a unified diff of the YAML text for changed objects.
+//! with a unified diff of the YAML text for changed objects, and a change of
+//! order (`O`) for the ordered collections (the rulebases).
 
 use crate::client::EXPORT_PATHS;
 use crate::config::Config;
 use crate::error::{bail, Result};
-use crate::json::Value;
+use crate::json::{self, Value};
 use crate::snapshot::{self, FolderEntry, Manifest};
 use crate::text::printable;
 use crate::yaml;
 use similar::TextDiff;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Diffs the folders named in `only`, or every folder either snapshot lists
@@ -112,7 +113,34 @@ pub fn run(_cfg: &Config, a: &str, b: &str, only: &[String]) -> Result<()> {
             }
             let la = load(a, &man_a, folder, name)?;
             let lb = load(b, &man_b, folder, name)?;
-            dirty |= diff_collection(folder, &label, la, lb);
+            let unrecorded: Vec<&Side> = [&side_a, &side_b]
+                .into_iter()
+                .filter(|s| c.ordered && !s.manifest.keeps_order_of(name))
+                .collect();
+            let places = Places {
+                a: c.ordered && man_a.keeps_order_of(name),
+                b: c.ordered && man_b.keeps_order_of(name),
+            };
+            dirty |= diff_collection(folder, &label, &la, &lb, places);
+            if !c.ordered {
+                continue;
+            }
+            if unrecorded.is_empty() {
+                dirty |= diff_order(folder, &label, &la, &lb);
+            } else if la.shared_with(&lb).len() >= 2 {
+                match unrecorded[..] {
+                    [one] => println!(
+                        "? {label}: order not compared ({} was exported before rule order \
+                         was kept; export it again)",
+                        one.shown
+                    ),
+                    _ => println!(
+                        "? {label}: order not compared (neither snapshot records rule \
+                         order; export them again)"
+                    ),
+                }
+                not_compared += 1;
+            }
         }
     }
     match (dirty, not_compared) {
@@ -258,25 +286,116 @@ impl Key {
         };
         printable(&label)
     }
+
+    /// The key as compact JSON with sorted keys. `folder` is left out when it
+    /// is the listed folder. Unlike `label`, no two keys give the same text.
+    fn as_json(&self, listed_folder: &str) -> String {
+        let quote = |s: &str| json::to_string(&Value::from(s));
+        let mut fields = Vec::new();
+        if self.folder != listed_folder {
+            fields.push(format!("\"folder\":{}", quote(&self.folder)));
+        }
+        let name = self.name.as_deref().map_or("null".to_string(), quote);
+        fields.push(format!("\"name\":{name}"));
+        if let Some(s) = &self.snippet {
+            fields.push(format!("\"snippet\":{}", quote(s)));
+        }
+        format!("{{{}}}", fields.join(","))
+    }
+}
+
+/// One collection file: its objects by key, and the keys in file order.
+#[derive(Default)]
+struct Loaded {
+    objects: BTreeMap<Key, Value>,
+    order: Vec<Key>,
+}
+
+impl Loaded {
+    /// The keys `other` holds too, in this file's order.
+    fn shared_with(&self, other: &Loaded) -> Vec<&Key> {
+        self.order
+            .iter()
+            .filter(|k| other.objects.contains_key(k))
+            .collect()
+    }
+
+    /// Where `key` sits in this file, for the line of an added or deleted
+    /// rule: its 1-based position and the rule right above it.
+    fn place(&self, key: &Key, folder: &str) -> Option<String> {
+        let at = self.order.iter().position(|k| k == key)?;
+        let above = match at.checked_sub(1) {
+            None => "at the top".to_string(),
+            Some(i) => format!("after {}", self.order[i].label(folder)),
+        };
+        Some(format!(
+            "position {} of {}, {above}",
+            at + 1,
+            self.order.len()
+        ))
+    }
+}
+
+/// Which sides of an ordered collection record rule order, so that a place
+/// in the file means a place in the rulebase.
+#[derive(Clone, Copy)]
+struct Places {
+    a: bool,
+    b: bool,
+}
+
+/// The rules of both sides as text, one per line from top to bottom. A line
+/// is the rule's label. Two different keys can print the same label (a rule
+/// without a name and a rule named `(no name)`, for example); those lines
+/// also carry the key as JSON, so a swap of two such rules is visible. A
+/// rule whose label equals such a longer line gets its key appended too, and
+/// so on until no two rules share a line.
+fn order_lines(folder: &str, a: &Loaded, b: &Loaded) -> (String, String) {
+    let keys: BTreeSet<&Key> = a.order.iter().chain(&b.order).collect();
+    let line = |k: &Key, with_key: bool| {
+        let label = k.label(folder);
+        if with_key {
+            format!("{label} {}\n", printable(&k.as_json(folder)))
+        } else {
+            label + "\n"
+        }
+    };
+    let mut with_key: BTreeSet<&Key> = BTreeSet::new();
+    loop {
+        let mut by_line: BTreeMap<String, Vec<&Key>> = BTreeMap::new();
+        for k in &keys {
+            by_line
+                .entry(line(k, with_key.contains(k)))
+                .or_default()
+                .push(k);
+        }
+        let before = with_key.len();
+        with_key.extend(by_line.into_values().filter(|ks| ks.len() > 1).flatten());
+        if with_key.len() == before {
+            break;
+        }
+    }
+    let lines = |side: &Loaded| -> String {
+        side.order
+            .iter()
+            .map(|k| line(k, with_key.contains(k)))
+            .collect()
+    };
+    (lines(a), lines(b))
 }
 
 /// Objects of one collection of `folder`, read from the directory the
 /// snapshot's manifest gives that folder. A folder the manifest does not
 /// list has no objects in that snapshot.
-fn load(
-    root: &Path,
-    manifest: &Manifest,
-    folder: &str,
-    name: &str,
-) -> Result<BTreeMap<Key, Value>> {
-    let mut map = BTreeMap::new();
+fn load(root: &Path, manifest: &Manifest, folder: &str, name: &str) -> Result<Loaded> {
+    let mut loaded = Loaded::default();
     let Some(entry) = manifest.folder(folder) else {
-        return Ok(map);
+        return Ok(loaded);
     };
     let dir = root.join(&entry.dir);
     for v in snapshot::read_collection_if_present(&dir, name)?.unwrap_or_default() {
         let k = Key::of(&v, folder);
-        if map.contains_key(&k) {
+        if loaded.objects.contains_key(&k) {
             bail!(
                 "{}: duplicate object {}/{name}/{} in one collection; diff cannot tell the copies apart",
                 root.display(),
@@ -284,22 +403,47 @@ fn load(
                 k.label(folder)
             );
         }
-        map.insert(k, v);
+        loaded.order.push(k.clone());
+        loaded.objects.insert(k, v);
     }
-    Ok(map)
+    Ok(loaded)
 }
 
-fn diff_collection(
-    folder: &str,
-    label: &str,
-    a: BTreeMap<Key, Value>,
-    b: BTreeMap<Key, Value>,
-) -> bool {
+/// Reports a change of order in an ordered collection (a rulebase). The
+/// order changed when the objects both sides hold are not in the same
+/// sequence, so an added or deleted rule alone is not an order change. The
+/// body is a unified diff of the two lists of rules, top to bottom
+/// (`order_lines`). The place of an added or deleted rule is printed on its
+/// own `A` or `D` line.
+fn diff_order(folder: &str, label: &str, a: &Loaded, b: &Loaded) -> bool {
+    if a.shared_with(b) == b.shared_with(a) {
+        return false;
+    }
+    println!("O {label}: order changed");
+    let (ta, tb) = order_lines(folder, a, b);
+    let text = TextDiff::from_lines(&ta, &tb)
+        .unified_diff()
+        .context_radius(2)
+        .to_string();
+    for line in text.lines() {
+        println!("  {line}");
+    }
+    true
+}
+
+fn diff_collection(folder: &str, label: &str, a: &Loaded, b: &Loaded, places: Places) -> bool {
+    let place = |side: &Loaded, recorded: bool, k: &Key, was: &str| {
+        recorded
+            .then(|| side.place(k, folder))
+            .flatten()
+            .map(|p| format!(" [{was}{p}]"))
+            .unwrap_or_default()
+    };
     let mut dirty = false;
-    for (k, vb) in &b {
-        match a.get(k) {
+    for (k, vb) in &b.objects {
+        match a.objects.get(k) {
             None => {
-                println!("A {label}/{}", k.label(folder));
+                println!("A {label}/{}{}", k.label(folder), place(b, places.b, k, ""));
                 dirty = true;
             }
             Some(va) if va != vb => {
@@ -318,9 +462,13 @@ fn diff_collection(
             _ => {}
         }
     }
-    for k in a.keys() {
-        if !b.contains_key(k) {
-            println!("D {label}/{}", k.label(folder));
+    for k in a.objects.keys() {
+        if !b.objects.contains_key(k) {
+            println!(
+                "D {label}/{}{}",
+                k.label(folder),
+                place(a, places.a, k, "was ")
+            );
             dirty = true;
         }
     }

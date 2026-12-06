@@ -18,6 +18,8 @@
 //! Canonicalization rules (so diffs are stable):
 //! - arrays sorted by "name", then "folder", then "snippet", then the whole
 //!   item's JSON text, so ties and nameless items never keep server order
+//! - the rulebases (`Collection::ordered`) are not sorted: they keep the
+//!   server's order, and the manifest lists them under `ordered_collections`
 //! - server-assigned keys stripped: id only (`folder` and `snippet` are kept;
 //!   see roadmap item 10)
 //! - written by `yaml::emit`: sorted keys, two-space indent, one trailing
@@ -124,6 +126,11 @@ pub struct Manifest {
     /// export of every folder. A folder that a filtered snapshot does not
     /// list was not exported, which says nothing about the tenant.
     pub filter: Vec<String>,
+    /// Collections whose files keep the order the server listed them in
+    /// (the rulebases). Empty in a snapshot written before item 9, which
+    /// sorted every collection by name, so its files say nothing about
+    /// rule order and `diff` does not compare it.
+    pub ordered_collections: Vec<String>,
     /// True when `folders` was read in the form used before item 8, a list
     /// of bare strings. Such an export covered only the folders it lists,
     /// so, as with `filter`, a folder it lacks was not exported. Never
@@ -144,6 +151,12 @@ impl Manifest {
         }
         if !self.filter.is_empty() {
             m.insert("filter".into(), strings(&self.filter));
+        }
+        if !self.ordered_collections.is_empty() {
+            m.insert(
+                "ordered_collections".into(),
+                strings(&self.ordered_collections),
+            );
         }
         Value::Object(m)
     }
@@ -184,9 +197,20 @@ impl Manifest {
                 None => Vec::new(),
                 Some(list) => string_list(list).context("\"filter\" is not a list of strings")?,
             },
+            ordered_collections: match v.get("ordered_collections") {
+                None => Vec::new(),
+                Some(list) => {
+                    string_list(list).context("\"ordered_collections\" is not a list of strings")?
+                }
+            },
         };
         check_folders(&m.folders)?;
         Ok(m)
+    }
+
+    /// True when the file of `collection` is in the server's order.
+    pub fn keeps_order_of(&self, collection: &str) -> bool {
+        self.ordered_collections.iter().any(|c| c == collection)
     }
 
     /// The entry for the folder called `name` in the tenant.
@@ -243,7 +267,10 @@ fn check_folders(folders: &[FolderEntry]) -> Result<()> {
     Ok(())
 }
 
-pub fn canonicalize(mut items: Vec<Value>) -> Vec<Value> {
+/// Strips the server-assigned keys and, unless the collection is `ordered`,
+/// sorts the items. An ordered collection (a rulebase) keeps the order the
+/// server listed it in, because that order is part of the config.
+pub fn canonicalize(mut items: Vec<Value>, ordered: bool) -> Vec<Value> {
     for item in &mut items {
         if let Some(obj) = item.as_object_mut() {
             for k in STRIP_KEYS {
@@ -251,7 +278,9 @@ pub fn canonicalize(mut items: Vec<Value>) -> Vec<Value> {
             }
         }
     }
-    items.sort_by_cached_key(sort_key);
+    if !ordered {
+        items.sort_by_cached_key(sort_key);
+    }
     items
 }
 
@@ -387,19 +416,109 @@ mod tests {
 
     #[test]
     fn canonicalize_strips_ids() {
-        let out = canonicalize(vec![json!({"id": "abc-123", "name": "web-01"})]);
+        let out = canonicalize(vec![json!({"id": "abc-123", "name": "web-01"})], false);
         assert_eq!(out, vec![json!({"name": "web-01"})]);
     }
 
     #[test]
     fn canonicalize_sorts_by_name() {
-        let out = canonicalize(vec![
-            json!({"name": "web-02"}),
-            json!({"name": "app-01"}),
-            json!({"name": "db-01"}),
-        ]);
+        let out = canonicalize(
+            vec![
+                json!({"name": "web-02"}),
+                json!({"name": "app-01"}),
+                json!({"name": "db-01"}),
+            ],
+            false,
+        );
         let names: Vec<_> = out.iter().map(|v| v["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["app-01", "db-01", "web-02"]);
+    }
+
+    #[test]
+    fn an_ordered_collection_keeps_the_given_order_and_still_strips_ids() {
+        let rules = vec![
+            json!({"id": "1", "name": "web-02"}),
+            json!({"id": "2", "name": "app-01"}),
+            json!({"id": "3", "name": "db-01"}),
+        ];
+        let out = canonicalize(rules, true);
+        assert_eq!(
+            out,
+            vec![
+                json!({"name": "web-02"}),
+                json!({"name": "app-01"}),
+                json!({"name": "db-01"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ordered_collection_writes_identical_bytes_for_the_same_order() {
+        let a = vec![
+            json!({"id": "1", "name": "web", "action": "allow"}),
+            json!({"id": "2", "name": "app", "action": "deny"}),
+        ];
+        let b = vec![
+            json!({"action": "allow", "name": "web", "id": "8"}),
+            json!({"action": "deny", "name": "app", "id": "9"}),
+        ];
+        let text = |items| yaml::emit(&Value::Array(canonicalize(items, true)));
+        let (text_a, text_b) = (text(a), text(b.clone()));
+        assert_eq!(text_a, text_b);
+        assert_eq!(
+            text_a,
+            "- action: allow\n  name: web\n- action: deny\n  name: app\n"
+        );
+        let mut swapped = b;
+        swapped.reverse();
+        assert_ne!(text(swapped), text_a);
+    }
+
+    #[test]
+    fn manifest_records_the_ordered_collections() {
+        let dir = scratch_dir("manifest-ordered");
+        let mut m = Manifest {
+            tsg_id: "1".into(),
+            exported_at: "2026-12-04T00:00:00Z".into(),
+            tool_version: "0.1.0".into(),
+            folders: vec![FolderEntry::plain("Shared")],
+            skipped_folders: Vec::new(),
+            filter: Vec::new(),
+            ordered_collections: vec!["security-rules".into(), "security-rules-post".into()],
+            before_discovery: false,
+        };
+        write_manifest(&dir, &m).unwrap();
+        let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
+        assert!(
+            text.contains("ordered_collections:\n  - security-rules\n  - security-rules-post\n"),
+            "{text}"
+        );
+        assert_eq!(read_manifest(&dir).unwrap(), m);
+
+        m.ordered_collections.clear();
+        write_manifest(&dir, &m).unwrap();
+        let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
+        assert!(!text.contains("ordered_collections"), "{text}");
+        assert_eq!(read_manifest(&dir).unwrap(), m);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn manifest_with_ordered_collections_that_is_not_a_list_of_strings_fails() {
+        let dir = scratch_dir("manifest-ordered-bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST),
+            "exported_at: \"2026-12-04T00:00:00Z\"\nfolders:\n  - Shared\n\
+             ordered_collections: security-rules\ntool_version: \"0.1.0\"\ntsg_id: \"1\"\n",
+        )
+        .unwrap();
+        let err = format!("{:#}", read_manifest(&dir).unwrap_err());
+        assert!(
+            err.contains("\"ordered_collections\" is not a list of strings"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -413,8 +532,8 @@ mod tests {
             json!({"id": "8", "name": "web-01", "ip_netmask": "10.0.0.1/32"}),
         ];
         let dir = scratch_dir("determinism");
-        write_collection(&dir.join("a"), "addresses", &canonicalize(a)).unwrap();
-        write_collection(&dir.join("b"), "addresses", &canonicalize(b)).unwrap();
+        write_collection(&dir.join("a"), "addresses", &canonicalize(a, false)).unwrap();
+        write_collection(&dir.join("b"), "addresses", &canonicalize(b, false)).unwrap();
         let bytes_a = std::fs::read(dir.join("a/addresses.yaml")).unwrap();
         let bytes_b = std::fs::read(dir.join("b/addresses.yaml")).unwrap();
         assert_eq!(bytes_a, bytes_b);
@@ -423,7 +542,7 @@ mod tests {
     }
 
     fn canonical_bytes(items: Vec<Value>) -> String {
-        json::to_string(&Value::Array(canonicalize(items)))
+        json::to_string(&Value::Array(canonicalize(items, false)))
     }
 
     #[test]
@@ -454,7 +573,7 @@ mod tests {
 
     #[test]
     fn collection_round_trips() {
-        let items = canonicalize(vec![json!({"name": "prod", "color": "Red"})]);
+        let items = canonicalize(vec![json!({"name": "prod", "color": "Red"})], false);
         let dir = scratch_dir("roundtrip");
         write_collection(&dir, "tags", &items).unwrap();
         assert_eq!(read_collection(&dir, "tags").unwrap(), items);
@@ -485,17 +604,20 @@ mod tests {
 
     #[test]
     fn values_yaml_could_mistype_survive_a_collection_round_trip() {
-        let items = canonicalize(vec![json!({
-            "name": "007",
-            "description": "yes",
-            "comments": "line one\nline two: with # and trailing space ",
-            "tag": ["null", "~", "1e3", "0x1F", "", " padded ", "- dash", "2026-12-04"],
-            "port": 443,
-            "ratio": (json::parse("1.50").unwrap()),
-            "enabled": true,
-            "nothing": null,
-            "nested": {"off": "on", "list": [], "map": {}}
-        })]);
+        let items = canonicalize(
+            vec![json!({
+                "name": "007",
+                "description": "yes",
+                "comments": "line one\nline two: with # and trailing space ",
+                "tag": ["null", "~", "1e3", "0x1F", "", " padded ", "- dash", "2026-12-04"],
+                "port": 443,
+                "ratio": (json::parse("1.50").unwrap()),
+                "enabled": true,
+                "nothing": null,
+                "nested": {"off": "on", "list": [], "map": {}}
+            })],
+            false,
+        );
         let dir = scratch_dir("mistype");
         write_collection(&dir, "tags", &items).unwrap();
         assert_eq!(read_collection(&dir, "tags").unwrap(), items);
@@ -522,6 +644,7 @@ mod tests {
             ],
             skipped_folders: vec!["Colo Connect".into()],
             filter: vec!["Shared".into(), "a/b".into()],
+            ordered_collections: Vec::new(),
             before_discovery: false,
         };
         let dir = scratch_dir("manifest");
@@ -865,6 +988,7 @@ mod tests {
             folders: folders.iter().map(|f| FolderEntry::plain(f)).collect(),
             skipped_folders: Vec::new(),
             filter: Vec::new(),
+            ordered_collections: Vec::new(),
             before_discovery: false,
         }
     }
