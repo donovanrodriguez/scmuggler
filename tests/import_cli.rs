@@ -2,7 +2,7 @@
 //! made, so no test here reaches the network.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -20,6 +20,7 @@ fn import(args: &[&str]) -> Output {
         .args(args)
         .env("XDG_CONFIG_HOME", &empty)
         .env("HOME", &empty)
+        .stdin(Stdio::null())
         .output()
         .expect("run scmuggler")
 }
@@ -31,7 +32,28 @@ fn failure(out: &Output) -> String {
 }
 
 #[test]
-fn apply_is_refused_and_says_nothing_was_sent() {
+fn apply_without_yes_and_without_a_terminal_is_refused_before_anything_is_read() {
+    let out = import(&[
+        "--tenant",
+        "lab",
+        "--from",
+        "/nonexistent/scmuggler-snapshot",
+        "--apply",
+    ]);
+    let stderr = failure(&out);
+    assert!(
+        stderr.contains(
+            "--apply needs a confirmation: pass --yes, or run it with stdin, stdout, and \
+             stderr on a terminal to be asked. Nothing was sent to the tenant"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("nonexistent"), "{stderr}");
+    assert!(!stderr.contains("config"), "{stderr}");
+}
+
+#[test]
+fn apply_with_yes_gets_as_far_as_the_config() {
     let snap = fixture("snap_a");
     let out = import(&[
         "--tenant",
@@ -39,16 +61,20 @@ fn apply_is_refused_and_says_nothing_was_sent() {
         "--from",
         snap.to_str().unwrap(),
         "--apply",
+        "--yes",
     ]);
     let stderr = failure(&out);
-    assert!(
-        stderr.contains("--apply is not implemented yet"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("Nothing was sent to the tenant"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("config"), "{stderr}");
+}
+
+#[test]
+fn yes_without_apply_is_a_usage_error() {
+    let snap = fixture("snap_a");
+    let out = import(&["--tenant", "lab", "--from", snap.to_str().unwrap(), "--yes"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--apply"), "{stderr}");
 }
 
 #[test]
@@ -109,4 +135,22 @@ fn a_readable_snapshot_gets_as_far_as_the_config() {
     let out = import(&["--tenant", "lab", "--from", snap.to_str().unwrap()]);
     let stderr = failure(&out);
     assert!(stderr.contains("config"), "{stderr}");
+}
+
+/// The three terminal checks cannot be observed without a pty, so this pins
+/// the lines of `main` that make them (checked by hand on a pty, 2026-12-06).
+#[test]
+fn main_asks_only_when_stdin_stdout_and_stderr_are_terminals() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs");
+    let source: String = std::fs::read_to_string(path)
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    for wanted in [
+        "asks_at_a_terminal(stdin.is_terminal(),std::io::stdout().is_terminal(),std::io::stderr().is_terminal(),)",
+        "letmode=import_mode(apply,yes,interactive,&mutinput);",
+        "fnasks_at_a_terminal(stdin:bool,stdout:bool,stderr:bool)->bool{stdin&&stdout&&stderr}",
+    ] {
+        assert!(source.contains(wanted), "src/main.rs no longer has {wanted}");
+    }
 }

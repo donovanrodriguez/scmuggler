@@ -4,8 +4,11 @@
 //! object only the snapshot holds is created, a changed one is updated, one
 //! only the tenant holds is deleted, and rules are moved until each rulebase
 //! is in the snapshot's order. Without `--apply` the plan is printed and
-//! nothing is written to the tenant. `--apply` is not implemented yet
-//! (roadmap item 13).
+//! nothing is written to the tenant. With `--apply` the same plan is printed
+//! first, then confirmed (`--yes`, or an answer typed at a terminal), and
+//! then sent one operation at a time in plan order. The first operation
+//! that fails ends the run, and a report says what was applied, what
+//! failed, and what was never sent. scmuggler never pushes config.
 //!
 //! Rules the planner keeps:
 //! - Data a side does not have (a `?` line of `diff`) never becomes an
@@ -19,7 +22,9 @@
 //! - A delete that would leave a remaining object with a reference to
 //!   nothing makes the whole plan fail.
 
-use crate::client::{Collection, EXPORT_PATHS};
+use crate::client::{
+    self, ClientError, Collection, MoveTo, Rulebase, ScmClient, WriteOutcome, EXPORT_PATHS,
+};
 use crate::diff::{self, Item, Snapshot, Which};
 use crate::error::{bail, Context, Result};
 use crate::export::{self, Purpose};
@@ -30,7 +35,7 @@ use crate::snapshot::{self, IdLookup, IdMap, Manifest, ObjectKey};
 use crate::text::printable;
 use crate::yaml;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::Path;
 
 /// Unchanged lines printed around each change of an update.
@@ -131,9 +136,7 @@ pub enum Anchor {
     },
 }
 
-/// One write the plan holds. The ids are the target tenant's; item 13
-/// sends them, and until then only tests read them.
-#[allow(dead_code)]
+/// One write the plan holds. The ids are the target tenant's.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     Create {
@@ -514,6 +517,12 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
         };
         let label = target_label(&at);
         let id = |problems: &mut Vec<String>, verb: &str| match ids.get(c.name, &key.object) {
+            IdLookup::Known(id) if !client::is_uuid(id) => {
+                problems.push(format!(
+                    "cannot {verb} {label}: the id the tenant listed for it is not a UUID"
+                ));
+                None
+            }
             IdLookup::Known(id) => Some(id.to_string()),
             IdLookup::Unknown => {
                 problems.push(format!(
@@ -534,17 +543,23 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                  roadmap item 9.5), so it is not {verb}"
             )
         };
+        let unwritable = |body: &Value| {
+            client::write_refusal(&at.folder, body).map(|why| {
+                format!("{label}: a write request cannot carry this object ({why}); not planned")
+            })
+        };
         let (op, value) = match item {
             Item::Added { value, .. } => {
                 if is_stub(c, value) {
                     note_once(stub_note("created"));
                     continue;
                 }
-                let op = Op::Create {
-                    at,
-                    body: body(c, value),
-                };
-                (op, value)
+                let body = body(c, value);
+                if let Some(note) = unwritable(&body) {
+                    note_once(note);
+                    continue;
+                }
+                (Op::Create { at, body }, value)
             }
             Item::Modified { before, after, .. } => {
                 if is_stub(c, after) {
@@ -568,6 +583,10 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                             false => " or in the order of set members",
                         }
                     ));
+                    continue;
+                }
+                if let Some(note) = unwritable(&new) {
+                    note_once(note);
                     continue;
                 }
                 let Some(id) = id(&mut problems, "update") else {
@@ -909,12 +928,13 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                 .map(|i| existing[i].0)
                 .collect();
             let name_of = |k: &ObjectKey| k.name.clone().unwrap_or_default();
+            let mut same_id: Vec<String> = Vec::new();
             let mut id_of = |k: &ObjectKey| -> Option<Option<String>> {
                 if planned.get(&(c.name, k.clone())) == Some(&Kind::Create) {
                     return Some(None);
                 }
                 match ids.get(c.name, k) {
-                    IdLookup::Known(id) => Some(Some(id.to_string())),
+                    IdLookup::Known(id) if client::is_uuid(id) => Some(Some(id.to_string())),
                     _ => {
                         problems.push(format!(
                             "cannot move {}/{}/{}: the tenant listed no usable id for it",
@@ -944,6 +964,24 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                         }
                     }
                 };
+                if let (
+                    Some(moved),
+                    Anchor::After {
+                        id: Some(anchor), ..
+                    },
+                ) = (&id, &to)
+                {
+                    if moved.eq_ignore_ascii_case(anchor) {
+                        same_id.push(format!(
+                            "cannot move {}/{}/{}: the tenant listed the same id for it and \
+                             for the rule above it",
+                            printable(&folder.name),
+                            c.name,
+                            printable(&name_of(key))
+                        ));
+                        continue;
+                    }
+                }
                 moves.push(Op::Move {
                     at: Target {
                         collection: c.name,
@@ -954,6 +992,7 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                     to,
                 });
             }
+            problems.append(&mut same_id);
             let unnamed = |state: &BTreeMap<Place, Listing>| {
                 listed(state, &folder.name, c.name).iter().any(|(k, _)| {
                     k.folder == folder.name && k.snippet.is_none() && k.name.is_none()
@@ -1166,23 +1205,258 @@ fn parse_renames(values: &[String]) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
+/// How `--apply` is confirmed.
+pub enum Consent<'a> {
+    /// `--yes` was given.
+    Yes,
+    /// The answer is read from this input, a terminal in `main`.
+    Ask(&'a mut dyn BufRead),
+    /// There is no `--yes` and no terminal to ask at.
+    Unavailable,
+}
+
+/// What `run` does with the plan.
+pub enum Mode<'a> {
+    /// Print it and send nothing but list requests.
+    DryRun,
+    /// Print it, confirm, and send it.
+    Apply(Consent<'a>),
+}
+
+/// One line for an operation in the progress lines and the report.
+fn describe(op: &Op) -> String {
+    let label = target_label(at_of(op));
+    match op {
+        Op::Create { .. } => format!("create {label}"),
+        Op::Update { .. } => format!("update {label}"),
+        Op::Move { to, .. } => match to {
+            Anchor::Top => format!("move {label}: to the top of the folder's rules"),
+            Anchor::After { name, .. } => format!("move {label}: after {}", printable(name)),
+        },
+        Op::Delete { .. } => format!("delete {label}"),
+    }
+}
+
+/// Why an operation of an applied plan stopped the run.
+#[derive(Debug)]
+pub struct Failure {
+    /// Index into `Plan::ops` of the operation that failed.
+    pub index: usize,
+    /// What the failed request left behind in the tenant.
+    pub outcome: WriteOutcome,
+    pub message: String,
+}
+
+/// What sending a plan did: the first `applied` operations took effect, and
+/// when `failure` is set the operations after the failed one were not sent.
+#[derive(Debug)]
+pub struct Applied {
+    pub applied: usize,
+    pub failure: Option<Failure>,
+}
+
+/// The id a created rule got, by collection, folder, and name.
+type Created = BTreeMap<(&'static str, String, String), String>;
+
+fn rulebase_of(collection: &str) -> Rulebase {
+    if collection == "security-rules-post" {
+        Rulebase::Post
+    } else {
+        Rulebase::Pre
+    }
+}
+
+/// Sends one operation. A move of a created rule, or to below one, takes
+/// that rule's id from `created`, where the answer to its create put it.
+fn send(client: &mut ScmClient, op: &Op, created: &mut Created) -> Result<(), ClientError> {
+    let (_, c) = collection_named(at_of(op).collection);
+    let created_id = |created: &Created, at: &Target, name: &str| {
+        created
+            .get(&(at.collection, at.folder.clone(), name.to_string()))
+            .cloned()
+            .ok_or_else(|| {
+                ClientError::BadArgument(format!(
+                    "the answer to the create of rule {} gave no id to move it by",
+                    printable(name)
+                ))
+            })
+    };
+    match op {
+        Op::Create { at, body } => {
+            let stored = client.create(c, &at.folder, body)?;
+            if let Some(id) = stored.get("id").and_then(Value::as_str) {
+                created.insert(
+                    (at.collection, at.folder.clone(), at.name.clone()),
+                    id.to_string(),
+                );
+            }
+            Ok(())
+        }
+        Op::Update { at, id, body, .. } => client.update(c, id, &at.folder, body).map(|_| ()),
+        Op::Move { at, id, to } => {
+            let id = match id {
+                Some(id) => id.clone(),
+                None => created_id(created, at, &at.name)?,
+            };
+            let to = match to {
+                Anchor::Top => MoveTo::Top,
+                Anchor::After { id: Some(id), .. } => MoveTo::After(id.clone()),
+                Anchor::After { name, id: None } => MoveTo::After(created_id(created, at, name)?),
+            };
+            client.move_security_rule(&id, rulebase_of(at.collection), &to)
+        }
+        Op::Delete { id, .. } => client.delete(c, id),
+    }
+}
+
+/// Sends the plan's operations in order, each once, and stops at the first
+/// one that fails. `progress` gets a `sending` line before each request and
+/// an `applied` line after it, so the output of a run that is interrupted
+/// ends with the operation whose outcome is unknown. When a line cannot be
+/// written the next request is not sent, because the user can no longer see
+/// what is being changed.
+pub fn execute(plan: &Plan, client: &mut ScmClient, progress: &mut dyn Write) -> Applied {
+    let total = plan.ops.len();
+    let mut created = Created::new();
+    let mut say = |line: String| {
+        progress
+            .write_all(line.as_bytes())
+            .and_then(|()| progress.flush())
+    };
+    let mut lost: Option<std::io::Error> = None;
+    for (index, op) in plan.ops.iter().enumerate() {
+        let name = describe(op);
+        let announced = match lost.take() {
+            Some(e) => Err(e),
+            None => say(format!("sending {name} ({} of {total})\n", index + 1)),
+        };
+        if let Err(e) = announced {
+            return Applied {
+                applied: index,
+                failure: Some(Failure {
+                    index,
+                    outcome: WriteOutcome::NotApplied,
+                    message: format!(
+                        "request not sent: the progress output could not be written ({e})"
+                    ),
+                }),
+            };
+        }
+        if let Err(e) = send(client, op, &mut created) {
+            let outcome = e.write_outcome();
+            return Applied {
+                applied: index + usize::from(outcome == WriteOutcome::Applied),
+                failure: Some(Failure {
+                    index,
+                    outcome,
+                    message: e.to_string(),
+                }),
+            };
+        }
+        lost = say(format!("applied {name}\n")).err();
+    }
+    Applied {
+        applied: total,
+        failure: None,
+    }
+}
+
+/// What became of the operation that stopped the run.
+fn state_of(outcome: WriteOutcome) -> &'static str {
+    match outcome {
+        WriteOutcome::NotApplied => "1 failed and was not applied",
+        WriteOutcome::Applied => "the last of them was accepted but its answer could not be read",
+        WriteOutcome::Unknown => "the outcome of 1 is unknown",
+    }
+}
+
+/// The closing lines of an applied plan: how many operations took effect,
+/// which one failed and how, and every operation that was never sent.
+pub fn report(plan: &Plan, applied: &Applied) -> String {
+    let total = plan.ops.len();
+    let pushed = "Nothing was pushed: scmuggler never pushes config, so review and push the \
+                  changes in SCM.\n";
+    let Some(failure) = &applied.failure else {
+        return format!("applied all {total} operation(s). {pushed}");
+    };
+    let failed = plan
+        .ops
+        .get(failure.index)
+        .map(describe)
+        .unwrap_or_default();
+    let word = match failure.outcome {
+        WriteOutcome::NotApplied => "FAILED",
+        WriteOutcome::Applied => "UNREAD",
+        WriteOutcome::Unknown => "UNKNOWN",
+    };
+    let state = state_of(failure.outcome);
+    let mut out = format!("{word} {failed}: {}\n", printable(&failure.message));
+    let unsent = &plan.ops[(failure.index + 1).min(total)..];
+    out.push_str(&format!(
+        "applied {} of {total} operation(s); {state}; {} not sent\n",
+        applied.applied,
+        unsent.len()
+    ));
+    for op in unsent {
+        out.push_str(&format!("not sent: {}\n", describe(op)));
+    }
+    if applied.applied > 0 || failure.outcome == WriteOutcome::Unknown {
+        out.push_str(pushed);
+    }
+    out
+}
+
+/// The report for stderr when stdout can no longer be written: the progress
+/// lines may be lost with it, so the applied operations are named again.
+fn unseen_report(plan: &Plan, applied: &Applied, report: &str) -> String {
+    let mut out = String::from("the output could not be written; the report follows here\n");
+    for op in plan.ops.iter().take(applied.applied) {
+        out.push_str(&format!("applied: {}\n", describe(op)));
+    }
+    out.push_str(report);
+    out
+}
+
+/// Asks for a `y` on `notices` and reads the answer from `input`.
+fn confirmed(plan: &Plan, input: &mut dyn BufRead, notices: &mut dyn Write) -> Result<bool> {
+    write!(
+        notices,
+        "Apply these {} operation(s) to {} (tsg {})? [y/N] ",
+        plan.ops.len(),
+        plan.target.0,
+        printable(&plan.target.1)
+    )
+    .and_then(|()| notices.flush())
+    .context("write the confirmation prompt; nothing was sent to the tenant")?;
+    let mut answer = String::new();
+    input
+        .read_line(&mut answer)
+        .context("read the confirmation; nothing was sent to the tenant")?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 /// Prints the plan for importing the snapshot in `from` into the tenant
-/// `tenant_name`. The snapshot is opened before `connect` runs, so a bad
-/// path costs no token request. Only list requests are sent. Warnings of
+/// `tenant_name`, and with `Mode::Apply` confirms and sends it. The snapshot
+/// is opened before `connect` runs, so a bad path costs no token request,
+/// and an `--apply` that cannot be confirmed fails before that. Until the
+/// plan is printed and confirmed only list requests are sent. Warnings of
 /// the comparison go to `notices`.
 pub fn run(
     tenant_name: &str,
     from: &str,
     map_folders: &[String],
-    apply: bool,
+    mode: Mode,
     connect: &mut diff::Connect,
     out: &mut dyn Write,
     notices: &mut dyn Write,
 ) -> Result<()> {
-    if apply {
+    if matches!(mode, Mode::Apply(Consent::Unavailable)) {
         bail!(
-            "--apply is not implemented yet (roadmap item 13); run without it to see the plan. \
-             Nothing was sent to the tenant"
+            "--apply needs a confirmation: pass --yes, or run it with stdin, stdout, and \
+             stderr on a terminal to be asked. Nothing was sent to the tenant"
         );
     }
     let renames = parse_renames(map_folders)?;
@@ -1202,9 +1476,51 @@ pub fn run(
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
     }
-    match out.write_all(render(&plan).as_bytes()) {
-        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e).context("write the plan"),
-        _ => Ok(()),
+    let printed = out
+        .write_all(render(&plan).as_bytes())
+        .and_then(|()| out.flush());
+    let consent = match mode {
+        Mode::DryRun => {
+            return match printed {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                    Err(e).context("write the plan")
+                }
+                _ => Ok(()),
+            }
+        }
+        Mode::Apply(consent) => consent,
+    };
+    printed.context("write the plan; nothing was sent to the tenant")?;
+    if plan.ops.is_empty() {
+        return Ok(());
+    }
+    let agreed = match consent {
+        Consent::Yes => true,
+        Consent::Ask(input) => confirmed(&plan, input, notices)?,
+        Consent::Unavailable => false,
+    };
+    if !agreed {
+        bail!("not confirmed; nothing was sent to the tenant");
+    }
+    let applied = execute(&plan, &mut client, out);
+    let text = report(&plan, &applied);
+    if out
+        .write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        let _ = notices.write_all(unseen_report(&plan, &applied, &text).as_bytes());
+    }
+    match &applied.failure {
+        None => Ok(()),
+        Some(failure) => bail!(
+            "the import stopped at operation {} of {}: {} applied, {}, {} not sent",
+            failure.index + 1,
+            plan.ops.len(),
+            applied.applied,
+            state_of(failure.outcome),
+            plan.ops.len().saturating_sub(failure.index + 1)
+        ),
     }
 }
 
@@ -2938,6 +3254,20 @@ mod tests {
         apply: bool,
         client: Option<ScmClient>,
     ) -> (Result<()>, String, usize) {
+        let mode = if apply {
+            Mode::Apply(Consent::Yes)
+        } else {
+            Mode::DryRun
+        };
+        run_in(from, map, mode, client)
+    }
+
+    fn run_in(
+        from: &Path,
+        map: &[&str],
+        mode: Mode,
+        client: Option<ScmClient>,
+    ) -> (Result<()>, String, usize) {
         let mut client = client;
         let mut connects = 0;
         let mut connect = |name: &str| -> Result<(ScmClient, String)> {
@@ -2955,7 +3285,7 @@ mod tests {
             "lab",
             from.to_str().unwrap(),
             &map,
-            apply,
+            mode,
             &mut connect,
             &mut out,
             &mut notices,
@@ -3088,9 +3418,18 @@ mod tests {
         let (mut exporter, _) = client(FOLDERS, &tenant_items());
         export::export(&mut exporter, "tsg-lab", &snap_dir, &[]).unwrap();
 
-        let (result, out, connects) = run_with(&snap_dir, &[], true, None);
+        let (result, out, connects) =
+            run_in(&snap_dir, &[], Mode::Apply(Consent::Unavailable), None);
         let e = result.unwrap_err().to_string();
-        assert!(e.contains("--apply is not implemented yet"), "{e}");
+        assert_eq!(
+            e,
+            "--apply needs a confirmation: pass --yes, or run it with stdin, stdout, and \
+             stderr on a terminal to be asked. Nothing was sent to the tenant"
+        );
+        assert_eq!((out.as_str(), connects), ("", 0));
+
+        let (result, out, connects) = run_with(&base.join("missing"), &[], true, None);
+        assert!(result.is_err());
         assert_eq!((out.as_str(), connects), ("", 0));
 
         let (result, out, connects) = run_with(&base.join("missing"), &[], false, None);
@@ -3102,6 +3441,1173 @@ mod tests {
             assert!(result.is_err(), "{map}");
             assert_eq!((out.as_str(), connects), ("", 0));
         }
+    }
+
+    /// Collects output and notes, for each flush, how many write requests
+    /// the tenant had received by then. What was written shows up in `text`
+    /// only after a flush, as it would behind a buffered stdout.
+    #[derive(Clone)]
+    struct Watched {
+        t: FakeTransport,
+        text: std::rc::Rc<std::cell::RefCell<String>>,
+        pending: std::rc::Rc<std::cell::RefCell<String>>,
+        /// Length of `text` after each flush, with the count of requests
+        /// other than GET that were sent before it (the token POST aside).
+        marks: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize)>>>,
+    }
+
+    fn writes_sent(t: &FakeTransport) -> usize {
+        t.requests()[1..]
+            .iter()
+            .filter(|r| r.method != Method::Get)
+            .count()
+    }
+
+    impl Watched {
+        fn new(t: &FakeTransport) -> Self {
+            Watched {
+                t: t.clone(),
+                text: Default::default(),
+                pending: Default::default(),
+                marks: Default::default(),
+            }
+        }
+
+        fn text(&self) -> String {
+            self.text.borrow().clone()
+        }
+
+        /// Write requests the tenant had received when the first `len`
+        /// bytes of output were complete.
+        fn writes_sent_by(&self, len: usize) -> usize {
+            self.marks
+                .borrow()
+                .iter()
+                .find(|(end, _)| *end >= len)
+                .expect("that much was written")
+                .1
+        }
+    }
+
+    impl Write for Watched {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.pending
+                .borrow_mut()
+                .push_str(std::str::from_utf8(buf).unwrap());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            let sent = writes_sent(&self.t);
+            let mut text = self.text.borrow_mut();
+            text.push_str(&std::mem::take(&mut *self.pending.borrow_mut()));
+            self.marks.borrow_mut().push((text.len(), sent));
+            Ok(())
+        }
+    }
+
+    /// Runs `import --apply` for tenant `lab` and returns the result, stdout
+    /// (watched), and stderr.
+    fn apply_with(
+        from: &Path,
+        consent: Consent,
+        client: ScmClient,
+        t: &FakeTransport,
+    ) -> (Result<()>, Watched, String) {
+        let mut client = Some(client);
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            Ok((
+                client.take().expect("one connection"),
+                "tsg-lab".to_string(),
+            ))
+        };
+        let mut out = Watched::new(t);
+        let mut notices = Vec::new();
+        let result = run(
+            "lab",
+            from.to_str().unwrap(),
+            &[],
+            Mode::Apply(consent),
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        (result, out, String::from_utf8(notices).unwrap())
+    }
+
+    /// A snapshot whose import into `tenant_items()` creates a tag, moves a
+    /// rule, and deletes a tag, with the plan text of its dry run.
+    fn three_step_snapshot(base: &Scratch) -> (std::path::PathBuf, String) {
+        let snap_dir = base.join("snap");
+        let mut source = tenant_items();
+        source[1].2 = vec![tag(1, "top", "All"), tag(9, "stage", "Shared")];
+        source[2].2 = vec![rule(4, "deny", "Shared"), rule(3, "allow", "Shared")];
+        let (mut exporter, _) = client(FOLDERS, &source);
+        export::export(&mut exporter, "tsg-src", &snap_dir, &[]).unwrap();
+        let (importer, _) = client(FOLDERS, &tenant_items());
+        let (result, plan, _) = run_with(&snap_dir, &[], false, Some(importer));
+        result.unwrap();
+        assert!(
+            plan.ends_with("plan: 1 to create, 0 to update, 1 to move, 1 to delete\n"),
+            "{plan}"
+        );
+        (snap_dir, plan)
+    }
+
+    const PUSH_NOTE: &str = "Nothing was pushed: scmuggler never pushes config, so review and \
+                             push the changes in SCM.\n";
+
+    fn stored(n: u32, name: &str) -> String {
+        json!({"id": (id(n)), "name": name, "folder": "Shared"}).to_string()
+    }
+
+    fn path_of(url: &str) -> &str {
+        url.strip_prefix("https://api.strata.paloaltonetworks.com")
+            .expect("an API request")
+    }
+
+    #[test]
+    fn apply_prints_the_dry_run_plan_before_the_first_write_and_sends_it_in_order() {
+        let base = Scratch::new("apply-all");
+        let (snap_dir, plan) = three_step_snapshot(&base);
+        let (importer, t) = client(FOLDERS, &tenant_items());
+        t.respond(201, &stored(50, "stage"));
+        t.respond(200, "{}");
+        t.respond(200, "");
+        let reads = 2 + 2 * EXPORT_PATHS.len();
+
+        let (result, out, _) = apply_with(&snap_dir, Consent::Yes, importer, &t);
+        result.unwrap();
+        let text = out.text();
+        assert_eq!(
+            text,
+            format!(
+                "{plan}sending create Shared/tags/stage (1 of 3)\n\
+                 applied create Shared/tags/stage\n\
+                 sending move Shared/security-rules/allow: after deny (2 of 3)\n\
+                 applied move Shared/security-rules/allow: after deny\n\
+                 sending delete Shared/tags/prod (3 of 3)\n\
+                 applied delete Shared/tags/prod\n\
+                 applied all 3 operation(s). {PUSH_NOTE}"
+            )
+        );
+        assert_eq!(out.writes_sent_by(plan.len()), 0);
+        let sending = plan.len() + "sending create Shared/tags/stage (1 of 3)\n".len();
+        assert_eq!(out.writes_sent_by(sending), 0);
+        let line_one = sending + "applied create Shared/tags/stage\n".len();
+        assert_eq!(out.writes_sent_by(line_one), 1);
+
+        let requests = t.requests();
+        assert!(requests[1..reads].iter().all(|r| r.method == Method::Get));
+        let sent: Vec<(Method, &str)> = requests[reads..]
+            .iter()
+            .map(|r| (r.method, path_of(&r.url)))
+            .collect();
+        let move_path = format!("/config/security/v1/security-rules/{}:move", id(3));
+        let delete_path = format!("/config/objects/v1/tags/{}", id(2));
+        assert_eq!(
+            sent,
+            [
+                (Method::Post, "/config/objects/v1/tags"),
+                (Method::Post, move_path.as_str()),
+                (Method::Delete, delete_path.as_str()),
+            ]
+        );
+        assert_eq!(
+            String::from_utf8(requests[reads].body.clone()).unwrap(),
+            json!({"color": "Red", "folder": "Shared", "name": "stage"}).to_string()
+        );
+        assert_eq!(
+            String::from_utf8(requests[reads + 1].body.clone()).unwrap(),
+            json!({"destination": "after", "destination_rule": (id(4)), "rulebase": "pre"})
+                .to_string()
+        );
+        assert!(requests[reads..].iter().all(|r| !r.retry_safe));
+    }
+
+    #[test]
+    fn apply_stops_at_the_first_failure_and_reports_what_was_and_was_not_applied() {
+        let base = Scratch::new("apply-stop");
+        let (snap_dir, plan) = three_step_snapshot(&base);
+        let (importer, t) = client(FOLDERS, &tenant_items());
+        t.respond(201, &stored(50, "stage"));
+        t.respond(409, r#"{"_errors":[{"code":"E016","message":"conflict"}]}"#);
+        let reads = 2 + 2 * EXPORT_PATHS.len();
+
+        let (result, out, _) = apply_with(&snap_dir, Consent::Yes, importer, &t);
+        let e = result.unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "the import stopped at operation 2 of 3: 1 applied, 1 failed and was not applied, 1 \
+             not sent"
+        );
+        assert_eq!(t.requests().len(), reads + 2);
+        let move_path = format!("/config/security/v1/security-rules/{}:move", id(3));
+        assert_eq!(
+            out.text(),
+            format!(
+                "{plan}sending create Shared/tags/stage (1 of 3)\n\
+                 applied create Shared/tags/stage\n\
+                 sending move Shared/security-rules/allow: after deny (2 of 3)\n\
+                 FAILED move Shared/security-rules/allow: after deny: POST {move_path}: HTTP \
+                 409: {{\"_errors\":[{{\"code\":\"E016\",\"message\":\"conflict\"}}]}}\n\
+                 applied 1 of 3 operation(s); 1 failed and was not applied; 1 not sent\n\
+                 not sent: delete Shared/tags/prod\n\
+                 {PUSH_NOTE}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_first_operation_that_is_refused_leaves_nothing_applied() {
+        let base = Scratch::new("apply-first");
+        let (snap_dir, plan) = three_step_snapshot(&base);
+        let (importer, t) = client(FOLDERS, &tenant_items());
+        t.respond(403, "{}");
+        let (result, out, _) = apply_with(&snap_dir, Consent::Yes, importer, &t);
+        assert!(result.is_err());
+        assert_eq!(writes_sent(&t), 1);
+        assert_eq!(
+            out.text(),
+            format!(
+                "{plan}sending create Shared/tags/stage (1 of 3)\n\
+                 FAILED create Shared/tags/stage: POST /config/objects/v1/tags: HTTP 403: \
+                 {{}}\n\
+                 applied 0 of 3 operation(s); 1 failed and was not applied; 2 not sent\n\
+                 not sent: move Shared/security-rules/allow: after deny\n\
+                 not sent: delete Shared/tags/prod\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_write_with_an_unknown_outcome_is_not_repeated_and_is_reported_as_unknown() {
+        for network in [false, true] {
+            let base = Scratch::new("apply-unknown");
+            let (snap_dir, plan) = three_step_snapshot(&base);
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            if network {
+                t.fail("connection reset");
+            } else {
+                t.respond(503, "busy");
+            }
+            let (result, out, _) = apply_with(&snap_dir, Consent::Yes, importer, &t);
+            let e = result.unwrap_err().to_string();
+            assert_eq!(
+                e,
+                "the import stopped at operation 1 of 3: 0 applied, the outcome of 1 is \
+                 unknown, 2 not sent"
+            );
+            assert_eq!(writes_sent(&t), 1, "network {network}");
+            let text = out.text();
+            let rest = text.strip_prefix(plan.as_str()).expect("the plan first");
+            assert!(
+                rest.starts_with(
+                    "sending create Shared/tags/stage (1 of 3)\n\
+                     UNKNOWN create Shared/tags/stage: POST /config/objects/v1/tags: "
+                ),
+                "{rest}"
+            );
+            assert!(
+                rest.contains("may or may not have been applied and was not sent again"),
+                "{rest}"
+            );
+            assert!(
+                rest.ends_with(&format!(
+                    "applied 0 of 3 operation(s); the outcome of 1 is unknown; 2 not sent\n\
+                     not sent: move Shared/security-rules/allow: after deny\n\
+                     not sent: delete Shared/tags/prod\n\
+                     {PUSH_NOTE}"
+                )),
+                "{rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_accepted_write_with_an_unreadable_answer_counts_as_applied_and_stops() {
+        let base = Scratch::new("apply-unread");
+        let (snap_dir, plan) = three_step_snapshot(&base);
+        let (importer, t) = client(FOLDERS, &tenant_items());
+        t.respond(201, "not json");
+        let (result, out, _) = apply_with(&snap_dir, Consent::Yes, importer, &t);
+        let e = result.unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "the import stopped at operation 1 of 3: 1 applied, the last of them was accepted \
+             but its answer could not be read, 2 not sent"
+        );
+        assert_eq!(writes_sent(&t), 1);
+        let text = out.text();
+        let rest = text.strip_prefix(plan.as_str()).expect("the plan first");
+        assert!(
+            rest.starts_with(
+                "sending create Shared/tags/stage (1 of 3)\nUNREAD create Shared/tags/stage: "
+            ),
+            "{rest}"
+        );
+        assert!(
+            rest.contains(
+                "applied 1 of 3 operation(s); the last of them was accepted but its answer \
+                 could not be read; 2 not sent\n"
+            ),
+            "{rest}"
+        );
+    }
+
+    /// Answers the prompt and records how much output existed and how many
+    /// write requests had been sent when the answer was read.
+    struct Answer {
+        text: std::io::Cursor<Vec<u8>>,
+        out: Option<Watched>,
+        seen: std::rc::Rc<std::cell::Cell<Option<(usize, usize)>>>,
+    }
+
+    impl std::io::Read for Answer {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.text, buf)
+        }
+    }
+
+    impl BufRead for Answer {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if let Some(out) = &self.out {
+                self.seen.set(Some((out.text().len(), writes_sent(&out.t))));
+            }
+            self.text.fill_buf()
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.text.consume(amount)
+        }
+    }
+
+    fn answer(text: &str) -> Answer {
+        Answer {
+            text: std::io::Cursor::new(text.as_bytes().to_vec()),
+            out: None,
+            seen: Default::default(),
+        }
+    }
+
+    #[test]
+    fn apply_without_a_yes_sends_no_write_request() {
+        for reply in ["n\n", "\n", "", "yess\n", "no\n", "y y\n"] {
+            let base = Scratch::new("apply-declined");
+            let (snap_dir, plan) = three_step_snapshot(&base);
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            let mut input = answer(reply);
+            let (result, out, notices) =
+                apply_with(&snap_dir, Consent::Ask(&mut input), importer, &t);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "not confirmed; nothing was sent to the tenant",
+                "{reply:?}"
+            );
+            assert_eq!(out.text(), plan, "{reply:?}");
+            assert_eq!(writes_sent(&t), 0, "{reply:?}");
+            assert!(
+                notices.ends_with("Apply these 3 operation(s) to tenant:lab (tsg tsg-lab)? [y/N] "),
+                "{notices}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_typed_yes_is_asked_for_after_the_plan_and_then_applies_it() {
+        for reply in ["y\n", "Y\n", "yes\n", " YES \n", "y"] {
+            let base = Scratch::new("apply-asked");
+            let (snap_dir, plan) = three_step_snapshot(&base);
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            t.respond(201, &stored(50, "stage"));
+            t.respond(200, "{}");
+            t.respond(200, "");
+            let mut input = answer(reply);
+            let seen = input.seen.clone();
+            let mut client = Some(importer);
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                Ok((client.take().unwrap(), "tsg-lab".to_string()))
+            };
+            let mut out = Watched::new(&t);
+            input.out = Some(out.clone());
+            run(
+                "lab",
+                snap_dir.to_str().unwrap(),
+                &[],
+                Mode::Apply(Consent::Ask(&mut input)),
+                &mut connect,
+                &mut out,
+                &mut Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(seen.get(), Some((plan.len(), 0)), "{reply:?}");
+            assert_eq!(writes_sent(&t), 3, "{reply:?}");
+        }
+    }
+
+    /// Runs `import --apply` with a question at the terminal, for tenant
+    /// `lab`, and returns the result and stdout.
+    fn ask_with(
+        from: &Path,
+        input: &mut dyn BufRead,
+        notices: &mut dyn Write,
+        client: ScmClient,
+        t: &FakeTransport,
+    ) -> (Result<()>, Watched) {
+        let mut client = Some(client);
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            Ok((client.take().unwrap(), "tsg-lab".to_string()))
+        };
+        let mut out = Watched::new(t);
+        let result = run(
+            "lab",
+            from.to_str().unwrap(),
+            &[],
+            Mode::Apply(Consent::Ask(input)),
+            &mut connect,
+            &mut out,
+            notices,
+        );
+        (result, out)
+    }
+
+    #[test]
+    fn the_question_is_on_the_terminal_before_the_answer_is_read() {
+        let base = Scratch::new("apply-prompt-flush");
+        let (snap_dir, _) = three_step_snapshot(&base);
+        let (importer, t) = client(FOLDERS, &tenant_items());
+        let mut notices = Watched::new(&t);
+        let mut input = answer("n\n");
+        input.out = Some(notices.clone());
+        let seen = input.seen.clone();
+        let (result, _) = ask_with(&snap_dir, &mut input, &mut notices, importer, &t);
+        assert!(result.is_err());
+        let shown = notices.text();
+        assert!(shown.ends_with("? [y/N] "), "{shown}");
+        assert_eq!(seen.get(), Some((shown.len(), 0)));
+    }
+
+    #[test]
+    fn a_question_that_cannot_be_shown_is_no_consent() {
+        let base = Scratch::new("apply-prompt-fails");
+        let (snap_dir, plan) = three_step_snapshot(&base);
+        let (importer, t) = client(FOLDERS, &tenant_items());
+        let mut input = answer("y\n");
+        input.out = Some(Watched::new(&t));
+        let seen = input.seen.clone();
+        let (result, out) = ask_with(&snap_dir, &mut input, &mut Closed, importer, &t);
+        let e = result.unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "write the confirmation prompt; nothing was sent to the tenant"
+        );
+        assert_eq!(out.text(), plan);
+        assert_eq!(seen.get(), None, "the answer was read without a question");
+        assert_eq!(writes_sent(&t), 0);
+    }
+
+    struct Unreadable;
+
+    impl std::io::Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("input is gone"))
+        }
+    }
+
+    impl BufRead for Unreadable {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            Err(std::io::Error::other("input is gone"))
+        }
+
+        fn consume(&mut self, _: usize) {}
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_read_is_no_consent() {
+        let invalid: &[u8] = b"y\xff\n";
+        let mut inputs: [Box<dyn BufRead>; 2] = [
+            Box::new(Unreadable),
+            Box::new(std::io::Cursor::new(invalid)),
+        ];
+        for input in &mut inputs {
+            let base = Scratch::new("apply-answer-fails");
+            let (snap_dir, plan) = three_step_snapshot(&base);
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            let mut notices = Vec::new();
+            let (result, out) = ask_with(&snap_dir, input.as_mut(), &mut notices, importer, &t);
+            let e = result.unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "read the confirmation; nothing was sent to the tenant"
+            );
+            assert_eq!(out.text(), plan);
+            assert_eq!(writes_sent(&t), 0);
+        }
+    }
+
+    #[test]
+    fn apply_with_nothing_to_do_asks_nothing_and_sends_nothing() {
+        let base = Scratch::new("apply-empty");
+        let snap_dir = base.join("snap");
+        let (mut exporter, _) = client(FOLDERS, &tenant_items());
+        export::export(&mut exporter, "tsg-lab", &snap_dir, &[]).unwrap();
+        let (importer, t) = client(FOLDERS, &tenant_items());
+        let mut input = answer("y\n");
+        let (result, out, notices) = apply_with(&snap_dir, Consent::Ask(&mut input), importer, &t);
+        result.unwrap();
+        assert!(
+            out.text()
+                .ends_with("nothing to do: the tenant matches the snapshot\n"),
+            "{}",
+            out.text()
+        );
+        assert_eq!(notices, "");
+        assert_eq!(writes_sent(&t), 0);
+    }
+
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn apply_sends_nothing_when_the_plan_cannot_be_printed() {
+        let base = Scratch::new("apply-closed");
+        let (snap_dir, _) = three_step_snapshot(&base);
+        let (importer, t) = client(FOLDERS, &tenant_items());
+        let mut client = Some(importer);
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            Ok((client.take().unwrap(), "tsg-lab".to_string()))
+        };
+        let e = run(
+            "lab",
+            snap_dir.to_str().unwrap(),
+            &[],
+            Mode::Apply(Consent::Yes),
+            &mut connect,
+            &mut Closed,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "write the plan; nothing was sent to the tenant"
+        );
+        assert_eq!(writes_sent(&t), 0);
+    }
+
+    #[test]
+    fn a_plan_that_is_refused_is_not_applied() {
+        let base = Scratch::new("apply-refused-plan");
+        let snap_dir = base.join("snap");
+        let source: Files = vec![(
+            "Shared",
+            "security-rules",
+            vec![
+                json!({"id": (id(3)), "name": "allow", "folder": "Shared", "action": "allow",
+                        "tag": ["prod"]}),
+            ],
+        )];
+        let (mut exporter, _) = client(FOLDERS, &source);
+        export::export(&mut exporter, "tsg-src", &snap_dir, &[]).unwrap();
+        let mut target = tenant_items();
+        target[2].2 = vec![
+            json!({"id": (id(3)), "name": "allow", "folder": "Shared", "action": "allow",
+                   "tag": ["prod"]}),
+        ];
+        let (importer, t) = client(FOLDERS, &target);
+        let (result, out, _) = apply_with(&snap_dir, Consent::Yes, importer, &t);
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("cannot delete Shared/tags/prod"), "{e}");
+        assert_eq!(out.text(), "");
+        assert_eq!(writes_sent(&t), 0);
+    }
+
+    fn at(collection: &'static str, name: &str) -> Target {
+        Target {
+            collection,
+            folder: "Shared".to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    fn plan_of(ops: Vec<Op>) -> Plan {
+        Plan {
+            source: ("snap".to_string(), "tsg-src".to_string()),
+            target: ("tenant:lab".to_string(), "tsg-lab".to_string()),
+            ops,
+            notes: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn writer() -> (ScmClient, FakeTransport) {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+        (client, t)
+    }
+
+    fn bodies(t: &FakeTransport) -> Vec<(Method, String, String)> {
+        t.requests()[1..]
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    path_of(&r.url).to_string(),
+                    String::from_utf8(r.body.clone()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn created_rule_ops(rulebase: &'static str) -> Vec<Op> {
+        let body = |name: &str| json!({"name": name, "folder": "Shared", "action": "allow"});
+        vec![
+            Op::Create {
+                at: at(rulebase, "n1"),
+                body: body("n1"),
+            },
+            Op::Create {
+                at: at(rulebase, "n2"),
+                body: body("n2"),
+            },
+            Op::Move {
+                at: at(rulebase, "n1"),
+                id: None,
+                to: Anchor::Top,
+            },
+            Op::Move {
+                at: at(rulebase, "n2"),
+                id: None,
+                to: Anchor::After {
+                    name: "n1".to_string(),
+                    id: None,
+                },
+            },
+            Op::Move {
+                at: at(rulebase, "old"),
+                id: Some(id(7)),
+                to: Anchor::After {
+                    name: "n2".to_string(),
+                    id: None,
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn a_created_rule_is_moved_by_the_id_its_create_answered_with() {
+        for (rulebase, position) in [("security-rules", "pre"), ("security-rules-post", "post")] {
+            let plan = plan_of(created_rule_ops(rulebase));
+            let (mut client, t) = writer();
+            t.respond(201, &stored(61, "n1"));
+            t.respond(201, &stored(62, "n2"));
+            t.respond(200, "{}").respond(200, "{}").respond(200, "{}");
+            let mut progress = Vec::new();
+            let applied = execute(&plan, &mut client, &mut progress);
+            assert!(applied.failure.is_none(), "{applied:?}");
+            assert_eq!(applied.applied, 5);
+            let sent = bodies(&t);
+            let rules = "/config/security/v1/security-rules";
+            assert_eq!(sent[0].1, format!("{rules}?position={position}"));
+            assert_eq!(sent[1].1, format!("{rules}?position={position}"));
+            let moved = |n: u32, body: Value| {
+                (
+                    Method::Post,
+                    format!("{rules}/{}:move", id(n)),
+                    body.to_string(),
+                )
+            };
+            assert_eq!(
+                sent[2..],
+                [
+                    moved(61, json!({"destination": "top", "rulebase": position})),
+                    moved(
+                        62,
+                        json!({"destination": "after", "destination_rule": (id(61)),
+                               "rulebase": position})
+                    ),
+                    moved(
+                        7,
+                        json!({"destination": "after", "destination_rule": (id(62)),
+                               "rulebase": position})
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_move_of_a_created_rule_whose_answer_had_no_id_is_not_sent() {
+        let mut ops = created_rule_ops("security-rules");
+        ops.remove(1);
+        ops.truncate(2);
+        let plan = plan_of(ops);
+        let (mut client, t) = writer();
+        t.respond(201, r#"{"name":"n1"}"#);
+        let applied = execute(&plan, &mut client, &mut Vec::new());
+        assert_eq!(applied.applied, 1);
+        let failure = applied.failure.as_ref().expect("the move fails");
+        assert_eq!(
+            (failure.index, failure.outcome),
+            (1, WriteOutcome::NotApplied)
+        );
+        assert_eq!(writes_sent_after_token(&t), 1);
+        assert_eq!(
+            report(&plan, &applied),
+            format!(
+                "FAILED move Shared/security-rules/n1: to the top of the folder's rules: \
+                 request not sent: the answer to the create of rule n1 gave no id to move it \
+                 by\n\
+                 applied 1 of 2 operation(s); 1 failed and was not applied; 0 not sent\n\
+                 {PUSH_NOTE}"
+            )
+        );
+    }
+
+    fn writes_sent_after_token(t: &FakeTransport) -> usize {
+        t.requests().len().saturating_sub(1)
+    }
+
+    #[test]
+    fn an_update_and_a_delete_are_sent_to_the_planned_ids() {
+        let plan = plan_of(vec![
+            Op::Update {
+                at: at("addresses", "web"),
+                id: id(11),
+                before: json!({"name": "web", "folder": "Shared", "ip_netmask": "10.0.0.1/32"}),
+                body: json!({"name": "web", "folder": "Shared", "ip_netmask": "10.0.0.2/32"}),
+            },
+            Op::Delete {
+                at: at("services", "old"),
+                id: id(12),
+            },
+        ]);
+        let (mut client, t) = writer();
+        t.respond(200, &stored(11, "web")).respond(200, "");
+        let mut progress = Vec::new();
+        let applied = execute(&plan, &mut client, &mut progress);
+        assert!(applied.failure.is_none());
+        assert_eq!(
+            String::from_utf8(progress).unwrap(),
+            "sending update Shared/addresses/web (1 of 2)\n\
+             applied update Shared/addresses/web\n\
+             sending delete Shared/services/old (2 of 2)\n\
+             applied delete Shared/services/old\n"
+        );
+        assert_eq!(
+            bodies(&t),
+            [
+                (
+                    Method::Put,
+                    format!("/config/objects/v1/addresses/{}", id(11)),
+                    json!({"folder": "Shared", "ip_netmask": "10.0.0.2/32", "name": "web"})
+                        .to_string()
+                ),
+                (
+                    Method::Delete,
+                    format!("/config/objects/v1/services/{}", id(12)),
+                    String::new()
+                ),
+            ]
+        );
+        assert_eq!(
+            report(&plan, &applied),
+            format!("applied all 2 operation(s). {PUSH_NOTE}")
+        );
+    }
+
+    /// Takes `left` writes and fails every later one with a closed pipe.
+    struct ClosesAfter {
+        left: usize,
+        text: String,
+    }
+
+    impl Write for ClosesAfter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.left -= 1;
+            self.text.push_str(std::str::from_utf8(buf).unwrap());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn execution_stops_when_progress_can_no_longer_be_written() {
+        let delete = |n: u32, name: &str| Op::Delete {
+            at: at("services", name),
+            id: id(n),
+        };
+        // Lines the output takes, and the requests that were sent by then:
+        // none without the first `sending` line, and the second only when
+        // both the first `applied` and the second `sending` line got out.
+        for (lines, sent, failed_at) in [(0, 0, 0), (1, 1, 1), (2, 1, 1)] {
+            let plan = plan_of(vec![delete(1, "a"), delete(2, "b"), delete(3, "c")]);
+            let (mut client, t) = writer();
+            t.respond(200, "").respond(200, "").respond(200, "");
+            let mut progress = ClosesAfter {
+                left: lines,
+                text: String::new(),
+            };
+            let applied = execute(&plan, &mut client, &mut progress);
+            assert_eq!(applied.applied, sent, "{lines} line(s)");
+            let failure = applied.failure.expect("the run stops");
+            assert_eq!(
+                (failure.index, failure.outcome),
+                (failed_at, WriteOutcome::NotApplied),
+                "{lines} line(s)"
+            );
+            assert_eq!(
+                failure.message,
+                "request not sent: the progress output could not be written (broken pipe)"
+            );
+            assert_eq!(writes_sent_after_token(&t), sent, "{lines} line(s)");
+        }
+    }
+
+    /// Fails the write with this number (from 0) and takes every other one.
+    struct FailsOnce {
+        at: usize,
+        seen: usize,
+    }
+
+    impl Write for FailsOnce {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.seen += 1;
+            if self.seen - 1 == self.at {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn one_lost_applied_line_stops_the_run_even_if_the_output_recovers() {
+        let delete = |n: u32, name: &str| Op::Delete {
+            at: at("services", name),
+            id: id(n),
+        };
+        let plan = plan_of(vec![delete(1, "a"), delete(2, "b")]);
+        let (mut client, t) = writer();
+        t.respond(200, "").respond(200, "");
+        let applied = execute(&plan, &mut client, &mut FailsOnce { at: 1, seen: 0 });
+        assert_eq!(applied.applied, 1);
+        assert_eq!(applied.failure.expect("the run stops").index, 1);
+        assert_eq!(writes_sent_after_token(&t), 1);
+    }
+
+    #[test]
+    fn the_last_operation_counts_as_applied_when_only_its_closing_line_is_lost() {
+        let plan = plan_of(vec![Op::Delete {
+            at: at("services", "a"),
+            id: id(1),
+        }]);
+        let (mut client, t) = writer();
+        t.respond(200, "");
+        let mut progress = ClosesAfter {
+            left: 1,
+            text: String::new(),
+        };
+        let applied = execute(&plan, &mut client, &mut progress);
+        assert!(applied.failure.is_none(), "{applied:?}");
+        assert_eq!(applied.applied, 1);
+        assert_eq!(progress.text, "sending delete Shared/services/a (1 of 1)\n");
+        assert_eq!(writes_sent_after_token(&t), 1);
+    }
+
+    /// Runs `--apply --yes` of the three-step plan into an output that
+    /// closes after `writes` writes, and returns the error, the write
+    /// requests sent, and stderr.
+    fn apply_into_closing_output(writes: usize) -> (String, usize, String) {
+        let base = Scratch::new("apply-closing");
+        let (snap_dir, _) = three_step_snapshot(&base);
+        let (importer, t) = client(FOLDERS, &tenant_items());
+        t.respond(201, &stored(50, "stage"));
+        t.respond(200, "{}");
+        t.respond(200, "");
+        let mut client = Some(importer);
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            Ok((client.take().unwrap(), "tsg-lab".to_string()))
+        };
+        let mut out = ClosesAfter {
+            left: writes,
+            text: String::new(),
+        };
+        let mut notices = Vec::new();
+        let e = run(
+            "lab",
+            snap_dir.to_str().unwrap(),
+            &[],
+            Mode::Apply(Consent::Yes),
+            &mut connect,
+            &mut out,
+            &mut notices,
+        )
+        .unwrap_err();
+        (
+            e.to_string(),
+            writes_sent(&t),
+            String::from_utf8(notices).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_report_goes_to_the_notices_when_the_output_closes_during_the_apply() {
+        const BROKEN: &str =
+            "request not sent: the progress output could not be written (broken pipe)";
+        // The plan is one write. With nothing more, no request is sent.
+        let (e, sent, notices) = apply_into_closing_output(1);
+        assert_eq!(
+            e,
+            "the import stopped at operation 1 of 3: 0 applied, 1 failed and was not applied, \
+             2 not sent"
+        );
+        assert_eq!(sent, 0);
+        assert_eq!(
+            notices,
+            format!(
+                "the output could not be written; the report follows here\n\
+                 FAILED create Shared/tags/stage: {BROKEN}\n\
+                 applied 0 of 3 operation(s); 1 failed and was not applied; 2 not sent\n\
+                 not sent: move Shared/security-rules/allow: after deny\n\
+                 not sent: delete Shared/tags/prod\n"
+            )
+        );
+
+        // The plan, `sending`, and `applied` of the create get out.
+        let (e, sent, notices) = apply_into_closing_output(3);
+        assert_eq!(
+            e,
+            "the import stopped at operation 2 of 3: 1 applied, 1 failed and was not applied, \
+             1 not sent"
+        );
+        assert_eq!(sent, 1);
+        assert_eq!(
+            notices,
+            format!(
+                "the output could not be written; the report follows here\n\
+                 applied: create Shared/tags/stage\n\
+                 FAILED move Shared/security-rules/allow: after deny: {BROKEN}\n\
+                 applied 1 of 3 operation(s); 1 failed and was not applied; 1 not sent\n\
+                 not sent: delete Shared/tags/prod\n\
+                 {PUSH_NOTE}"
+            )
+        );
+
+        // Every operation is applied and only the closing report is lost.
+        let (_, sent, notices) = {
+            let base = Scratch::new("apply-closing-late");
+            let (snap_dir, _) = three_step_snapshot(&base);
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            t.respond(201, &stored(50, "stage"));
+            t.respond(200, "{}");
+            t.respond(200, "");
+            let mut client = Some(importer);
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                Ok((client.take().unwrap(), "tsg-lab".to_string()))
+            };
+            let mut out = ClosesAfter {
+                left: 7,
+                text: String::new(),
+            };
+            let mut notices = Vec::new();
+            run(
+                "lab",
+                snap_dir.to_str().unwrap(),
+                &[],
+                Mode::Apply(Consent::Yes),
+                &mut connect,
+                &mut out,
+                &mut notices,
+            )
+            .unwrap();
+            ((), writes_sent(&t), String::from_utf8(notices).unwrap())
+        };
+        assert_eq!(sent, 3);
+        assert_eq!(
+            notices,
+            format!(
+                "the output could not be written; the report follows here\n\
+                 applied: create Shared/tags/stage\n\
+                 applied: move Shared/security-rules/allow: after deny\n\
+                 applied: delete Shared/tags/prod\n\
+                 applied all 3 operation(s). {PUSH_NOTE}"
+            )
+        );
+    }
+
+    #[test]
+    fn an_id_the_client_would_refuse_fails_the_plan_before_any_write() {
+        let base = Scratch::new("apply-bad-id");
+        let (snap_dir, _) = three_step_snapshot(&base);
+        let mut items = tenant_items();
+        let prod = items[1]
+            .2
+            .iter_mut()
+            .find(|v| v["name"] == "prod")
+            .expect("the tag the plan deletes");
+        prod.as_object_mut()
+            .unwrap()
+            .insert("id".to_string(), Value::from("tag-0002/../x"));
+        let (importer, t) = client(FOLDERS, &items);
+        let (result, out, _) = apply_with(&snap_dir, Consent::Yes, importer, &t);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "the import cannot be planned (1 problem(s)):\n  \
+             - cannot delete Shared/tags/prod: the id the tenant listed for it is not a UUID"
+        );
+        assert_eq!(out.text(), "");
+        assert_eq!(writes_sent(&t), 0);
+    }
+
+    #[test]
+    fn an_object_a_write_request_cannot_carry_is_noted_and_not_planned() {
+        let odd = |name: &str, field: &str, value: Value| {
+            let mut v = json!({"name": name, "color": "Red"});
+            v.as_object_mut().unwrap().insert(field.to_string(), value);
+            v
+        };
+        let live_side = live(
+            &["Shared"],
+            vec![(
+                "Shared",
+                "tags",
+                vec![json!({"id": (id(5)), "name": "upd", "folder": "Shared", "color": "Blue"})],
+            )],
+        );
+        let snap = snap(
+            &["Shared"],
+            vec![(
+                "Shared",
+                "tags",
+                vec![
+                    tag(1, "aaa", "Shared"),
+                    odd("dev", "device", Value::from("fw1")),
+                    odd("num", "folder", json!(5)),
+                    odd("snp", "snippet", json!(7)),
+                    odd("upd", "device", Value::from("fw1")),
+                ],
+            )],
+        );
+        let plan = planned(&live_side, &snap);
+        assert_eq!(brief(&plan), ["create Shared/tags/aaa"]);
+        let on_device = "the object is defined in a snippet or on a device, not in a folder";
+        let other_folder = "the object's folder field does not name the target folder";
+        let note = |name: &str, why: &str| {
+            format!(
+                "Shared/tags/{name}: a write request cannot carry this object ({why}); not \
+                 planned"
+            )
+        };
+        assert_eq!(
+            plan.notes,
+            [
+                note("dev", on_device),
+                note("num", other_folder),
+                note("snp", on_device),
+                note("upd", on_device),
+            ]
+        );
+        let (mut client, t) = writer();
+        t.respond(201, &stored(1, "aaa"));
+        let applied = execute(&plan, &mut client, &mut Vec::new());
+        assert!(applied.failure.is_none(), "{applied:?}");
+        assert_eq!(writes_sent_after_token(&t), 1);
+    }
+
+    #[test]
+    fn a_move_by_an_id_the_client_would_refuse_fails_the_plan() {
+        let with_id = |name: &str, id: &str| json!({"id": id, "name": name, "folder": "Shared", "action": "allow"});
+        let wanted = vec![rule(2, "b", "Shared"), rule(1, "a", "Shared")];
+        let not_a_uuid = live(
+            &["Shared"],
+            vec![(
+                "Shared",
+                "security-rules",
+                vec![with_id("a", "rule-1"), with_id("b", "rule-2")],
+            )],
+        );
+        let e = refused(
+            &not_a_uuid,
+            &snap(
+                &["Shared"],
+                vec![("Shared", "security-rules", wanted.clone())],
+            ),
+        );
+        assert!(
+            e.contains("cannot move Shared/security-rules/") && e.contains("no usable id"),
+            "{e}"
+        );
+
+        let upper = id(171).to_uppercase();
+        assert_ne!(upper, id(171));
+        let shared_id = live(
+            &["Shared"],
+            vec![(
+                "Shared",
+                "security-rules",
+                vec![with_id("a", &id(171)), with_id("b", &upper)],
+            )],
+        );
+        let e = refused(
+            &shared_id,
+            &snap(&["Shared"], vec![("Shared", "security-rules", wanted)]),
+        );
+        assert_eq!(
+            e,
+            "the import cannot be planned (1 problem(s)):\n  \
+             - cannot move Shared/security-rules/a: the tenant listed the same id for it and \
+             for the rule above it"
+        );
+    }
+
+    #[test]
+    fn the_report_escapes_names_and_the_server_text() {
+        let plan = plan_of(vec![
+            Op::Delete {
+                at: at("tags", "a\u{1b}[2J"),
+                id: id(1),
+            },
+            Op::Delete {
+                at: at("tags", "b\u{202e}"),
+                id: id(2),
+            },
+        ]);
+        let (mut client, t) = writer();
+        t.respond(409, "bad\u{1b}[31m");
+        let mut progress = Vec::new();
+        let applied = execute(&plan, &mut client, &mut progress);
+        let text = report(&plan, &applied);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert!(
+            text.contains("FAILED delete Shared/tags/a\\u{1b}[2J: "),
+            "{text}"
+        );
+        assert!(
+            text.contains("not sent: delete Shared/tags/b\\u{202e}\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -3909,7 +5415,7 @@ mod tests {
                 "lab",
                 snap_dir.to_str().unwrap(),
                 &[],
-                false,
+                Mode::DryRun,
                 &mut connect,
                 &mut FailingWriter(kind),
                 &mut Vec::new(),
@@ -4630,7 +6136,7 @@ mod tests {
             &evil("lab"),
             snap_dir.to_str().unwrap(),
             &[],
-            false,
+            Mode::DryRun,
             &mut connect,
             &mut Vec::new(),
             &mut Vec::new(),

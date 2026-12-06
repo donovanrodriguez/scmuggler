@@ -22,6 +22,7 @@ mod yaml;
 use clap::{Parser, Subcommand};
 use config::Config;
 use error::Result;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -107,10 +108,16 @@ enum Command {
         /// name (repeatable): <folder in the snapshot>=<folder in the tenant>
         #[arg(long = "map-folder", value_name = "FROM=TO")]
         map_folders: Vec<String>,
-        /// Actually apply changes (not implemented yet). Without this flag,
-        /// prints the plan only and sends nothing but list requests.
+        /// Send the plan to the tenant after printing it. Asks for a `y` when
+        /// run in a terminal; anywhere else it also needs --yes. Stops at
+        /// the first operation that fails and reports what was applied.
+        /// Without this flag, prints the plan only and sends nothing but
+        /// list requests. Config is never pushed
         #[arg(long)]
         apply: bool,
+        /// With --apply, send the plan without asking
+        #[arg(long, requires = "apply")]
+        yes: bool,
     },
 }
 
@@ -162,6 +169,29 @@ fn diff_status(
     }
 }
 
+/// Whether `import --apply` can ask for its confirmation. The answer is read
+/// from stdin, the plan is printed on stdout, and the question and the
+/// warnings go to stderr, so all three must be a terminal.
+fn asks_at_a_terminal(stdin: bool, stdout: bool, stderr: bool) -> bool {
+    stdin && stdout && stderr
+}
+
+/// What `import` does for its flags. Only `--yes` gives `Consent::Yes`, so
+/// `--apply` alone never writes without a typed answer.
+fn import_mode<'a>(
+    apply: bool,
+    yes: bool,
+    interactive: bool,
+    input: &'a mut dyn std::io::BufRead,
+) -> import::Mode<'a> {
+    match (apply, yes) {
+        (false, _) => import::Mode::DryRun,
+        (true, true) => import::Mode::Apply(import::Consent::Yes),
+        (true, false) if interactive => import::Mode::Apply(import::Consent::Ask(input)),
+        (true, false) => import::Mode::Apply(import::Consent::Unavailable),
+    }
+}
+
 fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
     match command {
         Command::Tenants => {
@@ -194,21 +224,76 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             from,
             map_folders,
             apply,
+            yes,
         } => {
             let mut connect = |name: &str| {
                 let cfg = load()?;
                 let tenant = cfg.tenant(name)?;
                 Ok((client::ScmClient::connect(tenant)?, tenant.tsg_id.clone()))
             };
+            let stdin = std::io::stdin();
+            let mut input = stdin.lock();
+            let interactive = asks_at_a_terminal(
+                stdin.is_terminal(),
+                std::io::stdout().is_terminal(),
+                std::io::stderr().is_terminal(),
+            );
+            let mode = import_mode(apply, yes, interactive, &mut input);
             import::run(
                 &tenant,
                 &from,
                 &map_folders,
-                apply,
+                mode,
                 &mut connect,
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr(),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use import::{Consent, Mode};
+
+    fn mode_name(apply: bool, yes: bool, interactive: bool) -> &'static str {
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        match import_mode(apply, yes, interactive, &mut input) {
+            Mode::DryRun => "dry run",
+            Mode::Apply(Consent::Yes) => "apply",
+            Mode::Apply(Consent::Ask(_)) => "ask",
+            Mode::Apply(Consent::Unavailable) => "refuse",
+        }
+    }
+
+    #[test]
+    fn apply_without_yes_asks_at_a_terminal_and_is_refused_elsewhere() {
+        assert_eq!(mode_name(true, false, true), "ask");
+        assert_eq!(mode_name(true, false, false), "refuse");
+        assert_eq!(mode_name(true, true, true), "apply");
+        assert_eq!(mode_name(true, true, false), "apply");
+        for yes in [false, true] {
+            for interactive in [false, true] {
+                assert_eq!(mode_name(false, yes, interactive), "dry run");
+            }
+        }
+    }
+
+    #[test]
+    fn the_question_is_asked_only_when_all_three_streams_are_a_terminal() {
+        for stdin in [false, true] {
+            for stdout in [false, true] {
+                for stderr in [false, true] {
+                    assert_eq!(
+                        asks_at_a_terminal(stdin, stdout, stderr),
+                        stdin && stdout && stderr,
+                        "{stdin} {stdout} {stderr}"
+                    );
+                }
+            }
+        }
+        assert!(asks_at_a_terminal(true, true, true));
+        assert!(!asks_at_a_terminal(true, true, false));
     }
 }

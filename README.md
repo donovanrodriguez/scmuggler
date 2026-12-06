@@ -26,6 +26,7 @@ scmuggler diff ./snapshots/prod tenant:prod                    # snapshot agains
 scmuggler diff tenant:prod tenant:lab                          # two live tenants
 scmuggler import --tenant lab --from ./snapshots/prod          # print the plan, change nothing
 scmuggler import --tenant lab --from ./snapshots/prod --map-folder "Prod FW=Lab FW"
+scmuggler import --tenant lab --from ./snapshots/prod --apply  # print the plan, ask, then write
 ```
 
 ## Status
@@ -33,7 +34,17 @@ scmuggler import --tenant lab --from ./snapshots/prod --map-folder "Prod FW=Lab 
 Early development. `check`, `export`, and `diff` have been run read-only
 against a lab tenant. `import` prints the plan of creates, updates, moves, and
 deletes that would make the tenant match a snapshot; it sends only list
-requests, and `--apply` is not implemented yet. For a snapshot exported with
+requests. `import --apply` prints the same plan, asks for a `y` (or takes
+`--yes`; the question is asked only when stdin, stdout, and stderr are all a
+terminal), sends the operations one at a time, stops at the first one that
+fails, and reports what was applied and what was not sent. It prints a
+`sending` line before each request, so the output of a run that is interrupted
+ends with the operation whose outcome is unknown. The tenant is read once,
+before the plan is printed: a change someone else makes while the question
+waits is not seen, and an update overwrites it. A `y` typed before the
+question appears is taken as the answer. It has been tested against a fake API only and has never written to
+a real tenant, so try it first on a throwaway object in a test folder. It never
+pushes config; review and push the changes in SCM. For a snapshot exported with
 `--folder`, it also reads the folders below the imported ones, so that a delete
 of an object a child folder still uses is refused. Most security rules export without
 their content for a reason that is still unknown. Such a rule can use an object

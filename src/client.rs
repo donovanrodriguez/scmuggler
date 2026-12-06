@@ -123,7 +123,6 @@ pub const EXPORT_PATHS: &[Collection] = &[
 
 /// Rulebase of a security rule, as the `position` query value and the
 /// `rulebase` field of a move request spell it.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rulebase {
     Pre,
@@ -140,7 +139,8 @@ impl Rulebase {
 }
 
 /// Where a moved security rule goes. `Before` and `After` hold the id of an
-/// existing rule in the same container.
+/// existing rule in the same container. The import sends only `Top` and
+/// `After`.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveTo {
@@ -477,7 +477,6 @@ impl ScmClient {
     /// `folder` in the body, so it is written there. See `write_body` for
     /// what is refused. The request is sent once; a name that already exists
     /// is a 409 per the spec.
-    #[allow(dead_code)]
     pub fn create(
         &mut self,
         collection: &Collection,
@@ -493,7 +492,6 @@ impl ScmClient {
     ///
     /// `PUT <collection path>/<id>` with no query (the spec lists none, also
     /// for security rules). The body is built as for `create`.
-    #[allow(dead_code)]
     pub fn update(
         &mut self,
         collection: &Collection,
@@ -510,7 +508,6 @@ impl ScmClient {
     /// Deletes the object `id`: `DELETE <collection path>/<id>` with no query
     /// and no body. The spec describes the 200 answer without content, so
     /// the body is ignored. An object that is still referenced is a 409.
-    #[allow(dead_code)]
     pub fn delete(&mut self, collection: &Collection, id: &str) -> Result<(), ClientError> {
         let path = item_path(collection.path, id)?;
         self.send(Method::Delete, &path, &[], None)?;
@@ -520,7 +517,6 @@ impl ScmClient {
     /// Moves the security rule `id` inside `rulebase`:
     /// `POST /config/security/v1/security-rules/<id>:move` with a body of
     /// `destination`, `rulebase`, and for before/after `destination_rule`.
-    #[allow(dead_code)]
     pub fn move_security_rule(
         &mut self,
         id: &str,
@@ -687,7 +683,7 @@ fn parse_object(method: Method, path: &str, resp: &Response) -> Result<Value, Cl
 /// Object ids are UUIDs (spec `format: uuid`, and every id seen live). The
 /// id becomes a path segment, so anything else is refused before it can add
 /// a `/`, a `?`, or a `:` to the URL.
-fn is_uuid(s: &str) -> bool {
+pub fn is_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
         && b.iter().enumerate().all(|(i, c)| match i {
@@ -732,6 +728,15 @@ fn write_body(folder: &str, object: &Value) -> Result<Value, ClientError> {
     map.remove("id");
     map.insert("folder".to_string(), Value::from(folder));
     Ok(Value::from(map))
+}
+
+/// Why `create` or `update` would refuse to send `object` to `folder`, so
+/// the import planner can leave such an object out before anything is sent.
+pub fn write_refusal(folder: &str, object: &Value) -> Option<String> {
+    match write_body(folder, object) {
+        Err(ClientError::BadArgument(msg)) => Some(msg),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
