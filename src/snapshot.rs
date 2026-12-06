@@ -16,22 +16,35 @@
 //! ```
 //!
 //! Canonicalization rules (so diffs are stable):
-//! - arrays sorted by "name", then "folder", then "snippet", then the whole
+//! - items sorted by "name", then "folder", then "snippet", then the whole
 //!   item's JSON text, so ties and nameless items never keep server order
 //! - the rulebases (`Collection::ordered`) are not sorted: they keep the
 //!   server's order, and the manifest lists them under `ordered_collections`
-//! - server-assigned keys stripped: id only (`folder` and `snippet` are kept;
-//!   see roadmap item 10)
+//! - server-assigned keys stripped from the top level of each item: `id`
+//!   and `override_id` everywhere, plus the collection's own
+//!   `Collection::strip` keys (`position` on security rules). A key with one
+//!   of these names deeper inside an item is kept
+//! - arrays inside an item keep the server's order, except the ones the
+//!   collection lists in `Collection::sets`, whose members are sorted
+//! - object ids are not written; `IdMap` keeps them in memory for import
 //! - written by `yaml::emit`: sorted keys, two-space indent, one trailing
 //!   newline, and quotes around any string YAML could read as another type
 
+use crate::client::Collection;
 use crate::error::{bail, Context, Result};
 use crate::json::{self, Value};
 use crate::yaml;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Keys stripped before writing: server-assigned or volatile, meaningless across tenants.
-const STRIP_KEYS: &[&str] = &["id"];
+/// Top-level keys stripped from every item before writing. Both are UUIDs
+/// the server assigns: `id` names the object itself, and `override_id` (seen
+/// on a tag) is the `id` of the same-named object it overrides. Neither
+/// means anything in another tenant. A collection can add keys of its own
+/// (`Collection::strip`). `folder`, `snippet`, `override_loc`, and
+/// `override_type` stay: they say where the object is defined and what it
+/// overrides, and `diff` keys objects by the first two.
+const STRIP_KEYS: &[&str] = &["id", "override_id"];
 
 /// One exported folder: its name in the tenant and the directory that holds
 /// its collection files. The two differ when the name is not usable as a
@@ -267,21 +280,137 @@ fn check_folders(folders: &[FolderEntry]) -> Result<()> {
     Ok(())
 }
 
-/// Strips the server-assigned keys and, unless the collection is `ordered`,
-/// sorts the items. An ordered collection (a rulebase) keeps the order the
-/// server listed it in, because that order is part of the config.
-pub fn canonicalize(mut items: Vec<Value>, ordered: bool) -> Vec<Value> {
+/// Canonical form of one listing: strips `STRIP_KEYS` and the collection's
+/// own `strip` keys from the top level of each item, sorts the members of
+/// the arrays the collection declares as `sets` at any depth, and, unless
+/// the collection is `ordered`, sorts the items. An ordered collection (a
+/// rulebase) keeps the order the server listed it in, because that order is
+/// part of the config.
+pub fn canonicalize(mut items: Vec<Value>, c: &Collection) -> Vec<Value> {
     for item in &mut items {
         if let Some(obj) = item.as_object_mut() {
-            for k in STRIP_KEYS {
+            for k in STRIP_KEYS.iter().chain(c.strip) {
                 obj.remove(*k);
             }
         }
+        sort_sets(item, &mut Vec::new(), c.sets);
     }
-    if !ordered {
+    if !c.ordered {
         items.sort_by_cached_key(sort_key);
     }
     items
+}
+
+/// Sorts the members of every array whose path is in `sets`. `path` holds
+/// the object keys from the item down to `v`; an array adds no part, so
+/// `entries.tag` names the `tag` array of each object in `entries`. Only an
+/// array of strings is sorted (by code point, duplicates kept); any other
+/// content is left as it is.
+fn sort_sets<'a>(v: &'a mut Value, path: &mut Vec<&'a str>, sets: &[&str]) {
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map.iter_mut() {
+                path.push(k);
+                sort_sets(child, path, sets);
+                path.pop();
+            }
+        }
+        Value::Array(members) => {
+            let is_set = sets.iter().any(|s| s.split('.').eq(path.iter().copied()));
+            if is_set && members.iter().all(|m| m.as_str().is_some()) {
+                members.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            }
+            for m in members {
+                sort_sets(m, path, sets);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Identifies an object within one collection file. A folder listing also
+/// returns objects inherited from ancestor folders and snippets, so the same
+/// name can appear once per defining `folder`/`snippet`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ObjectKey {
+    /// `None` for an object without a string `name`.
+    pub name: Option<String>,
+    pub folder: String,
+    pub snippet: Option<String>,
+}
+
+impl ObjectKey {
+    /// An object without a string `folder` counts as defined in the listed
+    /// folder, so it pairs with a copy that names that folder.
+    pub fn of(v: &Value, listed_folder: &str) -> Self {
+        let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        ObjectKey {
+            name: field("name"),
+            folder: field("folder").unwrap_or_else(|| listed_folder.to_string()),
+            snippet: field("snippet"),
+        }
+    }
+}
+
+/// What `IdMap::get` knows about an object.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IdLookup<'a> {
+    /// Every listing that held the object gave this id.
+    Known(&'a str),
+    /// The listings gave more than one id for this key, so the id does not
+    /// say which object is meant.
+    Ambiguous,
+    /// No listing held the object with a string `id` (predefined services
+    /// have none).
+    Unknown,
+}
+
+/// The ids the tenant gave its objects, by collection and object key. It is
+/// built from the raw listings while they are exported and lives in memory
+/// only: `canonicalize` strips `id`, so no snapshot file holds one.
+#[derive(Debug, Default)]
+pub struct IdMap {
+    ids: BTreeMap<(String, ObjectKey), BTreeSet<String>>,
+}
+
+impl IdMap {
+    /// Records the string `id` of each item of one raw listing of
+    /// `listed_folder`. An inherited object is listed in every descendant
+    /// folder under the same key, and all of those listings feed one entry.
+    pub fn record(&mut self, collection: &str, listed_folder: &str, items: &[Value]) {
+        for item in items {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                self.ids
+                    .entry((collection.to_string(), ObjectKey::of(item, listed_folder)))
+                    .or_default()
+                    .insert(id.to_string());
+            }
+        }
+    }
+
+    /// The id to address `key` with in `collection`. Nothing in the CLI
+    /// asks yet (the import planner, item 12, will).
+    #[allow(dead_code)]
+    pub fn get(&self, collection: &str, key: &ObjectKey) -> IdLookup<'_> {
+        let ids = self.ids.get(&(collection.to_string(), key.clone()));
+        let mut ids = ids.into_iter().flatten();
+        match (ids.next(), ids.next()) {
+            (None, _) => IdLookup::Unknown,
+            (Some(id), None) => IdLookup::Known(id),
+            (Some(_), Some(_)) => IdLookup::Ambiguous,
+        }
+    }
+
+    /// Number of objects with a known or ambiguous id.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Number of keys the listings gave more than one id for.
+    pub fn ambiguous(&self) -> usize {
+        self.ids.values().filter(|ids| ids.len() > 1).count()
+    }
 }
 
 /// Sort key computed after stripping, so it depends only on content that is
@@ -408,6 +537,24 @@ mod tests {
     use super::*;
     use crate::json::json;
 
+    const PLAIN: Collection = Collection {
+        name: "things",
+        path: "",
+        query: &[],
+        ordered: false,
+        strip: &[],
+        sets: &[],
+    };
+
+    const RULEBASE: Collection = Collection {
+        name: "rules",
+        path: "",
+        query: &[],
+        ordered: true,
+        strip: &["position"],
+        sets: &["source", "profile.members", "entries.tag"],
+    };
+
     fn scratch_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("scmuggler-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -416,8 +563,334 @@ mod tests {
 
     #[test]
     fn canonicalize_strips_ids() {
-        let out = canonicalize(vec![json!({"id": "abc-123", "name": "web-01"})], false);
+        let out = canonicalize(vec![json!({"id": "abc-123", "name": "web-01"})], &PLAIN);
         assert_eq!(out, vec![json!({"name": "web-01"})]);
+    }
+
+    fn canon_one(item: Value, c: &Collection) -> Value {
+        canonicalize(vec![item], c).remove(0)
+    }
+
+    #[test]
+    fn canonicalize_strips_the_server_ids_and_keeps_the_location_fields() {
+        let out = canon_one(
+            json!({
+                "id": "11111111-1111-4111-8111-111111111111",
+                "override_id": "22222222-2222-4222-8222-222222222222",
+                "override_loc": "default",
+                "override_type": "snippet",
+                "folder": "Shared",
+                "snippet": "optional-default",
+                "name": "prod",
+                "position": "pre"
+            }),
+            &PLAIN,
+        );
+        assert_eq!(
+            out,
+            json!({
+                "override_loc": "default",
+                "override_type": "snippet",
+                "folder": "Shared",
+                "snippet": "optional-default",
+                "name": "prod",
+                "position": "pre"
+            })
+        );
+    }
+
+    #[test]
+    fn strip_keys_are_removed_from_the_top_level_only() {
+        let out = canon_one(
+            json!({
+                "id": "a",
+                "name": "r",
+                "position": "pre",
+                "nested": {"id": "kept", "override_id": "kept", "position": "kept"},
+                "entries": [{"id": "kept", "position": "1"}]
+            }),
+            &RULEBASE,
+        );
+        assert_eq!(
+            out,
+            json!({
+                "name": "r",
+                "nested": {"id": "kept", "override_id": "kept", "position": "kept"},
+                "entries": [{"id": "kept", "position": "1"}]
+            })
+        );
+    }
+
+    #[test]
+    fn a_collection_strips_its_own_keys_and_other_collections_keep_them() {
+        let item = json!({"name": "r", "position": "post"});
+        assert_eq!(canon_one(item.clone(), &RULEBASE), json!({"name": "r"}));
+        assert_eq!(canon_one(item.clone(), &PLAIN), item);
+    }
+
+    #[test]
+    fn set_arrays_are_sorted_and_other_arrays_keep_their_order() {
+        let out = canon_one(
+            json!({
+                "name": "r",
+                "source": ["web", "Db", "app", "10.0.0.0"],
+                "source_hip": ["zeta", "alpha"]
+            }),
+            &RULEBASE,
+        );
+        assert_eq!(out["source"], json!(["10.0.0.0", "Db", "app", "web"]));
+        assert_eq!(out["source_hip"], json!(["zeta", "alpha"]));
+    }
+
+    #[test]
+    fn a_collection_without_sets_keeps_every_array_as_listed() {
+        let item = json!({"name": "g", "source": ["b", "a"], "static": ["z", "y"]});
+        assert_eq!(canon_one(item.clone(), &PLAIN), item);
+    }
+
+    #[test]
+    fn set_arrays_are_found_at_any_depth_by_their_path() {
+        let out = canon_one(
+            json!({
+                "name": "r",
+                "profile": {"members": ["b", "a"], "source": ["b", "a"]},
+                "entries": [
+                    {"tag": ["y", "x"], "members": ["b", "a"]},
+                    {"tag": ["d", "c"]}
+                ],
+                "members": ["b", "a"]
+            }),
+            &RULEBASE,
+        );
+        assert_eq!(
+            out,
+            json!({
+                "name": "r",
+                "profile": {"members": ["a", "b"], "source": ["b", "a"]},
+                "entries": [
+                    {"tag": ["x", "y"], "members": ["b", "a"]},
+                    {"tag": ["c", "d"]}
+                ],
+                "members": ["b", "a"]
+            })
+        );
+    }
+
+    #[test]
+    fn a_key_with_a_dot_is_not_taken_for_a_nested_path() {
+        let item = json!({"name": "r", "profile.members": ["b", "a"]});
+        assert_eq!(canon_one(item.clone(), &RULEBASE), item);
+    }
+
+    #[test]
+    fn a_set_keeps_duplicates_and_a_set_with_a_member_that_is_not_a_string_is_left_alone() {
+        let out = canon_one(json!({"name": "r", "source": ["b", "a", "b"]}), &RULEBASE);
+        assert_eq!(out["source"], json!(["a", "b", "b"]));
+        let mixed = json!({"name": "r", "source": ["b", 1, "a"]});
+        assert_eq!(canon_one(mixed.clone(), &RULEBASE), mixed);
+        let objects = json!({"name": "r", "source": [{"n": "b"}, {"n": "a"}]});
+        assert_eq!(canon_one(objects.clone(), &RULEBASE), objects);
+    }
+
+    #[test]
+    fn the_order_of_set_members_does_not_change_the_bytes() {
+        let text = |c: &Collection, items| yaml::emit(&Value::Array(canonicalize(items, c)));
+        for c in [
+            &RULEBASE,
+            &Collection {
+                ordered: false,
+                ..RULEBASE
+            },
+        ] {
+            let a = vec![
+                json!({"id": "1", "name": "r1", "source": ["a", "b", "c"], "profile": {"members": ["x", "y"]}}),
+                json!({"id": "2", "name": "r2", "source": ["k"], "position": "pre"}),
+            ];
+            let b = vec![
+                json!({"id": "9", "name": "r1", "source": ["c", "a", "b"], "profile": {"members": ["y", "x"]}}),
+                json!({"id": "8", "name": "r2", "source": ["k"]}),
+            ];
+            assert_eq!(text(c, a), text(c, b));
+        }
+    }
+
+    #[test]
+    fn items_that_differ_only_in_set_order_sort_the_same_way_from_either_input_order() {
+        let sorted = Collection {
+            ordered: false,
+            ..RULEBASE
+        };
+        let x = json!({"name": "same", "source": ["b", "a"], "note": "x"});
+        let y = json!({"name": "same", "source": ["a", "c"], "note": "y"});
+        let one = canonicalize(vec![x.clone(), y.clone()], &sorted);
+        let two = canonicalize(vec![y, x], &sorted);
+        assert_eq!(one, two);
+        assert_eq!(one[0]["note"], "x");
+    }
+
+    #[test]
+    fn an_ordered_collection_keeps_item_order_while_its_sets_are_sorted() {
+        let out = canonicalize(
+            vec![
+                json!({"name": "zz", "source": ["b", "a"]}),
+                json!({"name": "aa", "source": ["d", "c"]}),
+            ],
+            &RULEBASE,
+        );
+        assert_eq!(
+            out,
+            vec![
+                json!({"name": "zz", "source": ["a", "b"]}),
+                json!({"name": "aa", "source": ["c", "d"]}),
+            ]
+        );
+    }
+
+    #[test]
+    fn canonicalize_is_idempotent() {
+        let items = vec![
+            json!({"id": "1", "name": "b", "source": ["z", "a"], "position": "pre"}),
+            json!({"id": "2", "name": "a", "entries": [{"tag": ["q", "p"]}]}),
+        ];
+        for c in [&RULEBASE, &PLAIN] {
+            let once = canonicalize(items.clone(), c);
+            assert_eq!(canonicalize(once.clone(), c), once);
+        }
+    }
+
+    fn key(name: &str, folder: &str) -> ObjectKey {
+        ObjectKey {
+            name: Some(name.to_string()),
+            folder: folder.to_string(),
+            snippet: None,
+        }
+    }
+
+    #[test]
+    fn the_id_map_gives_the_id_of_an_object_by_collection_and_key() {
+        let mut ids = IdMap::default();
+        ids.record(
+            "addresses",
+            "Shared",
+            &[
+                json!({"id": "id-web", "name": "web", "folder": "Shared"}),
+                json!({"id": "id-all", "name": "web", "folder": "All"}),
+                json!({"id": "id-snip", "name": "web", "folder": "All", "snippet": "office"}),
+            ],
+        );
+        ids.record(
+            "tags",
+            "Shared",
+            &[json!({"id": "id-tag", "name": "web", "folder": "Shared"})],
+        );
+        assert_eq!(
+            ids.get("addresses", &key("web", "Shared")),
+            IdLookup::Known("id-web")
+        );
+        assert_eq!(
+            ids.get("addresses", &key("web", "All")),
+            IdLookup::Known("id-all")
+        );
+        let snip = ObjectKey {
+            snippet: Some("office".into()),
+            ..key("web", "All")
+        };
+        assert_eq!(ids.get("addresses", &snip), IdLookup::Known("id-snip"));
+        assert_eq!(
+            ids.get("tags", &key("web", "Shared")),
+            IdLookup::Known("id-tag")
+        );
+        assert_eq!(
+            ids.get("services", &key("web", "Shared")),
+            IdLookup::Unknown
+        );
+        assert_eq!(
+            ids.get("addresses", &key("db", "Shared")),
+            IdLookup::Unknown
+        );
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids.ambiguous(), 0);
+    }
+
+    #[test]
+    fn the_id_map_takes_an_inherited_copy_from_every_listing_as_one_object() {
+        let mut ids = IdMap::default();
+        let inherited = json!({"id": "id-1", "name": "web", "folder": "All"});
+        ids.record("addresses", "All", std::slice::from_ref(&inherited));
+        ids.record("addresses", "Shared", std::slice::from_ref(&inherited));
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            ids.get("addresses", &key("web", "All")),
+            IdLookup::Known("id-1")
+        );
+    }
+
+    #[test]
+    fn an_object_without_a_folder_is_recorded_under_the_listed_folder() {
+        let mut ids = IdMap::default();
+        ids.record(
+            "addresses",
+            "Shared",
+            &[json!({"id": "id-1", "name": "web"})],
+        );
+        assert_eq!(
+            ids.get("addresses", &key("web", "Shared")),
+            IdLookup::Known("id-1")
+        );
+    }
+
+    #[test]
+    fn an_object_without_a_string_id_is_unknown_to_the_id_map() {
+        let mut ids = IdMap::default();
+        ids.record(
+            "services",
+            "All",
+            &[
+                json!({"name": "predefined"}),
+                json!({"id": 7, "name": "numbered"}),
+            ],
+        );
+        assert_eq!(
+            ids.get("services", &key("predefined", "All")),
+            IdLookup::Unknown
+        );
+        assert_eq!(
+            ids.get("services", &key("numbered", "All")),
+            IdLookup::Unknown
+        );
+        assert_eq!(ids.len(), 0);
+    }
+
+    #[test]
+    fn two_ids_for_one_key_are_ambiguous_whichever_listing_they_come_from() {
+        let mut ids = IdMap::default();
+        ids.record(
+            "addresses",
+            "All",
+            &[
+                json!({"id": "id-1", "name": "twin", "folder": "All"}),
+                json!({"id": "id-2", "name": "twin", "folder": "All"}),
+            ],
+        );
+        ids.record(
+            "addresses",
+            "All",
+            &[json!({"id": "id-3", "name": "moved", "folder": "All"})],
+        );
+        ids.record(
+            "addresses",
+            "Shared",
+            &[json!({"id": "id-4", "name": "moved", "folder": "All"})],
+        );
+        assert_eq!(
+            ids.get("addresses", &key("twin", "All")),
+            IdLookup::Ambiguous
+        );
+        assert_eq!(
+            ids.get("addresses", &key("moved", "All")),
+            IdLookup::Ambiguous
+        );
+        assert_eq!(ids.ambiguous(), 2);
     }
 
     #[test]
@@ -428,7 +901,7 @@ mod tests {
                 json!({"name": "app-01"}),
                 json!({"name": "db-01"}),
             ],
-            false,
+            &PLAIN,
         );
         let names: Vec<_> = out.iter().map(|v| v["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["app-01", "db-01", "web-02"]);
@@ -441,7 +914,7 @@ mod tests {
             json!({"id": "2", "name": "app-01"}),
             json!({"id": "3", "name": "db-01"}),
         ];
-        let out = canonicalize(rules, true);
+        let out = canonicalize(rules, &RULEBASE);
         assert_eq!(
             out,
             vec![
@@ -462,7 +935,7 @@ mod tests {
             json!({"action": "allow", "name": "web", "id": "8"}),
             json!({"action": "deny", "name": "app", "id": "9"}),
         ];
-        let text = |items| yaml::emit(&Value::Array(canonicalize(items, true)));
+        let text = |items| yaml::emit(&Value::Array(canonicalize(items, &RULEBASE)));
         let (text_a, text_b) = (text(a), text(b.clone()));
         assert_eq!(text_a, text_b);
         assert_eq!(
@@ -532,8 +1005,8 @@ mod tests {
             json!({"id": "8", "name": "web-01", "ip_netmask": "10.0.0.1/32"}),
         ];
         let dir = scratch_dir("determinism");
-        write_collection(&dir.join("a"), "addresses", &canonicalize(a, false)).unwrap();
-        write_collection(&dir.join("b"), "addresses", &canonicalize(b, false)).unwrap();
+        write_collection(&dir.join("a"), "addresses", &canonicalize(a, &PLAIN)).unwrap();
+        write_collection(&dir.join("b"), "addresses", &canonicalize(b, &PLAIN)).unwrap();
         let bytes_a = std::fs::read(dir.join("a/addresses.yaml")).unwrap();
         let bytes_b = std::fs::read(dir.join("b/addresses.yaml")).unwrap();
         assert_eq!(bytes_a, bytes_b);
@@ -542,7 +1015,7 @@ mod tests {
     }
 
     fn canonical_bytes(items: Vec<Value>) -> String {
-        json::to_string(&Value::Array(canonicalize(items, false)))
+        json::to_string(&Value::Array(canonicalize(items, &PLAIN)))
     }
 
     #[test]
@@ -573,7 +1046,7 @@ mod tests {
 
     #[test]
     fn collection_round_trips() {
-        let items = canonicalize(vec![json!({"name": "prod", "color": "Red"})], false);
+        let items = canonicalize(vec![json!({"name": "prod", "color": "Red"})], &PLAIN);
         let dir = scratch_dir("roundtrip");
         write_collection(&dir, "tags", &items).unwrap();
         assert_eq!(read_collection(&dir, "tags").unwrap(), items);
@@ -616,7 +1089,7 @@ mod tests {
                 "nothing": null,
                 "nested": {"off": "on", "list": [], "map": {}}
             })],
-            false,
+            &PLAIN,
         );
         let dir = scratch_dir("mistype");
         write_collection(&dir, "tags", &items).unwrap();

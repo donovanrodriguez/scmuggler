@@ -50,9 +50,37 @@ pub struct Collection {
     /// rulebase). The snapshot then keeps the server's order instead of
     /// sorting by name, and `diff` reports a change of order.
     pub ordered: bool,
+    /// Top-level keys removed from each item besides `snapshot::STRIP_KEYS`.
+    pub strip: &'static [&'static str],
+    /// Paths of the arrays that are sets: the snapshot sorts their members.
+    /// A path is the keys from the item down, joined with `.`; an array on
+    /// the way adds nothing to it. Every other array keeps the server's
+    /// order.
+    pub sets: &'static [&'static str],
 }
 
 const SECURITY_RULES: &str = "/config/security/v1/security-rules";
+
+/// The security rule arrays the OpenAPI spec marks `uniqueItems: true`
+/// (`base-rule-properties` and `security-rule-type`). Arrays the spec does
+/// not mark that way (`source_hip`, `profile_setting.group`, `devices`,
+/// `allow_url_category`, and the rest) are not listed and keep their order.
+const RULE_SETS: &[&str] = &[
+    "application",
+    "category",
+    "destination",
+    "destination_hip",
+    "from",
+    "service",
+    "source",
+    "source_user",
+    "tag",
+    "to",
+];
+
+/// A listed rule can carry `position`, which repeats the rulebase its file
+/// is named after and is absent from the same rule in other listings.
+const RULE_STRIP: &[&str] = &["position"];
 
 const fn collection(name: &'static str, path: &'static str) -> Collection {
     Collection {
@@ -60,6 +88,8 @@ const fn collection(name: &'static str, path: &'static str) -> Collection {
         path,
         query: &[],
         ordered: false,
+        strip: &[],
+        sets: &[],
     }
 }
 
@@ -78,12 +108,16 @@ pub const EXPORT_PATHS: &[Collection] = &[
         path: SECURITY_RULES,
         query: &[("position", "pre")],
         ordered: true,
+        strip: RULE_STRIP,
+        sets: RULE_SETS,
     },
     Collection {
         name: "security-rules-post",
         path: SECURITY_RULES,
         query: &[("position", "post")],
         ordered: true,
+        strip: RULE_STRIP,
+        sets: RULE_SETS,
     },
 ];
 
@@ -1239,6 +1273,34 @@ mod tests {
             .map(|c| c.name)
             .collect();
         assert_eq!(ordered, ["security-rules", "security-rules-post"]);
+    }
+
+    #[test]
+    fn only_the_rulebases_declare_sets_and_strip_position() {
+        for c in EXPORT_PATHS {
+            if c.ordered {
+                assert_eq!(c.strip, ["position"], "{}", c.name);
+                assert_eq!(
+                    c.sets,
+                    [
+                        "application",
+                        "category",
+                        "destination",
+                        "destination_hip",
+                        "from",
+                        "service",
+                        "source",
+                        "source_user",
+                        "tag",
+                        "to"
+                    ],
+                    "{}",
+                    c.name
+                );
+            } else {
+                assert!(c.strip.is_empty() && c.sets.is_empty(), "{}", c.name);
+            }
+        }
     }
 
     #[test]

@@ -139,6 +139,15 @@ A git-friendly directory: `manifest.yaml` plus one canonicalized YAML file per
 collection per folder (`Shared/addresses.yaml`, ...). Commit a snapshot to git
 and `git diff` gives you config history for free.
 
+Server ids are not written: `id` is removed from every object, `override_id`
+from tags, and `position` from security rules, where the file already says
+which rulebase a rule is in. `folder` and `snippet` stay, because they say
+where an object is defined. In a security rule, the lists that the API
+defines as sets (`source`, `destination`, `from`, `to`, `application`,
+`service`, `category`, `source_user`, `destination_hip`, `tag`) are sorted.
+Every other list keeps the order the API returned. A snapshot exported before
+these rules shows the affected objects as modified in `diff`; export it again.
+
 Objects are sorted by name. Security rules are the exception, because a
 rulebase is evaluated from top to bottom: `security-rules.yaml` (the pre
 rulebase) and `security-rules-post.yaml` keep the order in which the API lists

@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::error::{bail, Context, Result};
 use crate::folders;
 use crate::json::Value;
-use crate::snapshot::{self, FolderEntry, Manifest};
+use crate::snapshot::{self, FolderEntry, IdMap, Manifest};
 use crate::text;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ fn run_with(
 ) -> Result<()> {
     ensure_replaceable(&resolve_out(out)?, tsg_id)?;
     let mut client = connect()?;
-    export(&mut client, tsg_id, out, only)
+    export(&mut client, tsg_id, out, only).map(|_ids| ())
 }
 
 /// The directory the snapshot is written to. An existing `out` is resolved
@@ -61,20 +61,25 @@ fn resolve_out(out: &Path) -> Result<PathBuf> {
 /// snapshot untouched and a successful one leaves no stale snapshot files
 /// behind. Entries in `out` that the previous snapshot did not own (a `.git`
 /// directory, notes) are moved into the new snapshot.
-pub fn export(client: &mut ScmClient, tsg_id: &str, out: &Path, only: &[String]) -> Result<()> {
+///
+/// Returns the ids of the exported objects. The snapshot files hold none,
+/// so this is the only place an importer can get the id of an object in the
+/// tenant it just read.
+pub fn export(client: &mut ScmClient, tsg_id: &str, out: &Path, only: &[String]) -> Result<IdMap> {
     let out = &resolve_out(out)?;
     let previous = ensure_replaceable(out, tsg_id)?;
     let staging = sibling(out, "partial")?;
     let _ = std::fs::remove_dir_all(&staging);
     let written =
-        write_snapshot(client, tsg_id, &staging, only, previous.as_ref()).and_then(|()| {
-            match &previous {
-                Some(manifest) => entries_to_keep(out, manifest, &staging),
-                None => Ok(Vec::new()),
-            }
+        write_snapshot(client, tsg_id, &staging, only, previous.as_ref()).and_then(|ids| {
+            let keep = match &previous {
+                Some(manifest) => entries_to_keep(out, manifest, &staging)?,
+                None => Vec::new(),
+            };
+            Ok((ids, keep))
         });
     match written {
-        Ok(keep) => replace_dir(&staging, out, &keep),
+        Ok((ids, keep)) => replace_dir(&staging, out, &keep).map(|()| ids),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staging);
             Err(e)
@@ -139,7 +144,7 @@ fn write_snapshot(
     out: &Path,
     only: &[String],
     previous: Option<&Manifest>,
-) -> Result<()> {
+) -> Result<IdMap> {
     let listing = client.list_folders().context("list the tenant's folders")?;
     let found = folders::discover(&listing)?;
     for kind in &found.unknown_types {
@@ -173,6 +178,7 @@ fn write_snapshot(
 
     let mut entries = Vec::new();
     let mut skipped_folders = Vec::new();
+    let mut ids = IdMap::default();
     for (folder, dir) in selected.iter().zip(dirs) {
         let name = &folder.name;
         let shown = text::printable(name);
@@ -194,10 +200,13 @@ fn write_snapshot(
                     .map(|items| Ok((items, 0)))
             };
             let (items, position_note) = match listed {
-                Ok(Ok((items, inferred))) => (
-                    snapshot::canonicalize(items, c.ordered),
-                    position_warning(c.name, &shown, inferred),
-                ),
+                Ok(Ok((items, inferred))) => {
+                    ids.record(c.name, name, &items);
+                    (
+                        snapshot::canonicalize(items, c),
+                        position_warning(c.name, &shown, inferred),
+                    )
+                }
                 Ok(Err(e)) => {
                     eprintln!("failed");
                     return Err(e).with_context(|| format!("export folder `{shown}`"));
@@ -286,7 +295,22 @@ fn write_snapshot(
             before_discovery: false,
         },
     )?;
-    Ok(())
+    if let Some(w) = id_warning(ids.ambiguous()) {
+        eprintln!("{w}");
+    }
+    Ok(ids)
+}
+
+/// Two ids under one name, folder, and snippet in one collection mean the
+/// snapshot holds objects `diff` cannot tell apart and an importer cannot
+/// address.
+fn id_warning(ambiguous: usize) -> Option<String> {
+    (ambiguous > 0).then(|| {
+        format!(
+            "warning: {ambiguous} object(s) were listed with more than one id for the same \
+             name, folder, and snippet; their ids are not usable"
+        )
+    })
 }
 
 /// Names of the folders `previous` lists that are not in `kept`.
@@ -1032,6 +1056,105 @@ mod tests {
     }
 
     #[test]
+    fn export_returns_the_ids_it_stripped_and_writes_none_of_them() {
+        use crate::snapshot::{IdLookup, ObjectKey};
+        let base = scratch("ids");
+        let listed = [
+            json!({"id": "id-web", "name": "web-01", "folder": "Shared"}),
+            json!({"id": "id-all", "override_id": "id-over", "name": "web-01", "folder": "All"}),
+            json!({"name": "predefined", "folder": "All", "snippet": "predefined-snippet"}),
+        ];
+        let ids = export(&mut client_listing_both_rulebases(&listed), "0", &base, &[]).unwrap();
+
+        let key = |name: &str, folder: &str, snippet: Option<&str>| ObjectKey {
+            name: Some(name.to_string()),
+            folder: folder.to_string(),
+            snippet: snippet.map(str::to_string),
+        };
+        for c in EXPORT_PATHS {
+            assert_eq!(
+                ids.get(c.name, &key("web-01", "Shared", None)),
+                IdLookup::Known("id-web"),
+                "{}",
+                c.name
+            );
+            assert_eq!(
+                ids.get(c.name, &key("web-01", "All", None)),
+                IdLookup::Known("id-all")
+            );
+            assert_eq!(
+                ids.get(
+                    c.name,
+                    &key("predefined", "All", Some("predefined-snippet"))
+                ),
+                IdLookup::Unknown
+            );
+            let text =
+                std::fs::read_to_string(base.join(format!("Shared/{}.yaml", c.name))).unwrap();
+            assert!(!text.contains("id"), "{}: {text}", c.name);
+        }
+        assert_eq!(ids.len(), 2 * EXPORT_PATHS.len());
+        assert_eq!(ids.ambiguous(), 0);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn export_sorts_the_set_arrays_of_rules_and_no_array_of_other_collections() {
+        let base = scratch("sets");
+        let one = [json!({
+            "id": "id-1", "name": "r", "folder": "Shared",
+            "source": ["web", "app"], "source_hip": ["z", "a"], "static": ["m2", "m1"]
+        })];
+        let other = [json!({
+            "id": "id-2", "name": "r", "folder": "Shared",
+            "source": ["app", "web"], "source_hip": ["z", "a"], "static": ["m2", "m1"]
+        })];
+        export(
+            &mut client_listing_both_rulebases(&one),
+            "0",
+            &base.join("a"),
+            &[],
+        )
+        .unwrap();
+        export(
+            &mut client_listing_both_rulebases(&other),
+            "0",
+            &base.join("b"),
+            &[],
+        )
+        .unwrap();
+        for c in EXPORT_PATHS {
+            let read = |snap: &str| {
+                std::fs::read_to_string(base.join(snap).join(format!("Shared/{}.yaml", c.name)))
+                    .unwrap()
+            };
+            let source = if c.ordered {
+                "  source:\n    - app\n    - web\n"
+            } else {
+                "  source:\n    - web\n    - app\n"
+            };
+            assert_eq!(
+                read("a"),
+                format!(
+                    "- folder: Shared\n  name: r\n{source}  source_hip:\n    - z\n    - a\n  \
+                     static:\n    - m2\n    - m1\n"
+                ),
+                "{}",
+                c.name
+            );
+            assert_eq!(read("a") == read("b"), c.ordered, "{}", c.name);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_id_warning_appears_only_when_an_id_is_ambiguous() {
+        assert_eq!(id_warning(0), None);
+        assert!(id_warning(1).unwrap().contains("1 object(s)"));
+        assert!(id_warning(2).unwrap().contains("2 object(s)"));
+    }
+
+    #[test]
     fn export_keeps_the_server_order_of_the_rulebases_and_records_it() {
         let base = scratch("rule-order");
         let listed = [
@@ -1056,25 +1179,18 @@ mod tests {
         let read = |snap: &str, c: &str| {
             std::fs::read_to_string(base.join(snap).join(format!("Shared/{c}.yaml"))).unwrap()
         };
-        for (c, mark) in [
-            ("security-rules", ""),
-            ("security-rules-post", "  position: post\n"),
-        ] {
+        for c in ["security-rules", "security-rules-post"] {
             assert_eq!(
                 read("a", c),
-                format!(
-                    "- folder: Shared\n  name: web-01\n{mark}- folder: Shared\n  name: db-01\n\
-                     {mark}- folder: All\n  name: app-01\n{mark}"
-                ),
+                "- folder: Shared\n  name: web-01\n- folder: Shared\n  name: db-01\n\
+                 - folder: All\n  name: app-01\n",
                 "{c}"
             );
             assert_eq!(read("again", c), read("a", c), "{c}");
             assert_eq!(
                 read("moved", c),
-                format!(
-                    "- folder: Shared\n  name: db-01\n{mark}- folder: Shared\n  name: web-01\n\
-                     {mark}- folder: All\n  name: app-01\n{mark}"
-                ),
+                "- folder: Shared\n  name: db-01\n- folder: Shared\n  name: web-01\n\
+                 - folder: All\n  name: app-01\n",
                 "{c}"
             );
         }

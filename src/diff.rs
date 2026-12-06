@@ -6,7 +6,7 @@ use crate::client::EXPORT_PATHS;
 use crate::config::Config;
 use crate::error::{bail, Result};
 use crate::json::{self, Value};
-use crate::snapshot::{self, FolderEntry, Manifest};
+use crate::snapshot::{self, FolderEntry, Manifest, ObjectKey as Key};
 use crate::text::printable;
 use crate::yaml;
 use similar::TextDiff;
@@ -246,29 +246,7 @@ fn folders_to_diff<'a>(a: &'a Manifest, b: &'a Manifest, only: &[String]) -> Res
     Ok(names)
 }
 
-/// Identifies an object within one collection file. A folder listing also
-/// returns objects inherited from ancestor folders and snippets, so the same
-/// name can appear once per defining `folder`/`snippet`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Key {
-    /// `None` for an object without a string `name`.
-    name: Option<String>,
-    folder: String,
-    snippet: Option<String>,
-}
-
 impl Key {
-    /// An object without a string `folder` counts as defined in the listed
-    /// folder, so it pairs with a copy that names that folder.
-    fn of(v: &Value, listed_folder: &str) -> Self {
-        let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-        Key {
-            name: field("name"),
-            folder: field("folder").unwrap_or_else(|| listed_folder.to_string()),
-            snippet: field("snippet"),
-        }
-    }
-
     /// Object name, qualified when it is defined outside the listed folder.
     fn label(&self, listed_folder: &str) -> String {
         let mut quals = Vec::new();
