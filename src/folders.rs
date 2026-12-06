@@ -203,6 +203,81 @@ pub fn select(found: &[Folder], wanted: &[String]) -> Result<Vec<Folder>> {
         .collect())
 }
 
+/// `selected` plus every folder below one of them, in discovery order.
+/// `found` must be in the order `discover` returns, where the folders below
+/// one follow it directly and are deeper than it.
+pub fn with_descendants(found: &[Folder], selected: &[Folder]) -> Vec<Folder> {
+    let mut below: Option<usize> = None;
+    let mut kept = Vec::new();
+    for folder in found {
+        if below.is_some_and(|depth| folder.depth <= depth) {
+            below = None;
+        }
+        let named = selected.iter().any(|s| s.name == folder.name);
+        if named && below.is_none() {
+            below = Some(folder.depth);
+        }
+        if named || below.is_some() {
+            kept.push(folder.clone());
+        }
+    }
+    kept
+}
+
+/// Which folder is below which in a tenant, from one folders listing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Tree {
+    parents: BTreeMap<String, String>,
+}
+
+impl Tree {
+    /// `found` must be in the order `discover` returns: the parent of a
+    /// folder is the nearest earlier folder that is one level less deep.
+    pub fn of(found: &[Folder]) -> Tree {
+        let mut parents = BTreeMap::new();
+        let mut path: Vec<&str> = Vec::new();
+        for folder in found {
+            path.truncate(folder.depth);
+            if let Some(parent) = path.last() {
+                parents.insert(folder.name.clone(), parent.to_string());
+            }
+            path.push(&folder.name);
+        }
+        Tree { parents }
+    }
+
+    /// The folder itself, then its parent, and so on up to its root.
+    pub fn lineage<'a>(&'a self, folder: &'a str) -> Vec<&'a str> {
+        let mut line = vec![folder];
+        let mut at = folder;
+        while let Some(parent) = self.parents.get(at) {
+            if line.len() > self.parents.len() {
+                break;
+            }
+            line.push(parent);
+            at = parent;
+        }
+        line
+    }
+
+    /// True when an object defined in `defining` is listed in `folder`:
+    /// the two are the same folder, or `folder` is below `defining`.
+    pub fn sees(&self, folder: &str, defining: &str) -> bool {
+        self.lineage(folder).contains(&defining)
+    }
+
+    #[cfg(test)]
+    pub fn from_pairs(pairs: &[(&str, &str)]) -> Tree {
+        Tree {
+            parents: pairs
+                .iter()
+                .filter(|(_, parent)| !parent.is_empty())
+                .map(|(name, parent)| (name.to_string(), parent.to_string()))
+                .collect(),
+        }
+    }
+}
+
 /// The directory name a folder gets inside a snapshot.
 ///
 /// ASCII letters, digits, `-`, and `_` are kept, and so are a space and a
@@ -304,6 +379,41 @@ mod tests {
             .iter()
             .map(|f| (f.name.as_str(), f.depth))
             .collect()
+    }
+
+    #[test]
+    fn the_tree_knows_which_folder_is_below_which() {
+        let listing = [
+            folder("leaf", "mid", "cloud"),
+            folder("zeta", "All", "container"),
+            folder("mid", "alpha", "container"),
+            folder("All", "", "container"),
+            folder("alpha", "All", "container"),
+            folder("Prisma Access", "All", "container"),
+            folder("Mobile", "Prisma Access", "container"),
+            folder("lonely", "", "container"),
+        ];
+        let tree = Tree::of(&discover(&listing).unwrap().folders);
+        assert_eq!(tree.lineage("leaf"), ["leaf", "mid", "alpha", "All"]);
+        assert_eq!(tree.lineage("Mobile"), ["Mobile", "Shared", "All"]);
+        assert_eq!(tree.lineage("All"), ["All"]);
+        assert_eq!(tree.lineage("lonely"), ["lonely"]);
+        assert_eq!(tree.lineage("unknown"), ["unknown"]);
+        assert!(tree.sees("leaf", "leaf") && tree.sees("leaf", "alpha") && tree.sees("mid", "All"));
+        assert!(!tree.sees("alpha", "leaf") && !tree.sees("zeta", "alpha"));
+        assert!(!tree.sees("lonely", "All") && !tree.sees("leaf", "zeta"));
+        assert_eq!(
+            tree,
+            Tree::from_pairs(&[
+                ("alpha", "All"),
+                ("mid", "alpha"),
+                ("leaf", "mid"),
+                ("zeta", "All"),
+                ("Shared", "All"),
+                ("Mobile", "Shared"),
+                ("All", ""),
+            ])
+        );
     }
 
     #[test]
@@ -527,6 +637,44 @@ mod tests {
                 depth: 0,
             })
             .collect()
+    }
+
+    #[test]
+    fn with_descendants_adds_every_folder_below_a_selected_one() {
+        let tree: Vec<Folder> = [
+            ("All", 0),
+            ("A", 1),
+            ("A1", 2),
+            ("A1x", 3),
+            ("A2", 2),
+            ("B", 1),
+            ("B1", 2),
+            ("Root2", 0),
+        ]
+        .iter()
+        .map(|(name, depth)| Folder {
+            name: name.to_string(),
+            listed_as: None,
+            depth: *depth,
+        })
+        .collect();
+        let below = |names: &[&str]| -> Vec<String> {
+            let selected: Vec<Folder> = tree
+                .iter()
+                .filter(|f| names.contains(&f.name.as_str()))
+                .cloned()
+                .collect();
+            with_descendants(&tree, &selected)
+                .into_iter()
+                .map(|f| f.name)
+                .collect()
+        };
+        assert_eq!(below(&["A"]), ["A", "A1", "A1x", "A2"]);
+        assert_eq!(below(&["A1", "B1"]), ["A1", "A1x", "B1"]);
+        assert_eq!(below(&["A", "A1x"]), ["A", "A1", "A1x", "A2"]);
+        assert_eq!(below(&["A2", "Root2"]), ["A2", "Root2"]);
+        assert_eq!(below(&["All"]).len(), 7);
+        assert_eq!(below(&[]), [""; 0]);
     }
 
     fn selected(all: &[&str], wanted: &[&str]) -> Result<Vec<String>> {

@@ -103,7 +103,12 @@ enum Command {
         /// Snapshot directory to import from
         #[arg(long)]
         from: String,
-        /// Actually apply changes. Without this flag, prints the plan only.
+        /// Import a folder of the snapshot into a tenant folder with another
+        /// name (repeatable): <folder in the snapshot>=<folder in the tenant>
+        #[arg(long = "map-folder", value_name = "FROM=TO")]
+        map_folders: Vec<String>,
+        /// Actually apply changes (not implemented yet). Without this flag,
+        /// prints the plan only and sends nothing but list requests.
         #[arg(long)]
         apply: bool,
     },
@@ -187,7 +192,23 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
         Command::Import {
             tenant,
             from,
+            map_folders,
             apply,
-        } => import::run(&load()?, &tenant, &from, apply),
+        } => {
+            let mut connect = |name: &str| {
+                let cfg = load()?;
+                let tenant = cfg.tenant(name)?;
+                Ok((client::ScmClient::connect(tenant)?, tenant.tsg_id.clone()))
+            };
+            import::run(
+                &tenant,
+                &from,
+                &map_folders,
+                apply,
+                &mut connect,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr(),
+            )
+        }
     }
 }

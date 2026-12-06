@@ -139,7 +139,7 @@ impl Snapshot {
     /// The folders of a snapshot that does not cover its whole tenant (an
     /// export limited with `--folder`, or one from before folder
     /// discovery), with the name the snapshot is shown by.
-    fn limited_to(&self) -> Option<(String, Vec<String>)> {
+    pub fn limited_to(&self) -> Option<(String, Vec<String>)> {
         let m = &self.manifest;
         let folders = if !m.filter.is_empty() {
             m.filter.clone()
@@ -164,6 +164,129 @@ impl Snapshot {
                     .collect(),
             ),
         }
+    }
+
+    /// The name this side is shown by, already escaped.
+    pub fn shown(&self) -> &str {
+        &self.shown
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// The items of one collection of `folder` in file order, or `None`
+    /// when this side does not list the folder or holds no data for the
+    /// collection there.
+    pub fn listing(&self, folder: &str, collection: &str) -> Result<Option<Vec<Value>>> {
+        let Some(entry) = self.manifest.folder(folder) else {
+            return Ok(None);
+        };
+        if entry.unavailable.iter().any(|u| u == collection) || !self.manifest.may_hold(collection)
+        {
+            return Ok(None);
+        }
+        self.items(entry, collection)
+    }
+
+    /// This side with folders renamed: each `(from, to)` pair gives the
+    /// folder called `from` the name `to`, in the manifest and in the
+    /// `folder` field of every object, inherited copies included. The
+    /// collections are read into memory; nothing on disk changes. A `from`
+    /// this side does not list, a `from` named twice, and a rename that
+    /// gives two folders one name are errors. So is a `to` that objects of
+    /// this side already name as their folder without the side listing it
+    /// (copies inherited from an ancestor an export with `--folder` left
+    /// out): the renamed folder's objects would look like those copies.
+    pub fn renamed(self, renames: &[(String, String)]) -> Result<Snapshot> {
+        if renames.is_empty() {
+            return Ok(self);
+        }
+        let target = |name: &str| -> String {
+            renames
+                .iter()
+                .find(|(from, _)| from == name)
+                .map_or(name, |(_, to)| to.as_str())
+                .to_string()
+        };
+        for (i, (from, _)) in renames.iter().enumerate() {
+            if self.manifest.folder(from).is_none() {
+                let known: Vec<String> = self
+                    .manifest
+                    .folders
+                    .iter()
+                    .map(|f| printable(&f.name))
+                    .collect();
+                bail!(
+                    "{} has no folder `{}` to rename; names are case-sensitive. Folders: {}",
+                    self.shown,
+                    printable(from),
+                    known.join(", ")
+                );
+            }
+            if renames[..i].iter().any(|(earlier, _)| earlier == from) {
+                bail!("folder `{}` is renamed twice", printable(from));
+            }
+        }
+        let taken = |name: &str| renames.iter().any(|(from, to)| to == name && from != name);
+        let mut files = BTreeMap::new();
+        let mut inherited: BTreeMap<String, usize> = BTreeMap::new();
+        for entry in &self.manifest.folders {
+            for c in EXPORT_PATHS {
+                let Some(mut items) = self.items(entry, c.name)? else {
+                    continue;
+                };
+                for item in &mut items {
+                    let folder = item.get("folder").and_then(Value::as_str);
+                    if let Some(name) = folder.filter(|f| taken(f) && target(f) == *f) {
+                        *inherited.entry(name.to_string()).or_default() += 1;
+                    }
+                    let renamed = folder.map(&target).map(Value::from);
+                    if let (Some(to), Some(fields)) = (renamed, item.as_object_mut()) {
+                        fields.insert("folder".to_string(), to);
+                    }
+                }
+                files.insert((entry.dir.clone(), c.name.to_string()), items);
+            }
+        }
+        let mut manifest = self.manifest;
+        for entry in &mut manifest.folders {
+            let to = target(&entry.name);
+            if to != entry.name {
+                entry.name = to;
+                entry.listed_as = None;
+            }
+        }
+        for name in manifest
+            .skipped_folders
+            .iter_mut()
+            .chain(&mut manifest.filter)
+        {
+            *name = target(name);
+        }
+        for (i, entry) in manifest.folders.iter().enumerate() {
+            if manifest.folders[..i].iter().any(|e| e.name == entry.name) {
+                bail!(
+                    "the renames give two folders of {} the name `{}`",
+                    self.shown,
+                    printable(&entry.name)
+                );
+            }
+        }
+        if let Some((name, count)) = inherited.iter().next() {
+            bail!(
+                "cannot rename a folder of {0} to `{1}`: {0} holds {count} object(s) inherited \
+                 from a folder of that name, and they could not be told apart from the renamed \
+                 folder's own objects; choose another target folder",
+                self.shown,
+                printable(name)
+            );
+        }
+        Ok(Snapshot {
+            shown: self.shown,
+            manifest,
+            source: Source::Memory(files),
+        })
     }
 
     /// The items of one collection of a folder this side lists, or `None`
@@ -555,7 +678,7 @@ pub struct Key {
 
 impl Key {
     /// Object name, qualified when it is defined outside the listed folder.
-    fn label(&self, listed_folder: &str) -> String {
+    pub fn label(&self, listed_folder: &str) -> String {
         let mut quals = Vec::new();
         if self.object.folder != listed_folder {
             quals.push(format!("folder {}", self.object.folder));
@@ -795,6 +918,49 @@ fn diff_collection(
     }
 }
 
+/// Why something was not compared, as the text after the subject of a `?`
+/// line. `shown` gives the display name of a side.
+pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> String {
+    match why {
+        Why::FolderSkipped(s) => format!(
+            "skipped by the export of {} (the API listed no collection for it), \
+                 not compared",
+            shown(s)
+        ),
+        Why::FolderNotSelected(s) => format!(
+            "not exported to {} (that export was limited with --folder), not compared",
+            shown(s)
+        ),
+        Why::FolderBeforeDiscovery(s) => format!(
+            "not exported to {} (written before folder discovery, when an export \
+                 covered only the folders it lists), not compared",
+            shown(s)
+        ),
+        Why::Collection(NoData::Refused, s) => format!(
+            "not available in {} (the API did not list it), not compared",
+            shown(s)
+        ),
+        Why::Collection(NoData::NotExported, s) => format!(
+            "not exported to {} (its manifest does not list this collection), \
+                 not compared",
+            shown(s)
+        ),
+        Why::Collection(NoData::NoFile, s) => format!(
+            "no file in {} (its manifest is from before collections were listed, \
+                 so the file was never written or is lost), not compared",
+            shown(s)
+        ),
+        Why::OrderNotRecorded(Some(s)) => format!(
+            "order not compared ({} was exported before rule order was kept; \
+                 export it again)",
+            shown(s)
+        ),
+        Why::OrderNotRecorded(None) => "order not compared (neither snapshot \
+                                            records rule order; export them again)"
+            .to_string(),
+    }
+}
+
 /// The report as text. Everything that comes from a snapshot or a tenant
 /// goes through `printable`, so it cannot send escape sequences to the
 /// terminal or reorder a line.
@@ -858,44 +1024,7 @@ pub fn render(report: &Report) -> String {
                     None => printable(folder),
                     Some(c) => format!("{}/{c}", printable(folder)),
                 };
-                let reason = match why {
-                    Why::FolderSkipped(s) => format!(
-                        "skipped by the export of {} (the API listed no collection for it), \
-                         not compared",
-                        shown(s)
-                    ),
-                    Why::FolderNotSelected(s) => format!(
-                        "not exported to {} (that export was limited with --folder), not compared",
-                        shown(s)
-                    ),
-                    Why::FolderBeforeDiscovery(s) => format!(
-                        "not exported to {} (written before folder discovery, when an export \
-                         covered only the folders it lists), not compared",
-                        shown(s)
-                    ),
-                    Why::Collection(NoData::Refused, s) => format!(
-                        "not available in {} (the API did not list it), not compared",
-                        shown(s)
-                    ),
-                    Why::Collection(NoData::NotExported, s) => format!(
-                        "not exported to {} (its manifest does not list this collection), \
-                         not compared",
-                        shown(s)
-                    ),
-                    Why::Collection(NoData::NoFile, s) => format!(
-                        "no file in {} (its manifest is from before collections were listed, \
-                         so the file was never written or is lost), not compared",
-                        shown(s)
-                    ),
-                    Why::OrderNotRecorded(Some(s)) => format!(
-                        "order not compared ({} was exported before rule order was kept; \
-                         export it again)",
-                        shown(s)
-                    ),
-                    Why::OrderNotRecorded(None) => "order not compared (neither snapshot \
-                                                    records rule order; export them again)"
-                        .to_string(),
-                };
+                let reason = why_not_compared(why, &shown);
                 out.push_str(&format!("? {subject}: {reason}\n"));
             }
             Item::FolderOnlyIn { folder, side } => {
@@ -1466,6 +1595,7 @@ mod tests {
                 manifest,
                 files,
                 ids: Default::default(),
+                tree: Default::default(),
             },
         )
     }

@@ -184,6 +184,9 @@ pub struct Pulled {
     /// collection name, and the canonical items.
     pub files: Vec<(String, &'static str, Vec<Value>)>,
     pub ids: IdMap,
+    /// Which of the tenant's folders is below which, from the folders
+    /// listing; it covers every config folder, also the ones not read.
+    pub tree: folders::Tree,
 }
 
 /// What a pull is for. The requests and the canonical form are the same;
@@ -201,6 +204,10 @@ pub enum Purpose<'a> {
     /// the folders `diff` asks about were all looked for, so one that is
     /// missing is missing from the tenant.
     Diff,
+    /// For the import planner: as `Diff`, and every folder below one that
+    /// `only` names is read too, because an object there can refer to an
+    /// object of the named folder.
+    Import,
 }
 
 /// Lists the tenant's folders and every collection in `EXPORT_PATHS` for
@@ -214,8 +221,9 @@ pub fn pull(
 ) -> Result<Pulled> {
     let (previous, lenient, verb, purpose_noun) = match purpose {
         Purpose::Export { previous } => (previous, false, "exporting", "this snapshot"),
-        Purpose::Diff => (None, true, "reading", "this tenant side"),
+        Purpose::Diff | Purpose::Import => (None, true, "reading", "this tenant side"),
     };
+    let descend = matches!(purpose, Purpose::Import);
     let listing = client.list_folders().context("list the tenant's folders")?;
     let found = folders::discover(&listing)?;
     for kind in &found.unknown_types {
@@ -241,6 +249,10 @@ pub fn pull(
         }
     } else {
         folders::select(&found.folders, only)?
+    };
+    let selected = match descend {
+        true => folders::with_descendants(&found.folders, &selected),
+        false => selected,
     };
     // An empty listing says nothing about the folders a diff asks for, so
     // it is refused whatever the purpose.
@@ -374,6 +386,7 @@ pub fn pull(
         },
         files,
         ids,
+        tree: folders::Tree::of(&found.folders),
     })
 }
 

@@ -24,15 +24,21 @@ scmuggler export --tenant prod --out ./snapshots/prod --folder Shared --folder "
 scmuggler diff ./snapshots/prod ./snapshots/lab
 scmuggler diff ./snapshots/prod tenant:prod                    # snapshot against the live tenant
 scmuggler diff tenant:prod tenant:lab                          # two live tenants
-scmuggler import --tenant lab --from ./snapshots/prod          # dry-run plan
-scmuggler import --tenant lab --from ./snapshots/prod --apply  # actually do it
+scmuggler import --tenant lab --from ./snapshots/prod          # print the plan, change nothing
+scmuggler import --tenant lab --from ./snapshots/prod --map-folder "Prod FW=Lab FW"
 ```
 
 ## Status
 
 Early development. `check`, `export`, and `diff` have been run read-only
-against a lab tenant, and import is a stub. Most security rules export without
-their content for a reason that is still unknown. See the roadmap in
+against a lab tenant. `import` prints the plan of creates, updates, moves, and
+deletes that would make the tenant match a snapshot; it sends only list
+requests, and `--apply` is not implemented yet. For a snapshot exported with
+`--folder`, it also reads the folders below the imported ones, so that a delete
+of an object a child folder still uses is refused. Most security rules export without
+their content for a reason that is still unknown. Such a rule can use an object
+without the plan seeing it, so a plan that deletes an object prints a `?` line
+for each folder whose rules came back without content. See the roadmap in
 `CLAUDE.md`.
 
 ## Setup

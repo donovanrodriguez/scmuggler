@@ -45,7 +45,7 @@ use std::path::Path;
 /// (`Collection::strip`). `folder`, `snippet`, `override_loc`, and
 /// `override_type` stay: they say where the object is defined and what it
 /// overrides, and `diff` keys objects by the first two.
-const STRIP_KEYS: &[&str] = &["id", "override_id"];
+pub const STRIP_KEYS: &[&str] = &["id", "override_id"];
 
 /// One exported folder: its name in the tenant and the directory that holds
 /// its collection files. The two differ when the name is not usable as a
@@ -411,9 +411,8 @@ impl IdMap {
         }
     }
 
-    /// The id to address `key` with in `collection`. Nothing in the CLI
-    /// asks yet (the import planner, item 12, will).
-    #[allow(dead_code)]
+    /// The id to address `key` with in `collection`. The import planner
+    /// asks for the target of an update, a delete, and a move.
     pub fn get(&self, collection: &str, key: &ObjectKey) -> IdLookup<'_> {
         let ids = self.ids.get(&(collection.to_string(), key.clone()));
         let mut ids = ids.into_iter().flatten();
