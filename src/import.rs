@@ -29,7 +29,7 @@ use crate::diff::{self, Item, Snapshot, Which};
 use crate::error::{bail, Context, Result};
 use crate::export::{self, Purpose};
 use crate::folders::Tree;
-use crate::json::Value;
+use crate::json::{self, Value};
 use crate::linediff;
 use crate::snapshot::{self, IdLookup, IdMap, Manifest, ObjectKey};
 use crate::text::printable;
@@ -188,6 +188,16 @@ fn body(c: &Collection, value: &Value) -> Value {
     body
 }
 
+/// For a rule collection, the rulebase it holds and the name of the
+/// collection that holds the other one.
+fn rulebases(c: &Collection) -> Option<(&'static str, &'static str)> {
+    match c.name {
+        "security-rules" => Some(("pre", "security-rules-post")),
+        "security-rules-post" => Some(("post", "security-rules")),
+        _ => None,
+    }
+}
+
 /// A rule the API listed without its content (see "Stub security rules" in
 /// CLAUDE.md). Writing one would send a rule with no action.
 fn is_stub(c: &Collection, value: &Value) -> bool {
@@ -313,6 +323,55 @@ fn longest_increasing(positions: &[usize]) -> BTreeSet<usize> {
     kept
 }
 
+/// A rule in a listing: its key, and for a rule without a name also the
+/// content a write would send, because every such rule of a folder has the
+/// same key.
+type RuleToken = (ObjectKey, Option<String>);
+
+fn rule_token(c: &Collection, key: &ObjectKey, value: &Value) -> RuleToken {
+    let content = match key.name {
+        Some(_) => None,
+        None => Some(json::to_string(&body(c, value))),
+    };
+    (key.clone(), content)
+}
+
+/// The listing as the planned moves are expected to leave it. `arranged`
+/// gives, per folder, its own named rules in the wanted order and whether
+/// each one stays. A rule that does not stay goes right below the rule
+/// above it in that order. The first one goes to the top, which is taken
+/// to be the place of the first rule of that folder in the listing, or,
+/// when the listing has none, right above the first rule of a folder
+/// `below` it (what `top` does in a folder with inherited rules is not
+/// verified). A created rule is not in `list` yet and is put in the same
+/// way.
+fn after_moves(
+    mut list: Vec<RuleToken>,
+    collection: &str,
+    arranged: &BTreeMap<Place, Vec<(ObjectKey, bool)>>,
+    below: &dyn Fn(&str, &str) -> bool,
+) -> Vec<RuleToken> {
+    for ((folder, _), order) in arranged.iter().filter(|((_, c), _)| *c == collection) {
+        let mut above: Option<RuleToken> = None;
+        for (key, stays) in order {
+            let token = (key.clone(), None);
+            if !stays {
+                list.retain(|t| *t != token);
+                let at = match &above {
+                    Some(above) => list.iter().position(|t| t == above).map(|i| i + 1),
+                    None => list
+                        .iter()
+                        .position(|t| t.0.folder == *folder)
+                        .or_else(|| list.iter().position(|t| below(&t.0.folder, folder))),
+                };
+                list.insert(at.unwrap_or(list.len()), token.clone());
+            }
+            above = Some(token);
+        }
+    }
+    list
+}
+
 /// The listing of one collection of a folder; empty when there is none.
 fn listed<'a>(
     state: &'a BTreeMap<Place, Listing>,
@@ -409,6 +468,7 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
     let mut problems: Vec<String> = Vec::new();
     let mut one_sided: BTreeSet<&str> = BTreeSet::new();
     let mut unordered: BTreeSet<Place> = BTreeSet::new();
+    let mut reordered: Vec<(&str, &'static str)> = Vec::new();
     for item in &report.items {
         match item {
             Item::NotCompared {
@@ -427,6 +487,9 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                     "{subject}: {}",
                     diff::why_not_compared(why, &shown)
                 ));
+            }
+            Item::OrderChanged { place, .. } => {
+                reordered.push((place.folder.as_str(), place.collection));
             }
             Item::FolderOnlyIn { folder, side } => {
                 one_sided.insert(folder);
@@ -454,6 +517,11 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
     let mut pending: Vec<Pending> = Vec::new();
     let mut noted: BTreeSet<String> = BTreeSet::new();
     let mut nameless: BTreeMap<Place, usize> = BTreeMap::new();
+    // Changes seen in the listing of the folder that defines the object, and
+    // changes seen only in the copy a folder below it lists.
+    let mut at_home: BTreeSet<(&'static str, ObjectKey)> = BTreeSet::new();
+    let mut away: Vec<(&'static str, &ObjectKey)> = Vec::new();
+    let mut other_rulebase: BTreeMap<Place, BTreeMap<ObjectKey, bool>> = BTreeMap::new();
     for item in &report.items {
         let (place, key, kind) = match item {
             Item::Added { place, key, .. } => (place, key, Kind::Create),
@@ -506,9 +574,21 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                     printable(&key.object.folder),
                     printable(&place.folder)
                 ));
+            } else {
+                let unsent_only = match item {
+                    Item::Modified { before, after, .. } => {
+                        let c = collection_named(place.collection).1;
+                        body(c, before) == body(c, after)
+                    }
+                    _ => false,
+                };
+                if !unsent_only {
+                    away.push((place.collection, &key.object));
+                }
             }
             continue;
         }
+        at_home.insert((place.collection, key.object.clone()));
         let (c_index, c) = collection_named(place.collection);
         let at = Target {
             collection: c.name,
@@ -553,6 +633,54 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                 if is_stub(c, value) {
                     note_once(stub_note("created"));
                     continue;
+                }
+                if let Some((own, other)) = rulebases(c) {
+                    let marked = value.get("position").and_then(Value::as_str);
+                    if marked.is_some_and(|p| p != own) {
+                        note_once(format!(
+                            "{label}: the snapshot holds this rule with `position: {}` in the \
+                             file of the {own} rulebase (an export from before roadmap item 9 \
+                             wrote a merged listing into both files), so it is not created",
+                            printable(marked.unwrap_or_default())
+                        ));
+                        continue;
+                    }
+                    // A rule is in one rulebase, so a copy without a
+                    // `position` says nothing when the snapshot holds the
+                    // rule in both files, whatever its manifest records.
+                    // A copy that is marked for its own file is created.
+                    let there = (place.folder.clone(), other);
+                    if !other_rulebase.contains_key(&there) {
+                        let keys = snap
+                            .listing(&place.folder, other)?
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|v| {
+                                let key = ObjectKey::of(v, &place.folder);
+                                (key, v.get("position").is_some())
+                            })
+                            .collect();
+                        other_rulebase.insert(there.clone(), keys);
+                    }
+                    let twin = other_rulebase[&there].get(&key.object).copied();
+                    if let (None, Some(twin_marked)) = (marked, twin) {
+                        note_once(match twin_marked {
+                            false => format!(
+                                "{label}: {} holds this rule in both rulebase files (an export \
+                                 from before the review fixes of roadmap item 9 wrote an \
+                                 unmarked rule of a merged listing into both), so its rulebase \
+                                 is not known; it is not created",
+                                snap.shown()
+                            ),
+                            true => format!(
+                                "{label}: {} holds this rule in both rulebase files, and only \
+                                 the copy in the {other} file has a `position`, so this copy is \
+                                 not created",
+                                snap.shown()
+                            ),
+                        });
+                        continue;
+                    }
                 }
                 let body = body(c, value);
                 if let Some(note) = unwritable(&body) {
@@ -616,6 +744,23 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             op,
             value: value.clone(),
         });
+    }
+    for (collection, key) in away {
+        if at_home.contains(&(collection, key.clone())) {
+            continue;
+        }
+        let text = format!(
+            "{collection}/{} (folder {}): the listing of a folder below {} differs between the \
+             tenant and {}, but the listing of {} itself does not; not planned",
+            printable(key.name.as_deref().unwrap_or_default()),
+            printable(&key.folder),
+            printable(&key.folder),
+            snap.shown(),
+            printable(&key.folder)
+        );
+        if noted.insert(text.clone()) {
+            notes.push(text);
+        }
     }
     for ((folder, collection), count) in &nameless {
         notes.push(format!(
@@ -866,6 +1011,9 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
 
     // Rule order. Only the rules a folder defines itself are moved there.
     let mut moves: Vec<Op> = Vec::new();
+    // The order the moves give a folder's own named rules, for each place
+    // whose moves were computed, and whether each rule stays where it is.
+    let mut arranged: BTreeMap<Place, Vec<(ObjectKey, bool)>> = BTreeMap::new();
     for folder in &live.manifest().folders {
         if !compared(&folder.name) {
             continue;
@@ -927,6 +1075,14 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                 .into_iter()
                 .map(|i| existing[i].0)
                 .collect();
+            arranged.insert(
+                place.clone(),
+                desired
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (k.clone(), stays.contains(&i)))
+                    .collect(),
+            );
             let name_of = |k: &ObjectKey| k.name.clone().unwrap_or_default();
             let mut same_id: Vec<String> = Vec::new();
             let mut id_of = |k: &ObjectKey| -> Option<Option<String>> {
@@ -1004,6 +1160,66 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                      among the moved rules is not restored",
                     printable(&folder.name),
                     c.name
+                ));
+            }
+        }
+    }
+
+    // A difference in rule order that the moves do not remove must not
+    // vanish: the last line of the plan would say that the tenant matches
+    // the snapshot, or a created rule would end on the wrong side of a rule
+    // that is never moved. The planned moves are applied to the tenant's
+    // listing, and the result is compared with the snapshot's listing over
+    // the rules both hold once the plan ran, the created ones included.
+    let reordered: BTreeSet<(&str, &'static str)> = reordered.into_iter().collect();
+    let below = |folder: &str, defining: &str| folder != defining && tree.sees(folder, defining);
+    for folder in live.manifest().folders.iter().map(|f| f.name.as_str()) {
+        for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+            let collection = c.name;
+            let changed = reordered.contains(&(folder, collection));
+            let place = (folder.to_string(), collection);
+            let recorded = live.manifest().keeps_order_of(collection)
+                && snap.manifest().keeps_order_of(collection)
+                && !unordered.contains(&place);
+            if !changed && !(recorded && compared(folder)) {
+                continue;
+            }
+            let tokens = |state: &BTreeMap<Place, Listing>| -> Vec<RuleToken> {
+                listed(state, folder, collection)
+                    .iter()
+                    .map(|(key, value)| rule_token(c, key, value))
+                    .collect()
+            };
+            let now = tokens(&before);
+            let kept = tokens(&after);
+            let wanted: Vec<RuleToken> = snap
+                .listing(folder, collection)?
+                .unwrap_or_default()
+                .iter()
+                .map(|value| rule_token(c, &ObjectKey::of(value, folder), value))
+                .collect();
+            let in_tenant: BTreeSet<&RuleToken> = now.iter().collect();
+            let kept: BTreeSet<&RuleToken> = kept.iter().collect();
+            let in_snapshot: BTreeSet<&RuleToken> = wanted.iter().collect();
+            let moved: Vec<RuleToken> = after_moves(now.clone(), collection, &arranged, &below)
+                .into_iter()
+                .filter(|t| kept.contains(t))
+                .collect();
+            // A place the plan leaves as it is was compared by `diff`.
+            let touched = kept.iter().any(|t| !in_tenant.contains(t))
+                || !moved.iter().eq(now.iter().filter(|t| kept.contains(t)));
+            if !changed && !touched {
+                continue;
+            }
+            let left = moved.iter().filter(|t| in_snapshot.contains(t));
+            let right = wanted.iter().filter(|t| kept.contains(t));
+            if !left.eq(right) {
+                notes.push(format!(
+                    "{}/{collection}: the order of the rules differs in a way the planned moves \
+                     do not change (a rule is moved only in the folder that defines it, and a \
+                     rule without a name, a snippet rule, or a rule of a folder the plan does \
+                     not cover is never moved); that order is left as it is",
+                    printable(folder)
                 ));
             }
         }
@@ -5381,6 +5597,8 @@ mod tests {
             [
                 "Shared/security-rules: holds a rule without a name, which cannot be moved, so \
                  its place among the moved rules is not restored"
+                    .to_string(),
+                order_note("Shared/security-rules")
             ]
         );
     }
@@ -6143,5 +6361,735 @@ mod tests {
         )
         .unwrap_err();
         assert_escaped(&format!("{e:#}"), &["read tenant lab~: "]);
+    }
+
+    /// The copy in the listing of `Shared` differs and the listing of `All`
+    /// does not, so no operation in `All` covers the difference.
+    #[test]
+    fn a_difference_only_in_the_inherited_copy_of_an_object_is_noted() {
+        let folders = ["All", "Shared"];
+        let same = address(1, "web", "All", "10.0.0.1/32");
+        let live = live(
+            &folders,
+            vec![
+                ("All", "addresses", vec![same.clone()]),
+                ("Shared", "addresses", vec![same.clone()]),
+            ],
+        );
+        let snap = snap(
+            &folders,
+            vec![
+                ("All", "addresses", vec![same]),
+                (
+                    "Shared",
+                    "addresses",
+                    vec![
+                        address(1, "web", "All", "10.0.0.9/32"),
+                        address(2, "extra", "All", "10.0.0.2/32"),
+                    ],
+                ),
+            ],
+        );
+        let plan = planned(&live, &snap);
+        assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+        assert_eq!(
+            plan.notes,
+            [
+                "addresses/extra (folder All): the listing of a folder below All differs \
+                 between the tenant and snap, but the listing of All itself does not; not \
+                 planned",
+                "addresses/web (folder All): the listing of a folder below All differs \
+                 between the tenant and snap, but the listing of All itself does not; not \
+                 planned",
+            ]
+        );
+        assert!(render(&plan)
+            .ends_with("nothing to do in what was planned; 2 marked `?` not planned\n"));
+    }
+
+    fn rules_in(folder: &str, names: &[&str]) -> Vec<Value> {
+        names
+            .iter()
+            .map(|n| rule(u32::from(n.as_bytes()[0]), n, folder))
+            .collect()
+    }
+
+    #[test]
+    fn an_order_change_that_no_move_covers_is_noted() {
+        let folders = ["All", "Shared"];
+        let live = live(
+            &folders,
+            vec![
+                ("All", "security-rules", rules_in("All", &["a", "b"])),
+                ("Shared", "security-rules", rules_in("All", &["a", "b"])),
+            ],
+        );
+        let snap = snap(
+            &folders,
+            vec![
+                ("All", "security-rules", rules_in("All", &["a", "b"])),
+                ("Shared", "security-rules", rules_in("All", &["b", "a"])),
+            ],
+        );
+        let plan = planned(&live, &snap);
+        assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+        assert_eq!(plan.notes, [order_note("Shared/security-rules")]);
+    }
+
+    #[test]
+    fn an_order_change_inherited_from_a_moved_rulebase_gets_no_note() {
+        let folders = ["All", "Shared"];
+        let both = |names: &[&str]| -> Files {
+            vec![
+                ("All", "security-rules", rules_in("All", names)),
+                ("Shared", "security-rules", rules_in("All", names)),
+            ]
+        };
+        let live = live(&folders, both(&["a", "b"]));
+        let plan = planned(&live, &snap(&folders, both(&["b", "a"])));
+        assert_eq!(brief(&plan).len(), 1, "{:?}", plan.ops);
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+    }
+
+    /// Before item 9 a merged listing was written to both rulebase files
+    /// with each rule's `position` kept.
+    #[test]
+    fn a_rule_marked_for_the_other_rulebase_is_not_created() {
+        let live = live(&["Mobile"], vec![]);
+        let mut marked = rule(1, "local", "Mobile");
+        marked
+            .as_object_mut()
+            .unwrap()
+            .insert("position".to_string(), Value::from("pre"));
+        let snap = raw_side(
+            "snap",
+            manifest("tsg-src", &["Mobile"]),
+            vec![
+                ("Mobile", "security-rules", vec![marked.clone()]),
+                ("Mobile", "security-rules-post", vec![marked]),
+            ],
+        );
+        let plan = planned(&live, &snap);
+        assert_eq!(brief(&plan)[0], "create Mobile/security-rules/local");
+        assert!(
+            !brief(&plan)
+                .iter()
+                .any(|l| l.contains("security-rules-post")),
+            "{:?}",
+            brief(&plan)
+        );
+        assert_eq!(
+            plan.notes,
+            [
+                "Mobile/security-rules-post/local: the snapshot holds this rule with `position: \
+                 pre` in the file of the post rulebase (an export from before roadmap item 9 \
+                 wrote a merged listing into both files), so it is not created"
+            ]
+        );
+    }
+
+    /// A rule without `position` in such a snapshot is in both files, and
+    /// nothing in the snapshot says which rulebase holds it.
+    #[test]
+    fn a_rule_in_both_rulebase_files_of_a_snapshot_without_recorded_order_is_not_created() {
+        let live = live(
+            &["Mobile"],
+            vec![("Mobile", "security-rules", vec![rule(1, "local", "Mobile")])],
+        );
+        let mut old = manifest("tsg-src", &["Mobile"]);
+        old.ordered_collections.clear();
+        let (snap, _) = side_with(
+            "snap",
+            old.clone(),
+            vec![
+                ("Mobile", "security-rules", vec![rule(1, "local", "Mobile")]),
+                (
+                    "Mobile",
+                    "security-rules-post",
+                    vec![rule(1, "local", "Mobile"), rule(2, "real", "Mobile")],
+                ),
+            ],
+        );
+        let plan = planned(&live, &snap);
+        assert_eq!(brief(&plan), ["create Mobile/security-rules-post/real"]);
+        assert_eq!(plan.notes.len(), 2, "{:?}", plan.notes);
+        assert_eq!(
+            plan.notes[0],
+            "Mobile/security-rules-post/local: snap holds this rule in both rulebase files (an \
+             export from before the review fixes of roadmap item 9 wrote an unmarked rule of a \
+             merged listing into both), so its rulebase is not known; it is not created"
+        );
+
+        let empty = self::live(&["Mobile"], vec![]);
+        let plan = planned(&empty, &snap);
+        assert_eq!(brief(&plan), ["create Mobile/security-rules-post/real"]);
+    }
+
+    /// A hand-made or mixed snapshot: the copy without a `position` gives
+    /// way to the copy that is marked for its own file, so one rule name
+    /// gets one create.
+    #[test]
+    fn an_unmarked_rule_is_not_created_next_to_its_marked_copy_in_the_other_file() {
+        let live = live(&["Mobile"], vec![]);
+        let mut marked = rule(1, "x", "Mobile");
+        marked
+            .as_object_mut()
+            .unwrap()
+            .insert("position".to_string(), Value::from("post"));
+        let snap = raw_side(
+            "snap",
+            manifest("tsg-src", &["Mobile"]),
+            vec![
+                ("Mobile", "security-rules", vec![rule(1, "x", "Mobile")]),
+                ("Mobile", "security-rules-post", vec![marked]),
+            ],
+        );
+        let plan = planned(&live, &snap);
+        assert_eq!(
+            brief(&plan),
+            [
+                "create Mobile/security-rules-post/x",
+                "move Mobile/security-rules-post/x top"
+            ]
+        );
+        assert_eq!(
+            plan.notes,
+            [
+                "Mobile/security-rules/x: snap holds this rule in both rulebase files, and only \
+                 the copy in the security-rules-post file has a `position`, so this copy is not \
+                 created"
+            ]
+        );
+    }
+
+    /// The first version of item 9 recorded rule order and still wrote the
+    /// unmarked rule of a merged listing into both files.
+    #[test]
+    fn a_rule_in_both_rulebase_files_is_not_created_when_order_is_recorded() {
+        let live = live(
+            &["Mobile"],
+            vec![("Mobile", "security-rules", vec![rule(1, "local", "Mobile")])],
+        );
+        let snap = snap(
+            &["Mobile"],
+            vec![
+                ("Mobile", "security-rules", vec![rule(1, "local", "Mobile")]),
+                (
+                    "Mobile",
+                    "security-rules-post",
+                    vec![rule(1, "local", "Mobile")],
+                ),
+            ],
+        );
+        assert!(snap.manifest().keeps_order_of("security-rules-post"));
+        let plan = planned(&live, &snap);
+        assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+        assert_eq!(
+            plan.notes,
+            [
+                "Mobile/security-rules-post/local: snap holds this rule in both rulebase files (an export from before the review fixes of roadmap item 9 wrote an unmarked rule of a merged listing into both), so its rulebase is not known; it is not created"
+            ]
+        );
+    }
+
+    fn order_note(place: &str) -> String {
+        format!(
+            "{place}: the order of the rules differs in a way the planned moves do not change \
+             (a rule is moved only in the folder that defines it, and a rule without a name, \
+             a snippet rule, or a rule of a folder the plan does not cover is never moved); \
+             that order is left as it is"
+        )
+    }
+
+    /// The move in `All` puts `a` and `b` right. The rule without a name in
+    /// `Shared` cannot be moved, so its place differs after the plan too.
+    #[test]
+    fn a_move_in_an_ancestor_does_not_hide_an_order_change_it_does_not_fix() {
+        let folders = ["All", "Shared"];
+        let nameless = json!({"folder": "Shared", "action": "deny", "source": ["any"]});
+        let listing = |inherited: &[&str], own: Vec<Value>| -> Vec<Value> {
+            rules_in("All", inherited).into_iter().chain(own).collect()
+        };
+        let s1 = rule(7, "s1", "Shared");
+        let tenant = live(
+            &folders,
+            vec![
+                ("All", "security-rules", rules_in("All", &["a", "b"])),
+                (
+                    "Shared",
+                    "security-rules",
+                    listing(&["a", "b"], vec![s1.clone(), nameless.clone()]),
+                ),
+            ],
+        );
+        let moved = snap(
+            &folders,
+            vec![
+                ("All", "security-rules", rules_in("All", &["b", "a"])),
+                (
+                    "Shared",
+                    "security-rules",
+                    listing(&["b", "a"], vec![nameless.clone(), s1.clone()]),
+                ),
+            ],
+        );
+        let plan = planned(&tenant, &moved);
+        assert_eq!(brief(&plan), ["move All/security-rules/a after b"]);
+        assert_eq!(plan.notes, [order_note("Shared/security-rules")]);
+
+        let only_all = snap(
+            &folders,
+            vec![
+                ("All", "security-rules", rules_in("All", &["b", "a"])),
+                (
+                    "Shared",
+                    "security-rules",
+                    listing(&["b", "a"], vec![s1, nameless]),
+                ),
+            ],
+        );
+        let plan = planned(&tenant, &only_all);
+        assert_eq!(brief(&plan), ["move All/security-rules/a after b"]);
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+    }
+
+    fn snippet_rule(n: u32, name: &str, folder: &str) -> Value {
+        let mut value = rule(n, name, folder);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("snippet".to_string(), Value::from("snip"));
+        }
+        value
+    }
+
+    fn one_rulebase(rules: Vec<Value>) -> Files {
+        vec![("All", "security-rules", rules)]
+    }
+
+    /// A created rule goes right below the named rule above it, or to the
+    /// top. A snippet rule that the snapshot has between the two is never
+    /// moved, so the new rule ends on the wrong side of it.
+    #[test]
+    fn a_created_rule_on_the_wrong_side_of_a_snippet_rule_is_noted() {
+        let (a, b) = (rule(1, "a", "All"), rule(2, "b", "All"));
+        let (d, p) = (rule(4, "d", "All"), snippet_rule(9, "p", "All"));
+
+        let tenant = live(&["All"], one_rulebase(vec![a.clone(), p.clone()]));
+        let wanted = snap(
+            &["All"],
+            one_rulebase(vec![a.clone(), p.clone(), d.clone()]),
+        );
+        let plan = planned(&tenant, &wanted);
+        assert_eq!(
+            brief(&plan),
+            [
+                "create All/security-rules/d",
+                "move All/security-rules/d after a"
+            ]
+        );
+        assert_eq!(plan.notes, [order_note("All/security-rules")]);
+
+        let tenant = live(&["All"], one_rulebase(vec![p.clone(), a.clone()]));
+        let wanted = snap(
+            &["All"],
+            one_rulebase(vec![p.clone(), d.clone(), a.clone()]),
+        );
+        let plan = planned(&tenant, &wanted);
+        assert_eq!(
+            brief(&plan),
+            [
+                "create All/security-rules/d",
+                "move All/security-rules/d top"
+            ]
+        );
+        assert_eq!(plan.notes, [order_note("All/security-rules")]);
+
+        let tenant = live(
+            &["All"],
+            one_rulebase(vec![a.clone(), p.clone(), b.clone()]),
+        );
+        let wanted = snap(&["All"], one_rulebase(vec![a, p, d, b]));
+        let plan = planned(&tenant, &wanted);
+        assert_eq!(
+            brief(&plan),
+            [
+                "create All/security-rules/d",
+                "move All/security-rules/d after a"
+            ]
+        );
+        assert_eq!(plan.notes, [order_note("All/security-rules")]);
+    }
+
+    /// The move puts the new rule where the snapshot has it, so the plan
+    /// carries no note, also in the listing of the folder below.
+    #[test]
+    fn a_created_rule_that_lands_in_its_place_gets_no_order_note() {
+        let (a, b) = (rule(1, "a", "All"), rule(2, "b", "All"));
+        let (d, p) = (rule(4, "d", "All"), snippet_rule(9, "p", "All"));
+        let own = rule(7, "own", "Shared");
+        let both = |all: Vec<Value>| -> Files {
+            let below = all.iter().cloned().chain([own.clone()]).collect();
+            vec![
+                ("All", "security-rules", all),
+                ("Shared", "security-rules", below),
+            ]
+        };
+        let folders = ["All", "Shared"];
+        let tenant = live(&folders, both(vec![a.clone(), p.clone(), b.clone()]));
+        let wanted = snap(&folders, both(vec![a, d, p, b]));
+        let plan = planned(&tenant, &wanted);
+        assert_eq!(
+            brief(&plan),
+            [
+                "create All/security-rules/d",
+                "move All/security-rules/d after a"
+            ]
+        );
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+    }
+
+    /// The first rule of a folder that has none yet is taken to land above
+    /// the rules of the folders below it, as the listings put ancestors
+    /// first.
+    #[test]
+    fn the_first_rule_of_a_folder_is_expected_above_the_rules_of_its_children() {
+        let folders = ["All", "Shared"];
+        let own = rule(7, "own", "Shared");
+        let tenant = live(
+            &folders,
+            vec![
+                ("All", "security-rules", Vec::new()),
+                ("Shared", "security-rules", vec![own.clone()]),
+            ],
+        );
+        let d = rule(4, "d", "All");
+        let wanted = snap(
+            &folders,
+            vec![
+                ("All", "security-rules", vec![d.clone()]),
+                ("Shared", "security-rules", vec![d, own]),
+            ],
+        );
+        let plan = planned(&tenant, &wanted);
+        assert_eq!(
+            brief(&plan),
+            [
+                "create All/security-rules/d",
+                "move All/security-rules/d top"
+            ]
+        );
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+    }
+
+    /// `Mid` is not in the snapshot, so its rules are never moved, and a
+    /// created rule in `All` does not change their order in `Leaf`.
+    #[test]
+    fn a_created_rule_above_does_not_hide_an_order_change_in_a_folder_between() {
+        let leaf = |order: &[&str]| -> Vec<Value> {
+            rules_in("All", &["a"])
+                .into_iter()
+                .chain(rules_in("Mid", order))
+                .collect()
+        };
+        let tenant = live(
+            &["All", "Mid", "Leaf"],
+            vec![
+                ("All", "security-rules", rules_in("All", &["a"])),
+                ("Mid", "security-rules", leaf(&["m", "p"])),
+                ("Leaf", "security-rules", leaf(&["m", "p"])),
+            ],
+        );
+        let with_new = |all: &[&str]| -> Snapshot {
+            let inherited = rules_in("All", all);
+            snap(
+                &["All", "Leaf"],
+                vec![
+                    ("All", "security-rules", inherited.clone()),
+                    (
+                        "Leaf",
+                        "security-rules",
+                        inherited
+                            .into_iter()
+                            .chain(rules_in("Mid", &["p", "m"]))
+                            .collect(),
+                    ),
+                ],
+            )
+        };
+
+        let plan = planned(&tenant, &with_new(&["a"]));
+        assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+        assert!(
+            plan.notes.contains(&order_note("Leaf/security-rules")),
+            "{:?}",
+            plan.notes
+        );
+
+        let plan = planned(&tenant, &with_new(&["a", "n"]));
+        assert_eq!(
+            brief(&plan),
+            [
+                "create All/security-rules/n",
+                "move All/security-rules/n after a"
+            ]
+        );
+        assert!(
+            plan.notes.contains(&order_note("Leaf/security-rules")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    /// A hand-edited listing that puts a folder's own rules above the
+    /// inherited ones cannot be reached with moves.
+    #[test]
+    fn a_change_in_the_order_of_whole_blocks_is_noted() {
+        let folders = ["All", "Shared"];
+        let (a, s) = (rule(1, "a", "All"), rule(2, "s", "Shared"));
+        let tenant = live(
+            &folders,
+            vec![
+                ("All", "security-rules", vec![a.clone()]),
+                ("Shared", "security-rules", vec![a.clone(), s.clone()]),
+            ],
+        );
+        let edited = snap(
+            &folders,
+            vec![
+                ("All", "security-rules", vec![a.clone()]),
+                ("Shared", "security-rules", vec![s, a]),
+            ],
+        );
+        let plan = planned(&tenant, &edited);
+        assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+        assert_eq!(plan.notes, [order_note("Shared/security-rules")]);
+    }
+
+    /// `r` crossed a rule that is never moved. The named rules are already
+    /// in the wanted order, so no move is planned and only the note says
+    /// that the listings differ.
+    #[test]
+    fn a_rule_that_crossed_an_unmovable_rule_is_noted() {
+        let named = |n: &str| rule(u32::from(n.as_bytes()[0]), n, "Shared");
+        let mut from_snippet = rule(9, "from-snippet", "Shared");
+        from_snippet
+            .as_object_mut()
+            .unwrap()
+            .insert("snippet".to_string(), Value::from("office"));
+        let nameless = json!({"folder": "Shared", "action": "deny", "source": ["any"]});
+        for fixed in [from_snippet, nameless] {
+            let tenant = live(
+                &["Shared"],
+                vec![(
+                    "Shared",
+                    "security-rules",
+                    vec![named("p"), fixed.clone(), named("r"), named("q")],
+                )],
+            );
+            let wanted = snap(
+                &["Shared"],
+                vec![(
+                    "Shared",
+                    "security-rules",
+                    vec![named("p"), named("r"), fixed.clone(), named("q")],
+                )],
+            );
+            let plan = planned(&tenant, &wanted);
+            assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+            assert_eq!(plan.notes, [order_note("Shared/security-rules")]);
+            assert!(
+                !render(&plan).contains("the tenant matches the snapshot"),
+                "{}",
+                render(&plan)
+            );
+        }
+    }
+
+    /// Every rule without a name has the same object key, so the two are
+    /// told apart by their content.
+    #[test]
+    fn two_different_nameless_rules_that_swapped_places_are_noted() {
+        let first = json!({"folder": "Shared", "action": "deny", "source": ["any"]});
+        let second = json!({"folder": "Shared", "action": "allow", "source": ["any"]});
+        let n1 = rule(1, "n1", "Shared");
+        let tenant = live(
+            &["Shared"],
+            vec![(
+                "Shared",
+                "security-rules",
+                vec![first.clone(), n1.clone(), second.clone()],
+            )],
+        );
+        let wanted = snap(
+            &["Shared"],
+            vec![("Shared", "security-rules", vec![second, n1, first])],
+        );
+        let plan = planned(&tenant, &wanted);
+        assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+        assert_eq!(plan.notes, [order_note("Shared/security-rules")]);
+    }
+
+    /// The delete of `c` is the only operation, and the rule without a name
+    /// stays below `d` where the snapshot has it above.
+    #[test]
+    fn a_nameless_rule_on_the_wrong_side_of_a_kept_rule_is_noted_beside_a_delete() {
+        let nameless = json!({"folder": "All", "action": "deny", "source": ["any"]});
+        let named = |n: &str| rule(u32::from(n.as_bytes()[0]), n, "All");
+        let tenant = live(
+            &["All"],
+            vec![(
+                "All",
+                "security-rules",
+                vec![
+                    named("b"),
+                    named("c"),
+                    named("d"),
+                    nameless.clone(),
+                    named("a"),
+                ],
+            )],
+        );
+        let wanted = snap(
+            &["All"],
+            vec![(
+                "All",
+                "security-rules",
+                vec![named("b"), nameless, named("d"), named("a")],
+            )],
+        );
+        let plan = planned(&tenant, &wanted);
+        assert_eq!(brief(&plan), ["delete All/security-rules/c"]);
+        assert_eq!(plan.notes, [order_note("All/security-rules")]);
+    }
+
+    /// The move puts `a` right below `b`, which leaves the snippet rule
+    /// above both and not between them.
+    #[test]
+    fn a_snippet_rule_between_moved_rules_is_noted() {
+        let mut fixed = rule(9, "sn", "All");
+        fixed
+            .as_object_mut()
+            .unwrap()
+            .insert("snippet".to_string(), Value::from("x"));
+        let (a, b) = (rule(1, "a", "All"), rule(2, "b", "All"));
+        let tenant = live(
+            &["All"],
+            vec![(
+                "All",
+                "security-rules",
+                vec![a.clone(), fixed.clone(), b.clone()],
+            )],
+        );
+        let wanted = snap(
+            &["All"],
+            vec![(
+                "All",
+                "security-rules",
+                vec![b.clone(), fixed.clone(), a.clone()],
+            )],
+        );
+        let plan = planned(&tenant, &wanted);
+        assert_eq!(brief(&plan), ["move All/security-rules/a after b"]);
+        assert_eq!(plan.notes, [order_note("All/security-rules")]);
+
+        let reachable = snap(&["All"], vec![("All", "security-rules", vec![fixed, b, a])]);
+        let plan = planned(&tenant, &reachable);
+        assert_eq!(brief(&plan), ["move All/security-rules/a after b"]);
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+    }
+
+    /// The tenant strips `position`, and a snapshot from before item 10
+    /// holds it on the inherited copies of a merged listing.
+    #[test]
+    fn an_inherited_copy_that_differs_only_in_unsent_fields_gets_no_note() {
+        let folders = ["All", "Mobile"];
+        let a = json!({"name": "a", "folder": "All", "action": "allow", "source": ["any"]});
+        let tenant = live(
+            &folders,
+            vec![
+                ("All", "security-rules", vec![a.clone()]),
+                ("Mobile", "security-rules", vec![a.clone()]),
+            ],
+        );
+        let mut marked = a.clone();
+        marked
+            .as_object_mut()
+            .unwrap()
+            .insert("position".to_string(), Value::from("pre"));
+        let old = raw_side(
+            "snap",
+            manifest("tsg-src", &folders),
+            vec![
+                ("All", "security-rules", vec![a.clone()]),
+                ("Mobile", "security-rules", vec![marked]),
+            ],
+        );
+        let plan = planned(&tenant, &old);
+        assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+
+        let mut changed = a.clone();
+        changed
+            .as_object_mut()
+            .unwrap()
+            .insert("action".to_string(), Value::from("deny"));
+        let differs = raw_side(
+            "snap",
+            manifest("tsg-src", &folders),
+            vec![
+                ("All", "security-rules", vec![a]),
+                ("Mobile", "security-rules", vec![changed]),
+            ],
+        );
+        let plan = planned(&tenant, &differs);
+        assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+        assert!(plan.notes[0].contains("the listing of a folder below All differs"));
+    }
+
+    /// With named rules only, the moves reach every order, so the note
+    /// would be wrong.
+    #[test]
+    fn named_rules_in_any_order_never_get_the_order_note() {
+        let mut seed: u64 = 1;
+        let mut next = |below: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        let folders = ["All", "Shared"];
+        for round in 0..300 {
+            let side = |next: &mut dyn FnMut(usize) -> usize| -> Files {
+                let mut pick = |folder: &str, names: &[&str]| -> Vec<Value> {
+                    let mut names: Vec<&str> =
+                        names.iter().copied().filter(|_| next(4) != 0).collect();
+                    for i in (1..names.len()).rev() {
+                        names.swap(i, next(i + 1));
+                    }
+                    rules_in(folder, &names)
+                };
+                let all = pick("All", &["a", "b", "c", "d"]);
+                let own = pick("Shared", &["p", "q", "r", "s"]);
+                vec![
+                    ("All", "security-rules", all.clone()),
+                    (
+                        "Shared",
+                        "security-rules",
+                        all.into_iter().chain(own).collect(),
+                    ),
+                ]
+            };
+            let tenant = live(&folders, side(&mut next));
+            let wanted = snap(&folders, side(&mut next));
+            let plan = planned(&tenant, &wanted);
+            assert!(
+                !plan
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("the order of the rules")),
+                "round {round}: {:?} {:?}",
+                brief(&plan),
+                plan.notes
+            );
+        }
     }
 }

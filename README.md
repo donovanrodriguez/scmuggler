@@ -200,6 +200,9 @@ Exporting into a directory that already holds a snapshot follows these rules:
   including any file you added inside those folder directories.
 - Other entries at the top of the directory, such as `.git`, `.gitignore`, or
   your own notes, are kept.
+- An empty `--out` directory is treated the same way: a file that appears in
+  it while the export runs is kept, and the export stops if that file has a
+  name the snapshot writes.
 - An export of every folder removes the directory of a folder the tenant no
   longer lists and prints a warning that names it.
 - An export with `--folder` does not narrow a snapshot. If the directory holds
@@ -211,6 +214,22 @@ Exporting into a directory that already holds a snapshot follows these rules:
   snapshot.
 - If `--out` is a symbolic link to a snapshot directory, the directory it
   points at is updated and the link stays.
+- The directory keeps its permissions, so a snapshot directory that only you
+  can read stays that way. While a re-export runs, the staging directory is
+  readable by its owner only.
+- The new snapshot is staged in a directory next to `--out`
+  (`<out>.partial-<pid>`), so the directory that holds `--out` must be
+  writable. If it is not, or if an entry with the staging name is in the way
+  and cannot be removed, the export stops before it asks for a token.
+- Missing parent directories of a new `--out` are created before the tenant
+  is read and removed again when the export fails.
+- An existing snapshot directory that its owner cannot write to (mode 555,
+  for example) is refused before the tenant is read, because the entries it
+  keeps could not be moved into the new snapshot.
+- No signal is handled. An export that is interrupted or killed leaves
+  `<out>.partial-<pid>` behind with tenant config in it, and a later run
+  does not remove it, so delete it by hand. The `.gitignore` of this
+  repository covers `*.partial-*/` and `*.old-*/`.
 
 ### diff
 
@@ -324,6 +343,13 @@ after the objects it refers to. The moves that put each rulebase in the
 snapshot's order follow, and the deletes come last, each after the deletes of
 the objects that refer to it. When the tenant already matches, the plan is the
 line `nothing to do: the tenant matches the snapshot`.
+
+A line that starts with `?` names something the plan leaves out and says why.
+A difference that only shows in the copy of an object that a lower folder
+inherits, a rule order that the planned moves do not change, and a rule that
+a snapshot from an older scmuggler version holds in both rulebase files each
+get such a line,
+and the last line then counts them.
 
 `--map-folder FROM=TO` (repeatable) imports a folder of the snapshot into a
 tenant folder with another name. Without it, folders are matched by name.

@@ -21,17 +21,112 @@ pub fn run(cfg: &Config, tenant_name: &str, out: &str, only: &[String]) -> Resul
     Ok(())
 }
 
-/// Checks `out` before `connect` runs, so a directory that cannot be replaced
-/// is reported without a token request.
+/// Checks `out` and creates the staging directory before `connect` runs,
+/// so a directory that cannot be replaced or written next to is reported
+/// without a token request.
 fn run_with(
     out: &Path,
     tsg_id: &str,
     only: &[String],
     connect: impl FnOnce() -> Result<ScmClient>,
 ) -> Result<()> {
-    ensure_replaceable(&resolve_out(out)?, tsg_id)?;
+    let out = &resolve_out(out)?;
+    let previous = ensure_replaceable(out, tsg_id)?;
+    let staging = Staging::create(out)?;
     let mut client = connect()?;
-    export(&mut client, tsg_id, out, only).map(|_ids| ())
+    export_into(&mut client, tsg_id, out, only, previous, staging).map(|_ids| ())
+}
+
+/// The directory a snapshot is written into before it takes the place of
+/// `--out`. Dropping it removes the directory and every parent directory of
+/// `--out` that `create` had to make, unless `keep` was set after the swap,
+/// so a failed export leaves nothing behind.
+struct Staging {
+    path: PathBuf,
+    made: bool,
+    /// Parent directories that did not exist before, deepest first.
+    parents: Vec<PathBuf>,
+    keep: bool,
+}
+
+impl Staging {
+    /// Creates `<out>.partial-<pid>` next to `out`. An entry already at that
+    /// path is removed first (a link is removed, never followed), and when
+    /// it cannot be removed the export ends: `create_dir` fails on anything
+    /// that is still there, so no file is written through a link another
+    /// user put in a shared directory. When `out` exists the directory is
+    /// created for the owner only, because `out` may be private; it gets the
+    /// permissions of `out` in `replace_dir`.
+    fn create(out: &Path) -> Result<Staging> {
+        let path = sibling(out, "partial")?;
+        let unwritable = "the directory that holds --out must be writable";
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "remove the stale staging entry {}; {unwritable}",
+                        path.display()
+                    )
+                })
+            }
+        }
+        let mut staging = Staging {
+            path,
+            made: false,
+            parents: Vec::new(),
+            keep: false,
+        };
+        let failed = || {
+            format!(
+                "create the staging directory {}; {unwritable}",
+                staging.path.display()
+            )
+        };
+        let missing: Vec<PathBuf> = staging
+            .path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
+            .map(Path::to_path_buf)
+            .collect();
+        if let Some(parent) = missing.first() {
+            let made = std::fs::create_dir_all(parent);
+            staging.parents = missing.clone();
+            made.with_context(failed)?;
+        }
+        make_staging_dir(&staging.path, out.exists()).with_context(failed)?;
+        staging.made = true;
+        Ok(staging)
+    }
+}
+
+/// Makes the one directory `path`, for the owner only when `private`. It
+/// fails when anything is at `path` already, a link included.
+fn make_staging_dir(path: &Path, private: bool) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    builder.create(path)
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if self.made {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+        for dir in &self.parents {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
 }
 
 /// The directory the snapshot is written to. An existing `out` is resolved
@@ -56,44 +151,61 @@ fn resolve_out(out: &Path) -> Result<PathBuf> {
 
 /// Discovers the tenant's folders, writes every collection in `EXPORT_PATHS`
 /// for each of them (or for the ones named in `only`), then the manifest,
-/// into a staging directory next to `out`. `out` is replaced only
-/// after everything was written, so a failed export leaves the previous
-/// snapshot untouched and a successful one leaves no stale snapshot files
-/// behind. Entries in `out` that the previous snapshot did not own (a `.git`
+/// into a staging directory next to `out`, which is created before the
+/// first request. `out` is replaced only after everything was written, so a
+/// failed export leaves the previous snapshot untouched (and removes the
+/// staging directory and any parent of `out` it had to create), and a
+/// successful one leaves no stale snapshot files behind. Entries in `out` that the previous snapshot did not own (a `.git`
 /// directory, notes) are moved into the new snapshot.
 ///
 /// Returns the ids of the exported objects. The snapshot files hold none,
 /// so this is the only place an importer can get the id of an object in the
 /// tenant it just read.
+///
+/// The command goes through `run_with`, which does the same with the
+/// connection made after the staging directory exists; tests call this
+/// with a client they built.
+#[cfg(test)]
 pub fn export(client: &mut ScmClient, tsg_id: &str, out: &Path, only: &[String]) -> Result<IdMap> {
     let out = &resolve_out(out)?;
     let previous = ensure_replaceable(out, tsg_id)?;
-    let staging = sibling(out, "partial")?;
-    let _ = std::fs::remove_dir_all(&staging);
-    let written =
-        write_snapshot(client, tsg_id, &staging, only, previous.as_ref()).and_then(|ids| {
-            let keep = match &previous {
-                Some(manifest) => entries_to_keep(out, manifest, &staging)?,
-                None => Vec::new(),
-            };
-            Ok((ids, keep))
-        });
-    match written {
-        Ok((ids, keep)) => replace_dir(&staging, out, &keep).map(|()| ids),
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            Err(e)
-        }
-    }
+    let staging = Staging::create(out)?;
+    export_into(client, tsg_id, out, only, previous, staging)
+}
+
+fn export_into(
+    client: &mut ScmClient,
+    tsg_id: &str,
+    out: &Path,
+    only: &[String],
+    previous: Option<Manifest>,
+    mut staging: Staging,
+) -> Result<IdMap> {
+    let ids = write_snapshot(client, tsg_id, &staging.path, only, previous.as_ref())?;
+    // The directory is read again here, right before the swap, also when
+    // the first check found no snapshot in it: an entry that appeared while
+    // the tenant was read is kept like any other the snapshot does not own.
+    let keep = match out.exists() {
+        true => entries_to_keep(out, previous.as_ref(), &staging.path)?,
+        false => Vec::new(),
+    };
+    replace_dir(&staging.path, out, &keep)?;
+    staging.keep = true;
+    Ok(ids)
 }
 
 /// Names directly under `out` that the snapshot described by `previous` does
 /// not own: everything except the manifest files and the folder directories
 /// the manifest lists. A listed name counts as owned only when the entry is a
-/// real directory, so a file or symbolic link with that name is kept. Fails if the new snapshot in `staging` has an entry
-/// with one of those names, because replacing it would delete something the
-/// old snapshot never wrote.
-fn entries_to_keep(out: &Path, previous: &Manifest, staging: &Path) -> Result<Vec<OsString>> {
+/// real directory, so a file or symbolic link with that name is kept. Without
+/// a previous snapshot nothing is owned. Fails if the new snapshot in
+/// `staging` has an entry with one of those names, because replacing it would
+/// delete something the old snapshot never wrote.
+fn entries_to_keep(
+    out: &Path,
+    previous: Option<&Manifest>,
+    staging: &Path,
+) -> Result<Vec<OsString>> {
     let mut keep = Vec::new();
     for entry in std::fs::read_dir(out).with_context(|| format!("read {}", out.display()))? {
         let entry = entry.with_context(|| format!("read {}", out.display()))?;
@@ -102,16 +214,22 @@ fn entries_to_keep(out: &Path, previous: &Manifest, staging: &Path) -> Result<Ve
             .file_type()
             .with_context(|| format!("read {}", out.display()))?
             .is_dir();
-        let owned = name == snapshot::MANIFEST
-            || name == snapshot::OLD_MANIFEST
-            || (is_dir && previous.folders.iter().any(|f| name == f.dir.as_str()));
+        let owned = previous.is_some_and(|previous| {
+            name == snapshot::MANIFEST
+                || name == snapshot::OLD_MANIFEST
+                || (is_dir && previous.folders.iter().any(|f| name == f.dir.as_str()))
+        });
         if owned {
             continue;
         }
         if staging.join(&name).symlink_metadata().is_ok() {
+            let why = match previous {
+                Some(_) => "is not listed in its manifest",
+                None => "was not there when the export started",
+            };
             bail!(
-                "{} holds `{}`, which is not listed in its manifest, and this export would \
-                 replace it; move it away or export to another directory",
+                "{} holds `{}`, which {why}, and this export would replace it; move it away \
+                 or export to another directory",
                 out.display(),
                 text::printable(&name.to_string_lossy())
             );
@@ -464,6 +582,14 @@ fn ensure_replaceable(out: &Path, tsg_id: &str) -> Result<Option<Manifest>> {
     if empty {
         return Ok(None);
     }
+    if !owner_can_write(out) {
+        bail!(
+            "{} is not writable by its owner, so the entries it keeps could not be moved into \
+             the new snapshot; the previous snapshot is unchanged (make the directory writable, \
+             or export to another one)",
+            out.display()
+        );
+    }
     let manifest = if out.join(snapshot::MANIFEST).is_file() {
         snapshot::read_manifest(out)
     } else if out.join(snapshot::OLD_MANIFEST).is_file() {
@@ -494,6 +620,20 @@ fn ensure_replaceable(out: &Path, tsg_id: &str) -> Result<Option<Manifest>> {
     Ok(Some(manifest))
 }
 
+/// False when the directory's mode has no write bit for its owner. The swap
+/// gives the new directory the mode of the old one, and then nothing could
+/// be moved into it or removed from the old one.
+#[cfg(unix)]
+fn owner_can_write(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(dir).map_or(true, |m| m.permissions().mode() & 0o200 != 0)
+}
+
+#[cfg(not(unix))]
+fn owner_can_write(_dir: &Path) -> bool {
+    true
+}
+
 fn sibling(out: &Path, tag: &str) -> Result<PathBuf> {
     let name = out
         .file_name()
@@ -507,6 +647,9 @@ fn sibling(out: &Path, tag: &str) -> Result<PathBuf> {
 
 /// Swaps `staging` into the place of `out`, then moves the entries named in
 /// `keep` from the old directory into the new one and deletes the old one.
+/// The new directory gets the permissions of the old one before the swap, so
+/// a snapshot directory that only its owner can read stays that way. When
+/// the old directory cannot be moved aside, the staging directory is removed.
 /// If a move fails, the old directory is left next to `out` and the error
 /// names it, so nothing in `keep` is lost.
 fn replace_dir(staging: &Path, out: &Path, keep: &[OsString]) -> Result<()> {
@@ -516,8 +659,27 @@ fn replace_dir(staging: &Path, out: &Path, keep: &[OsString]) -> Result<()> {
     }
     let backup = sibling(out, "old")?;
     let _ = std::fs::remove_dir_all(&backup);
-    std::fs::rename(out, &backup)
-        .with_context(|| format!("move {} to {}", out.display(), backup.display()))?;
+    let prepared = std::fs::metadata(out)
+        .and_then(|old| std::fs::set_permissions(staging, old.permissions()))
+        .with_context(|| {
+            format!(
+                "give the new snapshot the permissions of {}; the previous snapshot is unchanged",
+                out.display()
+            )
+        })
+        .and_then(|()| {
+            std::fs::rename(out, &backup).with_context(|| {
+                format!(
+                    "move {} to {}; the previous snapshot is unchanged",
+                    out.display(),
+                    backup.display()
+                )
+            })
+        });
+    if let Err(e) = prepared {
+        let _ = std::fs::remove_dir_all(staging);
+        return Err(e);
+    }
     if let Err(e) = std::fs::rename(staging, out) {
         let _ = std::fs::rename(&backup, out);
         let _ = std::fs::remove_dir_all(staging);
@@ -1435,6 +1597,371 @@ mod tests {
             "mine"
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The staging directory is created before the first request, so a
+    /// parent directory that cannot be written to ends the export at once.
+    #[cfg(unix)]
+    #[test]
+    fn an_out_whose_parent_is_read_only_fails_before_any_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("read-only-parent");
+        let out = base.join("snap");
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
+        let mode = |m: u32| {
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(0o555);
+        if std::fs::write(base.join("probe"), "").is_ok() {
+            // Running as root: the mode does not stop a write.
+            mode(0o755);
+            return;
+        }
+        let (mut client, t) = client_for(
+            &folder_listing(&[("Shared", "")]),
+            full_answers(&["Shared"]),
+        );
+
+        let err = export(&mut client, "0", &out, &[]).unwrap_err();
+        mode(0o755);
+
+        assert!(format!("{err:#}").contains("must be writable"), "{err:#}");
+        assert_eq!(t.requests().len(), 0);
+        assert_eq!(names(&out, "addresses"), [json!("old")]);
+        assert_eq!(top_level(&base), ["snap"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_parent_is_reported_before_any_connection_is_made() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("read-only-parent-run");
+        let out = base.join("snap");
+        std::fs::create_dir_all(&*base).unwrap();
+        let mode = |m: u32| {
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(0o555);
+        if std::fs::write(base.join("probe"), "").is_ok() {
+            mode(0o755);
+            return;
+        }
+        let mut connected = false;
+
+        let err = run_with(&out, "0", &[], || {
+            connected = true;
+            Ok(client_with("new", None))
+        })
+        .unwrap_err();
+        mode(0o755);
+
+        assert!(!connected, "{err:#}");
+        assert!(format!("{err:#}").contains("must be writable"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_staging_directory_is_private_before_the_tenant_is_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("staging-mode");
+        let out = base.join("snap");
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let staging = sibling(&out.canonicalize().unwrap(), "partial").unwrap();
+        let mut seen = None;
+
+        run_with(&out, "0", &[], || {
+            seen = std::fs::metadata(&staging)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o7777);
+            Ok(client_with("new", None))
+        })
+        .unwrap();
+
+        assert_eq!(seen, Some(0o700), "mode of the staging directory");
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "{mode:o}");
+        assert_eq!(names(&out, "addresses"), [json!("new")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_snapshot_directory_gets_the_default_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("new-out-mode");
+        std::fs::create_dir_all(&*base).unwrap();
+        std::fs::create_dir(base.join("plain")).unwrap();
+        let expected = std::fs::metadata(base.join("plain"))
+            .unwrap()
+            .permissions()
+            .mode();
+
+        export(&mut client_with("new", None), "0", &base.join("snap"), &[]).unwrap();
+
+        let mode = std::fs::metadata(base.join("snap"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode, expected, "{mode:o}");
+    }
+
+    #[test]
+    fn a_failed_export_to_a_new_nested_out_leaves_no_directory() {
+        let base = scratch("nested-out-fails");
+        std::fs::create_dir_all(&*base).unwrap();
+        let out = base.join("a/b/snap");
+
+        assert!(export(&mut client_with("x", Some(2)), "0", &out, &[]).is_err());
+        assert_eq!(top_level(&base), [] as [&str; 0]);
+
+        let mut connected = false;
+        let err = run_with(&out, "0", &[], || {
+            connected = true;
+            crate::error::bail!("no connection")
+        })
+        .unwrap_err();
+        assert!(connected, "{err:#}");
+        assert_eq!(top_level(&base), [] as [&str; 0]);
+
+        export(&mut client_with("x", None), "0", &out, &[]).unwrap();
+        assert_eq!(top_level(&base.join("a/b")), ["snap"]);
+    }
+
+    /// Another user of a shared directory can put a link where the staging
+    /// directory goes. When it cannot be removed, nothing may be written
+    /// through it.
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_path_that_cannot_be_cleared_ends_the_export() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("staging-link");
+        let shared = base.join("shared");
+        let theirs = base.join("theirs");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&theirs).unwrap();
+        let out = shared.join("snap");
+        let staging = sibling(&out, "partial").unwrap();
+        std::os::unix::fs::symlink(&theirs, &staging).unwrap();
+        let mode = |m: u32| {
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(0o555);
+        if std::fs::write(shared.join("probe"), "").is_ok() {
+            mode(0o755);
+            return;
+        }
+        let (mut client, t) = client_for(
+            &folder_listing(&[("Shared", "")]),
+            full_answers(&["Shared"]),
+        );
+
+        let result = export(&mut client, "0", &out, &[]);
+        mode(0o755);
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("remove the stale staging entry"), "{error}");
+        assert_eq!(t.requests().len(), 0);
+        assert_eq!(top_level(&theirs), [] as [&str; 0]);
+        assert!(staging.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    /// The creation step alone refuses a path that already holds something,
+    /// so it never writes into a directory or through a link it did not make.
+    #[test]
+    fn the_staging_directory_is_never_made_over_an_existing_entry() {
+        let base = scratch("staging-exists");
+        let theirs = base.join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        assert!(make_staging_dir(&theirs, false).is_err());
+        assert!(make_staging_dir(&theirs, true).is_err());
+        #[cfg(unix)]
+        {
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&theirs, &link).unwrap();
+            assert!(make_staging_dir(&link, true).is_err());
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        }
+        assert_eq!(top_level(&theirs), [] as [&str; 0]);
+        make_staging_dir(&base.join("fresh"), true).unwrap();
+        assert!(base.join("fresh").is_dir());
+    }
+
+    /// The first check sees an empty directory and finds no snapshot to
+    /// read a keep list from. What appears in it while the tenant is read
+    /// is not the export's to delete.
+    #[test]
+    fn a_file_added_to_an_empty_out_during_the_export_is_kept() {
+        let base = scratch("empty-out-race");
+        let out = base.join("snap");
+        std::fs::create_dir_all(&out).unwrap();
+
+        run_with(&out, "0", &[], || {
+            std::fs::write(out.join("notes.txt"), "mine").unwrap();
+            std::fs::create_dir(out.join(".git")).unwrap();
+            std::fs::write(out.join(".git/HEAD"), "ref").unwrap();
+            Ok(client_with("new", None))
+        })
+        .unwrap();
+
+        assert_eq!(names(&out, "addresses"), [json!("new")]);
+        assert_eq!(
+            std::fs::read_to_string(out.join("notes.txt")).unwrap(),
+            "mine"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join(".git/HEAD")).unwrap(),
+            "ref"
+        );
+    }
+
+    /// An entry that appears under a name the new snapshot writes is not
+    /// replaced: the export fails and the directory stays as it is.
+    #[test]
+    fn an_entry_added_to_an_empty_out_under_a_snapshot_name_ends_the_export() {
+        let base = scratch("empty-out-clash");
+        let out = base.join("snap");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let result = run_with(&out, "0", &[], || {
+            std::fs::write(out.join("manifest.yaml"), "theirs").unwrap();
+            Ok(client_with("new", None))
+        });
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("`manifest.yaml`"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(out.join("manifest.yaml")).unwrap(),
+            "theirs"
+        );
+        assert_eq!(top_level(&base), ["snap"]);
+    }
+
+    /// A stale staging directory of an earlier run with the same pid is
+    /// replaced, and a link in its place is removed, never followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_staging_entry_is_removed_and_never_written_through() {
+        let base = scratch("staging-stale");
+        let theirs = base.join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let out = base.join("snap");
+        std::os::unix::fs::symlink(&theirs, sibling(&out, "partial").unwrap()).unwrap();
+
+        export(&mut client_with("new", None), "0", &out, &[]).unwrap();
+
+        assert_eq!(top_level(&theirs), [] as [&str; 0]);
+        assert!(out.symlink_metadata().unwrap().file_type().is_dir());
+        assert_eq!(top_level(&base), ["snap", "theirs"]);
+    }
+
+    /// A list response wraps an item in an object and an array, and a
+    /// collection file wraps it in a sequence only, so the deepest item the
+    /// response parser accepts is within the limit of the snapshot reader.
+    #[test]
+    fn the_deepest_item_a_response_can_hold_is_read_back_from_the_snapshot() {
+        let body = |depth: usize| {
+            format!(
+                r#"{{"data":[{{"name":"x","deep":{}{}}}],"total":1}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        let deepest = crate::json::MAX_DEPTH - 3;
+        assert!(crate::json::parse(&body(deepest)).is_ok());
+        assert!(crate::json::parse(&body(deepest + 1)).is_err());
+        let mut answers = full_answers(&["Shared"]);
+        answers[0] = (200, body(deepest));
+        let (mut client, _) = client_for(&folder_listing(&[("Shared", "")]), answers);
+        let out = scratch("deep-item");
+
+        export(&mut client, "0", &out, &[]).unwrap();
+
+        let items = snapshot::read_collection(&out.join("Shared"), "addresses").unwrap();
+        assert_eq!(items[0]["name"], json!("x"));
+        let mut value = &items[0]["deep"];
+        let mut depth = 0;
+        while let Value::Array(inner) = value {
+            depth += 1;
+            match inner.first() {
+                Some(next) => value = next,
+                None => break,
+            }
+        }
+        assert_eq!(depth, deepest);
+    }
+
+    /// A file where the old directory would be parked makes the first
+    /// rename of the swap fail.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_swap_removes_the_staging_directory_and_keeps_the_snapshot() {
+        let base = scratch("failed-swap");
+        let out = base.join("snap");
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
+        let parked = sibling(&out, "old").unwrap();
+        std::fs::write(&parked, "in the way").unwrap();
+
+        let err = export(&mut client_with("new", None), "0", &out, &[]).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("the previous snapshot is unchanged"),
+            "{err:#}"
+        );
+        assert_eq!(names(&out, "addresses"), [json!("old")]);
+        assert_eq!(
+            top_level(&base),
+            [
+                "snap".to_string(),
+                parked.file_name().unwrap().to_string_lossy().into_owned()
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reexport_keeps_the_permissions_of_the_snapshot_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("keeps-mode");
+        let out = base.join("snap");
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::write(out.join("notes.txt"), "mine").unwrap();
+
+        export(&mut client_with("new", None), "0", &out, &[]).unwrap();
+
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o750, "{mode:o}");
+        assert_eq!(names(&out, "addresses"), [json!("new")]);
+        assert_eq!(
+            std::fs::read_to_string(out.join("notes.txt")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reexport_into_a_read_only_snapshot_directory_is_refused_before_the_swap() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("read-only-out");
+        let out = base.join("snap");
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
+        std::fs::write(out.join("notes.txt"), "mine").unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let mut client = client_with("new", None);
+        let result = export(&mut client, "0", &out, &[]);
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("is not writable by its owner"), "{err}");
+        assert!(err.contains("the previous snapshot is unchanged"), "{err}");
+        assert_eq!(names(&out, "addresses"), [json!("old")]);
+        assert!(out.join("notes.txt").is_file());
+        let left: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["snap"]);
     }
 
     #[test]

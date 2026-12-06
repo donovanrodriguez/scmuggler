@@ -4,6 +4,9 @@
 snapshots/
 snapshot/
 *.snapshot/
+# What an interrupted or failed export leaves next to --out
+*.partial-*/
+*.old-*/
 
 # Real tenant config and secrets; see config.example.toml
 config.toml

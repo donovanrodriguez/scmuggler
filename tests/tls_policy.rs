@@ -293,6 +293,26 @@ fn read_manifest(manifest: &str) -> Manifest {
 /// dependency fails this test until it is added here and there.
 const ALLOWED: [&str; 2] = ["clap", "reqwest"];
 
+/// The keys of a dependency entry that take the crate from somewhere other
+/// than crates.io: a local path, a git repository, another registry, or a
+/// workspace table this check does not follow. The entry is cut at every
+/// comma and line, so a comma inside a string can give a false alarm, which
+/// fails the check instead of passing it.
+fn source_keys(spec: &str) -> Vec<&'static str> {
+    const SOURCES: [&str; 5] = ["path", "git", "registry", "registry-index", "workspace"];
+    let mut found = Vec::new();
+    for part in spec.split([',', '\n']) {
+        let Some((key, _)) = part.split_once('=') else {
+            continue;
+        };
+        let key = key.trim_matches(|c: char| c.is_whitespace() || "{\"'".contains(c));
+        if let Some(source) = SOURCES.iter().find(|s| **s == key) {
+            found.push(*source);
+        }
+    }
+    found
+}
+
 fn manifest_problems(manifest: &str) -> Vec<String> {
     let Manifest {
         deps,
@@ -305,6 +325,14 @@ fn manifest_problems(manifest: &str) -> Vec<String> {
             problems.push(format!(
                 "{name} is a direct dependency that the policy does not list"
             ));
+        }
+        if spec.contains('\\') {
+            problems.push(format!(
+                "the entry of {name} holds a backslash, which the check cannot read"
+            ));
+        }
+        for key in source_keys(spec) {
+            problems.push(format!("{name} does not come from crates.io ({key})"));
         }
         let spec: String = spec.split_whitespace().collect();
         let spec = spec.replace('\'', "\"");
@@ -533,6 +561,46 @@ fn the_manifest_check_catches_a_second_stack_or_another_tls_backend() {
             format!("{good}web = {{ version = '1#', package = \"ureq\" }}\n"),
             "web is ureq under another name",
         ),
+        (
+            good.replace("version = \"0.13\"", "path = \"../reqwest\""),
+            "reqwest does not come from crates.io (path)",
+        ),
+        (
+            good.replace(
+                "version = \"0.13\"",
+                "git = 'https://example.invalid/reqwest', rev = \"abc\"",
+            ),
+            "reqwest does not come from crates.io (git)",
+        ),
+        (
+            good.replace("version = \"0.13\"", "version = \"0.13\", registry = \"mine\""),
+            "reqwest does not come from crates.io (registry)",
+        ),
+        (
+            good.replace(
+                "version = \"0.13\"",
+                "version = \"0.13\", registry-index = \"https://example.invalid/index\"",
+            ),
+            "reqwest does not come from crates.io (registry-index)",
+        ),
+        (
+            good.replace("clap = \"4\"", "clap = { path = \"vendor/clap\" }"),
+            "clap does not come from crates.io (path)",
+        ),
+        (
+            good.replace("clap = \"4\"", "clap.git = \"https://example.invalid/clap\""),
+            "clap does not come from crates.io (git)",
+        ),
+        (
+            good.replace("clap = \"4\"", "clap = { workspace = true }"),
+            "clap does not come from crates.io (workspace)",
+        ),
+        (
+            "[dependencies]\nclap = \"4\"\n\n[dependencies.reqwest]\npath = \"x\"\n\
+             default-features = false\nfeatures = [\"blocking\", \"rustls\"]\n"
+                .to_string(),
+            "reqwest does not come from crates.io (path)",
+        ),
     ];
     for (manifest, word) in cases {
         let problems = manifest_problems(&manifest);
@@ -611,4 +679,96 @@ fn the_client_builder_and_send_keep_their_limits() {
             );
         }
     }
+}
+
+#[test]
+fn a_dependency_entry_with_an_escape_fails_the_manifest_check() {
+    let inline = "[dependencies]\nclap = \"4\"\nreqwest = { version = \"0.13\", \
+                  default-features = false, features = [\"blocking\", \"rustls\"], \
+                  \"g\\u0069t\" = \"https://example.invalid/r\" }\n";
+    let table = "[dependencies]\nclap = \"4\"\n[dependencies.reqwest]\nversion = \"0.13\"\n\
+                 default-features = false\nfeatures = [\"blocking\", \"rustls\"]\n\
+                 \"p\\u0061th\" = \"../r\"\n";
+    let renamed = "[dependencies]\nreqwest = { version = \"0.13\", default-features = false, \
+                   features = [\"blocking\", \"rustls\"] }\n\
+                   clap = { version = \"4\", \"p\\u0061ckage\" = \"other\" }\n";
+    for manifest in [inline, table, renamed] {
+        let problems = manifest_problems(manifest);
+        assert!(
+            problems.iter().any(|p| p.contains("backslash")),
+            "{manifest}: {problems:?}"
+        );
+    }
+}
+
+/// Cargo can also take a crate from another source through a config file
+/// or record one in the lockfile, without a change to `Cargo.toml`.
+#[test]
+fn no_cargo_config_or_lockfile_entry_replaces_a_crate_source() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in [".cargo/config.toml", ".cargo/config"] {
+        assert!(
+            root.join(name).symlink_metadata().is_err(),
+            "{name} exists; a Cargo config file can patch or replace crate sources"
+        );
+    }
+    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    assert_eq!(lock_problems(&lock), Vec::<String>::new());
+}
+
+/// Every `source` line of a lockfile that is not the crates.io index, and
+/// every package without a `source` line other than scmuggler itself. Cargo
+/// writes no `source` for a package it took from a local path, which a
+/// `[patch]` or `paths` override in a config file outside the repo can cause.
+fn lock_problems(lock: &str) -> Vec<String> {
+    const CRATES_IO: &str = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
+    let mut problems: Vec<String> = lock
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("source") && *line != CRATES_IO)
+        .map(|line| format!("the lockfile has a package from another source: {line}"))
+        .collect();
+    for block in lock.split("[[package]]").skip(1) {
+        let lines: Vec<&str> = block.lines().map(str::trim).collect();
+        let name = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("name = "))
+            .unwrap_or("(no name)");
+        let sourced = lines.iter().any(|line| line.starts_with("source"));
+        if !sourced && name != "\"scmuggler\"" {
+            problems.push(format!(
+                "the lockfile has a package without a source (a local path): {name}"
+            ));
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_lockfile_check_catches_a_git_or_other_registry_source() {
+    let good = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n\
+                source = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    assert_eq!(lock_problems(good), Vec::<String>::new());
+    for source in [
+        "git+https://example.invalid/r#abc",
+        "registry+https://example.invalid/index",
+        "sparse+https://example.invalid/index/",
+    ] {
+        let bad = format!("{good}\n[[package]]\nname = \"b\"\nsource = \"{source}\"\n");
+        assert_eq!(lock_problems(&bad).len(), 1, "{source}");
+    }
+}
+
+#[test]
+fn the_lockfile_check_catches_a_package_without_a_source() {
+    let good = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n\
+                source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n\
+                [[package]]\nname = \"scmuggler\"\nversion = \"0.1.0\"\n\
+                dependencies = [\n \"a\",\n]\n";
+    assert_eq!(lock_problems(good), Vec::<String>::new());
+    let bad = format!("{good}\n[[package]]\nname = \"reqwest\"\nversion = \"0.13.5\"\n");
+    assert_eq!(
+        lock_problems(&bad),
+        ["the lockfile has a package without a source (a local path): \"reqwest\""]
+    );
 }
