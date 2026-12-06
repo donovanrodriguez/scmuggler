@@ -15,55 +15,520 @@ _#######`   ###.
           '"
 ```
 
-Smuggles Palo Alto Strata Cloud Manager (SCM) configs across tenant borders.
+scmuggler smuggles Palo Alto Strata Cloud Manager (SCM) configs across tenant
+borders. It exports a tenant's config to a directory of YAML files, compares two
+snapshots or live tenants, and imports a snapshot into another tenant.
 
 ```
 scmuggler folders --tenant prod                                # list the folders
 scmuggler export --tenant prod --out ./snapshots/prod          # every folder
-scmuggler export --tenant prod --out ./snapshots/prod --folder Shared --folder "Mobile Users"
-scmuggler diff ./snapshots/prod ./snapshots/lab
+scmuggler diff ./snapshots/prod ./snapshots/lab                # two snapshots
 scmuggler diff ./snapshots/prod tenant:prod                    # snapshot against the live tenant
-scmuggler diff tenant:prod tenant:lab                          # two live tenants
 scmuggler import --tenant lab --from ./snapshots/prod          # print the plan, change nothing
-scmuggler import --tenant lab --from ./snapshots/prod --map-folder "Prod FW=Lab FW"
 scmuggler import --tenant lab --from ./snapshots/prod --apply  # print the plan, ask, then write
 ```
 
 ## Status
 
-Early development. `check`, `export`, and `diff` have been run read-only
-against a lab tenant. `import` prints the plan of creates, updates, moves, and
-deletes that would make the tenant match a snapshot; it sends only list
-requests. `import --apply` prints the same plan, asks for a `y` (or takes
-`--yes`; the question is asked only when stdin, stdout, and stderr are all a
-terminal), sends the operations one at a time, stops at the first one that
-fails, and reports what was applied and what was not sent. It prints a
-`sending` line before each request, so the output of a run that is interrupted
-ends with the operation whose outcome is unknown. The tenant is read once,
-before the plan is printed: a change someone else makes while the question
-waits is not seen, and an update overwrites it. A `y` typed before the
-question appears is taken as the answer. It has been tested against a fake API only and has never written to
-a real tenant, so try it first on a throwaway object in a test folder. It never
-pushes config; review and push the changes in SCM. For a snapshot exported with
-`--folder`, it also reads the folders below the imported ones, so that a delete
-of an object a child folder still uses is refused. Most security rules export without
-their content for a reason that is still unknown. Such a rule can use an object
-without the plan seeing it, so a plan that deletes an object prints a `?` line
-for each folder whose rules came back without content. See the roadmap in
-`CLAUDE.md`.
+scmuggler is at version 0.1.0 and in early development. Every roadmap item
+except one investigation (stub security rules, below) is done. The table says how far each command has
+been tested.
+
+| Command | Tested against a real tenant | Notes |
+|---|---|---|
+| `tenants`, `check`, `probe`, `folders` | Yes, read-only, one lab tenant | |
+| `export` | Yes, read-only | Two exports in a row give byte-identical files |
+| `diff` | Yes, read-only | Snapshot against tenant and tenant against itself |
+| `import` (dry run) | Yes, read-only | Sends list requests only |
+| `import --apply` | No | Tested against a fake API only. It has never written to a real tenant |
+
+Two parts of the tool are not proven:
+
+- `import --apply` builds its write requests from the published OpenAPI
+  specs. No write request has been sent to a real tenant, so the first real
+  run can find differences. Try it on a throwaway object in a test folder
+  first.
+- Some security rules come back from the API with only `folder`, `id`,
+  `name`, and `policy_type`, without `action` or match fields. On the lab
+  tenant these are 8 of the 13 pre rules listed for `Shared` and about a
+  quarter of the rule copies in a full export (46 of 187). The cause is
+  unknown.
+  `export` prints a warning with the count, `import` never creates or updates
+  such a rule, and a snapshot cannot round-trip them. Do not trust an export
+  for security rules until this is resolved.
+
+Everything was verified on one lab tenant on Linux. macOS and Windows were not
+tried.
+
+## Install
+
+scmuggler is built from source with Cargo. You need a Rust toolchain and a C
+compiler, because the TLS library's cryptography (aws-lc-rs) is compiled from
+C. It was built and tested with Rust 1.100 on Linux; the oldest Rust version
+that works was not determined.
+
+```
+cargo build --release          # the binary is target/release/scmuggler
+cargo install --path .         # or install it, by default into ~/.cargo/bin
+```
 
 ## Setup
 
-1. Create a service account per tenant in SCM (Identity & Access > Service Accounts).
-2. Copy `config.example.toml` to `~/.config/scmuggler/config.toml`
-   (`$XDG_CONFIG_HOME/scmuggler/config.toml` if that variable is set) and fill
-   in each tenant's TSG ID and client ID. The file is read with a small TOML
-   parser: `[tenants.<name>]` tables with quoted string values and comments.
-   Arrays, inline tables, floats, and dates are errors anywhere in the file,
-   even under a key scmuggler does not use.
-3. Export the secrets named by `client_secret_env` into your environment.
-   Secrets never live in the config file or this repo.
-4. Check the credentials: `scmuggler check --tenant prod`
+1. Create a service account for each tenant and assign it a role, as
+   described at <https://pan.dev/scm/docs/service-accounts/>. Record the
+   client secret when it is shown, because it cannot be read again. Which
+   role is the smallest one that works was not determined.
+2. Copy `config.example.toml` to `~/.config/scmuggler/config.toml`, or to
+   `$XDG_CONFIG_HOME/scmuggler/config.toml` when that variable holds an
+   absolute path. Fill in each tenant's TSG ID and client ID:
+
+   ```toml
+   [tenants.prod]
+   tsg_id = "1234567890"
+   client_id = "svc-scmuggler@1234567890.iam.panserviceaccount.com"
+   client_secret_env = "SCMUGGLER_PROD_SECRET"
+   ```
+
+   The same location is used on every operating system. To use another file,
+   pass `-c <FILE>` or `--config <FILE>` to any command.
+3. Put each client secret into the environment variable that
+   `client_secret_env` names. Secrets never go into the config file or this
+   repository.
+4. Check the credentials with `scmuggler check --tenant prod`.
+
+The config file is read with a small TOML parser. It accepts
+`[tenants.<name>]` tables, quoted string values, and comments. Arrays, inline
+tables, multi-line strings, floats, and dates are errors anywhere in the file,
+also under a key scmuggler does not use. An error names the file, the line,
+and the column, and never quotes the file.
+
+## Commands
+
+`scmuggler --help` lists the commands, a command's own help (`scmuggler export
+--help`, for example) shows its flags, and `scmuggler --version` prints the
+version. Every command
+except `tenants` and a `diff` of two directories contacts the tenant, and only
+`import --apply` changes anything there.
+
+### tenants
+
+Lists the tenant names in the config file. It makes no network request.
+
+```
+$ scmuggler tenants
+lab
+prod
+$ scmuggler --config ./other.toml tenants
+```
+
+### check
+
+Requests an OAuth2 token for a tenant and prints how long it is valid.
+
+```
+$ scmuggler check --tenant prod
+tenant prod (tsg 1234567890): token ok, valid for 899s
+```
+
+### probe
+
+Sends one small read request to the folders endpoint and to each collection
+endpoint. For each one it prints the request, the top-level shape of the
+response with its `limit`, `offset`, and `total` numbers, and the field names
+with their types. A failed endpoint prints an error line with the HTTP status
+instead. It does not print config values. The exceptions are those paging
+numbers, the names of config folders, and the server's text on an error line,
+so read the output before you share it. It exits with 1 when any endpoint failed.
+
+```
+scmuggler probe --tenant prod                    # collections of the folder Shared
+scmuggler probe --tenant prod --folder "Mobile Users"
+```
+
+### folders
+
+Prints the tenant's config folders as a tree, in the order `export` uses.
+These are the names that `--folder` takes.
+
+```
+$ scmuggler folders --tenant prod
+All
+  Shared (listed as Prisma Access)
+    Mobile Users Container
+      Mobile Users
+    Remote Networks
+  ngfw-shared
+```
+
+The folder that the tenant's folder listing calls `Prisma Access` is `Shared`
+in the config API, and scmuggler exports it as `Shared`. `--folder` accepts
+either name for it. Devices in the listing are left out.
+
+### export
+
+Writes a snapshot of the tenant into a directory. Without `--out` the
+directory is `./snapshot`.
+
+```
+scmuggler export --tenant prod --out ./snapshots/prod
+scmuggler export --tenant prod --out ./snapshots/prod-shared --folder Shared --folder "Mobile Users"
+```
+
+Without `--folder`, every container and cloud folder is exported, parents
+before children. With `--folder` (repeatable), only the named folders are
+exported. The name must match exactly, including letter case, and child
+folders are not included.
+
+Seven collections are exported per folder: `addresses`, `address-groups`,
+`services`, `service-groups`, `tags`, `security-rules` (the pre rulebase), and
+`security-rules-post`.
+
+A folder's listing includes the objects it inherits from its parent folders,
+so a full export repeats those objects in the files of every folder below
+them.
+
+The API refuses config requests for some folders the tenant lists. On the lab
+tenant, `Colo Connect` refuses every collection and `Service Connections`
+refuses security rules. `export` prints a warning with the server's answer,
+leaves those files out, and records them in the manifest. A folder you name
+with `--folder` that has nothing to export is an error. Any other failure
+stops the export and leaves the previous snapshot as it was.
+
+Exporting into a directory that already holds a snapshot follows these rules:
+
+- The manifest and the folder directories listed in it are replaced,
+  including any file you added inside those folder directories.
+- Other entries at the top of the directory, such as `.git`, `.gitignore`, or
+  your own notes, are kept.
+- An export of every folder removes the directory of a folder the tenant no
+  longer lists and prints a warning that names it.
+- An export with `--folder` does not narrow a snapshot. If the directory holds
+  folders you did not name, the export stops before it requests any
+  collection and names them. Export to another directory, or name every
+  folder the snapshot should keep.
+- A directory that holds a snapshot of another tenant (a different `tsg_id`
+  in its manifest) is not replaced, and neither is a directory that is not a
+  snapshot.
+- If `--out` is a symbolic link to a snapshot directory, the directory it
+  points at is updated and the link stays.
+
+### diff
+
+Compares two sides. Each side is a snapshot directory or `tenant:<name>`, a
+tenant from the config file.
+
+```
+scmuggler diff ./snapshots/prod ./snapshots/lab
+scmuggler diff ./snapshots/prod tenant:prod
+scmuggler diff tenant:prod tenant:lab --folder Shared --folder All
+```
+
+```
+$ scmuggler diff ./snapshots/a ./snapshots/b
+--- ./snapshots/a (tsg 1111111111)
++++ ./snapshots/b (tsg 2222222222)
+A Shared/addresses/app-01
+M Shared/addresses/web-01
+  @@ -1,2 +1,2 @@
+  -ip_netmask: 10.0.0.1/32
+  +ip_netmask: 10.0.0.10/32
+   name: web-01
+D Shared/addresses/db-01
+```
+
+`A` is an object only the second side has, `D` one only the first side has,
+and `M` one that differs, followed by a unified diff of its YAML. When the
+sides are the same, the last line is `no differences`.
+
+A tenant side is read from the API with the same requests and the same
+canonical form as an export. It is held in memory and no file is written.
+Without `--folder` it reads every folder of the tenant. The one exception is a
+snapshot on the other side that was exported with `--folder`: then only the
+folders that snapshot holds are read, and a note on stderr says so. The config
+file is read only when a side names a tenant, so two snapshot directories can
+be compared on a machine that has no config. A directory whose name starts
+with `tenant:` can be given as `./tenant:x`.
+
+`--folder` (repeatable) limits the comparison to the named folders, with the
+names as the snapshot manifests or the tenant record them.
+
+`diff` never compares data that one side does not have. Each such case gives
+one line that starts with `?` and names the side without the data, and its
+objects are not shown as added or deleted:
+
+- a collection the API refused for a folder (`unavailable` in the manifest)
+- a folder the API refused entirely (`skipped_folders`)
+- a folder that an export with `--folder` left out
+- a folder missing from a snapshot written before folder discovery, which
+  holds only `Shared`
+- a collection file missing from a snapshot whose manifest has no
+  `collections` list (an older version wrote it)
+- rule order, when a snapshot was written before rule order was kept
+
+When only `?` lines were printed, the last line says that there are no
+differences in what was compared and gives the count of `?` lines. A folder
+that only one of two full exports lists is a real difference: `diff` prints
+`folder <name> is only in <side>` and then its objects.
+
+For the two security rule collections `diff` also compares order. A rule that
+moved is reported as `O <folder>/<collection>: order changed`, followed by a
+unified diff of the rule names from top to bottom. A rule that was only added
+or deleted is not an order change, but its line shows where it sits:
+
+```
+A Shared/security-rules/new [position 1 of 3, at the top]
+D Shared/security-rules/old [was position 3 of 3, after deny]
+```
+
+An object without a `name` is matched by its whole content. A changed one is
+therefore shown as a delete and an add, each followed by the object's content,
+and `diff` prints a warning on stderr with the count of such objects.
+
+`diff` fails, and prints nothing on stdout, when a file cannot be read or
+parsed, when a folder in a manifest has no directory, or when a collection the
+manifest lists has no file. A damaged snapshot is never shown as a list of
+deletes.
+
+### import
+
+Makes a tenant match a snapshot. Without `--apply` it is a dry run: it reads
+the tenant with list requests, prints the plan, and changes nothing.
+
+```
+scmuggler import --tenant lab --from ./snapshots/prod
+scmuggler import --tenant lab --from ./snapshots/prod --map-folder "Prod FW=Lab FW"
+scmuggler import --tenant lab --from ./snapshots/prod --apply
+scmuggler import --tenant lab --from ./snapshots/prod --apply --yes
+```
+
+```
+$ scmuggler import --tenant lab --from ./snapshots/prod
+import ./snapshots/prod (tsg 1111111111) into tenant:lab (tsg 2222222222)
+update Shared/addresses/db
+  @@ -1,3 +1,3 @@
+   folder: Shared
+  -ip_netmask: 10.0.0.2/32
+  +ip_netmask: 10.0.0.9/32
+   name: db
+create Shared/addresses/web
+  +folder: Shared
+  +ip_netmask: 10.0.0.1/32
+  +name: web
+move   Shared/security-rules/a: after b
+delete Shared/addresses/old
+plan: 1 to create, 1 to update, 1 to move, 1 to delete
+```
+
+The plan lists creates and updates first, ordered so that an object comes
+after the objects it refers to. The moves that put each rulebase in the
+snapshot's order follow, and the deletes come last, each after the deletes of
+the objects that refer to it. When the tenant already matches, the plan is the
+line `nothing to do: the tenant matches the snapshot`.
+
+`--map-folder FROM=TO` (repeatable) imports a folder of the snapshot into a
+tenant folder with another name. Without it, folders are matched by name.
+
+The scope of an import comes from the snapshot. A snapshot of every folder
+makes the import read every folder of the tenant. For a snapshot exported
+with `--folder`, the import reads those folders and the folders below them,
+so that a delete of an object a child folder still uses is refused.
+
+`--apply` prints the same plan, asks `Apply these N operation(s) to
+tenant:<name> (tsg <id>)? [y/N]`, and sends the operations after a `y` or
+`yes`. The question is asked only when stdin, stdout, and stderr are all a
+terminal. Anywhere else `--apply` needs `--yes`, which sends the plan without
+asking. `--yes` without `--apply` is a usage error.
+
+The section "Import safety" describes what the plan leaves out and how an
+apply ends.
+
+## Snapshot format
+
+A snapshot is a directory with `manifest.yaml` and one directory per folder,
+which holds one YAML file per collection (`Shared/addresses.yaml`, and so on).
+The same tenant state always gives the same bytes, so you can commit a
+snapshot to git and read config history with `git diff`. Only `exported_at`
+in the manifest changes between two exports of an unchanged tenant.
+
+### Manifest
+
+```yaml
+collections:
+  - addresses
+  - address-groups
+  - services
+  - service-groups
+  - tags
+  - security-rules
+  - security-rules-post
+exported_at: "2026-12-06T04:01:09Z"
+folders:
+  - dir: All
+    name: All
+  - dir: Shared
+    listed_as: Prisma Access
+    name: Shared
+  - dir: Service Connections
+    name: Service Connections
+    unavailable:
+      - security-rules
+      - security-rules-post
+ordered_collections:
+  - security-rules
+  - security-rules-post
+skipped_folders:
+  - Colo Connect
+tool_version: "0.1.0"
+tsg_id: "1234567890"
+```
+
+| Key | Meaning |
+|---|---|
+| `tsg_id`, `exported_at`, `tool_version` | The tenant, the time of the export in UTC, and the scmuggler version |
+| `collections` | Every collection the export asked for. A listed collection must have a file in each folder, unless it is `unavailable` there |
+| `folders` | One entry per exported folder, parents first |
+| `folders[].name` | The folder's name in the tenant's config API |
+| `folders[].dir` | Its directory in the snapshot |
+| `folders[].listed_as` | The name in the tenant's folder listing, when it differs from `name` |
+| `folders[].unavailable` | Collections the API refused for this folder. They have no file |
+| `ordered_collections` | The collections whose files keep the order of the API, which are the two rulebases |
+| `skipped_folders` | Folders the API refused every collection for. They have no directory |
+| `filter` | The folder names of an export that used `--folder`. It is absent after an export of every folder |
+
+A folder name made of letters, digits, `-`, `_`, inner spaces, and inner dots
+is used as the directory name. Any other character is written as `%XX` for
+each of its bytes, so `a/b` becomes `a%2Fb` and `.git` becomes `%2Egit`. Two
+folders whose names differ only in letter case cannot be exported together,
+because they would share a directory on a file system that ignores case.
+Export them separately with `--folder`.
+
+Snapshots written by older versions still load when they are YAML. A manifest
+that lacks `collections`, `ordered_collections`, or the mapping form of
+`folders` makes `diff` print `?` lines for what that snapshot cannot answer.
+JSON snapshots from the first versions are not read. Export again in both
+cases.
+
+### Collection files
+
+Each file is a YAML list of objects with sorted keys:
+
+```yaml
+- folder: Shared
+  ip_netmask: 10.0.0.2/32
+  name: db-01
+- folder: Shared
+  ip_netmask: 10.0.0.1/32
+  name: web-01
+```
+
+Export changes the API's answer in these ways and no others:
+
+- `id` is removed from every object, and so is `override_id`, a server id
+  seen on tags. No file holds an id.
+- `position` is removed from security rules, because the file already says
+  which rulebase a rule is in.
+- `folder` and `snippet` stay. They say where an object is defined, and
+  `diff` identifies an object by its name, folder, and snippet.
+- In a security rule, the lists that the API spec defines as sets (`source`,
+  `destination`, `from`, `to`, `application`, `service`, `category`,
+  `source_user`, `destination_hip`, `tag`) are sorted. Every other list keeps
+  the order the API returned.
+- Objects are sorted by name. The two security rule files are the exception:
+  they keep the order in which the API lists the rules, because a rulebase is
+  evaluated from top to bottom. A folder's listing puts the rules inherited
+  from parent folders first.
+
+Some folders (`Mobile Users` and `Remote Networks` on the lab tenant) answer
+both the pre and the post request with one list of all their rules. Export
+recognizes that by comparing the two answers and splits the list by each
+rule's own `position` field. A rule in such a list that has no `position` is
+taken as a pre rule when it comes before the first post rule and as a post
+rule after it. Export prints a warning with the count, because that placement
+is inferred. A `position` value other than `pre` or `post` fails the export.
+
+### YAML subset
+
+The files use a small YAML subset: block mappings and sequences with a
+two-space indent, and one-line scalars. Any string that YAML could read as
+another type (`yes`, `null`, `007`, `2026-12-04`, `10.0.0.1`, and so on) is
+written in double quotes. scmuggler reads back only this subset, so comments,
+blank lines, and other YAML styles in a hand-edited file are reported as
+errors with a line and column.
+
+Other YAML tools can read the files, with two exceptions. A number written
+with an exponent, such as `1e5` or `1.5e5`, is a float for YAML 1.2 readers.
+YAML 1.1 readers such as PyYAML read it as a string unless it has both a
+decimal point and a signed exponent (`1.5e+5`). A mapping key longer than
+1024 characters is rejected by libyaml-based readers.
+
+## Exit codes
+
+| Command | 0 | 1 | 2 |
+|---|---|---|---|
+| `diff` | No differences | Differences, or a `?` line (something was not compared) | `diff` failed, or a usage error |
+| `import` (dry run) | A plan was printed, empty or not | The plan could not be computed, or another error | Usage error |
+| `import --apply` | Every operation was applied, or there was nothing to do | Not confirmed, an operation failed, or another error | Usage error |
+| `probe` | Every endpoint answered | An endpoint failed, or another error | Usage error |
+| `tenants`, `check`, `folders`, `export` | Success | Error | Usage error |
+
+When the reader of a pipe stops early (`scmuggler diff a b | head -1`), the
+exit status of `diff` is still 0 or 1. `tenants`, `check`, and `folders` do
+not handle a closed pipe: the process ends with a Rust panic message on
+stderr and exit status 101 (seen with `scmuggler tenants | true`). Errors go to stderr as `Error: ...`
+with a `Caused by:` list.
+
+## Import safety
+
+The plan is computed from a comparison of the live tenant with the snapshot,
+and `--apply` sends exactly the plan it printed.
+
+The plan never contains these, and prints one line that starts with `?` for
+each:
+
+- anything `diff` would mark as not compared, so missing data never becomes a
+  delete or a create
+- a folder that only one side has: scmuggler does not create folders and does
+  not empty a folder the snapshot lacks
+- an object that comes from a snippet, and an object without a name
+- a security rule that the snapshot holds without its content (a stub)
+
+An object that several folders inherit is planned once, in the folder that
+defines it.
+
+The plan fails as a whole, and prints nothing on stdout, when a delete would
+leave another object in the tenant referring to the deleted one, or when an
+update, delete, or move has no usable id. The error lists every such case.
+The reference check follows the members of address groups and service groups,
+`source`, `destination`, and `service` of rules, and `tag` on any object.
+
+When the plan deletes an object and part of the tenant could not be checked
+for references (a folder the API refuses, or rules that came back as stubs),
+the plan says so in a `?` line and keeps the delete. Read those lines before
+you confirm.
+
+An apply works like this:
+
+- The plan is printed in full before the question and before the first write
+  request. If the plan cannot be written to stdout, nothing is sent.
+- Each operation is sent once. A write is never repeated after a server error
+  or a network error. The one repeat is after HTTP 401, with a fresh token.
+- A `sending <operation> (N of M)` line is printed before each request and
+  `applied <operation>` after it, so the output of a run that is interrupted
+  ends with the operation whose outcome is unknown.
+- The first failure stops the run. The report names the failed operation as
+  `FAILED` (not applied), `UNKNOWN` (a server error or a lost connection, so
+  check the tenant), or `UNREAD` (applied, but the answer could not be read),
+  then gives the counts and one `not sent:` line per remaining operation.
+- Nothing is rolled back. Run the import again and it plans what is left.
+- scmuggler never pushes config. The changes are candidate config until you
+  review and push them in SCM.
+
+What an apply does not protect against:
+
+- The tenant is read once, before the plan is printed. A change someone else
+  makes while the question waits is not seen, and an update overwrites it.
+- A `y` typed before the question appears is taken as the answer.
+- A run that is killed prints no report.
 
 ## Network access
 
@@ -95,145 +560,45 @@ rustls.
 - Read requests and the token request are tried up to four times after HTTP
   429, 500, 502, 503, or 504 and after a network error, with a growing pause
   that follows `Retry-After` when the server sends one. Each retry prints a
-  line to stderr.
+  line to stderr. Write requests are never retried.
 - Redirects are reported as errors and are never followed.
 
-Building needs a C compiler, because the TLS library's cryptography
-(aws-lc-rs) is compiled from C.
+## Limitations
 
-## Folders
+- `import --apply` has never run against a real tenant, and every write
+  request follows the OpenAPI spec only.
+- Some security rules export without their content, about a quarter of the
+  rule copies on the lab tenant (see "Status").
+- Only the seven collections listed under `export` are handled. Applications,
+  profiles, HIP objects, external dynamic lists, snippets, and every other
+  kind of config are neither exported nor imported.
+- Objects that come from a snippet are exported, but never written by
+  `import`.
+- The reference check of `import` does not follow tag expressions in dynamic
+  address groups or references from config that is not exported.
+- The lists that are not sorted (`static` on address groups, `members` on
+  service groups, `tag` on objects) keep the API's order. If two tenants hold
+  the same members in a different order, `diff` reports the object as
+  modified.
+- That the order of a rule listing is the order SCM evaluates and shows was
+  inferred from the listings and not checked in the SCM UI.
+- A folder that the API refuses is recognized by two error answers seen on
+  one tenant. A tenant that words a refusal differently makes a full export
+  fail with the server's text; name the working folders with `--folder`.
+- `import` has no `--folder` flag. Its scope is the snapshot's.
+- There is no rollback and no resume after a failed apply.
+- scmuggler never pushes config in SCM.
+- Rate limits of the API were not observed. No listing on the lab tenant
+  held more than 200 items, which is one page, so paging is covered only by
+  tests against a fake API.
 
-`export` asks the tenant for its folders and exports every container and
-cloud folder, parents before children. Devices in the listing are left out.
-`scmuggler folders --tenant <name>` prints the tree. To export only some
-folders, repeat `--folder <NAME>`. The name must match exactly, including
-letter case, and child folders are not included. `diff` takes the same flag,
-with the names as the snapshot manifests record them.
+## Development
 
-An export with `--folder` records the selection in the manifest as `filter`.
-It does not narrow an existing snapshot: if `--out` holds a snapshot with
-folders you did not name, the export stops before it requests any collection
-and names them. Export to another directory, or name every folder the
-snapshot should keep. A folder the tenant no longer lists cannot be named, so
-in that case export without `--folder` or to another directory. An export of
-every folder removes the directory of a
-folder the tenant no longer lists and prints a warning that names it.
+```
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
 
-The folder the tenant's folder listing calls `Prisma Access` is `Shared` in
-the config API, and scmuggler exports it as `Shared`. `--folder` accepts either
-name for it.
-
-Each folder gets one directory. A folder name made of letters, digits, `-`,
-`_`, inner spaces, and inner dots is used as it is. Any other character is
-written as `%XX` for each of its bytes, so `a/b` becomes `a%2Fb` and `.git`
-becomes `%2Egit`. The manifest lists every folder with its `name` and its
-`dir`, and `diff` goes by the name. Two folders whose names differ only in
-letter case cannot be exported together, because they would share a directory
-on a file system that ignores case; export them separately with `--folder`.
-
-The API refuses config requests for some folders the tenant lists. On the
-lab tenant, `Colo Connect` refuses every collection and `Service Connections`
-refuses security rules. `export` prints a warning with the server's answer,
-leaves those files out, and records them in the manifest: `unavailable` under
-the folder for single collections, and `skipped_folders` for a folder with
-nothing to export. A folder you name with `--folder` that has nothing to
-export is an error. Any other failure stops the export and leaves the previous
-snapshot as it was.
-
-Each side of `diff` is a snapshot directory or `tenant:<name>`, a tenant from
-the config file. A tenant side is read from the API with the same requests and
-the same canonical form as an export, and it is held in memory, so no file is
-written. Without `--folder` it reads every folder of the tenant. The one
-exception is a snapshot on the other side that was exported with `--folder`:
-then only the folders that snapshot holds are read, and a note on stderr says
-so. A tenant that lists no folder at all fails the diff. The config
-file is read only when a side names a tenant, so two snapshot directories can
-be compared on a machine that has no config. A directory whose name starts
-with `tenant:` can be given as `./tenant:x`.
-
-The exit status of `diff` is 0 when there are no differences, 1 when there are
-differences or when something could not be compared (a line that starts with
-`?`), and 2 when `diff` fails. Nothing is printed on stdout when it fails.
-When the reader of a pipe stops early (`scmuggler diff a b | head -1`), the
-exit status is still 0 or 1.
-
-An object without a `name` is matched by its whole content. A changed one is
-therefore shown as a delete and an add, each followed by the object's content,
-and `diff` prints a warning on stderr that says how many such objects a
-collection holds.
-
-A snapshot's manifest lists the collections it holds (`collections`). When a
-listed collection has no file, `diff` fails and says the snapshot is
-incomplete. A snapshot from an older version has no such list, so a missing
-file there gives a `?` line and is not compared.
-
-`diff` does not compare data that one of the snapshots does not have. A
-collection marked `unavailable`, a folder under `skipped_folders`, and a
-folder that an export with `--folder` left out each give one line that starts
-with `?` and names the snapshot without the data. Their objects are not shown
-as added or deleted. A snapshot written before folder discovery holds only
-`Shared`, so every other folder of a newer snapshot gets such a `?` line when
-you diff the two. A folder that only one of two full exports lists is
-reported with `folder <name> is only in <snapshot>`, followed by its objects.
-
-A folder's listing includes the objects it inherits from its parent folders,
-so a full export repeats those objects in every folder below them.
-
-## Snapshot format
-
-A git-friendly directory: `manifest.yaml` plus one canonicalized YAML file per
-collection per folder (`Shared/addresses.yaml`, ...). Commit a snapshot to git
-and `git diff` gives you config history for free.
-
-Server ids are not written: `id` is removed from every object, `override_id`
-from tags, and `position` from security rules, where the file already says
-which rulebase a rule is in. `folder` and `snippet` stay, because they say
-where an object is defined. In a security rule, the lists that the API
-defines as sets (`source`, `destination`, `from`, `to`, `application`,
-`service`, `category`, `source_user`, `destination_hip`, `tag`) are sorted.
-Every other list keeps the order the API returned. A snapshot exported before
-these rules shows the affected objects as modified in `diff`; export it again.
-
-Objects are sorted by name. Security rules are the exception, because a
-rulebase is evaluated from top to bottom: `security-rules.yaml` (the pre
-rulebase) and `security-rules-post.yaml` keep the order in which the API lists
-the rules, and the manifest names both files under `ordered_collections`. A
-folder's listing puts the rules inherited from parent folders first. Some
-folders (`Mobile Users` and `Remote Networks`, for example) answer both the
-pre and the post request with the same list of all their rules. Export
-recognizes that by comparing the two answers and splits the list by each
-rule's own `position` field. A rule in such a list that has no `position` field is
-taken as a pre rule when it comes before the first post rule and as a post
-rule after it, and export prints a warning with the count, because that
-placement is inferred. A `position` value other than `pre` or `post` fails
-the export.
-
-`diff` reports a rule that moved as `O <folder>/<collection>: order changed`,
-followed by a unified diff of the rule names from top to bottom. A rule that
-was only added or deleted is not an order change, but its line shows where it
-sits: `A Shared/security-rules/new [position 1 of 3, at the top]`, or
-`[position 3 of 3, after deny]`, and `[was position ...]` on a `D` line. A
-snapshot exported before rule order was kept has its rules sorted by name, so
-`diff` does not compare order against it and prints a `?` line instead; export
-it again.
-
-Exporting to a directory that already holds a snapshot replaces the manifest
-and the folder directories listed in it, including any file you added inside
-those folders. Other entries at the top of the directory, such as `.git`,
-`.gitignore`, or your own notes, are kept. If `--out` is a symbolic link to a
-snapshot directory, the directory it points at is updated and the link stays.
-A directory that holds a snapshot of another tenant (a different `tsg_id` in
-its manifest) is not replaced; export to another directory.
-
-The files use a small YAML subset: block mappings and sequences with a
-two-space indent, and one-line scalars. Any string that YAML could read as
-another type (`yes`, `null`, `007`, `2026-12-04`, ...) is written in double
-quotes. scmuggler reads back only this subset, so comments, blank lines, and
-other YAML styles in a hand-edited file are reported as errors with a line and
-column.
-
-Other YAML tools can read the files, with two exceptions. A number written
-with an exponent, such as `1e5` or `1.5e5`, is a float for YAML 1.2 readers.
-YAML 1.1 readers such as PyYAML read it as a string unless it has both a
-decimal point and a signed exponent (`1.5e+5`). A mapping key longer
-than 1024 characters is rejected by libyaml-based readers.
+The tests open no network connection and need no tenant. `CLAUDE.md` holds
+the architecture, the API facts that were verified, and the roadmap.

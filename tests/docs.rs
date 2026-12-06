@@ -1,0 +1,429 @@
+//! Keeps README.md and CLAUDE.md in step with the binary: every command and
+//! flag the README shows must exist, every command and flag the binary has
+//! must be in the README, and the docs hold no em dash.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const EM_DASH: char = '\u{2014}';
+
+/// Flags of other tools that the README may show.
+const FOREIGN_FLAGS: [&str; 5] = [
+    "--release",
+    "--path",
+    "--all-targets",
+    "--check",
+    "--ignored",
+];
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn read(relative: &str) -> String {
+    let path = root().join(relative);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+fn help(args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+        .args(args)
+        .arg("--help")
+        .output()
+        .expect("run scmuggler");
+    assert!(out.status.success(), "{args:?} --help failed");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The `--long` flags in a piece of text.
+fn flags_in(text: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("--") {
+        let before = rest[..at].chars().next_back();
+        let tail = &rest[at + 2..];
+        let len = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .unwrap_or(tail.len());
+        let name = tail[..len].trim_end_matches('-');
+        let starts_a_word = before.is_none_or(|c| !(c.is_alphanumeric() || c == '-'));
+        if starts_a_word && name.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            found.insert(format!("--{name}"));
+        }
+        rest = &tail[len.max(1).min(tail.len())..];
+    }
+    found
+}
+
+/// The subcommands the top-level help lists, without `help`.
+fn subcommands() -> Vec<String> {
+    let text = help(&[]);
+    let listed: Vec<String> = text
+        .lines()
+        .skip_while(|l| l.trim() != "Commands:")
+        .skip(1)
+        .take_while(|l| !l.trim().is_empty())
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .filter(|name| name != "help")
+        .collect();
+    assert!(listed.len() >= 7, "could not read the commands from {text}");
+    listed
+}
+
+/// Every subcommand with the long flags its own help shows.
+fn cli() -> BTreeMap<String, BTreeSet<String>> {
+    subcommands()
+        .into_iter()
+        .map(|name| {
+            let flags = flags_in(&help(&[&name]));
+            (name, flags)
+        })
+        .collect()
+}
+
+/// The code in a Markdown text: the lines of fenced blocks and the inline
+/// spans between backticks.
+fn code_pieces(markdown: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut prose = String::new();
+    let mut fenced = false;
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if fenced {
+            pieces.push(line.to_string());
+        } else {
+            prose.push_str(line);
+            prose.push(' ');
+        }
+    }
+    pieces.extend(prose.split('`').skip(1).step_by(2).map(str::to_string));
+    pieces
+}
+
+/// The scmuggler invocation in a piece of code, without a trailing comment
+/// or pipe: the words after the program name.
+fn invocation(piece: &str) -> Option<Vec<String>> {
+    let piece = piece.split(" #").next().unwrap_or(piece);
+    let piece = piece.split(" | ").next().unwrap_or(piece);
+    let words: Vec<&str> = piece.split_whitespace().collect();
+    let at = words
+        .iter()
+        .position(|w| w.rsplit('/').next() == Some("scmuggler"))?;
+    Some(words[at + 1..].iter().map(|w| w.to_string()).collect())
+}
+
+/// Like `invocation`, and also reads a piece that starts with a subcommand
+/// and holds a flag (`export --folder X`), where the program name is left out.
+fn command_line(piece: &str, commands: &[String]) -> Option<Vec<String>> {
+    if let Some(words) = invocation(piece) {
+        return Some(words);
+    }
+    let words: Vec<String> = piece.split_whitespace().map(str::to_string).collect();
+    let starts_with_command = words.first().is_some_and(|w| commands.contains(w));
+    let has_flag = words.iter().skip(1).any(|w| w.starts_with('-'));
+    (starts_with_command && has_flag).then_some(words)
+}
+
+/// The short flags (`-c`) a help text lists.
+fn short_flags_in(help: &str) -> BTreeSet<String> {
+    help.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|word| word.trim_end_matches(','))
+        .filter(|word| is_short_flag(word))
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_short_flag(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next() == Some('-')
+        && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.next().is_none()
+}
+
+/// The short flags in the words of a command line, in order.
+fn short_flags_of(words: &[String]) -> Vec<String> {
+    words.iter().filter(|w| is_short_flag(w)).cloned().collect()
+}
+
+#[test]
+fn the_docs_hold_no_em_dash() {
+    for file in [
+        "README.md",
+        "CLAUDE.md",
+        "config.example.toml",
+        "tests/fixtures/README.md",
+        "tests/fixtures/api/README.md",
+    ] {
+        let text = read(file);
+        let lines: Vec<usize> = text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(EM_DASH))
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert!(lines.is_empty(), "{file} has an em dash on lines {lines:?}");
+    }
+}
+
+#[test]
+fn every_scmuggler_command_line_in_the_readme_uses_real_commands_and_flags() {
+    let cli = cli();
+    let commands = subcommands();
+    let global = flags_in(&help(&[]));
+    let global_short = short_flags_in(&help(&[]));
+    let mut seen = 0;
+    for piece in code_pieces(&read("README.md")) {
+        let Some(words) = command_line(&piece, &commands) else {
+            continue;
+        };
+        let Some(first) = words.iter().find(|w| !w.starts_with('-')) else {
+            for flag in flags_in(&words.join(" ")) {
+                assert!(global.contains(&flag), "`{piece}`: no global flag {flag}");
+            }
+            for flag in short_flags_of(&words) {
+                assert!(
+                    global_short.contains(&flag),
+                    "`{piece}`: no global flag {flag}"
+                );
+            }
+            continue;
+        };
+        let after_config = words
+            .iter()
+            .position(|w| w == "-c" || w == "--config")
+            .map(|at| at + 2)
+            .unwrap_or(0);
+        let command = words
+            .iter()
+            .skip(after_config)
+            .find(|w| !w.starts_with('-'))
+            .unwrap_or(first);
+        let flags = cli
+            .get(command.as_str())
+            .unwrap_or_else(|| panic!("`{piece}`: scmuggler has no command `{command}`"));
+        for flag in flags_in(&words.join(" ")) {
+            assert!(
+                flags.contains(&flag),
+                "`{piece}`: `scmuggler {command}` has no flag {flag}"
+            );
+        }
+        let short = short_flags_in(&help(&[command.as_str()]));
+        for flag in short_flags_of(&words) {
+            assert!(
+                short.contains(&flag) || global_short.contains(&flag),
+                "`{piece}`: `scmuggler {command}` has no flag {flag}"
+            );
+        }
+        seen += 1;
+    }
+    assert!(seen >= 10, "found only {seen} scmuggler command lines");
+}
+
+#[test]
+fn every_flag_the_readme_mentions_exists() {
+    let mut known: BTreeSet<String> = cli().into_values().flatten().collect();
+    known.extend(flags_in(&help(&[])));
+    known.extend(FOREIGN_FLAGS.iter().map(|f| f.to_string()));
+    let unknown: Vec<String> = flags_in(&read("README.md"))
+        .into_iter()
+        .filter(|f| !known.contains(f))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "README.md names flags that do not exist: {unknown:?}"
+    );
+}
+
+#[test]
+fn the_readme_shows_every_command_and_flag() {
+    let readme = read("README.md");
+    let pieces = code_pieces(&readme);
+    let mut missing = Vec::new();
+    for (command, flags) in cli() {
+        let lines: Vec<Vec<String>> = pieces
+            .iter()
+            .filter_map(|p| invocation(p))
+            .filter(|words| words.contains(&command))
+            .collect();
+        if lines.is_empty() {
+            missing.push(format!("scmuggler {command}"));
+        }
+        for flag in flags {
+            if flag == "--help" || flag == "--config" {
+                continue;
+            }
+            if !lines.iter().any(|words| words.contains(&flag)) {
+                missing.push(format!("scmuggler {command} {flag}"));
+            }
+        }
+    }
+    for global in ["--config", "--version", "--help"] {
+        if !readme.contains(global) {
+            missing.push(global.to_string());
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "README.md has no example of: {missing:#?}"
+    );
+}
+
+#[test]
+fn the_example_config_loads_and_the_readme_points_at_it() {
+    let example = root().join("config.example.toml");
+    let out = Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+        .arg("--config")
+        .arg(&example)
+        .arg("tenants")
+        .output()
+        .expect("run scmuggler");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "lab\nprod\n");
+    assert!(read("README.md").contains("config.example.toml"));
+}
+
+fn rust_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".rs"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn claude_md_names_every_source_and_test_file() {
+    let text = read("CLAUDE.md");
+    let mut missing = Vec::new();
+    for dir in ["src", "tests"] {
+        for name in rust_files(&root().join(dir)) {
+            let path = format!("{dir}/{name}");
+            if !text.contains(&format!("`{path}`")) {
+                missing.push(path);
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "CLAUDE.md does not describe {missing:?}"
+    );
+}
+
+#[test]
+fn every_roadmap_item_in_claude_md_has_a_status() {
+    let text = read("CLAUDE.md");
+    let roadmap = text
+        .split("\n## Roadmap\n")
+        .nth(1)
+        .expect("CLAUDE.md has a Roadmap section");
+    let roadmap = roadmap.split("\n## ").next().unwrap();
+    let mut items = 0;
+    for line in roadmap.lines() {
+        let entry = line.trim_start();
+        let number: String = entry
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if number.is_empty() || !number.ends_with('.') {
+            continue;
+        }
+        items += 1;
+        let rest = entry[number.len()..].trim_start();
+        assert!(
+            rest.starts_with("**Done") || rest.starts_with("**Open"),
+            "roadmap item {number} has no status"
+        );
+    }
+    assert!(items >= 16, "found only {items} roadmap items");
+}
+
+#[test]
+fn flags_in_reads_long_flags_only() {
+    let found = flags_in("use --map-folder A=B, `--yes`, a--b, -c, --- x, and --apply.");
+    let expected: BTreeSet<String> = ["--apply", "--map-folder", "--yes"]
+        .iter()
+        .map(|f| f.to_string())
+        .collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn invocation_cuts_comments_and_pipes() {
+    assert_eq!(
+        invocation("X=1 scmuggler diff a b | head -1   # note --nope"),
+        Some(vec!["diff".to_string(), "a".to_string(), "b".to_string()])
+    );
+    assert_eq!(invocation("cargo build --release"), None);
+}
+
+#[test]
+fn flags_in_reads_upper_case_and_digit_flags() {
+    let found = flags_in("try --Force and --2fa, not |---|---| or a --> b");
+    let expected: BTreeSet<String> = ["--2fa", "--Force"].iter().map(|f| f.to_string()).collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn code_pieces_follows_a_span_over_a_line_break() {
+    let text = "Run `scmuggler export\n--help` first, then `scmuggler --version` here.\n\n```\n$ scmuggler tenants\n```\nand `x`.";
+    assert_eq!(
+        code_pieces(text),
+        vec![
+            "$ scmuggler tenants".to_string(),
+            "scmuggler export --help".to_string(),
+            "scmuggler --version".to_string(),
+            "x".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn invocation_finds_the_program_behind_a_path() {
+    assert_eq!(
+        invocation("$ ./target/release/scmuggler frobnicate --tenant x"),
+        Some(vec![
+            "frobnicate".to_string(),
+            "--tenant".to_string(),
+            "x".to_string()
+        ])
+    );
+}
+
+#[test]
+fn invocation_reads_a_span_that_starts_with_a_command() {
+    let commands = vec!["export".to_string(), "diff".to_string()];
+    assert_eq!(
+        command_line("export --apply --yes", &commands),
+        Some(vec![
+            "export".to_string(),
+            "--apply".to_string(),
+            "--yes".to_string()
+        ])
+    );
+    assert_eq!(command_line("exported_at: x", &commands), None);
+    assert_eq!(command_line("diff", &commands), None);
+}
+
+#[test]
+fn short_flags_are_read_from_help_and_from_a_command_line() {
+    let known =
+        short_flags_in("Options:\n  -c, --config <FILE>  Path\n  -h, --help\n  -V, --version\n");
+    let expected: BTreeSet<String> = ["-V", "-c", "-h"].iter().map(|f| f.to_string()).collect();
+    assert_eq!(known, expected);
+    let words: Vec<String> = ["export", "-t", "x", "-c", "--out", "-"]
+        .iter()
+        .map(|w| w.to_string())
+        .collect();
+    assert_eq!(
+        short_flags_of(&words),
+        vec!["-t".to_string(), "-c".to_string()]
+    );
+}
