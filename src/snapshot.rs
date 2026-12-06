@@ -4,6 +4,7 @@
 //! <snapshot>/
 //!   manifest.yaml              # tsg_id, timestamp, tool version, folders
 //!   <dir>/<collection>.yaml    # sorted sequence, one file per collection
+//!   snippets/<dir>/security-rules.yaml   # the rules of one snippet
 //! ```
 //!
 //! `<dir>` is the folder's directory name; the manifest maps each folder
@@ -126,6 +127,65 @@ fn string_list(v: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
+/// One snippet whose security rules the snapshot holds, in
+/// `snippets/<dir>/security-rules.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetEntry {
+    pub name: String,
+    pub dir: String,
+}
+
+/// What a snapshot records about snippets.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Snippets {
+    /// The snippets attached to each config folder of the tenant, by folder
+    /// name, for every folder that has one, exported or not. A rule listing
+    /// holds one marker per attached snippet that has rules (see
+    /// `is_marker`), and this map is what tells a marker from a rule.
+    pub attached: BTreeMap<String, Vec<String>>,
+    /// The snippets with a marker in an exported rule listing, by name.
+    pub exported: Vec<SnippetEntry>,
+    /// Snippets with a marker whose rules the API refused to list.
+    pub skipped: Vec<String>,
+}
+
+impl Snippets {
+    pub fn entry(&self, name: &str) -> Option<&SnippetEntry> {
+        self.exported.iter().find(|e| e.name == name)
+    }
+}
+
+/// Keys a snippet marker can carry in a raw listing. `id` and `position`
+/// are stripped before a snapshot is written.
+const MARKER_KEYS: &[&str] = &["folder", "id", "name", "policy_type", "position"];
+
+/// True when `item`, listed for `listed_folder` in a security-rule
+/// collection, is a snippet marker and not a rule: it has no key outside
+/// `MARKER_KEYS`, and its `name` is a snippet attached to the folder its
+/// `folder` field names. The API puts such an item where the rules of that
+/// snippet sit in the rulebase.
+pub fn is_marker(
+    attached: &BTreeMap<String, Vec<String>>,
+    item: &Value,
+    listed_folder: &str,
+) -> bool {
+    let Some(fields) = item.as_object() else {
+        return false;
+    };
+    let folder = match fields.get("folder") {
+        None => listed_folder,
+        Some(Value::String(f)) => f.as_str(),
+        Some(_) => return false,
+    };
+    let Some(name) = fields.get("name").and_then(Value::as_str) else {
+        return false;
+    };
+    fields.keys().all(|k| MARKER_KEYS.contains(&k.as_str()))
+        && attached
+            .get(folder)
+            .is_some_and(|names| names.iter().any(|n| n == name))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub tsg_id: String,
@@ -157,6 +217,10 @@ pub struct Manifest {
     /// so, as with `filter`, a folder it lacks was not exported. Never
     /// written: `to_value` always writes the mapping form.
     pub before_discovery: bool,
+    /// Snippet data, written since item 9.5. `None` in an older snapshot:
+    /// it holds no snippet rules, and its rule files cannot tell a snippet
+    /// marker from a rule the API listed without content.
+    pub snippets: Option<Snippets>,
 }
 
 impl Manifest {
@@ -182,6 +246,27 @@ impl Manifest {
         if !self.collections.is_empty() {
             m.insert("collections".into(), strings(&self.collections));
         }
+        if let Some(snippets) = &self.snippets {
+            let attached = snippets.attached.iter().map(|(folder, names)| {
+                let mut e = json::Map::new();
+                e.insert("folder".into(), folder.as_str().into());
+                e.insert("snippets".into(), strings(names));
+                Value::Object(e)
+            });
+            m.insert("attached_snippets".into(), Value::Array(attached.collect()));
+            if !snippets.exported.is_empty() {
+                let exported = snippets.exported.iter().map(|s| {
+                    let mut e = json::Map::new();
+                    e.insert("name".into(), s.name.as_str().into());
+                    e.insert("dir".into(), s.dir.as_str().into());
+                    Value::Object(e)
+                });
+                m.insert("snippets".into(), Value::Array(exported.collect()));
+            }
+            if !snippets.skipped.is_empty() {
+                m.insert("skipped_snippets".into(), strings(&snippets.skipped));
+            }
+        }
         Value::Object(m)
     }
 
@@ -198,6 +283,7 @@ impl Manifest {
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|e| e.as_str().is_some()));
         let m = Manifest {
+            snippets: snippets_from(v)?,
             before_discovery,
             tsg_id: field("tsg_id")?,
             exported_at: field("exported_at")?,
@@ -235,7 +321,16 @@ impl Manifest {
             },
         };
         check_folders(&m.folders)?;
+        check_snippets(&m)?;
         Ok(m)
+    }
+
+    /// True when `item` in a rule listing of `listed_folder` is a snippet
+    /// marker. Always false for a manifest without snippet data.
+    pub fn is_marker(&self, item: &Value, listed_folder: &str) -> bool {
+        self.snippets
+            .as_ref()
+            .is_some_and(|s| is_marker(&s.attached, item, listed_folder))
     }
 
     /// False only when the manifest lists its collections and `collection`
@@ -255,6 +350,107 @@ impl Manifest {
     }
 }
 
+/// Reads `attached_snippets`, `snippets`, and `skipped_snippets`. The first
+/// key says that the snapshot has snippet data; without it the other two
+/// are not read.
+fn snippets_from(v: &Value) -> Result<Option<Snippets>> {
+    let Some(attached) = v.get("attached_snippets") else {
+        return Ok(None);
+    };
+    let text = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).map(str::to_string);
+    let mut found = Snippets::default();
+    let entries = attached.as_array().context(
+        "\"attached_snippets\" is not a list of mappings with a string \"folder\" and a list \
+         of strings \"snippets\"",
+    )?;
+    for (i, e) in entries.iter().enumerate() {
+        let pair = text(e, "folder").zip(e.get("snippets").and_then(string_list));
+        let (folder, names) = pair.with_context(|| {
+            format!(
+                "attached_snippets[{i}] is not a mapping with a string \"folder\" and a list of \
+                 strings \"snippets\""
+            )
+        })?;
+        if found.attached.insert(folder, names).is_some() {
+            bail!("attached_snippets[{i}] repeats the folder of an earlier entry");
+        }
+    }
+    if let Some(list) = v.get("snippets") {
+        let entries = list
+            .as_array()
+            .context("\"snippets\" is not a list of mappings with string \"name\" and \"dir\"")?;
+        for (i, e) in entries.iter().enumerate() {
+            let (name, dir) = text(e, "name").zip(text(e, "dir")).with_context(|| {
+                format!("snippets[{i}] is not a mapping with string \"name\" and \"dir\"")
+            })?;
+            found.exported.push(SnippetEntry { name, dir });
+        }
+    }
+    if let Some(list) = v.get("skipped_snippets") {
+        found.skipped =
+            string_list(list).context("\"skipped_snippets\" is not a list of strings")?;
+    }
+    Ok(Some(found))
+}
+
+/// True for a directory name `folders::dir_name` can write: not empty, no
+/// `.` or space at either end, no manifest file name, and only ASCII
+/// letters, digits, `-`, `_`, `%`, space, and `.`.
+fn is_plain_dir(f: &str) -> bool {
+    let edge = |c: Option<char>| matches!(c, None | Some(' ' | '.'));
+    !edge(f.chars().next())
+        && !edge(f.chars().last())
+        && !f.eq_ignore_ascii_case(MANIFEST)
+        && !f.eq_ignore_ascii_case(OLD_MANIFEST)
+        && f.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_% .".contains(c))
+}
+
+/// A snippet's `dir` becomes a directory name under `snippets/`, so it
+/// follows the rules of a folder's `dir`. Two entries may not share a name
+/// or a directory. When the snapshot holds snippet rules, no folder may use
+/// the directory `snippets`; `folders::dir_name` never writes that name.
+fn check_snippets(m: &Manifest) -> Result<()> {
+    let Some(snippets) = &m.snippets else {
+        return Ok(());
+    };
+    for (i, entry) in snippets.exported.iter().enumerate() {
+        if !is_plain_dir(&entry.dir) {
+            bail!(
+                "snippets[{i}] has no plain directory name (the rules are those of a folder's \
+                 `dir`)"
+            );
+        }
+        if entry.name.is_empty() {
+            bail!("snippets[{i}] has an empty name");
+        }
+        for (j, earlier) in snippets.exported[..i].iter().enumerate() {
+            if earlier.name == entry.name {
+                bail!("snippets[{i}] has the same name as snippets[{j}]");
+            }
+            if earlier.dir.to_lowercase() == entry.dir.to_lowercase() {
+                bail!(
+                    "snippets[{i}] has the same directory as snippets[{j}], or one that differs \
+                     only in letter case"
+                );
+            }
+        }
+    }
+    if !snippets.exported.is_empty() {
+        if let Some(i) = m
+            .folders
+            .iter()
+            .position(|f| f.dir.eq_ignore_ascii_case(SNIPPETS_DIR))
+        {
+            bail!(
+                "folders[{i}] uses the directory `{SNIPPETS_DIR}`, which holds the snippet rules \
+                 of this snapshot"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A folder's `dir` becomes a directory name under the snapshot root, so it
 /// may hold only what `folders::dir_name` writes: ASCII letters, digits,
 /// `-`, `_`, `%`, and a space or `.` that is neither first nor last. That
@@ -268,15 +464,7 @@ impl Manifest {
 /// index, not the text, because the text may hold such characters.
 fn check_folders(folders: &[FolderEntry]) -> Result<()> {
     for (i, entry) in folders.iter().enumerate() {
-        let f = &entry.dir;
-        let edge = |c: Option<char>| matches!(c, None | Some(' ' | '.'));
-        let plain = !edge(f.chars().next())
-            && !edge(f.chars().last())
-            && !f.eq_ignore_ascii_case(MANIFEST)
-            && !f.eq_ignore_ascii_case(OLD_MANIFEST)
-            && f.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_% .".contains(c));
-        if !plain {
+        if !is_plain_dir(&entry.dir) {
             bail!(
                 "folders[{i}] has no plain directory name: it is empty, starts or ends \
                  with `.` or a space, is a manifest file name, or has a character other \
@@ -455,6 +643,18 @@ fn sort_key(v: &Value) -> (String, String, String, String) {
 
 pub const MANIFEST: &str = "manifest.yaml";
 
+/// Directory under the snapshot root that holds one directory per snippet.
+/// `folders::dir_name` encodes a folder of this name, so no folder directory
+/// can take its place.
+pub const SNIPPETS_DIR: &str = "snippets";
+
+/// The directory of a snippet's files relative to the snapshot root, also
+/// the key of those files in a snapshot held in memory. A folder directory
+/// has no `/`, so the two never collide.
+pub fn snippet_dir(dir: &str) -> String {
+    format!("{SNIPPETS_DIR}/{dir}")
+}
+
 /// Manifest file name of snapshots written before item 5.
 pub const OLD_MANIFEST: &str = "manifest.json";
 
@@ -526,6 +726,7 @@ fn parse_collection(path: &Path, raw: &str) -> Result<Vec<Value>> {
 
 pub fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
     check_folders(&m.folders).context("write manifest.yaml")?;
+    check_snippets(m).context("write manifest.yaml")?;
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join(MANIFEST), yaml::emit(&m.to_value())).context("write manifest.yaml")
 }
@@ -985,6 +1186,7 @@ mod tests {
             ordered_collections: vec!["security-rules".into(), "security-rules-post".into()],
             collections: Vec::new(),
             before_discovery: false,
+            snippets: None,
         };
         write_manifest(&dir, &m).unwrap();
         let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
@@ -1146,6 +1348,7 @@ mod tests {
             ordered_collections: Vec::new(),
             collections: vec!["addresses".into(), "tags".into()],
             before_discovery: false,
+            snippets: None,
         };
         let dir = scratch_dir("manifest");
         write_manifest(&dir, &m).unwrap();
@@ -1160,6 +1363,200 @@ mod tests {
              tool_version: \"0.1.0\"\ntsg_id: \"1234567890\"\n"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn snippet_data() -> Snippets {
+        Snippets {
+            attached: BTreeMap::from([
+                ("All".to_string(), vec!["default".to_string()]),
+                (
+                    "Shared".to_string(),
+                    vec!["office365".to_string(), "rbi".to_string()],
+                ),
+            ]),
+            exported: vec![
+                SnippetEntry {
+                    name: "office365".into(),
+                    dir: "office365".into(),
+                },
+                SnippetEntry {
+                    name: "a/b".into(),
+                    dir: "a%2Fb".into(),
+                },
+            ],
+            skipped: vec!["rbi".into()],
+        }
+    }
+
+    #[test]
+    fn manifest_snippet_data_round_trips_with_exact_bytes() {
+        let mut m = manifest_with_folders(&["All"]);
+        m.snippets = Some(snippet_data());
+        let dir = scratch_dir("manifest-snippets");
+        write_manifest(&dir, &m).unwrap();
+        assert_eq!(read_manifest(&dir).unwrap(), m);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("manifest.yaml")).unwrap(),
+            "attached_snippets:\n  - folder: All\n    snippets:\n      - default\n  \
+             - folder: Shared\n    snippets:\n      - office365\n      - rbi\n\
+             exported_at: \"2026-12-04T10:20:30Z\"\nfolders:\n  - dir: All\n    name: All\n\
+             skipped_snippets:\n  - rbi\n\
+             snippets:\n  - dir: office365\n    name: office365\n  - dir: a%2Fb\n    name: a/b\n\
+             tool_version: \"0.1.0\"\ntsg_id: \"1\"\n"
+        );
+    }
+
+    #[test]
+    fn a_manifest_with_no_attached_snippet_still_says_it_has_snippet_data() {
+        let mut m = manifest_with_folders(&["All"]);
+        m.snippets = Some(Snippets::default());
+        let dir = scratch_dir("manifest-no-snippets");
+        write_manifest(&dir, &m).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("manifest.yaml")).unwrap(),
+            "attached_snippets: []\nexported_at: \"2026-12-04T10:20:30Z\"\n\
+             folders:\n  - dir: All\n    name: All\ntool_version: \"0.1.0\"\ntsg_id: \"1\"\n"
+        );
+        assert_eq!(
+            read_manifest(&dir).unwrap().snippets,
+            Some(Snippets::default())
+        );
+        // An older manifest has no such key and no snippet data.
+        write_manifest(&dir, &manifest_with_folders(&["All"])).unwrap();
+        assert_eq!(read_manifest(&dir).unwrap().snippets, None);
+    }
+
+    #[test]
+    fn bad_snippet_data_in_a_manifest_is_refused() {
+        let base = "exported_at: x\nfolders:\n  - dir: All\n    name: All\ntool_version: x\n\
+                    tsg_id: x\n";
+        let cases = [
+            ("attached_snippets: x\n", "attached_snippets"),
+            (
+                "attached_snippets:\n  - folder: All\n",
+                "attached_snippets[0]",
+            ),
+            (
+                "attached_snippets:\n  - folder: All\n    snippets: []\n  - folder: All\n    \
+                 snippets: []\n",
+                "attached_snippets[1] repeats",
+            ),
+            (
+                "attached_snippets: []\nsnippets: x\n",
+                "\"snippets\" is not a list",
+            ),
+            (
+                "attached_snippets: []\nsnippets:\n  - name: a\n",
+                "snippets[0]",
+            ),
+            (
+                "attached_snippets: []\nsnippets:\n  - dir: \"../x\"\n    name: a\n",
+                "snippets[0] has no plain directory name",
+            ),
+            (
+                "attached_snippets: []\nsnippets:\n  - dir: a\n    name: a\n  - dir: A\n    \
+                 name: b\n",
+                "snippets[1] has the same directory",
+            ),
+            (
+                "attached_snippets: []\nsnippets:\n  - dir: a\n    name: a\n  - dir: b\n    \
+                 name: a\n",
+                "snippets[1] has the same name",
+            ),
+            (
+                "attached_snippets: []\nskipped_snippets: x\n",
+                "skipped_snippets",
+            ),
+            (
+                "attached_snippets: []\nsnippets:\n  - dir: a\n    name: \"\"\n",
+                "snippets[0] has an empty name",
+            ),
+        ];
+        for (extra, want) in cases {
+            let dir = scratch_dir("manifest-bad-snippets");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("manifest.yaml"), format!("{extra}{base}")).unwrap();
+            let err = format!("{:#}", read_manifest(&dir).unwrap_err());
+            assert!(err.contains(want), "{extra:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn snippet_keys_without_attached_snippets_are_not_read() {
+        let dir = scratch_dir("manifest-snippets-only");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.yaml"),
+            "exported_at: x\nfolders:\n  - dir: All\n    name: All\nskipped_snippets:\n  - b\n\
+             snippets:\n  - dir: a\n    name: a\ntool_version: x\ntsg_id: x\n",
+        )
+        .unwrap();
+        assert_eq!(read_manifest(&dir).unwrap().snippets, None);
+    }
+
+    #[test]
+    fn a_folder_directory_named_snippets_is_refused_only_next_to_snippet_rules() {
+        let mut m = manifest_with_folders(&["Snippets"]);
+        let dir = scratch_dir("manifest-snippets-dir");
+        write_manifest(&dir, &m).unwrap();
+        m.snippets = Some(Snippets::default());
+        write_manifest(&dir, &m).unwrap();
+        m.snippets = Some(snippet_data());
+        let err = format!("{:#}", write_manifest(&dir, &m).unwrap_err());
+        assert!(
+            err.contains("folders[0] uses the directory `snippets`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_marker_is_an_item_with_marker_keys_named_after_an_attached_snippet() {
+        let attached = snippet_data().attached;
+        let marker = |v: Value, listed: &str| is_marker(&attached, &v, listed);
+        assert!(marker(
+            json!({"folder": "Shared", "id": "1", "name": "rbi", "policy_type": "Security",
+                   "position": "pre"}),
+            "Mobile Users"
+        ));
+        assert!(marker(
+            json!({"folder": "All", "name": "default"}),
+            "Shared"
+        ));
+        assert!(
+            marker(json!({"name": "default"}), "All"),
+            "no folder: the listed one"
+        );
+        // Every key a marker may carry, and one more.
+        let mut full = json!({"folder": "Shared", "id": "1", "name": "rbi",
+                              "policy_type": "Security", "position": "pre"});
+        assert_eq!(full.as_object().unwrap().len(), MARKER_KEYS.len());
+        assert!(marker(full.clone(), "Shared"));
+        for extra in ["description", "disabled", "tag", "override_id"] {
+            let fields = full.as_object_mut().unwrap();
+            fields.insert(extra.to_string(), json!("x"));
+            assert!(!marker(full.clone(), "Shared"), "{extra}");
+            full.as_object_mut().unwrap().remove(extra);
+        }
+        // A snippet attached to another folder, an extra key, and odd types.
+        assert!(!marker(json!({"folder": "All", "name": "rbi"}), "All"));
+        assert!(!marker(json!({"folder": "Other", "name": "rbi"}), "Shared"));
+        assert!(!marker(
+            json!({"folder": "Shared", "name": "rbi", "action": "allow"}),
+            "Shared"
+        ));
+        assert!(!marker(
+            json!({"folder": "Shared", "name": "rbi", "snippet": "x"}),
+            "Shared"
+        ));
+        assert!(!marker(json!({"folder": "Shared"}), "Shared"));
+        assert!(!marker(json!({"folder": 1, "name": "rbi"}), "Shared"));
+        assert!(!marker(json!("rbi"), "Shared"));
+
+        let mut m = manifest_with_folders(&["Shared"]);
+        let item = json!({"folder": "Shared", "name": "rbi", "policy_type": "Security"});
+        assert!(!m.is_marker(&item, "Shared"), "no snippet data, no marker");
+        m.snippets = Some(snippet_data());
+        assert!(m.is_marker(&item, "Shared"));
     }
 
     #[test]
@@ -1492,6 +1889,7 @@ mod tests {
             ordered_collections: Vec::new(),
             collections: Vec::new(),
             before_discovery: false,
+            snippets: None,
         }
     }
 

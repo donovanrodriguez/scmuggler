@@ -37,6 +37,8 @@ pub struct Folder {
     pub listed_as: Option<String>,
     /// Number of ancestors among the discovered folders.
     pub depth: usize,
+    /// Names of the snippets attached to the folder, in listed order.
+    pub snippets: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -107,6 +109,7 @@ pub fn discover(items: &[Value]) -> Result<Discovery> {
         }
     };
     let mut parents: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut attached: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut unknown_types = BTreeSet::new();
     for (i, item) in items.iter().enumerate() {
         let Some(kind) = item.get("type").and_then(Value::as_str) else {
@@ -130,6 +133,10 @@ pub fn discover(items: &[Value]) -> Result<Discovery> {
         if parents.insert(name, parent).is_some() {
             bail!("folders listing: item {i} repeats the name of an earlier folder");
         }
+        let snippets = item.get("snippets").and_then(Value::as_array);
+        let snippets = snippets.into_iter().flatten().filter_map(Value::as_str);
+        let named = snippets.filter(|s| !s.is_empty());
+        attached.insert(name, named.map(str::to_string).collect());
     }
 
     let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -152,6 +159,7 @@ pub fn discover(items: &[Value]) -> Result<Discovery> {
             name: name.to_string(),
             listed_as: renamed.then(|| SHARED_LISTED_AS.to_string()),
             depth,
+            snippets: attached.remove(name).unwrap_or_default(),
         });
         if let Some(kids) = children.get(name) {
             stack.extend(kids.iter().rev().map(|k| (*k, depth + 1)));
@@ -286,7 +294,7 @@ impl Tree {
 /// different names never give the same result and the result has no path
 /// separator, no leading `.`, and only printable ASCII. A name Windows
 /// reserves (`CON`, `NUL`, `COM1`, ...) or that equals a manifest file name
-/// gets its first character encoded.
+/// or the snippet directory (`snippets`) gets its first character encoded.
 pub fn dir_name(name: &str) -> Result<String> {
     if name.is_empty() {
         bail!("a folder name is empty, so it cannot become a directory name");
@@ -325,11 +333,13 @@ fn push_encoded(out: &mut String, c: char) {
     }
 }
 
-/// Names that cannot be used as they are: the manifest files, and the device
-/// names Windows reserves with or without an extension.
+/// Names that cannot be used as they are: the manifest files, the directory
+/// that holds the snippet rules, and the device names Windows reserves with
+/// or without an extension.
 fn is_reserved(dir: &str) -> bool {
     if dir.eq_ignore_ascii_case(crate::snapshot::MANIFEST)
         || dir.eq_ignore_ascii_case(crate::snapshot::OLD_MANIFEST)
+        || dir.eq_ignore_ascii_case(crate::snapshot::SNIPPETS_DIR)
     {
         return true;
     }
@@ -379,6 +389,38 @@ mod tests {
             .iter()
             .map(|f| (f.name.as_str(), f.depth))
             .collect()
+    }
+
+    #[test]
+    fn discover_keeps_the_snippets_attached_to_each_folder() {
+        let with = |name: &str, parent: &str, snippets: Value| {
+            let mut f = folder(name, parent, "container");
+            let fields = f.as_object_mut().unwrap();
+            fields.insert("snippets".to_string(), snippets);
+            f
+        };
+        let shared = with("Prisma Access", "All", json!(["office365", "rbi"]));
+        let all = with("All", "", json!(["default", 7, ""]));
+        let odd = with("odd", "All", json!("default"));
+        let d = discover(&[shared, odd, all]).unwrap();
+        let attached: Vec<(&str, Vec<&str>)> = d
+            .folders
+            .iter()
+            .map(|f| {
+                (
+                    f.name.as_str(),
+                    f.snippets.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            attached,
+            [
+                ("All", vec!["default"]),
+                ("Shared", vec!["office365", "rbi"]),
+                ("odd", vec![]),
+            ]
+        );
     }
 
     #[test]
@@ -635,6 +677,7 @@ mod tests {
                 name: n.to_string(),
                 listed_as: None,
                 depth: 0,
+                snippets: Vec::new(),
             })
             .collect()
     }
@@ -656,6 +699,7 @@ mod tests {
             name: name.to_string(),
             listed_as: None,
             depth: *depth,
+            snippets: Vec::new(),
         })
         .collect();
         let below = |names: &[&str]| -> Vec<String> {
@@ -841,6 +885,8 @@ mod tests {
             ("a:b*c?d\"e<f>g|h", "a%3Ab%2Ac%3Fd%22e%3Cf%3Eg%7Ch"),
             ("manifest.yaml", "%6Danifest.yaml"),
             ("Manifest.JSON", "%4Danifest.JSON"),
+            ("snippets", "%73nippets"),
+            ("Snippets", "%53nippets"),
             ("CON", "%43ON"),
             ("nul", "%6Eul"),
             ("com1.txt", "%63om1.txt"),
@@ -947,6 +993,7 @@ mod tests {
             name: format!("f{depth}"),
             listed_as: None,
             depth,
+            snippets: Vec::new(),
         };
         let d = Discovery {
             folders: vec![at(1), at(MAX_INDENT_LEVELS), at(MAX_INDENT_LEVELS + 1)],

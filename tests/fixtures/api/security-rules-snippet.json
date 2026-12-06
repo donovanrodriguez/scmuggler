@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"action": "allow", "application": ["example-app"], "category": ["any"], "description": "Synthetic snippet rule", "destination": ["any"], "from": ["any"], "id": "00000000-0000-4000-8000-000000000701", "log_end": true, "log_setting": "example-log-forwarding", "name": "example-snippet-allow", "policy_type": "Security", "service": ["application-default"], "snippet": "example-snippet", "source": ["any"], "source_user": ["any"], "tag": ["example-tag"], "to": ["any"]},
+    {"allow_url_category": [{"name": "example-category", "position": "1"}], "description": "Synthetic web security rule of a snippet", "id": "00000000-0000-4000-8000-000000000702", "log_settings": {"log_sessions": true}, "name": "example-snippet-web", "policy_type": "Internet", "security_settings": {"anti_spyware": "yes"}, "snippet": "example-snippet", "source": ["any"], "source_user": ["any"], "tag": ["example-tag"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

@@ -16,6 +16,8 @@
 //! - An object is planned only in the folder that defines it. The copies a
 //!   descendant folder inherits, objects from snippets, and objects without
 //!   a name are not planned.
+//! - A snippet's rules and the marker a rulebase holds for an attached
+//!   snippet are never written or moved. A difference in them is a note.
 //! - Creates and updates come first, each after the creates it refers to,
 //!   then the moves, then the deletes, each before the deletes it refers
 //!   to.
@@ -198,8 +200,9 @@ fn rulebases(c: &Collection) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// A rule the API listed without its content (see "Stub security rules" in
-/// CLAUDE.md). Writing one would send a rule with no action.
+/// A rule held without its content. Writing one would send a rule with no
+/// action. A snapshot from before item 9.5 holds snippet markers this way,
+/// and a web security rule has no `action` either.
 fn is_stub(c: &Collection, value: &Value) -> bool {
     c.ordered && value.get("action").is_none()
 }
@@ -343,13 +346,15 @@ fn rule_token(c: &Collection, key: &ObjectKey, value: &Value) -> RuleToken {
 /// to be the place of the first rule of that folder in the listing, or,
 /// when the listing has none, right above the first rule of a folder
 /// `below` it (what `top` does in a folder with inherited rules is not
-/// verified). A created rule is not in `list` yet and is put in the same
-/// way.
+/// verified). A snippet marker (`markers`) does not count as a rule of its
+/// folder there, unless the folder lists nothing else. A created rule is not
+/// in `list` yet and is put in the same way.
 fn after_moves(
     mut list: Vec<RuleToken>,
     collection: &str,
     arranged: &BTreeMap<Place, Vec<(ObjectKey, bool)>>,
     below: &dyn Fn(&str, &str) -> bool,
+    markers: &BTreeSet<ObjectKey>,
 ) -> Vec<RuleToken> {
     for ((folder, _), order) in arranged.iter().filter(|((_, c), _)| *c == collection) {
         let mut above: Option<RuleToken> = None;
@@ -361,7 +366,8 @@ fn after_moves(
                     Some(above) => list.iter().position(|t| t == above).map(|i| i + 1),
                     None => list
                         .iter()
-                        .position(|t| t.0.folder == *folder)
+                        .position(|t| t.0.folder == *folder && !markers.contains(&t.0))
+                        .or_else(|| list.iter().position(|t| t.0.folder == *folder))
                         .or_else(|| list.iter().position(|t| below(&t.0.folder, folder))),
                 };
                 list.insert(at.unwrap_or(list.len()), token.clone());
@@ -469,6 +475,8 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
     let mut one_sided: BTreeSet<&str> = BTreeSet::new();
     let mut unordered: BTreeSet<Place> = BTreeSet::new();
     let mut reordered: Vec<(&str, &'static str)> = Vec::new();
+    // Differences in the rules of each snippet, an order change included.
+    let mut snippet_changes: BTreeMap<&str, usize> = BTreeMap::new();
     for item in &report.items {
         match item {
             Item::NotCompared {
@@ -487,6 +495,16 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                     "{subject}: {}",
                     diff::why_not_compared(why, &shown)
                 ));
+            }
+            Item::SnippetNotCompared { snippet, why } => {
+                notes.push(format!(
+                    "{}: {}",
+                    diff::snippet_subject(snippet),
+                    diff::why_not_compared(why, &shown)
+                ));
+            }
+            Item::OrderChanged { place, .. } if place.snippet => {
+                *snippet_changes.entry(place.folder.as_str()).or_default() += 1;
             }
             Item::OrderChanged { place, .. } => {
                 reordered.push((place.folder.as_str(), place.collection));
@@ -529,6 +547,10 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             Item::Deleted { place, key, .. } => (place, key, Kind::Delete),
             _ => continue,
         };
+        if place.snippet {
+            *snippet_changes.entry(place.folder.as_str()).or_default() += 1;
+            continue;
+        }
         if one_sided.contains(place.folder.as_str()) {
             continue;
         }
@@ -619,10 +641,34 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
         };
         let stub_note = |verb: &str| {
             format!(
-                "{label}: the snapshot holds this rule without its content (no `action`, see \
-                 roadmap item 9.5), so it is not {verb}"
+                "{label}: the snapshot holds this rule without its content (no `action`), so it \
+                 is not {verb}"
             )
         };
+        // A marker stands for the rules of a snippet attached to the folder.
+        let marker = c.ordered
+            && match item {
+                Item::Added { value, .. } => snap.manifest().is_marker(value, &place.folder),
+                Item::Deleted { value, .. } => live.manifest().is_marker(value, &place.folder),
+                Item::Modified { before, after, .. } => {
+                    live.manifest().is_marker(before, &place.folder)
+                        || snap.manifest().is_marker(after, &place.folder)
+                }
+                _ => false,
+            };
+        if marker {
+            note_once(format!(
+                "{label}: marks where the rules of the snippet {} sit in this rulebase, and \
+                 scmuggler does not attach or detach a snippet, so it is not {}",
+                printable(&name),
+                match kind {
+                    Kind::Create => "created",
+                    Kind::Update => "updated",
+                    Kind::Delete => "deleted",
+                }
+            ));
+            continue;
+        }
         let unwritable = |body: &Value| {
             client::write_refusal(&at.folder, body).map(|why| {
                 format!("{label}: a write request cannot carry this object ({why}); not planned")
@@ -762,6 +808,15 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             notes.push(text);
         }
     }
+    for (snippet, count) in &snippet_changes {
+        notes.push(format!(
+            "snippet {}/{}: {count} difference(s) between the tenant and {}; scmuggler does not \
+             write the rules of a snippet, so nothing is planned for them",
+            printable(snippet),
+            client::SNIPPET_RULES.name,
+            snap.shown()
+        ));
+    }
     for ((folder, collection), count) in &nameless {
         notes.push(format!(
             "{}/{collection}: {count} change(s) to objects without a name, which cannot be \
@@ -792,6 +847,14 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                     live.shown()
                 ));
             }
+        }
+        for snippet in live.manifest().snippets.iter().flat_map(|s| &s.skipped) {
+            notes.push(format!(
+                "snippet {}/{}: {} did not list it, {unchecked}",
+                printable(snippet),
+                client::SNIPPET_RULES.name,
+                live.shown()
+            ));
         }
     }
 
@@ -858,9 +921,10 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
         .collect();
     if !nameable.is_empty() {
         let mut stubs: BTreeMap<(&str, &'static str), BTreeSet<&ObjectKey>> = BTreeMap::new();
-        for ((_, collection), listing) in &after {
+        for ((listed_in, collection), listing) in &after {
             let c = collection_named(collection).1;
-            for (key, _) in listing.iter().filter(|(_, v)| is_stub(c, v)) {
+            let stub = |v: &Value| is_stub(c, v) && !live.manifest().is_marker(v, listed_in);
+            for (key, _) in listing.iter().filter(|(_, v)| stub(v)) {
                 stubs
                     .entry((key.folder.as_str(), *collection))
                     .or_default()
@@ -875,11 +939,34 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             if in_reach > 0 {
                 notes.push(format!(
                     "{}/{collection}: {} listed {} rule(s) of this folder without content (no \
-                     `action`, see roadmap item 9.5), so references from them to the {in_reach} \
-                     object(s) to delete that they can name were not checked",
+                     `action`), so references from them to the {in_reach} object(s) to delete \
+                     that they can name were not checked",
                     printable(folder),
                     live.shown(),
                     rules.len()
+                ));
+            }
+        }
+        // The same holds for a snippet rule the tenant listed without
+        // content. A web security rule has no `action` by its schema.
+        let attached = live.manifest().snippets.iter().flat_map(|s| &s.attached);
+        let names: BTreeSet<&String> = attached.flat_map(|(_, names)| names).collect();
+        for name in names {
+            let rules = live.snippet_rules(name)?.unwrap_or_default();
+            let web = |v: &Value| v.get("policy_type").and_then(Value::as_str) == Some("Internet");
+            let empty = rules
+                .iter()
+                .filter(|v| v.get("action").is_none() && !web(v))
+                .count();
+            if empty > 0 {
+                notes.push(format!(
+                    "snippet {}/{}: {} listed {empty} rule(s) of this snippet without content \
+                     (no `action`), so references from them to the {} object(s) to delete were \
+                     not checked",
+                    printable(name),
+                    client::SNIPPET_RULES.name,
+                    live.shown(),
+                    nameable.len()
                 ));
             }
         }
@@ -948,47 +1035,80 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             .or_default()
             .push(p);
     }
-    let mut referrers: BTreeMap<(&'static str, &ObjectKey), BTreeSet<String>> = BTreeMap::new();
+    // The rules of a snippet take effect in the folder the snippet is
+    // attached to and in every folder below it, so they are referrers in
+    // each of those folders' listings.
+    let mut snippet_rules: Vec<(&str, &str, Vec<Value>)> = Vec::new();
+    if !deleted.is_empty() {
+        let attached = live.manifest().snippets.iter().flat_map(|s| &s.attached);
+        for (folder, names) in attached {
+            for name in names {
+                if let Some(rules) = live.snippet_rules(name)? {
+                    snippet_rules.push((folder, name, rules));
+                }
+            }
+        }
+    }
+    let listed_folders: BTreeSet<&str> = after.keys().map(|(folder, _)| folder.as_str()).collect();
+    let mut candidates: Vec<(&str, &'static str, String, &Value)> = Vec::new();
     for ((folder, collection), listing) in &after {
         for (referrer, value) in listing {
-            for (reference, name) in references(collection, value) {
-                let mut left: Vec<(&'static str, &ObjectKey)> = Vec::new();
-                for t in reference.to {
-                    if has_listing(&before_names, folder, t) {
-                        left.extend(
-                            named(&before_names, folder, t, name)
-                                .iter()
-                                .map(|key| (*t, *key))
-                                .filter(|hit| deleted.contains(hit)),
-                        );
-                    } else {
-                        left.extend(
-                            deletes_named
-                                .get(&(*t, name))
-                                .into_iter()
-                                .flatten()
-                                .filter(|p| tree.sees(folder, &p.key.folder))
-                                .map(|p| (*t, &p.key)),
-                        );
-                    }
-                }
-                let still_resolves = reference
-                    .to
-                    .iter()
-                    .any(|t| !named(&after_names, folder, t, name).is_empty());
-                if left.is_empty() || still_resolves {
-                    continue;
-                }
+            let label = format!(
+                "{}/{}/{}",
+                printable(&referrer.folder),
+                collection,
+                printable(referrer.name.as_deref().unwrap_or("(no name)"))
+            );
+            candidates.push((folder, collection, label, value));
+        }
+    }
+    for (attached_to, snippet, rules) in &snippet_rules {
+        let c = client::SNIPPET_RULES.name;
+        for folder in listed_folders.iter().filter(|f| tree.sees(f, attached_to)) {
+            for value in rules {
+                let name = value.get("name").and_then(Value::as_str);
                 let label = format!(
-                    "{}/{}/{} ({})",
-                    printable(&referrer.folder),
-                    collection,
-                    printable(referrer.name.as_deref().unwrap_or("(no name)")),
-                    reference.field
+                    "snippet {}/{c}/{}",
+                    printable(snippet),
+                    printable(name.unwrap_or("(no name)"))
                 );
-                for hit in left {
-                    referrers.entry(hit).or_default().insert(label.clone());
+                candidates.push((folder, c, label, value));
+            }
+        }
+    }
+    let mut referrers: BTreeMap<(&'static str, &ObjectKey), BTreeSet<String>> = BTreeMap::new();
+    for (folder, collection, label, value) in candidates {
+        for (reference, name) in references(collection, value) {
+            let mut left: Vec<(&'static str, &ObjectKey)> = Vec::new();
+            for t in reference.to {
+                if has_listing(&before_names, folder, t) {
+                    left.extend(
+                        named(&before_names, folder, t, name)
+                            .iter()
+                            .map(|key| (*t, *key))
+                            .filter(|hit| deleted.contains(hit)),
+                    );
+                } else {
+                    left.extend(
+                        deletes_named
+                            .get(&(*t, name))
+                            .into_iter()
+                            .flatten()
+                            .filter(|p| tree.sees(folder, &p.key.folder))
+                            .map(|p| (*t, &p.key)),
+                    );
                 }
+            }
+            let still_resolves = reference
+                .to
+                .iter()
+                .any(|t| !named(&after_names, folder, t, name).is_empty());
+            if left.is_empty() || still_resolves {
+                continue;
+            }
+            let label = format!("{label} ({})", reference.field);
+            for hit in left {
+                referrers.entry(hit).or_default().insert(label.clone());
             }
         }
     }
@@ -1046,8 +1166,21 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             ) else {
                 continue;
             };
+            // A snippet marker on either side is no rule and never moves.
+            let mut markers: BTreeSet<ObjectKey> = listed(&before, &folder.name, c.name)
+                .iter()
+                .filter(|(_, v)| live.manifest().is_marker(v, &folder.name))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let in_snapshot = wanted
+                .iter()
+                .filter(|v| snap.manifest().is_marker(v, &folder.name));
+            markers.extend(in_snapshot.map(|v| ObjectKey::of(v, &folder.name)));
             let own = |key: &ObjectKey| {
-                key.folder == folder.name && key.snippet.is_none() && key.name.is_some()
+                key.folder == folder.name
+                    && key.snippet.is_none()
+                    && key.name.is_some()
+                    && !markers.contains(key)
             };
             let current: Vec<ObjectKey> = listed(&before, &folder.name, c.name)
                 .iter()
@@ -1201,10 +1334,16 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             let in_tenant: BTreeSet<&RuleToken> = now.iter().collect();
             let kept: BTreeSet<&RuleToken> = kept.iter().collect();
             let in_snapshot: BTreeSet<&RuleToken> = wanted.iter().collect();
-            let moved: Vec<RuleToken> = after_moves(now.clone(), collection, &arranged, &below)
-                .into_iter()
-                .filter(|t| kept.contains(t))
+            let markers: BTreeSet<ObjectKey> = listed(&before, folder, collection)
+                .iter()
+                .filter(|(_, v)| live.manifest().is_marker(v, folder))
+                .map(|(k, _)| k.clone())
                 .collect();
+            let moved: Vec<RuleToken> =
+                after_moves(now.clone(), collection, &arranged, &below, &markers)
+                    .into_iter()
+                    .filter(|t| kept.contains(t))
+                    .collect();
             // A place the plan leaves as it is was compared by `diff`.
             let touched = kept.iter().any(|t| !in_tenant.contains(t))
                 || !moved.iter().eq(now.iter().filter(|t| kept.contains(t)));
@@ -1217,8 +1356,8 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                 notes.push(format!(
                     "{}/{collection}: the order of the rules differs in a way the planned moves \
                      do not change (a rule is moved only in the folder that defines it, and a \
-                     rule without a name, a snippet rule, or a rule of a folder the plan does \
-                     not cover is never moved); that order is left as it is",
+                     rule without a name, a snippet rule, a snippet marker, or a rule of a \
+                     folder the plan does not cover is never moved); that order is left as it is",
                     printable(folder)
                 ));
             }
@@ -1795,6 +1934,7 @@ mod tests {
             ordered_collections: names(true),
             collections: names(false),
             before_discovery: false,
+            snippets: None,
         }
     }
 
@@ -1802,8 +1942,23 @@ mod tests {
     /// every folder has a listing (empty unless given), ids are recorded
     /// from the raw items, and the items are canonicalized.
     fn side_with(shown: &str, manifest: Manifest, files: Files) -> (Snapshot, IdMap) {
+        side_with_snippets(shown, manifest, files, Vec::new())
+    }
+
+    /// As `side_with`, plus the rules of the snippets the manifest names.
+    fn side_with_snippets(
+        shown: &str,
+        manifest: Manifest,
+        files: Files,
+        snippet_rules: Vec<(&str, Vec<Value>)>,
+    ) -> (Snapshot, IdMap) {
         let mut ids = IdMap::default();
         let mut canonical = Vec::new();
+        for (name, rules) in snippet_rules {
+            let c = &client::SNIPPET_RULES;
+            let dir = snapshot::snippet_dir(name);
+            canonical.push((dir, c.name, snapshot::canonicalize(rules, c)));
+        }
         for folder in &manifest.folders {
             for c in EXPORT_PATHS {
                 if folder.unavailable.iter().any(|u| u == c.name) {
@@ -1823,6 +1978,7 @@ mod tests {
             files: canonical,
             ids: IdMap::default(),
             tree: Tree::default(),
+            warnings: Vec::new(),
         };
         (Snapshot::pulled(shown, pulled), ids)
     }
@@ -1894,6 +2050,7 @@ mod tests {
                 files,
                 ids: IdMap::default(),
                 tree: Tree::default(),
+                warnings: Vec::new(),
             },
         )
     }
@@ -5826,8 +5983,8 @@ mod tests {
         let note = |place: &str, rules: usize, objects: usize| {
             format!(
                 "{place}: tenant:lab listed {rules} rule(s) of this folder without content (no \
-                 `action`, see roadmap item 9.5), so references from them to the {objects} \
-                 object(s) to delete that they can name were not checked"
+                 `action`), so references from them to the {objects} object(s) to delete that \
+                 they can name were not checked"
             )
         };
         assert_eq!(
@@ -6596,8 +6753,8 @@ mod tests {
         format!(
             "{place}: the order of the rules differs in a way the planned moves do not change \
              (a rule is moved only in the folder that defines it, and a rule without a name, \
-             a snippet rule, or a rule of a folder the plan does not cover is never moved); \
-             that order is left as it is"
+             a snippet rule, a snippet marker, or a rule of a folder the plan does not cover is \
+             never moved); that order is left as it is"
         )
     }
 
@@ -7091,5 +7248,681 @@ mod tests {
                 plan.notes
             );
         }
+    }
+
+    /// A manifest as an export since item 9.5 writes it: `attached` gives
+    /// the snippets of each folder, `held` the snippets whose rules the
+    /// side holds, and `skipped` the ones the API refused.
+    fn snippet_manifest(
+        tsg: &str,
+        folders: &[&str],
+        attached: &[(&str, &[&str])],
+        held: &[&str],
+        skipped: &[&str],
+    ) -> Manifest {
+        let mut m = manifest(tsg, folders);
+        m.snippets = Some(snapshot::Snippets {
+            attached: attached
+                .iter()
+                .map(|(f, names)| (f.to_string(), names.iter().map(|n| n.to_string()).collect()))
+                .collect(),
+            exported: held
+                .iter()
+                .map(|n| snapshot::SnippetEntry {
+                    name: n.to_string(),
+                    dir: n.to_string(),
+                })
+                .collect(),
+            skipped: skipped.iter().map(|n| n.to_string()).collect(),
+        });
+        m
+    }
+
+    fn marker(n: u32, name: &str, folder: &str) -> Value {
+        json!({"id": (id(n)), "name": name, "folder": folder, "policy_type": "Security"})
+    }
+
+    const ATTACHED: &[(&str, &[&str])] = &[("All", &["s-all"]), ("Shared", &["s1", "s2"])];
+
+    /// A tenant side and a snapshot side with the snippets of `ATTACHED`
+    /// and no snippet rules.
+    fn marked_sides(live_files: Files, snap_files: Files) -> ((Snapshot, IdMap), Snapshot) {
+        let folders = ["All", "Shared"];
+        let manifest = |tsg: &str| snippet_manifest(tsg, &folders, ATTACHED, &[], &[]);
+        (
+            side_with("tenant:lab", manifest("tsg-lab"), live_files),
+            side_with("snap", manifest("tsg-src"), snap_files).0,
+        )
+    }
+
+    #[test]
+    fn a_snippet_marker_is_never_created_updated_deleted_or_moved() {
+        let (live, snap) = marked_sides(
+            vec![(
+                "Shared",
+                "security-rules",
+                vec![
+                    marker(1, "s1", "Shared"),
+                    rule(2, "a", "Shared"),
+                    rule(3, "b", "Shared"),
+                ],
+            )],
+            vec![(
+                "Shared",
+                "security-rules",
+                vec![
+                    rule(2, "a", "Shared"),
+                    rule(3, "b", "Shared"),
+                    marker(4, "s2", "Shared"),
+                ],
+            )],
+        );
+        let plan = planned(&live, &snap);
+        assert_eq!(brief(&plan), Vec::<String>::new());
+        let note = |name: &str, verb: &str| {
+            format!(
+                "Shared/security-rules/{name}: marks where the rules of the snippet {name} sit \
+                 in this rulebase, and scmuggler does not attach or detach a snippet, so it is \
+                 not {verb}"
+            )
+        };
+        assert_eq!(plan.notes, [note("s2", "created"), note("s1", "deleted")]);
+    }
+
+    #[test]
+    fn a_marker_that_changed_places_is_noted_and_not_moved() {
+        let rules = |order: [usize; 3]| {
+            let all = [
+                marker(1, "s1", "Shared"),
+                rule(2, "a", "Shared"),
+                rule(3, "b", "Shared"),
+            ];
+            vec![(
+                "Shared",
+                "security-rules",
+                order.iter().map(|i| all[*i].clone()).collect(),
+            )]
+        };
+        let (live, snap) = marked_sides(rules([0, 1, 2]), rules([1, 0, 2]));
+        let plan = planned(&live, &snap);
+        assert_eq!(brief(&plan), Vec::<String>::new());
+        assert_eq!(plan.notes, [order_note("Shared/security-rules")]);
+
+        // The same listings without snippet data: the item is a rule to move.
+        let unmarked =
+            |files| side_with("tenant:lab", manifest("tsg-lab", &["All", "Shared"]), files);
+        let old_live = unmarked(rules([0, 1, 2]));
+        let old_snap = unmarked(rules([1, 0, 2])).0;
+        assert_eq!(brief(&planned(&old_live, &old_snap)).len(), 1);
+    }
+
+    #[test]
+    fn a_created_rule_goes_below_the_markers_of_its_folder() {
+        let (live, snap) = marked_sides(
+            vec![(
+                "Shared",
+                "security-rules",
+                vec![marker(1, "s1", "Shared"), rule(2, "a", "Shared")],
+            )],
+            vec![(
+                "Shared",
+                "security-rules",
+                vec![
+                    marker(1, "s1", "Shared"),
+                    rule(3, "new", "Shared"),
+                    rule(2, "a", "Shared"),
+                ],
+            )],
+        );
+        let plan = planned(&live, &snap);
+        assert_eq!(
+            brief(&plan),
+            [
+                "create Shared/security-rules/new",
+                "move Shared/security-rules/new top"
+            ]
+        );
+        assert_eq!(plan.notes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_marker_is_no_stub_for_the_delete_check_and_a_rule_without_content_still_is() {
+        let t = tag(7, "t", "Shared");
+        let rules = vec![
+            marker(1, "s1", "Shared"),
+            marker(2, "s2", "Shared"),
+            json!({"id": (id(3)), "name": "empty", "folder": "Shared", "policy_type": "Security"}),
+        ];
+        let (live, snap) = marked_sides(
+            vec![
+                ("Shared", "tags", vec![t]),
+                ("Shared", "security-rules", rules.clone()),
+            ],
+            vec![("Shared", "security-rules", rules.clone())],
+        );
+        let plan = planned(&live, &snap);
+        assert_eq!(brief(&plan), ["delete Shared/tags/t"]);
+        assert_eq!(
+            plan.notes,
+            ["Shared/security-rules: tenant:lab listed 1 rule(s) of this folder without content \
+              (no `action`), so references from them to the 1 object(s) to delete that they can \
+              name were not checked"]
+        );
+
+        let (live, snap) = marked_sides(
+            vec![
+                ("Shared", "tags", vec![tag(7, "t", "Shared")]),
+                ("Shared", "security-rules", rules[..2].to_vec()),
+            ],
+            vec![("Shared", "security-rules", rules[..2].to_vec())],
+        );
+        assert_eq!(planned(&live, &snap).notes, Vec::<String>::new());
+    }
+
+    /// `All` with the tag `t`, and `Shared` and `Other` below it. The rule
+    /// `uses-t` of the snippet `s` carries the tag. The snapshot has no tag.
+    fn sides_with_a_tagged_snippet_rule(
+        attached_to: &'static str,
+        tag_in: &'static str,
+        skipped: bool,
+    ) -> ((Snapshot, IdMap), Snapshot, Tree) {
+        let folders = ["All", "Shared", "Other"];
+        let tree = Tree::from_pairs(&[("Shared", "All"), ("Other", "All")]);
+        let attached: &[(&str, &[&str])] = &[(attached_to, &["s"])];
+        let seen_in: Vec<&str> = folders
+            .iter()
+            .copied()
+            .filter(|f| tree.sees(f, tag_in))
+            .collect();
+        let tags: Files = seen_in
+            .iter()
+            .map(|f| (*f, "tags", vec![tag(7, "t", tag_in)]))
+            .collect();
+        let uses_t = json!({"id": (id(9)), "name": "uses-t", "snippet": "s", "action": "allow",
+                            "tag": ["t"]});
+        let (held, missing): (&[&str], &[&str]) = match skipped {
+            true => (&[], &["s"]),
+            false => (&["s"], &[]),
+        };
+        let rules = match skipped {
+            true => Vec::new(),
+            false => vec![("s", vec![uses_t.clone()])],
+        };
+        let live = side_with_snippets(
+            "tenant:lab",
+            snippet_manifest("tsg-lab", &folders, attached, held, missing),
+            tags,
+            rules.clone(),
+        );
+        let snap = side_with_snippets(
+            "snap",
+            snippet_manifest("tsg-src", &folders, attached, held, missing),
+            Vec::new(),
+            rules,
+        )
+        .0;
+        (live, snap, tree)
+    }
+
+    #[test]
+    fn a_delete_is_refused_when_a_rule_of_an_attached_snippet_names_the_object() {
+        let (live, snap, tree) = sides_with_a_tagged_snippet_rule("All", "All", false);
+        assert_eq!(
+            refused_in(&live, &snap, &tree),
+            "the import cannot be planned (1 problem(s)):\n  - cannot delete All/tags/t: still \
+             referenced by snippet s/security-rules/uses-t (tag), which the plan leaves in \
+             place; remove the reference in the snapshot's source or keep the object"
+        );
+        // The snippet's rules also apply in the folders below the one it is
+        // attached to, where they can name an object defined there.
+        let (live, snap, tree) = sides_with_a_tagged_snippet_rule("All", "Shared", false);
+        let text = refused_in(&live, &snap, &tree);
+        assert!(
+            text.contains("cannot delete Shared/tags/t: still referenced by snippet s/"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_snippet_attached_elsewhere_does_not_hold_back_a_delete() {
+        let (live, snap, tree) = sides_with_a_tagged_snippet_rule("Other", "Shared", false);
+        let plan = planned_in(&live, &snap, &tree);
+        assert_eq!(brief(&plan), ["delete Shared/tags/t"]);
+        assert_eq!(plan.notes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_delete_notes_a_snippet_whose_rules_the_tenant_did_not_list() {
+        let (live, snap, tree) = sides_with_a_tagged_snippet_rule("All", "All", true);
+        let plan = planned_in(&live, &snap, &tree);
+        assert_eq!(brief(&plan), ["delete All/tags/t"]);
+        assert_eq!(
+            plan.notes,
+            [
+                "snippet s/security-rules: tenant:lab did not list it, so references from it to \
+              the 1 object(s) to delete were not checked"
+            ]
+        );
+    }
+
+    #[test]
+    fn differences_in_snippet_rules_are_noted_and_never_planned() {
+        let folders = ["All"];
+        let attached: &[(&str, &[&str])] = &[("All", &["s", "gone\u{1b}"])];
+        let snippet_rule = |n: u32, name: &str, action: &str| json!({"id": (id(n)), "name": name, "snippet": "s", "action": action});
+        let live = side_with_snippets(
+            "tenant:lab",
+            snippet_manifest("tsg-lab", &folders, attached, &["s"], &[]),
+            Vec::new(),
+            vec![(
+                "s",
+                vec![
+                    snippet_rule(1, "a", "allow"),
+                    snippet_rule(2, "b", "allow"),
+                    snippet_rule(3, "old", "allow"),
+                ],
+            )],
+        );
+        let snap = side_with_snippets(
+            "snap",
+            snippet_manifest("tsg-src", &folders, attached, &["s", "gone\u{1b}"], &[]),
+            Vec::new(),
+            vec![
+                (
+                    "s",
+                    vec![
+                        snippet_rule(2, "b", "allow"),
+                        snippet_rule(1, "a", "deny"),
+                        snippet_rule(4, "new", "allow"),
+                    ],
+                ),
+                ("gone\u{1b}", Vec::new()),
+            ],
+        )
+        .0;
+        let plan = planned(&live, &snap);
+        assert_eq!(brief(&plan), Vec::<String>::new());
+        assert_eq!(
+            plan.notes,
+            [
+                "snippet gone\\u{1b}/security-rules: not exported to tenant:lab (the snippet is \
+                 attached to no folder that export covers), not compared",
+                "snippet s/security-rules: 4 difference(s) between the tenant and snap; scmuggler \
+                 does not write the rules of a snippet, so nothing is planned for them",
+            ]
+        );
+        assert!(render(&plan)
+            .ends_with("nothing to do in what was planned; 2 marked `?` not planned\n"));
+    }
+
+    #[test]
+    fn a_snapshot_from_before_snippet_rules_gets_one_note() {
+        let folders = ["All"];
+        let attached: &[(&str, &[&str])] = &[("All", &["s"])];
+        let stub = json!({"id": (id(1)), "name": "s", "folder": "All", "policy_type": "Security"});
+        let live = side_with_snippets(
+            "tenant:lab",
+            snippet_manifest("tsg-lab", &folders, attached, &["s"], &[]),
+            vec![("All", "security-rules", vec![stub.clone()])],
+            vec![("s", Vec::new())],
+        );
+        let old = snap(&folders, vec![("All", "security-rules", vec![stub])]);
+        let plan = planned(&live, &old);
+        assert_eq!(brief(&plan), Vec::<String>::new());
+        assert_eq!(
+            plan.notes,
+            ["snippet rules: not exported to snap (written before snippet rules were exported), \
+              not compared"]
+        );
+    }
+
+    fn marker_note(name: &str, verb: &str) -> String {
+        format!(
+            "Shared/security-rules/{name}: marks where the rules of the snippet {name} sit in \
+             this rulebase, and scmuggler does not attach or detach a snippet, so it is not {verb}"
+        )
+    }
+
+    /// A side with the snippets of `ATTACHED` recorded, and one without
+    /// snippet data, as a snapshot from before item 9.5 is.
+    fn knowing(shown: &str, rules: Vec<Value>) -> (Snapshot, IdMap) {
+        let manifest = snippet_manifest("tsg", &["All", "Shared"], ATTACHED, &[], &[]);
+        side_with(shown, manifest, vec![("Shared", "security-rules", rules)])
+    }
+
+    fn unknowing(shown: &str, rules: Vec<Value>) -> (Snapshot, IdMap) {
+        let manifest = manifest("tsg", &["All", "Shared"]);
+        side_with(shown, manifest, vec![("Shared", "security-rules", rules)])
+    }
+
+    fn three() -> [Value; 3] {
+        [
+            marker(1, "s1", "Shared"),
+            rule(2, "a", "Shared"),
+            rule(3, "b", "Shared"),
+        ]
+    }
+
+    #[test]
+    fn a_marker_only_the_tenant_knows_is_not_deleted() {
+        let [m, a, b] = three();
+        let live = knowing("tenant:lab", vec![m, a.clone(), b.clone()]);
+        let old = unknowing("snap", vec![a, b]).0;
+        let plan = planned(&live, &old);
+        assert_eq!(brief(&plan), Vec::<String>::new());
+        assert_eq!(plan.notes, [marker_note("s1", "deleted")]);
+    }
+
+    #[test]
+    fn a_marker_that_only_one_side_knows_is_not_moved() {
+        let [m, a, b] = three();
+        let first = vec![m.clone(), a.clone(), b.clone()];
+        let second = vec![a, m, b];
+        // The tenant knows the marker and the snapshot is an older one.
+        let plan = planned(
+            &knowing("tenant:lab", first.clone()),
+            &unknowing("snap", second.clone()).0,
+        );
+        assert_eq!(brief(&plan), Vec::<String>::new());
+        assert_eq!(plan.notes, [order_note("Shared/security-rules")]);
+        // Only the snapshot's manifest knows it.
+        let plan = planned(
+            &unknowing("tenant:lab", first.clone()),
+            &knowing("snap", second.clone()).0,
+        );
+        assert_eq!(brief(&plan), Vec::<String>::new());
+        assert_eq!(plan.notes, [order_note("Shared/security-rules")]);
+        // Neither knows it: the item is a rule, and one move fixes the order.
+        let plan = planned(
+            &unknowing("tenant:lab", first),
+            &unknowing("snap", second).0,
+        );
+        assert_eq!(brief(&plan).len(), 1);
+    }
+
+    #[test]
+    fn a_changed_marker_is_not_updated() {
+        let [m, a, _] = three();
+        let mut changed = m.clone();
+        let fields = changed.as_object_mut().unwrap();
+        fields.insert("policy_type".to_string(), json!("Internet"));
+        let plan = planned(
+            &knowing("tenant:lab", vec![m.clone(), a.clone()]),
+            &knowing("snap", vec![changed, a.clone()]).0,
+        );
+        assert_eq!(brief(&plan), Vec::<String>::new());
+        assert_eq!(plan.notes, [marker_note("s1", "updated")]);
+
+        // An older snapshot holds a rule with content under the marker's
+        // name. The tenant's item is a marker, so nothing is updated.
+        let full = rule(1, "s1", "Shared");
+        for (live, snap) in [
+            (
+                knowing("tenant:lab", vec![m.clone(), a.clone()]),
+                unknowing("snap", vec![full.clone(), a.clone()]).0,
+            ),
+            (
+                unknowing("tenant:lab", vec![full, a.clone()]),
+                knowing("snap", vec![m, a]).0,
+            ),
+        ] {
+            let plan = planned(&live, &snap);
+            assert_eq!(brief(&plan), Vec::<String>::new());
+            assert_eq!(plan.notes, [marker_note("s1", "updated")]);
+        }
+    }
+
+    #[test]
+    fn a_rule_named_like_a_marker_is_created_next_to_it() {
+        let [m, a, _] = three();
+        let twin = rule(9, "s1", "Shared");
+        let plan = planned(
+            &knowing("tenant:lab", vec![m.clone(), a.clone()]),
+            &knowing("snap", vec![m, a, twin]).0,
+        );
+        assert_eq!(brief(&plan), ["create Shared/security-rules/s1"]);
+    }
+
+    #[test]
+    fn an_object_of_another_collection_named_like_a_snippet_is_written() {
+        let (live, snap) = marked_sides(
+            Vec::new(),
+            // A tag with no key a marker could not carry.
+            vec![(
+                "Shared",
+                "tags",
+                vec![json!({"id": (id(1)), "name": "s1", "folder": "Shared"})],
+            )],
+        );
+        let plan = planned(&live, &snap);
+        assert_eq!(brief(&plan), ["create Shared/tags/s1"]);
+        assert_eq!(plan.notes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_rule_created_in_a_folder_that_lists_only_markers_gets_the_order_note() {
+        let [m, _, _] = three();
+        let plan = planned(
+            &knowing("tenant:lab", vec![m.clone()]),
+            &knowing("snap", vec![m, rule(9, "new", "Shared")]).0,
+        );
+        assert_eq!(
+            brief(&plan),
+            [
+                "create Shared/security-rules/new",
+                "move Shared/security-rules/new top"
+            ]
+        );
+        // Where `top` puts a rule next to a marker is not known, so the
+        // plan does not claim the order will match.
+        assert_eq!(plan.notes, [order_note("Shared/security-rules")]);
+    }
+
+    /// A tenant side whose snippet `s`, attached to `All`, holds `rules`,
+    /// and that has the tag `t` in `All`.
+    fn tenant_with_snippet_rules(rules: Vec<Value>, skipped: bool) -> (Snapshot, IdMap) {
+        let attached: &[(&str, &[&str])] = &[("All", &["s"])];
+        let (held, missing): (&[&str], &[&str]) = match skipped {
+            true => (&[], &["s"]),
+            false => (&["s"], &[]),
+        };
+        let held_rules = match skipped {
+            true => Vec::new(),
+            false => vec![("s", rules)],
+        };
+        side_with_snippets(
+            "tenant:lab",
+            snippet_manifest("tsg-lab", &["All"], attached, held, missing),
+            vec![("All", "tags", vec![tag(7, "t", "All")])],
+            held_rules,
+        )
+    }
+
+    fn uses_t() -> Value {
+        json!({"id": (id(9)), "name": "uses-t", "snippet": "s", "action": "allow", "tag": ["t"]})
+    }
+
+    #[test]
+    fn the_delete_check_reads_the_snippet_rules_of_the_tenant_side() {
+        let live = tenant_with_snippet_rules(vec![uses_t()], false);
+        // An older snapshot: no snippet data at all.
+        let old = snap(&["All"], Vec::new());
+        let text = refused(&live, &old);
+        assert!(
+            text.contains(
+                "cannot delete All/tags/t: still referenced by snippet s/security-rules/uses-t \
+                 (tag)"
+            ),
+            "{text}"
+        );
+        // The snippet rules of the snapshot say nothing about the tenant.
+        let live = tenant_with_snippet_rules(Vec::new(), false);
+        let other = side_with_snippets(
+            "snap",
+            snippet_manifest("tsg-src", &["All"], &[("All", &["s"])], &["s"], &[]),
+            Vec::new(),
+            vec![("s", vec![uses_t()])],
+        )
+        .0;
+        let plan = planned(&live, &other);
+        assert_eq!(brief(&plan), ["delete All/tags/t"]);
+    }
+
+    #[test]
+    fn the_note_about_a_snippet_that_was_not_listed_is_about_the_tenant_side() {
+        let skipped_in_snapshot = side_with_snippets(
+            "snap",
+            snippet_manifest("tsg-src", &["All"], &[("All", &["s"])], &[], &["s"]),
+            Vec::new(),
+            Vec::new(),
+        )
+        .0;
+        let live = tenant_with_snippet_rules(Vec::new(), false);
+        let plan = planned(&live, &skipped_in_snapshot);
+        assert_eq!(brief(&plan), ["delete All/tags/t"]);
+        assert_eq!(
+            plan.notes,
+            [
+                "snippet s/security-rules: not available in snap (the API did not list it), not \
+              compared"
+            ]
+        );
+
+        let live = tenant_with_snippet_rules(Vec::new(), true);
+        let old = snap(&["All"], Vec::new());
+        let plan = planned(&live, &old);
+        assert_eq!(
+            plan.notes,
+            [
+                "snippet rules: not exported to snap (written before snippet rules were \
+                 exported), not compared",
+                "snippet s/security-rules: tenant:lab did not list it, so references from it to \
+                 the 1 object(s) to delete were not checked"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_delete_notes_a_snippet_rule_the_tenant_listed_without_content() {
+        let empty = json!({"id": (id(8)), "name": "empty", "snippet": "s",
+                           "policy_type": "Security"});
+        let web = json!({"id": (id(6)), "name": "web", "snippet": "s", "policy_type": "Internet"});
+        let same = |rules: Vec<Value>| {
+            side_with_snippets(
+                "snap",
+                snippet_manifest("tsg-src", &["All"], &[("All", &["s"])], &["s"], &[]),
+                Vec::new(),
+                vec![("s", rules)],
+            )
+            .0
+        };
+        let rules = vec![empty, web.clone()];
+        let plan = planned(
+            &tenant_with_snippet_rules(rules.clone(), false),
+            &same(rules),
+        );
+        assert_eq!(brief(&plan), ["delete All/tags/t"]);
+        assert_eq!(
+            plan.notes,
+            [
+                "snippet s/security-rules: tenant:lab listed 1 rule(s) of this snippet without \
+              content (no `action`), so references from them to the 1 object(s) to delete were \
+              not checked"
+            ]
+        );
+        // A web security rule has no `action` by its schema.
+        let rules = vec![web];
+        let plan = planned(
+            &tenant_with_snippet_rules(rules.clone(), false),
+            &same(rules),
+        );
+        assert_eq!(plan.notes, Vec::<String>::new());
+    }
+
+    /// A fake tenant with one folder, `Shared`, that has the snippet `s`
+    /// attached: its tags, its pre rulebase, and the rules of `s`.
+    fn snippet_tenant(
+        tags: Vec<Value>,
+        rules: Vec<Value>,
+        snippet_rules: Vec<Value>,
+    ) -> (ScmClient, FakeTransport) {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let page = |items: Vec<Value>| {
+            let total = items.len();
+            json!({"data": items, "total": total}).to_string()
+        };
+        t.respond(
+            200,
+            &page(vec![
+                json!({"name": "Shared", "parent": "", "type": "container", "snippets": ["s"]}),
+            ]),
+        );
+        for c in EXPORT_PATHS {
+            let items = match c.name {
+                "tags" => tags.clone(),
+                "security-rules" => rules.clone(),
+                _ => Vec::new(),
+            };
+            t.respond(200, &page(items));
+        }
+        t.respond(200, &page(snippet_rules));
+        let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+        (client, t)
+    }
+
+    #[test]
+    fn an_apply_writes_no_marker_and_no_snippet_rule() {
+        let base = Scratch::new("import-snippets-apply");
+        let snap_dir = base.join("snap");
+        let snippet_rule = |n: u32, action: &str| json!({"id": (id(n)), "name": "r", "snippet": "s", "action": action});
+        let (mut source, _) = snippet_tenant(
+            vec![tag(1, "new", "Shared")],
+            Vec::new(),
+            vec![snippet_rule(5, "deny")],
+        );
+        export::export(&mut source, "tsg-src", &snap_dir, &[]).unwrap();
+
+        let (target, t) = snippet_tenant(
+            Vec::new(),
+            vec![marker(2, "s", "Shared")],
+            vec![snippet_rule(6, "allow")],
+        );
+        t.respond(201, &stored(7, "new"));
+        let (result, out, _) = run_with(&snap_dir, &[], true, Some(target));
+        result.unwrap();
+
+        let requests = t.requests();
+        let writes: Vec<&crate::http::Request> = requests
+            .iter()
+            .skip(1)
+            .filter(|r| r.method != Method::Get)
+            .collect();
+        assert_eq!(writes.len(), 1, "{out}");
+        assert_eq!(writes[0].method, Method::Post);
+        assert_eq!(path_of(&writes[0].url), "/config/objects/v1/tags");
+        let snippet_requests: Vec<&str> = requests
+            .iter()
+            .map(|r| r.url.as_str())
+            .filter(|u| u.contains("?snippet="))
+            .collect();
+        assert_eq!(
+            snippet_requests,
+            [
+                "https://api.strata.paloaltonetworks.com/config/security/v1/security-rules\
+              ?snippet=s&position=pre&limit=200&offset=0"
+            ]
+        );
+        assert!(out.contains("create Shared/tags/new\n"), "{out}");
+        assert!(
+            out.contains(&format!("? {}\n", marker_note("s", "deleted"))),
+            "{out}"
+        );
+        assert!(
+            out.contains("? snippet s/security-rules: 1 difference(s) between the tenant and "),
+            "{out}"
+        );
+        assert!(out.contains("plan: 1 to create, 0 to update, 0 to move, 0 to delete; 2 marked"));
+        assert!(out.contains("applied all 1 operation(s)"), "{out}");
     }
 }

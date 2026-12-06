@@ -30,9 +30,8 @@ scmuggler import --tenant lab --from ./snapshots/prod --apply  # print the plan,
 
 ## Status
 
-scmuggler is at version 0.1.0 and in early development. Every roadmap item
-except one investigation (stub security rules, below) is done. The table says how far each command has
-been tested.
+scmuggler is at version 0.1.0 and in early development. Every roadmap item is done. The table says how far each command has been
+tested.
 
 | Command | Tested against a real tenant | Notes |
 |---|---|---|
@@ -42,20 +41,12 @@ been tested.
 | `import` (dry run) | Yes, read-only | Sends list requests only |
 | `import --apply` | No | Tested against a fake API only. It has never written to a real tenant |
 
-Two parts of the tool are not proven:
+One part of the tool is not proven:
 
 - `import --apply` builds its write requests from the published OpenAPI
   specs. No write request has been sent to a real tenant, so the first real
   run can find differences. Try it on a throwaway object in a test folder
   first.
-- Some security rules come back from the API with only `folder`, `id`,
-  `name`, and `policy_type`, without `action` or match fields. On the lab
-  tenant these are 8 of the 13 pre rules listed for `Shared` and about a
-  quarter of the rule copies in a full export (46 of 187). The cause is
-  unknown.
-  `export` prints a warning with the count, `import` never creates or updates
-  such a rule, and a snapshot cannot round-trip them. Do not trust an export
-  for security rules until this is resolved.
 
 Everything was verified on one lab tenant on Linux. macOS and Windows were not
 tried.
@@ -187,6 +178,26 @@ A folder's listing includes the objects it inherits from its parent folders,
 so a full export repeats those objects in the files of every folder below
 them.
 
+A security rule listing also holds one item for each snippet that is attached
+to the folder or to a folder above it and that has a place in the rulebase.
+Such an item has only `folder`, `name`, and `policy_type`, and its `name` is
+the snippet's name. It is a marker that shows where the snippet's rules sit
+among the folder's rules, and it is no rule itself. Export keeps the markers
+in the rulebase files, where they carry the order. It then reads the security
+rules of every snippet that is attached to an exported folder or to a folder
+above it, with or without a marker, and writes them to
+`snippets/<snippet>/security-rules.yaml`, in the order the API lists them. A
+snippet without security rules gets an empty file. On the lab tenant these
+snippets are predefined ones such as `office365` and `optional-default`. A
+snippet the API does not list is skipped with a warning and recorded in the
+manifest. Two attached snippets whose names differ only in letter case cannot
+be in one export, because they would share a directory on a file system that
+ignores case.
+
+`export` prints a warning with a count when a pre rulebase holds a rule that
+has no `action` and is not a snippet marker, because the snapshot then lacks
+that rule's content. Earlier versions printed this warning for the markers.
+
 The API refuses config requests for some folders the tenant lists. On the lab
 tenant, `Colo Connect` refuses every collection and `Service Connections`
 refuses security rules. `export` prints a warning with the server's answer,
@@ -196,8 +207,12 @@ stops the export and leaves the previous snapshot as it was.
 
 Exporting into a directory that already holds a snapshot follows these rules:
 
-- The manifest and the folder directories listed in it are replaced,
-  including any file you added inside those folder directories.
+- The manifest, the folder directories listed in it, and the snippet
+  directories listed in it (`snippets/<dir>`) are replaced, including any
+  file you added inside those directories.
+- Other entries inside `snippets/` are kept, like the other entries at the
+  top. The export stops when such an entry has the name of a snippet
+  directory it would write.
 - Other entries at the top of the directory, such as `.git`, `.gitignore`, or
   your own notes, are kept.
 - An empty `--out` directory is treated the same way: a file that appears in
@@ -283,6 +298,11 @@ objects are not shown as added or deleted:
 - a collection file missing from a snapshot whose manifest has no
   `collections` list (an older version wrote it)
 - rule order, when a snapshot was written before rule order was kept
+- the rules of every snippet, when a snapshot was written before snippet
+  rules were exported
+- the rules of one snippet, when one side holds them and the other side's
+  export skipped that snippet or did not read it, because it is attached to
+  no folder that export covers
 
 When only `?` lines were printed, the last line says that there are no
 differences in what was compared and gives the count of `?` lines. A folder
@@ -298,6 +318,18 @@ or deleted is not an order change, but its line shows where it sits:
 A Shared/security-rules/new [position 1 of 3, at the top]
 D Shared/security-rules/old [was position 3 of 3, after deny]
 ```
+
+The rules of a snippet are compared in the same way, order included, and
+their lines start with `snippet <name>/security-rules`. With `--folder`, only
+the snippets that are attached to one of the named folders or have a marker
+in one of their rule listings are compared. A snippet that is attached to a
+folder above and has no marker is left out then, because a manifest does not
+record which folder is above which.
+
+A rule can have the name of a snippet marker in the same rulebase. `diff`
+tells the two apart when both sides record their snippets. Against a snapshot
+from before snippet rules were exported it fails for that file and says that
+the object is a duplicate.
 
 An object without a `name` is matched by its whole content. A changed one is
 therefore shown as a delete and an add, each followed by the object's content,
@@ -372,6 +404,8 @@ apply ends.
 
 A snapshot is a directory with `manifest.yaml` and one directory per folder,
 which holds one YAML file per collection (`Shared/addresses.yaml`, and so on).
+The directory `snippets` holds one directory per snippet with that snippet's
+`security-rules.yaml`.
 The same tenant state always gives the same bytes, so you can commit a
 snapshot to git and read config history with `git diff`. Only `exported_at`
 in the manifest changes between two exports of an unchanged tenant.
@@ -379,6 +413,11 @@ in the manifest changes between two exports of an unchanged tenant.
 ### Manifest
 
 ```yaml
+attached_snippets:
+  - folder: Shared
+    snippets:
+      - office365
+      - rbi
 collections:
   - addresses
   - address-groups
@@ -404,6 +443,11 @@ ordered_collections:
   - security-rules-post
 skipped_folders:
   - Colo Connect
+snippets:
+  - dir: office365
+    name: office365
+  - dir: rbi
+    name: rbi
 tool_version: "0.1.0"
 tsg_id: "1234567890"
 ```
@@ -420,17 +464,23 @@ tsg_id: "1234567890"
 | `ordered_collections` | The collections whose files keep the order of the API, which are the two rulebases |
 | `skipped_folders` | Folders the API refused every collection for. They have no directory |
 | `filter` | The folder names of an export that used `--folder`. It is absent after an export of every folder |
+| `attached_snippets` | The snippets attached to each folder of the tenant, sorted by name, for every folder that has one, exported or not. `diff` and `import` use it to tell a snippet marker from a rule. A snapshot written before snippet rules were exported has no such key |
+| `snippets` | One entry per snippet whose rules the snapshot holds, with its `name` and its directory under `snippets/` |
+| `skipped_snippets` | Attached snippets whose rules the API refused to list. They have no directory |
 
 A folder name made of letters, digits, `-`, `_`, inner spaces, and inner dots
 is used as the directory name. Any other character is written as `%XX` for
 each of its bytes, so `a/b` becomes `a%2Fb` and `.git` becomes `%2Egit`. Two
 folders whose names differ only in letter case cannot be exported together,
 because they would share a directory on a file system that ignores case.
-Export them separately with `--folder`.
+Export them separately with `--folder`. A snippet's directory name follows
+the same rules, and a folder that is named `snippets` gets the directory
+`%73nippets`.
 
 Snapshots written by older versions still load when they are YAML. A manifest
-that lacks `collections`, `ordered_collections`, or the mapping form of
-`folders` makes `diff` print `?` lines for what that snapshot cannot answer.
+that lacks `collections`, `ordered_collections`, `attached_snippets`, or the
+mapping form of `folders` makes `diff` print `?` lines for what that snapshot
+cannot answer.
 JSON snapshots from the first versions are not read. Export again in both
 cases.
 
@@ -467,10 +517,12 @@ Export changes the API's answer in these ways and no others:
 Some folders (`Mobile Users` and `Remote Networks` on the lab tenant) answer
 both the pre and the post request with one list of all their rules. Export
 recognizes that by comparing the two answers and splits the list by each
-rule's own `position` field. A rule in such a list that has no `position` is
-taken as a pre rule when it comes before the first post rule and as a post
-rule after it. Export prints a warning with the count, because that placement
-is inferred. A `position` value other than `pre` or `post` fails the export.
+rule's own `position` field. An item in such a list that has no `position` is
+put in the pre file when it comes before the first post rule and in the post
+file after it. On the lab tenant the only such item is a snippet marker. When
+a rule is placed this way, export prints a warning with the count, because
+that placement is inferred. A `position` value other than `pre` or `post`
+fails the export.
 
 ### YAML subset
 
@@ -516,7 +568,11 @@ each:
 - a folder that only one side has: scmuggler does not create folders and does
   not empty a folder the snapshot lacks
 - an object that comes from a snippet, and an object without a name
-- a security rule that the snapshot holds without its content (a stub)
+- a snippet marker in a rulebase: scmuggler does not attach or detach a
+  snippet, and it never moves a marker
+- a difference in the rules of a snippet, which gets one line per snippet
+- a security rule that the snapshot holds without an `action` (a snapshot
+  from before snippet rules were exported holds the markers this way)
 
 An object that several folders inherit is planned once, in the folder that
 defines it.
@@ -525,12 +581,15 @@ The plan fails as a whole, and prints nothing on stdout, when a delete would
 leave another object in the tenant referring to the deleted one, or when an
 update, delete, or move has no usable id. The error lists every such case.
 The reference check follows the members of address groups and service groups,
-`source`, `destination`, and `service` of rules, and `tag` on any object.
+`source`, `destination`, and `service` of rules, and `tag` on any object. The
+rules of a snippet count as rules of the folder the snippet is attached to
+and of every folder below it, so a delete of an object that such a rule names
+is refused too.
 
 When the plan deletes an object and part of the tenant could not be checked
-for references (a folder the API refuses, or rules that came back as stubs),
-the plan says so in a `?` line and keeps the delete. Read those lines before
-you confirm.
+for references (a folder the API refuses, a snippet the API did not list, or
+a rule of a folder or of a snippet that came back without an `action`), the
+plan says so in a `?` line and keeps the delete. Read those lines before you confirm.
 
 An apply works like this:
 
@@ -593,13 +652,16 @@ rustls.
 
 - `import --apply` has never run against a real tenant, and every write
   request follows the OpenAPI spec only.
-- Some security rules export without their content, about a quarter of the
-  rule copies on the lab tenant (see "Status").
 - Only the seven collections listed under `export` are handled. Applications,
-  profiles, HIP objects, external dynamic lists, snippets, and every other
-  kind of config are neither exported nor imported.
-- Objects that come from a snippet are exported, but never written by
-  `import`.
+  profiles, HIP objects, external dynamic lists, and every other kind of
+  config are neither exported nor imported.
+- Of a snippet, only the security rules are exported, and only when the
+  snippet is attached to an exported folder or to a folder above it. A
+  snippet that is attached nowhere is not read.
+- A rule that has the name of a snippet marker in its own rulebase is never
+  moved by `import`.
+- Objects and rules that come from a snippet are exported, but never written
+  by `import`, and `import` does not attach a snippet to a folder.
 - The reference check of `import` does not follow tag expressions in dynamic
   address groups or references from config that is not exported.
 - The lists that are not sorted (`static` on address groups, `members` on

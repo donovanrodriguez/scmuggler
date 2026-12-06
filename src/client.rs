@@ -121,6 +121,19 @@ pub const EXPORT_PATHS: &[Collection] = &[
     },
 ];
 
+/// The security rules a snippet holds, listed with `snippet=<name>`. A
+/// snippet answers `position=pre` and `position=post` with the same rules
+/// (seen live), so one request and one file cover it. The file keeps the
+/// server's order.
+pub const SNIPPET_RULES: Collection = Collection {
+    name: "security-rules",
+    path: SECURITY_RULES,
+    query: &[("position", "pre")],
+    ordered: true,
+    strip: RULE_STRIP,
+    sets: RULE_SETS,
+};
+
 /// Rulebase of a security rule, as the `position` query value and the
 /// `rulebase` field of a move request spell it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +194,12 @@ pub enum ClientError {
         path: String,
         body: String,
     },
+    /// A list request named a snippet the API does not know (see
+    /// `is_snippet_refusal`).
+    SnippetUnavailable {
+        path: String,
+        body: String,
+    },
     /// The caller passed something that cannot be sent. Nothing reached the
     /// network.
     BadArgument(String),
@@ -217,6 +236,11 @@ impl fmt::Display for ClientError {
             ClientError::FolderUnavailable { path, body } => write!(
                 f,
                 "GET {path}: HTTP 400: the API does not list this collection for the folder. \
+                 Server said: {body}"
+            )?,
+            ClientError::SnippetUnavailable { path, body } => write!(
+                f,
+                "GET {path}: HTTP 400: the API does not list this collection for the snippet. \
                  Server said: {body}"
             )?,
             ClientError::BadArgument(msg) => write!(f, "request not sent: {msg}")?,
@@ -356,6 +380,20 @@ impl ScmClient {
         extra: &[(&str, &str)],
     ) -> Result<Vec<Value>, ClientError> {
         let mut query = vec![("folder", folder)];
+        query.extend_from_slice(extra);
+        self.list_paged(path, &query)
+    }
+
+    /// Lists the items of `path` that the snippet `snippet` holds, with the
+    /// same paging checks as `list_all`. `extra` query pairs go between
+    /// `snippet` and the paging parameters.
+    pub fn list_snippet(
+        &mut self,
+        path: &str,
+        snippet: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<Vec<Value>, ClientError> {
+        let mut query = vec![("snippet", snippet)];
         query.extend_from_slice(extra);
         self.list_paged(path, &query)
     }
@@ -611,6 +649,15 @@ impl ScmClient {
                         body: resp.body_snippet(),
                     })
                 }
+                400 if method == Method::Get
+                    && query.iter().any(|(k, _)| *k == "snippet")
+                    && is_snippet_refusal(&resp.body) =>
+                {
+                    return Err(ClientError::SnippetUnavailable {
+                        path: path.to_string(),
+                        body: resp.body_snippet(),
+                    })
+                }
                 status => {
                     return Err(ClientError::Status {
                         method,
@@ -622,6 +669,24 @@ impl ScmClient {
             }
         }
     }
+}
+
+/// True for the HTTP 400 body the live API sends when a list request names a
+/// `snippet` it does not know: `API_I00013` with `details.message`
+/// "Snippet <name> doesn't exist. ...". Any other 400 stays an ordinary
+/// error.
+fn is_snippet_refusal(body: &[u8]) -> bool {
+    let Ok(body) = json::parse_bytes(body) else {
+        return false;
+    };
+    let errors = body.get("_errors").and_then(Value::as_array);
+    errors.into_iter().flatten().any(|e| {
+        e.get("code").and_then(Value::as_str) == Some("API_I00013")
+            && e.get("details")
+                .and_then(|d| d.get("message"))
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.starts_with("Snippet ") && m.contains("doesn't exist"))
+    })
 }
 
 /// True for the two HTTP 400 bodies the live API sends when a folder from
@@ -1912,6 +1977,82 @@ mod tests {
             assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
             assert_eq!(t.requests().len(), 2, "sent once, not repeated");
         }
+    }
+
+    const SNIPPET_MISSING: &str = include_str!("../tests/fixtures/api/error-snippet-missing.json");
+
+    #[test]
+    fn list_snippet_asks_with_the_snippet_parameter_and_no_folder() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, &api_fixture("security-rules-snippet.json"));
+        let items = client(&t, 200)
+            .list_snippet(SNIPPET_RULES.path, "example snippet", SNIPPET_RULES.query)
+            .unwrap();
+        assert_eq!(
+            names(&items),
+            ["example-snippet-allow", "example-snippet-web"]
+        );
+        assert!(items.iter().all(|i| i.get("folder").is_none()));
+        assert_eq!(
+            t.requests()[1].url,
+            "https://api.strata.paloaltonetworks.com/config/security/v1/security-rules\
+             ?snippet=example%20snippet&position=pre&limit=200&offset=0"
+        );
+    }
+
+    #[test]
+    fn a_400_that_refuses_the_snippet_is_snippet_unavailable() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(400, SNIPPET_MISSING);
+        let err = client(&t, 200)
+            .list_snippet(SNIPPET_RULES.path, "example-unused", SNIPPET_RULES.query)
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::SnippetUnavailable { .. }),
+            "{err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("for the snippet") && text.contains("_errors"),
+            "{text}"
+        );
+        assert_eq!(t.requests().len(), 2, "sent once, not repeated");
+    }
+
+    #[test]
+    fn only_the_known_snippet_refusal_on_a_snippet_request_is_snippet_unavailable() {
+        let folder_request = |body: &str| {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900)).respond(400, body);
+            client(&t, 200).list_all(PATH, "Shared", &[]).unwrap_err()
+        };
+        let snippet_request = |status: u16, body: &str| {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(status, body);
+            client(&t, 200)
+                .list_snippet(SNIPPET_RULES.path, "x", SNIPPET_RULES.query)
+                .unwrap_err()
+        };
+        let plain = |e: ClientError| matches!(e, ClientError::Status { .. });
+        assert!(plain(folder_request(SNIPPET_MISSING)));
+        assert!(plain(snippet_request(400, FOLDER_MISSING)));
+        assert!(plain(snippet_request(404, SNIPPET_MISSING)));
+        assert!(plain(snippet_request(
+            400,
+            &SNIPPET_MISSING.replace("API_I00013", "API_I00099")
+        )));
+        assert!(plain(snippet_request(400, "not json")));
+        assert!(plain(snippet_request(
+            400,
+            &SNIPPET_MISSING.replace("doesn't exist. Please create it", "is locked. Unlock it")
+        )));
+        assert!(plain(snippet_request(
+            400,
+            &SNIPPET_MISSING.replace("Snippet example-unused", "Folder example-unused")
+        )));
     }
 
     #[test]

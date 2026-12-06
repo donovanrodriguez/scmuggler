@@ -1,7 +1,7 @@
 {
   "data": [
     {"action": "allow", "application": ["any"], "category": ["any"], "description": "Synthetic pre rule", "destination": ["any"], "destination_hip": ["any"], "disabled": false, "folder": "Shared", "from": ["any"], "id": "00000000-0000-4000-8000-000000000601", "log_end": true, "log_setting": "example-log-forwarding", "log_start": false, "name": "example-allow-web", "negate_destination": false, "negate_source": false, "policy_type": "Security", "profile_setting": {"group": ["best-practice"]}, "service": ["example-tcp-8443"], "source": ["example-host"], "source_hip": ["any"], "source_user": ["any"], "to": ["any"]},
-    {"folder": "All", "id": "00000000-0000-4000-8000-000000000602", "name": "example-minimal-rule", "policy_type": "Security"}
+    {"folder": "example-branch", "id": "00000000-0000-4000-8000-000000000602", "name": "example-snippet", "policy_type": "Security"}
   ],
   "limit": 200,
   "offset": 0,

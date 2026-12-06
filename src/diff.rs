@@ -8,12 +8,12 @@
 //! side is pulled with `export::pull`, the code `export` writes its files
 //! from, and is held in memory; no file is written for it.
 
-use crate::client::{Collection, ScmClient, EXPORT_PATHS};
+use crate::client::{Collection, ScmClient, EXPORT_PATHS, SNIPPET_RULES};
 use crate::error::{bail, Context, Result};
 use crate::export::{self, Pulled, Purpose};
 use crate::json::{self, Value};
 use crate::linediff;
-use crate::snapshot::{self, FolderEntry, Manifest, ObjectKey};
+use crate::snapshot::{self, FolderEntry, Manifest, ObjectKey, SnippetEntry};
 use crate::text::printable;
 use crate::yaml;
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,6 +126,16 @@ impl Snapshot {
                      {} for it; the snapshot is incomplete, so export it again",
                     printable(&folder.name),
                     printable(&folder.dir)
+                );
+            }
+        }
+        for snippet in manifest.snippets.iter().flat_map(|s| &s.exported) {
+            if !root.join(snapshot::snippet_dir(&snippet.dir)).is_dir() {
+                bail!(
+                    "{shown}: manifest.yaml lists the snippet {}, but the snapshot has no \
+                     directory {} for it; the snapshot is incomplete, so export it again",
+                    printable(&snippet.name),
+                    printable(&snapshot::snippet_dir(&snippet.dir))
                 );
             }
         }
@@ -249,7 +259,24 @@ impl Snapshot {
                 files.insert((entry.dir.clone(), c.name.to_string()), items);
             }
         }
+        for entry in self.manifest.snippets.iter().flat_map(|s| &s.exported) {
+            let items = self.snippet_items(entry)?;
+            files.insert(
+                (
+                    snapshot::snippet_dir(&entry.dir),
+                    SNIPPET_RULES.name.to_string(),
+                ),
+                items,
+            );
+        }
         let mut manifest = self.manifest;
+        if let Some(snippets) = &mut manifest.snippets {
+            let mut attached: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (folder, names) in std::mem::take(&mut snippets.attached) {
+                attached.entry(target(&folder)).or_default().extend(names);
+            }
+            snippets.attached = attached;
+        }
         for entry in &mut manifest.folders {
             let to = target(&entry.name);
             if to != entry.name {
@@ -299,6 +326,75 @@ impl Snapshot {
         }
     }
 
+    /// The rules of a snippet this side's manifest lists. A missing file
+    /// means a damaged snapshot.
+    fn snippet_items(&self, entry: &SnippetEntry) -> Result<Vec<Value>> {
+        let dir = snapshot::snippet_dir(&entry.dir);
+        let name = SNIPPET_RULES.name;
+        let found = match &self.source {
+            Source::Dir(root) => snapshot::read_collection_if_present(&root.join(&dir), name)?,
+            Source::Memory(files) => files.get(&(dir, name.to_string())).cloned(),
+        };
+        found.with_context(|| {
+            format!(
+                "{}: manifest.yaml lists the snippet {}, but the snapshot has no rules file for \
+                 it; the snapshot is incomplete, so export it again",
+                self.shown,
+                printable(&entry.name)
+            )
+        })
+    }
+
+    /// The security rules of the snippet `name` in listed order, or `None`
+    /// when this side does not hold them.
+    pub fn snippet_rules(&self, name: &str) -> Result<Option<Vec<Value>>> {
+        let entry = self.manifest.snippets.as_ref().and_then(|s| s.entry(name));
+        entry.map(|e| self.snippet_items(e)).transpose()
+    }
+
+    /// The snippets whose rules matter for a comparison of `folders`: with
+    /// `marked_only`, the ones attached to one of those folders or with a
+    /// marker in one of its rule listings, otherwise every snippet the
+    /// manifest names. A manifest does not record which folder is above
+    /// which, so a snippet that is attached to a folder above and has no
+    /// marker is not in the scope of a folder selection.
+    fn snippets_in_scope(&self, folders: &[&str], marked_only: bool) -> Result<BTreeSet<String>> {
+        let Some(data) = &self.manifest.snippets else {
+            return Ok(BTreeSet::new());
+        };
+        if !marked_only {
+            let held = data.exported.iter().map(|e| e.name.clone());
+            return Ok(held.chain(data.skipped.iter().cloned()).collect());
+        }
+        let mut names = BTreeSet::new();
+        for folder in folders {
+            if self.manifest.folder(folder).is_some() {
+                names.extend(data.attached.get(*folder).into_iter().flatten().cloned());
+            }
+            for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+                for item in self.listing(folder, c.name)?.unwrap_or_default() {
+                    if self.manifest.is_marker(&item, folder) {
+                        names.extend(item.get("name").and_then(Value::as_str).map(String::from));
+                    }
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    fn snippet_state(&self, name: &str) -> Result<SnippetState> {
+        let Some(data) = &self.manifest.snippets else {
+            return Ok(SnippetState::Absent);
+        };
+        if let Some(entry) = data.entry(name) {
+            return self.snippet_items(entry).map(SnippetState::Held);
+        }
+        Ok(match data.skipped.iter().any(|s| s == name) {
+            true => SnippetState::Skipped,
+            false => SnippetState::Absent,
+        })
+    }
+
     /// Only `NotInTenant` says something about the tenant; the others
     /// mean this side has no data for the folder, so its objects must
     /// not be reported as added or deleted.
@@ -316,7 +412,13 @@ impl Snapshot {
 
     /// What this side holds for one collection of `folder`. A folder the
     /// manifest does not list has no objects.
-    fn have(&self, folder: &str, c: &Collection, warnings: &mut Vec<String>) -> Result<Have> {
+    fn have(
+        &self,
+        folder: &str,
+        c: &Collection,
+        flag_markers: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Have> {
         let Some(entry) = self.manifest.folder(folder) else {
             return Ok(Have::Items(Loaded::default()));
         };
@@ -338,11 +440,34 @@ impl Snapshot {
                 printable(folder)
             );
         };
+        let place = Place {
+            folder: folder.to_string(),
+            collection: c.name,
+            snippet: false,
+        };
+        self.load(items, &place, flag_markers && c.ordered, warnings)
+            .map(Have::Items)
+    }
+
+    /// The items of one file by key. Two named objects with one key are an
+    /// error, and objects without a name give a warning. With
+    /// `flag_markers`, a snippet marker gets a key of its own.
+    fn load(
+        &self,
+        items: Vec<Value>,
+        place: &Place,
+        flag_markers: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Loaded> {
         let mut loaded = Loaded::default();
         let mut copies: BTreeMap<String, usize> = BTreeMap::new();
         let mut nameless = 0usize;
         for v in items {
-            let object = ObjectKey::of(&v, folder);
+            let mut object = ObjectKey::of(&v, place.listed());
+            // Every rule of a snippet's file names that snippet.
+            if place.snippet && object.snippet.as_deref() == Some(place.folder.as_str()) {
+                object.snippet = None;
+            }
             let content = match object.name {
                 Some(_) => None,
                 None => {
@@ -353,14 +478,18 @@ impl Snapshot {
                     Some((text, *seen - 1))
                 }
             };
-            let k = Key { object, content };
+            let k = Key {
+                object,
+                content,
+                marker: flag_markers && self.manifest.is_marker(&v, place.listed()),
+            };
             if loaded.objects.contains_key(&k) {
                 bail!(
                     "{}: duplicate object {}/{}/{} in one collection; diff cannot tell the copies apart",
                     self.shown,
-                    printable(folder),
-                    c.name,
-                    k.label(folder)
+                    place.shown(),
+                    place.collection,
+                    k.label(place.listed())
                 );
             }
             loaded.order.push(k.clone());
@@ -371,12 +500,21 @@ impl Snapshot {
                 "{}: {}/{} holds {nameless} object(s) without a name; they are matched by \
                  their whole content, so a changed one is reported as deleted and added",
                 self.shown,
-                printable(folder),
-                c.name
+                place.shown(),
+                place.collection
             ));
         }
-        Ok(Have::Items(loaded))
+        Ok(loaded)
     }
+}
+
+/// What a side holds for the rules of one snippet.
+enum SnippetState {
+    Held(Vec<Value>),
+    /// The export recorded it under `skipped_snippets`.
+    Skipped,
+    /// The manifest does not name the snippet.
+    Absent,
 }
 
 /// Why a side has no entry for a folder the other side lists.
@@ -420,11 +558,32 @@ pub enum Which {
     B,
 }
 
-/// A collection of a folder.
+/// A collection of a folder, or the rules of a snippet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
+    /// The folder's name, or the snippet's when `snippet` is true.
     pub folder: String,
     pub collection: &'static str,
+    pub snippet: bool,
+}
+
+impl Place {
+    /// The folder an object of this place counts as defined in when it
+    /// names none. A snippet's rules name no folder.
+    pub fn listed(&self) -> &str {
+        match self.snippet {
+            true => "",
+            false => &self.folder,
+        }
+    }
+
+    /// The folder name, or `snippet <name>`, escaped.
+    pub fn shown(&self) -> String {
+        match self.snippet {
+            true => format!("snippet {}", printable(&self.folder)),
+            false => printable(&self.folder),
+        }
+    }
 }
 
 /// Where a rule sits in its rulebase file.
@@ -447,6 +606,14 @@ pub enum Why {
     Collection(NoData, Which),
     /// The side does not record rule order; `None` when neither does.
     OrderNotRecorded(Option<Which>),
+    /// The side was written before snippet rules were exported.
+    SnippetsNotExported(Which),
+    /// The side holds snippet rules, but not of this snippet: its export
+    /// did not read it, because it is attached to no folder that export
+    /// covered.
+    SnippetNotHeld(Which),
+    /// The side's export recorded the snippet under `skipped_snippets`.
+    SnippetSkipped(Which),
 }
 
 /// One line (or block) of a diff report.
@@ -456,6 +623,12 @@ pub enum Item {
     NotCompared {
         folder: String,
         collection: Option<&'static str>,
+        why: Why,
+    },
+    /// The rules of one snippet, or of every snippet when `snippet` is
+    /// `None`.
+    SnippetNotCompared {
+        snippet: Option<String>,
         why: Why,
     },
     FolderOnlyIn {
@@ -506,7 +679,12 @@ impl Report {
     pub fn not_compared(&self) -> usize {
         self.items
             .iter()
-            .filter(|i| matches!(i, Item::NotCompared { .. }))
+            .filter(|i| {
+                matches!(
+                    i,
+                    Item::NotCompared { .. } | Item::SnippetNotCompared { .. }
+                )
+            })
             .count()
     }
 
@@ -522,7 +700,10 @@ pub fn compare(a: &Snapshot, b: &Snapshot, only: &[String]) -> Result<Report> {
     let folders = folders_to_diff(man_a, man_b, only)?;
     let mut items = Vec::new();
     let mut warnings = Vec::new();
-    for folder in folders {
+    // A marker and a rule can share a name. Both sides must know their
+    // markers for a marker key to pair with the same item on the other side.
+    let flag_markers = man_a.snippets.is_some() && man_b.snippets.is_some();
+    for folder in folders.iter().copied() {
         let (entry_a, entry_b) = (man_a.folder(folder), man_b.folder(folder));
         let one_sided = match (entry_a, entry_b) {
             (Some(_), None) => Some((Which::A, b, Which::B)),
@@ -553,6 +734,7 @@ pub fn compare(a: &Snapshot, b: &Snapshot, only: &[String]) -> Result<Report> {
             let place = Place {
                 folder: folder.to_string(),
                 collection: c.name,
+                snippet: false,
             };
             // A folder only one side lists gets no note per collection.
             let lacking = |items: &mut Vec<Item>, no: NoData, side: Which| {
@@ -564,8 +746,8 @@ pub fn compare(a: &Snapshot, b: &Snapshot, only: &[String]) -> Result<Report> {
                     });
                 }
             };
-            let have_a = a.have(folder, c, &mut warnings)?;
-            let have_b = b.have(folder, c, &mut warnings)?;
+            let have_a = a.have(folder, c, flag_markers, &mut warnings)?;
+            let have_b = b.have(folder, c, flag_markers, &mut warnings)?;
             let (mut la, mut lb) = match (have_a, have_b) {
                 (Have::Items(la), Have::Items(lb)) => (la, lb),
                 (Have::Not(_), Have::Not(_)) => continue,
@@ -604,12 +786,82 @@ pub fn compare(a: &Snapshot, b: &Snapshot, only: &[String]) -> Result<Report> {
             }
         }
     }
+    compare_snippets(a, b, &folders, !only.is_empty(), &mut items, &mut warnings)?;
     Ok(Report {
         a: (a.shown.clone(), man_a.tsg_id.clone()),
         b: (b.shown.clone(), man_b.tsg_id.clone()),
         items,
         warnings,
     })
+}
+
+/// Compares the rules of the snippets in scope (see `snippets_in_scope`),
+/// by name. Rules a side does not hold are never reported as added or
+/// deleted: a side written before snippet rules were exported gets one
+/// `SnippetNotCompared` item for all of them, and a snippet one side holds
+/// and the other skipped or does not name gets one of its own.
+fn compare_snippets(
+    a: &Snapshot,
+    b: &Snapshot,
+    folders: &[&str],
+    marked_only: bool,
+    items: &mut Vec<Item>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let mut names = a.snippets_in_scope(folders, marked_only)?;
+    names.extend(b.snippets_in_scope(folders, marked_only)?);
+    let lacking = match (&a.manifest.snippets, &b.manifest.snippets) {
+        (Some(_), Some(_)) => None,
+        (None, None) => return Ok(()),
+        (None, Some(_)) => Some(Which::A),
+        (Some(_), None) => Some(Which::B),
+    };
+    if let Some(side) = lacking {
+        if !names.is_empty() {
+            items.push(Item::SnippetNotCompared {
+                snippet: None,
+                why: Why::SnippetsNotExported(side),
+            });
+        }
+        return Ok(());
+    }
+    for name in names {
+        let not_compared = |why: Why| Item::SnippetNotCompared {
+            snippet: Some(name.clone()),
+            why,
+        };
+        let (rules_a, rules_b) = match (a.snippet_state(&name)?, b.snippet_state(&name)?) {
+            (SnippetState::Held(rules_a), SnippetState::Held(rules_b)) => (rules_a, rules_b),
+            (SnippetState::Held(_), SnippetState::Skipped) => {
+                items.push(not_compared(Why::SnippetSkipped(Which::B)));
+                continue;
+            }
+            (SnippetState::Skipped, SnippetState::Held(_)) => {
+                items.push(not_compared(Why::SnippetSkipped(Which::A)));
+                continue;
+            }
+            (SnippetState::Held(_), SnippetState::Absent) => {
+                items.push(not_compared(Why::SnippetNotHeld(Which::B)));
+                continue;
+            }
+            (SnippetState::Absent, SnippetState::Held(_)) => {
+                items.push(not_compared(Why::SnippetNotHeld(Which::A)));
+                continue;
+            }
+            _ => continue,
+        };
+        let place = Place {
+            folder: name.clone(),
+            collection: SNIPPET_RULES.name,
+            snippet: true,
+        };
+        let mut la = a.load(rules_a, &place, false, warnings)?;
+        let mut lb = b.load(rules_b, &place, false, warnings)?;
+        pair_copies(&mut la, &mut lb);
+        diff_collection(&place, &la, &lb, (true, true), items);
+        diff_order(&place, &la, &lb, items);
+    }
+    Ok(())
 }
 
 /// Folder names to compare, each once: those of `a` in manifest order, then
@@ -674,6 +926,10 @@ fn folders_to_diff<'a>(a: &'a Manifest, b: &'a Manifest, only: &[String]) -> Res
 pub struct Key {
     pub object: ObjectKey,
     pub content: Option<(String, usize)>,
+    /// True for a snippet marker in a rulebase when both sides record
+    /// their snippets, so that a rule with the marker's name has another
+    /// key.
+    pub marker: bool,
 }
 
 impl Key {
@@ -708,6 +964,9 @@ impl Key {
         }
         if self.object.folder != listed_folder {
             fields.push(format!("\"folder\":{}", quote(&self.object.folder)));
+        }
+        if self.marker {
+            fields.push("\"marker\":true".to_string());
         }
         let name = self
             .object
@@ -868,7 +1127,7 @@ fn diff_order(place: &Place, a: &Loaded, b: &Loaded, items: &mut Vec<Item>) {
     if a.shared_with(b) == b.shared_with(a) {
         return;
     }
-    let (before, after) = order_lines(&place.folder, a, b);
+    let (before, after) = order_lines(place.listed(), a, b);
     items.push(Item::OrderChanged {
         place: place.clone(),
         before,
@@ -887,7 +1146,7 @@ fn diff_collection(
     items: &mut Vec<Item>,
 ) {
     let position = |side: &Loaded, recorded: bool, k: &Key| {
-        recorded.then(|| side.position(k, &place.folder)).flatten()
+        recorded.then(|| side.position(k, place.listed())).flatten()
     };
     for (k, vb) in &b.objects {
         match a.objects.get(k) {
@@ -958,6 +1217,27 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
         Why::OrderNotRecorded(None) => "order not compared (neither snapshot \
                                             records rule order; export them again)"
             .to_string(),
+        Why::SnippetsNotExported(s) => format!(
+            "not exported to {} (written before snippet rules were exported), not compared",
+            shown(s)
+        ),
+        Why::SnippetNotHeld(s) => format!(
+            "not exported to {} (the snippet is attached to no folder that export covers), \
+             not compared",
+            shown(s)
+        ),
+        Why::SnippetSkipped(s) => format!(
+            "not available in {} (the API did not list it), not compared",
+            shown(s)
+        ),
+    }
+}
+
+/// The subject of a `?` line about snippet rules, escaped.
+pub fn snippet_subject(snippet: &Option<String>) -> String {
+    match snippet {
+        None => "snippet rules".to_string(),
+        Some(name) => format!("snippet {}/{}", printable(name), SNIPPET_RULES.name),
     }
 }
 
@@ -979,9 +1259,9 @@ pub fn render(report: &Report) -> String {
     let label = |place: &Place, key: &Key| {
         format!(
             "{}/{}/{}",
-            printable(&place.folder),
+            place.shown(),
             place.collection,
-            key.label(&place.folder)
+            key.label(place.listed())
         )
     };
     let at = |position: &Option<Position>, was: &str| match position {
@@ -1026,6 +1306,10 @@ pub fn render(report: &Report) -> String {
                 };
                 let reason = why_not_compared(why, &shown);
                 out.push_str(&format!("? {subject}: {reason}\n"));
+            }
+            Item::SnippetNotCompared { snippet, why } => {
+                let reason = why_not_compared(why, &shown);
+                out.push_str(&format!("? {}: {reason}\n", snippet_subject(snippet)));
             }
             Item::FolderOnlyIn { folder, side } => {
                 out.push_str(&format!(
@@ -1074,7 +1358,7 @@ pub fn render(report: &Report) -> String {
             } => {
                 out.push_str(&format!(
                     "O {}/{}: order changed\n",
-                    printable(&place.folder),
+                    place.shown(),
                     place.collection
                 ));
                 let text = linediff::unified(&before.concat(), &after.concat(), CONTEXT_LINES);
@@ -1588,6 +1872,7 @@ mod tests {
             ordered_collections: names(true),
             collections: files.iter().map(|(_, c, _)| c.to_string()).collect(),
             before_discovery: false,
+            snippets: None,
         };
         Snapshot::pulled(
             shown,
@@ -1596,6 +1881,7 @@ mod tests {
                 files,
                 ids: Default::default(),
                 tree: Default::default(),
+                warnings: Vec::new(),
             },
         )
     }
@@ -1618,10 +1904,12 @@ mod tests {
         let place = Place {
             folder: "Shared".to_string(),
             collection: "tags",
+            snippet: false,
         };
         let key = |name: &str| Key {
             object: ObjectKey::of(&json!({"name": name}), "Shared"),
             content: None,
+            marker: false,
         };
         assert_eq!(
             report.items,
@@ -1657,10 +1945,12 @@ mod tests {
         let place = Place {
             folder: "F\u{1b}".to_string(),
             collection: "security-rules",
+            snippet: false,
         };
         let key = Key {
             object: ObjectKey::of(&json!({"name": "r2"}), "F\u{1b}"),
             content: None,
+            marker: false,
         };
         let report = Report {
             a: ("left".to_string(), "1".to_string()),
@@ -2078,5 +2368,502 @@ mod tests {
         let failed = run(a, b, &[], &mut connect, &mut FullDisk);
         assert_eq!(failed.unwrap_err().to_string(), "write the diff");
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    fn marker(name: &str, folder: &str) -> Value {
+        json!({"name": name, "folder": folder, "policy_type": "Security"})
+    }
+
+    fn snippet_rule(name: &str, snippet: &str, action: &str) -> Value {
+        json!({"name": name, "snippet": snippet, "action": action})
+    }
+
+    /// A side held in memory, as an export since item 9.5 writes it: the
+    /// pre rulebase of each folder, and the rules of each snippet (`None`
+    /// for one the API refused). `s-all` is attached to `All` and
+    /// `s-shared` to `Shared`.
+    fn snippet_side(
+        shown: &str,
+        folders: Vec<(&str, Vec<Value>)>,
+        snippets: Vec<(&str, Option<Vec<Value>>)>,
+    ) -> Snapshot {
+        let mut side = memory_of(shown, "security-rules", Vec::new());
+        let mut files = Vec::new();
+        side.manifest.folders.clear();
+        for (name, rules) in folders {
+            side.manifest.folders.push(FolderEntry {
+                name: name.to_string(),
+                dir: name.to_string(),
+                listed_as: None,
+                unavailable: Vec::new(),
+            });
+            files.push(((name.to_string(), "security-rules".to_string()), rules));
+        }
+        let mut data = snapshot::Snippets {
+            attached: BTreeMap::from([
+                ("All".to_string(), vec!["s-all".to_string()]),
+                ("Shared".to_string(), vec!["s-shared".to_string()]),
+            ]),
+            ..Default::default()
+        };
+        for (name, rules) in snippets {
+            let Some(rules) = rules else {
+                data.skipped.push(name.to_string());
+                continue;
+            };
+            data.exported.push(SnippetEntry {
+                name: name.to_string(),
+                dir: name.to_string(),
+            });
+            files.push((
+                (snapshot::snippet_dir(name), "security-rules".to_string()),
+                rules,
+            ));
+        }
+        side.manifest.snippets = Some(data);
+        side.source = Source::Memory(files.into_iter().collect());
+        side
+    }
+
+    fn shared_rules() -> Vec<(&'static str, Vec<Value>)> {
+        vec![(
+            "Shared",
+            vec![marker("s-all", "All"), marker("s-shared", "Shared")],
+        )]
+    }
+
+    fn rendered(a: &Snapshot, b: &Snapshot, only: &[&str]) -> String {
+        let only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
+        let report = compare(a, b, &only).unwrap();
+        let text = render(&report);
+        text.lines().skip(2).map(|l| format!("{l}\n")).collect()
+    }
+
+    #[test]
+    fn snippet_rules_are_compared_by_name_and_order() {
+        let before = vec![
+            snippet_rule("first", "s-all", "allow"),
+            snippet_rule("second", "s-all", "allow"),
+            snippet_rule("gone", "s-all", "deny"),
+            snippet_rule("third", "s-all", "allow"),
+        ];
+        let after = vec![
+            snippet_rule("new", "s-all", "allow"),
+            snippet_rule("second", "s-all", "allow"),
+            snippet_rule("first", "s-all", "deny"),
+            snippet_rule("third", "s-all", "allow"),
+        ];
+        let side = |shown: &str, rules: Vec<Value>| {
+            snippet_side(
+                shown,
+                shared_rules(),
+                vec![("s-all", Some(rules)), ("s-shared", Some(Vec::new()))],
+            )
+        };
+        let a = side("left", before.clone());
+        let b = side("right", after);
+        assert_eq!(
+            rendered(&a, &b, &[]),
+            "M snippet s-all/security-rules/first\n\
+             \x20 @@ -1,3 +1,3 @@\n\
+             \x20 -action: allow\n\
+             \x20 +action: deny\n\
+             \x20  name: first\n\
+             \x20  snippet: s-all\n\
+             A snippet s-all/security-rules/new [position 1 of 4, at the top]\n\
+             D snippet s-all/security-rules/gone [was position 3 of 4, after second]\n\
+             O snippet s-all/security-rules: order changed\n\
+             \x20 @@ -1,4 +1,4 @@\n\
+             \x20 -first\n\
+             \x20 +new\n\
+             \x20  second\n\
+             \x20 -gone\n\
+             \x20 +first\n\
+             \x20  third\n"
+        );
+        assert_eq!(rendered(&a, &side("same", before), &[]), "no differences\n");
+    }
+
+    #[test]
+    fn a_side_from_before_snippet_rules_gets_one_note_and_no_adds_or_deletes() {
+        let new = snippet_side(
+            "new",
+            shared_rules(),
+            vec![("s-all", Some(vec![snippet_rule("r", "s-all", "allow")]))],
+        );
+        let mut old = snippet_side("old", shared_rules(), Vec::new());
+        old.manifest.snippets = None;
+        let note = "? snippet rules: not exported to old (written before snippet rules were \
+                    exported), not compared\n\
+                    no differences in what was compared; 1 marked `?` not compared\n";
+        assert_eq!(rendered(&old, &new, &[]), note);
+        assert_eq!(rendered(&new, &old, &[]), note);
+        assert_eq!(rendered(&old, &old, &[]), "no differences\n");
+        // A new side that holds no snippet rules lacks nothing the old one could have.
+        let empty = snippet_side("empty", shared_rules(), Vec::new());
+        assert_eq!(rendered(&old, &empty, &[]), "no differences\n");
+        assert!(!compare(&old, &new, &[]).unwrap().clean());
+    }
+
+    #[test]
+    fn a_snippet_only_one_side_holds_is_not_compared() {
+        let rules = || Some(vec![snippet_rule("r", "s-all", "allow")]);
+        let held = snippet_side("held", shared_rules(), vec![("s-all", rules())]);
+        let skipped = snippet_side("skipped", shared_rules(), vec![("s-all", None)]);
+        let absent = snippet_side("absent", shared_rules(), Vec::new());
+        assert_eq!(
+            rendered(&held, &skipped, &[]),
+            "? snippet s-all/security-rules: not available in skipped (the API did not list \
+             it), not compared\n\
+             no differences in what was compared; 1 marked `?` not compared\n"
+        );
+        assert_eq!(
+            rendered(&absent, &held, &[]),
+            "? snippet s-all/security-rules: not exported to absent (the snippet is attached \
+             to no folder that export covers), not compared\n\
+             no differences in what was compared; 1 marked `?` not compared\n"
+        );
+        assert_eq!(rendered(&skipped, &skipped, &[]), "no differences\n");
+        assert_eq!(rendered(&skipped, &absent, &[]), "no differences\n");
+    }
+
+    #[test]
+    fn a_folder_selection_compares_only_the_snippets_marked_in_those_folders() {
+        let folders = || {
+            vec![
+                ("All", vec![marker("s-all", "All")]),
+                (
+                    "Shared",
+                    vec![marker("s-all", "All"), marker("s-shared", "Shared")],
+                ),
+            ]
+        };
+        let a = snippet_side(
+            "left",
+            folders(),
+            vec![
+                ("s-all", Some(Vec::new())),
+                (
+                    "s-shared",
+                    Some(vec![snippet_rule("r", "s-shared", "allow")]),
+                ),
+            ],
+        );
+        // As a tenant side read with `--folder All`: no `s-shared`.
+        let b = snippet_side(
+            "right",
+            vec![("All", vec![marker("s-all", "All")])],
+            vec![("s-all", Some(Vec::new()))],
+        );
+        assert_eq!(rendered(&a, &b, &["All"]), "no differences\n");
+        let c = snippet_side(
+            "changed",
+            folders(),
+            vec![
+                ("s-all", Some(Vec::new())),
+                (
+                    "s-shared",
+                    Some(vec![snippet_rule("r", "s-shared", "deny")]),
+                ),
+            ],
+        );
+        assert_eq!(rendered(&a, &c, &["All"]), "no differences\n");
+        let text = rendered(&a, &c, &["Shared"]);
+        assert!(
+            text.starts_with("M snippet s-shared/security-rules/r\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_marker_is_diffed_like_any_rule_of_its_folder() {
+        let a = snippet_side("left", shared_rules(), Vec::new());
+        let b = snippet_side(
+            "right",
+            vec![(
+                "Shared",
+                vec![marker("s-shared", "Shared"), marker("s-all", "All")],
+            )],
+            Vec::new(),
+        );
+        let text = rendered(&a, &b, &[]);
+        assert!(
+            text.starts_with("O Shared/security-rules: order changed\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn two_snippet_rules_with_one_name_fail_the_diff() {
+        let twice = vec![
+            snippet_rule("r", "s-all", "allow"),
+            snippet_rule("r", "s-all", "deny"),
+        ];
+        let a = snippet_side("left\u{1b}", shared_rules(), vec![("s-all", Some(twice))]);
+        let err = compare(&a, &a, &[]).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "left\\u{1b}: duplicate object snippet s-all/security-rules/r in one collection; \
+             diff cannot tell the copies apart"
+        );
+    }
+
+    #[test]
+    fn a_rename_keeps_the_snippet_rules_and_renames_the_attached_folder() {
+        let side = snippet_side(
+            "snap",
+            vec![("Shared", vec![marker("s-shared", "Shared")])],
+            vec![(
+                "s-shared",
+                Some(vec![snippet_rule("r", "s-shared", "allow")]),
+            )],
+        );
+        let renamed = side
+            .renamed(&[("Shared".to_string(), "Lab".to_string())])
+            .unwrap();
+        let rules = renamed.listing("Lab", "security-rules").unwrap().unwrap();
+        assert_eq!(rules, [marker("s-shared", "Lab")]);
+        assert!(renamed.manifest().is_marker(&rules[0], "Lab"));
+        assert_eq!(
+            renamed.snippet_rules("s-shared").unwrap().unwrap(),
+            [snippet_rule("r", "s-shared", "allow")]
+        );
+        assert_eq!(renamed.snippet_rules("other").unwrap(), None);
+    }
+
+    /// A tenant with one folder that has the snippet `s` attached and marked.
+    fn tenant_with_a_snippet(rules: Vec<Value>) -> ScmClient {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let page = |items: Vec<Value>| {
+            let total = items.len();
+            json!({"data": items, "total": total}).to_string()
+        };
+        t.respond(
+            200,
+            &page(vec![
+                json!({"name": "Shared", "parent": "", "type": "container", "snippets": ["s"]}),
+            ]),
+        );
+        for c in EXPORT_PATHS {
+            let items = match c.name {
+                "security-rules" => vec![json!({"id": "m", "name": "s", "folder": "Shared"})],
+                _ => Vec::new(),
+            };
+            t.respond(200, &page(items));
+        }
+        t.respond(200, &page(rules));
+        ScmClient::new(Box::new(t), authenticator(&FakeClock::new()))
+    }
+
+    #[test]
+    fn snippet_rules_round_trip_through_an_export_and_a_tenant_side() {
+        let rules = || {
+            vec![
+                json!({"id": "1", "name": "b", "snippet": "s", "action": "allow"}),
+                json!({"id": "2", "name": "a", "snippet": "s", "action": "deny"}),
+            ]
+        };
+        let base = scratch("snippet-round-trip");
+        let snap = base.join("snap");
+        export::export(&mut tenant_with_a_snippet(rules()), "tsg-lab", &snap, &[]).unwrap();
+        let side = snap.to_str().unwrap();
+
+        let same = tenant_with_a_snippet(rules());
+        let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", same)]);
+        assert!(result.unwrap(), "{out}");
+
+        let mut moved = rules();
+        moved.reverse();
+        let (result, out) = run_with(
+            side,
+            "tenant:lab",
+            &["Shared"],
+            vec![("lab", tenant_with_a_snippet(moved))],
+        );
+        assert!(!result.unwrap());
+        assert_eq!(
+            lines(&out)[2..],
+            [
+                "O snippet s/security-rules: order changed",
+                "  @@ -1,2 +1,2 @@",
+                "  -b",
+                "   a",
+                "  +b"
+            ]
+        );
+
+        std::fs::remove_file(snap.join("snippets/s/security-rules.yaml")).unwrap();
+        let (result, _) = run_with(side, side, &[], Vec::new());
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.contains("lists the snippet s, but the snapshot has no rules file for it"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_side_that_lacks_a_snippet_is_the_one_named() {
+        let rules = || Some(vec![snippet_rule("r", "s-all", "allow")]);
+        let held = snippet_side("held", shared_rules(), vec![("s-all", rules())]);
+        let skipped = snippet_side("skipped", shared_rules(), vec![("s-all", None)]);
+        let absent = snippet_side("absent", shared_rules(), Vec::new());
+        let why = |a: &Snapshot, b: &Snapshot| {
+            let report = compare(a, b, &[]).unwrap();
+            assert_eq!(report.items.len(), 1);
+            match &report.items[0] {
+                Item::SnippetNotCompared { snippet, why } => {
+                    assert_eq!(snippet.as_deref(), Some("s-all"));
+                    why.clone()
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(why(&held, &skipped), Why::SnippetSkipped(Which::B));
+        assert_eq!(why(&skipped, &held), Why::SnippetSkipped(Which::A));
+        assert_eq!(why(&held, &absent), Why::SnippetNotHeld(Which::B));
+        assert_eq!(why(&absent, &held), Why::SnippetNotHeld(Which::A));
+        assert!(rendered(&skipped, &held, &[]).contains("not available in skipped "));
+        assert!(rendered(&held, &absent, &[]).contains("not exported to absent "));
+    }
+
+    fn with_post(mut side: Snapshot, folder: &str, rules: Vec<Value>) -> Snapshot {
+        let Source::Memory(files) = &mut side.source else {
+            panic!("a side held in memory");
+        };
+        files.insert(
+            (folder.to_string(), "security-rules-post".to_string()),
+            rules,
+        );
+        side.manifest
+            .collections
+            .push("security-rules-post".to_string());
+        side
+    }
+
+    #[test]
+    fn a_folder_selection_takes_a_snippet_marked_in_the_post_rulebase_or_attached_to_the_folder() {
+        let side = |shown: &str, action: &str, post: Vec<Value>| {
+            let rules = vec![("All", Vec::new()), ("Shared", Vec::new())];
+            let all = Some(vec![snippet_rule("r", "s-all", action)]);
+            let shared = Some(vec![snippet_rule("r", "s-shared", action)]);
+            let side = snippet_side(shown, rules, vec![("s-all", all), ("s-shared", shared)]);
+            let side = with_post(side, "All", Vec::new());
+            with_post(side, "Shared", post)
+        };
+        // `s-shared` is attached to Shared and has no marker; `s-all` is
+        // attached to All, and only a marker brings it into Shared's scope.
+        let a = side("left", "allow", Vec::new());
+        let b = side("right", "deny", Vec::new());
+        let text = rendered(&a, &b, &["Shared"]);
+        assert!(
+            text.starts_with("M snippet s-shared/security-rules/r\n"),
+            "{text}"
+        );
+        assert!(!text.contains("s-all"), "{text}");
+
+        let marked = side("marked", "deny", vec![marker("s-all", "All")]);
+        let text = rendered(&a, &marked, &["Shared"]);
+        assert!(
+            text.contains("M snippet s-all/security-rules/r\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_rule_named_like_a_marker_of_its_folder_does_not_collide_with_it() {
+        let rule = |action: &str| json!({"name": "s-shared", "folder": "Shared", "action": action});
+        let side = |shown: &str, action: &str, marker_first: bool| {
+            let mut rules = vec![marker("s-shared", "Shared"), rule(action)];
+            if !marker_first {
+                rules.reverse();
+            }
+            snippet_side(shown, vec![("Shared", rules)], Vec::new())
+        };
+        let a = side("left", "allow", true);
+        assert_eq!(
+            rendered(&a, &side("same", "allow", true), &[]),
+            "no differences\n"
+        );
+        assert_eq!(
+            rendered(&a, &side("right", "deny", false), &[]),
+            "M Shared/security-rules/s-shared\n\
+             \x20 @@ -1,3 +1,3 @@\n\
+             \x20 -action: allow\n\
+             \x20 +action: deny\n\
+             \x20  folder: Shared\n\
+             \x20  name: s-shared\n\
+             O Shared/security-rules: order changed\n\
+             \x20 @@ -1,2 +1,2 @@\n\
+             \x20 -s-shared {\"marker\":true,\"name\":\"s-shared\"}\n\
+             \x20  s-shared {\"name\":\"s-shared\"}\n\
+             \x20 +s-shared {\"marker\":true,\"name\":\"s-shared\"}\n"
+        );
+        // A side without snippet data cannot tell the two apart.
+        let mut old = side("old", "allow", true);
+        old.manifest.snippets = None;
+        let err = compare(&a, &old, &[]).unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate object Shared/security-rules/s-shared"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_marker_pairs_with_the_same_item_of_a_side_without_snippet_data() {
+        let a = snippet_side("new", shared_rules(), Vec::new());
+        let mut old = snippet_side("old", shared_rules(), Vec::new());
+        old.manifest.snippets = None;
+        assert_eq!(rendered(&old, &a, &[]), "no differences\n");
+    }
+
+    #[test]
+    fn nameless_and_foreign_snippet_rules_are_diffed_like_those_of_a_rulebase() {
+        let nameless = || json!({"snippet": "s-all", "action": "deny"});
+        let foreign = json!({"name": "f", "snippet": "other", "action": "allow"});
+        let named = snippet_rule("n", "s-all", "allow");
+        let side = |shown: &str, rules: Vec<Value>| {
+            snippet_side(shown, shared_rules(), vec![("s-all", Some(rules))])
+        };
+        let a = side(
+            "left",
+            vec![nameless(), named.clone(), nameless(), foreign.clone()],
+        );
+        let b = side("right", vec![named, nameless()]);
+        let report = compare(&a, &b, &[]).unwrap();
+        assert_eq!(
+            report.warnings,
+            [
+                "left: snippet s-all/security-rules holds 2 object(s) without a name; they are \
+                 matched by their whole content, so a changed one is reported as deleted and added",
+                "right: snippet s-all/security-rules holds 1 object(s) without a name; they are \
+                 matched by their whole content, so a changed one is reported as deleted and added"
+            ]
+        );
+        assert_eq!(
+            rendered(&a, &b, &[]),
+            "D snippet s-all/security-rules/(no name) [was position 1 of 4, at the top]\n\
+             \x20 -action: deny\n\
+             \x20 -snippet: s-all\n\
+             D snippet s-all/security-rules/f (snippet other) [was position 4 of 4, after (no name)]\n"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_whose_snippet_directory_is_gone_does_not_open() {
+        let base = scratch("snippet-dir-gone");
+        let snap = base.join("snap");
+        let rules = vec![json!({"id": "1", "name": "b", "snippet": "s", "action": "allow"})];
+        export::export(&mut tenant_with_a_snippet(rules), "tsg-lab", &snap, &[]).unwrap();
+        assert!(Snapshot::open(&snap).is_ok());
+        std::fs::remove_dir_all(snap.join("snippets/s")).unwrap();
+        let err = Snapshot::open(&snap).err().unwrap().to_string();
+        assert!(
+            err.ends_with(
+                "manifest.yaml lists the snippet s, but the snapshot has no directory \
+                 snippets/s for it; the snapshot is incomplete, so export it again"
+            ),
+            "{err}"
+        );
     }
 }

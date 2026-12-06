@@ -1743,3 +1743,98 @@ fn control_characters_in_a_snapshot_path_are_escaped_in_errors() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// A scratch snapshot with one folder, `Shared`, whose pre rulebase holds
+/// the marker of the snippet `s`, and the rules of that snippet.
+fn snippet_snapshot(name: &str, snippet_rules: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("diff-cli")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Shared")).unwrap();
+    std::fs::create_dir_all(dir.join("snippets/s")).unwrap();
+    std::fs::write(
+        dir.join("manifest.yaml"),
+        "attached_snippets:\n  - folder: Shared\n    snippets:\n      - s\n\
+         collections:\n  - security-rules\n\
+         exported_at: \"2026-12-06T00:00:00Z\"\n\
+         folders:\n  - dir: Shared\n    name: Shared\n\
+         ordered_collections:\n  - security-rules\n\
+         snippets:\n  - dir: s\n    name: s\n\
+         tool_version: \"0.1.0\"\ntsg_id: \"1111111111\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Shared/security-rules.yaml"),
+        "- folder: Shared\n  name: s\n  policy_type: Security\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("snippets/s/security-rules.yaml"), snippet_rules).unwrap();
+    dir
+}
+
+#[test]
+fn snippet_rules_are_diffed_from_their_own_directory() {
+    let a = snippet_snapshot(
+        "snippets-a",
+        "- action: allow\n  name: one\n  snippet: s\n- action: allow\n  name: two\n  snippet: s\n",
+    );
+    let b = snippet_snapshot(
+        "snippets-b",
+        "- action: deny\n  name: two\n  snippet: s\n- action: allow\n  name: one\n  snippet: s\n",
+    );
+    let out = run_diff(&a, &b);
+    assert!(finished(&out), "{out:?}");
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let body: Vec<&str> = text.lines().skip(2).collect();
+    assert_eq!(
+        body,
+        [
+            "M snippet s/security-rules/two",
+            "  @@ -1,3 +1,3 @@",
+            "  -action: allow",
+            "  +action: deny",
+            "   name: two",
+            "   snippet: s",
+            "O snippet s/security-rules: order changed",
+            "  @@ -1,2 +1,2 @@",
+            "  -one",
+            "   two",
+            "  +one",
+        ]
+    );
+    let same = run_diff(&a, &a);
+    assert!(finished(&same) && same.status.code() == Some(0), "{same:?}");
+}
+
+#[test]
+fn a_snapshot_without_snippet_data_is_not_compared_with_snippet_rules() {
+    let new = snippet_snapshot(
+        "snippets-new",
+        "- action: allow\n  name: one\n  snippet: s\n",
+    );
+    let old = snippet_snapshot("snippets-old", "[]\n");
+    let manifest = std::fs::read_to_string(old.join("manifest.yaml")).unwrap();
+    let start = manifest.find("collections:").unwrap();
+    let end = manifest.find("snippets:\n  - dir").unwrap();
+    let tail = manifest.find("tool_version").unwrap();
+    let older = format!("{}{}", &manifest[start..end], &manifest[tail..]);
+    std::fs::write(old.join("manifest.yaml"), older).unwrap();
+    std::fs::remove_dir_all(old.join("snippets")).unwrap();
+
+    let out = run_diff(&old, &new);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let body: Vec<&str> = text.lines().skip(2).collect();
+    assert_eq!(body.len(), 2, "{text}");
+    assert!(
+        body[0].starts_with("? snippet rules: not exported to ")
+            && body[0].ends_with("(written before snippet rules were exported), not compared"),
+        "{text}"
+    );
+    assert_eq!(
+        body[1],
+        "no differences in what was compared; 1 marked `?` not compared"
+    );
+}
