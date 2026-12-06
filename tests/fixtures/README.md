@@ -21,12 +21,3 @@ emitter cannot produce a duplicate key.
 Cases that need only one small `Shared/tags.yaml` (a missing folder directory,
 non-object items, number spellings, control characters in names) are written
 to a scratch directory by `tests/diff_cli.rs` and have no fixture here.
-
-## TLS test certificates
-
-`tls/ca.der`, `tls/leaf.der`, and `tls/leaf.key.der` are a throwaway CA
-certificate, a leaf certificate for `api.test.invalid` signed by it, and the
-leaf's private key (PKCS#8, P-256). They were generated with openssl for the
-in-memory TLS tests in `src/tls.rs`, are valid for 100 years, and protect
-nothing. The CA's private key was deleted after signing, so no further
-certificates can be issued from it. No production code trusts this CA.

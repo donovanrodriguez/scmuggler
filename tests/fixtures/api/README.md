@@ -15,5 +15,7 @@ zero-filled, and addresses come from the RFC 5737 documentation range.
 | `tags.json` | `GET /config/objects/v1/tags` | live, including the `override_*` fields |
 | `security-rules-pre.json` | `GET /config/security/v1/security-rules?position=pre` | live, including stub rules that carry only `folder`, `id`, `name`, `policy_type`; the API returns most rules this way and the cause is unknown (CLAUDE.md, roadmap item 9), so the stub shape is not a complete rule |
 | `security-rules-post.json` | `GET /config/security/v1/security-rules?position=post` | live; exported as the `security-rules-post` collection |
+| `error-folder-missing.json` | HTTP 400 body of any list request with a `folder` the config API does not know | live (2026-12-05): code `API_I00013` with `details.message` |
+| `error-folder-pattern.json` | HTTP 400 body of a security-rules list request for a folder the API excludes | live (2026-12-05): code `API_I00035` with a `details` list of strings |
 
-Each file is a single page: `data`, `limit`, `offset`, `total`.
+Each list file is a single page: `data`, `limit`, `offset`, `total`.

@@ -1,0 +1,1 @@
+{"_errors":[{"code":"API_I00035","message":"Invalid Request Payload [object Object]","details":["\"folder\" with value \"example-links\" fails to match the required pattern: /^((?!example-links).)*$/"]}],"_request_id":"00000000-0000-4000-8000-0000000000e2"}

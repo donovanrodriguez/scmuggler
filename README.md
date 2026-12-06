@@ -18,7 +18,9 @@ _#######`   ###.
 Smuggles Palo Alto Strata Cloud Manager (SCM) configs across tenant borders.
 
 ```
-scmuggler export --tenant prod --out ./snapshots/prod
+scmuggler folders --tenant prod                                # list the folders
+scmuggler export --tenant prod --out ./snapshots/prod          # every folder
+scmuggler export --tenant prod --out ./snapshots/prod --folder Shared --folder "Mobile Users"
 scmuggler diff ./snapshots/prod ./snapshots/lab
 scmuggler import --tenant lab --from ./snapshots/prod          # dry-run plan
 scmuggler import --tenant lab --from ./snapshots/prod --apply  # actually do it
@@ -47,25 +49,30 @@ their content for a reason that is still unknown. See the roadmap in
 ## Network access
 
 scmuggler talks to `auth.apps.paloaltonetworks.com` and
-`api.strata.paloaltonetworks.com` over HTTPS with its own small HTTP/1.1
-client on top of rustls.
+`api.strata.paloaltonetworks.com` over HTTPS with the `reqwest` crate and
+rustls.
 
-- The server certificate is always checked against the Mozilla root
-  certificates built into the binary and against the host name. There is no
-  option to skip the check or to add a root certificate, so scmuggler does not
-  work behind a proxy that decrypts TLS with a private CA.
-- Set `HTTPS_PROXY` (or `https_proxy`) to `http://host:port` or
-  `http://user:password@host:port` to go through a forward proxy with CONNECT.
-  `NO_PROXY` takes a comma-separated list of host names (subdomains match) or
-  `*`. An entry may be written as `.example.com`, `*.example.com`, or
-  `example.com:443`; the port is ignored, and IP ranges are not understood.
-  `https://` and SOCKS proxies are not supported.
-- The proxy user and password are sent to the proxy without encryption,
-  because the connection to the proxy is plain HTTP. The tenant credentials
-  and the token travel inside TLS and the proxy cannot read them.
-- A connect attempt may take 10 seconds, a single read or write 30 seconds,
-  and one request 60 seconds in total. Looking up the host name is not
-  counted and has no time limit of its own.
+- The server certificate is always checked against the operating system's
+  trust store and against the host name. There is no option to skip the
+  check. A corporate CA installed in the system store is trusted. On Linux,
+  `SSL_CERT_FILE` replaces the system roots with the certificates in that
+  file and `SSL_CERT_DIR` is read too, so whoever controls the environment
+  of the process decides which CAs are trusted.
+- Set `HTTPS_PROXY` (or `https_proxy`, or `ALL_PROXY`) to `http://host:port`
+  or `http://user:password@host:port` to go through a forward proxy with
+  CONNECT. `NO_PROXY` takes a comma-separated list of host names (subdomains
+  match), IP addresses, IP ranges such as `10.0.0.0/8`, or `*`. An entry
+  must not carry a port: `host:8443` does not match `host`. SOCKS proxies
+  are not supported. An empty `HTTPS_PROXY` turns the proxy off even when
+  `https_proxy` is set. A proxy value that is not a URL at all is ignored
+  and the request goes direct. A value without a scheme is read as
+  `http://`, and a mistyped port is not detected, so check the value.
+- With an `http://` proxy, the proxy user and password are sent to the proxy
+  without encryption. The tenant credentials and the token travel inside TLS
+  and the proxy cannot read them.
+- A connect attempt may take 10 seconds, and a request 60 seconds from
+  sending it to the last byte of the response. A read that stalls near the
+  end can stretch one attempt to about two minutes.
 - Read requests and the token request are tried up to four times after HTTP
   429, 500, 502, 503, or 504 and after a network error, with a growing pause
   that follows `Retry-After` when the server sends one. Each retry prints a
@@ -74,6 +81,57 @@ client on top of rustls.
 
 Building needs a C compiler, because the TLS library's cryptography
 (aws-lc-rs) is compiled from C.
+
+## Folders
+
+`export` asks the tenant for its folders and exports every container and
+cloud folder, parents before children. Devices in the listing are left out.
+`scmuggler folders --tenant <name>` prints the tree. To export only some
+folders, repeat `--folder <NAME>`. The name must match exactly, including
+letter case, and child folders are not included. `diff` takes the same flag,
+with the names as the snapshot manifests record them.
+
+An export with `--folder` records the selection in the manifest as `filter`.
+It does not narrow an existing snapshot: if `--out` holds a snapshot with
+folders you did not name, the export stops before it requests any collection
+and names them. Export to another directory, or name every folder the
+snapshot should keep. A folder the tenant no longer lists cannot be named, so
+in that case export without `--folder` or to another directory. An export of
+every folder removes the directory of a
+folder the tenant no longer lists and prints a warning that names it.
+
+The folder the tenant's folder listing calls `Prisma Access` is `Shared` in
+the config API, and scmuggler exports it as `Shared`. `--folder` accepts either
+name for it.
+
+Each folder gets one directory. A folder name made of letters, digits, `-`,
+`_`, inner spaces, and inner dots is used as it is. Any other character is
+written as `%XX` for each of its bytes, so `a/b` becomes `a%2Fb` and `.git`
+becomes `%2Egit`. The manifest lists every folder with its `name` and its
+`dir`, and `diff` goes by the name. Two folders whose names differ only in
+letter case cannot be exported together, because they would share a directory
+on a file system that ignores case; export them separately with `--folder`.
+
+The API refuses config requests for some folders the tenant lists. On the
+lab tenant, `Colo Connect` refuses every collection and `Service Connections`
+refuses security rules. `export` prints a warning with the server's answer,
+leaves those files out, and records them in the manifest: `unavailable` under
+the folder for single collections, and `skipped_folders` for a folder with
+nothing to export. A folder you name with `--folder` that has nothing to
+export is an error. Any other failure stops the export and leaves the previous
+snapshot as it was.
+
+`diff` does not compare data that one of the snapshots does not have. A
+collection marked `unavailable`, a folder under `skipped_folders`, and a
+folder that an export with `--folder` left out each give one line that starts
+with `?` and names the snapshot without the data. Their objects are not shown
+as added or deleted. A snapshot written before folder discovery holds only
+`Shared`, so every other folder of a newer snapshot gets such a `?` line when
+you diff the two. A folder that only one of two full exports lists is
+reported with `folder <name> is only in <snapshot>`, followed by its objects.
+
+A folder's listing includes the objects it inherits from its parent folders,
+so a full export repeats those objects in every folder below them.
 
 ## Snapshot format
 
@@ -86,6 +144,8 @@ and the folder directories listed in it, including any file you added inside
 those folders. Other entries at the top of the directory, such as `.git`,
 `.gitignore`, or your own notes, are kept. If `--out` is a symbolic link to a
 snapshot directory, the directory it points at is updated and the link stays.
+A directory that holds a snapshot of another tenant (a different `tsg_id` in
+its manifest) is not replaced; export to another directory.
 
 The files use a small YAML subset: block mappings and sequences with a
 two-space indent, and one-line scalars. Any string that YAML could read as

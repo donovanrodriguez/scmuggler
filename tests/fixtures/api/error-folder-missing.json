@@ -1,0 +1,1 @@
+{"_errors":[{"code":"API_I00013","message":"Your configuration is not valid. Please review the error message for more details.","details":{"errorType":"Operation Impossible","message":"Folder example-unused doesn't exist. Please create it before running the command"}}],"_request_id":"00000000-0000-4000-8000-0000000000e1"}

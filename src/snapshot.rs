@@ -3,7 +3,16 @@
 //! ```text
 //! <snapshot>/
 //!   manifest.yaml              # tsg_id, timestamp, tool version, folders
-//!   <folder>/<collection>.yaml # sorted sequence, one file per collection
+//!   <dir>/<collection>.yaml    # sorted sequence, one file per collection
+//! ```
+//!
+//! `<dir>` is the folder's directory name; the manifest maps each folder
+//! name to it:
+//!
+//! ```text
+//! folders:
+//!   - dir: Mobile Users
+//!     name: Mobile Users
 //! ```
 //!
 //! Canonicalization rules (so diffs are stable):
@@ -16,19 +25,110 @@
 
 use crate::error::{bail, Context, Result};
 use crate::json::{self, Value};
-use crate::text;
 use crate::yaml;
 use std::path::Path;
 
 /// Keys stripped before writing: server-assigned or volatile, meaningless across tenants.
 const STRIP_KEYS: &[&str] = &["id"];
 
+/// One exported folder: its name in the tenant and the directory that holds
+/// its collection files. The two differ when the name is not usable as a
+/// directory name (see `folders::dir_name`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub name: String,
+    pub dir: String,
+    /// The folder's name in the tenant's folders listing, when it differs
+    /// from `name` (`Prisma Access` for `Shared`). `diff --folder` accepts it.
+    pub listed_as: Option<String>,
+    /// Collections the API refused to list for this folder. They have no
+    /// file, and that does not mean the collection is empty, so `diff` does
+    /// not compare them.
+    pub unavailable: Vec<String>,
+}
+
+impl FolderEntry {
+    /// A folder whose name is also its directory name.
+    #[cfg(test)]
+    pub fn plain(name: &str) -> Self {
+        FolderEntry {
+            name: name.to_string(),
+            dir: name.to_string(),
+            listed_as: None,
+            unavailable: Vec::new(),
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        let mut m = json::Map::new();
+        m.insert("name".into(), self.name.as_str().into());
+        m.insert("dir".into(), self.dir.as_str().into());
+        if let Some(listed) = &self.listed_as {
+            m.insert("listed_as".into(), listed.as_str().into());
+        }
+        if !self.unavailable.is_empty() {
+            m.insert("unavailable".into(), strings(&self.unavailable));
+        }
+        Value::Object(m)
+    }
+
+    /// A bare string is the form written before item 8: the name is the
+    /// directory name.
+    fn from_value(v: &Value) -> Option<Self> {
+        if let Some(name) = v.as_str() {
+            return Some(FolderEntry {
+                name: name.to_string(),
+                dir: name.to_string(),
+                listed_as: None,
+                unavailable: Vec::new(),
+            });
+        }
+        v.as_object()?;
+        Some(FolderEntry {
+            name: v.get("name")?.as_str()?.to_string(),
+            dir: v.get("dir")?.as_str()?.to_string(),
+            listed_as: match v.get("listed_as") {
+                None => None,
+                Some(listed) => Some(listed.as_str()?.to_string()),
+            },
+            unavailable: match v.get("unavailable") {
+                None => Vec::new(),
+                Some(list) => string_list(list)?,
+            },
+        })
+    }
+}
+
+fn strings(items: &[String]) -> Value {
+    Value::Array(items.iter().map(|s| s.as_str().into()).collect())
+}
+
+fn string_list(v: &Value) -> Option<Vec<String>> {
+    v.as_array()?
+        .iter()
+        .map(|s| s.as_str().map(str::to_string))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub tsg_id: String,
     pub exported_at: String,
     pub tool_version: String,
-    pub folders: Vec<String>,
+    /// Exported folders, parents before children.
+    pub folders: Vec<FolderEntry>,
+    /// Folders the tenant lists but the API refused every collection for.
+    /// They have no directory, and `diff` does not compare them.
+    pub skipped_folders: Vec<String>,
+    /// The folders the export was limited to with `--folder`; empty for an
+    /// export of every folder. A folder that a filtered snapshot does not
+    /// list was not exported, which says nothing about the tenant.
+    pub filter: Vec<String>,
+    /// True when `folders` was read in the form used before item 8, a list
+    /// of bare strings. Such an export covered only the folders it lists,
+    /// so, as with `filter`, a folder it lacks was not exported. Never
+    /// written: `to_value` always writes the mapping form.
+    pub before_discovery: bool,
 }
 
 impl Manifest {
@@ -37,8 +137,14 @@ impl Manifest {
         m.insert("tsg_id".into(), self.tsg_id.as_str().into());
         m.insert("exported_at".into(), self.exported_at.as_str().into());
         m.insert("tool_version".into(), self.tool_version.as_str().into());
-        let folders = self.folders.iter().map(|f| f.as_str().into()).collect();
+        let folders = self.folders.iter().map(FolderEntry::to_value).collect();
         m.insert("folders".into(), Value::Array(folders));
+        if !self.skipped_folders.is_empty() {
+            m.insert("skipped_folders".into(), strings(&self.skipped_folders));
+        }
+        if !self.filter.is_empty() {
+            m.insert("filter".into(), strings(&self.filter));
+        }
         Value::Object(m)
     }
 
@@ -50,42 +156,88 @@ impl Manifest {
                 .map(str::to_string)
                 .with_context(|| format!("missing or non-string \"{k}\""))
         };
+        let before_discovery = v
+            .get("folders")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|e| e.as_str().is_some()));
         let m = Manifest {
+            before_discovery,
             tsg_id: field("tsg_id")?,
             exported_at: field("exported_at")?,
             tool_version: field("tool_version")?,
             folders: v
                 .get("folders")
                 .and_then(Value::as_array)
-                .and_then(|a| a.iter().map(|f| f.as_str().map(str::to_string)).collect())
-                .context("missing \"folders\" array of strings")?,
+                .and_then(|a| a.iter().map(FolderEntry::from_value).collect())
+                .context(
+                    "missing \"folders\" list, or an entry in it is neither a string nor a \
+                     mapping with string \"name\" and \"dir\" (and, when present, a string \
+                     \"listed_as\" and a list of strings \"unavailable\")",
+                )?,
+            skipped_folders: match v.get("skipped_folders") {
+                None => Vec::new(),
+                Some(list) => {
+                    string_list(list).context("\"skipped_folders\" is not a list of strings")?
+                }
+            },
+            filter: match v.get("filter") {
+                None => Vec::new(),
+                Some(list) => string_list(list).context("\"filter\" is not a list of strings")?,
+            },
         };
-        check_folder_names(&m.folders)?;
+        check_folders(&m.folders)?;
         Ok(m)
+    }
+
+    /// The entry for the folder called `name` in the tenant.
+    pub fn folder(&self, name: &str) -> Option<&FolderEntry> {
+        self.folders.iter().find(|f| f.name == name)
     }
 }
 
-/// A folder name becomes a directory name under the snapshot root and is
-/// printed by `diff`, so it must be a single plain path component without
-/// characters that `text::printable` would escape. A re-export deletes the
-/// directories the previous manifest lists, so a name that starts with `.`
-/// (`.git`) or is a manifest file name is refused as well. The error gives
-/// the index, not the name, because the name may hold such characters.
-fn check_folder_names(folders: &[String]) -> Result<()> {
-    for (i, f) in folders.iter().enumerate() {
-        let plain = !f.is_empty()
-            && !f.starts_with('.')
+/// A folder's `dir` becomes a directory name under the snapshot root, so it
+/// may hold only what `folders::dir_name` writes: ASCII letters, digits,
+/// `-`, `_`, `%`, and a space or `.` that is neither first nor last. That
+/// leaves out path separators, a Windows drive prefix (`C:x`, which
+/// `Path::join` would take as a new base), and every character
+/// `text::printable` would escape. A re-export deletes the directories the
+/// previous manifest lists, so a `dir` that starts with `.` (`.git`) or is a
+/// manifest file name is refused as well. Two entries may not share a name,
+/// and their directories must differ in more than letter case, so that no
+/// two folders read or replace the same directory. The error gives the
+/// index, not the text, because the text may hold such characters.
+fn check_folders(folders: &[FolderEntry]) -> Result<()> {
+    for (i, entry) in folders.iter().enumerate() {
+        let f = &entry.dir;
+        let edge = |c: Option<char>| matches!(c, None | Some(' ' | '.'));
+        let plain = !edge(f.chars().next())
+            && !edge(f.chars().last())
             && !f.eq_ignore_ascii_case(MANIFEST)
             && !f.eq_ignore_ascii_case(OLD_MANIFEST)
-            && !f
-                .chars()
-                .any(|c| c == '/' || c == '\\' || text::is_unsafe_for_terminal(c));
+            && f.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_% .".contains(c));
         if !plain {
             bail!(
-                "folders[{i}] is not a plain folder name: it is empty, starts with `.`, \
-                 is a manifest file name, or has a path separator, control character, \
-                 line separator, or bidi format character"
+                "folders[{i}] has no plain directory name: it is empty, starts or ends \
+                 with `.` or a space, is a manifest file name, or has a character other \
+                 than ASCII letters, digits, `-`, `_`, `%`, space, and `.` (a path \
+                 separator, `:`, a control character, or a character outside ASCII, \
+                 for example)"
             );
+        }
+        if entry.name.is_empty() {
+            bail!("folders[{i}] has an empty name");
+        }
+        for (j, earlier) in folders[..i].iter().enumerate() {
+            if earlier.name == entry.name {
+                bail!("folders[{i}] has the same name as folders[{j}]");
+            }
+            if earlier.dir.to_lowercase() == entry.dir.to_lowercase() {
+                bail!(
+                    "folders[{i}] has the same directory as folders[{j}], or one that \
+                     differs only in letter case"
+                );
+            }
         }
     }
     Ok(())
@@ -188,7 +340,7 @@ fn parse_collection(path: &Path, raw: &str) -> Result<Vec<Value>> {
 }
 
 pub fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
-    check_folder_names(&m.folders).context("write manifest.yaml")?;
+    check_folders(&m.folders).context("write manifest.yaml")?;
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join(MANIFEST), yaml::emit(&m.to_value())).context("write manifest.yaml")
 }
@@ -356,16 +508,189 @@ mod tests {
             tsg_id: "1234567890".into(),
             exported_at: "2026-12-04T10:20:30Z".into(),
             tool_version: "0.1.0".into(),
-            folders: vec!["Shared".into(), "Mobile Users".into()],
+            folders: vec![
+                FolderEntry {
+                    listed_as: Some("Prisma Access".into()),
+                    ..FolderEntry::plain("Shared")
+                },
+                FolderEntry {
+                    name: "a/b".into(),
+                    dir: "a%2Fb".into(),
+                    listed_as: None,
+                    unavailable: vec!["security-rules".into(), "security-rules-post".into()],
+                },
+            ],
+            skipped_folders: vec!["Colo Connect".into()],
+            filter: vec!["Shared".into(), "a/b".into()],
+            before_discovery: false,
         };
         let dir = scratch_dir("manifest");
         write_manifest(&dir, &m).unwrap();
         assert_eq!(read_manifest(&dir).unwrap(), m);
         assert_eq!(
             std::fs::read_to_string(dir.join("manifest.yaml")).unwrap(),
-            "exported_at: \"2026-12-04T10:20:30Z\"\nfolders:\n  - Shared\n  - Mobile Users\n\
+            "exported_at: \"2026-12-04T10:20:30Z\"\nfilter:\n  - Shared\n  - a/b\n\
+             folders:\n  - dir: Shared\n    listed_as: Prisma Access\n    name: Shared\n  \
+             - dir: a%2Fb\n    name: a/b\n    unavailable:\n      - security-rules\n      \
+             - security-rules-post\nskipped_folders:\n  - Colo Connect\n\
              tool_version: \"0.1.0\"\ntsg_id: \"1234567890\"\n"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn manifest_without_skips_has_no_optional_keys() {
+        let dir = scratch_dir("manifest-minimal");
+        write_manifest(&dir, &manifest_with_folders(&["All"])).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("manifest.yaml")).unwrap(),
+            "exported_at: \"2026-12-04T10:20:30Z\"\nfolders:\n  - dir: All\n    name: All\n\
+             tool_version: \"0.1.0\"\ntsg_id: \"1\"\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn manifest_from_before_item_8_lists_folders_as_strings() {
+        let dir = scratch_dir("manifest-strings");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.yaml"),
+            "exported_at: x\nfolders:\n  - Shared\n  - dir: m%2Fu\n    name: m/u\n\
+             tool_version: x\ntsg_id: \"1\"\n",
+        )
+        .unwrap();
+        let m = read_manifest(&dir).unwrap();
+        assert_eq!(
+            m.folders,
+            [
+                FolderEntry::plain("Shared"),
+                FolderEntry {
+                    name: "m/u".into(),
+                    dir: "m%2Fu".into(),
+                    listed_as: None,
+                    unavailable: vec![]
+                }
+            ]
+        );
+        assert_eq!(m.folder("m/u").unwrap().dir, "m%2Fu");
+        assert!(m.folder("m%2Fu").is_none());
+        assert!(m.skipped_folders.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn manifest_folder_entries_must_be_well_formed_and_distinct() {
+        let dir = scratch_dir("manifest-entries");
+        std::fs::create_dir_all(&dir).unwrap();
+        let head = "exported_at: x\ntool_version: x\ntsg_id: \"1\"\n";
+        for (tail, needle) in [
+            ("folders:\n  - name: a\n", "\"folders\" list"),
+            ("folders:\n  - dir: a\n", "\"folders\" list"),
+            ("folders:\n  - dir: a\n    name: 7\n", "\"folders\" list"),
+            ("folders:\n  - dir: 7\n    name: a\n", "\"folders\" list"),
+            ("folders:\n  - - a\n", "\"folders\" list"),
+            (
+                "folders:\n  - dir: a\n    name: a\n    unavailable: tags\n",
+                "\"folders\" list",
+            ),
+            (
+                "folders:\n  - dir: a\n    name: a\n    unavailable:\n      - 1\n",
+                "\"folders\" list",
+            ),
+            (
+                "folders:\n  - dir: a\n    name: \"\"\n",
+                "folders[0] has an empty name",
+            ),
+            (
+                "folders:\n  - dir: a/b\n    name: x\n",
+                "folders[0] has no plain directory name",
+            ),
+            (
+                "folders:\n  - dir: \"..\"\n    name: x\n",
+                "folders[0] has no plain directory name",
+            ),
+            (
+                "folders:\n  - dir: .git\n    name: x\n",
+                "folders[0] has no plain directory name",
+            ),
+            (
+                "folders:\n  - dir: \"C:x\"\n    name: x\n",
+                "folders[0] has no plain directory name",
+            ),
+            (
+                "folders:\n  - dir: \"a:b\"\n    name: x\n",
+                "folders[0] has no plain directory name",
+            ),
+            (
+                "folders:\n  - dir: a.\n    name: x\n",
+                "folders[0] has no plain directory name",
+            ),
+            (
+                "folders:\n  - dir: \"a \"\n    name: x\n",
+                "folders[0] has no plain directory name",
+            ),
+            (
+                "folders:\n  - dir: \" a\"\n    name: x\n",
+                "folders[0] has no plain directory name",
+            ),
+            (
+                "folders:\n  - dir: \"\"\n    name: x\n",
+                "folders[0] has no plain directory name",
+            ),
+            (
+                "folders:\n  - dir: caf\u{e9}\n    name: x\n",
+                "folders[0] has no plain directory name",
+            ),
+            (
+                "folders:\n  - \"a:b\"\n",
+                "folders[0] has no plain directory name",
+            ),
+            (
+                "folders:\n  - a\n  - dir: b\n    name: a\n",
+                "folders[1] has the same name as folders[0]",
+            ),
+            (
+                "folders:\n  - a\n  - x\n  - dir: a\n    name: b\n",
+                "folders[2] has the same directory as folders[0]",
+            ),
+            (
+                "folders:\n  - Shared\n  - dir: shared\n    name: other\n",
+                "folders[1] has the same directory as folders[0]",
+            ),
+            ("folders: []\nskipped_folders: x\n", "skipped_folders"),
+            ("folders: []\nfilter: x\n", "filter"),
+            ("folders: []\nfilter:\n  - 1\n", "filter"),
+            (
+                "folders:\n  - dir: a\n    name: a\n    listed_as: 1\n",
+                "listed_as",
+            ),
+            ("folders: []\nskipped_folders:\n  - 1\n", "skipped_folders"),
+        ] {
+            std::fs::write(dir.join("manifest.yaml"), format!("{head}{tail}")).unwrap();
+            let e = read_manifest(&dir).unwrap_err();
+            assert!(format!("{e:#}").contains(needle), "{tail}: {e:#}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn manifest_folder_name_may_hold_anything_when_its_directory_is_plain() {
+        let dir = scratch_dir("manifest-odd-name");
+        let mut m = manifest_with_folders(&["All"]);
+        for (i, name) in ["../x", ".git", "a\u{1b}[2K", "manifest.yaml", "x\u{202e}y"]
+            .iter()
+            .enumerate()
+        {
+            m.folders.push(FolderEntry {
+                name: name.to_string(),
+                dir: format!("d{i}"),
+                listed_as: None,
+                unavailable: vec![],
+            });
+        }
+        write_manifest(&dir, &m).unwrap();
+        assert_eq!(read_manifest(&dir).unwrap(), m);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -381,7 +706,10 @@ mod tests {
         .unwrap();
         let m = read_manifest(&dir).unwrap();
         assert_eq!(m.tsg_id, "1");
-        assert_eq!(m.folders, ["Shared", "All"]);
+        assert_eq!(
+            m.folders,
+            [FolderEntry::plain("Shared"), FolderEntry::plain("All")]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -534,7 +862,10 @@ mod tests {
             tsg_id: "1".into(),
             exported_at: "2026-12-04T10:20:30Z".into(),
             tool_version: "0.1.0".into(),
-            folders: folders.iter().map(|f| f.to_string()).collect(),
+            folders: folders.iter().map(|f| FolderEntry::plain(f)).collect(),
+            skipped_folders: Vec::new(),
+            filter: Vec::new(),
+            before_discovery: false,
         }
     }
 
@@ -574,7 +905,7 @@ mod tests {
             let text = format!("{e:#}");
             assert!(text.contains("folders[1]"), "{bad:?}: {text}");
             assert!(
-                !text.chars().any(text::is_unsafe_for_terminal),
+                !text.chars().any(crate::text::is_unsafe_for_terminal),
                 "{bad:?}: {text:?}"
             );
         }
@@ -599,5 +930,47 @@ mod tests {
         }
         assert!(!dir.join("manifest.yaml").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_directory_name_the_export_writes_passes_the_manifest_check() {
+        for name in [
+            "Shared",
+            "Mobile Users",
+            "a/b",
+            "..",
+            ".git",
+            "C:\\x",
+            "a:b",
+            "trailing.",
+            " padded ",
+            "caf\u{e9}",
+            "100%",
+            "v1.2_x-y",
+        ] {
+            let entry = FolderEntry {
+                dir: crate::folders::dir_name(name).unwrap(),
+                ..FolderEntry::plain(name)
+            };
+            check_folders(&[entry]).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_bare_string_folder_list_marks_a_manifest_from_before_folder_discovery() {
+        let head = "tsg_id: \"1\"\nexported_at: x\ntool_version: x\n";
+        let dir = scratch_dir("manifest-legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (folders, expected) in [
+            ("folders:\n  - Shared\n", true),
+            ("folders:\n  - Shared\n  - dir: All\n    name: All\n", true),
+            ("folders:\n  - dir: Shared\n    name: Shared\n", false),
+            ("folders: []\n", false),
+        ] {
+            std::fs::write(dir.join("manifest.yaml"), format!("{head}{folders}")).unwrap();
+            let m = read_manifest(&dir).unwrap();
+            assert_eq!(m.before_discovery, expected, "{folders}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

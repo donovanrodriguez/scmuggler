@@ -23,8 +23,8 @@ use crate::config::Tenant;
 use crate::error;
 use crate::http::{self, HttpError, Method, Request, Response, Transport};
 use crate::json::{self, Value};
+use crate::reqwest_transport::ReqwestTransport;
 use crate::retry::RetryTransport;
-use crate::tls::TlsTransport;
 use std::fmt;
 
 const BASE_URL: &str = "https://api.strata.paloaltonetworks.com";
@@ -133,6 +133,12 @@ pub enum ClientError {
         path: String,
         msg: String,
     },
+    /// A list request named a folder the API does not serve this collection
+    /// for (see `is_folder_refusal`). Another folder may work.
+    FolderUnavailable {
+        path: String,
+        body: String,
+    },
     /// The caller passed something that cannot be sent. Nothing reached the
     /// network.
     BadArgument(String),
@@ -166,6 +172,11 @@ impl fmt::Display for ClientError {
             ClientError::InvalidJson { method, path, msg } => {
                 write!(f, "{method} {path}: invalid JSON: {msg}")?
             }
+            ClientError::FolderUnavailable { path, body } => write!(
+                f,
+                "GET {path}: HTTP 400: the API does not list this collection for the folder. \
+                 Server said: {body}"
+            )?,
             ClientError::BadArgument(msg) => write!(f, "request not sent: {msg}")?,
             ClientError::Pagination { path, msg } => write!(f, "GET {path}: pagination: {msg}")?,
         }
@@ -234,12 +245,9 @@ impl From<AuthError> for ClientError {
     }
 }
 
-/// The transport the CLI uses: the TLS client with the proxy settings from
-/// `lookup` (the environment), wrapped in the retry layer.
-fn production_transport(
-    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Result<RetryTransport<TlsTransport>, HttpError> {
-    Ok(RetryTransport::new(TlsTransport::from_lookup(lookup)?))
+/// The transport the CLI uses: the reqwest client wrapped in the retry layer.
+fn production_transport() -> Result<RetryTransport<ReqwestTransport>, HttpError> {
+    Ok(RetryTransport::new(ReqwestTransport::new()?))
 }
 
 pub struct ScmClient {
@@ -258,7 +266,7 @@ impl ScmClient {
             &tenant.tsg_id,
             Box::new(SystemClock),
         );
-        let transport = production_transport(|name| std::env::var_os(name))?;
+        let transport = production_transport()?;
         Ok(Self::new(Box::new(transport), auth))
     }
 
@@ -313,7 +321,6 @@ impl ScmClient {
     /// Lists every folder the setup API returns, devices included (they are
     /// `on-prem` entries), with the same paging checks as `list_all`. The
     /// request takes no `folder` parameter.
-    #[allow(dead_code)]
     pub fn list_folders(&mut self) -> Result<Vec<Value>, ClientError> {
         self.list_paged(FOLDERS_PATH, &[])
     }
@@ -557,6 +564,15 @@ impl ScmClient {
                     })
                 }
                 _ if resp.is_success() => return Ok(resp),
+                400 if method == Method::Get
+                    && query.iter().any(|(k, _)| *k == "folder")
+                    && is_folder_refusal(&resp.body) =>
+                {
+                    return Err(ClientError::FolderUnavailable {
+                        path: path.to_string(),
+                        body: resp.body_snippet(),
+                    })
+                }
                 status => {
                     return Err(ClientError::Status {
                         method,
@@ -568,6 +584,41 @@ impl ScmClient {
             }
         }
     }
+}
+
+/// True for the two HTTP 400 bodies the live API sends when a folder from
+/// the folders listing cannot be used as the `folder` of a list request:
+///
+/// - `API_I00013` with `details.message` "Folder <name> doesn't exist. ..."
+///   (seen for `Colo Connect`, and for a name that is in no listing)
+/// - `API_I00035` with a `details` list whose text starts with `"folder"`
+///   (seen for security rules in `Service Connections`, which the API
+///   excludes by a pattern on the parameter)
+///
+/// Any other 400 stays an ordinary error, so a request that is wrong for
+/// another reason is never taken for an unavailable folder.
+fn is_folder_refusal(body: &[u8]) -> bool {
+    let Ok(body) = json::parse_bytes(body) else {
+        return false;
+    };
+    let Some(errors) = body.get("_errors").and_then(Value::as_array) else {
+        return false;
+    };
+    errors.iter().any(|e| {
+        let details = e.get("details");
+        match e.get("code").and_then(Value::as_str) {
+            Some("API_I00013") => details
+                .and_then(|d| d.get("message"))
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.starts_with("Folder ") && m.contains("doesn't exist")),
+            Some("API_I00035") => details.and_then(Value::as_array).is_some_and(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .any(|d| d.starts_with("\"folder\" "))
+            }),
+            _ => false,
+        }
+    })
 }
 
 fn parse_body(method: Method, path: &str, resp: &Response) -> Result<Value, ClientError> {
@@ -653,22 +704,15 @@ mod tests {
     #[test]
     fn the_production_transport_retries_with_the_default_policy() {
         use crate::retry::RetryPolicy;
-        use std::ffi::OsString;
         use std::time::Duration;
-        let lookup = |name: &str| (name == "HTTPS_PROXY").then(|| OsString::from("http://p:1"));
-        let transport = production_transport(lookup).unwrap();
+        let transport = production_transport().unwrap();
         let policy = transport.policy();
         assert_eq!(policy, RetryPolicy::default());
         assert_eq!(policy.max_attempts, 4);
         assert_eq!(policy.base_delay, Duration::from_millis(500));
         assert_eq!(policy.max_delay, Duration::from_secs(30));
         assert_eq!(policy.max_retry_after, Duration::from_secs(60));
-        assert_eq!(transport.inner().proxy_for("api.test"), Some(("p", 1)));
-        let bad = |name: &str| (name == "HTTPS_PROXY").then(|| OsString::from("socks5://p:1"));
-        assert!(matches!(
-            production_transport(bad),
-            Err(HttpError::Proxy(_))
-        ));
+        let _: &ReqwestTransport = transport.inner();
     }
 
     fn client(t: &FakeTransport, page_size: usize) -> ScmClient {
@@ -1758,5 +1802,129 @@ mod tests {
         let err = client(&t, 200).list_folders().unwrap_err();
         assert!(matches!(err, ClientError::Pagination { .. }), "{err:?}");
         assert!(err.to_string().contains(FOLDERS_PATH), "{err}");
+    }
+    const FOLDER_MISSING: &str = include_str!("../tests/fixtures/api/error-folder-missing.json");
+    const FOLDER_PATTERN: &str = include_str!("../tests/fixtures/api/error-folder-pattern.json");
+
+    #[test]
+    fn a_400_that_refuses_the_folder_is_folder_unavailable() {
+        for body in [FOLDER_MISSING, FOLDER_PATTERN] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900)).respond(400, body);
+            let err = client(&t, 200)
+                .list_all("/config/objects/v1/tags", "example-unused", &[])
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::FolderUnavailable { .. }),
+                "{err:?}"
+            );
+            let text = err.to_string();
+            assert!(
+                text.starts_with("GET /config/objects/v1/tags: HTTP 400: the API does not list"),
+                "{text}"
+            );
+            assert!(text.contains("_errors"), "{text}");
+            assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+            assert_eq!(t.requests().len(), 2, "sent once, not repeated");
+        }
+    }
+
+    #[test]
+    fn a_folder_refusal_of_a_write_stays_an_ordinary_status_error() {
+        for body in [FOLDER_MISSING, FOLDER_PATTERN] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900)).respond(400, body);
+            let err = client(&t, 200)
+                .send(
+                    Method::Post,
+                    "/config/objects/v1/tags",
+                    &[("folder", "example-unused")],
+                    Some(&json!({"name": "t"})),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ClientError::Status {
+                        method: Method::Post,
+                        status: 400,
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_400_bodies_and_other_statuses_stay_ordinary_errors() {
+        let cases = [
+            (400, "not json".to_string()),
+            (400, "{}".to_string()),
+            (400, r#"{"_errors": "x"}"#.to_string()),
+            (400, r#"{"_errors": [{"code": "API_I00013"}]}"#.to_string()),
+            (
+                400,
+                r#"{"_errors": [{"code": "API_I00013", "details": {"message": "Object x doesn't exist"}}]}"#
+                    .to_string(),
+            ),
+            (
+                400,
+                r#"{"_errors": [{"code": "API_I00013", "details": {"message": "Folder x is locked"}}]}"#
+                    .to_string(),
+            ),
+            (
+                400,
+                r#"{"_errors": [{"code": "API_I00035", "details": ["\"limit\" must be a number"]}]}"#
+                    .to_string(),
+            ),
+            (
+                400,
+                r#"{"_errors": [{"code": "API_I00035", "details": {"message": "Folder x doesn't exist"}}]}"#
+                    .to_string(),
+            ),
+            (
+                400,
+                FOLDER_MISSING.replace("API_I00013", "API_I00099"),
+            ),
+            (404, FOLDER_MISSING.to_string()),
+            (403, FOLDER_PATTERN.to_string()),
+            (500, FOLDER_MISSING.to_string()),
+        ];
+        for (status, body) in cases {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(status, &body);
+            let err = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()))
+                .list_all("/config/objects/v1/tags", "x", &[])
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::Status { status: s, .. } if s == status),
+                "{status} {body}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_refusal_body_on_a_request_without_a_folder_is_an_ordinary_error() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(400, FOLDER_MISSING);
+        let err = client(&t, 200).list_folders().unwrap_err();
+        assert!(
+            matches!(err, ClientError::Status { status: 400, .. }),
+            "{err:?}"
+        );
+
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(400, FOLDER_MISSING);
+        let err = client(&t, 200)
+            .create(&EXPORT_PATHS[0], "x", &json!({"name": "a"}))
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Status { status: 400, .. }),
+            "{err:?}"
+        );
     }
 }

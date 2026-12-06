@@ -1,7 +1,6 @@
 //! Minimal HTTP abstraction. Everything that talks to the network goes through
 //! `Transport`, so tests can substitute a fake. The real transport is
-//! `tls::TlsTransport` (HTTP/1.1 from `http1.rs` over rustls), wrapped in
-//! `retry::RetryTransport`.
+//! `reqwest_transport::ReqwestTransport`, wrapped in `retry::RetryTransport`.
 
 use crate::json::Value;
 use crate::text::printable;
@@ -147,7 +146,7 @@ pub enum HttpError {
     /// The TLS handshake or record layer failed, including a certificate
     /// that does not verify.
     Tls(String),
-    /// The server sent something that is not a valid HTTP/1.1 response.
+    /// The server sent something that is not a valid HTTP response.
     Protocol(String),
     /// A 3xx answer. Redirects are never followed.
     Redirect {
@@ -169,25 +168,6 @@ impl HttpError {
 
     pub fn closed_early() -> Self {
         HttpError::Network("the connection closed before the response was complete".into())
-    }
-
-    /// Classifies an I/O error from a socket or a rustls stream. rustls
-    /// reports its own failures as an `io::Error` that wraps `rustls::Error`.
-    pub fn from_io(e: &std::io::Error) -> Self {
-        use std::io::ErrorKind;
-        if let Some(tls) = e
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-        {
-            return HttpError::Tls(printable(&tls.to_string()));
-        }
-        match e.kind() {
-            ErrorKind::TimedOut | ErrorKind::WouldBlock => {
-                HttpError::Network("timed out waiting for the server".into())
-            }
-            ErrorKind::UnexpectedEof => Self::closed_early(),
-            _ => HttpError::Network(e.to_string()),
-        }
     }
 }
 

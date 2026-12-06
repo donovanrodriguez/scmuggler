@@ -1,20 +1,20 @@
 //! Export: pull every collection in client::EXPORT_PATHS and write a snapshot.
 
-use crate::client::{ScmClient, EXPORT_PATHS};
+use crate::client::{ClientError, ScmClient, EXPORT_PATHS};
 use crate::config::Config;
 use crate::error::{bail, Context, Result};
+use crate::folders;
 use crate::json::Value;
-use crate::snapshot::{self, Manifest};
+use crate::snapshot::{self, FolderEntry, Manifest};
 use crate::text;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Folders exported by default. TODO: discover folders via the API instead.
-const FOLDERS: &[&str] = &["Shared"];
-
-pub fn run(cfg: &Config, tenant_name: &str, out: &str) -> Result<()> {
+/// Exports the folders named in `only`, or every config folder of the tenant
+/// when `only` is empty.
+pub fn run(cfg: &Config, tenant_name: &str, out: &str, only: &[String]) -> Result<()> {
     let tenant = cfg.tenant(tenant_name)?;
-    run_with(Path::new(out), &tenant.tsg_id, || {
+    run_with(Path::new(out), &tenant.tsg_id, only, || {
         ScmClient::connect(tenant)
     })?;
     eprintln!("snapshot written to {out}");
@@ -23,10 +23,15 @@ pub fn run(cfg: &Config, tenant_name: &str, out: &str) -> Result<()> {
 
 /// Checks `out` before `connect` runs, so a directory that cannot be replaced
 /// is reported without a token request.
-fn run_with(out: &Path, tsg_id: &str, connect: impl FnOnce() -> Result<ScmClient>) -> Result<()> {
-    ensure_replaceable(&resolve_out(out)?)?;
+fn run_with(
+    out: &Path,
+    tsg_id: &str,
+    only: &[String],
+    connect: impl FnOnce() -> Result<ScmClient>,
+) -> Result<()> {
+    ensure_replaceable(&resolve_out(out)?, tsg_id)?;
     let mut client = connect()?;
-    export(&mut client, tsg_id, out)
+    export(&mut client, tsg_id, out, only)
 }
 
 /// The directory the snapshot is written to. An existing `out` is resolved
@@ -49,21 +54,25 @@ fn resolve_out(out: &Path) -> Result<PathBuf> {
     Ok(out.to_path_buf())
 }
 
-/// Writes every collection in `EXPORT_PATHS` for each folder, then the
-/// manifest, into a staging directory next to `out`. `out` is replaced only
+/// Discovers the tenant's folders, writes every collection in `EXPORT_PATHS`
+/// for each of them (or for the ones named in `only`), then the manifest,
+/// into a staging directory next to `out`. `out` is replaced only
 /// after everything was written, so a failed export leaves the previous
 /// snapshot untouched and a successful one leaves no stale snapshot files
 /// behind. Entries in `out` that the previous snapshot did not own (a `.git`
 /// directory, notes) are moved into the new snapshot.
-pub fn export(client: &mut ScmClient, tsg_id: &str, out: &Path) -> Result<()> {
+pub fn export(client: &mut ScmClient, tsg_id: &str, out: &Path, only: &[String]) -> Result<()> {
     let out = &resolve_out(out)?;
-    let previous = ensure_replaceable(out)?;
+    let previous = ensure_replaceable(out, tsg_id)?;
     let staging = sibling(out, "partial")?;
     let _ = std::fs::remove_dir_all(&staging);
-    let written = write_snapshot(client, tsg_id, &staging).and_then(|()| match &previous {
-        Some(manifest) => entries_to_keep(out, manifest, &staging),
-        None => Ok(Vec::new()),
-    });
+    let written =
+        write_snapshot(client, tsg_id, &staging, only, previous.as_ref()).and_then(|()| {
+            match &previous {
+                Some(manifest) => entries_to_keep(out, manifest, &staging),
+                None => Ok(Vec::new()),
+            }
+        });
     match written {
         Ok(keep) => replace_dir(&staging, out, &keep),
         Err(e) => {
@@ -90,7 +99,7 @@ fn entries_to_keep(out: &Path, previous: &Manifest, staging: &Path) -> Result<Ve
             .is_dir();
         let owned = name == snapshot::MANIFEST
             || name == snapshot::OLD_MANIFEST
-            || (is_dir && previous.folders.iter().any(|f| name == f.as_str()));
+            || (is_dir && previous.folders.iter().any(|f| name == f.dir.as_str()));
         if owned {
             continue;
         }
@@ -108,17 +117,131 @@ fn entries_to_keep(out: &Path, previous: &Manifest, staging: &Path) -> Result<Ve
     Ok(keep)
 }
 
-fn write_snapshot(client: &mut ScmClient, tsg_id: &str, out: &Path) -> Result<()> {
-    for folder in FOLDERS {
-        let dir = out.join(folder);
+/// Folder names come from the API. Each one is printed through
+/// `text::printable` and gets its directory name from `folders::dir_names`,
+/// so no name can leave the snapshot directory or share a directory with
+/// another folder.
+///
+/// A collection the API refuses for a folder (`ClientError::FolderUnavailable`)
+/// is left out and recorded in the manifest. A folder with no collection at
+/// all is recorded under `skipped_folders` and gets no directory, unless it
+/// was asked for with `--folder`, which makes it an error. Every other
+/// failure ends the export.
+///
+/// `previous` is the manifest of the snapshot this export will replace. A
+/// re-export removes the folder directories that manifest lists, so an
+/// export limited with `--folder` is refused before any collection request
+/// when it would leave out one of them, and an export of every folder warns
+/// about each directory it drops.
+fn write_snapshot(
+    client: &mut ScmClient,
+    tsg_id: &str,
+    out: &Path,
+    only: &[String],
+    previous: Option<&Manifest>,
+) -> Result<()> {
+    let listing = client.list_folders().context("list the tenant's folders")?;
+    let found = folders::discover(&listing)?;
+    for kind in &found.unknown_types {
+        eprintln!(
+            "note: folder entries of type `{}` are not exported",
+            text::printable(kind)
+        );
+    }
+    let selected = folders::select(&found.folders, only)?;
+    if selected.is_empty() {
+        bail!("the tenant's folder listing has no container or cloud folder to export");
+    }
+    let filter: Vec<String> = match only {
+        [] => Vec::new(),
+        _ => selected.iter().map(|f| f.name.clone()).collect(),
+    };
+    if let Some(previous) = previous {
+        let dropped = folders_left_out(previous, &filter);
+        if !filter.is_empty() && !dropped.is_empty() {
+            let known: Vec<String> = found.folders.iter().map(|f| f.name.clone()).collect();
+            bail!(
+                "the snapshot in --out also holds {}, and an export limited with --folder \
+                 would remove {}; {}",
+                quoted(&dropped),
+                if dropped.len() == 1 { "it" } else { "them" },
+                narrowing_advice(&dropped, &known)
+            );
+        }
+    }
+    let dirs = folders::dir_names(selected.iter().map(|f| f.name.as_str()))?;
+
+    let mut entries = Vec::new();
+    let mut skipped_folders = Vec::new();
+    for (folder, dir) in selected.iter().zip(dirs) {
+        let name = &folder.name;
+        let shown = text::printable(name);
+        let mut unavailable = Vec::new();
         for c in EXPORT_PATHS {
-            eprint!("exporting {folder}/{} ... ", c.name);
-            let items = snapshot::canonicalize(client.list_all(c.path, folder, c.query)?);
+            eprint!("exporting {shown}/{} ... ", c.name);
+            let items = match client.list_all(c.path, name, c.query) {
+                Ok(items) => snapshot::canonicalize(items),
+                Err(e @ ClientError::FolderUnavailable { .. }) => {
+                    eprintln!("not available");
+                    if unavailable.is_empty() {
+                        eprintln!("warning: {e}");
+                    }
+                    unavailable.push(c.name.to_string());
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("failed");
+                    return Err(e).with_context(|| format!("export folder `{shown}`"));
+                }
+            };
             eprintln!("{}", items.len());
             if let Some(w) = content_warning(c.name, &items) {
                 eprintln!("{w}");
             }
-            snapshot::write_collection(&dir, c.name, &items)?;
+            snapshot::write_collection(&out.join(&dir), c.name, &items)?;
+        }
+        if unavailable.len() == EXPORT_PATHS.len() {
+            if !only.is_empty() {
+                bail!(
+                    "folder `{shown}` was named with --folder, but the API lists no \
+                     collection for it"
+                );
+            }
+            eprintln!("warning: folder `{shown}` is skipped: the API lists no collection for it");
+            skipped_folders.push(name.clone());
+            continue;
+        }
+        if !unavailable.is_empty() {
+            eprintln!(
+                "warning: folder `{shown}` has no {}: the API does not list them for this \
+                 folder",
+                unavailable.join(", ")
+            );
+        }
+        entries.push(FolderEntry {
+            name: name.clone(),
+            dir,
+            listed_as: folder.listed_as.clone(),
+            unavailable,
+        });
+    }
+    if entries.is_empty() {
+        bail!("the API lists no collection for any of the tenant's folders");
+    }
+    if let Some(previous) = previous {
+        let written: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+        let dropped = folders_left_out(previous, &written);
+        if !dropped.is_empty() {
+            eprintln!(
+                "warning: the previous snapshot also held {}; this export does not, so {} \
+                 removed from --out",
+                quoted(&dropped),
+                if dropped.len() == 1 {
+                    "its directory is"
+                } else {
+                    "their directories are"
+                }
+            );
         }
     }
 
@@ -128,18 +251,64 @@ fn write_snapshot(client: &mut ScmClient, tsg_id: &str, out: &Path) -> Result<()
             tsg_id: tsg_id.to_string(),
             exported_at: rfc3339_utc(unix_now()),
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
-            folders: FOLDERS.iter().map(|s| s.to_string()).collect(),
+            folders: entries,
+            skipped_folders,
+            filter,
+            before_discovery: false,
         },
     )?;
     Ok(())
+}
+
+/// Names of the folders `previous` lists that are not in `kept`.
+fn folders_left_out(previous: &Manifest, kept: &[String]) -> Vec<String> {
+    previous
+        .folders
+        .iter()
+        .filter(|f| !kept.contains(&f.name))
+        .map(|f| f.name.clone())
+        .collect()
+}
+
+/// What to do when a filtered export would remove `dropped` from `--out`.
+/// Naming the folders with `--folder` works only for those the tenant
+/// (`known`) still lists.
+fn narrowing_advice(dropped: &[String], known: &[String]) -> String {
+    let gone: Vec<String> = dropped
+        .iter()
+        .filter(|d| !known.contains(d))
+        .cloned()
+        .collect();
+    if gone.is_empty() {
+        return "export to another directory, or name every folder the snapshot should keep"
+            .to_string();
+    }
+    format!(
+        "the tenant no longer lists {}, so --folder cannot name {}; export to another \
+         directory, or export without --folder to drop {} from the snapshot",
+        quoted(&gone),
+        if gone.len() == 1 { "it" } else { "them" },
+        if gone.len() == 1 { "it" } else { "them" }
+    )
+}
+
+fn quoted(names: &[String]) -> String {
+    let names: Vec<String> = names
+        .iter()
+        .map(|n| format!("`{}`", text::printable(n)))
+        .collect();
+    names.join(", ")
 }
 
 /// The snapshot files in `out` are replaced, so it must be absent, empty, or
 /// a snapshot. A snapshot is a directory whose `manifest.yaml` (or
 /// `manifest.json` from before item 5) parses as a scmuggler manifest; a file
 /// that merely has that name is not enough. Returns the manifest of the
-/// snapshot that is there, if any.
-fn ensure_replaceable(out: &Path) -> Result<Option<Manifest>> {
+/// snapshot that is there, if any. A snapshot of another tenant (a different
+/// `tsg_id`) is refused, because folder names such as `All` and `Shared` are
+/// the same in every tenant and the export would replace that tenant's
+/// directories.
+fn ensure_replaceable(out: &Path, tsg_id: &str) -> Result<Option<Manifest>> {
     if !out.exists() {
         return Ok(None);
     }
@@ -164,13 +333,23 @@ fn ensure_replaceable(out: &Path) -> Result<Option<Manifest>> {
             snapshot::MANIFEST
         );
     };
-    manifest.map(Some).with_context(|| {
+    let manifest = manifest.with_context(|| {
         format!(
             "{} is not empty and its manifest is not a scmuggler manifest; \
              refusing to replace it",
             out.display()
         )
-    })
+    })?;
+    if manifest.tsg_id != tsg_id {
+        bail!(
+            "{} holds a snapshot of another tenant (tsg {}), and this export is for tsg {}; \
+             refusing to replace it, so export to another directory",
+            out.display(),
+            text::printable(&manifest.tsg_id),
+            text::printable(tsg_id)
+        );
+    }
+    Ok(Some(manifest))
 }
 
 fn sibling(out: &Path, tag: &str) -> Result<PathBuf> {
@@ -282,6 +461,7 @@ mod tests {
     fn export_writes_pre_and_post_security_rules_to_separate_collections() {
         let t = FakeTransport::default();
         t.respond(200, &token_body("tok-1", 900));
+        t.respond(200, &folder_listing(&[("Shared", "")]));
         for c in EXPORT_PATHS {
             let data = match c.name {
                 "security-rules" => vec![json!({"name": "pre-1", "action": "allow"})],
@@ -297,7 +477,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("scmuggler-{}-export", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        export(&mut client, "0", &dir).unwrap();
+        export(&mut client, "0", &dir, &[]).unwrap();
 
         let shared = dir.join("Shared");
         let pre = snapshot::read_collection(&shared, "security-rules").unwrap();
@@ -314,6 +494,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A folders listing of containers, as `(name, parent)` pairs.
+    fn folder_listing(folders: &[(&str, &str)]) -> String {
+        let data: Vec<Value> = folders
+            .iter()
+            .map(
+                |(name, parent)| json!({"name": (*name), "parent": (*parent), "type": "container"}),
+            )
+            .collect();
+        let total = data.len();
+        json!({"data": data, "limit": 200, "offset": 0, "total": total}).to_string()
+    }
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("scmuggler-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -325,6 +517,7 @@ mod tests {
     fn client_with(item: &str, fail_at: Option<usize>) -> ScmClient {
         let t = FakeTransport::default();
         t.respond(200, &token_body("tok-1", 900));
+        t.respond(200, &folder_listing(&[("Shared", "")]));
         for (i, _) in EXPORT_PATHS.iter().enumerate() {
             if Some(i) == fail_at {
                 t.respond(503, "unavailable");
@@ -350,6 +543,7 @@ mod tests {
     fn client_listing(items: &[Value]) -> ScmClient {
         let t = FakeTransport::default();
         t.respond(200, &token_body("tok-1", 900));
+        t.respond(200, &folder_listing(&[("Shared", "")]));
         for _ in EXPORT_PATHS {
             let total = items.len();
             t.respond(
@@ -373,8 +567,8 @@ mod tests {
             json!({"id": "id-8", "name": "web-01", "folder": "Shared"}),
             json!({"id": "id-7", "name": "db-01", "folder": "Shared"}),
         ];
-        export(&mut client_listing(&first), "0", &base.join("a")).unwrap();
-        export(&mut client_listing(&second), "0", &base.join("b")).unwrap();
+        export(&mut client_listing(&first), "0", &base.join("a"), &[]).unwrap();
+        export(&mut client_listing(&second), "0", &base.join("b"), &[]).unwrap();
 
         for c in EXPORT_PATHS {
             let file = format!("Shared/{}.yaml", c.name);
@@ -395,9 +589,9 @@ mod tests {
     fn failed_reexport_leaves_previous_snapshot_unchanged() {
         let base = scratch("failed-reexport");
         let out = base.join("snap");
-        export(&mut client_with("old", None), "0", &out).unwrap();
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
 
-        assert!(export(&mut client_with("new", Some(1)), "0", &out).is_err());
+        assert!(export(&mut client_with("new", Some(1)), "0", &out, &[]).is_err());
 
         for c in EXPORT_PATHS {
             assert_eq!(names(&out, c.name), [json!("old")], "{}", c.name);
@@ -412,15 +606,16 @@ mod tests {
     fn non_object_item_fails_the_export_and_keeps_the_previous_snapshot() {
         let base = scratch("non-object-item");
         let out = base.join("snap");
-        export(&mut client_with("old", None), "0", &out).unwrap();
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
 
         let t = FakeTransport::default();
         t.respond(200, &token_body("tok-1", 900));
+        t.respond(200, &folder_listing(&[("Shared", "")]));
         for _ in EXPORT_PATHS {
             t.respond(200, r#"{"data": [{"name": "new"}, "stray"], "total": 2}"#);
         }
         let mut client = ScmClient::new(Box::new(t), authenticator(&FakeClock::new()));
-        let err = export(&mut client, "0", &out).unwrap_err();
+        let err = export(&mut client, "0", &out, &[]).unwrap_err();
 
         assert!(format!("{err:#}").contains("item 1 "), "{err:#}");
         for c in EXPORT_PATHS {
@@ -435,11 +630,11 @@ mod tests {
     fn successful_reexport_replaces_stale_files() {
         let base = scratch("reexport-stale");
         let out = base.join("snap");
-        export(&mut client_with("old", None), "0", &out).unwrap();
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
         std::fs::write(out.join("Shared/retired.yaml"), "[]\n").unwrap();
         std::fs::write(out.join("Shared/tags.json"), "[]\n").unwrap();
 
-        export(&mut client_with("new", None), "0", &out).unwrap();
+        export(&mut client_with("new", None), "0", &out, &[]).unwrap();
 
         assert_eq!(names(&out, "addresses"), [json!("new")]);
         assert!(!out.join("Shared/retired.yaml").exists());
@@ -453,7 +648,7 @@ mod tests {
     fn reexport_keeps_entries_the_snapshot_does_not_own() {
         let base = scratch("reexport-keeps-extras");
         let out = base.join("snap");
-        export(&mut client_with("old", None), "0", &out).unwrap();
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
         std::fs::create_dir_all(out.join(".git/objects")).unwrap();
         std::fs::write(out.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(out.join(".gitignore"), "*.tmp\n").unwrap();
@@ -461,7 +656,7 @@ mod tests {
         std::fs::create_dir_all(out.join("scripts")).unwrap();
         std::fs::write(out.join("scripts/run.sh"), "true\n").unwrap();
 
-        export(&mut client_with("new", None), "0", &out).unwrap();
+        export(&mut client_with("new", None), "0", &out, &[]).unwrap();
 
         assert_eq!(names(&out, "addresses"), [json!("new")]);
         let read = |p: &str| std::fs::read_to_string(out.join(p)).unwrap();
@@ -483,7 +678,7 @@ mod tests {
         std::fs::write(out.join("Shared/tags.json"), "[]\n").unwrap();
         std::fs::write(out.join("NOTES.md"), "mine\n").unwrap();
 
-        export(&mut client_with("new", None), "0", &out).unwrap();
+        export(&mut client_with("new", None), "0", &out, &[]).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(out.join("NOTES.md")).unwrap(),
@@ -507,7 +702,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = export(&mut client_with("new", None), "0", &out).unwrap_err();
+        let err = export(&mut client_with("new", None), "0", &out, &[]).unwrap_err();
 
         let text = format!("{err:#}");
         assert!(text.contains("not listed in its manifest"), "{text}");
@@ -527,7 +722,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("keep.txt"), "mine").unwrap();
 
-        let err = export(&mut client_with("new", None), "0", &base).unwrap_err();
+        let err = export(&mut client_with("new", None), "0", &base, &[]).unwrap_err();
 
         assert!(err.to_string().contains("not a snapshot"), "{err}");
         assert_eq!(
@@ -542,7 +737,7 @@ mod tests {
         let out = scratch("empty-out");
         std::fs::create_dir_all(&out).unwrap();
 
-        export(&mut client_with("new", None), "0", &out).unwrap();
+        export(&mut client_with("new", None), "0", &out, &[]).unwrap();
 
         assert!(out.join("manifest.yaml").is_file());
         assert_eq!(names(&out, "addresses"), [json!("new")]);
@@ -555,12 +750,12 @@ mod tests {
         let base = scratch("symlinked-out");
         let real = base.join("real");
         let link = base.join("link");
-        export(&mut client_with("old", None), "0", &real).unwrap();
+        export(&mut client_with("old", None), "0", &real, &[]).unwrap();
         std::fs::create_dir_all(real.join(".git")).unwrap();
         std::fs::write(real.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         std::os::unix::fs::symlink("real", &link).unwrap();
 
-        export(&mut client_with("new", None), "0", &link).unwrap();
+        export(&mut client_with("new", None), "0", &link, &[]).unwrap();
 
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         assert!(real.symlink_metadata().unwrap().file_type().is_dir());
@@ -586,7 +781,7 @@ mod tests {
         let link = base.join("link");
         std::os::unix::fs::symlink("missing", &link).unwrap();
 
-        let err = export(&mut client_with("new", None), "0", &link).unwrap_err();
+        let err = export(&mut client_with("new", None), "0", &link, &[]).unwrap_err();
 
         assert!(err.to_string().contains("symbolic link"), "{err}");
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
@@ -603,16 +798,19 @@ mod tests {
             .enumerate()
         {
             let out = scratch(&format!("claimed-{i}"));
-            export(&mut client_with("old", None), "0", &out).unwrap();
+            export(&mut client_with("old", None), "0", &out, &[]).unwrap();
             std::fs::create_dir_all(out.join(".git")).unwrap();
             std::fs::write(out.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
             std::fs::write(out.join(".gitignore"), "*.tmp\n").unwrap();
             let manifest = std::fs::read_to_string(out.join("manifest.yaml")).unwrap();
-            let edited = manifest.replace("  - Shared\n", &format!("  - Shared\n  - {claimed}\n"));
+            let edited = manifest.replace(
+                "    name: Shared\n",
+                &format!("    name: Shared\n  - dir: {claimed}\n    name: claimed\n"),
+            );
             assert_ne!(edited, manifest);
             std::fs::write(out.join("manifest.yaml"), &edited).unwrap();
 
-            let err = export(&mut client_with("new", None), "0", &out).unwrap_err();
+            let err = export(&mut client_with("new", None), "0", &out, &[]).unwrap_err();
 
             let text = format!("{err:#}");
             assert!(text.contains("refusing to replace it"), "{claimed}: {text}");
@@ -626,14 +824,14 @@ mod tests {
     #[test]
     fn reexport_keeps_a_file_that_has_the_name_of_a_listed_folder() {
         let out = scratch("listed-name-is-a-file");
-        export(&mut client_with("old", None), "0", &out).unwrap();
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
         let manifest = std::fs::read_to_string(out.join("manifest.yaml")).unwrap();
-        let edited = manifest.replace("  - Shared\n", "  - Shared\n  - notes\n");
+        let edited = manifest.replace("    name: Shared\n", "    name: Shared\n  - notes\n");
         assert_ne!(edited, manifest);
         std::fs::write(out.join("manifest.yaml"), edited).unwrap();
         std::fs::write(out.join("notes"), "mine\n").unwrap();
 
-        export(&mut client_with("new", None), "0", &out).unwrap();
+        export(&mut client_with("new", None), "0", &out, &[]).unwrap();
 
         assert_eq!(names(&out, "addresses"), [json!("new")]);
         assert_eq!(
@@ -652,7 +850,7 @@ mod tests {
 
         for out in [&base, &file] {
             let mut connected = false;
-            let err = run_with(out, "0", || {
+            let err = run_with(out, "0", &[], || {
                 connected = true;
                 Ok(client_with("new", None))
             })
@@ -661,6 +859,649 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_of_another_tenant_is_refused_before_any_connection_is_made() {
+        let out = scratch("other-tenant");
+        export(&mut client_with("old", None), "1", &out, &[]).unwrap();
+        let before = std::fs::read(out.join("Shared/tags.yaml")).unwrap();
+        let manifest = std::fs::read(out.join("manifest.yaml")).unwrap();
+
+        for only in [Vec::new(), strings(&["Shared"])] {
+            let mut connected = false;
+            let err = run_with(&out, "2\u{1b}", &only, || {
+                connected = true;
+                Ok(client_with("new", None))
+            })
+            .unwrap_err();
+            assert!(!connected, "{err}");
+            let text = err.to_string();
+            assert!(text.contains("another tenant (tsg 1)"), "{text}");
+            assert!(text.contains("is for tsg 2\\u{1b};"), "{text}");
+            assert!(text.contains("another directory"), "{text}");
+        }
+        let (mut client, t) = client_for(&folder_listing(&[("Shared", "")]), Vec::new());
+        assert!(export(&mut client, "2", &out, &[]).is_err());
+        assert!(t.requests().is_empty(), "not even a token request");
+        assert_eq!(std::fs::read(out.join("Shared/tags.yaml")).unwrap(), before);
+        assert_eq!(std::fs::read(out.join("manifest.yaml")).unwrap(), manifest);
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn a_json_snapshot_of_another_tenant_is_refused() {
+        let out = scratch("other-tenant-json");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(
+            out.join("manifest.json"),
+            r#"{"tsg_id": "1", "exported_at": "x", "tool_version": "x", "folders": ["Shared"]}"#,
+        )
+        .unwrap();
+        let err = export(&mut client_with("new", None), "2", &out, &[]).unwrap_err();
+        assert!(err.to_string().contains("another tenant"), "{err}");
+        assert!(out.join("manifest.json").is_file());
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn narrowing_advice_does_not_suggest_naming_a_folder_the_tenant_no_longer_lists() {
+        let known = strings(&["All", "Alpha"]);
+        let text = narrowing_advice(&strings(&["Alpha"]), &known);
+        assert_eq!(
+            text,
+            "export to another directory, or name every folder the snapshot should keep"
+        );
+        let text = narrowing_advice(&strings(&["Alpha", "Gone"]), &known);
+        assert!(text.contains("no longer lists `Gone`"), "{text}");
+        assert!(text.contains("without --folder"), "{text}");
+        assert!(text.contains("another directory"), "{text}");
+        assert!(!text.contains("name every folder"), "{text}");
+        assert!(!text.contains("`Alpha`"), "{text}");
+    }
+
+    #[test]
+    fn a_filtered_export_that_would_drop_a_folder_gone_from_the_tenant_says_so() {
+        let base = scratch("filter-gone");
+        let out = base.join("snap");
+        let (mut full, _) = client_for(
+            &folder_listing(&[("All", ""), ("Gone", "All")]),
+            full_answers(&["All", "Gone"]),
+        );
+        export(&mut full, "0", &out, &[]).unwrap();
+        let (mut client, _) = client_for(&folder_listing(&[("All", "")]), Vec::new());
+
+        let err = export(&mut client, "0", &out, &strings(&["All"])).unwrap_err();
+
+        let text = format!("{err:#}");
+        assert!(text.contains("also holds `Gone`"), "{text}");
+        assert!(text.contains("the tenant no longer lists `Gone`"), "{text}");
+        assert!(out.join("Gone").is_dir());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    const FOLDER_MISSING: &str = include_str!("../tests/fixtures/api/error-folder-missing.json");
+    const FOLDER_PATTERN: &str = include_str!("../tests/fixtures/api/error-folder-pattern.json");
+
+    fn one_item(name: &str) -> (u16, String) {
+        (
+            200,
+            json!({"data": [{"name": name}], "total": 1}).to_string(),
+        )
+    }
+
+    /// Client that answers the token request, then the folders listing, then
+    /// `answers` in order, one per collection request.
+    fn client_for(listing: &str, answers: Vec<(u16, String)>) -> (ScmClient, FakeTransport) {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.respond(200, listing);
+        for (status, body) in answers {
+            t.respond(status, &body);
+        }
+        let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+        (client, t)
+    }
+
+    /// One item per collection for each of `folders`, named after the folder.
+    fn full_answers(folders: &[&str]) -> Vec<(u16, String)> {
+        folders
+            .iter()
+            .flat_map(|f| EXPORT_PATHS.iter().map(move |_| one_item(f)))
+            .collect()
+    }
+
+    /// The `folder` query value of every collection request, decoded, with
+    /// repeats of the same folder collapsed.
+    fn folders_requested(t: &FakeTransport) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for r in t.requests() {
+            let Some(rest) = r.url.split("?folder=").nth(1) else {
+                continue;
+            };
+            let raw = rest.split('&').next().unwrap();
+            let name = raw
+                .replace("%20", " ")
+                .replace("%2F", "/")
+                .replace("%2E", ".");
+            if out.last() != Some(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// Entry names directly under `dir`, sorted; empty when `dir` is absent.
+    fn top_level(dir: &Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const TREE: &[(&str, &str)] = &[
+        ("leaf", "Mobile Users"),
+        ("All", ""),
+        ("Mobile Users", "All"),
+        ("Alpha", "All"),
+    ];
+
+    #[test]
+    fn every_discovered_folder_is_exported_parents_first() {
+        let out = scratch("discover-all");
+        let order = ["All", "Alpha", "Mobile Users", "leaf"];
+        let (mut client, t) = client_for(&folder_listing(TREE), full_answers(&order));
+
+        export(&mut client, "0", &out, &[]).unwrap();
+
+        assert_eq!(folders_requested(&t), order);
+        assert!(t.requests()[1]
+            .url
+            .ends_with("/config/setup/v1/folders?limit=200&offset=0"));
+        let manifest = snapshot::read_manifest(&out).unwrap();
+        let expected: Vec<FolderEntry> = order.iter().map(|f| FolderEntry::plain(f)).collect();
+        assert_eq!(manifest.folders, expected);
+        assert!(manifest.skipped_folders.is_empty());
+        for folder in order {
+            for c in EXPORT_PATHS {
+                let items = snapshot::read_collection(&out.join(folder), c.name).unwrap();
+                assert_eq!(items, vec![json!({"name": folder})], "{folder}/{}", c.name);
+            }
+        }
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn devices_in_the_listing_are_not_exported() {
+        let out = scratch("discover-devices");
+        let listing = include_str!("../tests/fixtures/api/folders.json");
+        let order = [
+            "All",
+            "example-cloud",
+            "example-firewalls",
+            "example-branch",
+        ];
+        let (mut client, t) = client_for(listing, full_answers(&order));
+
+        export(&mut client, "0", &out, &[]).unwrap();
+
+        assert_eq!(folders_requested(&t), order);
+        assert!(!out.join("000000000000001").exists());
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn the_folder_listed_as_prisma_access_is_requested_and_stored_as_shared() {
+        let out = scratch("discover-shared");
+        let listing = folder_listing(&[("All", ""), ("Prisma Access", "All")]);
+        let (mut client, t) = client_for(&listing, full_answers(&["All", "Shared"]));
+
+        export(&mut client, "0", &out, &[]).unwrap();
+
+        assert_eq!(folders_requested(&t), ["All", "Shared"]);
+        assert_eq!(top_level(&out), ["All", "Shared", "manifest.yaml"]);
+        let manifest = snapshot::read_manifest(&out).unwrap();
+        assert_eq!(
+            manifest.folders,
+            [
+                FolderEntry::plain("All"),
+                FolderEntry {
+                    listed_as: Some("Prisma Access".into()),
+                    ..FolderEntry::plain("Shared")
+                }
+            ]
+        );
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn listing_order_does_not_change_the_snapshot() {
+        let base = scratch("discover-determinism");
+        let order = ["All", "Alpha", "Mobile Users", "leaf"];
+        let mut reversed = TREE.to_vec();
+        reversed.reverse();
+        let (mut a, _) = client_for(&folder_listing(TREE), full_answers(&order));
+        let (mut b, _) = client_for(&folder_listing(&reversed), full_answers(&order));
+        export(&mut a, "0", &base.join("a"), &[]).unwrap();
+        export(&mut b, "0", &base.join("b"), &[]).unwrap();
+
+        let folders = |d: &str| snapshot::read_manifest(&base.join(d)).unwrap().folders;
+        assert_eq!(folders("a"), folders("b"));
+        for folder in order {
+            for c in EXPORT_PATHS {
+                let file = format!("{folder}/{}.yaml", c.name);
+                assert_eq!(
+                    std::fs::read(base.join("a").join(&file)).unwrap(),
+                    std::fs::read(base.join("b").join(&file)).unwrap(),
+                    "{file}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_folder_filter_exports_only_the_named_folders_in_discovery_order() {
+        let out = scratch("filter");
+        let (mut client, t) = client_for(&folder_listing(TREE), full_answers(&["All", "leaf"]));
+
+        export(&mut client, "0", &out, &strings(&["leaf", "All", "leaf"])).unwrap();
+
+        assert_eq!(folders_requested(&t), ["All", "leaf"]);
+        assert_eq!(t.requests().len(), 2 + 2 * EXPORT_PATHS.len());
+        assert_eq!(top_level(&out), ["All", "leaf", "manifest.yaml"]);
+        let manifest = snapshot::read_manifest(&out).unwrap();
+        assert_eq!(
+            manifest.folders,
+            [FolderEntry::plain("All"), FolderEntry::plain("leaf")]
+        );
+        assert_eq!(manifest.filter, ["All", "leaf"]);
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn a_filtered_export_does_not_narrow_a_wider_snapshot() {
+        let base = scratch("filter-narrow");
+        let out = base.join("snap");
+        let order = ["All", "Alpha", "Mobile Users", "leaf"];
+        let (mut full, _) = client_for(&folder_listing(TREE), full_answers(&order));
+        export(&mut full, "0", &out, &[]).unwrap();
+        let before = top_level(&out);
+        let (mut client, t) = client_for(&folder_listing(TREE), full_answers(&["All", "leaf"]));
+
+        let err = export(&mut client, "0", &out, &strings(&["leaf", "All"])).unwrap_err();
+
+        let text = format!("{err:#}");
+        assert!(text.contains("`Alpha`, `Mobile Users`"), "{text}");
+        assert!(text.contains("limited with --folder"), "{text}");
+        assert!(text.contains("another directory"), "{text}");
+        assert_eq!(t.requests().len(), 2, "token and folders listing only");
+        assert_eq!(top_level(&out), before);
+        assert!(snapshot::read_manifest(&out).unwrap().filter.is_empty());
+        assert_eq!(top_level(&base), ["snap"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_filtered_export_replaces_a_snapshot_of_the_same_or_fewer_folders() {
+        let out = scratch("filter-again");
+        let first = strings(&["All"]);
+        let (mut a, _) = client_for(&folder_listing(TREE), full_answers(&["All"]));
+        export(&mut a, "0", &out, &first).unwrap();
+        let wider = strings(&["All", "leaf"]);
+        let (mut b, _) = client_for(&folder_listing(TREE), full_answers(&["All", "leaf"]));
+
+        export(&mut b, "0", &out, &wider).unwrap();
+
+        assert_eq!(top_level(&out), ["All", "leaf", "manifest.yaml"]);
+        assert_eq!(snapshot::read_manifest(&out).unwrap().filter, wider);
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn an_export_of_every_folder_records_no_filter_and_may_drop_folders() {
+        let out = scratch("filter-none");
+        let (mut a, _) = client_for(&folder_listing(TREE), full_answers(&["All"]));
+        export(&mut a, "0", &out, &strings(&["All"])).unwrap();
+        let listing = folder_listing(&[("Other", "")]);
+        let (mut b, _) = client_for(&listing, full_answers(&["Other"]));
+
+        export(&mut b, "0", &out, &[]).unwrap();
+
+        let manifest = snapshot::read_manifest(&out).unwrap();
+        assert!(manifest.filter.is_empty());
+        assert_eq!(top_level(&out), ["Other", "manifest.yaml"]);
+        let raw = std::fs::read_to_string(out.join("manifest.yaml")).unwrap();
+        assert!(!raw.contains("filter"), "{raw}");
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn folders_left_out_are_the_previous_folders_the_new_export_lacks() {
+        let previous = Manifest {
+            tsg_id: "0".into(),
+            exported_at: "x".into(),
+            tool_version: "x".into(),
+            folders: ["All", "a/b", "leaf"]
+                .iter()
+                .map(|n| FolderEntry {
+                    dir: folders::dir_name(n).unwrap(),
+                    ..FolderEntry::plain(n)
+                })
+                .collect(),
+            skipped_folders: strings(&["skipped"]),
+            filter: Vec::new(),
+            before_discovery: false,
+        };
+        assert_eq!(
+            folders_left_out(&previous, &strings(&["leaf", "new"])),
+            ["All", "a/b"]
+        );
+        assert!(folders_left_out(&previous, &strings(&["All", "a/b", "leaf"])).is_empty());
+        assert_eq!(quoted(&strings(&["a", "x\u{202e}y"])), "`a`, `x\\u{202e}y`");
+    }
+
+    #[test]
+    fn an_unknown_folder_filter_fails_before_any_collection_request() {
+        let base = scratch("filter-unknown");
+        let out = base.join("snap");
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
+        let (mut client, t) = client_for(&folder_listing(TREE), vec![]);
+
+        let err = export(&mut client, "0", &out, &strings(&["All", "alpha"])).unwrap_err();
+
+        let text = format!("{err:#}");
+        assert!(text.contains("--folder `alpha`"), "{text}");
+        assert!(
+            text.contains("Folders: All, Alpha, Mobile Users, leaf"),
+            "{text}"
+        );
+        assert_eq!(t.requests().len(), 2, "token and folders listing only");
+        assert_eq!(names(&out, "addresses"), [json!("old")]);
+        assert_eq!(top_level(&base), ["snap"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn folder_names_that_are_not_plain_get_encoded_directories_inside_the_snapshot() {
+        let base = scratch("unsafe-names");
+        let out = base.join("deep").join("snap");
+        let unsafe_names = [
+            "../../escape",
+            "..",
+            ".git",
+            "/abs",
+            "a/b",
+            r"c\d",
+            "manifest.yaml",
+            "tab\there",
+            "x\u{202e}y",
+        ];
+        let listing: Vec<(&str, &str)> = unsafe_names.iter().map(|n| (*n, "")).collect();
+        let mut sorted = unsafe_names.to_vec();
+        sorted.sort();
+        let (mut client, t) = client_for(&folder_listing(&listing), full_answers(&sorted));
+
+        export(&mut client, "0", &out, &[]).unwrap();
+
+        assert_eq!(top_level(&base), ["deep"]);
+        assert_eq!(top_level(&base.join("deep")), ["snap"]);
+        let mut expected: Vec<String> = vec![
+            "%2E%2E".into(),
+            "%2E.%2F..%2Fescape".into(),
+            "%2Egit".into(),
+            "%2Fabs".into(),
+            "%6Danifest.yaml".into(),
+            "a%2Fb".into(),
+            "c%5Cd".into(),
+            "manifest.yaml".into(),
+            "tab%09here".into(),
+            "x%E2%80%AEy".into(),
+        ];
+        expected.sort();
+        assert_eq!(top_level(&out), expected);
+        for dir in top_level(&out) {
+            if dir != "manifest.yaml" {
+                assert!(out.join(&dir).is_dir(), "{dir}");
+                assert_eq!(std::fs::read_dir(out.join(&dir)).unwrap().count(), 7);
+            }
+        }
+        assert!(out.join("manifest.yaml").is_file());
+        let manifest = snapshot::read_manifest(&out).unwrap();
+        for name in unsafe_names {
+            let entry = manifest.folder(name).unwrap();
+            assert_eq!(entry.dir, folders::dir_name(name).unwrap());
+            let items = snapshot::read_collection(&out.join(&entry.dir), "tags").unwrap();
+            assert_eq!(items, vec![json!({"name": name})]);
+        }
+        let sent = t.requests()[2].url.clone();
+        assert!(
+            sent.contains("?folder=..&") || sent.contains("?folder=%2E%2E&"),
+            "{sent}"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn reexport_replaces_encoded_directories_and_drops_folders_that_are_gone() {
+        let out = scratch("reexport-encoded");
+        let listing = folder_listing(&[("a/b", ""), ("gone", ""), ("kept", "")]);
+        let (mut first, _) = client_for(&listing, full_answers(&["old", "old", "old"]));
+        export(&mut first, "0", &out, &[]).unwrap();
+        assert_eq!(top_level(&out), ["a%2Fb", "gone", "kept", "manifest.yaml"]);
+        std::fs::write(out.join("NOTES.md"), "mine\n").unwrap();
+
+        let listing = folder_listing(&[("a/b", ""), ("kept", "")]);
+        let (mut second, _) = client_for(&listing, full_answers(&["new", "new"]));
+        export(&mut second, "0", &out, &[]).unwrap();
+
+        assert_eq!(
+            top_level(&out),
+            ["NOTES.md", "a%2Fb", "kept", "manifest.yaml"]
+        );
+        let items = snapshot::read_collection(&out.join("a%2Fb"), "tags").unwrap();
+        assert_eq!(items, vec![json!({"name": "new"})]);
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn folders_that_differ_only_in_case_fail_the_export() {
+        let base = scratch("case-collision");
+        let out = base.join("snap");
+        let listing = folder_listing(&[("Branch", ""), ("branch", ""), ("other", "")]);
+        let (mut client, t) = client_for(&listing, vec![]);
+
+        let err = export(&mut client, "0", &out, &[]).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("`Branch` and `branch`"),
+            "{err:#}"
+        );
+        assert_eq!(t.requests().len(), 2);
+        assert!(top_level(&base).is_empty());
+
+        let (mut client, _) = client_for(&listing, full_answers(&["branch", "other"]));
+        export(&mut client, "0", &out, &strings(&["branch", "other"])).unwrap();
+        assert_eq!(top_level(&out), ["branch", "manifest.yaml", "other"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_collection_the_api_refuses_for_a_folder_is_recorded_and_has_no_file() {
+        let out = scratch("unavailable-collection");
+        let listing = folder_listing(&[("All", ""), ("links", "All")]);
+        let mut answers = full_answers(&["All"]);
+        for c in EXPORT_PATHS {
+            answers.push(if c.name.starts_with("security-rules") {
+                (400, FOLDER_PATTERN.to_string())
+            } else {
+                one_item("x")
+            });
+        }
+        let (mut client, _) = client_for(&listing, answers);
+
+        export(&mut client, "0", &out, &[]).unwrap();
+
+        let manifest = snapshot::read_manifest(&out).unwrap();
+        assert_eq!(manifest.folders[0], FolderEntry::plain("All"));
+        assert_eq!(
+            manifest.folders[1],
+            FolderEntry {
+                name: "links".into(),
+                dir: "links".into(),
+                listed_as: None,
+                unavailable: strings(&["security-rules", "security-rules-post"]),
+            }
+        );
+        assert!(manifest.skipped_folders.is_empty());
+        assert!(out.join("links/tags.yaml").is_file());
+        assert!(!out.join("links/security-rules.yaml").exists());
+        assert!(!out.join("links/security-rules-post.yaml").exists());
+        assert!(out.join("All/security-rules.yaml").is_file());
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn a_folder_the_api_refuses_entirely_is_skipped_and_recorded() {
+        let out = scratch("unavailable-folder");
+        let listing = folder_listing(&[("All", ""), ("unused", "All"), ("zeta", "All")]);
+        let mut answers = full_answers(&["All"]);
+        answers.extend(
+            EXPORT_PATHS
+                .iter()
+                .map(|_| (400, FOLDER_MISSING.to_string())),
+        );
+        answers.extend(full_answers(&["zeta"]));
+        let (mut client, t) = client_for(&listing, answers);
+
+        export(&mut client, "0", &out, &[]).unwrap();
+
+        assert_eq!(folders_requested(&t), ["All", "unused", "zeta"]);
+        let manifest = snapshot::read_manifest(&out).unwrap();
+        assert_eq!(
+            manifest.folders,
+            [FolderEntry::plain("All"), FolderEntry::plain("zeta")]
+        );
+        assert_eq!(manifest.skipped_folders, ["unused"]);
+        assert_eq!(top_level(&out), ["All", "manifest.yaml", "zeta"]);
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn a_folder_named_with_the_filter_that_the_api_refuses_entirely_is_an_error() {
+        let base = scratch("unavailable-wanted");
+        let out = base.join("snap");
+        let listing = folder_listing(&[("All", ""), ("unused", "All")]);
+        let mut answers = full_answers(&["All"]);
+        answers.extend(
+            EXPORT_PATHS
+                .iter()
+                .map(|_| (400, FOLDER_MISSING.to_string())),
+        );
+        let (mut client, _) = client_for(&listing, answers);
+
+        let err = export(&mut client, "0", &out, &strings(&["All", "unused"])).unwrap_err();
+
+        let text = format!("{err:#}");
+        assert!(text.contains("`unused` was named with --folder"), "{text}");
+        assert!(top_level(&base).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_export_in_which_every_folder_is_refused_fails() {
+        let base = scratch("unavailable-all");
+        let out = base.join("snap");
+        let answers = EXPORT_PATHS
+            .iter()
+            .map(|_| (400, FOLDER_MISSING.to_string()))
+            .collect();
+        let (mut client, _) = client_for(&folder_listing(&[("only", "")]), answers);
+
+        let err = export(&mut client, "0", &out, &[]).unwrap_err();
+
+        assert!(err.to_string().contains("no collection for any"), "{err}");
+        assert!(top_level(&base).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn any_other_failure_in_a_later_folder_fails_the_export_and_names_the_folder() {
+        let bodies = [
+            (
+                400,
+                r#"{"_errors": [{"code": "API_I00035", "details": ["\"limit\" is bad"]}]}"#,
+            ),
+            (403, FOLDER_MISSING),
+            (404, "{}"),
+            (500, "boom"),
+        ];
+        for (i, (status, body)) in bodies.iter().enumerate() {
+            let base = scratch(&format!("later-folder-fails-{i}"));
+            let out = base.join("snap");
+            export(&mut client_with("old", None), "0", &out, &[]).unwrap();
+            let listing = folder_listing(&[("Shared", ""), ("zeta\u{1b}", "Shared")]);
+            let mut answers = full_answers(&["new"]);
+            answers.push(one_item("new"));
+            answers.push((*status, body.to_string()));
+            let (mut client, _) = client_for(&listing, answers);
+
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+
+            let text = format!("{err:#}");
+            assert!(text.contains(r"export folder `zeta\u{1b}`"), "{text}");
+            assert!(text.contains(&format!("HTTP {status}")), "{text}");
+            assert!(!text.contains('\u{1b}'), "{text:?}");
+            assert_eq!(names(&out, "addresses"), [json!("old")], "{status}");
+            assert_eq!(top_level(&base), ["snap"], "{status}");
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tenant_without_config_folders_or_a_bad_listing_fails_the_export() {
+        let device =
+            json!({"data": [{"name": "0001", "parent": "", "type": "on-prem"}], "total": 1});
+        let nameless = json!({"data": [{"parent": "", "type": "cloud"}], "total": 1});
+        for (listing, needle) in [
+            (folder_listing(&[]), "no container or cloud folder"),
+            (device.to_string(), "no container or cloud folder"),
+            (nameless.to_string(), "item 0 has no `name`"),
+        ] {
+            let base = scratch("no-folders");
+            let (mut client, t) = client_for(&listing, vec![]);
+            let err = export(&mut client, "0", &base.join("snap"), &[]).unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{err:#}");
+            assert_eq!(t.requests().len(), 2);
+            assert!(top_level(&base).is_empty());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn a_failed_folders_listing_fails_the_export() {
+        let base = scratch("listing-fails");
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.respond(403, "forbidden");
+        let mut client = ScmClient::new(Box::new(t), authenticator(&FakeClock::new()));
+        let err = export(&mut client, "0", &base.join("snap"), &[]).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.starts_with("list the tenant's folders: "), "{text}");
+        assert!(
+            text.contains("/config/setup/v1/folders: HTTP 403"),
+            "{text}"
+        );
+        assert!(!base.exists() || top_level(&base).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     const OLD_JSON_MANIFEST: &str = concat!(
@@ -675,7 +1516,7 @@ mod tests {
         std::fs::write(out.join("manifest.json"), OLD_JSON_MANIFEST).unwrap();
         std::fs::write(out.join("Shared/tags.json"), "[]\n").unwrap();
 
-        export(&mut client_with("new", None), "0", &out).unwrap();
+        export(&mut client_with("new", None), "0", &out, &[]).unwrap();
 
         assert_eq!(names(&out, "tags"), [json!("new")]);
         assert!(!out.join("manifest.json").exists());
@@ -710,7 +1551,7 @@ mod tests {
             std::fs::write(out.join(file), body).unwrap();
             std::fs::write(out.join("keep.txt"), "mine").unwrap();
 
-            let err = export(&mut client_with("new", None), "0", &out).unwrap_err();
+            let err = export(&mut client_with("new", None), "0", &out, &[]).unwrap_err();
 
             let text = format!("{err:#}");
             assert!(text.contains("refusing to replace it"), "{file}: {text}");
@@ -727,7 +1568,7 @@ mod tests {
     #[test]
     fn export_writes_only_yaml_files_and_an_rfc3339_timestamp() {
         let out = scratch("yaml-only");
-        export(&mut client_with("x", None), "42", &out).unwrap();
+        export(&mut client_with("x", None), "42", &out, &[]).unwrap();
 
         let mut files: Vec<String> = std::fs::read_dir(out.join("Shared"))
             .unwrap()

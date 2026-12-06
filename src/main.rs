@@ -4,15 +4,15 @@ mod config;
 mod diff;
 mod error;
 mod export;
+mod folders;
 mod http;
-mod http1;
 mod import;
 mod json;
 mod probe;
+mod reqwest_transport;
 mod retry;
 mod snapshot;
 mod text;
-mod tls;
 mod toml;
 mod yaml;
 
@@ -53,6 +53,12 @@ enum Command {
         #[arg(long, default_value = "Shared")]
         folder: String,
     },
+    /// List a tenant's config folders in export order, children indented
+    Folders {
+        /// Tenant name from the config file
+        #[arg(long)]
+        tenant: String,
+    },
     /// Export a tenant's config to a snapshot directory
     Export {
         /// Tenant name from the config file
@@ -61,6 +67,11 @@ enum Command {
         /// Output snapshot directory (created if missing)
         #[arg(long, default_value = "./snapshot")]
         out: String,
+        /// Export only this folder (repeatable). The name must match exactly;
+        /// child folders are not included. Without it, every folder the
+        /// tenant lists is exported. `scmuggler folders` shows the names
+        #[arg(long = "folder", value_name = "NAME")]
+        folders: Vec<String>,
     },
     /// Diff two snapshots (or a snapshot against a live tenant)
     Diff {
@@ -68,6 +79,11 @@ enum Command {
         a: String,
         /// Right side: snapshot directory or tenant:<name>
         b: String,
+        /// Compare only this folder (repeatable), named as in the snapshot
+        /// manifests. Without it, every folder either snapshot lists is
+        /// compared
+        #[arg(long = "folder", value_name = "NAME")]
+        folders: Vec<String>,
     },
     /// Import a snapshot into a tenant (dry-run by default)
     Import {
@@ -105,8 +121,13 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Probe { tenant, folder } => probe::run(&cfg, &tenant, &folder),
-        Command::Export { tenant, out } => export::run(&cfg, &tenant, &out),
-        Command::Diff { a, b } => diff::run(&cfg, &a, &b),
+        Command::Folders { tenant } => folders::run(&cfg, &tenant),
+        Command::Export {
+            tenant,
+            out,
+            folders,
+        } => export::run(&cfg, &tenant, &out, &folders),
+        Command::Diff { a, b, folders } => diff::run(&cfg, &a, &b, &folders),
         Command::Import {
             tenant,
             from,

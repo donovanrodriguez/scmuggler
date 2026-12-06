@@ -108,7 +108,6 @@ fn header_shows_both_tsg_ids() {
 }
 
 #[test]
-#[ignore = "known bug, roadmap item 11: a folder present in both manifests is diffed twice"]
 fn each_change_is_reported_once() {
     let out = diff("snap_a", "snap_b");
     assert_eq!(out.matches("M Shared/addresses/web-01").count(), 1, "{out}");
@@ -555,4 +554,470 @@ fn folder_with_json_collection_files_fails_instead_of_listing_deletes() {
         assert!(stderr.contains("export it again"), "{stderr}");
     }
     std::fs::remove_dir_all(&half).unwrap();
+}
+
+/// Writes a scratch snapshot from `(folder name, directory, tags.yaml text)`
+/// entries. `folders` is the text of the manifest's `folders` value.
+fn multi_folder_snapshot(name: &str, folders: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("diff-cli")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("manifest.yaml"),
+        format!(
+            "tsg_id: \"1\"\nexported_at: \"2026-12-04T00:00:00Z\"\ntool_version: \"0.1.0\"\n\
+             folders:{folders}"
+        ),
+    )
+    .unwrap();
+    for (folder_dir, tags) in files {
+        std::fs::create_dir_all(dir.join(folder_dir)).unwrap();
+        std::fs::write(dir.join(folder_dir).join("tags.yaml"), tags).unwrap();
+    }
+    dir
+}
+
+/// The `folders` value of a manifest that lists each name in the mapping
+/// form, with the name as its directory. A list of bare strings would mark
+/// the snapshot as written before folder discovery.
+fn listed(names: &[&str]) -> String {
+    let mut out = String::from("\n");
+    for n in names {
+        out.push_str(&format!("  - dir: {n}\n    name: {n}\n"));
+    }
+    out
+}
+
+fn diff_with(a: &Path, b: &Path, extra: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+        .args(["diff"])
+        .arg(a)
+        .arg(b)
+        .args(extra)
+        .env("XDG_CONFIG_HOME", empty_config_home())
+        .output()
+        .expect("run scmuggler")
+}
+
+fn stdout_of(out: &std::process::Output) -> String {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+#[test]
+fn a_folder_is_read_from_the_directory_its_manifest_names() {
+    let a = multi_folder_snapshot(
+        "mapped-a",
+        "\n  - dir: a%2Fb\n    name: a/b\n",
+        &[("a%2Fb", "- color: Red\n  name: prod\n")],
+    );
+    let b = multi_folder_snapshot(
+        "mapped-b",
+        "\n  - dir: other-dir\n    name: a/b\n",
+        &[("other-dir", "- color: Blue\n  name: prod\n")],
+    );
+    let stdout = stdout_of(&run_diff(&a, &b));
+    assert_eq!(stdout.matches("M a/b/tags/prod\n").count(), 1, "{stdout}");
+    assert!(
+        stdout.contains("  -color: Red\n  +color: Blue\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("a%2Fb"), "{stdout}");
+    assert!(!stdout.contains("other-dir"), "{stdout}");
+    assert!(!stdout.contains("\nA "), "{stdout}");
+    assert!(!stdout.contains("\nD "), "{stdout}");
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn a_directory_the_manifest_does_not_list_is_not_read() {
+    let a = multi_folder_snapshot(
+        "unlisted-a",
+        &listed(&["Shared"]),
+        &[
+            ("Shared", "- name: prod\n"),
+            ("Stray", "- name: stray\n"),
+            ("a%2Fb", "- name: stray\n"),
+        ],
+    );
+    let b = multi_folder_snapshot(
+        "unlisted-b",
+        "\n  - Shared\n  - dir: x\n    name: Stray\n",
+        &[("Shared", "- name: prod\n"), ("x", "- name: new\n")],
+    );
+    let stdout = stdout_of(&run_diff(&a, &b));
+    assert!(stdout.contains("A Stray/tags/new\n"), "{stdout}");
+    assert!(!stdout.contains("stray"), "{stdout}");
+    assert_eq!(
+        stdout.lines().skip(2).collect::<Vec<_>>(),
+        [
+            format!("folder Stray is only in {}", b.display()),
+            "A Stray/tags/new".to_string()
+        ]
+    );
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn folders_are_compared_once_each_in_manifest_order() {
+    let a = multi_folder_snapshot(
+        "multi-a",
+        &listed(&["All", "Shared", "Gone"]),
+        &[
+            ("All", "- name: one\n"),
+            ("Shared", "- name: two\n"),
+            ("Gone", "- name: three\n"),
+        ],
+    );
+    let b = multi_folder_snapshot(
+        "multi-b",
+        &listed(&["New", "Shared", "All"]),
+        &[
+            ("New", "- name: four\n"),
+            ("Shared", "- name: two-b\n"),
+            ("All", "- name: one-b\n"),
+        ],
+    );
+    let stdout = stdout_of(&run_diff(&a, &b));
+    let changes: Vec<&str> = stdout.lines().skip(2).collect();
+    assert_eq!(
+        changes,
+        [
+            "A All/tags/one-b".to_string(),
+            "D All/tags/one".to_string(),
+            "A Shared/tags/two-b".to_string(),
+            "D Shared/tags/two".to_string(),
+            format!("folder Gone is only in {}", a.display()),
+            "D Gone/tags/three".to_string(),
+            format!("folder New is only in {}", b.display()),
+            "A New/tags/four".to_string(),
+        ]
+    );
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn the_folder_filter_limits_the_diff_and_rejects_unknown_names() {
+    let a = multi_folder_snapshot(
+        "filter-a",
+        &listed(&["All", "Shared"]),
+        &[("All", "- name: one\n"), ("Shared", "- name: two\n")],
+    );
+    let b = multi_folder_snapshot(
+        "filter-b",
+        &listed(&["All", "Shared", "New"]),
+        &[
+            ("All", "[]\n"),
+            ("Shared", "[]\n"),
+            ("New", "- name: fresh\n"),
+        ],
+    );
+    let stdout = stdout_of(&diff_with(&a, &b, &["--folder", "Shared"]));
+    assert_eq!(
+        stdout.lines().skip(2).collect::<Vec<_>>(),
+        ["D Shared/tags/two"]
+    );
+    let stdout = stdout_of(&diff_with(
+        &a,
+        &b,
+        &["--folder", "New", "--folder", "All", "--folder", "New"],
+    ));
+    assert_eq!(
+        stdout.lines().skip(2).collect::<Vec<_>>(),
+        [
+            "D All/tags/one".to_string(),
+            format!("folder New is only in {}", b.display()),
+            "A New/tags/fresh".to_string()
+        ]
+    );
+
+    let out = diff_with(&a, &b, &["--folder", "shared"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "nothing printed before the error");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--folder `shared`"), "{stderr}");
+    assert!(stderr.contains("Folders: All, Shared, New"), "{stderr}");
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn a_mapped_folder_without_its_directory_fails_and_names_both() {
+    let whole = multi_folder_snapshot(
+        "mapped-nodir-whole",
+        "\n  - dir: a%2Fb\n    name: a/b\n",
+        &[("a%2Fb", "- name: prod\n")],
+    );
+    let broken = multi_folder_snapshot(
+        "mapped-nodir-broken",
+        "\n  - dir: a%2Fb\n    name: a/b\n",
+        &[],
+    );
+    let out = run_diff(&whole, &broken);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("lists folder a/b"), "{stderr}");
+    assert!(stderr.contains("no directory a%2Fb"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("D "));
+    std::fs::remove_dir_all(whole).unwrap();
+    std::fs::remove_dir_all(broken).unwrap();
+}
+
+fn write_rules(snapshot: &Path, dir: &str, text: &str) {
+    std::fs::write(snapshot.join(dir).join("security-rules.yaml"), text).unwrap();
+}
+
+fn changes(out: &std::process::Output) -> Vec<String> {
+    stdout_of(out).lines().skip(2).map(str::to_string).collect()
+}
+
+#[test]
+fn a_collection_one_export_could_not_list_is_not_compared() {
+    let has = multi_folder_snapshot("unavail-has", "\n  - links\n", &[("links", "- name: t1\n")]);
+    write_rules(&has, "links", "- name: r1\n");
+    let lacks = multi_folder_snapshot(
+        "unavail-lacks",
+        "\n  - dir: links\n    name: links\n    unavailable:\n      - security-rules\n",
+        &[("links", "- name: t2\n")],
+    );
+    let note = format!(
+        "? links/security-rules: not available in {} (the API did not list it), not compared",
+        lacks.display()
+    );
+    assert_eq!(
+        changes(&run_diff(&has, &lacks)),
+        ["A links/tags/t2", "D links/tags/t1", note.as_str()]
+    );
+    assert_eq!(
+        changes(&run_diff(&lacks, &has)),
+        ["A links/tags/t1", "D links/tags/t2", note.as_str()]
+    );
+    std::fs::remove_dir_all(has).unwrap();
+    std::fs::remove_dir_all(lacks).unwrap();
+}
+
+#[test]
+fn an_uncompared_collection_is_not_reported_as_no_differences() {
+    let has = multi_folder_snapshot("unavail-clean-has", "\n  - links\n", &[("links", "[]\n")]);
+    write_rules(&has, "links", "- name: r1\n");
+    let lacks = multi_folder_snapshot(
+        "unavail-clean-lacks",
+        "\n  - dir: links\n    name: links\n    unavailable:\n      - security-rules\n",
+        &[("links", "[]\n")],
+    );
+    for (a, b) in [(&has, &lacks), (&lacks, &has)] {
+        let lines = changes(&run_diff(a, b));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("? links/security-rules: "),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1],
+            "no differences in what was compared; 1 marked `?` not compared"
+        );
+    }
+    std::fs::remove_dir_all(has).unwrap();
+    std::fs::remove_dir_all(lacks).unwrap();
+}
+
+#[test]
+fn a_collection_neither_export_could_list_is_no_difference() {
+    let folders = "\n  - dir: links\n    name: links\n    unavailable:\n      - security-rules\n";
+    let a = multi_folder_snapshot("unavail-both-a", folders, &[("links", "- name: t1\n")]);
+    let b = multi_folder_snapshot("unavail-both-b", folders, &[("links", "- name: t1\n")]);
+    write_rules(&a, "links", "- name: left-over\n");
+    assert_eq!(changes(&run_diff(&a, &b)), ["no differences"]);
+    assert_eq!(changes(&run_diff(&b, &a)), ["no differences"]);
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn a_folder_one_export_skipped_is_not_compared() {
+    let has = multi_folder_snapshot(
+        "skipped-has",
+        "\n  - All\n  - links\n",
+        &[("All", "- name: one\n"), ("links", "- name: t1\n")],
+    );
+    let lacks = multi_folder_snapshot(
+        "skipped-lacks",
+        "\n  - All\nskipped_folders:\n  - links\n",
+        &[("All", "- name: one\n")],
+    );
+    let note = format!(
+        "? links: skipped by the export of {} (the API listed no collection for it), not compared",
+        lacks.display()
+    );
+    let tail = "no differences in what was compared; 1 marked `?` not compared";
+    assert_eq!(changes(&run_diff(&has, &lacks)), [note.as_str(), tail]);
+    assert_eq!(changes(&run_diff(&lacks, &has)), [note.as_str(), tail]);
+    assert_eq!(
+        changes(&diff_with(&lacks, &has, &["--folder", "links"])),
+        [note.as_str(), tail]
+    );
+    std::fs::remove_dir_all(has).unwrap();
+    std::fs::remove_dir_all(lacks).unwrap();
+}
+
+#[test]
+fn a_folder_both_exports_skipped_is_no_difference_and_cannot_be_named() {
+    let folders = "\n  - All\nskipped_folders:\n  - links\n";
+    let a = multi_folder_snapshot("skipped-both-a", folders, &[("All", "- name: one\n")]);
+    let b = multi_folder_snapshot("skipped-both-b", folders, &[("All", "- name: one\n")]);
+    assert_eq!(changes(&run_diff(&a, &b)), ["no differences"]);
+    let out = diff_with(&a, &b, &["--folder", "links"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--folder `links` was skipped by the export"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("neither snapshot;"), "{stderr}");
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn a_folder_left_out_by_an_export_filter_is_not_compared() {
+    let full = multi_folder_snapshot(
+        "filtered-full",
+        "\n  - All\n  - AWS\n",
+        &[("All", "- name: one\n"), ("AWS", "- name: two\n")],
+    );
+    let filtered = multi_folder_snapshot(
+        "filtered-part",
+        "\n  - All\nfilter:\n  - All\n",
+        &[("All", "- name: one-b\n")],
+    );
+    let note = format!(
+        "? AWS: not exported to {} (that export was limited with --folder), not compared",
+        filtered.display()
+    );
+    assert_eq!(
+        changes(&run_diff(&full, &filtered)),
+        ["A All/tags/one-b", "D All/tags/one", note.as_str()]
+    );
+    assert_eq!(
+        changes(&run_diff(&filtered, &full)),
+        ["A All/tags/one", "D All/tags/one-b", note.as_str()]
+    );
+    assert_eq!(
+        changes(&diff_with(&full, &filtered, &["--folder", "AWS"])),
+        [
+            note.as_str(),
+            "no differences in what was compared; 1 marked `?` not compared"
+        ]
+    );
+    std::fs::remove_dir_all(full).unwrap();
+    std::fs::remove_dir_all(filtered).unwrap();
+}
+
+#[test]
+fn the_folder_filter_accepts_the_listed_name_a_manifest_records() {
+    let a = multi_folder_snapshot(
+        "listed-a",
+        "\n  - All\n  - dir: Shared\n    listed_as: Prisma Access\n    name: Shared\n",
+        &[("All", "- name: one\n"), ("Shared", "- name: two\n")],
+    );
+    let b = multi_folder_snapshot(
+        "listed-b",
+        "\n  - All\n  - Shared\n",
+        &[("All", "[]\n"), ("Shared", "[]\n")],
+    );
+    for (x, y, line) in [(&a, &b, "D Shared/tags/two"), (&b, &a, "A Shared/tags/two")] {
+        assert_eq!(
+            changes(&diff_with(x, y, &["--folder", "Prisma Access"])),
+            [line]
+        );
+    }
+    let out = diff_with(&b, &b, &["--folder", "Prisma Access"]);
+    assert!(!out.status.success());
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn a_folder_missing_from_a_snapshot_written_before_folder_discovery_is_not_compared() {
+    let old = multi_folder_snapshot(
+        "legacy-old",
+        "\n  - Shared\n",
+        &[("Shared", "- name: one\n")],
+    );
+    let new = multi_folder_snapshot(
+        "legacy-new",
+        &listed(&["All", "Shared"]),
+        &[("All", "- name: up\n"), ("Shared", "- name: one\n")],
+    );
+    let note = format!(
+        "? All: not exported to {} (written before folder discovery, when an export covered \
+         only the folders it lists), not compared",
+        old.display()
+    );
+    let tail = "no differences in what was compared; 1 marked `?` not compared";
+    for (x, y) in [(&old, &new), (&new, &old)] {
+        let lines = changes(&run_diff(x, y));
+        assert_eq!(lines, [note.as_str(), tail]);
+        assert!(!lines.iter().any(|l| l.starts_with("folder ")), "{lines:?}");
+    }
+    std::fs::remove_dir_all(old).unwrap();
+    std::fs::remove_dir_all(new).unwrap();
+}
+
+#[test]
+fn a_folder_only_one_full_export_lists_is_a_difference_even_when_it_is_empty() {
+    let a = multi_folder_snapshot(
+        "empty-extra-a",
+        &listed(&["All"]),
+        &[("All", "- name: one\n")],
+    );
+    let b = multi_folder_snapshot(
+        "empty-extra-b",
+        &listed(&["All", "New"]),
+        &[("All", "- name: one\n"), ("New", "[]\n")],
+    );
+    for (x, y) in [(&a, &b), (&b, &a)] {
+        assert_eq!(
+            changes(&run_diff(x, y)),
+            [format!("folder New is only in {}", b.display())]
+        );
+    }
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+#[test]
+fn an_unavailable_collection_in_a_folder_only_one_snapshot_lists_gets_no_note() {
+    let a = multi_folder_snapshot(
+        "one-sided-refused-a",
+        &listed(&["All"]),
+        &[("All", "- name: one\n")],
+    );
+    let b = multi_folder_snapshot(
+        "one-sided-refused-b",
+        "\n  - dir: All\n    name: All\n  - dir: New\n    name: New\n    unavailable:\n      \
+         - security-rules\n",
+        &[("All", "- name: one\n"), ("New", "- name: t\n")],
+    );
+    for (x, y, line) in [(&a, &b, "A New/tags/t"), (&b, &a, "D New/tags/t")] {
+        assert_eq!(
+            changes(&run_diff(x, y)),
+            [
+                format!("folder New is only in {}", b.display()),
+                line.to_string()
+            ]
+        );
+    }
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
 }
