@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"authentication": {"pre_shared_key": {"key": "example-secret-value"}}, "folder": "Shared", "id": "00000000-0000-4000-8000-000000001053", "name": "example-ike-gateways", "peer_address": {"ip": "192.0.2.20"}, "protocol": {"ikev2": {"dpd": {"enable": true}, "ike_crypto_profile": "example-ike-crypto-profiles", "pq_ppk": {"keys": [{"enabled": true, "key": "example-secret-value", "name": "example-key"}]}}, "version": "ikev2"}}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

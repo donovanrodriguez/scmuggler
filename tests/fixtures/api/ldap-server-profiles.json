@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"base": "dc=example,dc=com", "bind_dn": "cn=example,dc=example,dc=com", "bind_password": "example-secret-value", "folder": "Shared", "id": "00000000-0000-4000-8000-000000001029", "name": "example-ldap-server-profiles", "server": [{"address": "192.0.2.10", "name": "example-server", "port": 389}], "ssl": false}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

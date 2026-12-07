@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"dns_security": ["example-dns-security-profiles"], "file_blocking": ["example-file-blocking-profiles"], "folder": "Shared", "id": "00000000-0000-4000-8000-000000001086", "name": "example-profile-groups", "spyware": ["example-anti-spyware-profiles"], "url_filtering": ["example-url-access-profiles"], "virus_and_wildfire_analysis": ["example-wildfire-anti-virus-profiles"], "vulnerability": ["example-vulnerability-protection-profiles"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

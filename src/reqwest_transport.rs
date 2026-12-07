@@ -27,10 +27,32 @@ const MAX_LOCATION_CHARS: usize = 200;
 pub struct ReqwestTransport {
     http: reqwest::blocking::Client,
     max_body: usize,
+    /// Set for the transport that sends list requests ahead: it keeps one
+    /// connection open between requests and refuses anything but a GET.
+    reads_only: bool,
 }
 
 impl ReqwestTransport {
+    /// The transport for every kind of request. It keeps no idle
+    /// connection, so each request opens its own and a write can never
+    /// land on a stale one.
     pub fn new() -> Result<Self, HttpError> {
+        Self::build(false)
+    }
+
+    /// A transport for GET requests only. It keeps one idle connection, so
+    /// a run of list requests shares a connection and a DNS lookup. A GET
+    /// that fails on a stale connection is a network error, which the
+    /// retry layer repeats.
+    pub fn for_reads() -> Result<Self, HttpError> {
+        Self::build(true)
+    }
+
+    fn build(reads_only: bool) -> Result<Self, HttpError> {
+        let idle = match reads_only {
+            true => 1,
+            false => 0,
+        };
         let http = reqwest::blocking::Client::builder()
             .user_agent(USER_AGENT)
             .https_only(true)
@@ -38,18 +60,24 @@ impl ReqwestTransport {
             .retry(reqwest::retry::never())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(TOTAL_TIMEOUT)
-            .pool_max_idle_per_host(0)
+            .pool_max_idle_per_host(idle)
             .build()
             .map_err(|e| build_failure(&ErrorFacts::of(&e)))?;
         Ok(Self {
             http,
             max_body: MAX_BODY_BYTES,
+            reads_only,
         })
     }
 
     /// Turns a `Request` into the reqwest request that `send` executes. No
     /// connection is opened here, so tests can inspect the result.
     fn build_request(&self, req: &Request) -> Result<reqwest::blocking::Request, HttpError> {
+        if self.reads_only && req.method != Method::Get {
+            return Err(HttpError::InvalidRequest(
+                "this transport sends GET requests only".to_string(),
+            ));
+        }
         check_url(&req.url)?;
         let headers = build_headers(&req.headers)?;
         let method = match req.method {
@@ -1084,6 +1112,36 @@ mod tests {
             }
         }
         assert_eq!(read_capped(Interrupted(0), 100, || false).unwrap(), b"z");
+    }
+
+    /// The transport that keeps a connection open must never carry a
+    /// write, which could land on a stale connection. It refuses one before
+    /// any connection is opened.
+    #[test]
+    fn the_transport_for_reads_refuses_every_request_that_is_not_a_get() {
+        let reads = ReqwestTransport::for_reads().unwrap();
+        for req in [
+            Request::post("https://api.test.invalid/x"),
+            Request::put("https://api.test.invalid/x"),
+            Request::delete("https://api.test.invalid/x"),
+        ] {
+            let e = reads.send(&req).unwrap_err();
+            assert!(matches!(e, HttpError::InvalidRequest(_)), "{e:?}");
+            assert_eq!(
+                e.to_string(),
+                "cannot send request: this transport sends GET requests only"
+            );
+            assert!(!e.is_transient());
+        }
+        let get = reads
+            .build_request(&Request::get("https://api.test.invalid/x"))
+            .unwrap();
+        assert_eq!(get.method(), reqwest::Method::GET);
+        // The usual transport builds every method.
+        let any = ReqwestTransport::new().unwrap();
+        assert!(any
+            .build_request(&Request::delete("https://api.test.invalid/x"))
+            .is_ok());
     }
 
     #[test]

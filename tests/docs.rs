@@ -427,3 +427,77 @@ fn short_flags_are_read_from_help_and_from_a_command_line() {
         vec!["-t".to_string(), "-c".to_string()]
     );
 }
+
+/// The registry as the source declares it: `(name, path)` of every
+/// `collection(..)` call and of the two rulebases.
+fn registry_in_the_source() -> Vec<(String, String)> {
+    let source = read("src/client.rs");
+    let source = source.split("#[cfg(test)]").next().unwrap();
+    let mut found = Vec::new();
+    let mut rest = source;
+    while let Some(at) = rest.find("collection(") {
+        rest = &rest[at + "collection(".len()..];
+        let mut strings = rest.split('"');
+        let (before, name, between, path) = (
+            strings.next().unwrap_or_default(),
+            strings.next().unwrap_or_default(),
+            strings.next().unwrap_or_default(),
+            strings.next().unwrap_or_default(),
+        );
+        let only_space = |s: &str| s.chars().all(|c| c.is_whitespace() || c == ',');
+        if only_space(before) && only_space(between) && path.starts_with("/config/") {
+            found.push((name.to_string(), path.to_string()));
+        }
+    }
+    for rulebase in ["security-rules", "security-rules-post"] {
+        assert!(
+            source.contains(&format!("rules(\"{rulebase}\"")),
+            "{rulebase}"
+        );
+        found.push((
+            rulebase.to_string(),
+            "/config/security/v1/security-rules".to_string(),
+        ));
+    }
+    found
+}
+
+/// The registry table under "Config paths" in CLAUDE.md names every
+/// collection of the source with its path, and nothing else.
+#[test]
+fn the_registry_table_in_claude_md_matches_the_source() {
+    let mut source = registry_in_the_source();
+    assert!(
+        source.len() >= 90,
+        "found only {} collections",
+        source.len()
+    );
+    let text = read("CLAUDE.md");
+    let mut table: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cells.len() < 8 || cells[1].parse::<usize>().is_err() {
+            continue;
+        }
+        let unquoted = |cell: &str| cell.trim_matches('`').to_string();
+        table.push((
+            unquoted(cells[2]),
+            format!("/config/{}", unquoted(cells[3])),
+        ));
+    }
+    source.sort();
+    table.sort();
+    assert_eq!(table, source);
+}
+
+/// Every collection has a file name in the README's collection list.
+#[test]
+fn the_readme_names_every_collection() {
+    let readme = read("README.md");
+    for (name, _) in registry_in_the_source() {
+        assert!(
+            readme.contains(&format!("`{name}`")),
+            "README.md lacks `{name}`"
+        );
+    }
+}

@@ -8,7 +8,7 @@
 //! side is pulled with `export::pull`, the code `export` writes its files
 //! from, and is held in memory; no file is written for it.
 
-use crate::client::{Collection, ScmClient, EXPORT_PATHS, SNIPPET_RULES};
+use crate::client::{self, Collection, ScmClient, EXPORT_PATHS, SNIPPET_RULES};
 use crate::error::{bail, Context, Result};
 use crate::export::{self, Pulled, Purpose};
 use crate::json::{self, Value};
@@ -37,6 +37,7 @@ pub type Connect<'a> = dyn FnMut(&str) -> Result<(ScmClient, String)> + 'a;
 /// `only` is empty, and writes the report to `out`. Returns true when the
 /// two sides were compared in full and no difference was found. Warnings go
 /// to stderr.
+#[cfg(test)]
 pub fn run(
     a: &str,
     b: &str,
@@ -44,6 +45,23 @@ pub fn run(
     connect: &mut Connect,
     out: &mut dyn Write,
 ) -> Result<bool> {
+    run_in(a, b, only, &[], connect, out)
+}
+
+/// As `run`, with the comparison limited to the collections `collections`
+/// names (`--collection`) when it is not empty.
+pub fn run_in(
+    a: &str,
+    b: &str,
+    only: &[String],
+    collections: &[String],
+    connect: &mut Connect,
+    out: &mut dyn Write,
+) -> Result<bool> {
+    let named = match collections {
+        [] => None,
+        names => Some(client::select_collections(names).map_err(crate::error::Error::msg)?),
+    };
     // Directories are opened first, so a bad path costs no token request.
     let mut sides: [Option<Snapshot>; 2] = [None, None];
     for (slot, arg) in sides.iter_mut().zip([a, b]) {
@@ -76,9 +94,40 @@ pub fn run(
         );
     }
     let wanted = scope.as_ref().map_or(only, |(_, folders)| folders);
+    // A tenant side reads the collections that were named, or else the ones
+    // a snapshot on the other side holds, so an older snapshot is compared
+    // without reading what it never had.
+    let held = sides.iter().flatten().next().map(Snapshot::collections);
+    let to_read: Vec<&'static Collection> = match (&named, held) {
+        (Some(named), _) => named.clone(),
+        (None, Some(held)) => {
+            if EXPORT_PATHS.iter().any(|c| !held.contains(&c.name))
+                && clients.iter().any(Option::is_some)
+            {
+                eprintln!(
+                    "note: the snapshot holds {} of the {} collections, so no other \
+                     collection is read from the tenant",
+                    held.len(),
+                    EXPORT_PATHS.len()
+                );
+            }
+            client::all_collections()
+                .filter(|c| held.contains(&c.name))
+                .collect()
+        }
+        (None, None) => EXPORT_PATHS.iter().collect(),
+    };
+    // Tenant-level config is in no collection, so it is read unless the
+    // comparison is limited to fewer collections than the default set. A
+    // snapshot that holds fewer collections does not limit it: an older
+    // snapshot can still hold tenant-level files.
+    let reading = export::Wanted {
+        tenant_level: named.as_deref().is_none_or(client::covers_default),
+        collections: to_read,
+    };
     for ((slot, client), arg) in sides.iter_mut().zip(clients).zip([a, b]) {
         if let Some((name, (mut client, tsg_id))) = client {
-            let pulled = export::pull(&mut client, &tsg_id, wanted, Purpose::Diff)
+            let pulled = export::pull(&mut client, &tsg_id, wanted, &reading, Purpose::Diff)
                 .with_context(|| format!("read tenant {}", printable(name)))?;
             *slot = Some(Snapshot::pulled(arg, pulled));
         }
@@ -86,7 +135,7 @@ pub fn run(
     let [Some(a), Some(b)] = sides else {
         unreachable!("both sides were opened above");
     };
-    let report = compare(&a, &b, only)?;
+    let report = compare_in(&a, &b, only, named.as_deref())?;
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -172,6 +221,14 @@ impl Snapshot {
         Some((self.shown.clone(), folders))
     }
 
+    /// Names of the collections this side can hold, from its manifest.
+    pub fn collections(&self) -> Vec<&str> {
+        client::all_collections()
+            .map(|c| c.name)
+            .filter(|c| self.manifest.may_hold(c))
+            .collect()
+    }
+
     /// A tenant's config as `export::pull` returned it.
     pub fn pulled(shown: &str, pulled: Pulled) -> Self {
         Snapshot {
@@ -253,7 +310,7 @@ impl Snapshot {
         let mut files = BTreeMap::new();
         let mut inherited: BTreeMap<String, usize> = BTreeMap::new();
         for entry in &self.manifest.folders {
-            for c in EXPORT_PATHS {
+            for c in client::all_collections() {
                 let Some(mut items) = self.items(entry, c.name)? else {
                     continue;
                 };
@@ -736,6 +793,9 @@ pub enum Why {
     TenantApiUnknown(Which),
 }
 
+/// What a `?` line says about a selected collection neither side holds.
+pub const NOT_HELD: &str = "neither side holds this collection, not compared";
+
 /// One line (or block) of a diff report.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -744,6 +804,10 @@ pub enum Item {
         folder: String,
         collection: Option<&'static str>,
         why: Why,
+    },
+    /// A collection that `--collection` names and neither side holds.
+    NotHeld {
+        collection: &'static str,
     },
     /// The rules of one snippet, or of every snippet when `snippet` is
     /// `None`.
@@ -809,6 +873,7 @@ impl Report {
                 matches!(
                     i,
                     Item::NotCompared { .. }
+                        | Item::NotHeld { .. }
                         | Item::SnippetNotCompared { .. }
                         | Item::TenantNotCompared { .. }
                 )
@@ -823,11 +888,50 @@ impl Report {
 }
 
 /// Compares the folders named in `only`, or every folder either side lists.
+#[cfg(test)]
 pub fn compare(a: &Snapshot, b: &Snapshot, only: &[String]) -> Result<Report> {
+    compare_in(a, b, only, None)
+}
+
+/// As `compare`, limited to `collections` when it is given. Snippet rules
+/// are compared when a rule collection is among them. Tenant-level config,
+/// which is in no collection, is compared unless the selection is narrower
+/// than the default set, as an export decides it. A selected collection
+/// that neither side holds gets one `NotHeld` item, so a narrow comparison
+/// of nothing does not end in `no differences`.
+pub fn compare_in(
+    a: &Snapshot,
+    b: &Snapshot,
+    only: &[String],
+    collections: Option<&[&'static Collection]>,
+) -> Result<Report> {
+    let every: Vec<&'static Collection> = client::all_collections().collect();
+    let whole = collections.is_none_or(client::covers_default);
+    compare_scoped(a, b, only, collections.unwrap_or(&every), whole)
+}
+
+/// Compares the collections `in_scope`, and tenant-level config when
+/// `whole` is set and no folder is named. Without `whole`, a collection in
+/// scope that neither side holds gets a `NotHeld` item.
+pub fn compare_scoped(
+    a: &Snapshot,
+    b: &Snapshot,
+    only: &[String],
+    in_scope: &[&'static Collection],
+    whole: bool,
+) -> Result<Report> {
+    let with_rules = in_scope.iter().any(|c| c.ordered);
     let (man_a, man_b) = (&a.manifest, &b.manifest);
     let folders = folders_to_diff(man_a, man_b, only)?;
     let mut items = Vec::new();
     let mut warnings = Vec::new();
+    if !whole {
+        for c in in_scope {
+            if !man_a.may_hold(c.name) && !man_b.may_hold(c.name) {
+                items.push(Item::NotHeld { collection: c.name });
+            }
+        }
+    }
     // A marker and a rule can share a name. Both sides must know their
     // markers for a marker key to pair with the same item on the other side.
     let flag_markers = man_a.snippets.is_some() && man_b.snippets.is_some();
@@ -858,7 +962,7 @@ pub fn compare(a: &Snapshot, b: &Snapshot, only: &[String]) -> Result<Report> {
                 side: has,
             });
         }
-        for c in EXPORT_PATHS {
+        for &c in in_scope {
             let place = Place {
                 folder: folder.to_string(),
                 collection: c.name,
@@ -914,10 +1018,12 @@ pub fn compare(a: &Snapshot, b: &Snapshot, only: &[String]) -> Result<Report> {
             }
         }
     }
-    compare_snippets(a, b, &folders, !only.is_empty(), &mut items, &mut warnings)?;
-    // Tenant-level config belongs to no folder, so a comparison limited to
-    // some folders leaves it out.
-    if only.is_empty() {
+    if with_rules {
+        compare_snippets(a, b, &folders, !only.is_empty(), &mut items, &mut warnings)?;
+    }
+    // Tenant-level config belongs to no folder and no collection, so a
+    // comparison limited to some of either leaves it out.
+    if only.is_empty() && whole {
         compare_tenant(a, b, &mut items, &mut warnings)?;
     }
     Ok(Report {
@@ -1553,6 +1659,9 @@ pub fn render(report: &Report) -> String {
                 };
                 let reason = why_not_compared(why, &shown);
                 out.push_str(&format!("? {subject}: {reason}\n"));
+            }
+            Item::NotHeld { collection } => {
+                out.push_str(&format!("? {collection}: {NOT_HELD}\n"));
             }
             Item::SnippetNotCompared { snippet, why } => {
                 let reason = why_not_compared(why, &shown);
@@ -2391,7 +2500,9 @@ mod tests {
             assert!(result.unwrap(), "{out}");
             assert_eq!(lines(&out).len(), 3, "{out}");
             assert_eq!(lines(&out)[2], "no differences");
-            assert_eq!(t.requests().len(), 2 + EXPORT_PATHS.len());
+            // Such a manifest lists no collections, so the tenant side
+            // reads the seven that exports of that time wrote.
+            assert_eq!(t.requests().len(), 2 + snapshot::FIRST_COLLECTIONS.len());
         }
     }
 
@@ -3608,6 +3719,266 @@ mod tests {
                     "no differences in what was compared; 1 marked `?` not compared",
                 ]
             );
+        }
+    }
+
+    mod collections {
+        use super::*;
+        use crate::snapshot::{SnippetEntry, Snippets, FIRST_COLLECTIONS};
+
+        const TOPICS: &str = include_str!("../tests/fixtures/api/airs-topics.json");
+        const PROFILES: &str = include_str!("../tests/fixtures/api/airs-profiles.json");
+
+        /// A tenant with the folder `Shared` that answers the collections
+        /// `names` in registry order with one object each, named `item`.
+        fn tenant(names: &[&str], item: &str) -> (ScmClient, FakeTransport) {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            let folders = json!({"data": [{"name": "Shared", "parent": "", "type": "container"}],
+                                 "limit": 200, "offset": 0, "total": 1});
+            t.respond(200, &folders.to_string());
+            for c in client::all_collections().filter(|c| names.contains(&c.name)) {
+                let object = match c.name {
+                    "security-rules-post" => json!({"name": item, "position": "post"}),
+                    _ => json!({"name": item}),
+                };
+                t.respond(200, &json!({"data": [object], "total": 1}).to_string());
+            }
+            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            (client, t)
+        }
+
+        fn every() -> Vec<&'static str> {
+            EXPORT_PATHS.iter().map(|c| c.name).collect()
+        }
+
+        /// Runs `diff` with `--collection` values and one tenant, `lab`.
+        fn run_named(
+            a: &str,
+            b: &str,
+            collections: &[&str],
+            lab: Option<ScmClient>,
+        ) -> (Result<bool>, String) {
+            let mut lab = lab;
+            let mut connect = |name: &str| -> Result<(ScmClient, String)> {
+                assert_eq!(name, "lab");
+                Ok((lab.take().expect("one connection"), "0".to_string()))
+            };
+            let collections: Vec<String> = collections.iter().map(|c| c.to_string()).collect();
+            let mut out = Vec::new();
+            let result = run_in(a, b, &[], &collections, &mut connect, &mut out);
+            (result, String::from_utf8(out).unwrap())
+        }
+
+        /// A snapshot as item 16 wrote it: the first seven collections and
+        /// the tenant-level AIRS files.
+        fn item_16_snapshot(dir: &Path) {
+            let (mut exporter, t) = tenant(&every(), "x");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+            export::export(&mut exporter, "0", dir, &[]).unwrap();
+            let mut manifest = snapshot::read_manifest(dir).unwrap();
+            assert!(manifest.tenant.is_some());
+            manifest.collections = FIRST_COLLECTIONS.iter().map(|c| c.to_string()).collect();
+            snapshot::write_manifest(dir, &manifest).unwrap();
+        }
+
+        /// A snapshot that holds fewer collections than the tenant can
+        /// still hold tenant-level config, which is then compared. The
+        /// tenant side reads the seven collections and the tenant level.
+        #[test]
+        fn a_tenant_side_is_compared_at_the_tenant_level_against_an_older_snapshot() {
+            let base = scratch("collections-item16");
+            let snap = base.join("snap");
+            item_16_snapshot(&snap);
+            let side = snap.to_str().unwrap();
+            for (a, b) in [(side, "tenant:lab"), ("tenant:lab", side)] {
+                let (client, t) = tenant(FIRST_COLLECTIONS, "x");
+                t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+                let (result, out) = run_named(a, b, &[], Some(client));
+                assert!(result.unwrap(), "{out}");
+                assert!(out.ends_with("no differences\n"), "{out}");
+                assert!(!out.contains('?'), "{out}");
+                assert_eq!(t.requests().len(), 2 + FIRST_COLLECTIONS.len());
+                assert_eq!(t.tenant_requests().len(), 2);
+            }
+        }
+
+        /// A changed topic in the tenant shows against the older snapshot.
+        #[test]
+        fn a_tenant_level_change_is_reported_against_an_older_snapshot() {
+            let base = scratch("collections-item16-change");
+            let snap = base.join("snap");
+            item_16_snapshot(&snap);
+            let (client, t) = tenant(FIRST_COLLECTIONS, "x");
+            let no_topics = json!({"custom_topics": [], "pagination": {"limit": 100, "skip": 0, "total_items": 0}});
+            t.respond_tenant(200, &no_topics.to_string())
+                .respond_tenant(200, PROFILES);
+            let (result, out) = run_named(snap.to_str().unwrap(), "tenant:lab", &[], Some(client));
+            assert!(!result.unwrap(), "{out}");
+            assert!(out.contains("D tenant airs/topics/"), "{out}");
+        }
+
+        /// With `--collection`, a tenant side reads those collections and
+        /// nothing at the tenant level.
+        #[test]
+        fn a_tenant_side_reads_only_the_named_collections() {
+            let base = scratch("collections-named");
+            let snap = base.join("snap");
+            item_16_snapshot(&snap);
+            let (client, t) = tenant(&["tags"], "x");
+            let (result, out) = run_named(
+                snap.to_str().unwrap(),
+                "tenant:lab",
+                &["tags"],
+                Some(client),
+            );
+            assert!(result.unwrap(), "{out}");
+            assert_eq!(t.requests().len(), 2 + 1, "token, folders, and tags");
+            assert!(t.requests()[2].url.contains("/tags?folder=Shared"));
+            assert!(t.tenant_requests().is_empty());
+            assert!(out.ends_with("no differences\n"), "{out}");
+        }
+
+        /// A selection that covers the default set is no narrower than no
+        /// selection: the tenant level is read and compared.
+        #[test]
+        fn a_selection_of_the_default_set_reads_and_compares_the_tenant_level() {
+            let base = scratch("collections-default");
+            let snap = base.join("snap");
+            let (mut exporter, t) = tenant(&every(), "x");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+            export::export(&mut exporter, "0", &snap, &[]).unwrap();
+            let (client, t) = tenant(&every(), "x");
+            let no_topics = json!({"custom_topics": [], "pagination": {"limit": 100, "skip": 0, "total_items": 0}});
+            t.respond_tenant(200, &no_topics.to_string())
+                .respond_tenant(200, PROFILES);
+            let (result, out) = run_named(
+                snap.to_str().unwrap(),
+                "tenant:lab",
+                &["default"],
+                Some(client),
+            );
+            assert!(!result.unwrap(), "{out}");
+            assert!(out.contains("D tenant airs/topics/"), "{out}");
+            assert_eq!(t.tenant_requests().len(), 2);
+        }
+
+        /// A narrow selection leaves the tenant level out of the comparison
+        /// of two snapshots that differ there.
+        #[test]
+        fn a_narrow_selection_does_not_compare_the_tenant_level() {
+            let base = scratch("collections-narrow");
+            let (a, b) = (base.join("a"), base.join("b"));
+            for dir in [&a, &b] {
+                let (mut exporter, t) = tenant(&every(), "x");
+                t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+                export::export(&mut exporter, "0", dir, &[]).unwrap();
+            }
+            std::fs::write(b.join("tenant/airs/topics.yaml"), "[]\n").unwrap();
+            let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+            let (all, out) = run_named(a, b, &[], None);
+            assert!(!all.unwrap(), "{out}");
+            assert!(out.contains("tenant airs/topics/"), "{out}");
+            let (narrow, out) = run_named(a, b, &["tags"], None);
+            assert!(narrow.unwrap(), "{out}");
+            assert!(!out.contains("tenant"), "{out}");
+            let (whole, out) = run_named(a, b, &["default", "applications"], None);
+            assert!(!whole.unwrap(), "{out}");
+            assert!(out.contains("tenant airs/topics/"), "{out}");
+        }
+
+        /// Comparing nothing must not read as a clean result.
+        #[test]
+        fn a_named_collection_neither_side_holds_gets_a_question_mark_line() {
+            let base = scratch("collections-not-held");
+            let snap = base.join("snap");
+            item_16_snapshot(&snap);
+            let side = snap.to_str().unwrap();
+            let (result, out) = run_named(side, side, &["zones", "tags"], None);
+            assert!(!result.unwrap(), "a `?` line is not a clean result: {out}");
+            assert_eq!(
+                lines(&out)[2..],
+                [
+                    "? zones: neither side holds this collection, not compared",
+                    "no differences in what was compared; 1 marked `?` not compared"
+                ],
+                "{out}"
+            );
+            // Without a selection the same pair is simply equal.
+            let (result, out) = run_named(side, side, &[], None);
+            assert!(result.unwrap(), "{out}");
+        }
+
+        fn with_snippet_rule(shown: &str, action: &str) -> Snapshot {
+            let names = |ordered: bool| -> Vec<String> {
+                EXPORT_PATHS
+                    .iter()
+                    .filter(|c| c.ordered || !ordered)
+                    .map(|c| c.name.to_string())
+                    .collect()
+            };
+            let manifest = Manifest {
+                tsg_id: "0".into(),
+                exported_at: "2026-12-06T00:00:00Z".into(),
+                tool_version: "0.1.0".into(),
+                folders: vec![FolderEntry::plain("Shared")],
+                skipped_folders: Vec::new(),
+                filter: Vec::new(),
+                ordered_collections: names(true),
+                collections: names(false),
+                before_discovery: false,
+                snippets: Some(Snippets {
+                    attached: [("Shared".to_string(), vec!["s".to_string()])].into(),
+                    exported: vec![SnippetEntry {
+                        name: "s".into(),
+                        dir: "s".into(),
+                    }],
+                    skipped: Vec::new(),
+                }),
+                tenant: None,
+            };
+            let mut files: Vec<(String, &'static str, Vec<Value>)> = EXPORT_PATHS
+                .iter()
+                .map(|c| ("Shared".to_string(), c.name, Vec::new()))
+                .collect();
+            files.push((
+                snapshot::snippet_dir("s"),
+                SNIPPET_RULES.name,
+                vec![json!({"name": "r", "snippet": "s", "action": action})],
+            ));
+            Snapshot::pulled(
+                shown,
+                Pulled {
+                    manifest,
+                    files,
+                    ids: Default::default(),
+                    tree: Default::default(),
+                    warnings: Vec::new(),
+                    tenant_warnings: Vec::new(),
+                },
+            )
+        }
+
+        /// Snippets hold security rules, so they are compared when a
+        /// rulebase is in the selection and left out otherwise.
+        #[test]
+        fn snippet_rules_are_compared_only_with_a_rulebase_in_the_selection() {
+            let (a, b) = (
+                with_snippet_rule("a", "allow"),
+                with_snippet_rule("b", "deny"),
+            );
+            let pick = |names: &[&str]| -> Vec<&'static Collection> {
+                let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+                client::select_collections(&names).unwrap()
+            };
+            let all = compare(&a, &b, &[]).unwrap();
+            assert_eq!(all.items.len(), 1, "{:?}", all.items);
+            for with_rules in [vec!["security-rules"], vec!["tags", "security-rules-post"]] {
+                let report = compare_in(&a, &b, &[], Some(&pick(&with_rules))).unwrap();
+                assert_eq!(report.items.len(), 1, "{with_rules:?}");
+            }
+            let report = compare_in(&a, &b, &[], Some(&pick(&["tags", "addresses"]))).unwrap();
+            assert!(report.clean(), "{:?}", report.items);
         }
     }
 }

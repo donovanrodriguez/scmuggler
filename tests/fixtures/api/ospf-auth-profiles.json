@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000009220", "md5": [{"key": "example-secret-value", "name": 1, "preferred": true}], "name": "example-ospf-auth-profiles"},
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000009221", "name": "example-ospf-password", "password": "example-secret-value"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

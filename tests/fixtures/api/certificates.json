@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"algorithm": "RSA", "ca": "true", "common_name": "example.com", "expiry_epoch": "1893456000", "folder": "Shared", "id": "00000000-0000-4000-8000-000000001023", "issuer": "/CN=example", "name": "example-certificates", "public_key": "-----BEGIN CERTIFICATE-----\nexample\n-----END CERTIFICATE-----\n", "subject": "/CN=example"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

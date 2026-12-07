@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"allow_list": ["all"], "folder": "Shared", "id": "00000000-0000-4000-8000-000000006090", "method": {"ldap": {"login_attribute": "sAMAccountName", "server_profile": "example-ldap-server-profiles"}}, "name": "example-authentication-profiles", "single_sign_on": {"kerberos_keytab": "example-secret-value", "realm": "EXAMPLE.COM"}}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

@@ -9,6 +9,7 @@
 use crate::client::{ClientError, ScmClient, EXPORT_PATHS, FOLDERS_PATH};
 use crate::config::Config;
 use crate::error::{bail, Result};
+use crate::folders;
 use crate::http;
 use crate::json::Value;
 use crate::text::printable;
@@ -45,8 +46,10 @@ pub fn probe(client: &mut ScmClient, folder: &str, out: &mut dyn Write) -> Resul
         true,
     )?);
 
+    // Some collections know `Shared` only by its listed name.
+    let listed = (folder == folders::SHARED).then_some(folders::SHARED_LISTED_AS);
     for c in EXPORT_PATHS {
-        let mut q = vec![("folder", folder)];
+        let mut q = vec![("folder", c.folder_query(folder, listed))];
         q.extend_from_slice(c.query);
         q.extend([("limit", "1"), ("offset", "0")]);
         tally(report(
@@ -300,6 +303,38 @@ mod tests {
         let mut client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
         let mut out = Vec::new();
         probe(&mut client, "Shared", &mut out).unwrap();
+    }
+
+    /// Some collections know the folder `Shared` only by the name the
+    /// folders listing gives it, so the probe asks them with that name.
+    #[test]
+    fn probe_asks_with_the_folder_name_each_collection_knows() {
+        for (folder, zones, tags) in [
+            ("Shared", "Prisma%20Access", "Shared"),
+            ("All", "All", "All"),
+        ] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond(200, &folders_body());
+            for _ in 0..EXPORT_PATHS.len() {
+                t.respond(200, &page(json!({"name": "x"})));
+            }
+            let mut client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            probe(&mut client, folder, &mut Vec::new()).unwrap();
+            let asked = |collection: &str| -> String {
+                let needle = format!("/{collection}?folder=");
+                let requests = t.requests();
+                let url = &requests
+                    .iter()
+                    .find(|r| r.url.contains(&needle))
+                    .unwrap()
+                    .url;
+                let value = url.split("?folder=").nth(1).unwrap();
+                value.split('&').next().unwrap().to_string()
+            };
+            assert_eq!(asked("zones"), zones, "{folder}");
+            assert_eq!(asked("tags"), tags, "{folder}");
+        }
     }
 
     #[test]

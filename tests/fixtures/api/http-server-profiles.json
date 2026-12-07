@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"folder": "Shared", "format": {"traffic": {"headers": [{"name": "Authorization", "value": "example-secret-value"}], "name": "example-format", "params": [{"name": "token", "value": "example-secret-value"}], "payload": "$device_name", "url_format": "/hook/example-secret-value"}}, "id": "00000000-0000-4000-8000-000000005170", "name": "example-http-server-profiles", "server": [{"address": "192.0.2.30", "certificate_profile": "example-certificate-profiles", "http_method": "POST", "name": "example-server", "port": 443, "protocol": "HTTPS"}]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000010000", "layer3": {"ddns_config": {"ddns_enabled": true, "ddns_hostname": "host.example.com", "ddns_vendor": "example-vendor", "ddns_vendor_config": "example-secret-value"}, "interface_management_profile": "example-interface-management-profiles", "pppoe": {"password": "example-secret-value", "username": "example-user"}}, "name": "example-ethernet-interfaces"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

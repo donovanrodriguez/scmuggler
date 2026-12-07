@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"address": ["192.0.2.0/24"], "folder": "Shared", "geo_location": {"latitude": 1, "longitude": 1}, "id": "00000000-0000-4000-8000-000000001005", "name": "example-regions"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

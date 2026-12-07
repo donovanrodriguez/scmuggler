@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000001030", "name": "example-radius-server-profiles", "protocol": {"PAP": {}}, "server": [{"ip_address": "192.0.2.11", "name": "example-server", "port": 1812, "secret": "example-secret-value"}]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

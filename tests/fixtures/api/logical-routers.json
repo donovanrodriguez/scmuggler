@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000010440", "name": "example-logical-routers", "vrf": [{"name": "default", "ospf": {"auth_profile": [{"name": "example-auth", "password": "example-secret-value"}, {"md5": [{"key": "example-secret-value", "name": 1}], "name": "example-md5"}]}, "ospfv3": {"auth_profile": [{"esp": {"authentication": {"sha256": {"key": "example-secret-value"}}, "encryption": {"algorithm": "aes-256-cbc", "key": "example-secret-value"}}, "name": "example-auth3"}, {"ah": {"sha256": {"key": "example-secret-value"}}, "name": "example-ah"}]}}]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

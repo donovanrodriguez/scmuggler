@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"algorithm": {"rsa": {"rsa_nbits": "2048"}}, "ca_identity_name": "example-ca", "digest": "sha256", "folder": "Shared", "id": "00000000-0000-4000-8000-000000008730", "name": "example-scep-profiles", "scep_challenge": {"fixed": "example-secret-value"}, "scep_url": "https://scep.example.com", "subject": "CN=example"},
+    {"algorithm": {"rsa": {"rsa_nbits": "2048"}}, "ca_identity_name": "example-ca", "digest": "sha256", "folder": "Shared", "id": "00000000-0000-4000-8000-000000008731", "name": "example-scep-dynamic", "scep_challenge": {"dynamic": {"otp_server_url": "https://otp.example.com", "password": "example-secret-value", "username": "example-user"}}, "scep_url": "https://scep.example.com", "subject": "CN=example"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

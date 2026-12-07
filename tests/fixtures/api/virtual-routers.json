@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000010330", "name": "example-virtual-routers", "protocol": {"bgp": {"auth_profile": [{"name": "example-auth", "secret": "example-secret-value"}]}, "ospf": {"auth_profile": [{"md5": [{"key": "example-secret-value", "name": 1}], "name": "example-auth"}, {"name": "example-password", "password": "example-secret-value"}]}, "ospfv3": {"auth_profile": [{"ah": {"sha1": {"key": "example-secret-value"}}, "name": "example-ah"}, {"esp": {"authentication": {"sha512": {"key": "example-secret-value"}}, "encryption": {"algorithm": "aes-256-cbc", "key": "example-secret-value"}}, "name": "example-esp"}]}, "rip": {"auth_profile": [{"name": "example-auth", "password": "example-secret-value"}, {"md5": [{"key": "example-secret-value", "name": 1}], "name": "example-md5"}]}}}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

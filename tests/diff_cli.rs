@@ -1926,3 +1926,82 @@ fn a_manifest_that_lists_tenant_level_files_without_their_directory_is_an_error(
         "{err}"
     );
 }
+
+#[test]
+fn collection_limits_the_comparison_to_the_named_collections() {
+    let a = scratch_snapshot("collection-a", Some("- name: t\n  color: Red\n"));
+    let b = scratch_snapshot("collection-b", Some("- name: t\n  color: Blue\n"));
+    std::fs::write(
+        a.join("Shared/addresses.yaml"),
+        "- name: h\n  fqdn: a.example.com\n",
+    )
+    .unwrap();
+    std::fs::write(
+        b.join("Shared/addresses.yaml"),
+        "- name: h\n  fqdn: b.example.com\n",
+    )
+    .unwrap();
+    let all = scmuggler().args(["diff"]).arg(&a).arg(&b).output().unwrap();
+    let all = String::from_utf8(all.stdout).unwrap();
+    assert!(
+        all.contains("M Shared/addresses/h") && all.contains("M Shared/tags/t"),
+        "{all}"
+    );
+
+    let out = scmuggler()
+        .args(["diff", "--collection", "tags"])
+        .arg(&a)
+        .arg(&b)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("M Shared/tags/t"), "{text}");
+    assert!(!text.contains("addresses"), "{text}");
+
+    // A collection neither snapshot holds was not compared, which is
+    // said with a `?` line and exit status 1, never with a clean result.
+    let none = scmuggler()
+        .args(["diff", "--collection", "zones"])
+        .arg(&a)
+        .arg(&b)
+        .output()
+        .unwrap();
+    assert_eq!(none.status.code(), Some(1));
+    let text = String::from_utf8(none.stdout).unwrap();
+    assert!(
+        text.ends_with(
+            "? zones: neither side holds this collection, not compared\n\
+             no differences in what was compared; 1 marked `?` not compared\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_unknown_collection_name_fails_the_diff_before_anything_is_printed() {
+    let (a, b) = (fixture("snap_a"), fixture("snap_b"));
+    let out = scmuggler()
+        .args(["diff", "--collection", "tag\u{1b}s"])
+        .arg(&a)
+        .arg(&b)
+        .output()
+        .unwrap();
+    assert!(errored(&out));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("`tag\\u{1b}s` is not a collection"), "{err}");
+    assert!(!err.contains('\u{1b}'));
+}
+
+/// A snapshot from before the collection list grew holds the first seven
+/// collections. The new ones are not exported there, which is no
+/// difference when the other side lacks them too.
+#[test]
+fn collections_neither_snapshot_was_exported_with_are_not_reported() {
+    let (a, b) = (fixture("snap_a"), fixture("snap_a"));
+    let out = scmuggler().args(["diff"]).arg(&a).arg(&b).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains('?'), "{text}");
+}

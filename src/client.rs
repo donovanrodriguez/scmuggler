@@ -44,13 +44,35 @@ const PAGE_SIZE: usize = 200;
 /// reports an inflated `total` cannot keep `list_all` requesting forever.
 const MAX_PAGES: usize = 10_000;
 
-/// One exported collection: snapshot file name, API path, and query pairs that
-/// select it (besides `folder` and paging).
+/// Whether `import` may create, update, or delete objects of a collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writes {
+    Allowed,
+    /// Never written; the text says why and ends a `?` note of the plan.
+    Never(&'static str),
+}
+
+/// A field whose value names objects of other collections. `field` is a
+/// path as in `Collection::sets`; the value there is a string or an array
+/// of strings. A value can also be a literal (`any`, an IP address), which
+/// names no object and so never matches one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reference {
+    pub field: &'static str,
+    /// Collections a member can name.
+    pub to: &'static [&'static str],
+}
+
+/// One exported collection. An entry of `EXPORT_PATHS` is everything the
+/// tool knows about a collection: where it is listed, how its snapshot file
+/// is made canonical, what it refers to, and whether `import` writes it.
+/// Its index in `EXPORT_PATHS` is its dependency rank.
 #[derive(Debug)]
 pub struct Collection {
     /// Snapshot file name; keep it filesystem-safe.
     pub name: &'static str,
     pub path: &'static str,
+    /// Query pairs that select the collection besides `folder` and paging.
     pub query: &'static [(&'static str, &'static str)],
     /// True when the order of the listing is part of the config (a
     /// rulebase). The snapshot then keeps the server's order instead of
@@ -63,6 +85,60 @@ pub struct Collection {
     /// the way adds nothing to it. Every other array keeps the server's
     /// order.
     pub sets: &'static [&'static str],
+    /// Paths of the fields that hold a secret, written like `sets`; a part
+    /// `*` stands for any one key. The snapshot holds
+    /// `snapshot::SECRET_PLACEHOLDER` in place of each value, and `import`
+    /// never creates or updates an object that carries the placeholder.
+    pub secrets: &'static [&'static str],
+    /// The fields that name objects of other collections, besides `tag`,
+    /// which names tags in every collection.
+    pub refs: &'static [Reference],
+    pub writes: Writes,
+    /// True when the listing of every folder repeats a predefined catalog
+    /// that holds one name more than once. Items with `snippet:
+    /// predefined-snippet` are then left out of the snapshot.
+    pub drop_predefined: bool,
+    /// The API knows a folder by the name the folders listing gives it
+    /// (`Prisma Access`) and not by its config name (`Shared`).
+    pub listed_folder_name: bool,
+    /// Page size for this collection in place of the default.
+    pub page_size: Option<usize>,
+}
+
+impl Collection {
+    const fn secrets(mut self, secrets: &'static [&'static str]) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
+    const fn refs(mut self, refs: &'static [Reference]) -> Self {
+        self.refs = refs;
+        self
+    }
+
+    const fn never_written(mut self, why: &'static str) -> Self {
+        self.writes = Writes::Never(why);
+        self
+    }
+
+    const fn without_predefined(mut self) -> Self {
+        self.drop_predefined = true;
+        self
+    }
+
+    const fn by_listed_folder_name(mut self) -> Self {
+        self.listed_folder_name = true;
+        self
+    }
+
+    /// The `folder` query value for a folder with the config name `name`
+    /// that the folders listing shows as `listed_as`.
+    pub fn folder_query<'a>(&self, name: &'a str, listed_as: Option<&'a str>) -> &'a str {
+        match (self.listed_folder_name, listed_as) {
+            (true, Some(listed)) => listed,
+            _ => name,
+        }
+    }
 }
 
 const SECURITY_RULES: &str = "/config/security/v1/security-rules";
@@ -88,7 +164,116 @@ const RULE_SETS: &[&str] = &[
 /// is named after and is absent from the same rule in other listings.
 const RULE_STRIP: &[&str] = &["position"];
 
-const fn collection(name: &'static str, path: &'static str) -> Collection {
+/// What `source` and `destination` of a rule can name.
+const ADDRESS_KINDS: &[&str] = &[
+    "addresses",
+    "address-groups",
+    "regions",
+    "external-dynamic-lists",
+];
+const SERVICE_KINDS: &[&str] = &["services", "service-groups"];
+const APPLICATION_KINDS: &[&str] = &["applications", "application-groups", "application-filters"];
+const CATEGORY_KINDS: &[&str] = &["url-categories", "external-dynamic-lists"];
+
+const fn to(field: &'static str, to: &'static [&'static str]) -> Reference {
+    Reference { field, to }
+}
+
+/// What a security rule can name (PAN-OS object semantics; see "Reference
+/// fields" in CLAUDE.md for what was seen live).
+const RULE_REFS: &[Reference] = &[
+    to("source", ADDRESS_KINDS),
+    to("destination", ADDRESS_KINDS),
+    to("service", SERVICE_KINDS),
+    to("application", APPLICATION_KINDS),
+    to("category", CATEGORY_KINDS),
+    to("source_user", &["dynamic-user-groups"]),
+    to("source_hip", &["hip-profiles"]),
+    to("destination_hip", &["hip-profiles"]),
+    to("from", &["zones"]),
+    to("to", &["zones"]),
+    to("schedule", &["schedules"]),
+    to("log_setting", &["log-forwarding-profiles"]),
+    to("profile_setting.group", &["profile-groups"]),
+];
+
+const PROFILE_GROUP_REFS: &[Reference] = &[
+    to("spyware", &["anti-spyware-profiles"]),
+    to("vulnerability", &["vulnerability-protection-profiles"]),
+    to(
+        "virus_and_wildfire_analysis",
+        &["wildfire-anti-virus-profiles"],
+    ),
+    to("url_filtering", &["url-access-profiles"]),
+    to("file_blocking", &["file-blocking-profiles"]),
+    to("dns_security", &["dns-security-profiles"]),
+    to("data_filtering", &["data-filtering-profiles"]),
+];
+
+const URL_ACCESS_REFS: &[Reference] = &[
+    to("alert", CATEGORY_KINDS),
+    to("allow", CATEGORY_KINDS),
+    to("block", CATEGORY_KINDS),
+    to("continue", CATEGORY_KINDS),
+    to("redirect", CATEGORY_KINDS),
+    to("credential_enforcement.alert", CATEGORY_KINDS),
+    to("credential_enforcement.allow", CATEGORY_KINDS),
+    to("credential_enforcement.block", CATEGORY_KINDS),
+    to("credential_enforcement.continue", CATEGORY_KINDS),
+];
+
+const AUTH_PROFILE_REFS: &[Reference] = &[
+    to(
+        "method.kerberos.server_profile",
+        &["kerberos-server-profiles"],
+    ),
+    to("method.ldap.server_profile", &["ldap-server-profiles"]),
+    to("method.radius.server_profile", &["radius-server-profiles"]),
+    to("method.saml_idp.server_profile", &["saml-server-profiles"]),
+    to(
+        "method.saml_idp.certificate_profile",
+        &["certificate-profiles"],
+    ),
+    to("method.tacplus.server_profile", &["tacacs-server-profiles"]),
+    to("multi_factor_auth.factors", &["mfa-servers"]),
+];
+
+const LOG_MATCH_REFS: &[Reference] = &[
+    to("send_syslog", &["syslog-server-profiles"]),
+    to("send_http", &["http-server-profiles"]),
+];
+
+const EDL_SECRETS: &[&str] = &[
+    "type.domain.auth.password",
+    "type.imei.auth.password",
+    "type.imsi.auth.password",
+    "type.ip.auth.password",
+    "type.url.auth.password",
+];
+
+const OSPFV3_KEYS: &[&str] = &[
+    "vrf.ospf.auth_profile.password",
+    "vrf.ospf.auth_profile.md5.key",
+    "vrf.ospfv3.auth_profile.esp.authentication.*.key",
+    "vrf.ospfv3.auth_profile.esp.encryption.key",
+    "vrf.ospfv3.auth_profile.ah.*.key",
+];
+
+const VIRTUAL_ROUTER_SECRETS: &[&str] = &[
+    "protocol.bgp.auth_profile.secret",
+    "protocol.ospf.auth_profile.password",
+    "protocol.ospf.auth_profile.md5.key",
+    "protocol.ospfv3.auth_profile.ah.*.key",
+    "protocol.ospfv3.auth_profile.esp.authentication.*.key",
+    "protocol.ospfv3.auth_profile.esp.encryption.key",
+    "protocol.rip.auth_profile.password",
+    "protocol.rip.auth_profile.md5.key",
+];
+
+const CERTIFICATES_READ_ONLY: &str =
+    "a certificate is generated or imported with its private key, which no listing returns";
+
+pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collection {
     Collection {
         name,
         path,
@@ -96,49 +281,498 @@ const fn collection(name: &'static str, path: &'static str) -> Collection {
         ordered: false,
         strip: &[],
         sets: &[],
+        secrets: &[],
+        refs: &[],
+        writes: Writes::Allowed,
+        drop_predefined: false,
+        listed_folder_name: false,
+        page_size: None,
+    }
+}
+
+const fn rules(
+    name: &'static str,
+    position: &'static [(&'static str, &'static str)],
+) -> Collection {
+    Collection {
+        query: position,
+        ordered: true,
+        strip: RULE_STRIP,
+        sets: RULE_SETS,
+        refs: RULE_REFS,
+        ..collection(name, SECURITY_RULES)
     }
 }
 
 /// Config collections exported per snapshot, in dependency order (objects
-/// before the policies that reference them). Security rules are split by
-/// `position` because the API lists the pre and post rulebases separately,
-/// and both are `ordered`: a rulebase is evaluated top to bottom.
+/// before the profiles, groups, and policies that reference them). Every
+/// entry is listed with `folder`, `limit`, and `offset`, answers
+/// `{data, limit, offset, total}`, and identifies its objects by `name`.
+/// Security rules are split by `position` because the API lists the pre and
+/// post rulebases separately, and both are `ordered`: a rulebase is
+/// evaluated top to bottom. "Config paths" in CLAUDE.md accounts for every
+/// path of the spec, also the ones that are not here.
 pub const EXPORT_PATHS: &[Collection] = &[
     collection("addresses", "/config/objects/v1/addresses"),
-    collection("address-groups", "/config/objects/v1/address-groups"),
+    collection("address-groups", "/config/objects/v1/address-groups")
+        .refs(&[to("static", &["addresses", "address-groups"])]),
     collection("services", "/config/objects/v1/services"),
-    collection("service-groups", "/config/objects/v1/service-groups"),
+    collection("service-groups", "/config/objects/v1/service-groups")
+        .refs(&[to("members", SERVICE_KINDS)]),
     collection("tags", "/config/objects/v1/tags"),
-    Collection {
-        name: "security-rules",
-        path: SECURITY_RULES,
-        query: &[("position", "pre")],
-        ordered: true,
-        strip: RULE_STRIP,
-        sets: RULE_SETS,
-    },
-    Collection {
-        name: "security-rules-post",
-        path: SECURITY_RULES,
-        query: &[("position", "post")],
-        ordered: true,
-        strip: RULE_STRIP,
-        sets: RULE_SETS,
-    },
+    // Every folder lists the 568 predefined regions, 250 of them twice.
+    collection("regions", "/config/objects/v1/regions").without_predefined(),
+    collection("schedules", "/config/objects/v1/schedules"),
+    collection("certificates", "/config/identity/v1/certificates")
+        .never_written(CERTIFICATES_READ_ONLY),
+    collection(
+        "certificate-profiles",
+        "/config/identity/v1/certificate-profiles",
+    )
+    .refs(&[to("ca_certificates.name", &["certificates"])]),
+    collection(
+        "application-filters",
+        "/config/objects/v1/application-filters",
+    ),
+    collection(
+        "application-groups",
+        "/config/objects/v1/application-groups",
+    )
+    .refs(&[to("members", APPLICATION_KINDS)]),
+    collection(
+        "external-dynamic-lists",
+        "/config/objects/v1/external-dynamic-lists",
+    )
+    .secrets(EDL_SECRETS)
+    .refs(&[
+        to("type.domain.certificate_profile", &["certificate-profiles"]),
+        to("type.imei.certificate_profile", &["certificate-profiles"]),
+        to("type.imsi.certificate_profile", &["certificate-profiles"]),
+        to("type.ip.certificate_profile", &["certificate-profiles"]),
+        to("type.url.certificate_profile", &["certificate-profiles"]),
+    ]),
+    collection("url-categories", "/config/security/v1/url-categories"),
+    collection("hip-objects", "/config/objects/v1/hip-objects"),
+    collection("hip-profiles", "/config/objects/v1/hip-profiles"),
+    collection(
+        "dynamic-user-groups",
+        "/config/objects/v1/dynamic-user-groups",
+    ),
+    collection(
+        "syslog-server-profiles",
+        "/config/objects/v1/syslog-server-profiles",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "http-server-profiles",
+        "/config/objects/v1/http-server-profiles",
+    )
+    .secrets(&[
+        "format.*.headers.value",
+        "format.*.params.value",
+        "format.*.url_format",
+    ])
+    .refs(&[to("server.certificate_profile", &["certificate-profiles"])])
+    .by_listed_folder_name(),
+    collection(
+        "log-forwarding-profiles",
+        "/config/objects/v1/log-forwarding-profiles",
+    )
+    .refs(&[
+        to("match_list.send_syslog", &["syslog-server-profiles"]),
+        to("match_list.send_http", &["http-server-profiles"]),
+    ])
+    .by_listed_folder_name(),
+    collection("config-match-list", "/config/network/v1/config-match-list")
+        .refs(LOG_MATCH_REFS)
+        .by_listed_folder_name(),
+    collection(
+        "globalprotect-match-list",
+        "/config/network/v1/globalprotect-match-list",
+    )
+    .refs(LOG_MATCH_REFS)
+    .by_listed_folder_name(),
+    collection(
+        "hipmatch-match-list",
+        "/config/network/v1/hipmatch-match-list",
+    )
+    .refs(LOG_MATCH_REFS)
+    .by_listed_folder_name(),
+    collection("iptag-match-list", "/config/network/v1/iptag-match-list")
+        .refs(LOG_MATCH_REFS)
+        .by_listed_folder_name(),
+    collection("system-match-list", "/config/network/v1/system-match-list")
+        .refs(LOG_MATCH_REFS)
+        .by_listed_folder_name(),
+    collection("userid-match-list", "/config/network/v1/userid-match-list")
+        .refs(LOG_MATCH_REFS)
+        .by_listed_folder_name(),
+    collection("ocsp-responders", "/config/identity/v1/ocsp-responders"),
+    collection("scep-profiles", "/config/identity/v1/scep-profiles")
+        .secrets(&["scep_challenge.fixed", "scep_challenge.dynamic.password"]),
+    collection(
+        "tls-service-profiles",
+        "/config/identity/v1/tls-service-profiles",
+    )
+    .refs(&[to("certificate", &["certificates"])]),
+    collection(
+        "kerberos-server-profiles",
+        "/config/identity/v1/kerberos-server-profiles",
+    ),
+    collection(
+        "ldap-server-profiles",
+        "/config/identity/v1/ldap-server-profiles",
+    )
+    .secrets(&["bind_password"]),
+    collection(
+        "radius-server-profiles",
+        "/config/identity/v1/radius-server-profiles",
+    )
+    .secrets(&["server.secret"]),
+    collection(
+        "saml-server-profiles",
+        "/config/identity/v1/saml-server-profiles",
+    )
+    .refs(&[to("certificate", &["certificates"])]),
+    collection(
+        "tacacs-server-profiles",
+        "/config/identity/v1/tacacs-server-profiles",
+    )
+    .secrets(&["server.secret"]),
+    collection("mfa-servers", "/config/identity/v1/mfa-servers")
+        .secrets(&[
+            "mfa_vendor_type.duo_security_v2.duo_integration_key",
+            "mfa_vendor_type.duo_security_v2.duo_secret_key",
+            "mfa_vendor_type.okta_adaptive_v1.okta_token",
+            "mfa_vendor_type.ping_identity_v1.ping_token",
+            "mfa_vendor_type.ping_identity_v1.ping_use_base64_key",
+            "mfa_vendor_type.rsa_securid_access_v1.rsa_accesskey",
+        ])
+        .refs(&[to("mfa_cert_profile", &["certificate-profiles"])]),
+    collection("local-users", "/config/identity/v1/local-users").secrets(&["password"]),
+    collection("local-user-groups", "/config/identity/v1/local-user-groups")
+        .refs(&[to("user", &["local-users"])]),
+    collection(
+        "authentication-profiles",
+        "/config/identity/v1/authentication-profiles",
+    )
+    .secrets(&["single_sign_on.kerberos_keytab"])
+    .refs(AUTH_PROFILE_REFS),
+    collection(
+        "authentication-sequences",
+        "/config/identity/v1/authentication-sequences",
+    )
+    .refs(&[to("authentication_profiles", &["authentication-profiles"])]),
+    collection(
+        "interface-management-profiles",
+        "/config/network/v1/interface-management-profiles",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "zone-protection-profiles",
+        "/config/network/v1/zone-protection-profiles",
+    ),
+    collection("lldp-profiles", "/config/network/v1/lldp-profiles").by_listed_folder_name(),
+    collection("link-tags", "/config/network/v1/link-tags").by_listed_folder_name(),
+    collection(
+        "ethernet-interfaces",
+        "/config/network/v1/ethernet-interfaces",
+    )
+    .secrets(&[
+        "layer3.pppoe.password",
+        "layer3.ddns_config.ddns_vendor_config",
+    ])
+    .refs(&[to(
+        "layer3.interface_management_profile",
+        &["interface-management-profiles"],
+    )])
+    .by_listed_folder_name(),
+    collection(
+        "aggregate-interfaces",
+        "/config/network/v1/aggregate-interfaces",
+    )
+    .secrets(&["layer3.ddns_config.ddns_vendor_config"])
+    .by_listed_folder_name(),
+    collection(
+        "layer2-subinterfaces",
+        "/config/network/v1/layer2-subinterfaces",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "layer3-subinterfaces",
+        "/config/network/v1/layer3-subinterfaces",
+    )
+    .secrets(&["ddns_config.ddns_vendor_config"])
+    .by_listed_folder_name(),
+    collection("vlan-interfaces", "/config/network/v1/vlan-interfaces")
+        .secrets(&["ddns_config.ddns_vendor_config"])
+        .by_listed_folder_name(),
+    collection(
+        "loopback-interfaces",
+        "/config/network/v1/loopback-interfaces",
+    )
+    .by_listed_folder_name(),
+    collection("tunnel-interfaces", "/config/network/v1/tunnel-interfaces").by_listed_folder_name(),
+    collection("dhcp-interfaces", "/config/network/v1/dhcp-interfaces").by_listed_folder_name(),
+    collection("zones", "/config/network/v1/zones")
+        .refs(&[
+            to(
+                "network.zone_protection_profile",
+                &["zone-protection-profiles"],
+            ),
+            to("network.log_setting", &["log-forwarding-profiles"]),
+        ])
+        .by_listed_folder_name(),
+    collection(
+        "ike-crypto-profiles",
+        "/config/network/v1/ike-crypto-profiles",
+    ),
+    collection(
+        "ipsec-crypto-profiles",
+        "/config/network/v1/ipsec-crypto-profiles",
+    ),
+    collection("ike-gateways", "/config/network/v1/ike-gateways")
+        .secrets(&[
+            "authentication.pre_shared_key.key",
+            "protocol.ikev2.pq_ppk.keys.key",
+        ])
+        .refs(&[
+            to(
+                "protocol.ikev1.ike_crypto_profile",
+                &["ike-crypto-profiles"],
+            ),
+            to(
+                "protocol.ikev2.ike_crypto_profile",
+                &["ike-crypto-profiles"],
+            ),
+            to(
+                "authentication.certificate.certificate_profile",
+                &["certificate-profiles"],
+            ),
+        ]),
+    collection("ipsec-tunnels", "/config/network/v1/ipsec-tunnels").refs(&[
+        to("auto_key.ike_gateway.name", &["ike-gateways"]),
+        to("auto_key.ipsec_crypto_profile", &["ipsec-crypto-profiles"]),
+        to("tunnel_interface", &["tunnel-interfaces"]),
+    ]),
+    collection("gre-tunnels", "/config/network/v1/gre-tunnels").by_listed_folder_name(),
+    collection("dns-proxies", "/config/network/v1/dns-proxies").by_listed_folder_name(),
+    collection("qos-profiles", "/config/network/v1/qos-profiles"),
+    collection(
+        "network_packet_broker_profiles",
+        "/config/network/v1/network_packet_broker_profiles",
+    )
+    .by_listed_folder_name(),
+    collection("bgp-auth-profiles", "/config/network/v1/bgp-auth-profiles")
+        .secrets(&["secret"])
+        .by_listed_folder_name(),
+    collection(
+        "bgp-address-family-profiles",
+        "/config/network/v1/bgp-address-family-profiles",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "route-community-lists",
+        "/config/network/v1/route-community-lists",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "route-path-access-lists",
+        "/config/network/v1/route-path-access-lists",
+    )
+    .by_listed_folder_name(),
+    collection("bgp-route-maps", "/config/network/v1/bgp-route-maps").by_listed_folder_name(),
+    collection(
+        "bgp-route-map-redistributions",
+        "/config/network/v1/bgp-route-map-redistributions",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "bgp-filtering-profiles",
+        "/config/network/v1/bgp-filtering-profiles",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "bgp-redistribution-profiles",
+        "/config/network/v1/bgp-redistribution-profiles",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "ospf-auth-profiles",
+        "/config/network/v1/ospf-auth-profiles",
+    )
+    .secrets(&["password", "md5.key"])
+    .by_listed_folder_name(),
+    collection("logical-routers", "/config/network/v1/logical-routers")
+        .secrets(OSPFV3_KEYS)
+        .by_listed_folder_name(),
+    collection("virtual-routers", "/config/network/v1/virtual-routers")
+        .secrets(VIRTUAL_ROUTER_SECRETS)
+        .by_listed_folder_name(),
+    collection(
+        "sdwan-path-quality-profiles",
+        "/config/network/v1/sdwan-path-quality-profiles",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "sdwan-saas-quality-profiles",
+        "/config/network/v1/sdwan-saas-quality-profiles",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "sdwan-error-correction-profiles",
+        "/config/network/v1/sdwan-error-correction-profiles",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "sdwan-traffic-distribution-profiles",
+        "/config/network/v1/sdwan-traffic-distribution-profiles",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "anti-spyware-profiles",
+        "/config/security/v1/anti-spyware-profiles",
+    ),
+    collection(
+        "vulnerability-protection-profiles",
+        "/config/security/v1/vulnerability-protection-profiles",
+    ),
+    collection(
+        "wildfire-anti-virus-profiles",
+        "/config/security/v1/wildfire-anti-virus-profiles",
+    ),
+    collection(
+        "dns-security-profiles",
+        "/config/security/v1/dns-security-profiles",
+    ),
+    collection(
+        "file-blocking-profiles",
+        "/config/security/v1/file-blocking-profiles",
+    ),
+    collection(
+        "url-access-profiles",
+        "/config/security/v1/url-access-profiles",
+    )
+    .refs(URL_ACCESS_REFS),
+    collection("data-objects", "/config/security/v1/data-objects").by_listed_folder_name(),
+    collection(
+        "data-filtering-profiles",
+        "/config/security/v1/data-filtering-profiles",
+    )
+    .by_listed_folder_name(),
+    collection(
+        "decryption-profiles",
+        "/config/security/v1/decryption-profiles",
+    ),
+    collection(
+        "dos-protection-profiles",
+        "/config/security/v1/dos-protection-profiles",
+    ),
+    collection(
+        "http-header-profiles",
+        "/config/security/v1/http-header-profiles",
+    ),
+    collection(
+        "decryption-exclusions",
+        "/config/security/v1/decryption-exclusions",
+    ),
+    collection("profile-groups", "/config/security/v1/profile-groups").refs(PROFILE_GROUP_REFS),
+    rules("security-rules", &[("position", "pre")]),
+    rules("security-rules-post", &[("position", "post")]),
 ];
+
+/// Collections that are read only when `--collection` names them, because
+/// listing one takes minutes. They rank after `EXPORT_PATHS`; the import
+/// planner still writes an object before the objects that refer to it.
+///
+/// `applications`: every folder lists the predefined catalog (11,218
+/// entries on the lab tenant, each name twice, about 15 s per page), so the
+/// predefined entries are left out and only custom applications are kept.
+pub const ON_REQUEST_PATHS: &[Collection] = &[Collection {
+    drop_predefined: true,
+    page_size: Some(1000),
+    ..collection("applications", "/config/objects/v1/applications")
+}];
+
+/// Every collection the tool knows, in rank order.
+pub fn all_collections() -> impl Iterator<Item = &'static Collection> {
+    EXPORT_PATHS.iter().chain(ON_REQUEST_PATHS)
+}
+
+/// The collection named `name` and its dependency rank.
+pub fn collection_named(name: &str) -> Option<(usize, &'static Collection)> {
+    all_collections().enumerate().find(|(_, c)| c.name == name)
+}
+
+/// True when `collections` holds every collection of `EXPORT_PATHS`, so
+/// the selection is no narrower than a run without `--collection`.
+pub fn covers_default(collections: &[&Collection]) -> bool {
+    EXPORT_PATHS
+        .iter()
+        .all(|e| collections.iter().any(|c| c.name == e.name))
+}
+
+/// The collections of `EXPORT_PATHS` whose objects can name an object of
+/// one of `targets`: the ones with a reference to it, and every collection
+/// when `tags` is a target, because any object can carry a tag. The import
+/// reads them so that a delete is checked against every possible referrer.
+pub fn referrers_of(targets: &[&Collection]) -> Vec<&'static Collection> {
+    let named = |name: &str| targets.iter().any(|t| t.name == name);
+    EXPORT_PATHS
+        .iter()
+        .filter(|c| {
+            named("tags")
+                || c.refs
+                    .iter()
+                    .any(|r| r.to.iter().any(|target| named(target)))
+        })
+        .collect()
+}
+
+/// The word that stands for every collection of `EXPORT_PATHS` in a
+/// `--collection` list.
+pub const DEFAULT_SET: &str = "default";
+
+/// Looks up the collections `names` gives, in rank order. `default` stands
+/// for every collection of `EXPORT_PATHS`, so `default` plus `applications`
+/// selects everything. An empty list selects the default set. An unknown
+/// name is an error that shows the name escaped.
+pub fn select_collections(names: &[String]) -> Result<Vec<&'static Collection>, String> {
+    if names.is_empty() {
+        return Ok(EXPORT_PATHS.iter().collect());
+    }
+    let mut wanted = vec![false; all_collections().count()];
+    for name in names {
+        if name == DEFAULT_SET {
+            wanted[..EXPORT_PATHS.len()].fill(true);
+            continue;
+        }
+        match collection_named(name) {
+            Some((i, _)) => wanted[i] = true,
+            None => {
+                let list =
+                    |cs: &[Collection]| cs.iter().map(|c| c.name).collect::<Vec<_>>().join(", ");
+                return Err(format!(
+                    "`{}` is not a collection. `{DEFAULT_SET}` stands for these: {}. Read \
+                     only when named: {}",
+                    crate::text::printable(name),
+                    list(EXPORT_PATHS),
+                    list(ON_REQUEST_PATHS),
+                ));
+            }
+        }
+    }
+    Ok(all_collections()
+        .zip(wanted)
+        .filter_map(|(c, w)| w.then_some(c))
+        .collect())
+}
 
 /// The security rules a snippet holds, listed with `snippet=<name>`. A
 /// snippet answers `position=pre` and `position=post` with the same rules
 /// (seen live), so one request and one file cover it. The file keeps the
 /// server's order.
-pub const SNIPPET_RULES: Collection = Collection {
-    name: "security-rules",
-    path: SECURITY_RULES,
-    query: &[("position", "pre")],
-    ordered: true,
-    strip: RULE_STRIP,
-    sets: RULE_SETS,
-};
+pub const SNIPPET_RULES: Collection = rules("security-rules", &[("position", "pre")]);
 
 /// Rulebase of a security rule, as the `position` query value and the
 /// `rulebase` field of a move request spell it.
@@ -337,9 +971,34 @@ fn production_transport() -> Result<RetryTransport<ReqwestTransport>, HttpError>
     Ok(RetryTransport::new(ReqwestTransport::new()?))
 }
 
+/// The transport of one worker thread of `ScmClient::prefetch`: a GET-only
+/// reqwest client that keeps its connection open, inside its own retry
+/// layer.
+fn worker_transport() -> Result<RetryTransport<ReqwestTransport>, HttpError> {
+    Ok(RetryTransport::new(ReqwestTransport::for_reads()?))
+}
+
+/// Makes one more transport of the kind the client sends through, for a
+/// worker thread of `ScmClient::prefetch`.
+pub type TransportFactory = Box<dyn Fn() -> Result<Box<dyn Transport>, HttpError> + Sync>;
+
+/// List requests `ScmClient::prefetch` sends at the same time unless
+/// `--jobs` says otherwise.
+pub const DEFAULT_JOBS: usize = 4;
+
+/// Upper bound of `--jobs`. The API's rate limit is not documented.
+pub const MAX_JOBS: usize = 8;
+
 pub struct ScmClient {
     transport: Box<dyn Transport>,
     auth: Authenticator,
+    /// `None` for a client that sends everything in order, as every test
+    /// client does.
+    workers: Option<TransportFactory>,
+    jobs: usize,
+    /// Answers to the first page of list requests, by URL, fetched ahead
+    /// by `prefetch`. `send_to` takes an answer from here once.
+    prefetched: std::collections::HashMap<String, Result<Response, HttpError>>,
     page_size: usize,
     max_pages: usize,
     /// Page size for tenant-level APIs in place of `TenantApi::page_size`.
@@ -356,7 +1015,27 @@ impl ScmClient {
             Box::new(SystemClock),
         );
         let transport = production_transport()?;
-        Ok(Self::new(Box::new(transport), auth))
+        let mut client = Self::new(Box::new(transport), auth);
+        client.workers = Some(Box::new(|| {
+            worker_transport().map(|t| Box::new(t) as Box<dyn Transport>)
+        }));
+        Ok(client)
+    }
+
+    /// A client whose `prefetch` gets its worker transports from `factory`,
+    /// for tests outside this module.
+    #[cfg(test)]
+    pub fn with_workers(mut self, factory: TransportFactory, jobs: usize) -> Self {
+        self.workers = Some(factory);
+        self.jobs = jobs;
+        self
+    }
+
+    /// Sets how many list requests `prefetch` sends at the same time, from
+    /// 1 (none ahead) to `MAX_JOBS`.
+    pub fn with_jobs(mut self, jobs: usize) -> Self {
+        self.jobs = jobs.clamp(1, MAX_JOBS);
+        self
     }
 
     /// Builds a client and fetches a token, so bad credentials fail early.
@@ -370,6 +1049,9 @@ impl ScmClient {
         Self {
             transport,
             auth,
+            workers: None,
+            jobs: DEFAULT_JOBS,
+            prefetched: std::collections::HashMap::new(),
             page_size: PAGE_SIZE,
             max_pages: MAX_PAGES,
             tenant_page_size: None,
@@ -406,6 +1088,83 @@ impl ScmClient {
         let mut query = vec![("folder", folder)];
         query.extend_from_slice(extra);
         self.list_paged(path, &query)
+    }
+
+    /// Sends the first page request of each listing in `listings` (a
+    /// collection and the `folder` query value) on `jobs` threads and keeps
+    /// the answers, so the `list_collection` calls that follow take them
+    /// without waiting. It changes nothing else: each answer goes through
+    /// the same checks as one that was just received, a listing with more
+    /// than one page asks for the rest in order, and a 401 among the
+    /// answers makes that request go out again with a new token. Only GET
+    /// requests are sent. Each thread has its own transport from the worker
+    /// factory (in production a GET-only one that keeps its connection open
+    /// between requests, inside its own retry layer), so one job still
+    /// saves the connection setup of every request. A client without a
+    /// worker factory does nothing here and sends every request when it is
+    /// asked for.
+    pub fn prefetch(&mut self, listings: &[(&Collection, &str)]) -> Result<(), ClientError> {
+        let Some(factory) = &self.workers else {
+            return Ok(());
+        };
+        if listings.len() < 2 {
+            return Ok(());
+        }
+        let token = self.auth.token(self.transport.as_ref())?;
+        let urls: Vec<String> = listings
+            .iter()
+            .map(|(c, folder)| {
+                let size = c.page_size.unwrap_or(self.page_size).to_string();
+                let mut query = vec![("folder", *folder)];
+                query.extend_from_slice(c.query);
+                query.extend([("limit", size.as_str()), ("offset", "0")]);
+                format!("{BASE_URL}{}?{}", c.path, http::encode_pairs(&query))
+            })
+            .collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let answers = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..self.jobs.min(urls.len()) {
+                scope.spawn(|| {
+                    let Ok(transport) = factory() else {
+                        return;
+                    };
+                    loop {
+                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(url) = urls.get(at) else {
+                            return;
+                        };
+                        let request =
+                            Request::get(url).header("Authorization", format!("Bearer {token}"));
+                        let answer = transport.send(&request);
+                        if let Ok(mut done) = answers.lock() {
+                            done.push((url.clone(), answer));
+                        }
+                    }
+                });
+            }
+        });
+        self.prefetched.clear();
+        self.prefetched
+            .extend(answers.into_inner().unwrap_or_default());
+        Ok(())
+    }
+
+    /// Lists `collection` for a folder, with the collection's fixed query
+    /// and its own page size when it has one. `folder` is the query value
+    /// (see `Collection::folder_query`).
+    pub fn list_collection(
+        &mut self,
+        collection: &Collection,
+        folder: &str,
+    ) -> Result<Vec<Value>, ClientError> {
+        let usual = self.page_size;
+        if let Some(size) = collection.page_size {
+            self.page_size = size;
+        }
+        let listed = self.list_all(collection.path, folder, collection.query);
+        self.page_size = usual;
+        listed
     }
 
     /// Lists the items of `path` that the snippet `snippet` holds, with the
@@ -545,7 +1304,7 @@ impl ScmClient {
         folder: &str,
         object: &Value,
     ) -> Result<Value, ClientError> {
-        let body = write_body(folder, object)?;
+        let body = write_body(collection, folder, object)?;
         let resp = self.send(Method::Post, collection.path, collection.query, Some(&body))?;
         parse_object(Method::Post, collection.path, &resp)
     }
@@ -562,7 +1321,7 @@ impl ScmClient {
         object: &Value,
     ) -> Result<Value, ClientError> {
         let path = item_path(collection.path, id)?;
-        let body = write_body(folder, object)?;
+        let body = write_body(collection, folder, object)?;
         let resp = self.send(Method::Put, &path, &[], Some(&body))?;
         parse_object(Method::Put, &path, &resp)
     }
@@ -571,6 +1330,7 @@ impl ScmClient {
     /// and no body. The spec describes the 200 answer without content, so
     /// the body is ignored. An object that is still referenced is a 409.
     pub fn delete(&mut self, collection: &Collection, id: &str) -> Result<(), ClientError> {
+        never_written(collection)?;
         let path = item_path(collection.path, id)?;
         self.send(Method::Delete, &path, &[], None)?;
         Ok(())
@@ -846,9 +1606,13 @@ impl ScmClient {
                 Some(body) => req.json(body),
                 None => req,
             };
-            let resp = self
-                .transport
-                .send(&req)
+            let ahead = match method {
+                Method::Get => self.prefetched.remove(&url),
+                _ => None,
+            };
+            let was_ahead = ahead.is_some();
+            let resp = ahead
+                .unwrap_or_else(|| self.transport.send(&req))
                 .map_err(|source| ClientError::Network {
                     method,
                     path: path.to_string(),
@@ -856,6 +1620,12 @@ impl ScmClient {
                 })?;
             match resp.status {
                 401 if !retried => {
+                    // The other answers fetched ahead used the same token,
+                    // so they are dropped and asked for again in order.
+                    // Without this, each of them would cost a token request.
+                    if was_ahead {
+                        self.prefetched.clear();
+                    }
                     self.auth.invalidate();
                     retried = true;
                 }
@@ -916,17 +1686,24 @@ fn is_snippet_refusal(body: &[u8]) -> bool {
     })
 }
 
-/// True for the two HTTP 400 bodies the live API sends when a folder from
-/// the folders listing cannot be used as the `folder` of a list request:
+/// True for the HTTP 400 bodies the live API sends when a folder from the
+/// folders listing cannot be used as the `folder` of a list request:
 ///
 /// - `API_I00013` with `details.message` "Folder <name> doesn't exist. ..."
 ///   (seen for `Colo Connect`, and for a name that is in no listing)
+/// - `PRISMA_ACCESS_API_I00013` with a `details.errors` entry whose `msg`
+///   is that same sentence (the collections of `Collection::
+///   listed_folder_name` answer this way, for `Colo Connect` and for
+///   `Shared`, which they know as `Prisma Access`)
 /// - `API_I00035` with a `details` list whose text starts with `"folder"`
-///   (seen for security rules in `Service Connections`, which the API
-///   excludes by a pattern on the parameter)
+///   (seen as `"folder" with value "Service Connections" fails to match the
+///   required pattern` and as `"folder" must be one of [Remote Networks,
+///   Service Connections]`)
 ///
-/// Any other 400 stays an ordinary error, so a request that is wrong for
-/// another reason is never taken for an unavailable folder.
+/// Any other answer stays an ordinary error, so a request that is wrong for
+/// another reason is never taken for an unavailable folder. An HTTP 500
+/// never counts, also the empty one two network collections answer for
+/// every folder of the lab tenant.
 fn is_folder_refusal(body: &[u8]) -> bool {
     let Ok(body) = json::parse_bytes(body) else {
         return false;
@@ -934,13 +1711,22 @@ fn is_folder_refusal(body: &[u8]) -> bool {
     let Some(errors) = body.get("_errors").and_then(Value::as_array) else {
         return false;
     };
+    let missing = |m: &str| m.starts_with("Folder ") && m.contains("doesn't exist");
     errors.iter().any(|e| {
         let details = e.get("details");
         match e.get("code").and_then(Value::as_str) {
             Some("API_I00013") => details
                 .and_then(|d| d.get("message"))
                 .and_then(Value::as_str)
-                .is_some_and(|m| m.starts_with("Folder ") && m.contains("doesn't exist")),
+                .is_some_and(missing),
+            Some("PRISMA_ACCESS_API_I00013") => details
+                .and_then(|d| d.get("errors"))
+                .and_then(Value::as_array)
+                .is_some_and(|list| {
+                    list.iter()
+                        .filter_map(|e| e.get("msg").and_then(Value::as_str))
+                        .any(missing)
+                }),
             Some("API_I00035") => details.and_then(Value::as_array).is_some_and(|list| {
                 list.iter()
                     .filter_map(Value::as_str)
@@ -1002,15 +1788,32 @@ fn item_path(collection_path: &str, id: &str) -> Result<String, ClientError> {
     Ok(format!("{collection_path}/{id}"))
 }
 
+/// Refuses any write to a collection the registry marks `Writes::Never`.
+fn never_written(collection: &Collection) -> Result<(), ClientError> {
+    match collection.writes {
+        Writes::Allowed => Ok(()),
+        Writes::Never(_) => Err(ClientError::BadArgument(format!(
+            "{} is a collection scmuggler never writes",
+            collection.name
+        ))),
+    }
+}
+
 /// Builds the body of a create or update: `object` with `folder` set and
 /// without `id`, which the spec marks read-only.
 ///
 /// The spec requires exactly one of `folder`, `snippet`, and `device` in the
 /// body, so an object that names a snippet or a device is refused, and so is
 /// one whose own `folder` differs from the target, because writing it
-/// elsewhere would be a silent move. Messages never quote the object.
-fn write_body(folder: &str, object: &Value) -> Result<Value, ClientError> {
+/// elsewhere would be a silent move. A collection that is never written is
+/// refused, and so is an object with any value at one of the collection's
+/// secret paths: a snapshot holds a placeholder there, and neither that nor
+/// a `null` nor a hand-written text is sent as a secret. The import planner
+/// leaves such objects out already; this is the second line. Messages never
+/// quote the object.
+fn write_body(collection: &Collection, folder: &str, object: &Value) -> Result<Value, ClientError> {
     let bad = |msg: &str| Err(ClientError::BadArgument(msg.to_string()));
+    never_written(collection)?;
     let Some(map) = object.as_object() else {
         return bad("the object to write must be a JSON object");
     };
@@ -1025,6 +1828,9 @@ fn write_body(folder: &str, object: &Value) -> Result<Value, ClientError> {
         Some(Value::String(own)) if own == folder => {}
         Some(_) => return bad("the object's folder field does not name the target folder"),
     }
+    if crate::snapshot::has_secret_field(object, collection.secrets) {
+        return bad("the object has a value in a secret field, which is never sent");
+    }
     let mut map = map.clone();
     map.remove("id");
     map.insert("folder".to_string(), Value::from(folder));
@@ -1033,8 +1839,8 @@ fn write_body(folder: &str, object: &Value) -> Result<Value, ClientError> {
 
 /// Why `create` or `update` would refuse to send `object` to `folder`, so
 /// the import planner can leave such an object out before anything is sent.
-pub fn write_refusal(folder: &str, object: &Value) -> Option<String> {
-    match write_body(folder, object) {
+pub fn write_refusal(collection: &Collection, folder: &str, object: &Value) -> Option<String> {
+    match write_body(collection, folder, object) {
         Err(ClientError::BadArgument(msg)) => Some(msg),
         _ => None,
     }
@@ -1061,6 +1867,33 @@ mod tests {
         assert_eq!(policy.max_delay, Duration::from_secs(30));
         assert_eq!(policy.max_retry_after, Duration::from_secs(60));
         let _: &ReqwestTransport = transport.inner();
+        // It is the transport for every method, which keeps no connection:
+        // a write gets as far as the URL check, where the GET-only one
+        // would have refused the method first.
+        let refusal = transport
+            .send(&Request::post("http://plain.invalid/x"))
+            .unwrap_err()
+            .to_string();
+        assert!(!refusal.contains("GET requests only"), "{refusal}");
+    }
+
+    /// A worker sends list requests over a kept connection, so it must be
+    /// the GET-only transport, and it has its own retry layer for a 429, a
+    /// 5xx, and a stale connection.
+    #[test]
+    fn a_worker_transport_is_get_only_and_retries_with_the_default_policy() {
+        use crate::retry::RetryPolicy;
+        let transport = worker_transport().unwrap();
+        assert_eq!(transport.policy(), RetryPolicy::default());
+        let refusal = transport
+            .send(&Request::post("https://api.test.invalid/x"))
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("GET requests only"), "{refusal}");
+        let source: String = include_str!("client.rs").split_whitespace().collect();
+        assert!(source.contains(
+            "client.workers=Some(Box::new(||{worker_transport().map(|t|Box::new(t)asBox<dynTransport>)}));"
+        ));
     }
 
     fn client(t: &FakeTransport, page_size: usize) -> ScmClient {
@@ -1190,7 +2023,7 @@ mod tests {
 
     #[test]
     fn every_export_path_fixture_parses_through_list_all() {
-        for c in EXPORT_PATHS {
+        for c in all_collections() {
             let (name, path) = (c.name, c.path);
             let body = fixture_for(name);
             let fixture = json::parse(&body).unwrap();
@@ -1611,7 +2444,7 @@ mod tests {
 
     #[test]
     fn write_urls_for_every_export_collection() {
-        for c in EXPORT_PATHS {
+        for c in EXPORT_PATHS.iter().filter(|c| c.writes == Writes::Allowed) {
             let t = FakeTransport::default();
             let object = json!({"name": "a"});
             t.respond(200, &token_body("tok-1", 900))
@@ -2192,9 +3025,1051 @@ mod tests {
     const FOLDER_MISSING: &str = include_str!("../tests/fixtures/api/error-folder-missing.json");
     const FOLDER_PATTERN: &str = include_str!("../tests/fixtures/api/error-folder-pattern.json");
 
+    const FOLDER_MISSING_PRISMA: &str =
+        include_str!("../tests/fixtures/api/error-folder-missing-prisma.json");
+    const FOLDER_ONE_OF: &str = include_str!("../tests/fixtures/api/error-folder-one-of.json");
+
+    /// A refusal is recognized by its code together with its text, and
+    /// only on a 400. Anything close to one stays an ordinary error.
+    #[test]
+    fn an_answer_that_only_resembles_a_folder_refusal_is_an_ordinary_error() {
+        let wrong_text = FOLDER_MISSING_PRISMA.replace("Folder example-unused", "Object x");
+        let wrong_code = FOLDER_MISSING_PRISMA.replace("PRISMA_ACCESS_API_I00013", "OTHER_1");
+        let other_field = FOLDER_ONE_OF.replace("\\\"folder\\\"", "\\\"limit\\\"");
+        assert_ne!(other_field, FOLDER_ONE_OF);
+        // The word alone is not enough: the detail must start with the
+        // quoted parameter name.
+        let mentions = FOLDER_ONE_OF.replace(
+            "\\\"folder\\\" must be one of",
+            "\\\"name\\\" is not allowed with \\\"folder\\\" in",
+        );
+        assert_ne!(mentions, FOLDER_ONE_OF);
+        let answers = [
+            (400, wrong_text.as_str()),
+            (400, wrong_code.as_str()),
+            (400, other_field.as_str()),
+            (400, mentions.as_str()),
+            (400, ""),
+            (500, ""),
+            (500, FOLDER_MISSING_PRISMA),
+            (403, FOLDER_MISSING),
+            (404, FOLDER_ONE_OF),
+        ];
+        for (status, body) in answers {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            // A 500 is retried by nothing here: the fake has no retry layer.
+            t.respond(status, body);
+            let err = client(&t, 200)
+                .list_all("/config/network/v1/zones", "example-unused", &[])
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::Status { status: s, .. } if s == status),
+                "{status} {body}: {err:?}"
+            );
+        }
+    }
+
+    /// A transport every worker thread can share: it records the requests
+    /// and answers by URL.
+    #[derive(Clone, Default)]
+    struct Workers {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl Transport for Workers {
+        fn send(&self, req: &Request) -> Result<Response, HttpError> {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k == "Authorization")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            self.seen.lock().unwrap().push((req.url.clone(), auth));
+            let (status, body) = if req.url.contains("/zones?") {
+                (400, FOLDER_MISSING_PRISMA.to_string())
+            } else if req.url.contains("/addresses?") {
+                (401, "expired".to_string())
+            } else if req.url.contains("/services?") {
+                return Err(HttpError::Network("worker lost the connection".to_string()));
+            } else {
+                (200, page_with_total(&["ahead-1", "ahead-2"], 3))
+            };
+            Ok(Response {
+                status,
+                headers: Vec::new(),
+                body: body.into_bytes(),
+            })
+        }
+    }
+
+    fn client_with_workers(t: &FakeTransport, jobs: usize) -> (ScmClient, Workers) {
+        let workers = Workers::default();
+        let mut c = client(t, 2);
+        let shared = workers.clone();
+        c.workers = Some(Box::new(move || {
+            Ok(Box::new(shared.clone()) as Box<dyn Transport>)
+        }));
+        c.jobs = jobs;
+        (c, workers)
+    }
+
+    fn of(name: &str) -> &'static Collection {
+        super::collection_named(name).unwrap().1
+    }
+
+    /// The answers fetched ahead go through the same handling as answers
+    /// received in order: paging, refusal, 401, and transport errors.
+    #[test]
+    fn prefetched_first_pages_are_used_once_and_everything_else_is_sent_in_order() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let (mut c, workers) = client_with_workers(&t, 3);
+        let listings = [
+            (of("tags"), "Shared"),
+            (of("zones"), "Prisma Access"),
+            (of("addresses"), "Shared"),
+            (of("services"), "Shared"),
+        ];
+        c.prefetch(&listings).unwrap();
+
+        let mut seen = workers.seen.lock().unwrap().clone();
+        seen.sort();
+        let urls: Vec<&str> = seen.iter().map(|(u, _)| u.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://api.strata.paloaltonetworks.com/config/network/v1/zones?folder=Prisma%20Access&limit=2&offset=0",
+                "https://api.strata.paloaltonetworks.com/config/objects/v1/addresses?folder=Shared&limit=2&offset=0",
+                "https://api.strata.paloaltonetworks.com/config/objects/v1/services?folder=Shared&limit=2&offset=0",
+                "https://api.strata.paloaltonetworks.com/config/objects/v1/tags?folder=Shared&limit=2&offset=0",
+            ]
+        );
+        assert!(seen.iter().all(|(_, auth)| auth == "Bearer tok-1"));
+        assert_eq!(
+            t.requests().len(),
+            1,
+            "only the token went through the main transport"
+        );
+
+        // The second page of a prefetched listing is asked for in order.
+        t.respond(200, &page_with_total(&["later"], 3));
+        let tags = c.list_collection(of("tags"), "Shared").unwrap();
+        assert_eq!(names(&tags), ["ahead-1", "ahead-2", "later"]);
+        assert!(t.requests()[1]
+            .url
+            .ends_with("/tags?folder=Shared&limit=2&offset=2"));
+
+        let refused = c.list_collection(of("zones"), "Prisma Access").unwrap_err();
+        assert!(
+            matches!(refused, ClientError::FolderUnavailable { .. }),
+            "{refused:?}"
+        );
+
+        let lost = c.list_collection(of("services"), "Shared").unwrap_err();
+        assert!(matches!(lost, ClientError::Network { .. }), "{lost:?}");
+
+        // A 401 fetched ahead is answered like any other: new token, once more.
+        t.respond(200, &token_body("tok-2", 900))
+            .respond(200, &page_with_total(&["live"], 1));
+        let addresses = c.list_collection(of("addresses"), "Shared").unwrap();
+        assert_eq!(names(&addresses), ["live"]);
+
+        // An answer is taken once; the same listing again is sent in order.
+        t.respond(200, &page_with_total(&["again"], 1));
+        let again = c.list_collection(of("tags"), "Shared").unwrap();
+        assert_eq!(names(&again), ["again"]);
+        assert_eq!(
+            workers.seen.lock().unwrap().len(),
+            4,
+            "nothing more went to the workers"
+        );
+    }
+
+    /// Every answer fetched ahead used one token. When that token is
+    /// refused, the first 401 gets a new token and the other answers are
+    /// dropped, so the listings that follow cost one request each and no
+    /// token request.
+    #[test]
+    fn a_prefetched_401_costs_one_token_request_whatever_the_number_of_listings() {
+        #[derive(Clone, Default)]
+        struct Expired(std::sync::Arc<std::sync::Mutex<usize>>);
+        impl Transport for Expired {
+            fn send(&self, _: &Request) -> Result<Response, HttpError> {
+                *self.0.lock().unwrap() += 1;
+                Ok(Response {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"expired".to_vec(),
+                })
+            }
+        }
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(&t, 2);
+        let expired = Expired::default();
+        let shared = expired.clone();
+        c.workers = Some(Box::new(move || {
+            Ok(Box::new(shared.clone()) as Box<dyn Transport>)
+        }));
+        let wanted = ["tags", "addresses", "services", "regions", "schedules"];
+        let listings: Vec<(&Collection, &str)> = wanted.iter().map(|n| (of(n), "Shared")).collect();
+        c.prefetch(&listings).unwrap();
+        assert_eq!(*expired.0.lock().unwrap(), 5);
+
+        t.respond(200, &token_body("tok-2", 900));
+        for _ in wanted {
+            t.respond(200, &page_with_total(&["live"], 1));
+        }
+        for (collection, folder) in &listings {
+            let items = c.list_collection(collection, folder).unwrap();
+            assert_eq!(names(&items), ["live"]);
+        }
+        let sent = t.requests();
+        let tokens = sent.iter().filter(|r| r.method == Method::Post).count();
+        assert_eq!(tokens, 2, "the first token and one new one");
+        assert_eq!(sent.len(), 2 + wanted.len());
+        assert!(sent[2..]
+            .iter()
+            .all(|r| r.header_value("authorization") == Some("Bearer tok-2")));
+    }
+
+    /// A write whose URL equals a list URL that was fetched ahead must go to
+    /// the network: only a GET takes a kept answer.
+    #[test]
+    fn a_post_to_a_url_that_was_fetched_ahead_is_sent() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let (mut c, _) = client_with_workers(&t, 2);
+        let url = format!("{API}/config/objects/v1/tags");
+        let kept = Response {
+            status: 200,
+            headers: Vec::new(),
+            body: b"{\"id\":\"kept\",\"name\":\"kept\"}".to_vec(),
+        };
+        c.prefetched.insert(url.clone(), Ok(kept));
+        let stored = json!({"id": "00000000-0000-4000-8000-000000000001", "name": "sent"});
+        t.respond(201, &stored.to_string());
+        let answer = c
+            .create(of("tags"), "Shared", &json!({"name": "sent"}))
+            .unwrap();
+        assert_eq!(answer["name"], "sent");
+        assert_eq!(t.requests().last().unwrap().method, Method::Post);
+        assert!(
+            c.prefetched.contains_key(&url),
+            "the kept answer was not used"
+        );
+    }
+
+    /// An answer of one round that was not used must not serve the next.
+    #[test]
+    fn a_new_prefetch_round_drops_the_unused_answers_of_the_one_before() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let (mut c, workers) = client_with_workers(&t, 2);
+        c.prefetch(&[(of("tags"), "Shared"), (of("regions"), "Shared")])
+            .unwrap();
+        c.prefetch(&[(of("schedules"), "Shared"), (of("hip-objects"), "Shared")])
+            .unwrap();
+        assert_eq!(workers.seen.lock().unwrap().len(), 4);
+        assert_eq!(c.prefetched.len(), 2);
+        t.respond(200, &page_with_total(&["live"], 1));
+        let tags = c.list_collection(of("tags"), "Shared").unwrap();
+        assert_eq!(
+            names(&tags),
+            ["live"],
+            "asked again, not taken from the first round"
+        );
+    }
+
+    #[test]
+    fn a_worker_factory_that_fails_leaves_every_request_to_be_sent_in_order() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(&t, 2);
+        c.workers = Some(Box::new(|| Err(HttpError::Tls("no roots".to_string()))));
+        c.prefetch(&[(of("tags"), "Shared"), (of("regions"), "Shared")])
+            .unwrap();
+        assert!(c.prefetched.is_empty());
+        t.respond(200, &page_with_total(&["live"], 1));
+        assert_eq!(c.list_collection(of("tags"), "Shared").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_prefetch_asks_with_the_page_size_of_each_collection() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let (mut c, workers) = client_with_workers(&t, 1);
+        c.prefetch(&[(of("applications"), "Shared"), (of("tags"), "Shared")])
+            .unwrap();
+        let seen = workers.seen.lock().unwrap().clone();
+        assert!(
+            seen[0]
+                .0
+                .ends_with("/applications?folder=Shared&limit=1000&offset=0"),
+            "{seen:?}"
+        );
+        assert!(
+            seen[1].0.ends_with("/tags?folder=Shared&limit=2&offset=0"),
+            "{seen:?}"
+        );
+        // The kept answer is found again under that URL: the worker's page
+        // of two items with a total of three is taken, and the next page is
+        // then asked for in order.
+        t.respond(200, &page_with_total(&["later"], 3));
+        let apps = c.list_collection(of("applications"), "Shared").unwrap();
+        assert_eq!(apps.len(), 3);
+        let sent = t.requests();
+        assert_eq!(sent.len(), 2, "the token and the second page");
+        assert!(
+            sent[1].url.ends_with("&limit=1000&offset=2"),
+            "{}",
+            sent[1].url
+        );
+    }
+
+    /// The second line behind the import planner: the client itself sends
+    /// no write to a collection that is never written and no body with a
+    /// value in a secret field.
+    #[test]
+    fn the_client_refuses_writes_the_registry_forbids_before_anything_is_sent() {
+        let t = FakeTransport::default();
+        let mut c = client(&t, 200);
+        let cert = json!({"name": "a", "common_name": "a.example.com"});
+        for refused in [
+            c.create(of("certificates"), "Shared", &cert).map(|_| ()),
+            c.update(of("certificates"), ID, "Shared", &cert)
+                .map(|_| ()),
+            c.delete(of("certificates"), ID),
+        ] {
+            let err = refused.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "request not sent: certificates is a collection scmuggler never writes"
+            );
+        }
+        let placeholder = crate::snapshot::SECRET_PLACEHOLDER;
+        for secret in [json!(placeholder), json!(null), json!("typed by hand")] {
+            let user = json!({"name": "u", "password": secret});
+            for refused in [
+                c.create(of("local-users"), "Shared", &user).map(|_| ()),
+                c.update(of("local-users"), ID, "Shared", &user).map(|_| ()),
+            ] {
+                let err = refused.unwrap_err();
+                assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+                let text = err.to_string();
+                assert!(text.contains("secret field"), "{text}");
+                assert!(!text.contains("typed by hand"), "{text}");
+            }
+        }
+        assert!(t.requests().is_empty(), "not even a token request");
+        // The same text outside a secret path is ordinary content.
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(201, &stored(&address()));
+        let described = json!({"name": "h", "fqdn": "h.example.com", "description": placeholder});
+        c.create(of("addresses"), "Shared", &described).unwrap();
+    }
+
+    /// Every reference the registry declares, written out, so that a
+    /// dropped or changed entry fails here.
+    #[test]
+    fn the_reference_fields_of_the_registry_are_exactly_these() {
+        let expected: &[(&str, &str, &[&str])] = &[
+            ("address-groups", "static", &["addresses", "address-groups"]),
+            ("service-groups", "members", &["services", "service-groups"]),
+            (
+                "certificate-profiles",
+                "ca_certificates.name",
+                &["certificates"],
+            ),
+            (
+                "application-groups",
+                "members",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            (
+                "external-dynamic-lists",
+                "type.domain.certificate_profile",
+                &["certificate-profiles"],
+            ),
+            (
+                "external-dynamic-lists",
+                "type.imei.certificate_profile",
+                &["certificate-profiles"],
+            ),
+            (
+                "external-dynamic-lists",
+                "type.imsi.certificate_profile",
+                &["certificate-profiles"],
+            ),
+            (
+                "external-dynamic-lists",
+                "type.ip.certificate_profile",
+                &["certificate-profiles"],
+            ),
+            (
+                "external-dynamic-lists",
+                "type.url.certificate_profile",
+                &["certificate-profiles"],
+            ),
+            (
+                "http-server-profiles",
+                "server.certificate_profile",
+                &["certificate-profiles"],
+            ),
+            (
+                "log-forwarding-profiles",
+                "match_list.send_syslog",
+                &["syslog-server-profiles"],
+            ),
+            (
+                "log-forwarding-profiles",
+                "match_list.send_http",
+                &["http-server-profiles"],
+            ),
+            (
+                "config-match-list",
+                "send_syslog",
+                &["syslog-server-profiles"],
+            ),
+            ("config-match-list", "send_http", &["http-server-profiles"]),
+            (
+                "globalprotect-match-list",
+                "send_syslog",
+                &["syslog-server-profiles"],
+            ),
+            (
+                "globalprotect-match-list",
+                "send_http",
+                &["http-server-profiles"],
+            ),
+            (
+                "hipmatch-match-list",
+                "send_syslog",
+                &["syslog-server-profiles"],
+            ),
+            (
+                "hipmatch-match-list",
+                "send_http",
+                &["http-server-profiles"],
+            ),
+            (
+                "iptag-match-list",
+                "send_syslog",
+                &["syslog-server-profiles"],
+            ),
+            ("iptag-match-list", "send_http", &["http-server-profiles"]),
+            (
+                "system-match-list",
+                "send_syslog",
+                &["syslog-server-profiles"],
+            ),
+            ("system-match-list", "send_http", &["http-server-profiles"]),
+            (
+                "userid-match-list",
+                "send_syslog",
+                &["syslog-server-profiles"],
+            ),
+            ("userid-match-list", "send_http", &["http-server-profiles"]),
+            ("tls-service-profiles", "certificate", &["certificates"]),
+            ("saml-server-profiles", "certificate", &["certificates"]),
+            ("mfa-servers", "mfa_cert_profile", &["certificate-profiles"]),
+            ("local-user-groups", "user", &["local-users"]),
+            (
+                "authentication-profiles",
+                "method.kerberos.server_profile",
+                &["kerberos-server-profiles"],
+            ),
+            (
+                "authentication-profiles",
+                "method.ldap.server_profile",
+                &["ldap-server-profiles"],
+            ),
+            (
+                "authentication-profiles",
+                "method.radius.server_profile",
+                &["radius-server-profiles"],
+            ),
+            (
+                "authentication-profiles",
+                "method.saml_idp.server_profile",
+                &["saml-server-profiles"],
+            ),
+            (
+                "authentication-profiles",
+                "method.saml_idp.certificate_profile",
+                &["certificate-profiles"],
+            ),
+            (
+                "authentication-profiles",
+                "method.tacplus.server_profile",
+                &["tacacs-server-profiles"],
+            ),
+            (
+                "authentication-profiles",
+                "multi_factor_auth.factors",
+                &["mfa-servers"],
+            ),
+            (
+                "authentication-sequences",
+                "authentication_profiles",
+                &["authentication-profiles"],
+            ),
+            (
+                "ethernet-interfaces",
+                "layer3.interface_management_profile",
+                &["interface-management-profiles"],
+            ),
+            (
+                "zones",
+                "network.zone_protection_profile",
+                &["zone-protection-profiles"],
+            ),
+            ("zones", "network.log_setting", &["log-forwarding-profiles"]),
+            (
+                "ike-gateways",
+                "protocol.ikev1.ike_crypto_profile",
+                &["ike-crypto-profiles"],
+            ),
+            (
+                "ike-gateways",
+                "protocol.ikev2.ike_crypto_profile",
+                &["ike-crypto-profiles"],
+            ),
+            (
+                "ike-gateways",
+                "authentication.certificate.certificate_profile",
+                &["certificate-profiles"],
+            ),
+            (
+                "ipsec-tunnels",
+                "auto_key.ike_gateway.name",
+                &["ike-gateways"],
+            ),
+            (
+                "ipsec-tunnels",
+                "auto_key.ipsec_crypto_profile",
+                &["ipsec-crypto-profiles"],
+            ),
+            ("ipsec-tunnels", "tunnel_interface", &["tunnel-interfaces"]),
+            (
+                "url-access-profiles",
+                "alert",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "url-access-profiles",
+                "allow",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "url-access-profiles",
+                "block",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "url-access-profiles",
+                "continue",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "url-access-profiles",
+                "redirect",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "url-access-profiles",
+                "credential_enforcement.alert",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "url-access-profiles",
+                "credential_enforcement.allow",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "url-access-profiles",
+                "credential_enforcement.block",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "url-access-profiles",
+                "credential_enforcement.continue",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            ("profile-groups", "spyware", &["anti-spyware-profiles"]),
+            (
+                "profile-groups",
+                "vulnerability",
+                &["vulnerability-protection-profiles"],
+            ),
+            (
+                "profile-groups",
+                "virus_and_wildfire_analysis",
+                &["wildfire-anti-virus-profiles"],
+            ),
+            ("profile-groups", "url_filtering", &["url-access-profiles"]),
+            (
+                "profile-groups",
+                "file_blocking",
+                &["file-blocking-profiles"],
+            ),
+            ("profile-groups", "dns_security", &["dns-security-profiles"]),
+            (
+                "profile-groups",
+                "data_filtering",
+                &["data-filtering-profiles"],
+            ),
+            (
+                "security-rules",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "security-rules",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            ("security-rules", "service", &["services", "service-groups"]),
+            (
+                "security-rules",
+                "application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            (
+                "security-rules",
+                "category",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            ("security-rules", "source_user", &["dynamic-user-groups"]),
+            ("security-rules", "source_hip", &["hip-profiles"]),
+            ("security-rules", "destination_hip", &["hip-profiles"]),
+            ("security-rules", "from", &["zones"]),
+            ("security-rules", "to", &["zones"]),
+            ("security-rules", "schedule", &["schedules"]),
+            (
+                "security-rules",
+                "log_setting",
+                &["log-forwarding-profiles"],
+            ),
+            (
+                "security-rules",
+                "profile_setting.group",
+                &["profile-groups"],
+            ),
+            (
+                "security-rules-post",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "security-rules-post",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "security-rules-post",
+                "service",
+                &["services", "service-groups"],
+            ),
+            (
+                "security-rules-post",
+                "application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            (
+                "security-rules-post",
+                "category",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "security-rules-post",
+                "source_user",
+                &["dynamic-user-groups"],
+            ),
+            ("security-rules-post", "source_hip", &["hip-profiles"]),
+            ("security-rules-post", "destination_hip", &["hip-profiles"]),
+            ("security-rules-post", "from", &["zones"]),
+            ("security-rules-post", "to", &["zones"]),
+            ("security-rules-post", "schedule", &["schedules"]),
+            (
+                "security-rules-post",
+                "log_setting",
+                &["log-forwarding-profiles"],
+            ),
+            (
+                "security-rules-post",
+                "profile_setting.group",
+                &["profile-groups"],
+            ),
+        ];
+        let actual: Vec<(&str, &str, &[&str])> = all_collections()
+            .flat_map(|c| c.refs.iter().map(|r| (c.name, r.field, r.to)))
+            .collect();
+        assert_eq!(actual.len(), expected.len());
+        for (got, want) in actual.iter().zip(expected) {
+            assert_eq!(got, want);
+        }
+    }
+
+    /// The collections that answered `folder=Shared` with the folder-missing
+    /// body and `folder=Prisma Access` with 200 on the lab tenant.
+    #[test]
+    fn the_collections_asked_by_listed_folder_name_are_exactly_these() {
+        let expected = [
+            "syslog-server-profiles",
+            "http-server-profiles",
+            "log-forwarding-profiles",
+            "config-match-list",
+            "globalprotect-match-list",
+            "hipmatch-match-list",
+            "iptag-match-list",
+            "system-match-list",
+            "userid-match-list",
+            "interface-management-profiles",
+            "lldp-profiles",
+            "link-tags",
+            "ethernet-interfaces",
+            "aggregate-interfaces",
+            "layer2-subinterfaces",
+            "layer3-subinterfaces",
+            "vlan-interfaces",
+            "loopback-interfaces",
+            "tunnel-interfaces",
+            "dhcp-interfaces",
+            "zones",
+            "gre-tunnels",
+            "dns-proxies",
+            "network_packet_broker_profiles",
+            "bgp-auth-profiles",
+            "bgp-address-family-profiles",
+            "route-community-lists",
+            "route-path-access-lists",
+            "bgp-route-maps",
+            "bgp-route-map-redistributions",
+            "bgp-filtering-profiles",
+            "bgp-redistribution-profiles",
+            "ospf-auth-profiles",
+            "logical-routers",
+            "virtual-routers",
+            "sdwan-path-quality-profiles",
+            "sdwan-saas-quality-profiles",
+            "sdwan-error-correction-profiles",
+            "sdwan-traffic-distribution-profiles",
+            "data-objects",
+            "data-filtering-profiles",
+        ];
+        let actual: Vec<&str> = all_collections()
+            .filter(|c| c.listed_folder_name)
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 41);
+    }
+
+    #[test]
+    fn referrers_are_the_collections_that_can_name_a_target() {
+        let referrers = |targets: &[&str]| -> Vec<&'static str> {
+            let targets: Vec<&Collection> = targets.iter().map(|t| of(t)).collect();
+            referrers_of(&targets).iter().map(|c| c.name).collect()
+        };
+        assert_eq!(referrers(&["anti-spyware-profiles"]), ["profile-groups"]);
+        assert_eq!(
+            referrers(&["schedules", "hip-profiles"]),
+            ["security-rules", "security-rules-post"]
+        );
+        assert_eq!(referrers(&["security-rules"]), Vec::<&str>::new());
+        assert_eq!(
+            referrers(&["tags"]).len(),
+            EXPORT_PATHS.len(),
+            "anything can carry a tag"
+        );
+        assert!(covers_default(&EXPORT_PATHS.iter().collect::<Vec<_>>()));
+        assert!(!covers_default(
+            &EXPORT_PATHS.iter().skip(1).collect::<Vec<_>>()
+        ));
+    }
+
+    #[test]
+    fn nothing_is_fetched_ahead_for_one_listing_or_without_a_worker_factory() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let (mut one_job, workers) = client_with_workers(&t, 1);
+        let listings = [(of("tags"), "Shared"), (of("zones"), "Shared")];
+        one_job.prefetch(&listings[..1]).unwrap();
+        assert!(workers.seen.lock().unwrap().is_empty());
+        assert!(t.requests().is_empty(), "not even a token request");
+
+        let mut plain = client(&t, 2);
+        assert_eq!(plain.jobs, DEFAULT_JOBS);
+        plain.prefetch(&listings).unwrap();
+        assert!(t.requests().is_empty());
+
+        // One job fetches ahead too, one request after the other.
+        one_job.prefetch(&listings).unwrap();
+        let seen = workers.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0].0.contains("/tags?") && seen[1].0.contains("/zones?"),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_write_never_takes_a_prefetched_answer() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let (mut c, _) = client_with_workers(&t, 2);
+        c.prefetch(&[(of("tags"), "Shared"), (of("regions"), "Shared")])
+            .unwrap();
+        let stored = json!({"id": "00000000-0000-4000-8000-000000000001", "name": "a"});
+        t.respond(201, &stored.to_string());
+        c.create(of("tags"), "Shared", &json!({"name": "a"}))
+            .unwrap();
+        let sent = t.requests();
+        assert_eq!(sent.last().unwrap().method, Method::Post);
+    }
+
+    #[test]
+    fn jobs_are_kept_between_one_and_the_maximum() {
+        let t = FakeTransport::default();
+        assert_eq!(client(&t, 2).with_jobs(0).jobs, 1);
+        assert_eq!(client(&t, 2).with_jobs(5).jobs, 5);
+        assert_eq!(client(&t, 2).with_jobs(500).jobs, MAX_JOBS);
+    }
+
+    #[test]
+    fn the_registry_names_are_unique_file_names() {
+        let mut seen = std::collections::BTreeSet::new();
+        for c in all_collections() {
+            assert!(seen.insert(c.name), "{} is listed twice", c.name);
+            assert!(
+                c.name
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || "-_".contains(ch)),
+                "{}",
+                c.name
+            );
+            assert!(
+                c.path.starts_with("/config/") && c.path.contains("/v1/"),
+                "{}",
+                c.path
+            );
+            assert!(
+                c.path.ends_with(c.name) || c.ordered,
+                "{} at {}",
+                c.name,
+                c.path
+            );
+        }
+        assert_eq!(seen.len(), EXPORT_PATHS.len() + ON_REQUEST_PATHS.len());
+    }
+
+    /// Dependency order: a collection ranks after the ones its objects can
+    /// name. `tags` keeps its old place after the first four collections,
+    /// and a collection that is read on request ranks last; the import
+    /// planner puts those writes in order by the references themselves.
+    #[test]
+    fn a_collection_comes_after_the_collections_it_refers_to() {
+        for (rank, c) in all_collections().enumerate() {
+            for reference in c.refs {
+                assert!(
+                    !reference.field.is_empty() && !reference.to.is_empty(),
+                    "{}",
+                    c.name
+                );
+                for target in reference.to {
+                    let (at, t) = super::collection_named(target)
+                        .unwrap_or_else(|| panic!("{} refers to unknown {target}", c.name));
+                    let on_request = ON_REQUEST_PATHS.iter().any(|o| o.name == t.name);
+                    assert!(
+                        at <= rank || on_request,
+                        "{} (rank {rank}) refers to {target} (rank {at})",
+                        c.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_rulebases_are_the_last_collections_of_the_default_set() {
+        let last: Vec<&str> = EXPORT_PATHS.iter().rev().take(2).map(|c| c.name).collect();
+        assert_eq!(last, ["security-rules-post", "security-rules"]);
+        let first: Vec<&str> = EXPORT_PATHS.iter().take(5).map(|c| c.name).collect();
+        assert_eq!(
+            first,
+            [
+                "addresses",
+                "address-groups",
+                "services",
+                "service-groups",
+                "tags"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_security_rule_and_a_profile_group_name_what_they_depend_on() {
+        let targets = |name: &str| -> Vec<&'static str> {
+            let (_, c) = super::collection_named(name).unwrap();
+            let mut all: Vec<&str> = c.refs.iter().flat_map(|r| r.to.iter().copied()).collect();
+            all.sort();
+            all.dedup();
+            all
+        };
+        for rules in ["security-rules", "security-rules-post"] {
+            let named = targets(rules);
+            for wanted in [
+                "addresses",
+                "address-groups",
+                "regions",
+                "external-dynamic-lists",
+                "services",
+                "service-groups",
+                "applications",
+                "application-groups",
+                "application-filters",
+                "url-categories",
+                "hip-profiles",
+                "schedules",
+                "log-forwarding-profiles",
+                "dynamic-user-groups",
+                "profile-groups",
+                "zones",
+            ] {
+                assert!(named.contains(&wanted), "{rules} does not name {wanted}");
+            }
+        }
+        assert_eq!(
+            targets("profile-groups"),
+            [
+                "anti-spyware-profiles",
+                "data-filtering-profiles",
+                "dns-security-profiles",
+                "file-blocking-profiles",
+                "url-access-profiles",
+                "vulnerability-protection-profiles",
+                "wildfire-anti-virus-profiles",
+            ]
+        );
+    }
+
+    #[test]
+    fn collections_are_selected_by_name_and_default_stands_for_the_usual_set() {
+        let names = |sel: &[&str]| -> Vec<&'static str> {
+            let sel: Vec<String> = sel.iter().map(|s| s.to_string()).collect();
+            select_collections(&sel)
+                .unwrap()
+                .iter()
+                .map(|c| c.name)
+                .collect()
+        };
+        let default: Vec<&str> = EXPORT_PATHS.iter().map(|c| c.name).collect();
+        assert_eq!(names(&[]), default);
+        assert_eq!(names(&["default"]), default);
+        assert!(!default.contains(&"applications"));
+        assert_eq!(names(&["tags", "addresses", "tags"]), ["addresses", "tags"]);
+        let everything = names(&["applications", "default"]);
+        assert_eq!(everything.len(), default.len() + 1);
+        assert_eq!(everything.last(), Some(&"applications"));
+        assert_eq!(names(&["applications"]), ["applications"]);
+    }
+
+    #[test]
+    fn an_unknown_collection_name_is_an_error_that_escapes_it() {
+        let err = select_collections(&["zone\u{1b}s".to_string()]).unwrap_err();
+        assert!(
+            err.starts_with("`zone\\u{1b}s` is not a collection"),
+            "{err}"
+        );
+        assert!(
+            err.contains("zones") && err.contains("applications"),
+            "{err}"
+        );
+        assert!(!err.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_collection_that_knows_folders_by_their_listed_name_is_asked_with_it() {
+        let (_, zones) = super::collection_named("zones").unwrap();
+        let (_, tags) = super::collection_named("tags").unwrap();
+        assert_eq!(
+            zones.folder_query("Shared", Some("Prisma Access")),
+            "Prisma Access"
+        );
+        assert_eq!(zones.folder_query("All", None), "All");
+        assert_eq!(tags.folder_query("Shared", Some("Prisma Access")), "Shared");
+    }
+
+    #[test]
+    fn a_collection_with_its_own_page_size_is_listed_with_it() {
+        let (_, apps) = super::collection_named("applications").unwrap();
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, &api_fixture("applications.json"))
+            .respond(200, &api_fixture("tags.json"));
+        let mut c = client(&t, 200);
+        assert_eq!(c.list_collection(apps, "Shared").unwrap().len(), 3);
+        let (_, tags) = super::collection_named("tags").unwrap();
+        c.list_collection(tags, "Shared").unwrap();
+        let urls: Vec<String> = t.requests()[1..].iter().map(|r| r.url.clone()).collect();
+        assert!(
+            urls[0].ends_with("/applications?folder=Shared&limit=1000&offset=0"),
+            "{urls:?}"
+        );
+        assert!(
+            urls[1].ends_with("/tags?folder=Shared&limit=200&offset=0"),
+            "{urls:?}"
+        );
+    }
+
+    #[test]
+    fn the_predefined_catalog_is_left_out_of_regions_and_applications_only() {
+        let dropping: Vec<&str> = all_collections()
+            .filter(|c| c.drop_predefined)
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(dropping, ["regions", "applications"]);
+    }
+
+    #[test]
+    fn certificates_are_the_only_collection_import_never_writes() {
+        let never: Vec<&str> = all_collections()
+            .filter(|c| matches!(c.writes, Writes::Never(_)))
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(never, ["certificates"]);
+    }
+
     #[test]
     fn a_400_that_refuses_the_folder_is_folder_unavailable() {
-        for body in [FOLDER_MISSING, FOLDER_PATTERN] {
+        for body in [
+            FOLDER_MISSING,
+            FOLDER_PATTERN,
+            FOLDER_MISSING_PRISMA,
+            FOLDER_ONE_OF,
+        ] {
             let t = FakeTransport::default();
             t.respond(200, &token_body("tok-1", 900)).respond(400, body);
             let err = client(&t, 200)

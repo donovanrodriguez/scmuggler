@@ -50,6 +50,18 @@ use std::path::Path;
 /// overrides, and `diff` keys objects by the first two.
 pub const STRIP_KEYS: &[&str] = &["id", "override_id"];
 
+/// The collections a snapshot from before item 11 can hold; its manifest
+/// does not list them.
+pub const FIRST_COLLECTIONS: &[&str] = &[
+    "addresses",
+    "address-groups",
+    "services",
+    "service-groups",
+    "tags",
+    "security-rules",
+    "security-rules-post",
+];
+
 /// One exported folder: its name in the tenant and the directory that holds
 /// its collection files. The two differ when the name is not usable as a
 /// directory name (see `folders::dir_name`).
@@ -379,10 +391,14 @@ impl Manifest {
             .is_some_and(|s| is_marker(&s.attached, item, listed_folder))
     }
 
-    /// False only when the manifest lists its collections and `collection`
-    /// is not one of them.
+    /// True when the snapshot can hold `collection`: the manifest lists it,
+    /// or the manifest is from before item 11, lists none, and the
+    /// collection is one of the seven that exports of that time wrote.
     pub fn may_hold(&self, collection: &str) -> bool {
-        self.collections.is_empty() || self.collections.iter().any(|c| c == collection)
+        match self.collections.is_empty() {
+            true => FIRST_COLLECTIONS.contains(&collection),
+            false => self.collections.iter().any(|c| c == collection),
+        }
     }
 
     /// True when the file of `collection` is in the server's order.
@@ -610,18 +626,35 @@ fn check_folders(folders: &[FolderEntry]) -> Result<()> {
     Ok(())
 }
 
-/// Canonical form of one listing: strips `STRIP_KEYS` and the collection's
-/// own `strip` keys from the top level of each item, sorts the members of
-/// the arrays the collection declares as `sets` at any depth, and, unless
-/// the collection is `ordered`, sorts the items. An ordered collection (a
-/// rulebase) keeps the order the server listed it in, because that order is
-/// part of the config.
+/// What a snapshot holds in place of a secret (`Collection::secrets`). The
+/// text is the same whatever the server sent, so a snapshot never holds a
+/// password, a key, or the hashed or encrypted form of one.
+pub const SECRET_PLACEHOLDER: &str = "<secret not exported>";
+
+/// The `snippet` value of the predefined catalog entries that a collection
+/// with `drop_predefined` leaves out.
+const PREDEFINED_SNIPPET: &str = "predefined-snippet";
+
+/// Canonical form of one listing: leaves out the predefined catalog entries
+/// of a collection that says so, strips `STRIP_KEYS` and the collection's
+/// own `strip` keys from the top level of each item, puts
+/// `SECRET_PLACEHOLDER` in place of every value at a `secrets` path, sorts
+/// the members of the arrays the collection declares as `sets` at any
+/// depth, and, unless the collection is `ordered`, sorts the items. An
+/// ordered collection (a rulebase) keeps the order the server listed it in,
+/// because that order is part of the config.
 pub fn canonicalize(mut items: Vec<Value>, c: &Collection) -> Vec<Value> {
+    if c.drop_predefined {
+        items.retain(|i| i.get("snippet").and_then(Value::as_str) != Some(PREDEFINED_SNIPPET));
+    }
     for item in &mut items {
         if let Some(obj) = item.as_object_mut() {
             for k in STRIP_KEYS.iter().chain(c.strip) {
                 obj.remove(*k);
             }
+        }
+        if !c.secrets.is_empty() {
+            hide_secrets(item, &mut Vec::new(), c.secrets);
         }
         sort_sets(item, &mut Vec::new(), c.sets);
     }
@@ -629,6 +662,101 @@ pub fn canonicalize(mut items: Vec<Value>, c: &Collection) -> Vec<Value> {
         items.sort_by_cached_key(sort_key);
     }
     items
+}
+
+/// True when the object keys `path` match the dotted `pattern`, in which a
+/// part `*` stands for any one key.
+fn path_matches(pattern: &str, path: &[&str]) -> bool {
+    let mut parts = pattern.split('.');
+    let mut keys = path.iter();
+    loop {
+        match (parts.next(), keys.next()) {
+            (None, None) => return true,
+            (Some(part), Some(key)) if part == "*" || part == *key => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Replaces every value at a `secrets` path with `SECRET_PLACEHOLDER`.
+/// Paths are written as for `sort_sets`. The whole value goes, whatever its
+/// type, and when the value is an array each member is replaced, so the
+/// number of entries stays visible. A `null` stays, because it is no secret.
+fn hide_secrets<'a>(v: &'a mut Value, path: &mut Vec<&'a str>, secrets: &[&str]) {
+    if !path.is_empty() && secrets.iter().any(|s| path_matches(s, path)) {
+        match v {
+            Value::Null => {}
+            Value::Array(members) => {
+                for m in members.iter_mut().filter(|m| !matches!(m, Value::Null)) {
+                    *m = Value::from(SECRET_PLACEHOLDER);
+                }
+            }
+            _ => *v = Value::from(SECRET_PLACEHOLDER),
+        }
+        return;
+    }
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map.iter_mut() {
+                path.push(k);
+                hide_secrets(child, path, secrets);
+                path.pop();
+            }
+        }
+        Value::Array(members) => {
+            for m in members {
+                hide_secrets(m, path, secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// For each pattern in `secrets`, whether `v` has a value at a path it
+/// matches. Any value counts, also a `null`, the placeholder, and a text
+/// someone wrote into a snapshot by hand.
+pub fn secret_hits(v: &Value, secrets: &[&str]) -> Vec<bool> {
+    fn walk<'a>(v: &'a Value, path: &mut Vec<&'a str>, secrets: &[&str], hits: &mut [bool]) {
+        if !path.is_empty() {
+            let mut at_secret = false;
+            for (hit, pattern) in hits.iter_mut().zip(secrets) {
+                if path_matches(pattern, path) {
+                    *hit = true;
+                    at_secret = true;
+                }
+            }
+            if at_secret {
+                return;
+            }
+        }
+        match v {
+            Value::Object(map) => {
+                for (k, child) in map.iter() {
+                    path.push(k);
+                    walk(child, path, secrets, hits);
+                    path.pop();
+                }
+            }
+            Value::Array(members) => {
+                for m in members {
+                    walk(m, path, secrets, hits);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut hits = vec![false; secrets.len()];
+    walk(v, &mut Vec::new(), secrets, &mut hits);
+    hits
+}
+
+/// True when `v` has a value at one of the `secrets` paths of its
+/// collection. A write of such an object would send the placeholder, a
+/// `null`, or a hand-written text as the secret, so nothing writes it. A
+/// field elsewhere that happens to hold the placeholder text does not
+/// count.
+pub fn has_secret_field(v: &Value, secrets: &[&str]) -> bool {
+    secret_hits(v, secrets).contains(&true)
 }
 
 /// Sorts the members of every array whose path is in `sets`. `path` holds
@@ -926,24 +1054,221 @@ pub fn read_old_manifest(dir: &Path) -> Result<Manifest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::collection;
     use crate::json::json;
 
-    const PLAIN: Collection = Collection {
-        name: "things",
-        path: "",
-        query: &[],
-        ordered: false,
-        strip: &[],
-        sets: &[],
-    };
+    const PLAIN: Collection = collection("things", "");
+
+    fn fixture_items(name: &str) -> Vec<Value> {
+        let path = format!(
+            "{}/tests/fixtures/api/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let body = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let mut page = json::parse(&body).unwrap();
+        match page.get_mut("data").map(Value::take) {
+            Some(Value::Array(items)) => items,
+            _ => panic!("{path} has no data array"),
+        }
+    }
+
+    /// The fixture of every collection that declares secrets holds the
+    /// text `example-secret-value` at each kind of place its entry names.
+    /// None of it may reach the snapshot text, whatever the collection.
+    #[test]
+    fn no_secret_of_any_secret_bearing_collection_reaches_the_snapshot() {
+        let bearing: Vec<&Collection> = crate::client::all_collections()
+            .filter(|c| !c.secrets.is_empty())
+            .collect();
+        let names: Vec<&str> = bearing.iter().map(|c| c.name).collect();
+        assert_eq!(
+            names,
+            [
+                "external-dynamic-lists",
+                "http-server-profiles",
+                "scep-profiles",
+                "ldap-server-profiles",
+                "radius-server-profiles",
+                "tacacs-server-profiles",
+                "mfa-servers",
+                "local-users",
+                "authentication-profiles",
+                "ethernet-interfaces",
+                "aggregate-interfaces",
+                "layer3-subinterfaces",
+                "vlan-interfaces",
+                "ike-gateways",
+                "bgp-auth-profiles",
+                "ospf-auth-profiles",
+                "logical-routers",
+                "virtual-routers",
+            ]
+        );
+        for c in bearing {
+            let raw = fixture_items(c.name);
+            let before = json::to_string(&Value::Array(raw.clone()));
+            let secrets = before.matches("example-secret-value").count();
+            assert!(secrets > 0, "{}: the fixture holds no secret", c.name);
+            let items = canonicalize(raw, c);
+            let text = yaml::emit(&Value::Array(items.clone()));
+            assert!(!text.contains("example-secret-value"), "{}: {text}", c.name);
+            assert_eq!(
+                text.matches(SECRET_PLACEHOLDER).count(),
+                secrets,
+                "{}: one placeholder per secret\n{text}",
+                c.name
+            );
+            assert!(
+                items.iter().all(|i| has_secret_field(i, c.secrets)),
+                "{}",
+                c.name
+            );
+            // Every path the registry names is exercised by the fixture, so
+            // a path that is dropped from the registry fails this test.
+            let mut hit = vec![false; c.secrets.len()];
+            for item in &items {
+                for (seen, now) in hit.iter_mut().zip(secret_hits(item, c.secrets)) {
+                    *seen |= now;
+                }
+            }
+            for (pattern, seen) in c.secrets.iter().zip(hit) {
+                assert!(seen, "{}: the fixture has no value at `{pattern}`", c.name);
+            }
+            assert_eq!(
+                yaml::parse(&text).unwrap(),
+                Value::Array(items),
+                "{}",
+                c.name
+            );
+        }
+    }
+
+    #[test]
+    fn a_collection_without_secrets_keeps_a_field_named_like_one() {
+        let items = canonicalize(vec![json!({"name": "a", "password": "kept"})], &PLAIN);
+        assert_eq!(items, [json!({"name": "a", "password": "kept"})]);
+        assert!(!has_secret_field(&items[0], PLAIN.secrets));
+    }
+
+    #[test]
+    fn a_secret_is_replaced_at_its_path_only_and_whatever_its_type() {
+        let c = Collection {
+            secrets: &[
+                "password",
+                "server.secret",
+                "format.*.headers.value",
+                "keys.key",
+            ],
+            ..collection("things", "")
+        };
+        let items = canonicalize(
+            vec![json!({
+                "name": "a",
+                "password": {"hashed": "x"},
+                "nested": {"password": "not at the path"},
+                "server": [{"name": "s1", "secret": "one"}, {"name": "s2", "secret": 7}, {"name": "s3"}],
+                "format": {
+                    "traffic": {"headers": [{"name": "h", "value": "v1"}], "payload": "p"},
+                    "threat": {"headers": [{"name": "h", "value": "v2"}]}
+                },
+                "keys": {"key": ["k1", "k2", null]},
+                "secret": "top level is not server.secret"
+            })],
+            &c,
+        );
+        let hidden = SECRET_PLACEHOLDER;
+        assert_eq!(
+            items,
+            [json!({
+                "name": "a",
+                "password": hidden,
+                "nested": {"password": "not at the path"},
+                "server": [{"name": "s1", "secret": hidden}, {"name": "s2", "secret": hidden}, {"name": "s3"}],
+                "format": {
+                    "traffic": {"headers": [{"name": "h", "value": hidden}], "payload": "p"},
+                    "threat": {"headers": [{"name": "h", "value": hidden}]}
+                },
+                "keys": {"key": [hidden, hidden, null]},
+                "secret": "top level is not server.secret"
+            })]
+        );
+    }
+
+    /// The server returns a secret hashed or encrypted (seen live), and the
+    /// same secret can come back as another text. The snapshot does not
+    /// depend on it.
+    #[test]
+    fn two_spellings_of_one_secret_give_the_same_bytes() {
+        let c = Collection {
+            secrets: &["password"],
+            ..collection("things", "")
+        };
+        let text = |secret: &str| {
+            let item = json!({"id": "1", "name": "a", "password": secret});
+            yaml::emit(&Value::Array(canonicalize(vec![item], &c)))
+        };
+        assert_eq!(text("$5$salt$one"), text("-AQ==other"));
+    }
+
+    #[test]
+    fn a_secret_field_is_found_by_its_path_and_not_by_the_placeholder_text() {
+        let secrets: &[&str] = &["password", "server.secret"];
+        let hit = |v: Value| has_secret_field(&v, secrets);
+        assert!(hit(json!({"name": "a", "password": (SECRET_PLACEHOLDER)})));
+        assert!(hit(json!({"name": "a", "password": "written by hand"})));
+        assert!(hit(json!({"name": "a", "password": null})));
+        assert!(hit(
+            json!({"name": "a", "server": [{"name": "s"}, {"secret": 1}]})
+        ));
+        assert!(!hit(
+            json!({"name": "a", "description": (SECRET_PLACEHOLDER)})
+        ));
+        assert!(!hit(json!({"name": "a", "server": [{"name": "s"}]})));
+        assert!(!hit(json!({"name": "a", "nested": {"password": "x"}})));
+        assert_eq!(
+            secret_hits(&json!({"server": {"secret": "x"}}), secrets),
+            [false, true]
+        );
+    }
+
+    #[test]
+    fn a_null_at_a_secret_path_stays_null_in_the_snapshot() {
+        let c = Collection {
+            secrets: &["password"],
+            ..collection("things", "")
+        };
+        let items = canonicalize(vec![json!({"name": "a", "password": null})], &c);
+        assert_eq!(items, [json!({"name": "a", "password": null})]);
+        assert!(has_secret_field(&items[0], c.secrets));
+    }
+
+    #[test]
+    fn a_secret_path_matches_whole_keys_and_a_star_matches_one_key() {
+        assert!(path_matches("a.b", &["a", "b"]));
+        assert!(!path_matches("a.b", &["a"]));
+        assert!(!path_matches("a", &["a", "b"]));
+        assert!(!path_matches("a.b", &["a", "bc"]));
+        assert!(path_matches("a.*.c", &["a", "x", "c"]));
+        assert!(!path_matches("a.*.c", &["a", "c"]));
+        assert!(!path_matches("a.*.c", &["a", "x", "y", "c"]));
+    }
+
+    #[test]
+    fn the_predefined_catalog_is_left_out_only_where_the_collection_says_so() {
+        let (_, apps) = crate::client::collection_named("applications").unwrap();
+        let kept = canonicalize(fixture_items("applications"), apps);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["name"], "example-custom-app");
+        let (_, services) = crate::client::collection_named("services").unwrap();
+        let listed = vec![json!({"name": "service-http", "snippet": "predefined-snippet"})];
+        assert_eq!(canonicalize(listed.clone(), services), listed);
+    }
 
     const RULEBASE: Collection = Collection {
-        name: "rules",
-        path: "",
-        query: &[],
         ordered: true,
         strip: &["position"],
         sets: &["source", "profile.members", "entries.tag"],
+        ..collection("rules", "")
     };
 
     fn scratch_dir(name: &str) -> crate::scratch::Scratch {

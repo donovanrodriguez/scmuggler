@@ -154,3 +154,18 @@ fn main_asks_only_when_stdin_stdout_and_stderr_are_terminals() {
         assert!(source.contains(wanted), "src/main.rs no longer has {wanted}");
     }
 }
+
+#[test]
+fn an_unknown_collection_name_fails_before_the_snapshot_is_opened() {
+    let out = import(&[
+        "--tenant",
+        "lab",
+        "--from",
+        "/nonexistent/scmuggler-snapshot",
+        "--collection",
+        "nosuch",
+    ]);
+    let stderr = failure(&out);
+    assert!(stderr.contains("`nosuch` is not a collection"), "{stderr}");
+    assert!(!stderr.contains("/nonexistent"), "{stderr}");
+}

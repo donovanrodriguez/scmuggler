@@ -32,7 +32,10 @@ scmuggler import --tenant lab --from ./snapshots/prod --apply  # print the plan,
 
 ## Status
 
-scmuggler is at version 0.1.0 and in early development. Every roadmap item is done. The table says how far each command has been
+scmuggler is at version 0.1.0 and in early development. It handles 90 kinds
+of folder config (see "Collections" below); rulebases other than security
+rules, settings without a name, and snippets, folders, and variables as
+config are not handled yet. The table says how far each command has been
 tested.
 
 | Command | Tested against a real tenant | Notes |
@@ -50,14 +53,26 @@ after another rule, and an AI Security topic and profile. Every plan applied
 as printed, the diffs afterwards were clean apart from defaults the server
 adds, and the tenant was restored.
 
+A second round on the same day covered 26 of the collections added since: a
+region, a schedule, an application filter and group, an external dynamic
+list, a custom URL category, HIP object and profile, a dynamic user group, a
+log forwarding profile, ten kinds of security profile, a data object, a
+decryption exclusion, a profile group that names the profiles, and a security
+rule that names the group and the other objects. They were created, each
+updated with one PUT, and deleted again, and a diff against the snapshot taken
+before showed no difference at the end. Three create requests were refused
+along the way for a reason in the request (see "Limitations"), and each time
+the import stopped there and the next run planned what was left.
+
 These parts of `import --apply` were not tried against a real tenant:
 
 - the HTTP 409 answers for folder config (an existing name, a delete of a
   referenced object)
-- an update that changes more than one field, so whether SCM replaces or
-  merges the object is not known
+- writes to the network and identity collections (interfaces, zones, IKE and
+  IPsec, server profiles, and the like), which were only read
 - writes to a post rulebase, and a rule that changes rulebase
-- a failure in the middle of a plan, which was tested against a fake API only
+- an unknown outcome in the middle of a plan (an HTTP 5xx or a lost
+  connection after a write was sent), which was tested against a fake API only
 - a profile that names DLP data profiles, and a tenant without AI Security
 
 Try a new kind of change on a test object first.
@@ -177,6 +192,9 @@ directory is `./snapshot`.
 ```
 scmuggler export --tenant prod --out ./snapshots/prod
 scmuggler export --tenant prod --out ./snapshots/prod-shared --folder Shared --folder "Mobile Users"
+scmuggler export --tenant prod --out ./snapshots/prod-objects --collection addresses --collection tags
+scmuggler export --tenant prod --out ./snapshots/prod --collection default --collection applications
+scmuggler export --tenant prod --out ./snapshots/prod --jobs 2
 ```
 
 Without `--folder`, every container and cloud folder is exported, parents
@@ -184,9 +202,28 @@ before children. With `--folder` (repeatable), only the named folders are
 exported. The name must match exactly, including letter case, and child
 folders are not included.
 
-Seven collections are exported per folder: `addresses`, `address-groups`,
-`services`, `service-groups`, `tags`, `security-rules` (the pre rulebase), and
-`security-rules-post`.
+Without `--collection`, 89 collections are exported per folder; the section
+"Collections" lists them. With `--collection` (repeatable), only the named
+ones are read. The name is the file name without `.yaml`, and the word
+`default` stands for all 89. One collection, `applications`, is read only
+when it is named, because every folder lists the whole predefined application
+catalog and answers slowly (three and a half minutes for one folder on the
+lab tenant); the second example above reads everything. An export with `--collection` that lacks one of the 89
+leaves out the tenant-level AI Security config, and it leaves out the snippet
+rules unless `security-rules` or `security-rules-post` is among the names.
+
+`--jobs N` sets how many list requests are sent at the same time while a
+folder is read, from 1 to 8. The default is 4. The requests of one folder are
+sent ahead on N connections that stay open for that folder, and the progress lines are then
+printed in the usual order. On the lab tenant a full export sends 1,348 list
+requests and takes about 66 seconds with the default, 131 seconds with two
+jobs, and more than five minutes when every request opens its own connection.
+The API's rate limit is not documented; no request was refused for its rate
+in these runs. Lower the number if you see `retrying` lines.
+
+A snapshot never holds a secret. The API returns passwords and keys in a
+hashed or encrypted form, and export writes `<secret not exported>` in their
+place. "Collections" says which fields this covers.
 
 An export of every folder also reads the tenant-level AI Security (Prisma
 AIRS) config, which belongs to no folder: the custom topics and the security
@@ -219,9 +256,15 @@ has no `action` and is not a snippet marker, because the snapshot then lacks
 that rule's content. Earlier versions printed this warning for the markers.
 
 The API refuses config requests for some folders the tenant lists. On the lab
-tenant, `Colo Connect` refuses every collection and `Service Connections`
-refuses security rules. `export` prints a warning with the server's answer,
-leaves those files out, and records them in the manifest. A folder you name
+tenant, `Colo Connect` refuses every collection but one, `Service Connections`
+refuses security rules, profile groups, and HTTP header profiles, about half
+of the collections know
+the folder `Shared` only as `Prisma Access` (export asks them with that
+name), and `qos-profiles` exists in two folders only. `export` prints a
+warning with the server's answer, leaves those files out, and records them in
+the manifest. When the snapshot in `--out` has a file for a collection that
+the API refuses now, the export stops and keeps the snapshot, because a
+passing failure looks the same. A folder you name
 with `--folder` that has nothing to export is an error. Any other failure
 stops the export and leaves the previous snapshot as it was.
 
@@ -240,6 +283,9 @@ Exporting into a directory that already holds a snapshot follows these rules:
   name the snapshot writes.
 - An export of every folder removes the directory of a folder the tenant no
   longer lists and prints a warning that names it.
+- An export with `--collection` does not narrow a snapshot either. If the
+  snapshot holds a collection you did not name, the export stops before it
+  requests any collection and names it.
 - An export with `--folder` does not narrow a snapshot. If the directory holds
   folders you did not name, the export stops before it requests any
   collection and names them. Export to another directory, or name every
@@ -275,6 +321,8 @@ tenant from the config file.
 scmuggler diff ./snapshots/prod ./snapshots/lab
 scmuggler diff ./snapshots/prod tenant:prod
 scmuggler diff tenant:prod tenant:lab --folder Shared --folder All
+scmuggler diff ./snapshots/prod tenant:prod --collection security-rules --collection profile-groups
+scmuggler diff tenant:prod tenant:lab --jobs 2
 ```
 
 ```
@@ -289,6 +337,19 @@ M Shared/addresses/web-01
    name: web-01
 D Shared/addresses/db-01
 ```
+
+With `--collection` (repeatable) only the named collections are compared, and
+a tenant side reads no other. The tenant-level AI Security config is then
+left out, unless the names cover the whole default set (`--collection
+default`). A named collection that neither side holds gets a `?` line, so a
+comparison of nothing does not read as `no differences`. Without
+`--collection`, a tenant side reads the collections that the snapshot on the
+other side holds and the tenant-level config, so a snapshot from an older
+version is compared for what it has. `--jobs` works as for `export`.
+
+`diff` cannot see a changed secret. Both sides hold `<secret not exported>`
+where a password or key is, so two objects that differ only in a secret
+compare as equal.
 
 `A` is an object only the second side has, `D` one only the first side has,
 and `M` one that differs, followed by a unified diff of its YAML. When the
@@ -370,6 +431,8 @@ scmuggler import --tenant lab --from ./snapshots/prod
 scmuggler import --tenant lab --from ./snapshots/prod --map-folder "Prod FW=Lab FW"
 scmuggler import --tenant lab --from ./snapshots/prod --apply
 scmuggler import --tenant lab --from ./snapshots/prod --apply --yes
+scmuggler import --tenant lab --from ./snapshots/prod --collection tags --collection addresses
+scmuggler import --tenant lab --from ./snapshots/prod --jobs 2
 ```
 
 ```
@@ -405,6 +468,35 @@ and the last line then counts them.
 
 `--map-folder FROM=TO` (repeatable) imports a folder of the snapshot into a
 tenant folder with another name. Without it, folders are matched by name.
+
+`--collection NAME` (repeatable) plans operations only for the named
+collections. The tenant is still read for every collection the snapshot
+holds, and for every collection whose objects can name something the plan
+may delete, because the delete check needs them. A snapshot that holds
+`tags` therefore makes the import read every collection of the tenant, also
+when the snapshot itself is small or old, because any object can carry a
+tag. `--jobs N` works as for `export`.
+
+Two kinds of object are never written. An object that holds a secret (a local
+user, a server profile with a bind password or shared secret, an IKE gateway
+with a pre-shared key, and so on) gets a `?` line for a create or an update,
+because the snapshot holds `<secret not exported>` where the secret was and
+scmuggler does not send that text as a value. Create or change such an object
+by hand. A delete of one is planned like any other. The same holds when you
+type a secret into a snapshot file: a value in a secret field is never sent,
+whatever it is, and an update is not planned either when the tenant's object
+has a secret and the snapshot's object lacks the field, because the update
+would remove it. `import` cannot see that a secret differs between the
+snapshot and the tenant. Certificates are never written at all, because a
+certificate comes with a private key that no listing returns.
+
+About half of the collections know the folder `Shared` only under the name
+`Prisma Access`, and return that name in their objects. A snapshot holds
+`Shared` for them like for every other collection, and `import` sends
+`Prisma Access` in the body of a create or update there, which the plan
+shows as `folder: Prisma Access`. This was checked on the lab tenant with a
+log forwarding profile; the other collections of that kind are taken to
+behave the same.
 
 The scope of an import comes from the snapshot. A snapshot of every folder
 makes the import read every folder of the tenant. For a snapshot exported
@@ -561,6 +653,43 @@ with an exponent, such as `1e5` or `1.5e5`, is a float for YAML 1.2 readers.
 YAML 1.1 readers such as PyYAML read it as a string unless it has both a
 decimal point and a signed exponent (`1.5e+5`). A mapping key longer than
 1024 characters is rejected by libyaml-based readers.
+
+## Collections
+
+Each collection is one file per folder, named after the collection. They are
+exported and imported in this order, so that an object comes after the
+objects it can refer to.
+
+| Area | Collections |
+|---|---|
+| Objects | `addresses`, `address-groups`, `services`, `service-groups`, `tags`, `regions`, `schedules`, `application-filters`, `application-groups`, `external-dynamic-lists`, `url-categories`, `hip-objects`, `hip-profiles`, `dynamic-user-groups`, `syslog-server-profiles`, `http-server-profiles`, `log-forwarding-profiles`, and on request `applications` |
+| Certificates and identity | `certificates` (never written), `certificate-profiles`, `ocsp-responders`, `scep-profiles`, `tls-service-profiles`, `kerberos-server-profiles`, `ldap-server-profiles`, `radius-server-profiles`, `saml-server-profiles`, `tacacs-server-profiles`, `mfa-servers`, `local-users`, `local-user-groups`, `authentication-profiles`, `authentication-sequences` |
+| Log settings | `config-match-list`, `globalprotect-match-list`, `hipmatch-match-list`, `iptag-match-list`, `system-match-list`, `userid-match-list` |
+| Network | `interface-management-profiles`, `zone-protection-profiles`, `lldp-profiles`, `link-tags`, `ethernet-interfaces`, `aggregate-interfaces`, `layer2-subinterfaces`, `layer3-subinterfaces`, `vlan-interfaces`, `loopback-interfaces`, `tunnel-interfaces`, `dhcp-interfaces`, `zones`, `ike-crypto-profiles`, `ipsec-crypto-profiles`, `ike-gateways`, `ipsec-tunnels`, `gre-tunnels`, `dns-proxies`, `qos-profiles`, `network_packet_broker_profiles`, `bgp-auth-profiles`, `bgp-address-family-profiles`, `route-community-lists`, `route-path-access-lists`, `bgp-route-maps`, `bgp-route-map-redistributions`, `bgp-filtering-profiles`, `bgp-redistribution-profiles`, `ospf-auth-profiles`, `logical-routers`, `virtual-routers`, `sdwan-path-quality-profiles`, `sdwan-saas-quality-profiles`, `sdwan-error-correction-profiles`, `sdwan-traffic-distribution-profiles` |
+| Security | `anti-spyware-profiles`, `vulnerability-protection-profiles`, `wildfire-anti-virus-profiles`, `dns-security-profiles`, `file-blocking-profiles`, `url-access-profiles`, `data-objects`, `data-filtering-profiles`, `decryption-profiles`, `dos-protection-profiles`, `http-header-profiles`, `decryption-exclusions`, `profile-groups`, `security-rules` (the pre rulebase), `security-rules-post` |
+
+These fields hold a secret and are written as `<secret not exported>`:
+
+| Collection | Fields |
+|---|---|
+| `local-users` | `password` |
+| `ldap-server-profiles` | `bind_password` |
+| `radius-server-profiles`, `tacacs-server-profiles` | `secret` of each server |
+| `mfa-servers` | the vendor keys and tokens (`duo_integration_key`, `duo_secret_key`, `okta_token`, `ping_token`, `ping_use_base64_key`, `rsa_accesskey`) |
+| `scep-profiles` | the fixed challenge and the password of a dynamic challenge |
+| `external-dynamic-lists` | `auth.password` of each list type |
+| `http-server-profiles` | the value of every header and parameter of a payload format and its `url_format`, because a header or a webhook URL can carry a token. The `payload` templates are exported as they are, so do not put a token there |
+| `authentication-profiles` | the Kerberos keytab |
+| `ethernet-interfaces`, `aggregate-interfaces`, `layer3-subinterfaces`, `vlan-interfaces` | `ddns_vendor_config`, because the API spec does not say what it holds |
+| `ike-gateways` | the pre-shared key and the post-quantum keys |
+| `ethernet-interfaces` | the PPPoE password |
+| `bgp-auth-profiles`, `ospf-auth-profiles` | `secret`, `password`, and the MD5 keys |
+| `logical-routers`, `virtual-routers` | the keys and passwords of the routing protocol auth profiles inside |
+
+The fields of local users, LDAP, RADIUS, and TACACS+ server profiles, BGP and
+OSPF auth profiles, and IKE gateways were checked against the lab tenant,
+which returns a hash or an encrypted string there. The others come from the
+API spec.
 
 ## AI Security
 
@@ -743,10 +872,35 @@ rustls. The same token is used for both API hosts.
 
 - `import --apply` ran against one lab tenant on test objects only. The
   "Status" section lists what was not tried.
-- Only the seven folder collections listed under `export` and the two AI
-  Security collections are handled. Applications, security profiles, profile
-  groups, HIP objects, external dynamic lists, and every other kind of config
-  are neither exported nor imported.
+- The 90 collections under "Collections" and the two AI Security collections
+  are handled. Not handled yet: the rulebases other than security rules (NAT,
+  decryption, authentication, application override, QoS, policy-based
+  forwarding, DoS protection, SD-WAN), settings that have no name or belong
+  to one folder (device settings, Prisma Access deployment, the mobile agent,
+  decryption settings), custom threat signatures, and snippets, folders,
+  variables, and labels as config. Of the collections that are handled, 47
+  hold nothing on the lab tenant, so their content was checked against the
+  API spec only.
+- An object that holds a secret is exported without it and is never created
+  or updated by `import`. Secret fields are found by a list per collection;
+  a secret in a field that list does not name would be exported. `diff` and
+  `import` cannot see that a secret changed, because both sides hold the
+  placeholder.
+- Of the collections that know `Shared` as `Prisma Access`, a write to that
+  folder was tried with one (log forwarding profiles).
+- A security profile rule whose action the API lists as an empty `action`
+  (the informational and low rules of the predefined `best-practice`
+  anti-spyware and vulnerability profiles) is refused when it is sent back,
+  so a copy of such a profile fails on create. A vulnerability protection
+  profile name may have at most 31 characters. `description` is not stored
+  for application filters and decryption profiles, so it shows as a
+  difference after an import.
+- Predefined applications and regions are not in a snapshot. A rule that
+  names one keeps the name, which `import` treats as a literal.
+- A snapshot from an older scmuggler version holds fewer collections. `diff`
+  against a tenant reads only those. `diff` against a newer snapshot prints
+  one `?` line for each folder and collection the older one lacks; use
+  `--collection` to compare what both have.
 - AI Security: see the limits at the end of the "AI Security" section.
 - Of a snippet, only the security rules are exported, and only when the
   snippet is attached to an exported folder or to a folder above it. A
@@ -755,23 +909,26 @@ rustls. The same token is used for both API hosts.
   moved by `import`.
 - Objects and rules that come from a snippet are exported, but never written
   by `import`, and `import` does not attach a snippet to a folder.
-- The reference check of `import` does not follow tag expressions in dynamic
-  address groups or references from config that is not exported.
+- The reference check of `import` does not follow expressions (dynamic
+  address group and dynamic user group filters, the match of a HIP profile),
+  several fields inside profiles and network objects, or references from
+  config that is not exported. The API's own refusal to delete a referenced
+  object is the backstop there.
 - The lists that are not sorted (`static` on address groups, `members` on
   service groups, `tag` on objects) keep the API's order. If two tenants hold
   the same members in a different order, `diff` reports the object as
   modified.
 - That the order of a rule listing is the order SCM evaluates and shows was
   inferred from the listings and not checked in the SCM UI.
-- A folder that the API refuses is recognized by two error answers seen on
+- A folder that the API refuses is recognized by four error answers seen on
   one tenant. A tenant that words a refusal differently makes a full export
   fail with the server's text; name the working folders with `--folder`.
 - `import` has no `--folder` flag. Its scope is the snapshot's.
 - There is no rollback and no resume after a failed apply.
 - scmuggler never pushes config in SCM.
-- Rate limits of the API were not observed. No listing on the lab tenant
-  held more than 200 items, which is one page, so paging is covered only by
-  tests against a fake API.
+- Rate limits of the API were not observed, also not with four requests at a
+  time. Apart from the predefined regions, no listing on the lab tenant held
+  more than 200 items, which is one page.
 
 ## Development
 

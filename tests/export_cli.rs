@@ -102,3 +102,75 @@ fn folders_needs_a_known_tenant_and_its_secret() {
     assert!(out.stdout.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_unknown_collection_name_fails_the_export_before_a_connection() {
+    let dir = scratch("unknown-collection");
+    let out_dir = dir.join("snap");
+    let out = run(
+        &dir,
+        &[
+            "export",
+            "--tenant",
+            "lab",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--collection",
+            "tags",
+            "--collection",
+            "nosuch",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("`nosuch` is not a collection"), "{err}");
+    assert!(
+        err.contains("`default` stands for these: addresses, "),
+        "{err}"
+    );
+    assert!(err.contains("Read only when named: applications"), "{err}");
+    assert!(!err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+    assert!(!out_dir.exists());
+}
+
+#[test]
+fn help_describes_the_collection_flag() {
+    for command in ["export", "diff", "import"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+            .args([command, "--help"])
+            .output()
+            .unwrap();
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert!(help.contains("--collection <NAME>"), "{command}: {help}");
+    }
+}
+
+/// `--jobs` takes 1 to 8 on every command that has it.
+#[test]
+fn jobs_outside_one_to_eight_is_a_usage_error() {
+    let dir = scratch("jobs");
+    let snap = dir.join("snap");
+    let snap = snap.to_str().unwrap();
+    let commands: [&[&str]; 3] = [
+        &["export", "--tenant", "lab", "--out", snap],
+        &["diff", snap, snap],
+        &["import", "--tenant", "lab", "--from", snap],
+    ];
+    for command in commands {
+        for bad in ["0", "9", "64", "x"] {
+            let mut args = command.to_vec();
+            args.extend(["--jobs", bad]);
+            let out = run(&dir, &args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}");
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(err.contains("--jobs"), "{args:?}: {err}");
+        }
+        for good in ["1", "8"] {
+            let mut args = command.to_vec();
+            args.extend(["--jobs", good]);
+            let out = run(&dir, &args);
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(!err.contains("--jobs"), "{args:?}: {err}");
+        }
+    }
+}

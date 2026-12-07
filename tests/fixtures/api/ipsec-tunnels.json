@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"auto_key": {"ike_gateway": [{"name": "example-ike-gateways"}], "ipsec_crypto_profile": "example-ipsec-crypto-profiles"}, "folder": "Shared", "id": "00000000-0000-4000-8000-000000001054", "name": "example-ipsec-tunnels", "tunnel_interface": "tunnel"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

@@ -25,7 +25,8 @@
 //!   nothing makes the whole plan fail.
 
 use crate::client::{
-    self, ClientError, Collection, MoveTo, Rulebase, ScmClient, WriteOutcome, EXPORT_PATHS,
+    self, ClientError, Collection, MoveTo, Reference, Rulebase, ScmClient, WriteOutcome, Writes,
+    EXPORT_PATHS,
 };
 use crate::diff::{self, Item, Snapshot, Which};
 use crate::error::{bail, Context, Result};
@@ -48,72 +49,68 @@ const CONTEXT_LINES: usize = 2;
 /// "Strip keys" in CLAUDE.md). They are left out of a write body.
 const NOT_WRITTEN: &[&str] = &["override_loc", "override_type"];
 
+/// The folder name a write carries: the one in the planned body, which is
+/// the folder's listed name for a collection that knows it by that name,
+/// and otherwise the target folder.
+fn sent_folder<'a>(at: &'a Target, body: &'a Value) -> &'a str {
+    body.get("folder")
+        .and_then(Value::as_str)
+        .unwrap_or(&at.folder)
+}
+
+/// A folder with more unavailable collections than this gets one note for
+/// all of them when the plan deletes something.
+const MANY_UNAVAILABLE: usize = 3;
+
 /// Referrers named in one refusal before the rest are counted.
 const REFERRERS_SHOWN: usize = 5;
 
-const ADDRESS_KINDS: &[&str] = &["addresses", "address-groups"];
-const SERVICE_KINDS: &[&str] = &["services", "service-groups"];
 const RULE_KINDS: &[&str] = &["security-rules", "security-rules-post"];
 
-/// An array of strings whose members can name objects of other collections.
-struct Reference {
-    field: &'static str,
-    /// Collections whose objects carry the field; empty for all.
-    from: &'static [&'static str],
-    /// Collections a member can name.
-    to: &'static [&'static str],
-}
+/// `tag` names tags in every collection that has such an array of strings.
+static TAG: Reference = Reference {
+    field: "tag",
+    to: &["tags"],
+};
 
-/// The references between exported collections. A member can also be a
-/// literal (`any`, an IP address, a region), which names no object and so
-/// never matches one.
-const REFERENCES: &[Reference] = &[
-    Reference {
-        field: "static",
-        from: &["address-groups"],
-        to: ADDRESS_KINDS,
-    },
-    Reference {
-        field: "members",
-        from: &["service-groups"],
-        to: SERVICE_KINDS,
-    },
-    Reference {
-        field: "source",
-        from: RULE_KINDS,
-        to: ADDRESS_KINDS,
-    },
-    Reference {
-        field: "destination",
-        from: RULE_KINDS,
-        to: ADDRESS_KINDS,
-    },
-    Reference {
-        field: "service",
-        from: RULE_KINDS,
-        to: SERVICE_KINDS,
-    },
-    Reference {
-        field: "tag",
-        from: &[],
-        to: &["tags"],
-    },
-];
-
-/// The names `value`, an object of `collection`, refers to, each with the
-/// field that holds it.
-fn references<'v>(collection: &str, value: &'v Value) -> Vec<(&'static Reference, &'v str)> {
-    let mut found = Vec::new();
-    for reference in REFERENCES {
-        if !reference.from.is_empty() && !reference.from.contains(&collection) {
-            continue;
-        }
-        let members = value.get(reference.field).and_then(Value::as_array);
-        for member in members.into_iter().flatten() {
-            if let Some(name) = member.as_str() {
-                found.push((reference, name));
+/// The strings at `path` in `value`: the keys from the object down, joined
+/// with `.`, where an array on the way adds no part. The value there is a
+/// string or an array of strings; anything else gives nothing.
+fn strings_at<'v>(value: &'v Value, path: &str, found: &mut Vec<&'v str>) {
+    let (key, rest) = match path.split_once('.') {
+        Some((key, rest)) => (key, Some(rest)),
+        None => (path, None),
+    };
+    match value {
+        Value::Array(members) => {
+            for member in members {
+                strings_at(member, path, found);
             }
         }
+        Value::Object(_) => match (value.get(key), rest) {
+            (Some(Value::String(s)), None) => found.push(s),
+            (Some(Value::Array(members)), None) => {
+                found.extend(members.iter().filter_map(Value::as_str));
+            }
+            (Some(child), Some(rest)) => strings_at(child, rest, found),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// The names `value`, an object of `collection`, refers to, each with the
+/// reference that holds it: the collection's own `refs` and `tag`.
+fn references<'v>(collection: &str, value: &'v Value) -> Vec<(&'static Reference, &'v str)> {
+    let own: &'static [Reference] = match client::collection_named(collection) {
+        Some((_, c)) => c.refs,
+        None => &[],
+    };
+    let mut found = Vec::new();
+    for reference in own.iter().chain([&TAG]) {
+        let mut names = Vec::new();
+        strings_at(value, reference.field, &mut names);
+        found.extend(names.into_iter().map(|name| (reference, name)));
     }
     found
 }
@@ -229,11 +226,7 @@ fn is_stub(c: &Collection, value: &Value) -> bool {
 }
 
 fn collection_named(name: &str) -> (usize, &'static Collection) {
-    EXPORT_PATHS
-        .iter()
-        .enumerate()
-        .find(|(_, c)| c.name == name)
-        .expect("a diff names only collections in EXPORT_PATHS")
+    client::collection_named(name).expect("a diff names only collections of the registry")
 }
 
 type Place = (String, &'static str);
@@ -481,8 +474,32 @@ fn index_of<'p>(
 /// which tenant folder is below which. Fails when a delete would leave a
 /// dangling reference, or when an object to update, delete, or move has no
 /// usable id; the error lists every such case.
+#[cfg(test)]
 pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Result<Plan> {
-    let report = diff::compare(live, snap, &[])?;
+    plan_in(live, snap, ids, tree, None)
+}
+
+/// As `plan`, with operations only for `collections` when it is given
+/// (`--collection`). The reference checks still read every collection the
+/// tenant side holds.
+pub fn plan_in(
+    live: &Snapshot,
+    snap: &Snapshot,
+    ids: &IdMap,
+    tree: &Tree,
+    collections: Option<&[&'static Collection]>,
+) -> Result<Plan> {
+    // The tenant side can hold more collections than the snapshot, read
+    // for the reference check; only what the snapshot holds is compared.
+    let held = snap.collections();
+    let in_scope: Vec<&'static Collection> = match collections {
+        Some(named) => named.to_vec(),
+        None => client::all_collections()
+            .filter(|c| held.contains(&c.name))
+            .collect(),
+    };
+    let whole = collections.is_none_or(client::covers_default);
+    let report = diff::compare_scoped(live, snap, &[], &in_scope, whole)?;
     let shown = |side: &Which| match side {
         Which::A => live.shown(),
         Which::B => snap.shown(),
@@ -507,6 +524,9 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
     let mut snippet_changes: BTreeMap<&str, usize> = BTreeMap::new();
     for item in &report.items {
         match item {
+            Item::NotHeld { collection } => {
+                notes.push(format!("{collection}: {}", diff::NOT_HELD));
+            }
             Item::NotCompared {
                 folder,
                 collection,
@@ -689,6 +709,13 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                  is not {verb}"
             )
         };
+        if let Writes::Never(why) = c.writes {
+            note_once(format!(
+                "{label}: scmuggler never writes {} ({why}); not planned",
+                c.name
+            ));
+            continue;
+        }
         // A marker stands for the rules of a snippet attached to the folder.
         let marker = c.ordered
             && match item {
@@ -713,8 +740,32 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             ));
             continue;
         }
+        // Some collections know a folder only by the name the folders
+        // listing gives it (`Prisma Access` for `Shared`): a create with the
+        // config name is refused and one with the listed name is accepted
+        // (seen live). The body of a write there carries the listed name,
+        // and the plan prints it that way.
+        let sent_folder = match c.listed_folder_name {
+            true => live
+                .manifest()
+                .folder(&place.folder)
+                .and_then(|f| f.listed_as.clone()),
+            false => None,
+        };
+        let as_sent = |mut body: Value| {
+            if let (Some(listed), Some(fields)) = (&sent_folder, body.as_object_mut()) {
+                fields.insert("folder".to_string(), Value::from(listed.as_str()));
+            }
+            body
+        };
         let unwritable = |body: &Value| {
-            client::write_refusal(&at.folder, body).map(|why| {
+            if snapshot::has_secret_field(body, c.secrets) {
+                return Some(format!(
+                    "{label}: it holds a secret, which a snapshot never contains, so a write \
+                     would be incomplete; not planned (create or change it by hand)"
+                ));
+            }
+            client::write_refusal(c, &at.folder, body).map(|why| {
                 format!("{label}: a write request cannot carry this object ({why}); not planned")
             })
         };
@@ -777,6 +828,7 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                     note_once(note);
                     continue;
                 }
+                let body = as_sent(body);
                 (Op::Create { at, body }, value)
             }
             Item::Modified { before, after, .. } => {
@@ -807,14 +859,23 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
                     note_once(note);
                     continue;
                 }
+                // An update is a PUT of the whole object, so a body without
+                // the secret would remove the one the tenant holds.
+                if snapshot::has_secret_field(&old, c.secrets) {
+                    note_once(format!(
+                        "{label}: the tenant's object holds a secret and the snapshot's does \
+                         not, so an update would remove it; not planned (change it by hand)"
+                    ));
+                    continue;
+                }
                 let Some(id) = id(&mut problems, "update") else {
                     continue;
                 };
                 let op = Op::Update {
                     at,
                     id,
-                    before: old,
-                    body: new,
+                    before: as_sent(old),
+                    body: as_sent(new),
                 };
                 (op, after)
             }
@@ -883,6 +944,17 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
             ));
         }
         for folder in &live.manifest().folders {
+            if folder.unavailable.len() > MANY_UNAVAILABLE {
+                notes.push(format!(
+                    "{}: {} did not list {} collections for this folder ({}, and others), \
+                     {unchecked}",
+                    printable(&folder.name),
+                    live.shown(),
+                    folder.unavailable.len(),
+                    printable(&folder.unavailable[0]),
+                ));
+                continue;
+            }
             for collection in &folder.unavailable {
                 notes.push(format!(
                     "{}/{}: {} did not list it, {unchecked}",
@@ -906,7 +978,7 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
     // place the tenant did not list is in neither map.
     let mut before: BTreeMap<Place, Listing> = BTreeMap::new();
     for folder in &live.manifest().folders {
-        for c in EXPORT_PATHS {
+        for c in client::all_collections() {
             let Some(items) = live.listing(&folder.name, c.name)? else {
                 continue;
             };
@@ -1027,7 +1099,10 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
         for (reference, name) in references(at.collection, &p.value) {
             let mut in_snapshot = false;
             let mut tenant_read = true;
-            for t in reference.to {
+            // A collection neither side holds (one that is read on request
+            // only) says nothing about the name.
+            let held = |t: &&&str| live.manifest().may_hold(t) || snap.manifest().may_hold(t);
+            for t in reference.to.iter().filter(held) {
                 let place = (at.folder.as_str(), *t);
                 if let std::collections::btree_map::Entry::Vacant(e) = snapshot_names.entry(place) {
                     e.insert(snap.listing(&at.folder, t)?.map(|items| {
@@ -2136,7 +2211,7 @@ fn send(
     };
     match op {
         Op::Create { at, body } => {
-            let stored = client.create(c, &at.folder, body)?;
+            let stored = client.create(c, sent_folder(at, body), body)?;
             if let Some(id) = stored.get("id").and_then(Value::as_str) {
                 created.insert(
                     (at.collection, at.folder.clone(), at.name.clone()),
@@ -2145,7 +2220,9 @@ fn send(
             }
             Ok(())
         }
-        Op::Update { at, id, body, .. } => client.update(c, id, &at.folder, body).map(|_| ()),
+        Op::Update { at, id, body, .. } => client
+            .update(c, id, sent_folder(at, body), body)
+            .map(|_| ()),
         Op::Move { at, id, to } => {
             let id = match id {
                 Some(id) => id.clone(),
@@ -2321,16 +2398,63 @@ fn confirmed(plan: &Plan, input: &mut dyn BufRead, notices: &mut dyn Write) -> R
     ))
 }
 
+/// The collections an import reads from the tenant: the ones the snapshot
+/// holds (`held`), and every collection whose objects can name an object of
+/// a collection the plan may delete from. Those are the held ones, or the
+/// ones `--collection` names among them. A snapshot with fewer collections
+/// than the tenant (an older one, or one made with `--collection`) would
+/// otherwise let a delete pass while an object that was never read still
+/// names the deleted one.
+fn collections_to_read(
+    held: &[&str],
+    named: Option<&[&'static Collection]>,
+) -> Vec<&'static Collection> {
+    let is_held = |c: &&'static Collection| held.contains(&c.name);
+    let may_delete: Vec<&'static Collection> = match named {
+        Some(named) => named.iter().copied().filter(is_held).collect(),
+        None => client::all_collections().filter(is_held).collect(),
+    };
+    let referrers = client::referrers_of(&may_delete);
+    client::all_collections()
+        .filter(|c| is_held(c) || referrers.iter().any(|r| r.name == c.name))
+        .collect()
+}
+
+/// What narrows or renames the scope of an import: the `--map-folder`
+/// values and the `--collection` names.
+pub struct Limits<'a> {
+    pub map_folders: &'a [String],
+    pub collections: &'a [String],
+}
+
+/// As `run_for` without `--collection`.
+#[cfg(test)]
+pub fn run(
+    tenant_name: &str,
+    from: &str,
+    map_folders: &[String],
+    mode: Mode,
+    connect: &mut diff::Connect,
+    out: &mut dyn Write,
+    notices: &mut dyn Write,
+) -> Result<()> {
+    let limits = Limits {
+        map_folders,
+        collections: &[],
+    };
+    run_for(tenant_name, from, &limits, mode, connect, out, notices)
+}
+
 /// Prints the plan for importing the snapshot in `from` into the tenant
 /// `tenant_name`, and with `Mode::Apply` confirms and sends it. The snapshot
 /// is opened before `connect` runs, so a bad path costs no token request,
 /// and an `--apply` that cannot be confirmed fails before that. Until the
 /// plan is printed and confirmed only list requests are sent. Warnings of
 /// the comparison go to `notices`.
-pub fn run(
+pub fn run_for(
     tenant_name: &str,
     from: &str,
-    map_folders: &[String],
+    limits: &Limits,
     mode: Mode,
     connect: &mut diff::Connect,
     out: &mut dyn Write,
@@ -2342,20 +2466,31 @@ pub fn run(
              stderr on a terminal to be asked. Nothing was sent to the tenant"
         );
     }
-    let renames = parse_renames(map_folders)?;
+    let renames = parse_renames(limits.map_folders)?;
+    let named = match limits.collections {
+        [] => None,
+        names => Some(client::select_collections(names).map_err(crate::error::Error::msg)?),
+    };
     let snap = Snapshot::open(Path::new(from))?.renamed(&renames)?;
+    // The tenant is read for every collection the snapshot holds, also
+    // with `--collection`, because an object of another collection can
+    // refer to one the plan deletes.
+    let reading = export::Wanted {
+        collections: collections_to_read(&snap.collections(), named.as_deref()),
+        tenant_level: named.as_deref().is_none_or(client::covers_default),
+    };
     let (mut client, tsg_id) = connect(tenant_name)?;
     let wanted = snap
         .limited_to()
         .map(|(_, folders)| folders)
         .unwrap_or_default();
-    let mut pulled = export::pull(&mut client, &tsg_id, &wanted, Purpose::Import)
+    let mut pulled = export::pull(&mut client, &tsg_id, &wanted, &reading, Purpose::Import)
         .with_context(|| format!("read tenant {}", printable(tenant_name)))?;
     let ids = std::mem::take(&mut pulled.ids);
     let tree = std::mem::take(&mut pulled.tree);
     let live = Snapshot::pulled(&format!("tenant:{tenant_name}"), pulled);
     let snap = snap.renamed(&listed_names(&renames, live.manifest()))?;
-    let plan = plan(&live, &snap, &ids, &tree)?;
+    let plan = plan_in(&live, &snap, &ids, &tree, named.as_deref())?;
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
     }
@@ -5568,7 +5703,7 @@ mod tests {
                 .split('&')
                 .find_map(|pair| pair.strip_prefix("folder="))
                 .expect("a folder parameter")
-                .to_string();
+                .replace("Prisma%20Access", "Shared");
             if read.last() != Some(&folder) {
                 read.push(folder);
             }
@@ -8463,6 +8598,904 @@ mod tests {
         assert!(out.contains("applied all 1 operation(s)"), "{out}");
     }
 
+    fn named(n: u32, name: &str, folder: &str) -> Value {
+        json!({"id": (id(n)), "name": name, "folder": folder})
+    }
+
+    fn with(mut base: Value, extra: Value) -> Value {
+        let (Value::Object(fields), Value::Object(more)) = (&mut base, extra) else {
+            panic!("both values must be objects");
+        };
+        fields.extend(more);
+        base
+    }
+
+    fn op_lines(plan: &Plan) -> Vec<String> {
+        render(plan)
+            .lines()
+            .filter(|l| {
+                ["create ", "update ", "delete ", "move "]
+                    .iter()
+                    .any(|verb| l.starts_with(verb))
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The chain a security rule depends on, created in one plan: every
+    /// object is written after the objects it names, also where the
+    /// registry order alone would not say so.
+    #[test]
+    fn a_rule_is_created_after_the_profile_group_and_the_objects_it_names() {
+        let f = "Shared";
+        let rule = with(
+            rule(9, "r", f),
+            json!({"application": ["grp"], "category": ["cat"], "schedule": "night",
+                   "log_setting": "lfp", "source": ["edl"], "destination": ["region"],
+                   "source_hip": ["hip"], "profile_setting": {"group": ["pg"]}}),
+        );
+        let files: Files = vec![
+            (f, "security-rules", vec![rule]),
+            (
+                f,
+                "profile-groups",
+                vec![with(
+                    named(1, "pg", f),
+                    json!({"spyware": ["as"], "url_filtering": ["url"]}),
+                )],
+            ),
+            (f, "anti-spyware-profiles", vec![named(2, "as", f)]),
+            (
+                f,
+                "url-access-profiles",
+                vec![with(named(3, "url", f), json!({"block": ["cat"]}))],
+            ),
+            (f, "url-categories", vec![named(4, "cat", f)]),
+            (
+                f,
+                "application-groups",
+                vec![with(named(5, "grp", f), json!({"members": ["flt"]}))],
+            ),
+            (f, "application-filters", vec![named(6, "flt", f)]),
+            (f, "schedules", vec![named(7, "night", f)]),
+            (
+                f,
+                "log-forwarding-profiles",
+                vec![with(
+                    named(8, "lfp", f),
+                    json!({"match_list": [{"name": "m", "send_syslog": ["sys"]}]}),
+                )],
+            ),
+            (f, "syslog-server-profiles", vec![named(10, "sys", f)]),
+            (f, "external-dynamic-lists", vec![named(11, "edl", f)]),
+            (f, "regions", vec![named(12, "region", f)]),
+            (f, "hip-profiles", vec![named(13, "hip", f)]),
+        ];
+        let plan = planned(&live(&[f], Vec::new()), &snap(&[f], files));
+        let lines = op_lines(&plan);
+        assert_eq!(lines.len(), 14, "{lines:?}");
+        let at = |what: &str| {
+            let line = format!("create Shared/{what}");
+            lines
+                .iter()
+                .position(|l| *l == line)
+                .unwrap_or_else(|| panic!("{line}: {lines:?}"))
+        };
+        let rule_at = at("security-rules/r");
+        for before_rule in [
+            "profile-groups/pg",
+            "application-groups/grp",
+            "url-categories/cat",
+            "schedules/night",
+            "log-forwarding-profiles/lfp",
+            "external-dynamic-lists/edl",
+            "regions/region",
+            "hip-profiles/hip",
+        ] {
+            assert!(at(before_rule) < rule_at, "{before_rule}: {lines:?}");
+        }
+        assert!(at("anti-spyware-profiles/as") < at("profile-groups/pg"));
+        assert!(at("url-access-profiles/url") < at("profile-groups/pg"));
+        assert!(at("url-categories/cat") < at("url-access-profiles/url"));
+        assert!(at("application-filters/flt") < at("application-groups/grp"));
+        assert!(at("syslog-server-profiles/sys") < at("log-forwarding-profiles/lfp"));
+        assert!(lines.last().unwrap().starts_with("move "), "{lines:?}");
+    }
+
+    /// A reference can sit in a nested array (`profile_setting.group`) or
+    /// be one string (`schedule`); a delete of the named object is refused
+    /// while the referrer stays.
+    #[test]
+    fn a_delete_of_an_object_named_through_a_nested_or_a_string_field_is_refused() {
+        let f = "Shared";
+        let rule = with(
+            rule(9, "r", f),
+            json!({"schedule": "night", "profile_setting": {"group": ["pg"]}}),
+        );
+        let tenant: Files = vec![
+            (f, "security-rules", vec![rule.clone()]),
+            (f, "profile-groups", vec![named(1, "pg", f)]),
+            (f, "schedules", vec![named(2, "night", f)]),
+        ];
+        let wanted: Files = vec![(f, "security-rules", vec![rule])];
+        let text = refused(&live(&[f], tenant), &snap(&[f], wanted));
+        assert!(
+            text.contains(
+                "cannot delete Shared/profile-groups/pg: still referenced by \
+                 Shared/security-rules/r (profile_setting.group)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "cannot delete Shared/schedules/night: still referenced by Shared/security-rules/r \
+                 (schedule)"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_profile_group_keeps_the_profile_it_names_from_being_deleted() {
+        let f = "Shared";
+        let group = with(named(1, "pg", f), json!({"vulnerability": ["vp"]}));
+        let tenant: Files = vec![
+            (f, "profile-groups", vec![group.clone()]),
+            (
+                f,
+                "vulnerability-protection-profiles",
+                vec![named(2, "vp", f)],
+            ),
+        ];
+        let text = refused(
+            &live(&[f], tenant),
+            &snap(&[f], vec![(f, "profile-groups", vec![group])]),
+        );
+        assert!(
+            text.contains(
+                "cannot delete Shared/vulnerability-protection-profiles/vp: still referenced by \
+                 Shared/profile-groups/pg (vulnerability)"
+            ),
+            "{text}"
+        );
+    }
+
+    /// The deletes of a whole chain run in the reverse order: the referrer
+    /// goes before what it names.
+    #[test]
+    fn a_referrer_is_deleted_before_the_objects_it_names_in_the_new_collections() {
+        let f = "Shared";
+        let tenant: Files = vec![
+            (
+                f,
+                "profile-groups",
+                vec![with(named(1, "pg", f), json!({"file_blocking": ["fb"]}))],
+            ),
+            (f, "file-blocking-profiles", vec![named(2, "fb", f)]),
+            (
+                f,
+                "authentication-profiles",
+                vec![with(
+                    named(3, "ap", f),
+                    json!({"method": {"ldap": {"server_profile": "ldap"}}}),
+                )],
+            ),
+            (f, "ldap-server-profiles", vec![named(4, "ldap", f)]),
+        ];
+        let plan = planned(&live(&[f], tenant), &snap(&[f], Vec::new()));
+        assert_eq!(
+            op_lines(&plan),
+            [
+                "delete Shared/profile-groups/pg",
+                "delete Shared/file-blocking-profiles/fb",
+                "delete Shared/authentication-profiles/ap",
+                "delete Shared/ldap-server-profiles/ldap",
+            ]
+        );
+    }
+
+    /// A snapshot holds a placeholder where the tenant holds a secret, so a
+    /// create or update of such an object would send the placeholder. Each
+    /// collection that declares secrets is covered through its fixture.
+    #[test]
+    fn an_object_with_a_secret_is_never_created_or_updated_in_any_secret_bearing_collection() {
+        let f = "Shared";
+        for c in client::all_collections().filter(|c| !c.secrets.is_empty()) {
+            let path = format!(
+                "{}/tests/fixtures/api/{}.json",
+                env!("CARGO_MANIFEST_DIR"),
+                c.name
+            );
+            let page = json::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let item = page["data"][0].clone();
+            let name = item["name"].as_str().unwrap().to_string();
+            let changed = with(item.clone(), json!({"description": "changed"}));
+
+            let create = planned(
+                &live(&[f], Vec::new()),
+                &snap(&[f], vec![(f, c.name, vec![item.clone()])]),
+            );
+            let update = planned(
+                &live(&[f], vec![(f, c.name, vec![item.clone()])]),
+                &snap(&[f], vec![(f, c.name, vec![changed])]),
+            );
+            for (plan, what) in [(&create, "create"), (&update, "update")] {
+                assert!(plan.ops.is_empty(), "{} {what}: {:?}", c.name, plan.ops);
+                let text = render(plan);
+                assert!(
+                    text.contains(&format!(
+                        "? Shared/{}/{name}: it holds a secret, which a snapshot never \
+                         contains, so a write would be incomplete; not planned",
+                        c.name
+                    )),
+                    "{} {what}: {text}",
+                    c.name
+                );
+                assert!(!text.contains("example-secret-value"), "{} {what}", c.name);
+                assert!(
+                    !text.contains("the tenant matches the snapshot"),
+                    "{} {what}",
+                    c.name
+                );
+            }
+
+            // The same object on both sides is no difference, and a delete
+            // sends no body, so it is planned.
+            let same = planned(
+                &live(&[f], vec![(f, c.name, vec![item.clone()])]),
+                &snap(&[f], vec![(f, c.name, vec![item.clone()])]),
+            );
+            assert!(same.ops.is_empty() && same.notes.is_empty(), "{}", c.name);
+            let delete = planned(
+                &live(&[f], vec![(f, c.name, vec![item])]),
+                &snap(&[f], Vec::new()),
+            );
+            assert_eq!(
+                op_lines(&delete),
+                [format!("delete Shared/{}/{name}", c.name)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_placeholder_is_never_in_a_write_body_of_a_plan() {
+        let f = "Shared";
+        let user = json!({"name": "u", "folder": f, "password": (snapshot::SECRET_PLACEHOLDER)});
+        let files: Files = vec![
+            (f, "local-users", vec![user]),
+            (f, "tags", vec![tag(1, "t", f)]),
+        ];
+        let plan = planned(&live(&[f], Vec::new()), &snap(&[f], files));
+        assert_eq!(op_lines(&plan), ["create Shared/tags/t"]);
+        for op in &plan.ops {
+            if let Op::Create { body, .. } | Op::Update { body, .. } = op {
+                assert!(!json::to_string(body).contains(snapshot::SECRET_PLACEHOLDER));
+            }
+        }
+    }
+
+    #[test]
+    fn a_certificate_is_never_written() {
+        let f = "Shared";
+        let cert = |n: u32, name: &str| with(named(n, name, f), json!({"common_name": name}));
+        let tenant: Files = vec![(f, "certificates", vec![cert(1, "old"), cert(2, "same")])];
+        let wanted: Files = vec![(
+            f,
+            "certificates",
+            vec![
+                cert(3, "new"),
+                with(cert(2, "same"), json!({"common_name": "other"})),
+            ],
+        )];
+        let plan = planned(&live(&[f], tenant), &snap(&[f], wanted));
+        assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+        let text = render(&plan);
+        for name in ["old", "same", "new"] {
+            assert!(
+                text.contains(&format!(
+                    "? Shared/certificates/{name}: scmuggler never writes certificates (a \
+                     certificate is generated or imported with its private key, which no \
+                     listing returns); not planned"
+                )),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_limited_to_collections_holds_operations_only_for_those() {
+        let f = "Shared";
+        let files: Files = vec![
+            (f, "tags", vec![tag(1, "t", f)]),
+            (f, "schedules", vec![named(2, "s", f)]),
+        ];
+        let tenant = live(&[f], Vec::new());
+        let wanted = snap(&[f], files);
+        let only = client::select_collections(&["schedules".to_string()]).unwrap();
+        let plan = plan_in(
+            &tenant.0,
+            &wanted,
+            &tenant.1,
+            &chain(&tenant.0),
+            Some(&only),
+        )
+        .unwrap();
+        assert_eq!(op_lines(&plan), ["create Shared/schedules/s"]);
+    }
+
+    /// The reference check reads every collection, also with `--collection`.
+    #[test]
+    fn a_plan_limited_to_collections_still_refuses_a_delete_another_collection_names() {
+        let f = "Shared";
+        let group = with(named(1, "pg", f), json!({"spyware": ["as"]}));
+        let tenant = live(
+            &[f],
+            vec![
+                (f, "profile-groups", vec![group.clone()]),
+                (f, "anti-spyware-profiles", vec![named(2, "as", f)]),
+            ],
+        );
+        let wanted = snap(&[f], vec![(f, "profile-groups", vec![group])]);
+        let only = client::select_collections(&["anti-spyware-profiles".to_string()]).unwrap();
+        let err = plan_in(
+            &tenant.0,
+            &wanted,
+            &tenant.1,
+            &chain(&tenant.0),
+            Some(&only),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("still referenced by Shared/profile-groups/pg (spyware)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn references_are_read_from_strings_arrays_and_nested_arrays() {
+        let v = json!({
+            "one": "a",
+            "many": ["b", 7, "c"],
+            "deep": {"list": [{"name": "d"}, {"name": "e", "other": "x"}], "none": null},
+            "number": 3
+        });
+        let at = |path: &str| {
+            let mut found = Vec::new();
+            strings_at(&v, path, &mut found);
+            found
+        };
+        assert_eq!(at("one"), ["a"]);
+        assert_eq!(at("many"), ["b", "c"]);
+        assert_eq!(at("deep.list.name"), ["d", "e"]);
+        assert!(at("deep.none").is_empty());
+        assert!(at("number").is_empty());
+        assert!(at("missing.path").is_empty());
+        assert!(at("one.more").is_empty());
+    }
+
+    mod review_of_item_17 {
+        use super::*;
+
+        /// A fake tenant with the folder `Shared` (listed as `listed`) that
+        /// answers the collections `read`, in registry order.
+        fn tenant_as(listed: &str, read: &[&str], items: &Files) -> (ScmClient, FakeTransport) {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            let folders = json!({"data": [{"name": listed, "parent": "", "type": "container"}],
+                                 "limit": 200, "offset": 0, "total": 1});
+            t.respond(200, &folders.to_string());
+            for c in client::all_collections().filter(|c| read.contains(&c.name)) {
+                let data = items
+                    .iter()
+                    .find(|(_, n, _)| *n == c.name)
+                    .map(|(_, _, items)| items.clone())
+                    .unwrap_or_default();
+                let total = data.len();
+                t.respond(200, &json!({"data": data, "total": total}).to_string());
+            }
+            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            (client, t)
+        }
+
+        fn tenant(read: &[&str], items: &Files) -> (ScmClient, FakeTransport) {
+            tenant_as("Shared", read, items)
+        }
+
+        fn every() -> Vec<&'static str> {
+            EXPORT_PATHS.iter().map(|c| c.name).collect()
+        }
+
+        /// A snapshot directory that holds the collections `names`.
+        fn snapshot_of(base: &Scratch, names: &[&str], items: &Files) -> std::path::PathBuf {
+            let dir = base.join("snap");
+            let (mut exporter, _) = tenant(names, items);
+            export::export_of(&mut exporter, "tsg-src", &dir, &[], names).unwrap();
+            dir
+        }
+
+        fn run_named(
+            from: &Path,
+            collections: &[&str],
+            mode: Mode,
+            client: ScmClient,
+        ) -> (Result<()>, String) {
+            let mut client = Some(client);
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                Ok((
+                    client.take().expect("one connection"),
+                    "tsg-lab".to_string(),
+                ))
+            };
+            let collections: Vec<String> = collections.iter().map(|c| c.to_string()).collect();
+            let limits = Limits {
+                map_folders: &[],
+                collections: &collections,
+            };
+            let (mut out, mut notices) = (Vec::new(), Vec::new());
+            let result = run_for(
+                "lab",
+                from.to_str().unwrap(),
+                &limits,
+                mode,
+                &mut connect,
+                &mut out,
+                &mut notices,
+            );
+            (result, String::from_utf8(out).unwrap())
+        }
+
+        /// The collection each list request asked for, in request order.
+        fn listed(t: &FakeTransport) -> Vec<String> {
+            t.requests()
+                .iter()
+                .filter(|r| r.method == Method::Get && r.url.contains("?folder="))
+                .map(|r| {
+                    let path = r.url.split('?').next().unwrap();
+                    let name = path.rsplit('/').next().unwrap().to_string();
+                    match r.url.contains("position=post") {
+                        true => format!("{name}-post"),
+                        false => name,
+                    }
+                })
+                .collect()
+        }
+
+        fn writes(t: &FakeTransport) -> Vec<(Method, String)> {
+            t.requests()[1..]
+                .iter()
+                .filter(|r| r.method != Method::Get)
+                .map(|r| (r.method, r.url.clone()))
+                .collect()
+        }
+
+        /// `--collection` on an apply: only the named collection is in the
+        /// plan and only it is written.
+        #[test]
+        fn an_apply_limited_to_a_collection_writes_only_that_collection() {
+            let base = Scratch::new("import-collection-apply");
+            let items: Files = vec![
+                ("Shared", "tags", vec![tag(1, "t", "Shared")]),
+                ("Shared", "schedules", vec![named(2, "s", "Shared")]),
+            ];
+            let dir = snapshot_of(&base, &["tags", "schedules"], &items);
+            let (importer, t) = tenant(
+                &["tags", "schedules", "security-rules", "security-rules-post"],
+                &Vec::new(),
+            );
+            t.respond(201, &named(9, "s", "Shared").to_string());
+            let (result, out) =
+                run_named(&dir, &["schedules"], Mode::Apply(Consent::Yes), importer);
+            result.unwrap();
+            assert!(out.contains("create Shared/schedules/s\n"), "{out}");
+            assert!(!out.contains("tags/t"), "{out}");
+            assert!(
+                out.contains("plan: 1 to create, 0 to update, 0 to move, 0 to delete\n"),
+                "{out}"
+            );
+            let sent = writes(&t);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0].0, Method::Post);
+            assert!(
+                sent[0].1.ends_with("/config/objects/v1/schedules"),
+                "{sent:?}"
+            );
+            // The tenant is read for what the snapshot holds and for the
+            // collections that can name a schedule: the two rulebases.
+            assert_eq!(
+                listed(&t),
+                ["tags", "schedules", "security-rules", "security-rules-post"]
+            );
+        }
+
+        /// The read set is the snapshot's collections plus the possible
+        /// referrers of what may be deleted. It is not narrowed to the
+        /// named collection and not widened to everything.
+        #[test]
+        fn a_named_collection_is_still_checked_against_the_referrers_the_snapshot_holds() {
+            let base = Scratch::new("import-collection-referrers");
+            let group = with(named(1, "pg", "Shared"), json!({"spyware": ["as"]}));
+            let held = ["tags", "anti-spyware-profiles", "profile-groups"];
+            let wanted: Files = vec![("Shared", "profile-groups", vec![group.clone()])];
+            let dir = snapshot_of(&base, &held, &wanted);
+            let live: Files = vec![
+                ("Shared", "profile-groups", vec![group]),
+                (
+                    "Shared",
+                    "anti-spyware-profiles",
+                    vec![named(2, "as", "Shared")],
+                ),
+            ];
+            let (importer, t) = tenant(&held, &live);
+            let (result, out) = run_named(&dir, &["anti-spyware-profiles"], Mode::DryRun, importer);
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains(
+                    "cannot delete Shared/anti-spyware-profiles/as: still referenced by \
+                     Shared/profile-groups/pg (spyware)"
+                ),
+                "{err}"
+            );
+            assert!(out.is_empty(), "{out}");
+            assert_eq!(listed(&t), held);
+        }
+
+        /// A snapshot that holds one collection says nothing about the
+        /// others, but an object of another collection can still name what
+        /// the plan deletes. Those collections are read for the check.
+        #[test]
+        fn a_delete_is_checked_against_referrers_in_collections_the_snapshot_lacks() {
+            let base = Scratch::new("import-collection-unread");
+            let dir = snapshot_of(&base, &["anti-spyware-profiles"], &Vec::new());
+            let group = with(named(1, "pg", "Shared"), json!({"spyware": ["as"]}));
+            let live: Files = vec![
+                ("Shared", "profile-groups", vec![group]),
+                (
+                    "Shared",
+                    "anti-spyware-profiles",
+                    vec![named(2, "as", "Shared")],
+                ),
+            ];
+            let read = ["anti-spyware-profiles", "profile-groups"];
+            let (importer, t) = tenant(&read, &live);
+            let (result, _) = run_named(&dir, &[], Mode::DryRun, importer);
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("still referenced by Shared/profile-groups/pg (spyware)"),
+                "{err}"
+            );
+            assert_eq!(listed(&t), read);
+        }
+
+        /// Any object can carry a tag, so a snapshot of tags alone makes
+        /// the import read every collection, and the plan stays free of
+        /// notes about collections the snapshot does not hold.
+        #[test]
+        fn a_snapshot_of_tags_alone_reads_every_collection_for_the_delete_check() {
+            let base = Scratch::new("import-collection-tags");
+            let dir = snapshot_of(&base, &["tags"], &Vec::new());
+            let host = json!({"id": (id(2)), "name": "h", "folder": "Shared",
+                              "fqdn": "h.example.com", "tag": ["T"]});
+            let used: Files = vec![
+                ("Shared", "tags", vec![tag(1, "T", "Shared")]),
+                ("Shared", "addresses", vec![host]),
+            ];
+            let (importer, t) = tenant(&every(), &used);
+            let (result, _) = run_named(&dir, &[], Mode::DryRun, importer);
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains(
+                    "cannot delete Shared/tags/T: still referenced by Shared/addresses/h (tag)"
+                ),
+                "{err}"
+            );
+            assert_eq!(listed(&t).len(), EXPORT_PATHS.len());
+
+            let unused: Files = vec![("Shared", "tags", vec![tag(1, "T", "Shared")])];
+            let (importer, _) = tenant(&every(), &unused);
+            let (result, out) = run_named(&dir, &[], Mode::DryRun, importer);
+            result.unwrap();
+            assert!(out.contains("delete Shared/tags/T\n"), "{out}");
+            assert!(!out.contains("\n? "), "{out}");
+            assert!(
+                out.ends_with("plan: 0 to create, 0 to update, 0 to move, 1 to delete\n"),
+                "{out}"
+            );
+        }
+
+        #[test]
+        fn a_named_collection_the_snapshot_does_not_hold_gets_a_note() {
+            let base = Scratch::new("import-collection-not-held");
+            let dir = snapshot_of(&base, &["tags"], &Vec::new());
+            let (importer, _) = tenant(&["tags"], &Vec::new());
+            let (result, out) = run_named(&dir, &["schedules"], Mode::DryRun, importer);
+            result.unwrap();
+            assert!(
+                out.contains("? schedules: neither side holds this collection, not compared\n"),
+                "{out}"
+            );
+            assert!(!out.contains("the tenant matches the snapshot"), "{out}");
+        }
+
+        /// End to end through `run_for` with an apply: a local user (which
+        /// holds a secret) and a certificate are in the snapshot next to a
+        /// tag. Only the tag is written, no body holds the placeholder, and
+        /// nothing but list requests goes to the certificates path.
+        #[test]
+        fn an_apply_sends_no_placeholder_and_writes_no_certificate() {
+            let base = Scratch::new("import-secret-apply");
+            let user =
+                json!({"id": (id(1)), "name": "u", "folder": "Shared", "password": "$5$hash"});
+            let cert = json!({"id": (id(2)), "name": "c", "folder": "Shared", "common_name": "c.example.com"});
+            let items: Files = vec![
+                ("Shared", "local-users", vec![user]),
+                ("Shared", "certificates", vec![cert]),
+                ("Shared", "tags", vec![tag(3, "t", "Shared")]),
+            ];
+            let (mut exporter, _) = tenant(&every(), &items);
+            let dir = base.join("snap");
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let users = std::fs::read_to_string(dir.join("Shared/local-users.yaml")).unwrap();
+            assert!(users.contains(snapshot::SECRET_PLACEHOLDER) && !users.contains("hash"));
+
+            let (importer, t) = tenant(&every(), &Vec::new());
+            t.respond(201, &tag(9, "t", "Shared").to_string());
+            let (result, out) = run_named(&dir, &[], Mode::Apply(Consent::Yes), importer);
+            result.unwrap();
+            assert!(out.contains("create Shared/tags/t\n"), "{out}");
+            assert!(
+                out.contains("? Shared/local-users/u: it holds a secret"),
+                "{out}"
+            );
+            assert!(
+                out.contains("? Shared/certificates/c: scmuggler never writes certificates"),
+                "{out}"
+            );
+            assert!(out.contains("applied all 1 operation(s)"), "{out}");
+            let sent = writes(&t);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(sent[0].1.ends_with("/config/objects/v1/tags"), "{sent:?}");
+            for request in t.requests() {
+                let body = String::from_utf8_lossy(&request.body).into_owned();
+                assert!(
+                    !body.contains(snapshot::SECRET_PLACEHOLDER),
+                    "{}",
+                    request.url
+                );
+                assert!(
+                    request.method == Method::Get || !request.url.contains("/certificates"),
+                    "{}",
+                    request.url
+                );
+                assert!(
+                    request.method == Method::Get || !request.url.contains("/local-users"),
+                    "{}",
+                    request.url
+                );
+            }
+            assert!(!out.contains("hash"), "{out}");
+        }
+
+        /// An update is a PUT of the whole object. A snapshot object
+        /// without the secret the tenant holds would remove it.
+        #[test]
+        fn an_update_that_would_remove_a_secret_of_the_tenant_is_not_planned() {
+            let f = "Shared";
+            let hidden = snapshot::SECRET_PLACEHOLDER;
+            let in_tenant = json!({"id": (id(1)), "name": "ldap", "folder": f,
+                                   "base": "dc=old", "bind_password": "-AQ==stored"});
+            let by_hand = json!({"name": "ldap", "folder": f, "base": "dc=new"});
+            let plan = planned(
+                &live(
+                    &[f],
+                    vec![(f, "ldap-server-profiles", vec![in_tenant.clone()])],
+                ),
+                &snap(&[f], vec![(f, "ldap-server-profiles", vec![by_hand])]),
+            );
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+            let text = render(&plan);
+            assert!(
+                text.contains(
+                    "? Shared/ldap-server-profiles/ldap: the tenant's object holds a secret and \
+                     the snapshot's does not, so an update would remove it; not planned"
+                ),
+                "{text}"
+            );
+            assert!(!text.contains("stored"), "{text}");
+
+            // A `null` or a text typed into the snapshot at the secret path
+            // is no secret scmuggler sends, for a create and for an update.
+            for typed in [json!(null), json!("typed by hand"), json!(hidden)] {
+                let wanted = json!({"name": "ldap", "folder": f, "base": "dc=new",
+                                    "bind_password": (typed.clone())});
+                let files: Files = vec![(f, "ldap-server-profiles", vec![wanted])];
+                for tenant in [
+                    Vec::new(),
+                    vec![(f, "ldap-server-profiles", vec![in_tenant.clone()])],
+                ] {
+                    let plan = planned(&live(&[f], tenant), &snap(&[f], files.clone()));
+                    assert!(plan.ops.is_empty(), "{typed:?}: {:?}", plan.ops);
+                    let text = render(&plan);
+                    assert!(
+                        text.contains("? Shared/ldap-server-profiles/ldap: "),
+                        "{text}"
+                    );
+                    assert!(!text.contains("typed by hand"), "{text}");
+                }
+            }
+        }
+
+        /// Only a value at a secret path makes an object unwritable. The
+        /// placeholder text in an ordinary field is content.
+        #[test]
+        fn the_placeholder_text_in_an_ordinary_field_does_not_stop_a_write() {
+            let f = "Shared";
+            let host = json!({"name": "h", "folder": f, "fqdn": "h.example.com",
+                              "description": (snapshot::SECRET_PLACEHOLDER)});
+            let plan = planned(
+                &live(&[f], Vec::new()),
+                &snap(&[f], vec![(f, "addresses", vec![host])]),
+            );
+            assert_eq!(op_lines(&plan), ["create Shared/addresses/h"]);
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        }
+
+        /// `applications` is read only on request, so neither side holds
+        /// it. That must not silence the note about a name the tenant will
+        /// not have in the collections that are held.
+        #[test]
+        fn a_missing_application_group_is_noted_although_applications_are_not_read() {
+            let f = "Shared";
+            let rule = with(rule(1, "r", f), json!({"application": ["grp", "ssl"]}));
+            let from_snippet =
+                json!({"name": "grp", "folder": f, "snippet": "x", "members": ["ssl"]});
+            let files: Files = vec![
+                (f, "security-rules", vec![rule]),
+                (f, "application-groups", vec![from_snippet]),
+            ];
+            let plan = planned(&live(&[f], Vec::new()), &snap(&[f], files));
+            let text = render(&plan);
+            assert!(
+                text.contains(
+                    "? Shared/security-rules/r: its `application` names `grp`, which the tenant \
+                     will not have after this plan"
+                ),
+                "{text}"
+            );
+            assert!(!text.contains("names `ssl`"), "{text}");
+        }
+
+        /// Some collections know the folder `Shared` only as `Prisma
+        /// Access`: a create with `folder: Shared` is refused and one with
+        /// `folder: Prisma Access` is accepted, and the listing then returns
+        /// that name (seen live). The snapshot holds `Shared`, the plan
+        /// prints and sends the listed name, and nothing shows as changed
+        /// because of the two names.
+        #[test]
+        fn a_write_to_a_collection_that_knows_the_folder_by_its_listed_name_sends_that_name() {
+            let base = Scratch::new("import-listed-name");
+            let as_listed = |n: u32, name: &str, extra: Value| {
+                with(
+                    json!({"id": (id(n)), "name": name, "folder": "Prisma Access"}),
+                    extra,
+                )
+            };
+            let items: Files = vec![
+                (
+                    "Shared",
+                    "zones",
+                    vec![as_listed(
+                        1,
+                        "z",
+                        json!({"enable_user_identification": true}),
+                    )],
+                ),
+                ("Shared", "tags", vec![tag(2, "t", "Shared")]),
+            ];
+            let dir = base.join("snap");
+            let (mut exporter, _) = tenant_as("Prisma Access", &every(), &items);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let zones = std::fs::read_to_string(dir.join("Shared/zones.yaml")).unwrap();
+            assert_eq!(
+                zones, "- enable_user_identification: true\n  folder: Shared\n  name: z\n",
+                "the snapshot uses the config name"
+            );
+
+            // The same tenant: no difference, although it lists `Prisma Access`.
+            let (same, _) = tenant_as("Prisma Access", &every(), &items);
+            let (result, out) = run_named(&dir, &[], Mode::DryRun, same);
+            result.unwrap();
+            assert!(
+                out.ends_with("nothing to do: the tenant matches the snapshot\n"),
+                "{out}"
+            );
+
+            // An empty tenant: the zone is created with the listed name.
+            let (importer, t) = tenant_as("Prisma Access", &every(), &Vec::new());
+            t.respond(201, &tag(8, "t", "Shared").to_string())
+                .respond(201, &as_listed(9, "z", json!({})).to_string());
+            let (result, out) = run_named(&dir, &[], Mode::Apply(Consent::Yes), importer);
+            result.unwrap();
+            assert!(
+                out.contains(
+                    "create Shared/zones/z\n  +enable_user_identification: true\n  \
+                     +folder: Prisma Access\n  +name: z\n"
+                ),
+                "{out}"
+            );
+            assert!(
+                out.contains("create Shared/tags/t\n  +color: Red\n  +folder: Shared\n"),
+                "{out}"
+            );
+            let bodies: Vec<String> = t.requests()[1..]
+                .iter()
+                .filter(|r| r.method == Method::Post)
+                .map(|r| String::from_utf8(r.body.clone()).unwrap())
+                .collect();
+            assert_eq!(
+                bodies,
+                [
+                    r#"{"color":"Red","folder":"Shared","name":"t"}"#,
+                    r#"{"enable_user_identification":true,"folder":"Prisma Access","name":"z"}"#,
+                ]
+            );
+
+            // A changed zone: one PUT with the listed name, and the printed
+            // diff does not show the folder as changed.
+            let changed: Files = vec![
+                (
+                    "Shared",
+                    "zones",
+                    vec![as_listed(
+                        1,
+                        "z",
+                        json!({"enable_user_identification": false}),
+                    )],
+                ),
+                ("Shared", "tags", vec![tag(2, "t", "Shared")]),
+            ];
+            let (importer, t) = tenant_as("Prisma Access", &every(), &changed);
+            t.respond(200, &as_listed(1, "z", json!({})).to_string());
+            let (result, out) = run_named(&dir, &[], Mode::Apply(Consent::Yes), importer);
+            result.unwrap();
+            assert!(out.contains("update Shared/zones/z\n"), "{out}");
+            assert!(
+                !out.contains("-  folder") && !out.contains("+  folder"),
+                "{out}"
+            );
+            assert!(out.contains("   folder: Prisma Access\n"), "{out}");
+            let put = t
+                .requests()
+                .into_iter()
+                .find(|r| r.method == Method::Put)
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(put.body).unwrap(),
+                r#"{"enable_user_identification":true,"folder":"Prisma Access","name":"z"}"#
+            );
+            assert!(
+                put.url
+                    .ends_with(&format!("/config/network/v1/zones/{}", id(1))),
+                "{}",
+                put.url
+            );
+
+            // In a folder without a listed name nothing changes.
+            let f = "Leaf";
+            let plan = planned(
+                &super::live(&[f], Vec::new()),
+                &snap(
+                    &[f],
+                    vec![(f, "zones", vec![json!({"name": "z", "folder": f})])],
+                ),
+            );
+            match &plan.ops[0] {
+                Op::Create { body, .. } => assert_eq!(body["folder"], "Leaf"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
     mod tenant_scope {
         use super::*;
 
@@ -8527,6 +9560,30 @@ mod tests {
             let (mut exporter, _) = lab(topics, profiles);
             export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
             dir
+        }
+
+        /// A snapshot from item 16 holds seven collections and the
+        /// tenant-level files. Its topic is still planned: reading fewer
+        /// collections does not switch the tenant level off.
+        #[test]
+        fn a_topic_of_a_snapshot_with_few_collections_is_planned() {
+            let base = Scratch::new("import-tenant-item16");
+            let dir = exported(&base, &[raw_topic("t", T1, 1, "d")], &[]);
+            let mut manifest = snapshot::read_manifest(&dir).unwrap();
+            manifest.collections = snapshot::FIRST_COLLECTIONS
+                .iter()
+                .map(|c| c.to_string())
+                .collect();
+            snapshot::write_manifest(&dir, &manifest).unwrap();
+            let (importer, t) = lab(&[], &[]);
+            let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+            result.unwrap();
+            assert!(out.contains("create tenant airs/topics/t\n"), "{out}");
+            assert!(
+                out.ends_with("plan: 1 to create, 0 to update, 0 to move, 0 to delete\n"),
+                "{out}"
+            );
+            assert_eq!(t.tenant_requests().len(), 2);
         }
 
         fn sent(t: &FakeTransport) -> Vec<(Method, String, Value)> {

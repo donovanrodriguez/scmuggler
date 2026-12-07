@@ -79,6 +79,20 @@ enum Command {
         /// tenant lists is exported. `scmuggler folders` shows the names
         #[arg(long = "folder", value_name = "NAME")]
         folders: Vec<String>,
+        /// Export only this collection (repeatable), named as its snapshot
+        /// file without `.yaml`. `default` stands for every collection an
+        /// export reads without this flag, so `--collection default
+        /// --collection applications` adds the one that is read only on
+        /// request. Tenant-level config is left out when the selection
+        /// lacks one of the default collections
+        #[arg(long = "collection", value_name = "NAME")]
+        collections: Vec<String>,
+        /// List requests sent at the same time while a folder is read, from
+        /// 1 to 8. Each of them goes over a connection that stays open for
+        /// the list requests of that folder
+        #[arg(long, value_name = "N", default_value_t = client::DEFAULT_JOBS as u8,
+              value_parser = clap::value_parser!(u8).range(1..=client::MAX_JOBS as i64))]
+        jobs: u8,
     },
     /// Diff two sides, each a snapshot directory or a live tenant
     ///
@@ -96,6 +110,17 @@ enum Command {
         /// lists is compared
         #[arg(long = "folder", value_name = "NAME")]
         folders: Vec<String>,
+        /// Compare only this collection (repeatable); a tenant side then
+        /// reads no other. Without it, a tenant side reads the collections
+        /// the snapshot on the other side holds
+        #[arg(long = "collection", value_name = "NAME")]
+        collections: Vec<String>,
+        /// List requests sent at the same time while a folder is read, from
+        /// 1 to 8. Each of them goes over a connection that stays open for
+        /// the list requests of that folder
+        #[arg(long, value_name = "N", default_value_t = client::DEFAULT_JOBS as u8,
+              value_parser = clap::value_parser!(u8).range(1..=client::MAX_JOBS as i64))]
+        jobs: u8,
     },
     /// Import a snapshot into a tenant (dry-run by default)
     Import {
@@ -109,6 +134,11 @@ enum Command {
         /// name (repeatable): <folder in the snapshot>=<folder in the tenant>
         #[arg(long = "map-folder", value_name = "FROM=TO")]
         map_folders: Vec<String>,
+        /// Plan operations only for this collection (repeatable). The
+        /// tenant is still read for every collection the snapshot holds,
+        /// because the reference check needs them
+        #[arg(long = "collection", value_name = "NAME")]
+        collections: Vec<String>,
         /// Send the plan to the tenant after printing it. Asks for a `y` when
         /// run in a terminal; anywhere else it also needs --yes. Stops at
         /// the first operation that fails and reports what was applied.
@@ -119,6 +149,12 @@ enum Command {
         /// With --apply, send the plan without asking
         #[arg(long, requires = "apply")]
         yes: bool,
+        /// List requests sent at the same time while a folder is read, from
+        /// 1 to 8. Each of them goes over a connection that stays open for
+        /// the list requests of that folder
+        #[arg(long, value_name = "N", default_value_t = client::DEFAULT_JOBS as u8,
+              value_parser = clap::value_parser!(u8).range(1..=client::MAX_JOBS as i64))]
+        jobs: u8,
     },
 }
 
@@ -134,8 +170,15 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let config = cli.config.clone();
     let load = move || config::load(config.as_deref());
-    if let Command::Diff { a, b, folders } = &cli.command {
-        return diff_status(a, b, folders, &load);
+    if let Command::Diff {
+        a,
+        b,
+        folders,
+        collections,
+        jobs,
+    } = &cli.command
+    {
+        return diff_status(a, b, folders, collections, (*jobs).into(), &load);
     }
     match run(cli.command, &load) {
         Ok(()) => ExitCode::SUCCESS,
@@ -153,14 +196,18 @@ fn diff_status(
     a: &str,
     b: &str,
     folders: &[String],
+    collections: &[String],
+    jobs: usize,
     load: &dyn Fn() -> Result<Config>,
 ) -> ExitCode {
     let mut connect = |name: &str| {
         let cfg = load()?;
         let tenant = cfg.tenant(name)?;
-        Ok((client::ScmClient::connect(tenant)?, tenant.tsg_id.clone()))
+        let client = client::ScmClient::connect(tenant)?.with_jobs(jobs);
+        Ok((client, tenant.tsg_id.clone()))
     };
-    match diff::run(a, b, folders, &mut connect, &mut std::io::stdout().lock()) {
+    let out = &mut std::io::stdout().lock();
+    match diff::run_in(a, b, folders, collections, &mut connect, out) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(EXIT_DIFFERENT),
         Err(e) => {
@@ -218,19 +265,24 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             tenant,
             out,
             folders,
-        } => export::run(&load()?, &tenant, &out, &folders),
+            collections,
+            jobs,
+        } => export::run(&load()?, &tenant, &out, &folders, &collections, jobs.into()),
         Command::Diff { .. } => unreachable!("diff is handled in main"),
         Command::Import {
             tenant,
             from,
             map_folders,
+            collections,
             apply,
             yes,
+            jobs,
         } => {
             let mut connect = |name: &str| {
                 let cfg = load()?;
                 let tenant = cfg.tenant(name)?;
-                Ok((client::ScmClient::connect(tenant)?, tenant.tsg_id.clone()))
+                let client = client::ScmClient::connect(tenant)?.with_jobs(jobs.into());
+                Ok((client, tenant.tsg_id.clone()))
             };
             let stdin = std::io::stdin();
             let mut input = stdin.lock();
@@ -240,10 +292,13 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
                 std::io::stderr().is_terminal(),
             );
             let mode = import_mode(apply, yes, interactive, &mut input);
-            import::run(
+            import::run_for(
                 &tenant,
                 &from,
-                &map_folders,
+                &import::Limits {
+                    map_folders: &map_folders,
+                    collections: &collections,
+                },
                 mode,
                 &mut connect,
                 &mut std::io::stdout().lock(),

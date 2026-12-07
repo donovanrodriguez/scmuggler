@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000001032", "name": "example-tacacs-server-profiles", "protocol": "PAP", "server": [{"address": "192.0.2.12", "name": "example-server", "port": 49, "secret": "example-secret-value"}]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

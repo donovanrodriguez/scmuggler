@@ -627,12 +627,16 @@ fn the_client_builder_and_send_keep_their_limits() {
         ".retry(reqwest::retry::never())",
         ".connect_timeout(CONNECT_TIMEOUT)",
         ".timeout(TOTAL_TIMEOUT)",
-        ".pool_max_idle_per_host(0)",
+        ".pool_max_idle_per_host(idle)",
+        "letidle=matchreads_only{true=>1,false=>0,};",
+        "pubfnnew()->Result<Self,HttpError>{Self::build(false)}",
+        "pubfnfor_reads()->Result<Self,HttpError>{Self::build(true)}",
+        "ifself.reads_only&&req.method!=Method::Get{returnErr(HttpError::InvalidRequest(",
         ".user_agent(USER_AGENT)",
         "constUSER_AGENT:&str=concat!(\"scmuggler/\",env!(\"CARGO_PKG_VERSION\"));",
         "letrequest=self.build_request(req)?;letdeadline=Instant::now()+TOTAL_TIMEOUT;\
          letresp=self.http.execute(request).map_err(|e|classify(&ErrorFacts::of(&e)))?;",
-        ".pool_max_idle_per_host(0).build().map_err(|e|build_failure(&ErrorFacts::of(&e)))?;",
+        ".pool_max_idle_per_host(idle).build().map_err(|e|build_failure(&ErrorFacts::of(&e)))?;",
         "ifletSome(inner)=e.get_ref().and_then(|inner|inner.downcast_ref::<reqwest::Error>())\
          {returnclassify(&ErrorFacts::of(inner));}",
         "let(messages,io_kinds)=walk_chain(e.source());ErrorFacts{builder:e.is_builder(),\
@@ -649,6 +653,9 @@ fn the_client_builder_and_send_keep_their_limits() {
         assert!(code.contains(required), "missing {required}");
     }
     for once in [
+        ".pool_max_idle_per_host(",
+        "Self::build(true)",
+        "reads_only:bool,",
         ".timeout(",
         ".connect_timeout(",
         "letdeadline=",

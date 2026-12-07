@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000001016", "match_list": [{"filter": "All Logs", "log_type": "traffic", "name": "example-match", "send_http": ["example-http-server-profiles"], "send_syslog": ["example-syslog-server-profiles"]}], "name": "example-log-forwarding-profiles"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

@@ -1,0 +1,10 @@
+{
+  "data": [
+    {"category": "general-internet", "folder": "All", "name": "example-predefined-app", "risk": "1", "snippet": "predefined-snippet", "subcategory": "internet-utility", "technology": "browser-based"},
+    {"category": "general-internet", "folder": "All", "name": "example-predefined-app", "risk": 1, "snippet": "predefined-snippet", "subcategory": "internet-utility", "technology": "browser-based"},
+    {"category": "business-systems", "folder": "Shared", "id": "00000000-0000-4000-8000-000000002001", "name": "example-custom-app", "risk": 1, "subcategory": "general-business", "technology": "client-server"}
+  ],
+  "limit": 1000,
+  "offset": 0,
+  "total": 3
+}

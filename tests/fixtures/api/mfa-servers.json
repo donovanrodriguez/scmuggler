@@ -1,0 +1,11 @@
+{
+  "data": [
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000009850", "mfa_cert_profile": "example-certificate-profiles", "mfa_vendor_type": {"duo_security_v2": {"duo_api_host": "duo.example.com", "duo_baseuri": "/", "duo_integration_key": "example-secret-value", "duo_secret_key": "example-secret-value", "duo_timeout": 30}}, "name": "example-mfa-servers"},
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000009851", "mfa_cert_profile": "example-certificate-profiles", "mfa_vendor_type": {"okta_adaptive_v1": {"okta_api_host": "okta.example.com", "okta_baseuri": "/", "okta_org": "example", "okta_timeout": 30, "okta_token": "example-secret-value"}}, "name": "example-mfa-okta"},
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000009852", "mfa_cert_profile": "example-certificate-profiles", "mfa_vendor_type": {"ping_identity_v1": {"ping_api_host": "ping.example.com", "ping_baseuri": "/", "ping_org_alias": "example", "ping_timeout": 30, "ping_token": "example-secret-value", "ping_use_base64_key": "example-secret-value"}}, "name": "example-mfa-ping"},
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000009853", "mfa_cert_profile": "example-certificate-profiles", "mfa_vendor_type": {"rsa_securid_access_v1": {"rsa_accessid": "example", "rsa_accesskey": "example-secret-value", "rsa_api_host": "rsa.example.com", "rsa_assurancepolicyid": "example", "rsa_baseuri": "/", "rsa_timeout": 30}}, "name": "example-mfa-rsa"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 4
+}

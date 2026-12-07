@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"ca_certificates": [{"name": "example-certificates"}], "folder": "Shared", "id": "00000000-0000-4000-8000-000000001024", "name": "example-certificate-profiles"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

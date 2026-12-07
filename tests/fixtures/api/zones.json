@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000001050", "name": "example-zones", "network": {"layer3": ["ethernet1/1"], "zone_protection_profile": "example-zone-protection-profiles"}}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

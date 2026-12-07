@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000001006", "name": "example-schedules", "schedule_type": {"recurring": {"daily": ["09:00-17:00"]}}}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

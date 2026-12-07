@@ -3,9 +3,9 @@
 //! scope::TENANT_APIS, and write a snapshot.
 
 use crate::client::SNIPPET_RULES;
-use crate::client::{ClientError, Collection, ScmClient, EXPORT_PATHS};
+use crate::client::{self, ClientError, Collection, ScmClient, EXPORT_PATHS};
 use crate::config::Config;
-use crate::error::{bail, Context, Result};
+use crate::error::{bail, Context, Error, Result};
 use crate::folders;
 use crate::json::Value;
 use crate::scope;
@@ -16,10 +16,18 @@ use std::path::{Path, PathBuf};
 
 /// Exports the folders named in `only`, or every config folder of the tenant
 /// when `only` is empty.
-pub fn run(cfg: &Config, tenant_name: &str, out: &str, only: &[String]) -> Result<()> {
+pub fn run(
+    cfg: &Config,
+    tenant_name: &str,
+    out: &str,
+    only: &[String],
+    collections: &[String],
+    jobs: usize,
+) -> Result<()> {
     let tenant = cfg.tenant(tenant_name)?;
-    run_with(Path::new(out), &tenant.tsg_id, only, || {
-        ScmClient::connect(tenant)
+    let wanted = Wanted::for_export(client::select_collections(collections).map_err(Error::msg)?);
+    run_with(Path::new(out), &tenant.tsg_id, only, &wanted, || {
+        Ok(ScmClient::connect(tenant)?.with_jobs(jobs))
     })?;
     eprintln!("snapshot written to {out}");
     Ok(())
@@ -32,13 +40,14 @@ fn run_with(
     out: &Path,
     tsg_id: &str,
     only: &[String],
+    wanted: &Wanted,
     connect: impl FnOnce() -> Result<ScmClient>,
 ) -> Result<()> {
     let out = &resolve_out(out)?;
     let previous = ensure_replaceable(out, tsg_id)?;
     let staging = Staging::create(out)?;
     let mut client = connect()?;
-    export_into(&mut client, tsg_id, out, only, previous, staging).map(|_ids| ())
+    export_into(&mut client, tsg_id, out, only, wanted, previous, staging).map(|_ids| ())
 }
 
 /// The directory a snapshot is written into before it takes the place of
@@ -171,10 +180,24 @@ fn resolve_out(out: &Path) -> Result<PathBuf> {
 /// with a client they built.
 #[cfg(test)]
 pub fn export(client: &mut ScmClient, tsg_id: &str, out: &Path, only: &[String]) -> Result<IdMap> {
+    export_of(client, tsg_id, out, only, &[])
+}
+
+/// As `export`, limited to the collections `--collection` would name.
+#[cfg(test)]
+pub fn export_of(
+    client: &mut ScmClient,
+    tsg_id: &str,
+    out: &Path,
+    only: &[String],
+    collections: &[&str],
+) -> Result<IdMap> {
+    let names: Vec<String> = collections.iter().map(|c| c.to_string()).collect();
+    let wanted = Wanted::for_export(client::select_collections(&names).map_err(Error::msg)?);
     let out = &resolve_out(out)?;
     let previous = ensure_replaceable(out, tsg_id)?;
     let staging = Staging::create(out)?;
-    export_into(client, tsg_id, out, only, previous, staging)
+    export_into(client, tsg_id, out, only, &wanted, previous, staging)
 }
 
 fn export_into(
@@ -182,10 +205,18 @@ fn export_into(
     tsg_id: &str,
     out: &Path,
     only: &[String],
+    wanted: &Wanted,
     previous: Option<Manifest>,
     mut staging: Staging,
 ) -> Result<IdMap> {
-    let ids = write_snapshot(client, tsg_id, &staging.path, only, previous.as_ref())?;
+    let ids = write_snapshot(
+        client,
+        tsg_id,
+        &staging.path,
+        only,
+        wanted,
+        previous.as_ref(),
+    )?;
     // The directory is read again here, right before the swap, also when
     // the first check found no snapshot in it: an entry that appeared while
     // the tenant was read is kept like any other the snapshot does not own.
@@ -307,9 +338,10 @@ fn write_snapshot(
     tsg_id: &str,
     out: &Path,
     only: &[String],
+    wanted: &Wanted,
     previous: Option<&Manifest>,
 ) -> Result<IdMap> {
-    let pulled = pull(client, tsg_id, only, Purpose::Export { previous })?;
+    let pulled = pull(client, tsg_id, only, wanted, Purpose::Export { previous })?;
     for (dir, collection, items) in &pulled.files {
         snapshot::write_collection(&out.join(dir), collection, items)?;
     }
@@ -339,6 +371,26 @@ fn write_snapshot(
         eprintln!("{w}");
     }
     Ok(pulled.ids)
+}
+
+/// What a pull reads for each folder, and whether it also reads the
+/// tenant-level config, which is in no collection `--collection` can name.
+pub struct Wanted {
+    pub collections: Vec<&'static Collection>,
+    /// Read the tenant-level APIs (only a pull of every folder does).
+    pub tenant_level: bool,
+}
+
+impl Wanted {
+    /// For an export: tenant-level config belongs to a selection that is no
+    /// narrower than the default one.
+    pub fn for_export(collections: Vec<&'static Collection>) -> Self {
+        let tenant_level = client::covers_default(&collections);
+        Wanted {
+            collections,
+            tenant_level,
+        }
+    }
 }
 
 /// A tenant's config as an export writes it, held in memory.
@@ -397,8 +449,13 @@ pub fn pull(
     client: &mut ScmClient,
     tsg_id: &str,
     only: &[String],
+    wanted: &Wanted,
     purpose: Purpose,
 ) -> Result<Pulled> {
+    let collections = wanted.collections.as_slice();
+    // Snippets hold security rules, so they are read when a rulebase is.
+    let whole = wanted.tenant_level;
+    let with_rules = collections.iter().any(|c| c.ordered);
     let (previous, lenient, verb, purpose_noun) = match purpose {
         Purpose::Export { previous } => (previous, false, "exporting", "this snapshot"),
         Purpose::Diff | Purpose::Import => (None, true, "reading", "this tenant side"),
@@ -445,6 +502,16 @@ pub fn pull(
         _ => selected.iter().map(|f| f.name.clone()).collect(),
     };
     if let Some(previous) = previous {
+        let narrowed = collections_left_out(previous, collections);
+        if !narrowed.is_empty() {
+            bail!(
+                "the snapshot in --out also holds the collection(s) {}, which this export \
+                 does not read and would remove; export to another directory, or name them \
+                 with --collection too (`{}` stands for the usual set)",
+                narrowed.join(", "),
+                client::DEFAULT_SET
+            );
+        }
         let dropped = folders_left_out(previous, &filter);
         if !filter.is_empty() && !dropped.is_empty() {
             let known: Vec<String> = found.folders.iter().map(|f| f.name.clone()).collect();
@@ -457,6 +524,15 @@ pub fn pull(
             );
         }
         let held: Vec<&str> = owned_tenant_dirs(previous).collect();
+        if !whole && !held.is_empty() {
+            bail!(
+                "the snapshot in --out also holds tenant-level config ({}), which an export \
+                 limited with --collection does not read and would remove; export to another \
+                 directory, or add `--collection {}`",
+                held.join(", "),
+                client::DEFAULT_SET
+            );
+        }
         if !filter.is_empty() && !held.is_empty() {
             bail!(
                 "the snapshot in --out also holds tenant-level config ({}), which an export \
@@ -467,6 +543,12 @@ pub fn pull(
         }
     }
     let dirs = folders::dir_names(selected.iter().map(|f| f.name.as_str()))?;
+    // Config name of each folder by the name the folders listing gives it.
+    let config_names: BTreeMap<&str, &str> = found
+        .folders
+        .iter()
+        .filter_map(|f| Some((f.listed_as.as_deref()?, f.name.as_str())))
+        .collect();
     let attached: BTreeMap<String, Vec<String>> = found
         .folders
         .iter()
@@ -489,24 +571,40 @@ pub fn pull(
         let shown = text::printable(name);
         let mut unavailable = Vec::new();
         let mut rule_listings = None;
-        for c in EXPORT_PATHS {
+        let was_held = |c: &Collection| {
+            previous.is_some_and(|p| {
+                p.may_hold(c.name)
+                    && p.folder(name)
+                        .is_some_and(|f| !f.unavailable.iter().any(|u| u == c.name))
+            })
+        };
+        let ahead: Vec<(&Collection, &str)> = collections
+            .iter()
+            .map(|c| (*c, c.folder_query(name, folder.listed_as.as_deref())))
+            .collect();
+        client
+            .prefetch(&ahead)
+            .with_context(|| format!("export folder `{shown}`"))?;
+        for &c in collections {
             eprint!("{verb} {shown}/{} ... ", c.name);
+            let asked = c.folder_query(name, folder.listed_as.as_deref());
             let listed = if rulebase(c).is_some() {
                 let listings = rule_listings.get_or_insert_with(|| list_rulebases(client, name));
                 match listings.iter().position(|(n, _)| *n == c.name) {
                     Some(at) => listings.swap_remove(at).1,
                     None => client
-                        .list_all(c.path, name, c.query)
+                        .list_collection(c, asked)
                         .map(|items| split_position(c, items)),
                 }
             } else {
-                client
-                    .list_all(c.path, name, c.query)
-                    .map(|items| Ok((items, 0)))
+                client.list_collection(c, asked).map(|items| Ok((items, 0)))
             };
             let is_marker = |item: &Value| snapshot::is_marker(&attached, item, name);
             let (items, position_note) = match listed {
-                Ok(Ok((items, inferred))) => {
+                Ok(Ok((mut items, inferred))) => {
+                    if c.listed_folder_name {
+                        use_config_names(&mut items, &config_names);
+                    }
                     // A marker has an id of its own, and nothing addresses it.
                     match c.ordered {
                         true => {
@@ -527,6 +625,17 @@ pub fn pull(
                 }
                 Err(e @ ClientError::FolderUnavailable { .. }) => {
                     eprintln!("not available");
+                    if was_held(c) {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "the snapshot in --out holds {}/{}, and the API does not list \
+                                 it for this folder now; the export stops and the previous \
+                                 snapshot is unchanged (export to another directory if the \
+                                 tenant no longer serves it)",
+                                shown, c.name
+                            )
+                        });
+                    }
                     if unavailable.is_empty() {
                         eprintln!("warning: {e}");
                     }
@@ -553,7 +662,7 @@ pub fn pull(
             }
             files.push((dir.clone(), c.name, items));
         }
-        if unavailable.len() == EXPORT_PATHS.len() {
+        if unavailable.len() == collections.len() {
             if !only.is_empty() && !lenient {
                 bail!(
                     "folder `{shown}` was named with --folder, but the API lists no \
@@ -568,7 +677,7 @@ pub fn pull(
             eprintln!(
                 "warning: folder `{shown}` has no {}: the API does not list them for this \
                  folder",
-                unavailable.join(", ")
+                short_list(&unavailable)
             );
         }
         entries.push(FolderEntry {
@@ -589,7 +698,7 @@ pub fn pull(
     // is read, also one without a marker, and so is any other marked one.
     let tree = folders::Tree::of(&found.folders);
     let mut wanted = marked;
-    for entry in &entries {
+    for entry in entries.iter().filter(|_| with_rules) {
         for folder in tree.lineage(&entry.name) {
             wanted.extend(snippets.attached.get(folder).into_iter().flatten().cloned());
         }
@@ -644,7 +753,7 @@ pub fn pull(
     // Tenant-level config belongs to no folder, so a pull that is limited
     // to some folders leaves it out.
     let mut tenant_warnings: Vec<String> = Vec::new();
-    let tenant = match only.is_empty() {
+    let tenant = match only.is_empty() && whole {
         true => Some(pull_tenant(
             client,
             verb,
@@ -656,7 +765,7 @@ pub fn pull(
         false => None,
     };
     let names = |ordered_only: bool| -> Vec<String> {
-        EXPORT_PATHS
+        collections
             .iter()
             .filter(|c| c.ordered || !ordered_only)
             .map(|c| c.name.to_string())
@@ -673,7 +782,7 @@ pub fn pull(
             ordered_collections: names(true),
             collections: names(false),
             before_discovery: false,
-            snippets: Some(snippets),
+            snippets: with_rules.then_some(snippets),
             tenant,
         },
         files,
@@ -791,6 +900,46 @@ fn id_warning(ambiguous: usize) -> Option<String> {
              name, folder, and snippet; their ids are not usable"
         )
     })
+}
+
+/// Names of the collections the snapshot `previous` describes holds and
+/// `selected` leaves out. A re-export removes their files.
+fn collections_left_out(previous: &Manifest, selected: &[&Collection]) -> Vec<String> {
+    let held: Vec<&str> = match previous.collections.is_empty() {
+        true => snapshot::FIRST_COLLECTIONS.to_vec(),
+        false => previous.collections.iter().map(String::as_str).collect(),
+    };
+    held.into_iter()
+        .filter(|h| !selected.iter().any(|c| c.name == *h))
+        .map(|h| text::printable(h).to_string())
+        .collect()
+}
+
+/// A collection that knows a folder by its listed name (`Prisma Access`)
+/// also returns that name in the `folder` field of the objects defined
+/// there (seen live), where every other collection says `Shared`. The
+/// snapshot uses the config name everywhere, so one folder has one name in
+/// the files, in the keys `diff` compares by, and in the ids an import
+/// looks up. A write puts the listed name back (see `import.rs`).
+fn use_config_names(items: &mut [Value], config_names: &BTreeMap<&str, &str>) {
+    for item in items {
+        let listed = item.get("folder").and_then(Value::as_str);
+        let Some(name) = listed.and_then(|l| config_names.get(l)) else {
+            continue;
+        };
+        if let Some(fields) = item.as_object_mut() {
+            fields.insert("folder".to_string(), Value::from(*name));
+        }
+    }
+}
+
+/// A list of names for a warning: all of them up to five, otherwise the
+/// first three and a count.
+fn short_list(names: &[String]) -> String {
+    match names.len() {
+        0..=5 => names.join(", "),
+        n => format!("{}, and {} more collections", names[..3].join(", "), n - 3),
+    }
 }
 
 /// Names of the folders `previous` lists that are not in `kept`.
@@ -1203,6 +1352,9 @@ mod tests {
 
     use crate::auth::test_support::{authenticator, token_body, FakeClock};
     use crate::http::fake::FakeTransport;
+
+    static DEFAULT: std::sync::LazyLock<Wanted> =
+        std::sync::LazyLock::new(|| Wanted::for_export(EXPORT_PATHS.iter().collect()));
 
     #[test]
     fn export_writes_pre_and_post_security_rules_to_separate_collections() {
@@ -1944,7 +2096,7 @@ mod tests {
         }
         let mut connected = false;
 
-        let err = run_with(&out, "0", &[], || {
+        let err = run_with(&out, "0", &[], &DEFAULT, || {
             connected = true;
             Ok(client_with("new", None))
         })
@@ -1966,7 +2118,7 @@ mod tests {
         let staging = sibling(&out.canonicalize().unwrap(), "partial").unwrap();
         let mut seen = None;
 
-        run_with(&out, "0", &[], || {
+        run_with(&out, "0", &[], &DEFAULT, || {
             seen = std::fs::metadata(&staging)
                 .ok()
                 .map(|m| m.permissions().mode() & 0o7777);
@@ -2011,7 +2163,7 @@ mod tests {
         assert_eq!(top_level(&base), [] as [&str; 0]);
 
         let mut connected = false;
-        let err = run_with(&out, "0", &[], || {
+        let err = run_with(&out, "0", &[], &DEFAULT, || {
             connected = true;
             crate::error::bail!("no connection")
         })
@@ -2091,7 +2243,7 @@ mod tests {
         let out = base.join("snap");
         std::fs::create_dir_all(&out).unwrap();
 
-        run_with(&out, "0", &[], || {
+        run_with(&out, "0", &[], &DEFAULT, || {
             std::fs::write(out.join("notes.txt"), "mine").unwrap();
             std::fs::create_dir(out.join(".git")).unwrap();
             std::fs::write(out.join(".git/HEAD"), "ref").unwrap();
@@ -2118,7 +2270,7 @@ mod tests {
         let out = base.join("snap");
         std::fs::create_dir_all(&out).unwrap();
 
-        let result = run_with(&out, "0", &[], || {
+        let result = run_with(&out, "0", &[], &DEFAULT, || {
             std::fs::write(out.join("manifest.yaml"), "theirs").unwrap();
             Ok(client_with("new", None))
         });
@@ -2378,7 +2530,7 @@ mod tests {
 
         for out in [&*base, file.as_path()] {
             let mut connected = false;
-            let err = run_with(out, "0", &[], || {
+            let err = run_with(out, "0", &[], &DEFAULT, || {
                 connected = true;
                 Ok(client_with("new", None))
             })
@@ -2398,7 +2550,7 @@ mod tests {
 
         for only in [Vec::new(), strings(&["Shared"])] {
             let mut connected = false;
-            let err = run_with(&out, "2\u{1b}", &only, || {
+            let err = run_with(&out, "2\u{1b}", &only, &DEFAULT, || {
                 connected = true;
                 Ok(client_with("new", None))
             })
@@ -2504,7 +2656,8 @@ mod tests {
     }
 
     /// The `folder` query value of every collection request, decoded, with
-    /// repeats of the same folder collapsed.
+    /// repeats of the same folder collapsed. `Prisma Access` counts as
+    /// `Shared`: some collections ask for that folder by its listed name.
     fn folders_requested(t: &FakeTransport) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for r in t.requests() {
@@ -2515,7 +2668,8 @@ mod tests {
             let name = raw
                 .replace("%20", " ")
                 .replace("%2F", "/")
-                .replace("%2E", ".");
+                .replace("%2E", ".")
+                .replace("Prisma Access", "Shared");
             if out.last() != Some(&name) {
                 out.push(name);
             }
@@ -2717,7 +2871,7 @@ mod tests {
         assert!(manifest.filter.is_empty());
         assert_eq!(top_level(&out), ["Other", "manifest.yaml"]);
         let raw = std::fs::read_to_string(out.join("manifest.yaml")).unwrap();
-        assert!(!raw.contains("filter"), "{raw}");
+        assert!(!raw.contains("\nfilter:"), "{raw}");
         std::fs::remove_dir_all(&out).unwrap();
     }
 
@@ -2812,7 +2966,8 @@ mod tests {
         for dir in top_level(&out) {
             if dir != "manifest.yaml" {
                 assert!(out.join(&dir).is_dir(), "{dir}");
-                assert_eq!(std::fs::read_dir(out.join(&dir)).unwrap().count(), 7);
+                let files = std::fs::read_dir(out.join(&dir)).unwrap().count();
+                assert_eq!(files, EXPORT_PATHS.len());
             }
         }
         assert!(out.join("manifest.yaml").is_file());
@@ -3269,7 +3424,8 @@ mod tests {
 
     /// The answers for one folder: no objects, then the two rule listings.
     fn folder_answers(pre: Vec<Value>, post: Vec<Value>) -> Vec<(u16, String)> {
-        let mut answers: Vec<(u16, String)> = (0..5).map(|_| page(Vec::new())).collect();
+        let objects = EXPORT_PATHS.iter().filter(|c| !c.ordered);
+        let mut answers: Vec<(u16, String)> = objects.map(|_| page(Vec::new())).collect();
         answers.push(page(pre));
         answers.push(page(post));
         answers
@@ -3345,7 +3501,7 @@ mod tests {
             ],
             "one request per attached snippet, after the folders, with or without a marker"
         );
-        assert_eq!(t.requests().len(), 2 + 14 + 3);
+        assert_eq!(t.requests().len(), 2 + 2 * EXPORT_PATHS.len() + 3);
         assert_eq!(
             top_level(&out),
             ["All", "Shared", "manifest.yaml", "snippets"]
@@ -3484,7 +3640,7 @@ mod tests {
     }
 
     fn pulled(client: &mut ScmClient, purpose: Purpose) -> Result<Pulled> {
-        pull(client, "0", &[], purpose)
+        pull(client, "0", &[], &DEFAULT, purpose)
     }
 
     const EXPORT: Purpose = Purpose::Export { previous: None };
@@ -3916,7 +4072,14 @@ mod tests {
         fn the_tenant_requests_are_two_listings_and_nothing_else() {
             let (mut client, t) = tenant("a");
             t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
-            pull(&mut client, "0", &[], Purpose::Export { previous: None }).unwrap();
+            pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
             let urls: Vec<String> = t
                 .tenant_requests()
                 .iter()
@@ -3961,7 +4124,14 @@ mod tests {
             let (mut client, t) = tenant("a");
             let denied = include_str!("../tests/fixtures/api/airs-error-access-denied.json");
             t.respond_tenant(403, denied).respond_tenant(403, denied);
-            let pulled = pull(&mut client, "0", &[], Purpose::Export { previous: None }).unwrap();
+            let pulled = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
             assert_eq!(
                 pulled.manifest.tenant,
                 Some(vec![TenantEntry {
@@ -4182,7 +4352,7 @@ mod tests {
         fn a_diff_or_import_pull_still_records_an_unavailable_api() {
             for purpose in [Purpose::Diff, Purpose::Import] {
                 let (mut client, _t) = tenant("a");
-                let pulled = pull(&mut client, "0", &[], purpose).unwrap();
+                let pulled = pull(&mut client, "0", &[], &DEFAULT, purpose).unwrap();
                 assert_eq!(pulled.manifest.tenant.unwrap()[0].unavailable.len(), 2);
             }
         }
@@ -4276,12 +4446,63 @@ mod tests {
             assert_eq!(read(&out.join("tenant/airs")), "not a directory");
         }
 
+        /// A snapshot from item 16 holds seven collections and tenant-level
+        /// files. An export of those seven collections reads no tenant-level
+        /// config, so it must not replace that snapshot.
+        #[test]
+        fn an_export_limited_to_collections_does_not_remove_tenant_level_files() {
+            let out = scratch("tenant-collection-limit");
+            let (mut full, t) = tenant("a");
+            t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+            export(&mut full, "0", &out, &[]).unwrap();
+            let mut manifest = snapshot::read_manifest(&out).unwrap();
+            manifest.collections = strings(snapshot::FIRST_COLLECTIONS);
+            snapshot::write_manifest(&out, &manifest).unwrap();
+            let before = read(&out.join("tenant/airs/topics.yaml"));
+
+            let (mut limited, t) = client_for(
+                &folder_listing(&[("Shared", "")]),
+                answers_for(snapshot::FIRST_COLLECTIONS, "b"),
+            );
+            let err =
+                export_of(&mut limited, "0", &out, &[], snapshot::FIRST_COLLECTIONS).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("also holds tenant-level config (airs)")
+                    && text.contains("--collection default"),
+                "{text}"
+            );
+            assert_eq!(t.requests().len(), 2, "no collection request was sent");
+            assert_eq!(read(&out.join("tenant/airs/topics.yaml")), before);
+        }
+
+        /// What a diff or an import reads at the tenant level is decided by
+        /// its caller, not by the number of collections it reads.
+        #[test]
+        fn a_pull_of_few_collections_reads_tenant_config_when_it_is_wanted() {
+            let seven = client::select_collections(&strings(snapshot::FIRST_COLLECTIONS)).unwrap();
+            for tenant_level in [true, false] {
+                let (mut client, t) = client_for(
+                    &folder_listing(&[("Shared", "")]),
+                    answers_for(snapshot::FIRST_COLLECTIONS, "a"),
+                );
+                t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
+                let wanted = Wanted {
+                    collections: seven.clone(),
+                    tenant_level,
+                };
+                let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
+                assert_eq!(pulled.manifest.tenant.is_some(), tenant_level);
+                assert_eq!(t.tenant_requests().len(), if tenant_level { 2 } else { 0 });
+            }
+        }
+
         #[test]
         fn a_diff_or_import_pull_reads_tenant_config_only_without_folder_names() {
             for purpose in [Purpose::Diff, Purpose::Import] {
                 let (mut client, t) = tenant("a");
                 t.respond_tenant(200, TOPICS).respond_tenant(200, PROFILES);
-                let pulled = pull(&mut client, "0", &[], purpose).unwrap();
+                let pulled = pull(&mut client, "0", &[], &DEFAULT, purpose).unwrap();
                 assert_eq!(t.tenant_requests().len(), 2);
                 assert!(pulled.manifest.tenant.is_some());
                 assert!(pulled
@@ -4292,10 +4513,519 @@ mod tests {
                         && items.len() == 1));
             }
             let (mut client, t) = tenant("a");
-            let pulled = pull(&mut client, "0", &["Shared".to_string()], Purpose::Diff).unwrap();
+            let pulled = pull(
+                &mut client,
+                "0",
+                &["Shared".to_string()],
+                &DEFAULT,
+                Purpose::Diff,
+            )
+            .unwrap();
             assert!(t.tenant_requests().is_empty());
             assert_eq!(pulled.manifest.tenant, None);
             let _ = AIRS.name;
         }
+    }
+
+    /// Answers for the collections `names` in registry order, one item each.
+    fn answers_for(names: &[&str], item: &str) -> Vec<(u16, String)> {
+        client::all_collections()
+            .filter(|c| names.contains(&c.name))
+            .map(|c| (200, one_rule_or_object(c, item)))
+            .collect()
+    }
+
+    fn collection_files(dir: &Path) -> Vec<String> {
+        top_level(dir)
+            .into_iter()
+            .map(|f| f.trim_end_matches(".yaml").to_string())
+            .collect()
+    }
+
+    /// Some collections know the folder the config API calls `Shared` only
+    /// by the name the folders listing gives it (seen live).
+    #[test]
+    fn a_collection_that_knows_the_listed_folder_name_is_asked_with_it() {
+        let out = scratch("listed-name");
+        let listing = folder_listing(&[("Prisma Access", "")]);
+        let (mut client, t) = client_for(&listing, full_answers(&["Shared"]));
+
+        export(&mut client, "0", &out, &[]).unwrap();
+
+        let asked = |collection: &str| -> String {
+            let needle = format!("/{collection}?folder=");
+            let urls = t.requests();
+            let url = &urls.iter().find(|r| r.url.contains(&needle)).unwrap().url;
+            url.split("?folder=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(asked("addresses"), "Shared");
+        assert_eq!(asked("profile-groups"), "Shared");
+        assert_eq!(asked("security-rules"), "Shared");
+        assert_eq!(asked("zones"), "Prisma%20Access");
+        assert_eq!(asked("log-forwarding-profiles"), "Prisma%20Access");
+        assert_eq!(top_level(&out), ["Shared", "manifest.yaml"]);
+        assert_eq!(names_in(&out, "zones"), ["Shared"]);
+    }
+
+    #[test]
+    fn an_export_limited_to_collections_reads_and_records_only_those() {
+        let out = scratch("collection-limit");
+        let wanted = ["tags", "addresses"];
+        let (mut client, t) = client_for(
+            &folder_listing(&[("Shared", "")]),
+            answers_for(&wanted, "x"),
+        );
+
+        export_of(&mut client, "0", &out, &[], &wanted).unwrap();
+
+        assert_eq!(t.requests().len(), 2 + 2, "token, folders, two collections");
+        assert!(t.tenant_requests().is_empty(), "no tenant-level request");
+        assert_eq!(collection_files(&out.join("Shared")), ["addresses", "tags"]);
+        let manifest = snapshot::read_manifest(&out).unwrap();
+        assert_eq!(manifest.collections, ["addresses", "tags"]);
+        assert!(manifest.ordered_collections.is_empty());
+        assert_eq!(manifest.snippets, None);
+        assert_eq!(manifest.tenant, None);
+        assert!(manifest.may_hold("tags") && !manifest.may_hold("zones"));
+    }
+
+    #[test]
+    fn an_export_never_narrows_the_collections_of_the_snapshot_it_replaces() {
+        let out = scratch("collection-narrow");
+        let listing = folder_listing(&[("Shared", "")]);
+        let (mut a, _) = client_for(&listing, answers_for(&["tags", "addresses"], "old"));
+        export_of(&mut a, "0", &out, &[], &["tags", "addresses"]).unwrap();
+        let before = std::fs::read_to_string(out.join("manifest.yaml")).unwrap();
+
+        let (mut b, t) = client_for(&listing, answers_for(&["tags"], "new"));
+        let err = export_of(&mut b, "0", &out, &[], &["tags"]).unwrap_err();
+
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("also holds the collection(s) addresses")
+                && text.contains("--collection"),
+            "{text}"
+        );
+        assert_eq!(t.requests().len(), 2, "no collection request was sent");
+        assert_eq!(
+            std::fs::read_to_string(out.join("manifest.yaml")).unwrap(),
+            before
+        );
+        assert_eq!(names_in(&out, "tags"), ["old"]);
+
+        // Widening is fine, and so is the same selection again.
+        let wider = ["tags", "addresses", "services"];
+        let (mut c, _) = client_for(&listing, answers_for(&wider, "new"));
+        export_of(&mut c, "0", &out, &[], &wider).unwrap();
+        assert_eq!(
+            collection_files(&out.join("Shared")),
+            ["addresses", "services", "tags"]
+        );
+    }
+
+    #[test]
+    fn an_export_of_the_default_set_replaces_a_snapshot_with_fewer_collections() {
+        let out = scratch("collection-widen");
+        let listing = folder_listing(&[("Shared", "")]);
+        let (mut a, _) = client_for(&listing, answers_for(&["tags"], "old"));
+        export_of(&mut a, "0", &out, &[], &["tags"]).unwrap();
+
+        let (mut b, _) = client_for(&listing, full_answers(&["new"]));
+        export(&mut b, "0", &out, &[]).unwrap();
+
+        assert_eq!(top_level(&out.join("Shared")).len(), EXPORT_PATHS.len());
+        assert_eq!(names_in(&out, "tags"), ["new"]);
+    }
+
+    /// A refusal can be a passing failure. When the previous snapshot has
+    /// the collection for that folder, the export stops and keeps it.
+    #[test]
+    fn a_collection_that_was_exported_and_is_refused_now_stops_the_export() {
+        let out = scratch("collection-now-refused");
+        let listing = folder_listing(&[("Shared", "")]);
+        let (mut a, _) = client_for(&listing, answers_for(&["addresses", "tags"], "old"));
+        export_of(&mut a, "0", &out, &[], &["addresses", "tags"]).unwrap();
+
+        let mut answers = answers_for(&["addresses"], "new");
+        answers.push((400, FOLDER_MISSING.to_string()));
+        let (mut b, _) = client_for(&listing, answers);
+        let err = export_of(&mut b, "0", &out, &[], &["addresses", "tags"]).unwrap_err();
+
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("the snapshot in --out holds Shared/tags, and the API does not list it"),
+            "{text}"
+        );
+        assert_eq!(names_in(&out, "tags"), ["old"]);
+        assert_eq!(names_in(&out, "addresses"), ["old"]);
+    }
+
+    #[test]
+    fn a_collection_refused_before_and_now_stays_recorded_as_unavailable() {
+        let out = scratch("collection-still-refused");
+        let listing = folder_listing(&[("Shared", "")]);
+        for round in ["first", "second"] {
+            let mut answers = answers_for(&["addresses"], round);
+            answers.push((400, FOLDER_MISSING.to_string()));
+            let (mut c, _) = client_for(&listing, answers);
+            export_of(&mut c, "0", &out, &[], &["addresses", "tags"]).unwrap();
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(manifest.folders[0].unavailable, ["tags"], "{round}");
+            assert_eq!(names_in(&out, "addresses"), [round]);
+        }
+    }
+
+    /// `applications` lists a large predefined catalog in every folder, so
+    /// it is read only when it is named, with its own page size, and the
+    /// catalog entries are left out.
+    #[test]
+    fn applications_are_read_on_request_and_without_the_predefined_catalog() {
+        let out = scratch("applications");
+        let listing = folder_listing(&[("Shared", "")]);
+        let apps = include_str!("../tests/fixtures/api/applications.json");
+        let mut answers = answers_for(&["tags"], "t");
+        answers.push((200, apps.to_string()));
+        let (mut client, t) = client_for(&listing, answers);
+
+        export_of(&mut client, "0", &out, &[], &["applications", "tags"]).unwrap();
+
+        let last = t.requests().last().unwrap().url.clone();
+        assert!(
+            last.ends_with("/applications?folder=Shared&limit=1000&offset=0"),
+            "{last}"
+        );
+        assert_eq!(names_in(&out, "applications"), ["example-custom-app"]);
+        let manifest = snapshot::read_manifest(&out).unwrap();
+        assert_eq!(manifest.collections, ["tags", "applications"]);
+
+        let (mut usual, t) = client_for(&listing, full_answers(&["x"]));
+        export(&mut usual, "0", &scratch("applications-default"), &[]).unwrap();
+        assert!(t
+            .requests()
+            .iter()
+            .all(|r| !r.url.contains("/applications?")));
+    }
+
+    #[test]
+    fn a_secret_the_api_lists_is_not_written_to_the_snapshot() {
+        let out = scratch("secret");
+        let listing = folder_listing(&[("Shared", "")]);
+        let users = include_str!("../tests/fixtures/api/local-users.json");
+        let (mut client, _) = client_for(&listing, vec![(200, users.to_string())]);
+
+        export_of(&mut client, "0", &out, &[], &["local-users"]).unwrap();
+
+        let text = std::fs::read_to_string(out.join("Shared/local-users.yaml")).unwrap();
+        assert!(!text.contains("example-secret-value"), "{text}");
+        assert_eq!(
+            text,
+            "- folder: Shared\n  name: example-local-users\n  password: <secret not exported>\n"
+        );
+    }
+
+    /// Snippets are read when any rulebase is selected, and the manifest
+    /// then lists their directories, so a second run finds them owned.
+    #[test]
+    fn an_export_of_one_rulebase_records_the_snippets_it_writes() {
+        let out = scratch("snippets-post-only");
+        let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+        for round in 0..2 {
+            let mut answers = vec![
+                page(vec![marker(1, "s", "Shared"), rule(1, "a", "Shared")]),
+                page(vec![json!({"id": "p", "name": "p", "position": "post"})]),
+            ];
+            answers.push(page(vec![
+                json!({"id": "s1", "name": "in-snippet", "snippet": "s",
+                                           "action": "allow"}),
+            ]));
+            let (mut client, t) = client_for(&listing, answers);
+            export_of(&mut client, "0", &out, &[], &["security-rules-post"])
+                .unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+            assert_eq!(snippets_asked(&t).len(), 1, "round {round}");
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            let data = manifest.snippets.expect("snippet data is recorded");
+            assert_eq!(data.exported.len(), 1);
+            assert_eq!(manifest.collections, ["security-rules-post"]);
+            assert_eq!(top_level(&out), ["Shared", "manifest.yaml", "snippets"]);
+            assert_eq!(
+                collection_files(&out.join("Shared")),
+                ["security-rules-post"]
+            );
+        }
+    }
+
+    #[test]
+    fn an_export_without_a_rulebase_reads_no_snippet() {
+        let out = scratch("snippets-none");
+        let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+        let (mut client, t) = client_for(&listing, answers_for(&["tags"], "t"));
+        export_of(&mut client, "0", &out, &[], &["tags"]).unwrap();
+        assert!(snippets_asked(&t).is_empty());
+        assert_eq!(snapshot::read_manifest(&out).unwrap().snippets, None);
+        assert_eq!(top_level(&out), ["Shared", "manifest.yaml"]);
+    }
+
+    /// A manifest from before item 11 lists no collections. It holds the
+    /// seven of that time, so an export of fewer would remove files.
+    #[test]
+    fn a_snapshot_without_a_collection_list_counts_as_holding_the_first_seven() {
+        let mut old = Manifest {
+            tsg_id: "0".into(),
+            exported_at: "2026-12-04T00:00:00Z".into(),
+            tool_version: "0.1.0".into(),
+            folders: vec![FolderEntry::plain("Shared")],
+            skipped_folders: Vec::new(),
+            filter: Vec::new(),
+            ordered_collections: Vec::new(),
+            collections: Vec::new(),
+            before_discovery: false,
+            snippets: None,
+            tenant: None,
+        };
+        let pick = |names: &[&str]| -> Vec<&'static Collection> {
+            client::select_collections(&strings(names)).unwrap()
+        };
+        assert_eq!(
+            collections_left_out(&old, &pick(&["tags", "addresses"])),
+            [
+                "address-groups",
+                "services",
+                "service-groups",
+                "security-rules",
+                "security-rules-post"
+            ]
+        );
+        assert!(collections_left_out(&old, &pick(&[])).is_empty());
+        old.collections = strings(&["tags", "zones"]);
+        assert_eq!(collections_left_out(&old, &pick(&["tags"])), ["zones"]);
+    }
+
+    /// The folder threshold is the number of selected collections: a folder
+    /// that refuses both of two selected collections has nothing to export.
+    #[test]
+    fn a_folder_that_refuses_every_selected_collection_is_skipped() {
+        let out = scratch("collection-skip");
+        let listing = folder_listing(&[("A", ""), ("B", "")]);
+        let mut answers = answers_for(&["addresses", "tags"], "a");
+        answers.push((400, FOLDER_MISSING.to_string()));
+        answers.push((400, FOLDER_MISSING.to_string()));
+        let (mut client, _) = client_for(&listing, answers);
+        export_of(&mut client, "0", &out, &[], &["addresses", "tags"]).unwrap();
+        let manifest = snapshot::read_manifest(&out).unwrap();
+        assert_eq!(manifest.skipped_folders, ["B"]);
+        assert_eq!(manifest.folders.len(), 1);
+        assert_eq!(top_level(&out), ["A", "manifest.yaml"]);
+    }
+
+    /// A worker transport that answers by URL, for `ScmClient::prefetch`.
+    #[derive(Clone, Default)]
+    struct ByUrl {
+        answers: std::sync::Arc<std::sync::Mutex<BTreeMap<String, (u16, String)>>>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl crate::http::Transport for ByUrl {
+        fn send(
+            &self,
+            req: &crate::http::Request,
+        ) -> std::result::Result<crate::http::Response, crate::http::HttpError> {
+            self.seen.lock().unwrap().push(req.url.clone());
+            let answers = self.answers.lock().unwrap();
+            match answers.get(&req.url) {
+                Some((0, text)) => Err(crate::http::HttpError::Network(text.clone())),
+                Some((status, body)) => Ok(crate::http::Response {
+                    status: *status,
+                    headers: Vec::new(),
+                    body: body.clone().into_bytes(),
+                }),
+                None => panic!("a worker was asked for {}", req.url),
+            }
+        }
+    }
+
+    fn files_text(pulled: &Pulled) -> String {
+        pulled
+            .files
+            .iter()
+            .map(|(dir, c, items)| {
+                format!(
+                    "{dir}/{c}\n{}",
+                    crate::yaml::emit(&Value::Array(items.clone()))
+                )
+            })
+            .collect()
+    }
+
+    /// Fetching ahead changes nothing but the time: the same answers give
+    /// the same pull whether they are requested in order or by one or four
+    /// workers, with a refused collection and an expired token among them.
+    #[test]
+    fn a_pull_with_workers_gives_the_same_snapshot_as_one_without() {
+        let listing = folder_listing(&[("Prisma Access", "")]);
+        let answer = |c: &Collection| -> (u16, String) {
+            match c.name {
+                "qos-profiles" => (400, FOLDER_MISSING.to_string()),
+                "regions" => (200, json!({"data": [{"id": "r1", "name": "b"}, {"id": "r2", "name": "a"}], "total": 2}).to_string()),
+                _ => (200, one_rule_or_object(c, c.name)),
+            }
+        };
+        let in_order: Vec<(u16, String)> = EXPORT_PATHS.iter().map(answer).collect();
+        let (mut plain, t) = client_for(&listing, in_order);
+        let expected = pull(&mut plain, "0", &[], &DEFAULT, Purpose::Diff).unwrap();
+        let urls: Vec<String> = t.requests()[2..2 + EXPORT_PATHS.len()]
+            .iter()
+            .map(|r| r.url.clone())
+            .collect();
+        assert!(urls
+            .iter()
+            .any(|u| u.contains("/zones?folder=Prisma%20Access&")));
+
+        for jobs in [1, 4] {
+            let workers = ByUrl::default();
+            for (c, url) in EXPORT_PATHS.iter().zip(&urls) {
+                let ahead = match c.name {
+                    "tags" => (401, "expired".to_string()),
+                    _ => answer(c),
+                };
+                workers.answers.lock().unwrap().insert(url.clone(), ahead);
+            }
+            // The main transport gets the token, the folders, and what the
+            // 401 costs: a new token and every listing from `tags` on,
+            // because the other answers of the expired token are dropped.
+            let tags_at = EXPORT_PATHS.iter().position(|c| c.name == "tags").unwrap();
+            let mut main = vec![(200, token_body("tok-2", 900))];
+            main.extend(EXPORT_PATHS[tags_at..].iter().map(answer));
+            let (client, t) = client_for(&listing, main);
+            let shared = workers.clone();
+            let factory: client::TransportFactory =
+                Box::new(move || Ok(Box::new(shared.clone()) as Box<dyn crate::http::Transport>));
+            let mut client = client.with_workers(factory, jobs);
+            let pulled = pull(&mut client, "0", &[], &DEFAULT, Purpose::Diff).unwrap();
+
+            assert_eq!(files_text(&pulled), files_text(&expected), "jobs {jobs}");
+            assert_eq!(
+                pulled.manifest.folders, expected.manifest.folders,
+                "jobs {jobs}"
+            );
+            assert_eq!(pulled.manifest.collections, expected.manifest.collections);
+            assert_eq!(pulled.ids.len(), expected.ids.len(), "jobs {jobs}");
+            let mut seen = workers.seen.lock().unwrap().clone();
+            seen.sort();
+            let mut wanted = urls.clone();
+            wanted.sort();
+            assert_eq!(
+                seen, wanted,
+                "every first page went to a worker, jobs {jobs}"
+            );
+            let sent = t.requests();
+            assert_eq!(
+                sent.len(),
+                2 + 1 + (EXPORT_PATHS.len() - tags_at),
+                "token, folders, new token, and the listings after the 401, jobs {jobs}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_network_error_of_a_worker_fails_the_pull_at_that_collection() {
+        let listing = folder_listing(&[("Shared", "")]);
+        let workers = ByUrl::default();
+        let base = "https://api.strata.paloaltonetworks.com";
+        let url =
+            |c: &str| format!("{base}/config/objects/v1/{c}?folder=Shared&limit=200&offset=0");
+        {
+            let mut answers = workers.answers.lock().unwrap();
+            answers.insert(
+                url("addresses"),
+                (200, json!({"data": [], "total": 0}).to_string()),
+            );
+            answers.insert(url("tags"), (0, "connection lost".to_string()));
+        }
+        let (client, t) = client_for(&listing, Vec::new());
+        let shared = workers.clone();
+        let factory: client::TransportFactory =
+            Box::new(move || Ok(Box::new(shared.clone()) as Box<dyn crate::http::Transport>));
+        let mut client = client.with_workers(factory, 2);
+        let wanted = Wanted::for_export(
+            client::select_collections(&strings(&["addresses", "tags"])).unwrap(),
+        );
+        let err = match pull(&mut client, "0", &[], &wanted, Purpose::Diff) {
+            Err(e) => format!("{e:#}"),
+            Ok(_) => panic!("the pull must fail"),
+        };
+        assert!(
+            err.contains("export folder `Shared`")
+                && err.contains("/config/objects/v1/tags")
+                && err.contains("connection lost"),
+            "{err}"
+        );
+        assert_eq!(t.requests().len(), 2, "nothing was asked again");
+    }
+
+    /// A collection that knows `Shared` as `Prisma Access` returns that
+    /// name in the objects defined there, also in the listing of a folder
+    /// below. The snapshot holds the config name in both, and the ids are
+    /// recorded under it. A collection that says `Shared` itself, and an
+    /// object of another folder, are left alone.
+    #[test]
+    fn the_listed_folder_name_in_an_object_is_written_as_the_config_name() {
+        let out = scratch("listed-name-in-object");
+        let listing = folder_listing(&[("Prisma Access", ""), ("Child", "Prisma Access")]);
+        let zone = json!({"id": "z1", "name": "z", "folder": "Prisma Access"});
+        let own = json!({"id": "z2", "name": "own", "folder": "Child"});
+        let tag = json!({"id": "t1", "name": "t", "folder": "Prisma Access"});
+        let page_of = |items: Vec<Value>| -> (u16, String) {
+            let total = items.len();
+            (200, json!({"data": items, "total": total}).to_string())
+        };
+        let mut answers = Vec::new();
+        for folder in ["Shared", "Child"] {
+            // Registry order: tags comes before zones.
+            answers.push(page_of(vec![tag.clone()]));
+            answers.push(page_of(match folder {
+                "Shared" => vec![zone.clone()],
+                _ => vec![zone.clone(), own.clone()],
+            }));
+        }
+        let (mut client, _) = client_for(&listing, answers);
+        let ids = export_of(&mut client, "0", &out, &[], &["zones", "tags"]).unwrap();
+
+        let folder_of = |dir: &str, c: &str| -> Vec<(String, String)> {
+            snapshot::read_collection(&out.join(dir), c)
+                .unwrap()
+                .iter()
+                .map(|v| {
+                    let text = |k: &str| v[k].as_str().unwrap().to_string();
+                    (text("name"), text("folder"))
+                })
+                .collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(folder_of("Shared", "zones"), [pair("z", "Shared")]);
+        assert_eq!(
+            folder_of("Child", "zones"),
+            [pair("own", "Child"), pair("z", "Shared")]
+        );
+        // `tags` is not such a collection, so its answer is kept as it is.
+        assert_eq!(folder_of("Shared", "tags"), [pair("t", "Prisma Access")]);
+        let key = snapshot::ObjectKey::of(&json!({"name": "z", "folder": "Shared"}), "Shared");
+        assert!(matches!(
+            ids.get("zones", &key),
+            snapshot::IdLookup::Known("z1")
+        ));
+    }
+
+    #[test]
+    fn a_folder_with_many_refused_collections_gets_a_short_warning_list() {
+        let few = strings(&["a", "b"]);
+        assert_eq!(short_list(&few), "a, b");
+        let many = strings(&["a", "b", "c", "d", "e", "f", "g"]);
+        assert_eq!(short_list(&many), "a, b, c, and 4 more collections");
     }
 }
