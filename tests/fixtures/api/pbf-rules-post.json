@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"action": {"forward": {"egress_interface": "example-ethernet-interfaces", "nexthop": {"ip_address": "192.0.2.1"}}}, "application": ["any"], "destination": ["any"], "folder": "Shared", "from": {"zone": ["example-zones"]}, "id": "00000000-0000-4000-8000-000000001817", "name": "example-pbf-rules-post", "service": ["any"], "source": ["example-addresses"], "source_user": ["any"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

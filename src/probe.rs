@@ -276,10 +276,12 @@ mod tests {
         let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
         assert_eq!(urls.len(), 1 + 1 + EXPORT_PATHS.len());
         assert!(urls[1].ends_with("/config/setup/v1/folders?limit=200"));
-        assert!(urls
-            .last()
-            .unwrap()
-            .ends_with("security-rules?folder=Shared&position=post&limit=1&offset=0"));
+        let last = urls.last().unwrap();
+        assert!(
+            last.contains("/network_packet_broker_rules?folder="),
+            "{last}"
+        );
+        assert!(last.ends_with("&position=post&limit=1&offset=0"), "{last}");
     }
 
     fn folders_body() -> String {

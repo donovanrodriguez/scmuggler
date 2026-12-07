@@ -5,7 +5,8 @@
 //!
 //! - a folder: the collections in `client::EXPORT_PATHS`, listed with
 //!   `folder=<name>` and written to `<dir>/<collection>.yaml`
-//! - a snippet: `client::SNIPPET_RULES`, listed with `snippet=<name>` and
+//! - a snippet: the rules of every rulebase
+//!   (`client::snippet_collections`), listed with `snippet=<name>` and
 //!   written to `snippets/<dir>/<collection>.yaml`
 //! - the tenant: the collections of a `TenantApi`, which belong to no folder
 //!   and are written to `tenant/<api>/<collection>.yaml`

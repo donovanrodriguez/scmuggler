@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"authentication_enforcement": "default-no-captive-portal", "category": ["any"], "destination": ["example-addresses"], "folder": "Shared", "from": ["example-zones"], "id": "00000000-0000-4000-8000-000000001805", "name": "example-authentication-rules-post", "service": ["service-http"], "source": ["any"], "source_user": ["any"], "to": ["any"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

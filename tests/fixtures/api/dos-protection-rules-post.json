@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"action": {"protect": {}}, "destination": ["any"], "folder": "Shared", "from": {"zone": ["example-zones"]}, "id": "00000000-0000-4000-8000-000000001820", "name": "example-dos-protection-rules-post", "protection": {"aggregate": {"profile": "example-dos-protection-profiles"}}, "service": ["any"], "source": ["example-addresses"], "source_user": ["any"], "to": {"zone": ["example-zones"]}}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

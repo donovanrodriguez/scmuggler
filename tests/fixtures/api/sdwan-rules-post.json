@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"action": {"traffic_distribution_profile": "example-sdwan-traffic-distribution-profiles"}, "application": ["any"], "destination": ["any"], "folder": "Shared", "from": ["example-zones"], "id": "00000000-0000-4000-8000-000000001823", "name": "example-sdwan-rules-post", "path_quality_profile": "example-sdwan-path-quality-profiles", "service": ["any"], "source": ["example-addresses"], "source_user": ["any"], "to": ["example-zones"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

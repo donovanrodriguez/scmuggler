@@ -2005,3 +2005,138 @@ fn collections_neither_snapshot_was_exported_with_are_not_reported() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(!text.contains('?'), "{text}");
 }
+
+/// A snapshot with the snippet `s`. With `rulebases`, it also holds
+/// decryption and NAT rules in the folder and in the snippet, as an export
+/// since item 18 writes them; without, it is a snapshot from before.
+fn rulebase_snapshot(name: &str, rulebases: bool) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("diff-cli")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Shared")).unwrap();
+    std::fs::create_dir_all(dir.join("snippets/s")).unwrap();
+    let mut held = vec!["tags", "security-rules", "security-rules-post"];
+    let mut ordered = vec!["security-rules", "security-rules-post"];
+    if rulebases {
+        held.extend(["decryption-rules", "nat-rules"]);
+        ordered.extend(["decryption-rules", "nat-rules"]);
+    }
+    let list = |names: &[&str]| -> String { names.iter().map(|n| format!("  - {n}\n")).collect() };
+    let mut manifest = format!(
+        "attached_snippets:\n  - folder: Shared\n    snippets:\n      - s\n\
+         collections:\n{}exported_at: \"2026-12-04T00:00:00Z\"\n\
+         folders:\n  - dir: Shared\n    name: Shared\nordered_collections:\n{}",
+        list(&held),
+        list(&ordered)
+    );
+    if rulebases {
+        manifest.push_str(
+            "snippet_collections:\n  - security-rules\n  - decryption-rules\n  - nat-rules\n",
+        );
+    }
+    manifest
+        .push_str("snippets:\n  - dir: s\n    name: s\ntool_version: \"0.1.0\"\ntsg_id: \"1\"\n");
+    std::fs::write(dir.join("manifest.yaml"), manifest).unwrap();
+    for name in held {
+        std::fs::write(dir.join(format!("Shared/{name}.yaml")), "[]\n").unwrap();
+    }
+    std::fs::write(dir.join("snippets/s/security-rules.yaml"), "[]\n").unwrap();
+    if rulebases {
+        let folder_rule = "- action: decrypt\n  folder: Shared\n  name: local\n";
+        let nat_rule = "- folder: Shared\n  name: out\n  service: any\n";
+        let snippet_rule = "- action: decrypt\n  name: from-snippet\n  snippet: s\n";
+        std::fs::write(dir.join("Shared/decryption-rules.yaml"), folder_rule).unwrap();
+        std::fs::write(dir.join("Shared/nat-rules.yaml"), nat_rule).unwrap();
+        std::fs::write(dir.join("snippets/s/decryption-rules.yaml"), snippet_rule).unwrap();
+        std::fs::write(dir.join("snippets/s/nat-rules.yaml"), "[]\n").unwrap();
+    }
+    dir
+}
+
+/// The rules of the rulebases an older snapshot does not hold are never
+/// adds or deletes, in the folder and in the snippet, in either direction.
+#[test]
+fn an_older_snapshot_against_one_with_more_rulebases_prints_only_question_lines() {
+    let old = rulebase_snapshot("rulebases-old", false);
+    let new = rulebase_snapshot("rulebases-new", true);
+    for (a, b) in [(&old, &new), (&new, &old)] {
+        let out = run_diff(a, b);
+        assert_eq!(out.status.code(), Some(1));
+        let not_listed = |what: &str| {
+            format!(
+                "? {what}: not exported to {} (its manifest does not list this collection), \
+                 not compared",
+                old.display()
+            )
+        };
+        let no_snippet_rules = |rulebase: &str| {
+            format!(
+                "? snippet rules/{rulebase}: not exported to {} (its snippets hold no rules of \
+                 this rulebase), not compared",
+                old.display()
+            )
+        };
+        assert_eq!(
+            changes(&out)[..4],
+            [
+                not_listed("Shared/decryption-rules"),
+                not_listed("Shared/nat-rules"),
+                no_snippet_rules("decryption-rules"),
+                no_snippet_rules("nat-rules"),
+            ]
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.ends_with("no differences in what was compared; 4 marked `?` not compared\n"),
+            "{stdout}"
+        );
+    }
+    let same = run_diff(&new, &new);
+    assert_eq!(same.status.code(), Some(0));
+    std::fs::remove_dir_all(old).unwrap();
+    std::fs::remove_dir_all(new).unwrap();
+}
+
+/// A snippet file the manifest names must be there, for every rulebase.
+#[test]
+fn a_missing_snippet_file_of_a_listed_rulebase_fails() {
+    let damaged = rulebase_snapshot("rulebases-damaged", true);
+    let whole = rulebase_snapshot("rulebases-whole", true);
+    std::fs::remove_file(damaged.join("snippets/s/nat-rules.yaml")).unwrap();
+    for (a, b) in [(&damaged, &whole), (&whole, &damaged)] {
+        let out = run_diff(a, b);
+        assert!(errored(&out));
+        assert!(out.stdout.is_empty(), "nothing is printed before a failure");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("rulebases-damaged"), "{stderr}");
+        assert!(
+            stderr.contains("lists the snippet s, but the snapshot has no nat-rules file for it"),
+            "{stderr}"
+        );
+    }
+    std::fs::remove_dir_all(damaged).unwrap();
+    std::fs::remove_dir_all(whole).unwrap();
+}
+
+/// A manifest that names a snippet rulebase this version does not know is
+/// refused, so its file cannot drop out of a comparison unseen.
+#[test]
+fn an_unknown_snippet_rulebase_in_a_manifest_fails() {
+    let odd = rulebase_snapshot("rulebases-unknown", true);
+    let path = odd.join("manifest.yaml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace("  - nat-rules\nsnippets:", "  - future-rules\nsnippets:"),
+    )
+    .unwrap();
+    let out = run_diff(&odd, &odd);
+    assert!(errored(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("snippet_collections[2] is not a rulebase this version"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(odd).unwrap();
+}

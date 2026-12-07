@@ -2,7 +2,6 @@
 //! rules of the attached snippets, and the tenant-level collections in
 //! scope::TENANT_APIS, and write a snapshot.
 
-use crate::client::SNIPPET_RULES;
 use crate::client::{self, ClientError, Collection, ScmClient, EXPORT_PATHS};
 use crate::config::Config;
 use crate::error::{bail, Context, Error, Result};
@@ -441,10 +440,12 @@ pub enum Purpose<'a> {
 }
 
 /// Lists the tenant's folders and every collection in `EXPORT_PATHS` for
-/// each selected one, canonicalized, then the security rules of every
-/// snippet that has a marker in one of the rule listings, and, when `only`
-/// is empty, the tenant-level collections of `scope::TENANT_APIS`. Writes
-/// nothing to disk; progress and warnings go to stderr.
+/// each selected one, canonicalized, then the rules of every snippet that
+/// is attached to a read folder or has a marker in one of the rule
+/// listings (one listing per rulebase path among the collections), and,
+/// when `only` is empty, the tenant-level collections of
+/// `scope::TENANT_APIS`. Writes nothing to disk; progress and warnings go
+/// to stderr.
 pub fn pull(
     client: &mut ScmClient,
     tsg_id: &str,
@@ -453,7 +454,7 @@ pub fn pull(
     purpose: Purpose,
 ) -> Result<Pulled> {
     let collections = wanted.collections.as_slice();
-    // Snippets hold security rules, so they are read when a rulebase is.
+    // Snippets hold rules, so they are read when a rulebase is.
     let whole = wanted.tenant_level;
     let with_rules = collections.iter().any(|c| c.ordered);
     let (previous, lenient, verb, purpose_noun) = match purpose {
@@ -570,7 +571,7 @@ pub fn pull(
         let name = &folder.name;
         let shown = text::printable(name);
         let mut unavailable = Vec::new();
-        let mut rule_listings = None;
+        let mut rule_listings: BTreeMap<&str, Vec<(&'static str, Listed)>> = BTreeMap::new();
         let was_held = |c: &Collection| {
             previous.is_some_and(|p| {
                 p.may_hold(c.name)
@@ -589,7 +590,9 @@ pub fn pull(
             eprint!("{verb} {shown}/{} ... ", c.name);
             let asked = c.folder_query(name, folder.listed_as.as_deref());
             let listed = if rulebase(c).is_some() {
-                let listings = rule_listings.get_or_insert_with(|| list_rulebases(client, name));
+                let listings = rule_listings
+                    .entry(c.path)
+                    .or_insert_with(|| list_rulebases(client, c.path, asked));
                 match listings.iter().position(|(n, _)| *n == c.name) {
                     Some(at) => listings.swap_remove(at).1,
                     None => client
@@ -651,8 +654,8 @@ pub fn pull(
             if let Some(note) = position_note {
                 warn(&mut warnings, note);
             }
-            if c.name == "security-rules" {
-                if let Some(w) = content_warning("", &items, purpose_noun, &is_marker) {
+            if c.warns_without_content() {
+                if let Some(w) = content_warning(c, "", &items, purpose_noun, &is_marker) {
                     warn(&mut warnings, w);
                 }
             }
@@ -690,8 +693,13 @@ pub fn pull(
     if entries.is_empty() && (!lenient || only.is_empty()) {
         bail!("the API lists no collection for any of the tenant's folders");
     }
+    let snippet_collections = client::snippet_collections(collections);
     let mut snippets = Snippets {
         attached,
+        collections: match snippet_collections.as_slice() {
+            [only] if only.name == client::SNIPPET_SECURITY_RULES => Vec::new(),
+            held => held.iter().map(|c| c.name.to_string()).collect(),
+        },
         ..Snippets::default()
     };
     // Every snippet attached to an exported folder or to a folder above it
@@ -722,33 +730,66 @@ pub fn pull(
                 text::printable(other)
             );
         }
-        let c = &SNIPPET_RULES;
-        eprint!("{verb} snippet {shown}/{} ... ", c.name);
-        match client.list_snippet(c.path, name, c.query) {
-            Ok(items) => {
-                let items = snapshot::canonicalize(items, c);
-                eprintln!("{}", items.len());
-                let of_snippet = format!(" of snippet `{shown}`");
-                let other_schema = |i: &Value| i.get("policy_type") == Some(&"Internet".into());
-                if let Some(w) = content_warning(&of_snippet, &items, purpose_noun, &other_schema) {
-                    warn(&mut warnings, w);
+        let mut read: Vec<(&'static str, Vec<Value>)> = Vec::new();
+        let mut refused = false;
+        for c in &snippet_collections {
+            eprint!("{verb} snippet {shown}/{} ... ", c.name);
+            match client.list_snippet(c.path, name, c.query) {
+                Ok(items) => {
+                    let items = snapshot::canonicalize(items, c);
+                    eprintln!("{}", items.len());
+                    if c.warns_without_content() {
+                        let of_snippet = format!(" of snippet `{shown}`");
+                        let other_schema =
+                            |i: &Value| i.get("policy_type") == Some(&"Internet".into());
+                        let warning =
+                            content_warning(c, &of_snippet, &items, purpose_noun, &other_schema);
+                        if let Some(w) = warning {
+                            warn(&mut warnings, w);
+                        }
+                    }
+                    read.push((c.name, items));
                 }
-                files.push((snapshot::snippet_dir(&dir), c.name, items));
-                snippets.exported.push(SnippetEntry {
-                    name: name.clone(),
-                    dir,
-                });
-            }
-            Err(e @ ClientError::SnippetUnavailable { .. }) => {
-                eprintln!("not available");
-                eprintln!("warning: {e}");
-                snippets.skipped.push(name.clone());
-            }
-            Err(e) => {
-                eprintln!("failed");
-                return Err(e).with_context(|| format!("export snippet `{shown}`"));
+                Err(e @ ClientError::SnippetUnavailable { .. }) => {
+                    eprintln!("not available");
+                    let was_held = previous.is_some_and(|p| {
+                        let held = p.snippets.as_ref();
+                        held.is_some_and(|s| s.entry(name).is_some() && s.held().contains(&c.name))
+                    });
+                    if was_held {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "the snapshot in --out holds the {} of snippet `{shown}`, and \
+                                 the API does not list them now; the export stops and the \
+                                 previous snapshot is unchanged (export to another directory \
+                                 if the tenant no longer serves them)",
+                                c.name
+                            )
+                        });
+                    }
+                    eprintln!("warning: {e}");
+                    refused = true;
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("failed");
+                    return Err(e).with_context(|| format!("export snippet `{shown}`"));
+                }
             }
         }
+        // A snippet the API refuses for one rulebase is not held at all,
+        // so a snippet directory always has every file the manifest names.
+        if refused {
+            snippets.skipped.push(name.clone());
+            continue;
+        }
+        for (collection, items) in read {
+            files.push((snapshot::snippet_dir(&dir), collection, items));
+        }
+        snippets.exported.push(SnippetEntry {
+            name: name.clone(),
+            dir,
+        });
     }
     // Tenant-level config belongs to no folder, so a pull that is limited
     // to some folders leaves it out.
@@ -1140,13 +1181,17 @@ fn rulebase(c: &Collection) -> Option<&'static str> {
         .map(|(_, v)| *v)
 }
 
-/// Lists every `position` collection of `folder`, in `EXPORT_PATHS` order,
-/// and splits the answers with `split_listings`. It stops after the first
-/// answer that would end the export, so no request follows a failure.
-fn list_rulebases(client: &mut ScmClient, folder: &str) -> Vec<(&'static str, Listed)> {
+/// Lists every rulebase of `path` for one folder, in `EXPORT_PATHS` order,
+/// and splits the answers with `split_listings`. `folder` is the query
+/// value. It stops after the first answer that would end the export, so no
+/// request follows a failure.
+fn list_rulebases(client: &mut ScmClient, path: &str, folder: &str) -> Vec<(&'static str, Listed)> {
     let mut listings = Vec::new();
-    for c in EXPORT_PATHS.iter().filter(|c| rulebase(c).is_some()) {
-        let answer = client.list_all(c.path, folder, c.query);
+    for c in EXPORT_PATHS
+        .iter()
+        .filter(|c| c.path == path && rulebase(c).is_some())
+    {
+        let answer = client.list_collection(c, folder);
         let fatal =
             matches!(&answer, Err(e) if !matches!(e, ClientError::FolderUnavailable { .. }));
         listings.push((c, answer));
@@ -1285,26 +1330,29 @@ fn position_warning(collection: &str, folder_shown: &str, inferred: usize) -> Op
     })
 }
 
-/// Warns about security rules listed without content: no `action`, and not
-/// one of the items `skip` names (snippet markers in a folder listing, web
-/// security rules in a snippet's). `scope` goes after `security-rules` in
-/// the text. The caller leaves out the post rulebase, whose rules have
-/// another schema.
+/// Warns about rules listed without content: no `Collection::content_key`
+/// of `c`, and not one of the items `skip` names (snippet markers in a
+/// folder listing, web security rules in a snippet's). `scope` goes after
+/// the collection name in the text. The caller asks only for a collection
+/// with `Collection::warns_without_content`.
 fn content_warning(
+    c: &Collection,
     scope: &str,
     items: &[Value],
     holder: &str,
     skip: &dyn Fn(&Value) -> bool,
 ) -> Option<String> {
+    let key = c.content_key?;
     let missing = items
         .iter()
-        .filter(|i| i.get("action").is_none() && !skip(i))
+        .filter(|i| i.get(key).is_none() && !skip(i))
         .count();
     (missing > 0).then(|| {
         format!(
-            "warning: {missing} of {} security-rules{scope} have no `action`, so {holder} does \
-             not hold their rule content",
-            items.len()
+            "warning: {missing} of {} {}{scope} have no `{key}`, so {holder} does not hold \
+             their rule content",
+            items.len(),
+            c.name
         )
     })
 }
@@ -1824,7 +1872,8 @@ mod tests {
                 std::fs::read_to_string(base.join(snap).join(format!("Shared/{}.yaml", c.name)))
                     .unwrap()
             };
-            let source = if c.ordered {
+            let sorted = c.sets.contains(&"source");
+            let source = if sorted {
                 "  source:\n    - app\n    - web\n"
             } else {
                 "  source:\n    - web\n    - app\n"
@@ -1838,7 +1887,7 @@ mod tests {
                 "{}",
                 c.name
             );
-            assert_eq!(read("a") == read("b"), c.ordered, "{}", c.name);
+            assert_eq!(read("a") == read("b"), sorted, "{}", c.name);
         }
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -1875,7 +1924,9 @@ mod tests {
         let read = |snap: &str, c: &str| {
             std::fs::read_to_string(base.join(snap).join(format!("Shared/{c}.yaml"))).unwrap()
         };
-        for c in ["security-rules", "security-rules-post"] {
+        let ordered: Vec<&str> = rule_collections().iter().map(|c| c.name).collect();
+        assert_eq!(ordered.len(), 20);
+        for c in ordered.iter().copied() {
             assert_eq!(
                 read("a", c),
                 "- folder: Shared\n  name: web-01\n- folder: Shared\n  name: db-01\n\
@@ -1891,10 +1942,7 @@ mod tests {
             );
         }
         let manifest = snapshot::read_manifest(&base.join("a")).unwrap();
-        assert_eq!(
-            manifest.ordered_collections,
-            ["security-rules", "security-rules-post"]
-        );
+        assert_eq!(manifest.ordered_collections, ordered);
         let every: Vec<&str> = EXPORT_PATHS.iter().map(|c| c.name).collect();
         assert_eq!(manifest.collections, every);
         std::fs::remove_dir_all(&base).unwrap();
@@ -2737,7 +2785,7 @@ mod tests {
             "example-branch",
         ];
         let mut answers = full_answers(&order);
-        answers.push(page(Vec::new()));
+        answers.extend(snippet_pages(vec![page(Vec::new())]));
         let (mut client, t) = client_for(listing, answers);
 
         export(&mut client, "0", &out, &[]).unwrap();
@@ -3351,15 +3399,16 @@ mod tests {
             json!({"name": "c", "folder": "All", "policy_type": "Security"}),
         ];
         let none = |_: &Value| false;
+        let sec = client::collection_named("security-rules").unwrap().1;
         assert_eq!(
-            content_warning("", &items, "this snapshot", &none).as_deref(),
+            content_warning(sec, "", &items, "this snapshot", &none).as_deref(),
             Some(
                 "warning: 2 of 3 security-rules have no `action`, so this snapshot does \
              not hold their rule content"
             )
         );
         assert_eq!(
-            content_warning(" of snippet `s`", &items, "this tenant side", &none).as_deref(),
+            content_warning(sec, " of snippet `s`", &items, "this tenant side", &none).as_deref(),
             Some(
                 "warning: 2 of 3 security-rules of snippet `s` have no `action`, so this tenant \
              side does not hold their rule content"
@@ -3372,12 +3421,20 @@ mod tests {
         let stub = json!({"name": "a", "folder": "Shared", "policy_type": "Security"});
         let full = json!({"name": "b", "action": "deny"});
         let named_a = |i: &Value| i["name"] == "a";
+        let sec = client::collection_named("security-rules").unwrap().1;
         assert_eq!(
-            content_warning("", &[stub.clone(), full.clone()], "this snapshot", &named_a),
+            content_warning(
+                sec,
+                "",
+                &[stub.clone(), full.clone()],
+                "this snapshot",
+                &named_a
+            ),
             None
         );
         let other = json!({"name": "c", "policy_type": "Security"});
-        let text = content_warning("", &[stub, full, other], "this snapshot", &named_a).unwrap();
+        let text =
+            content_warning(sec, "", &[stub, full, other], "this snapshot", &named_a).unwrap();
         assert!(
             text.starts_with("warning: 1 of 3 security-rules have"),
             "{text}"
@@ -3422,13 +3479,46 @@ mod tests {
         (200, json!({"data": items, "total": total}).to_string())
     }
 
-    /// The answers for one folder: no objects, then the two rule listings.
+    /// The answers for one folder: no objects, the two security rule
+    /// listings, and no rule in any other rulebase.
     fn folder_answers(pre: Vec<Value>, post: Vec<Value>) -> Vec<(u16, String)> {
-        let objects = EXPORT_PATHS.iter().filter(|c| !c.ordered);
-        let mut answers: Vec<(u16, String)> = objects.map(|_| page(Vec::new())).collect();
-        answers.push(page(pre));
-        answers.push(page(post));
-        answers
+        let (mut pre, mut post) = (Some(pre), Some(post));
+        EXPORT_PATHS
+            .iter()
+            .map(|c| match c.name {
+                "security-rules" => page(pre.take().unwrap()),
+                "security-rules-post" => page(post.take().unwrap()),
+                _ => page(Vec::new()),
+            })
+            .collect()
+    }
+
+    /// The files of one snippet directory, sorted by name.
+    fn snippet_files() -> Vec<String> {
+        let all: Vec<&Collection> = EXPORT_PATHS.iter().collect();
+        let held = client::snippet_collections(&all);
+        let mut names: Vec<String> = held.iter().map(|c| format!("{}.yaml", c.name)).collect();
+        names.sort();
+        names
+    }
+
+    /// The rulebases a snippet is asked for besides its security rules.
+    fn other_rulebases() -> usize {
+        client::snippet_collections(&EXPORT_PATHS.iter().collect::<Vec<_>>()).len() - 1
+    }
+
+    /// `answers` holds one answer per snippet, for its security rules. A
+    /// snippet that answers is then asked for every other rulebase, which
+    /// is empty here.
+    fn snippet_pages(answers: Vec<(u16, String)>) -> Vec<(u16, String)> {
+        let mut all = Vec::new();
+        for (status, body) in answers {
+            all.push((status, body));
+            if status == 200 {
+                all.extend((0..other_rulebases()).map(|_| page(Vec::new())));
+            }
+        }
+        all
     }
 
     fn marker(n: u32, name: &str, folder: &str) -> Value {
@@ -3461,7 +3551,7 @@ mod tests {
             ],
             post(),
         ));
-        answers.extend(snippet_answers);
+        answers.extend(snippet_pages(snippet_answers));
         client_for(&listing, answers)
     }
 
@@ -3501,7 +3591,10 @@ mod tests {
             ],
             "one request per attached snippet, after the folders, with or without a marker"
         );
-        assert_eq!(t.requests().len(), 2 + 2 * EXPORT_PATHS.len() + 3);
+        assert_eq!(
+            t.requests().len(),
+            2 + 2 * EXPORT_PATHS.len() + 3 * (1 + other_rulebases())
+        );
         assert_eq!(
             top_level(&out),
             ["All", "Shared", "manifest.yaml", "snippets"]
@@ -3564,7 +3657,7 @@ mod tests {
             ("Other", "All", &["s-other"]),
         ]);
         let mut answers = folder_answers(Vec::new(), Vec::new());
-        answers.extend([page(snippet_rules()), page(Vec::new())]);
+        answers.extend(snippet_pages(vec![page(snippet_rules()), page(Vec::new())]));
         let (mut client, t) = client_for(&listing, answers);
         let out = scratch("snippet-rules-filter");
 
@@ -3591,7 +3684,7 @@ mod tests {
                 true => folder_answers(Vec::new(), vec![other, stray]),
                 false => folder_answers(vec![marker(1, "s", "B")], vec![other]),
             };
-            answers.push(page(Vec::new()));
+            answers.extend(snippet_pages(vec![page(Vec::new())]));
             let (mut client, t) = client_for(&listing, answers);
             let out = scratch("snippet-stray-marker");
             export(&mut client, "0", &out, &strings(&["A"])).unwrap();
@@ -3636,7 +3729,16 @@ mod tests {
         export(&mut client_with("x", None), "0", &out, &[]).unwrap();
         assert_eq!(top_level(&out), ["Shared", "manifest.yaml"]);
         let m = snapshot::read_manifest(&out).unwrap();
-        assert_eq!(m.snippets, Some(Snippets::default()));
+        let held = snippet_files();
+        let data = m.snippets.unwrap();
+        let mut names: Vec<String> = data
+            .collections
+            .iter()
+            .map(|c| format!("{c}.yaml"))
+            .collect();
+        names.sort();
+        assert_eq!(names, held);
+        assert!(data.attached.is_empty() && data.exported.is_empty() && data.skipped.is_empty());
     }
 
     fn pulled(client: &mut ScmClient, purpose: Purpose) -> Result<Pulled> {
@@ -3690,7 +3792,7 @@ mod tests {
         }
         list.push(json!({"id": "4", "name": "end", "action": "deny", "position": "post"}));
         let mut answers = folder_answers(list.clone(), list);
-        answers.push(page(Vec::new()));
+        answers.extend(snippet_pages(vec![page(Vec::new())]));
         client_for(&listing, answers).0
     }
 
@@ -3723,7 +3825,7 @@ mod tests {
         let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
         let twin = json!({"id": "r1", "name": "s", "folder": "Shared", "action": "allow"});
         let mut answers = folder_answers(vec![marker(1, "s", "Shared"), twin], Vec::new());
-        answers.push(page(Vec::new()));
+        answers.extend(snippet_pages(vec![page(Vec::new())]));
         let got = pulled(&mut client_for(&listing, answers).0, EXPORT).unwrap();
         let key = snapshot::ObjectKey {
             name: Some("s".to_string()),
@@ -3739,10 +3841,10 @@ mod tests {
     fn case_twins() -> (String, Vec<(u16, String)>) {
         let listing = listing_with_snippets(&[("Shared", "", &["Twin", "twin"])]);
         let mut answers = folder_answers(Vec::new(), Vec::new());
-        answers.extend([
+        answers.extend(snippet_pages(vec![
             page(vec![json!({"name": "upper", "snippet": "Twin"})]),
             page(vec![json!({"name": "lower", "snippet": "twin"})]),
-        ]);
+        ]));
         (listing, answers)
     }
 
@@ -3770,7 +3872,7 @@ mod tests {
             let files: Vec<(&str, &Value)> = got
                 .files
                 .iter()
-                .filter(|f| f.0.starts_with("snippets/"))
+                .filter(|f| f.0.starts_with("snippets/") && f.1 == "security-rules")
                 .map(|f| (f.0.as_str(), &f.2[0]["name"]))
                 .collect();
             assert_eq!(
@@ -3789,7 +3891,7 @@ mod tests {
         let tenant = || {
             let listing = listing_with_snippets(&[("Shared", "", &[long.as_str(), ""])]);
             let mut answers = folder_answers(Vec::new(), Vec::new());
-            answers.push(page(Vec::new()));
+            answers.extend(snippet_pages(vec![page(Vec::new())]));
             client_for(&listing, answers)
         };
         let err = pulled(&mut tenant().0, EXPORT).err().unwrap();
@@ -3804,30 +3906,29 @@ mod tests {
     #[test]
     fn a_reexport_replaces_only_the_snippet_directories_the_snapshot_wrote() {
         let out = scratch("snippet-reexport");
+        // The first tenant has the snippet `s`, which the second one lacks.
+        export(&mut one_snippet_tenant(), "0", &out, &[]).unwrap();
         let (mut first, _) = tenant_with_snippets(three_snippets());
         export(&mut first, "0", &out, &[]).unwrap();
+        assert_eq!(
+            top_level(&out.join("snippets")),
+            ["s-all", "s-shared", "unmarked"],
+            "the directory of the snippet that is no longer attached is gone"
+        );
         std::fs::write(out.join("snippets/note.txt"), "keep").unwrap();
         std::fs::create_dir(out.join("snippets/mine")).unwrap();
         std::fs::write(out.join("snippets/mine/x"), "keep").unwrap();
         std::fs::write(out.join("snippets/unmarked/stale.txt"), "x").unwrap();
         std::fs::write(out.join("notes.txt"), "keep").unwrap();
 
-        let (mut second, _) = tenant_with_snippets(vec![
-            (400, SNIPPET_MISSING.to_string()),
-            page(Vec::new()),
-            page(Vec::new()),
-        ]);
+        let (mut second, _) = tenant_with_snippets(three_snippets());
         export(&mut second, "0", &out, &[]).unwrap();
 
         assert_eq!(
             top_level(&out.join("snippets")),
-            ["mine", "note.txt", "s-shared", "unmarked"],
-            "the directory of the snippet that is skipped now is gone"
+            ["mine", "note.txt", "s-all", "s-shared", "unmarked"]
         );
-        assert_eq!(
-            top_level(&out.join("snippets/unmarked")),
-            ["security-rules.yaml"]
-        );
+        assert_eq!(top_level(&out.join("snippets/unmarked")), snippet_files());
         assert!(out.join("snippets/mine/x").is_file() && out.join("notes.txt").is_file());
     }
 
@@ -3851,7 +3952,7 @@ mod tests {
     fn one_snippet_tenant() -> ScmClient {
         let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
         let mut answers = folder_answers(vec![marker(1, "s", "Shared")], Vec::new());
-        answers.push(page(Vec::new()));
+        answers.extend(snippet_pages(vec![page(Vec::new())]));
         client_for(&listing, answers).0
     }
 
@@ -3938,13 +4039,13 @@ mod tests {
                 };
                 answers.extend(folder_answers(own, Vec::new()));
             }
-            answers.extend([
+            answers.extend(snippet_pages(vec![
                 page(vec![
                     json!({"id": "1", "name": "r", "snippet": "s1", "action": "allow"}),
                 ]),
                 page(Vec::new()),
                 page(Vec::new()),
-            ]);
+            ]));
             let (mut client, t) = client_for(&listing, answers);
             let out = scratch(name);
             export(&mut client, "0", &out, &[]).unwrap();
@@ -5027,5 +5128,499 @@ mod tests {
         assert_eq!(short_list(&few), "a, b");
         let many = strings(&["a", "b", "c", "d", "e", "f", "g"]);
         assert_eq!(short_list(&many), "a, b, c, and 4 more collections");
+    }
+    /// The rulebases added in item 18 go through the code paths of the
+    /// security rules: the position split, the markers, the snippet files.
+    mod other_rulebases {
+        use super::*;
+
+        const COUNT_ONLY: &str = include_str!("../tests/fixtures/api/rules-count-only.json");
+        const MERGED: &str = include_str!("../tests/fixtures/api/decryption-rules-merged.json");
+        const SNIPPET_RULES: &str =
+            include_str!("../tests/fixtures/api/decryption-rules-snippet.json");
+
+        /// One answer per collection of `EXPORT_PATHS`: what `special`
+        /// gives, or an empty page.
+        fn answers(special: &dyn Fn(&Collection) -> Option<(u16, String)>) -> Vec<(u16, String)> {
+            EXPORT_PATHS
+                .iter()
+                .map(|c| special(c).unwrap_or_else(|| page(Vec::new())))
+                .collect()
+        }
+
+        fn file<'a>(got: &'a Pulled, dir: &str, collection: &str) -> &'a [Value] {
+            let found = got.files.iter().find(|f| f.0 == dir && f.1 == collection);
+            &found
+                .unwrap_or_else(|| panic!("no file {dir}/{collection}"))
+                .2
+        }
+
+        fn names(items: &[Value]) -> Vec<&str> {
+            items.iter().map(|i| i["name"].as_str().unwrap()).collect()
+        }
+
+        /// `Mobile Users` and two more folders answer both positions of the
+        /// decryption rules with one list in which the markers carry
+        /// `position` (seen live).
+        #[test]
+        fn a_merged_decryption_listing_is_split_once_and_position_is_stripped() {
+            let listing = listing_with_snippets(&[
+                ("Shared", "", &["example-snippet"]),
+                ("example-branch", "Shared", &[]),
+            ]);
+            let merged = |c: &Collection| {
+                (c.path == "/config/security/v1/decryption-rules")
+                    .then(|| (200, MERGED.to_string()))
+            };
+            let mut all = answers(&|_| None);
+            all.extend(answers(&merged));
+            all.extend(snippet_pages(vec![page(Vec::new())]));
+            let (mut client, t) = client_for(&listing, all);
+
+            let got = pulled(&mut client, EXPORT).unwrap();
+
+            let pre = file(&got, "example-branch", "decryption-rules");
+            assert_eq!(names(pre), ["example-snippet", "example-local-decrypt"]);
+            assert!(pre
+                .iter()
+                .all(|i| i.get("position").is_none() && i.get("id").is_none()));
+            assert!(got.manifest.is_marker(&pre[0], "example-branch"));
+            assert!(!got.manifest.is_marker(&pre[1], "example-branch"));
+            assert!(file(&got, "example-branch", "decryption-rules-post").is_empty());
+            assert_eq!(
+                got.warnings,
+                [
+                    "warning: 1 of the decryption-rules in `example-branch` have no `position` \
+                     field in a listing that holds both rulebases; they were placed by where \
+                     they sit in that listing"
+                ]
+            );
+            let asked: Vec<String> = t
+                .requests()
+                .iter()
+                .filter(|r| r.url.contains("decryption-rules?folder=example-branch"))
+                .map(|r| r.url.split("&position=").nth(1).unwrap().to_string())
+                .collect();
+            assert_eq!(asked, ["pre&limit=200&offset=0", "post&limit=200&offset=0"]);
+        }
+
+        /// A count in place of a listing is no empty rulebase: the
+        /// collection is recorded as unavailable and gets no file.
+        #[test]
+        fn a_rulebase_that_answers_with_a_count_is_unavailable_for_that_folder() {
+            let out = scratch("rules-count-only");
+            let count = |c: &Collection| {
+                let counted = c.name.starts_with("sdwan-rules")
+                    || c.name.starts_with("network_packet_broker_rules");
+                counted.then(|| (200, COUNT_ONLY.to_string()))
+            };
+            let (mut client, _) = client_for(&folder_listing(&[("Leaf", "")]), answers(&count));
+
+            export(&mut client, "0", &out, &[]).unwrap();
+
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(
+                manifest.folders[0].unavailable,
+                strings(&[
+                    "sdwan-rules",
+                    "sdwan-rules-post",
+                    "network_packet_broker_rules",
+                    "network_packet_broker_rules-post"
+                ])
+            );
+            assert!(!out.join("Leaf/sdwan-rules.yaml").exists());
+            assert!(!out
+                .join("Leaf/network_packet_broker_rules-post.yaml")
+                .exists());
+            assert_eq!(
+                std::fs::read_to_string(out.join("Leaf/nat-rules.yaml")).unwrap(),
+                "[]\n"
+            );
+        }
+
+        /// A folder refusal is recorded per rule collection, with either
+        /// refusal body, and no file is written for it.
+        #[test]
+        fn every_rulebase_a_folder_refuses_is_recorded_as_unavailable() {
+            let out = scratch("rulebases-refused");
+            let plain = include_str!("../tests/fixtures/api/error-folder-missing.json");
+            let prisma = include_str!("../tests/fixtures/api/error-folder-missing-prisma.json");
+            let refused = |c: &Collection| {
+                let body = if c.listed_folder_name { prisma } else { plain };
+                (c.ordered && c.name != "security-rules").then(|| (400, body.to_string()))
+            };
+            let (mut client, t) = client_for(&folder_listing(&[("Leaf", "")]), answers(&refused));
+
+            export(&mut client, "0", &out, &[]).unwrap();
+
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            let expected: Vec<String> = rule_collections()
+                .iter()
+                .filter(|c| c.name != "security-rules")
+                .map(|c| c.name.to_string())
+                .collect();
+            assert_eq!(expected.len(), 19);
+            assert_eq!(manifest.folders[0].unavailable, expected);
+            for name in &expected {
+                assert!(!out.join(format!("Leaf/{name}.yaml")).exists(), "{name}");
+            }
+            assert!(out.join("Leaf/security-rules.yaml").is_file());
+            assert_eq!(manifest.collections.len(), EXPORT_PATHS.len());
+            // Both positions of a refused path were still asked, each once.
+            let asked = |part: &str| t.requests().iter().filter(|r| r.url.contains(part)).count();
+            assert_eq!(asked("/nat-rules?folder=Leaf&position=pre"), 1);
+            assert_eq!(asked("/nat-rules?folder=Leaf&position=post"), 1);
+        }
+
+        /// The warning about rules without content names the key of the
+        /// rulebase, and a rulebase without such a key never warns. The
+        /// post rulebase of the security rules holds web rules and does not
+        /// warn either.
+        #[test]
+        fn the_content_warning_follows_the_content_key_of_each_rulebase() {
+            let bare = || vec![json!({"id": "1", "name": "r", "folder": "Leaf"})];
+            let post =
+                || vec![json!({"id": "1", "name": "r", "folder": "Leaf", "position": "post"})];
+            let all = answers(&|c: &Collection| match (c.ordered, c.rulebase()) {
+                (true, Some(client::Rulebase::Post)) => Some(page(post())),
+                (true, _) => Some(page(bare())),
+                _ => None,
+            });
+            let (mut client, _) = client_for(&folder_listing(&[("Leaf", "")]), all);
+            let got = pulled(&mut client, EXPORT).unwrap();
+            let expected: Vec<String> = rule_collections()
+                .iter()
+                .filter(|c| c.content_key.is_some() && c.name != "security-rules-post")
+                .map(|c| {
+                    format!(
+                        "warning: 1 of 1 {} have no `{}`, so this snapshot does not hold their \
+                         rule content",
+                        c.name,
+                        c.content_key.unwrap()
+                    )
+                })
+                .collect();
+            assert_eq!(expected.len(), 13);
+            assert!(expected[2].contains("decryption-rules-post have no `action`"));
+            assert!(expected
+                .iter()
+                .any(|w| w.contains("dos-protection-rules have no `protection`")));
+            assert!(!expected.iter().any(|w| w.contains("pbf-rules")));
+            assert_eq!(got.warnings, expected);
+            let dec = client::collection_named("decryption-rules").unwrap().1;
+            let pbf = client::collection_named("pbf-rules").unwrap().1;
+            let none = |_: &Value| false;
+            assert!(content_warning(dec, "", &bare(), "x", &none).is_some());
+            assert_eq!(content_warning(pbf, "", &bare(), "x", &none), None);
+        }
+
+        /// A snippet rule without the content key of its rulebase gets the
+        /// same warning, for every rulebase that has such a key.
+        #[test]
+        fn a_snippet_rule_without_content_is_warned_about_per_rulebase() {
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let mut all = answers(&|_| None);
+            // Security rules, decryption rules, then the other rulebases.
+            all.push(page(Vec::new()));
+            all.extend(
+                (0..other_rulebases()).map(|_| page(vec![json!({"name": "r", "snippet": "s"})])),
+            );
+            let (mut client, _) = client_for(&listing, all);
+            let got = pulled(&mut client, EXPORT).unwrap();
+            let held = client::snippet_collections(&EXPORT_PATHS.iter().collect::<Vec<_>>());
+            let expected: Vec<String> = held[1..]
+                .iter()
+                .filter_map(|c| {
+                    Some(format!(
+                        "warning: 1 of 1 {} of snippet `s` have no `{}`, so this snapshot does \
+                         not hold their rule content",
+                        c.name, c.content_key?
+                    ))
+                })
+                .collect();
+            assert_eq!(expected.len(), 6);
+            assert_eq!(got.warnings, expected);
+        }
+
+        /// A folder that honors `position` for a rulebase but lists a
+        /// marker with `position: pre` in both answers: each file keeps
+        /// only what belongs to it.
+        #[test]
+        fn differing_answers_of_another_rulebase_are_each_split_by_position() {
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let marker = json!({"id": "m", "name": "s", "folder": "Shared", "position": "pre"});
+            let pre = vec![
+                marker.clone(),
+                json!({"id": "1", "name": "local", "folder": "Shared", "action": "decrypt"}),
+            ];
+            let post = vec![
+                marker,
+                json!({"id": "2", "name": "last", "folder": "Shared", "action": "decrypt",
+                       "position": "post"}),
+            ];
+            let split = |c: &Collection| match c.name {
+                "decryption-rules" => Some(page(pre.clone())),
+                "decryption-rules-post" => Some(page(post.clone())),
+                _ => None,
+            };
+            let mut all = answers(&split);
+            all.extend(snippet_pages(vec![page(Vec::new())]));
+            let got = pulled(&mut client_for(&listing, all).0, EXPORT).unwrap();
+            assert_eq!(
+                names(file(&got, "Shared", "decryption-rules")),
+                ["s", "local"]
+            );
+            assert_eq!(
+                names(file(&got, "Shared", "decryption-rules-post")),
+                ["last"]
+            );
+            assert_eq!(got.warnings, Vec::<String>::new());
+        }
+
+        /// A marker that sits only in a listing of another rulebase, for a
+        /// snippet attached to a folder the export does not cover, still
+        /// makes the export read that snippet.
+        #[test]
+        fn a_marker_in_another_rulebase_makes_the_export_read_its_snippet() {
+            for collection in [
+                "decryption-rules",
+                "pbf-rules",
+                "network_packet_broker_rules",
+            ] {
+                let listing = listing_with_snippets(&[("A", "", &[]), ("B", "", &["s"])]);
+                let marked = |c: &Collection| {
+                    (c.name == collection)
+                        .then(|| page(vec![json!({"id": "m", "name": "s", "folder": "B"})]))
+                };
+                let mut all = answers(&marked);
+                all.extend(snippet_pages(vec![page(Vec::new())]));
+                let (mut client, t) = client_for(&listing, all);
+                let out = scratch("snippet-marker-other-rulebase");
+                export(&mut client, "0", &out, &strings(&["A"])).unwrap();
+                assert_eq!(snippets_asked(&t).len(), 1, "{collection}");
+                assert_eq!(top_level(&out.join("snippets")), ["s"], "{collection}");
+            }
+        }
+
+        /// A count in place of the rules of a snippet makes the snippet
+        /// unavailable; it is never stored as a rule.
+        #[test]
+        fn a_snippet_that_answers_with_a_count_is_skipped() {
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let mut all = answers(&|_| None);
+            all.push(page(Vec::new()));
+            all.push((200, COUNT_ONLY.to_string()));
+            let got = pulled(&mut client_for(&listing, all).0, EXPORT).unwrap();
+            let data = got.manifest.snippets.unwrap();
+            assert_eq!(data.skipped, ["s"]);
+            assert!(!got.files.iter().any(|f| f.0.starts_with("snippets/")));
+        }
+
+        /// A snippet the snapshot in `--out` holds may not turn unavailable
+        /// in a re-export, for any of its rulebases: the export stops and
+        /// the snapshot stays, as for a folder collection.
+        #[test]
+        fn a_reexport_stops_when_a_held_snippet_is_refused_for_a_rulebase() {
+            let out = scratch("snippet-held-refused");
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let tenant = |snippet: Vec<(u16, String)>| {
+                let mut all = answers(&|_| None);
+                all.extend(snippet);
+                client_for(&listing, all).0
+            };
+            let rule = || {
+                page(vec![
+                    json!({"name": "r", "snippet": "s", "action": "allow"}),
+                ])
+            };
+            export(&mut tenant(snippet_pages(vec![rule()])), "0", &out, &[]).unwrap();
+            let before = tree_of(&out);
+
+            let refused_later = vec![rule(), (400, SNIPPET_MISSING.to_string())];
+            for answers in [vec![(400, SNIPPET_MISSING.to_string())], refused_later] {
+                let err = export(&mut tenant(answers), "0", &out, &[]).unwrap_err();
+                let text = format!("{err:#}");
+                assert!(
+                    text.contains("of snippet `s`, and the API does not list them now")
+                        && text.contains("the previous snapshot is unchanged"),
+                    "{text}"
+                );
+                assert_eq!(tree_of(&out), before);
+            }
+        }
+
+        #[test]
+        fn the_rules_of_a_snippet_are_written_one_file_per_rulebase() {
+            let out = scratch("snippet-rulebases");
+            let listing = listing_with_snippets(&[("Shared", "", &["example-snippet"])]);
+            let mut all = answers(&|_| None);
+            // In request order: security rules, then decryption rules.
+            all.push(page(Vec::new()));
+            all.push((200, SNIPPET_RULES.to_string()));
+            all.extend((2..=other_rulebases()).map(|_| page(Vec::new())));
+            let (mut client, t) = client_for(&listing, all);
+
+            export(&mut client, "0", &out, &[]).unwrap();
+
+            let dir = out.join("snippets/example-snippet");
+            assert_eq!(top_level(&dir), snippet_files());
+            assert_eq!(snippet_files().len(), 10);
+            let rules = snapshot::read_collection(&dir, "decryption-rules").unwrap();
+            assert_eq!(
+                names(&rules),
+                ["example-snippet-decrypt", "example-snippet-no-decrypt"],
+                "listed order is kept"
+            );
+            assert!(rules.iter().all(|r| r["snippet"] == "example-snippet"));
+            assert!(rules.iter().all(|r| r.get("id").is_none()));
+            assert_eq!(
+                std::fs::read_to_string(dir.join("nat-rules.yaml")).unwrap(),
+                "[]\n"
+            );
+            let asked: Vec<String> = t
+                .requests()
+                .iter()
+                .filter_map(|r| {
+                    let (path, query) = r.url.split_once("?snippet=example-snippet&")?;
+                    let name = path.rsplit('/').next()?;
+                    Some(format!("{name} {query}"))
+                })
+                .collect();
+            assert_eq!(asked.len(), 10);
+            assert!(
+                asked
+                    .iter()
+                    .all(|a| a.ends_with(" position=pre&limit=200&offset=0")),
+                "{asked:?}"
+            );
+            assert_eq!(asked[0], "security-rules position=pre&limit=200&offset=0");
+            assert_eq!(asked[1], "decryption-rules position=pre&limit=200&offset=0");
+
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            let data = manifest.snippets.unwrap();
+            assert_eq!(data.held().len(), 10);
+            assert_eq!(data.held()[..2], ["security-rules", "decryption-rules"]);
+            let text = std::fs::read_to_string(out.join("manifest.yaml")).unwrap();
+            assert!(
+                text.contains("snippet_collections:\n  - security-rules\n"),
+                "{text}"
+            );
+        }
+
+        /// A snippet the API refuses for one rulebase is not held at all,
+        /// so every snippet directory has every file the manifest names.
+        #[test]
+        fn a_snippet_refused_for_a_later_rulebase_is_skipped_as_a_whole() {
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let mut all = answers(&|_| None);
+            all.push(page(vec![
+                json!({"name": "r", "snippet": "s", "action": "allow"}),
+            ]));
+            all.push((400, SNIPPET_MISSING.to_string()));
+            let (mut client, t) = client_for(&listing, all);
+            let got = pulled(&mut client, EXPORT).unwrap();
+            let data = got.manifest.snippets.unwrap();
+            assert_eq!(data.skipped, ["s"]);
+            assert!(data.exported.is_empty());
+            assert!(!got.files.iter().any(|f| f.0.starts_with("snippets/")));
+            let asked = t
+                .requests()
+                .iter()
+                .filter(|r| r.url.contains("?snippet="))
+                .count();
+            assert_eq!(asked, 2, "no request follows the refusal");
+        }
+
+        /// The selection decides which snippet rules are read: the pre
+        /// rulebase of each selected rulebase path, whichever position was
+        /// named.
+        #[test]
+        fn a_selection_of_one_rulebase_reads_only_its_snippet_rules() {
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let only = Wanted {
+                collections: client::select_collections(&strings(&["nat-rules-post"])).unwrap(),
+                tenant_level: false,
+            };
+            let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
+            let (mut client, t) = client_for(&listing, all);
+            let got = pull(&mut client, "0", &[], &only, EXPORT).unwrap();
+            let urls: Vec<String> = t.requests()[2..].iter().map(|r| r.url.clone()).collect();
+            let nat = "https://api.strata.paloaltonetworks.com/config/network/v1/nat-rules";
+            assert_eq!(
+                urls,
+                [
+                    format!("{nat}?folder=Shared&position=pre&limit=200&offset=0"),
+                    format!("{nat}?folder=Shared&position=post&limit=200&offset=0"),
+                    format!("{nat}?snippet=s&position=pre&limit=200&offset=0"),
+                ]
+            );
+            let data = got.manifest.snippets.unwrap();
+            assert_eq!(data.collections, ["nat-rules"]);
+            assert_eq!(got.manifest.collections, ["nat-rules-post"]);
+            assert_eq!(got.manifest.ordered_collections, ["nat-rules-post"]);
+
+            // Security rules alone leave the manifest as it was before item 18.
+            let only = Wanted {
+                collections: client::select_collections(&strings(&["security-rules"])).unwrap(),
+                tenant_level: false,
+            };
+            let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
+            let got = pull(&mut client_for(&listing, all).0, "0", &[], &only, EXPORT).unwrap();
+            assert!(got.manifest.snippets.unwrap().collections.is_empty());
+        }
+
+        /// NAT, SD-WAN, and packet broker rules know `Shared` by the name
+        /// the folders listing gives it. They are asked with that name, and
+        /// the snapshot holds the config name, also in a marker.
+        #[test]
+        fn a_rulebase_that_knows_the_listed_folder_name_is_stored_with_the_config_name() {
+            let listing = listing_with_snippets(&[("Prisma Access", "", &["s"])]);
+            let listed = |c: &Collection| {
+                (c.name == "nat-rules").then(|| {
+                    page(vec![
+                        json!({"id": "m", "name": "s", "folder": "Prisma Access"}),
+                        json!({"id": "r", "name": "r", "folder": "Prisma Access",
+                               "service": "any"}),
+                    ])
+                })
+            };
+            let mut all = answers(&listed);
+            all.extend(snippet_pages(vec![page(Vec::new())]));
+            let (mut client, t) = client_for(&listing, all);
+            let got = pulled(&mut client, EXPORT).unwrap();
+            let rules = file(&got, "Shared", "nat-rules");
+            assert_eq!(names(rules), ["s", "r"]);
+            assert!(rules.iter().all(|r| r["folder"] == "Shared"));
+            assert!(got.manifest.is_marker(&rules[0], "Shared"));
+            let key = snapshot::ObjectKey {
+                name: Some("r".to_string()),
+                folder: "Shared".to_string(),
+                snippet: None,
+            };
+            assert_eq!(
+                got.ids.get("nat-rules", &key),
+                snapshot::IdLookup::Known("r")
+            );
+            for (name, by_listed_name) in [
+                ("nat-rules", true),
+                ("sdwan-rules", true),
+                ("network_packet_broker_rules", true),
+                ("decryption-rules", false),
+                ("pbf-rules", false),
+            ] {
+                let folder = if by_listed_name {
+                    "Prisma%20Access"
+                } else {
+                    "Shared"
+                };
+                let wanted = format!("/{name}?folder={folder}&position=");
+                let asked = t
+                    .requests()
+                    .iter()
+                    .filter(|r| r.url.contains(&wanted))
+                    .count();
+                assert_eq!(asked, 2, "{name}");
+            }
+        }
     }
 }

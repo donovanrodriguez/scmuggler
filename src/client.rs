@@ -103,6 +103,17 @@ pub struct Collection {
     pub listed_folder_name: bool,
     /// Page size for this collection in place of the default.
     pub page_size: Option<usize>,
+    /// True when the API moves a rule of this rulebase with
+    /// `POST <path>/<id>:move`. A rulebase without it keeps the order its
+    /// rules were created in, and `import` plans no move there.
+    pub movable: bool,
+    /// A key every rule of this rulebase carries when the API lists it
+    /// with its content: one the spec marks required and the lab tenant
+    /// showed on every rule or refused a create without. An item without
+    /// it is a stub that `import` never writes. `None` when the rulebase
+    /// has no such key (application override, PBF, and packet broker
+    /// rules).
+    pub content_key: Option<&'static str>,
 }
 
 impl Collection {
@@ -129,6 +140,60 @@ impl Collection {
     const fn by_listed_folder_name(mut self) -> Self {
         self.listed_folder_name = true;
         self
+    }
+
+    const fn movable(mut self) -> Self {
+        self.movable = true;
+        self
+    }
+
+    const fn sets(mut self, sets: &'static [&'static str]) -> Self {
+        self.sets = sets;
+        self
+    }
+
+    const fn content(mut self, key: &'static str) -> Self {
+        self.content_key = Some(key);
+        self
+    }
+
+    /// The rulebase a rule collection holds, from its `position` query.
+    pub fn rulebase(&self) -> Option<Rulebase> {
+        let position = self.query.iter().find(|(k, _)| *k == "position")?;
+        match position.1 {
+            "post" => Some(Rulebase::Post),
+            _ => Some(Rulebase::Pre),
+        }
+    }
+
+    /// For a rule collection, the collection that holds the other rulebase
+    /// of the same path.
+    pub fn other_rulebase(&self) -> Option<&'static Collection> {
+        self.rulebase()?;
+        EXPORT_PATHS
+            .iter()
+            .find(|c| c.path == self.path && c.name != self.name && c.ordered)
+    }
+
+    /// True when `export` warns about a rule of this collection that lacks
+    /// its `content_key`. The post rulebase of the security rules is left
+    /// out: its rules are web security rules, which have no `action`.
+    pub fn warns_without_content(&self) -> bool {
+        let web = self.path == SECURITY_RULES && self.rulebase() == Some(Rulebase::Post);
+        self.content_key.is_some() && !web
+    }
+
+    /// For a rule collection, the collection a snippet's rules of the same
+    /// path are listed and stored as: the pre rulebase. A snippet answers
+    /// both `position` values with the same rules (seen live for security
+    /// and decryption rules), so one request and one file cover it.
+    pub fn snippet_collection(&self) -> Option<&'static Collection> {
+        if !self.ordered {
+            return None;
+        }
+        EXPORT_PATHS
+            .iter()
+            .find(|c| c.path == self.path && c.ordered)
     }
 
     /// The `folder` query value for a folder with the config name `name`
@@ -196,6 +261,187 @@ const RULE_REFS: &[Reference] = &[
     to("log_setting", &["log-forwarding-profiles"]),
     to("profile_setting.group", &["profile-groups"]),
 ];
+
+/// Interfaces a rule can name. Interface objects are named by the variable
+/// or port they stand for (`$example-uplink`, for instance).
+const INTERFACE_KINDS: &[&str] = &[
+    "ethernet-interfaces",
+    "aggregate-interfaces",
+    "layer3-subinterfaces",
+    "vlan-interfaces",
+    "loopback-interfaces",
+    "tunnel-interfaces",
+];
+
+/// The reference fields of the rulebases other than security rules. The
+/// field names are the spec's, except where "Item 18 API facts" in
+/// CLAUDE.md records another live shape (`from.zone` and `to.zone` of a
+/// DoS protection rule, the translation fields of a NAT rule).
+const DECRYPTION_RULE_REFS: &[Reference] = &[
+    to("source", ADDRESS_KINDS),
+    to("destination", ADDRESS_KINDS),
+    to("service", SERVICE_KINDS),
+    to("category", CATEGORY_KINDS),
+    to("source_user", &["dynamic-user-groups"]),
+    to("source_hip", &["hip-profiles"]),
+    to("destination_hip", &["hip-profiles"]),
+    to("from", &["zones"]),
+    to("to", &["zones"]),
+    to("log_setting", &["log-forwarding-profiles"]),
+    to("profile", &["decryption-profiles"]),
+    to(
+        "type.ssl_inbound_inspection.certificates",
+        &["certificates"],
+    ),
+];
+
+const AUTHENTICATION_RULE_REFS: &[Reference] = &[
+    to("source", ADDRESS_KINDS),
+    to("destination", ADDRESS_KINDS),
+    to("service", SERVICE_KINDS),
+    to("category", CATEGORY_KINDS),
+    to("source_user", &["dynamic-user-groups"]),
+    to("source_hip", &["hip-profiles"]),
+    to("destination_hip", &["hip-profiles"]),
+    to("hip_profiles", &["hip-profiles"]),
+    to("from", &["zones"]),
+    to("to", &["zones"]),
+    to("log_setting", &["log-forwarding-profiles"]),
+    to("group_tag", &["tags"]),
+];
+
+const APP_OVERRIDE_RULE_REFS: &[Reference] = &[
+    to("source", ADDRESS_KINDS),
+    to("destination", ADDRESS_KINDS),
+    to("from", &["zones"]),
+    to("to", &["zones"]),
+    to("application", APPLICATION_KINDS),
+    to("group_tag", &["tags"]),
+];
+
+const QOS_RULE_REFS: &[Reference] = &[to("schedule", &["schedules"])];
+
+const NAT_RULE_REFS: &[Reference] = &[
+    to("source", ADDRESS_KINDS),
+    to("destination", ADDRESS_KINDS),
+    to("service", SERVICE_KINDS),
+    to("from", &["zones"]),
+    to("to", &["zones"]),
+    to("to_interface", INTERFACE_KINDS),
+    to(
+        "destination_translation.translated_address",
+        &["addresses", "address-groups"],
+    ),
+    to(
+        "source_translation.dynamic_ip_and_port.interface_address.interface",
+        INTERFACE_KINDS,
+    ),
+    to(
+        "source_translation.dynamic_ip_and_port.translated_address",
+        &["addresses", "address-groups"],
+    ),
+    to(
+        "source_translation.dynamic_ip.translated_address",
+        &["addresses", "address-groups"],
+    ),
+    to(
+        "source_translation.static_ip.translated_address",
+        &["addresses", "address-groups"],
+    ),
+    to(
+        "source_translation.dynamic_ip.fallback.translated_address",
+        &["addresses", "address-groups"],
+    ),
+    to(
+        "source_translation.dynamic_ip.fallback.interface_address.interface",
+        INTERFACE_KINDS,
+    ),
+    to(
+        "dynamic_destination_translation.translated_address",
+        &["addresses", "address-groups"],
+    ),
+];
+
+const PBF_RULE_REFS: &[Reference] = &[
+    to("source", ADDRESS_KINDS),
+    to("destination", ADDRESS_KINDS),
+    to("service", SERVICE_KINDS),
+    to("application", APPLICATION_KINDS),
+    to("source_user", &["dynamic-user-groups"]),
+    to("from.zone", &["zones"]),
+    to("from.interface", INTERFACE_KINDS),
+    to("schedule", &["schedules"]),
+    to("action.forward.egress_interface", INTERFACE_KINDS),
+];
+
+const DOS_RULE_REFS: &[Reference] = &[
+    to("source", ADDRESS_KINDS),
+    to("destination", ADDRESS_KINDS),
+    to("service", SERVICE_KINDS),
+    to("source_user", &["dynamic-user-groups"]),
+    to("from.zone", &["zones"]),
+    to("from.interface", INTERFACE_KINDS),
+    to("to.zone", &["zones"]),
+    to("to.interface", INTERFACE_KINDS),
+    to("schedule", &["schedules"]),
+    to("log_setting", &["log-forwarding-profiles"]),
+    to("protection.aggregate.profile", &["dos-protection-profiles"]),
+    to(
+        "protection.classified.profile",
+        &["dos-protection-profiles"],
+    ),
+    // The spec gives `from` and `to` as arrays of zone names; the lab
+    // tenant stores the object form above.
+    to("from", &["zones"]),
+    to("to", &["zones"]),
+];
+
+const SDWAN_RULE_REFS: &[Reference] = &[
+    to("source", ADDRESS_KINDS),
+    to("destination", ADDRESS_KINDS),
+    to("service", SERVICE_KINDS),
+    to("application", APPLICATION_KINDS),
+    to("source_user", &["dynamic-user-groups"]),
+    to("from", &["zones"]),
+    to("to", &["zones"]),
+    to("path_quality_profile", &["sdwan-path-quality-profiles"]),
+    to("saas_quality_profile", &["sdwan-saas-quality-profiles"]),
+    to(
+        "error_correction_profile",
+        &["sdwan-error-correction-profiles"],
+    ),
+    to(
+        "action.traffic_distribution_profile",
+        &["sdwan-traffic-distribution-profiles"],
+    ),
+];
+
+const PACKET_BROKER_RULE_REFS: &[Reference] = &[
+    to("source", ADDRESS_KINDS),
+    to("destination", ADDRESS_KINDS),
+    to("service", SERVICE_KINDS),
+    to("application", APPLICATION_KINDS),
+    to("source_user", &["dynamic-user-groups"]),
+    to("source_hip", &["hip-profiles"]),
+    to("destination_hip", &["hip-profiles"]),
+    to("from", &["zones"]),
+    to("to", &["zones"]),
+    to(
+        "action.packet_broker_profile",
+        &["network_packet_broker_profiles"],
+    ),
+    to("group_tag", &["tags"]),
+];
+
+const DECRYPTION_RULES: &str = "/config/security/v1/decryption-rules";
+const AUTHENTICATION_RULES: &str = "/config/identity/v1/authentication-rules";
+const APP_OVERRIDE_RULES: &str = "/config/security/v1/app-override-rules";
+const QOS_RULES: &str = "/config/network/v1/qos-policy-rules";
+const NAT_RULES: &str = "/config/network/v1/nat-rules";
+const PBF_RULES: &str = "/config/network/v1/pbf-rules";
+const DOS_RULES: &str = "/config/security/v1/dos-protection-rules";
+const SDWAN_RULES: &str = "/config/network/v1/sdwan-rules";
+const PACKET_BROKER_RULES: &str = "/config/network/v1/network_packet_broker_rules";
 
 const PROFILE_GROUP_REFS: &[Reference] = &[
     to("spyware", &["anti-spyware-profiles"]),
@@ -287,6 +533,26 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         drop_predefined: false,
         listed_folder_name: false,
         page_size: None,
+        movable: false,
+        content_key: None,
+    }
+}
+
+const PRE: &[(&str, &str)] = &[("position", "pre")];
+const POST: &[(&str, &str)] = &[("position", "post")];
+
+/// One rulebase of `path`: an ordered collection listed and created with
+/// `position`. The name of the post rulebase ends in `-post`.
+const fn rulebase(
+    name: &'static str,
+    path: &'static str,
+    position: &'static [(&'static str, &'static str)],
+) -> Collection {
+    Collection {
+        query: position,
+        ordered: true,
+        strip: RULE_STRIP,
+        ..collection(name, path)
     }
 }
 
@@ -294,14 +560,11 @@ const fn rules(
     name: &'static str,
     position: &'static [(&'static str, &'static str)],
 ) -> Collection {
-    Collection {
-        query: position,
-        ordered: true,
-        strip: RULE_STRIP,
-        sets: RULE_SETS,
-        refs: RULE_REFS,
-        ..collection(name, SECURITY_RULES)
-    }
+    rulebase(name, SECURITY_RULES, position)
+        .sets(RULE_SETS)
+        .refs(RULE_REFS)
+        .movable()
+        .content("action")
 }
 
 /// Config collections exported per snapshot, in dependency order (objects
@@ -677,8 +940,74 @@ pub const EXPORT_PATHS: &[Collection] = &[
         "/config/security/v1/decryption-exclusions",
     ),
     collection("profile-groups", "/config/security/v1/profile-groups").refs(PROFILE_GROUP_REFS),
-    rules("security-rules", &[("position", "pre")]),
-    rules("security-rules-post", &[("position", "post")]),
+    rules("security-rules", PRE),
+    rules("security-rules-post", POST),
+    // The other rulebases (item 18). The first four have a working
+    // `:move`; the rest keep the order their rules were created in.
+    rulebase("decryption-rules", DECRYPTION_RULES, PRE)
+        .content("action")
+        .refs(DECRYPTION_RULE_REFS)
+        .movable(),
+    rulebase("decryption-rules-post", DECRYPTION_RULES, POST)
+        .content("action")
+        .refs(DECRYPTION_RULE_REFS)
+        .movable(),
+    rulebase("authentication-rules", AUTHENTICATION_RULES, PRE)
+        .content("source")
+        .refs(AUTHENTICATION_RULE_REFS)
+        .movable(),
+    rulebase("authentication-rules-post", AUTHENTICATION_RULES, POST)
+        .content("source")
+        .refs(AUTHENTICATION_RULE_REFS)
+        .movable(),
+    rulebase("app-override-rules", APP_OVERRIDE_RULES, PRE)
+        .refs(APP_OVERRIDE_RULE_REFS)
+        .movable(),
+    rulebase("app-override-rules-post", APP_OVERRIDE_RULES, POST)
+        .refs(APP_OVERRIDE_RULE_REFS)
+        .movable(),
+    rulebase("qos-policy-rules", QOS_RULES, PRE)
+        .content("action")
+        .refs(QOS_RULE_REFS)
+        .movable(),
+    rulebase("qos-policy-rules-post", QOS_RULES, POST)
+        .content("action")
+        .refs(QOS_RULE_REFS)
+        .movable(),
+    rulebase("nat-rules", NAT_RULES, PRE)
+        .content("service")
+        .refs(NAT_RULE_REFS)
+        .by_listed_folder_name(),
+    rulebase("nat-rules-post", NAT_RULES, POST)
+        .content("service")
+        .refs(NAT_RULE_REFS)
+        .by_listed_folder_name(),
+    rulebase("pbf-rules", PBF_RULES, PRE).refs(PBF_RULE_REFS),
+    rulebase("pbf-rules-post", PBF_RULES, POST).refs(PBF_RULE_REFS),
+    rulebase("dos-protection-rules", DOS_RULES, PRE)
+        .content("protection")
+        .refs(DOS_RULE_REFS),
+    rulebase("dos-protection-rules-post", DOS_RULES, POST)
+        .content("protection")
+        .refs(DOS_RULE_REFS),
+    rulebase("sdwan-rules", SDWAN_RULES, PRE)
+        .content("action")
+        .refs(SDWAN_RULE_REFS)
+        .by_listed_folder_name(),
+    rulebase("sdwan-rules-post", SDWAN_RULES, POST)
+        .content("action")
+        .refs(SDWAN_RULE_REFS)
+        .by_listed_folder_name(),
+    rulebase("network_packet_broker_rules", PACKET_BROKER_RULES, PRE)
+        .refs(PACKET_BROKER_RULE_REFS)
+        .by_listed_folder_name(),
+    rulebase(
+        "network_packet_broker_rules-post",
+        PACKET_BROKER_RULES,
+        POST,
+    )
+    .refs(PACKET_BROKER_RULE_REFS)
+    .by_listed_folder_name(),
 ];
 
 /// Collections that are read only when `--collection` names them, because
@@ -768,11 +1097,30 @@ pub fn select_collections(names: &[String]) -> Result<Vec<&'static Collection>, 
         .collect())
 }
 
-/// The security rules a snippet holds, listed with `snippet=<name>`. A
-/// snippet answers `position=pre` and `position=post` with the same rules
-/// (seen live), so one request and one file cover it. The file keeps the
-/// server's order.
-pub const SNIPPET_RULES: Collection = rules("security-rules", &[("position", "pre")]);
+/// The collections the rules of a snippet are listed and stored as when a
+/// pull reads `collections`: the pre rulebase of every rulebase path among
+/// them, in rank order. Each is listed with `snippet=<name>` and its file
+/// keeps the server's order.
+pub fn snippet_collections(collections: &[&Collection]) -> Vec<&'static Collection> {
+    let mut found: Vec<&'static Collection> = Vec::new();
+    for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+        let wanted = collections.iter().any(|w| w.ordered && w.path == c.path);
+        if wanted && !found.iter().any(|f| f.path == c.path) {
+            found.push(c);
+        }
+    }
+    found
+}
+
+/// The collection a snippet's rules are stored as under `name`, if any.
+pub fn snippet_collection_named(name: &str) -> Option<&'static Collection> {
+    let (_, c) = collection_named(name)?;
+    let own = c.snippet_collection()?;
+    (own.name == c.name).then_some(own)
+}
+
+/// The snippet rules a snapshot from before item 18 holds.
+pub const SNIPPET_SECURITY_RULES: &str = "security-rules";
 
 /// Rulebase of a security rule, as the `position` query value and the
 /// `rulebase` field of a move request spell it.
@@ -832,12 +1180,17 @@ pub enum ClientError {
     /// for (see `is_folder_refusal`). Another folder may work.
     FolderUnavailable {
         path: String,
+        /// 400 for a refusal, 200 for a listing that holds only a count
+        /// (see `is_count_only`).
+        status: u16,
         body: String,
     },
     /// A list request named a snippet the API does not know (see
     /// `is_snippet_refusal`).
     SnippetUnavailable {
         path: String,
+        /// 400 for a refusal, 200 for a count in place of the rules.
+        status: u16,
         body: String,
     },
     /// A list request of a tenant-level API was answered with HTTP 403 or
@@ -882,15 +1235,15 @@ impl fmt::Display for ClientError {
             ClientError::InvalidJson { method, path, msg } => {
                 write!(f, "{method} {path}: invalid JSON: {msg}")?
             }
-            ClientError::FolderUnavailable { path, body } => write!(
+            ClientError::FolderUnavailable { path, status, body } => write!(
                 f,
-                "GET {path}: HTTP 400: the API does not list this collection for the folder. \
-                 Server said: {body}"
+                "GET {path}: HTTP {status}: the API does not list this collection for the \
+                 folder. Server said: {body}"
             )?,
-            ClientError::SnippetUnavailable { path, body } => write!(
+            ClientError::SnippetUnavailable { path, status, body } => write!(
                 f,
-                "GET {path}: HTTP 400: the API does not list this collection for the snippet. \
-                 Server said: {body}"
+                "GET {path}: HTTP {status}: the API does not list this collection for the \
+                 snippet. Server said: {body}"
             )?,
             ClientError::TenantApiUnavailable { path, status, body } => write!(
                 f,
@@ -1164,7 +1517,14 @@ impl ScmClient {
         }
         let listed = self.list_all(collection.path, folder, collection.query);
         self.page_size = usual;
-        listed
+        match listed {
+            Ok(items) if is_count_only(&items) => Err(ClientError::FolderUnavailable {
+                path: collection.path.to_string(),
+                status: 200,
+                body: "a count and no rules".to_string(),
+            }),
+            other => other,
+        }
     }
 
     /// Lists the items of `path` that the snippet `snippet` holds, with the
@@ -1178,7 +1538,14 @@ impl ScmClient {
     ) -> Result<Vec<Value>, ClientError> {
         let mut query = vec![("snippet", snippet)];
         query.extend_from_slice(extra);
-        self.list_paged(path, &query)
+        match self.list_paged(path, &query) {
+            Ok(items) if is_count_only(&items) => Err(ClientError::SnippetUnavailable {
+                path: path.to_string(),
+                status: 200,
+                body: "a count and no rules".to_string(),
+            }),
+            other => other,
+        }
     }
 
     /// Lists every folder the setup API returns, devices included (they are
@@ -1336,16 +1703,26 @@ impl ScmClient {
         Ok(())
     }
 
-    /// Moves the security rule `id` inside `rulebase`:
-    /// `POST /config/security/v1/security-rules/<id>:move` with a body of
-    /// `destination`, `rulebase`, and for before/after `destination_rule`.
-    pub fn move_security_rule(
+    /// Moves the rule `id` inside the rulebase `collection` holds:
+    /// `POST <collection path>/<id>:move` with a body of `destination`,
+    /// `rulebase`, and for before/after `destination_rule`. A collection
+    /// that is not `movable` is refused before anything is sent.
+    pub fn move_rule(
         &mut self,
+        collection: &Collection,
         id: &str,
-        rulebase: Rulebase,
         to: &MoveTo,
     ) -> Result<(), ClientError> {
-        let path = format!("{}:move", item_path(SECURITY_RULES, id)?);
+        let rulebase = match (collection.movable, collection.rulebase()) {
+            (true, Some(rulebase)) => rulebase,
+            _ => {
+                return Err(ClientError::BadArgument(format!(
+                    "{} has no move request",
+                    collection.name
+                )))
+            }
+        };
+        let path = format!("{}:move", item_path(collection.path, id)?);
         let (destination, anchor) = match to {
             MoveTo::Top => ("top", None),
             MoveTo::Bottom => ("bottom", None),
@@ -1643,6 +2020,7 @@ impl ScmClient {
                 {
                     return Err(ClientError::FolderUnavailable {
                         path: path.to_string(),
+                        status: 400,
                         body: resp.body_snippet(),
                     })
                 }
@@ -1652,6 +2030,7 @@ impl ScmClient {
                 {
                     return Err(ClientError::SnippetUnavailable {
                         path: path.to_string(),
+                        status: 400,
                         body: resp.body_snippet(),
                     })
                 }
@@ -1668,21 +2047,50 @@ impl ScmClient {
     }
 }
 
-/// True for the HTTP 400 body the live API sends when a list request names a
-/// `snippet` it does not know: `API_I00013` with `details.message`
-/// "Snippet <name> doesn't exist. ...". Any other 400 stays an ordinary
+/// True for the answer two rulebases give in place of a rule listing for a
+/// folder they do not serve (seen live for `sdwan-rules` and
+/// `network_packet_broker_rules` in `Mobile Users`, `Remote Networks`, and
+/// two more folders): HTTP 200 whose `data` is one object with the single
+/// key `count`. It holds no rule, and it does not say the rulebase is
+/// empty, so the collection counts as not available for that folder.
+fn is_count_only(items: &[Value]) -> bool {
+    match items {
+        [only] => only
+            .as_object()
+            .is_some_and(|o| o.len() == 1 && matches!(o.get("count"), Some(Value::Number(_)))),
+        _ => false,
+    }
+}
+
+/// True for the HTTP 400 bodies the live API sends when a list request
+/// names a `snippet` it does not know: `API_I00013` with `details.message`
+/// "Snippet <name> doesn't exist. ...", and `PRISMA_ACCESS_API_I00013` with
+/// a `details.errors` entry whose `msg` is that sentence (the collections
+/// of `Collection::listed_folder_name`). Any other 400 stays an ordinary
 /// error.
 fn is_snippet_refusal(body: &[u8]) -> bool {
     let Ok(body) = json::parse_bytes(body) else {
         return false;
     };
+    let missing = |m: &str| m.starts_with("Snippet ") && m.contains("doesn't exist");
     let errors = body.get("_errors").and_then(Value::as_array);
     errors.into_iter().flatten().any(|e| {
-        e.get("code").and_then(Value::as_str) == Some("API_I00013")
-            && e.get("details")
+        let details = e.get("details");
+        match e.get("code").and_then(Value::as_str) {
+            Some("API_I00013") => details
                 .and_then(|d| d.get("message"))
                 .and_then(Value::as_str)
-                .is_some_and(|m| m.starts_with("Snippet ") && m.contains("doesn't exist"))
+                .is_some_and(missing),
+            Some("PRISMA_ACCESS_API_I00013") => details
+                .and_then(|d| d.get("errors"))
+                .and_then(Value::as_array)
+                .is_some_and(|list| {
+                    list.iter()
+                        .filter_map(|e| e.get("msg").and_then(Value::as_str))
+                        .any(missing)
+                }),
+            _ => false,
+        }
     })
 }
 
@@ -2405,19 +2813,98 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_rulebases_are_ordered_collections() {
-        let ordered: Vec<&str> = EXPORT_PATHS
+    fn only_the_rulebases_are_ordered_collections() {
+        let ordered: Vec<(&str, bool)> = EXPORT_PATHS
             .iter()
             .filter(|c| c.ordered)
-            .map(|c| c.name)
+            .map(|c| (c.name, c.movable))
             .collect();
-        assert_eq!(ordered, ["security-rules", "security-rules-post"]);
+        assert_eq!(
+            ordered,
+            [
+                ("security-rules", true),
+                ("security-rules-post", true),
+                ("decryption-rules", true),
+                ("decryption-rules-post", true),
+                ("authentication-rules", true),
+                ("authentication-rules-post", true),
+                ("app-override-rules", true),
+                ("app-override-rules-post", true),
+                ("qos-policy-rules", true),
+                ("qos-policy-rules-post", true),
+                ("nat-rules", false),
+                ("nat-rules-post", false),
+                ("pbf-rules", false),
+                ("pbf-rules-post", false),
+                ("dos-protection-rules", false),
+                ("dos-protection-rules-post", false),
+                ("sdwan-rules", false),
+                ("sdwan-rules-post", false),
+                ("network_packet_broker_rules", false),
+                ("network_packet_broker_rules-post", false),
+            ]
+        );
+        assert!(EXPORT_PATHS.iter().all(|c| c.ordered || !c.movable));
+    }
+
+    #[test]
+    fn a_rulebase_knows_its_position_its_twin_and_its_snippet_collection() {
+        for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+            let post = c.name.ends_with("-post");
+            let expected = match post {
+                true => (Rulebase::Post, "position=post"),
+                false => (Rulebase::Pre, "position=pre"),
+            };
+            assert_eq!(c.rulebase(), Some(expected.0), "{}", c.name);
+            let query: Vec<String> = c.query.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            assert_eq!(query, [expected.1], "{}", c.name);
+            let twin = c.other_rulebase().unwrap();
+            let pre = c.name.trim_end_matches("-post");
+            assert_eq!(twin.path, c.path);
+            assert_eq!(
+                twin.name,
+                if post {
+                    pre.to_string()
+                } else {
+                    format!("{pre}-post")
+                }
+            );
+            assert_eq!(c.snippet_collection().unwrap().name, pre);
+            let key = match pre {
+                "security-rules" | "decryption-rules" | "qos-policy-rules" | "sdwan-rules" => {
+                    Some("action")
+                }
+                "authentication-rules" => Some("source"),
+                "nat-rules" => Some("service"),
+                "dos-protection-rules" => Some("protection"),
+                "app-override-rules" | "pbf-rules" | "network_packet_broker_rules" => None,
+                other => panic!("no content key decided for {other}"),
+            };
+            assert_eq!(c.content_key, key, "{}", c.name);
+            let warns = key.is_some() && c.name != "security-rules-post";
+            assert_eq!(c.warns_without_content(), warns, "{}", c.name);
+        }
+        assert_eq!(of("tags").rulebase(), None);
+        assert!(of("tags").other_rulebase().is_none() && of("tags").snippet_collection().is_none());
+        let picked = snippet_collections(&[of("tags"), of("nat-rules-post"), of("security-rules")]);
+        let names: Vec<&str> = picked.iter().map(|c| c.name).collect();
+        assert_eq!(names, ["security-rules", "nat-rules"]);
+        assert!(snippet_collection_named("nat-rules").is_some());
+        assert!(snippet_collection_named("nat-rules-post").is_none());
+        assert!(snippet_collection_named("tags").is_none());
     }
 
     #[test]
     fn only_the_rulebases_declare_sets_and_strip_position() {
         for c in EXPORT_PATHS {
-            if c.ordered {
+            if c.ordered && c.path != SECURITY_RULES {
+                assert_eq!(c.strip, ["position"], "{}", c.name);
+                assert!(
+                    c.sets.is_empty(),
+                    "{}: the spec marks no array a set",
+                    c.name
+                );
+            } else if c.ordered {
                 assert_eq!(c.strip, ["position"], "{}", c.name);
                 assert_eq!(
                     c.sets,
@@ -2461,10 +2948,10 @@ mod tests {
                 .iter()
                 .map(|r| (r.method, r.url.clone(), r.retry_safe))
                 .collect();
-            let position = match c.name {
-                "security-rules" => "?position=pre",
-                "security-rules-post" => "?position=post",
-                _ => "",
+            let position = match c.rulebase() {
+                Some(Rulebase::Pre) => "?position=pre",
+                Some(Rulebase::Post) => "?position=post",
+                None => "",
             };
             assert_eq!(
                 seen,
@@ -2529,6 +3016,13 @@ mod tests {
         }
     }
 
+    fn rules_of(rulebase: Rulebase) -> &'static Collection {
+        match rulebase {
+            Rulebase::Pre => of("security-rules"),
+            Rulebase::Post => of("security-rules-post"),
+        }
+    }
+
     #[test]
     fn move_security_rule_posts_destination_and_rulebase() {
         let cases = [
@@ -2561,7 +3055,7 @@ mod tests {
             let t = FakeTransport::default();
             t.respond(200, &token_body("tok-1", 900)).respond(200, "");
             client(&t, 200)
-                .move_security_rule(ID, rulebase, &to)
+                .move_rule(rules_of(rulebase), ID, &to)
                 .unwrap();
             let req = &t.requests()[1];
             assert_eq!(req.method, Method::Post);
@@ -2586,7 +3080,7 @@ mod tests {
             MoveTo::Before(ID.to_string()),
             MoveTo::After(ID.to_ascii_uppercase()),
         ] {
-            let err = c.move_security_rule(ID, Rulebase::Pre, &to).unwrap_err();
+            let err = c.move_rule(rules_of(Rulebase::Pre), ID, &to).unwrap_err();
             assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
             assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
         }
@@ -2618,7 +3112,7 @@ mod tests {
             let errors = [
                 c.update(col, id, "Shared", &address()).unwrap_err(),
                 c.delete(col, id).unwrap_err(),
-                c.move_security_rule(id, Rulebase::Pre, &MoveTo::Top)
+                c.move_rule(rules_of(Rulebase::Pre), id, &MoveTo::Top)
                     .unwrap_err(),
             ];
             for err in errors {
@@ -2706,7 +3200,7 @@ mod tests {
                 "DELETE /config/objects/v1/addresses/00000000-0000-4000-8000-0000000000a1",
             ),
             (
-                |c| c.move_security_rule(ID, Rulebase::Pre, &MoveTo::Top),
+                |c| c.move_rule(rules_of(Rulebase::Pre), ID, &MoveTo::Top),
                 "POST /config/security/v1/security-rules/00000000-0000-4000-8000-0000000000a1:move",
             ),
         ]
@@ -3722,6 +4216,904 @@ mod tests {
                 "profile_setting.group",
                 &["profile-groups"],
             ),
+            (
+                "decryption-rules",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "decryption-rules",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "decryption-rules",
+                "service",
+                &["services", "service-groups"],
+            ),
+            (
+                "decryption-rules",
+                "category",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            ("decryption-rules", "source_user", &["dynamic-user-groups"]),
+            ("decryption-rules", "source_hip", &["hip-profiles"]),
+            ("decryption-rules", "destination_hip", &["hip-profiles"]),
+            ("decryption-rules", "from", &["zones"]),
+            ("decryption-rules", "to", &["zones"]),
+            (
+                "decryption-rules",
+                "log_setting",
+                &["log-forwarding-profiles"],
+            ),
+            ("decryption-rules", "profile", &["decryption-profiles"]),
+            (
+                "decryption-rules",
+                "type.ssl_inbound_inspection.certificates",
+                &["certificates"],
+            ),
+            (
+                "decryption-rules-post",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "decryption-rules-post",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "decryption-rules-post",
+                "service",
+                &["services", "service-groups"],
+            ),
+            (
+                "decryption-rules-post",
+                "category",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "decryption-rules-post",
+                "source_user",
+                &["dynamic-user-groups"],
+            ),
+            ("decryption-rules-post", "source_hip", &["hip-profiles"]),
+            (
+                "decryption-rules-post",
+                "destination_hip",
+                &["hip-profiles"],
+            ),
+            ("decryption-rules-post", "from", &["zones"]),
+            ("decryption-rules-post", "to", &["zones"]),
+            (
+                "decryption-rules-post",
+                "log_setting",
+                &["log-forwarding-profiles"],
+            ),
+            ("decryption-rules-post", "profile", &["decryption-profiles"]),
+            (
+                "decryption-rules-post",
+                "type.ssl_inbound_inspection.certificates",
+                &["certificates"],
+            ),
+            (
+                "authentication-rules",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "authentication-rules",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "authentication-rules",
+                "service",
+                &["services", "service-groups"],
+            ),
+            (
+                "authentication-rules",
+                "category",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "authentication-rules",
+                "source_user",
+                &["dynamic-user-groups"],
+            ),
+            ("authentication-rules", "source_hip", &["hip-profiles"]),
+            ("authentication-rules", "destination_hip", &["hip-profiles"]),
+            ("authentication-rules", "hip_profiles", &["hip-profiles"]),
+            ("authentication-rules", "from", &["zones"]),
+            ("authentication-rules", "to", &["zones"]),
+            (
+                "authentication-rules",
+                "log_setting",
+                &["log-forwarding-profiles"],
+            ),
+            ("authentication-rules", "group_tag", &["tags"]),
+            (
+                "authentication-rules-post",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "authentication-rules-post",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "authentication-rules-post",
+                "service",
+                &["services", "service-groups"],
+            ),
+            (
+                "authentication-rules-post",
+                "category",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "authentication-rules-post",
+                "source_user",
+                &["dynamic-user-groups"],
+            ),
+            ("authentication-rules-post", "source_hip", &["hip-profiles"]),
+            (
+                "authentication-rules-post",
+                "destination_hip",
+                &["hip-profiles"],
+            ),
+            (
+                "authentication-rules-post",
+                "hip_profiles",
+                &["hip-profiles"],
+            ),
+            ("authentication-rules-post", "from", &["zones"]),
+            ("authentication-rules-post", "to", &["zones"]),
+            (
+                "authentication-rules-post",
+                "log_setting",
+                &["log-forwarding-profiles"],
+            ),
+            ("authentication-rules-post", "group_tag", &["tags"]),
+            (
+                "app-override-rules",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "app-override-rules",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            ("app-override-rules", "from", &["zones"]),
+            ("app-override-rules", "to", &["zones"]),
+            (
+                "app-override-rules",
+                "application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            ("app-override-rules", "group_tag", &["tags"]),
+            (
+                "app-override-rules-post",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "app-override-rules-post",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            ("app-override-rules-post", "from", &["zones"]),
+            ("app-override-rules-post", "to", &["zones"]),
+            (
+                "app-override-rules-post",
+                "application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            ("app-override-rules-post", "group_tag", &["tags"]),
+            ("qos-policy-rules", "schedule", &["schedules"]),
+            ("qos-policy-rules-post", "schedule", &["schedules"]),
+            (
+                "nat-rules",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "nat-rules",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            ("nat-rules", "service", &["services", "service-groups"]),
+            ("nat-rules", "from", &["zones"]),
+            ("nat-rules", "to", &["zones"]),
+            (
+                "nat-rules",
+                "to_interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            (
+                "nat-rules",
+                "destination_translation.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "nat-rules",
+                "source_translation.dynamic_ip_and_port.interface_address.interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            (
+                "nat-rules",
+                "source_translation.dynamic_ip_and_port.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "nat-rules",
+                "source_translation.dynamic_ip.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "nat-rules",
+                "source_translation.static_ip.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "nat-rules",
+                "source_translation.dynamic_ip.fallback.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "nat-rules",
+                "source_translation.dynamic_ip.fallback.interface_address.interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            (
+                "nat-rules",
+                "dynamic_destination_translation.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "nat-rules-post",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "nat-rules-post",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            ("nat-rules-post", "service", &["services", "service-groups"]),
+            ("nat-rules-post", "from", &["zones"]),
+            ("nat-rules-post", "to", &["zones"]),
+            (
+                "nat-rules-post",
+                "to_interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            (
+                "nat-rules-post",
+                "destination_translation.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "nat-rules-post",
+                "source_translation.dynamic_ip_and_port.interface_address.interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            (
+                "nat-rules-post",
+                "source_translation.dynamic_ip_and_port.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "nat-rules-post",
+                "source_translation.dynamic_ip.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "nat-rules-post",
+                "source_translation.static_ip.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "nat-rules-post",
+                "source_translation.dynamic_ip.fallback.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "nat-rules-post",
+                "source_translation.dynamic_ip.fallback.interface_address.interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            (
+                "nat-rules-post",
+                "dynamic_destination_translation.translated_address",
+                &["addresses", "address-groups"],
+            ),
+            (
+                "pbf-rules",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "pbf-rules",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            ("pbf-rules", "service", &["services", "service-groups"]),
+            (
+                "pbf-rules",
+                "application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            ("pbf-rules", "source_user", &["dynamic-user-groups"]),
+            ("pbf-rules", "from.zone", &["zones"]),
+            (
+                "pbf-rules",
+                "from.interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            ("pbf-rules", "schedule", &["schedules"]),
+            (
+                "pbf-rules",
+                "action.forward.egress_interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            (
+                "pbf-rules-post",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "pbf-rules-post",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            ("pbf-rules-post", "service", &["services", "service-groups"]),
+            (
+                "pbf-rules-post",
+                "application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            ("pbf-rules-post", "source_user", &["dynamic-user-groups"]),
+            ("pbf-rules-post", "from.zone", &["zones"]),
+            (
+                "pbf-rules-post",
+                "from.interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            ("pbf-rules-post", "schedule", &["schedules"]),
+            (
+                "pbf-rules-post",
+                "action.forward.egress_interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            (
+                "dos-protection-rules",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "dos-protection-rules",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "dos-protection-rules",
+                "service",
+                &["services", "service-groups"],
+            ),
+            (
+                "dos-protection-rules",
+                "source_user",
+                &["dynamic-user-groups"],
+            ),
+            ("dos-protection-rules", "from.zone", &["zones"]),
+            (
+                "dos-protection-rules",
+                "from.interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            ("dos-protection-rules", "to.zone", &["zones"]),
+            (
+                "dos-protection-rules",
+                "to.interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            ("dos-protection-rules", "schedule", &["schedules"]),
+            (
+                "dos-protection-rules",
+                "log_setting",
+                &["log-forwarding-profiles"],
+            ),
+            (
+                "dos-protection-rules",
+                "protection.aggregate.profile",
+                &["dos-protection-profiles"],
+            ),
+            (
+                "dos-protection-rules",
+                "protection.classified.profile",
+                &["dos-protection-profiles"],
+            ),
+            ("dos-protection-rules", "from", &["zones"]),
+            ("dos-protection-rules", "to", &["zones"]),
+            (
+                "dos-protection-rules-post",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "dos-protection-rules-post",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "dos-protection-rules-post",
+                "service",
+                &["services", "service-groups"],
+            ),
+            (
+                "dos-protection-rules-post",
+                "source_user",
+                &["dynamic-user-groups"],
+            ),
+            ("dos-protection-rules-post", "from.zone", &["zones"]),
+            (
+                "dos-protection-rules-post",
+                "from.interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            ("dos-protection-rules-post", "to.zone", &["zones"]),
+            (
+                "dos-protection-rules-post",
+                "to.interface",
+                &[
+                    "ethernet-interfaces",
+                    "aggregate-interfaces",
+                    "layer3-subinterfaces",
+                    "vlan-interfaces",
+                    "loopback-interfaces",
+                    "tunnel-interfaces",
+                ],
+            ),
+            ("dos-protection-rules-post", "schedule", &["schedules"]),
+            (
+                "dos-protection-rules-post",
+                "log_setting",
+                &["log-forwarding-profiles"],
+            ),
+            (
+                "dos-protection-rules-post",
+                "protection.aggregate.profile",
+                &["dos-protection-profiles"],
+            ),
+            (
+                "dos-protection-rules-post",
+                "protection.classified.profile",
+                &["dos-protection-profiles"],
+            ),
+            ("dos-protection-rules-post", "from", &["zones"]),
+            ("dos-protection-rules-post", "to", &["zones"]),
+            (
+                "sdwan-rules",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "sdwan-rules",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            ("sdwan-rules", "service", &["services", "service-groups"]),
+            (
+                "sdwan-rules",
+                "application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            ("sdwan-rules", "source_user", &["dynamic-user-groups"]),
+            ("sdwan-rules", "from", &["zones"]),
+            ("sdwan-rules", "to", &["zones"]),
+            (
+                "sdwan-rules",
+                "path_quality_profile",
+                &["sdwan-path-quality-profiles"],
+            ),
+            (
+                "sdwan-rules",
+                "saas_quality_profile",
+                &["sdwan-saas-quality-profiles"],
+            ),
+            (
+                "sdwan-rules",
+                "error_correction_profile",
+                &["sdwan-error-correction-profiles"],
+            ),
+            (
+                "sdwan-rules",
+                "action.traffic_distribution_profile",
+                &["sdwan-traffic-distribution-profiles"],
+            ),
+            (
+                "sdwan-rules-post",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "sdwan-rules-post",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "sdwan-rules-post",
+                "service",
+                &["services", "service-groups"],
+            ),
+            (
+                "sdwan-rules-post",
+                "application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            ("sdwan-rules-post", "source_user", &["dynamic-user-groups"]),
+            ("sdwan-rules-post", "from", &["zones"]),
+            ("sdwan-rules-post", "to", &["zones"]),
+            (
+                "sdwan-rules-post",
+                "path_quality_profile",
+                &["sdwan-path-quality-profiles"],
+            ),
+            (
+                "sdwan-rules-post",
+                "saas_quality_profile",
+                &["sdwan-saas-quality-profiles"],
+            ),
+            (
+                "sdwan-rules-post",
+                "error_correction_profile",
+                &["sdwan-error-correction-profiles"],
+            ),
+            (
+                "sdwan-rules-post",
+                "action.traffic_distribution_profile",
+                &["sdwan-traffic-distribution-profiles"],
+            ),
+            (
+                "network_packet_broker_rules",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "network_packet_broker_rules",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "network_packet_broker_rules",
+                "service",
+                &["services", "service-groups"],
+            ),
+            (
+                "network_packet_broker_rules",
+                "application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            (
+                "network_packet_broker_rules",
+                "source_user",
+                &["dynamic-user-groups"],
+            ),
+            (
+                "network_packet_broker_rules",
+                "source_hip",
+                &["hip-profiles"],
+            ),
+            (
+                "network_packet_broker_rules",
+                "destination_hip",
+                &["hip-profiles"],
+            ),
+            ("network_packet_broker_rules", "from", &["zones"]),
+            ("network_packet_broker_rules", "to", &["zones"]),
+            (
+                "network_packet_broker_rules",
+                "action.packet_broker_profile",
+                &["network_packet_broker_profiles"],
+            ),
+            ("network_packet_broker_rules", "group_tag", &["tags"]),
+            (
+                "network_packet_broker_rules-post",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "network_packet_broker_rules-post",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "network_packet_broker_rules-post",
+                "service",
+                &["services", "service-groups"],
+            ),
+            (
+                "network_packet_broker_rules-post",
+                "application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            (
+                "network_packet_broker_rules-post",
+                "source_user",
+                &["dynamic-user-groups"],
+            ),
+            (
+                "network_packet_broker_rules-post",
+                "source_hip",
+                &["hip-profiles"],
+            ),
+            (
+                "network_packet_broker_rules-post",
+                "destination_hip",
+                &["hip-profiles"],
+            ),
+            ("network_packet_broker_rules-post", "from", &["zones"]),
+            ("network_packet_broker_rules-post", "to", &["zones"]),
+            (
+                "network_packet_broker_rules-post",
+                "action.packet_broker_profile",
+                &["network_packet_broker_profiles"],
+            ),
+            ("network_packet_broker_rules-post", "group_tag", &["tags"]),
         ];
         let actual: Vec<(&str, &str, &[&str])> = all_collections()
             .flat_map(|c| c.refs.iter().map(|r| (c.name, r.field, r.to)))
@@ -3778,13 +5170,19 @@ mod tests {
             "sdwan-traffic-distribution-profiles",
             "data-objects",
             "data-filtering-profiles",
+            "nat-rules",
+            "nat-rules-post",
+            "sdwan-rules",
+            "sdwan-rules-post",
+            "network_packet_broker_rules",
+            "network_packet_broker_rules-post",
         ];
         let actual: Vec<&str> = all_collections()
             .filter(|c| c.listed_folder_name)
             .map(|c| c.name)
             .collect();
         assert_eq!(actual, expected);
-        assert_eq!(actual.len(), 41);
+        assert_eq!(actual.len(), 47);
     }
 
     #[test]
@@ -3796,7 +5194,26 @@ mod tests {
         assert_eq!(referrers(&["anti-spyware-profiles"]), ["profile-groups"]);
         assert_eq!(
             referrers(&["schedules", "hip-profiles"]),
-            ["security-rules", "security-rules-post"]
+            [
+                "security-rules",
+                "security-rules-post",
+                "decryption-rules",
+                "decryption-rules-post",
+                "authentication-rules",
+                "authentication-rules-post",
+                "qos-policy-rules",
+                "qos-policy-rules-post",
+                "pbf-rules",
+                "pbf-rules-post",
+                "dos-protection-rules",
+                "dos-protection-rules-post",
+                "network_packet_broker_rules",
+                "network_packet_broker_rules-post",
+            ]
+        );
+        assert_eq!(
+            referrers(&["decryption-profiles"]),
+            ["decryption-rules", "decryption-rules-post"]
         );
         assert_eq!(referrers(&["security-rules"]), Vec::<&str>::new());
         assert_eq!(
@@ -3914,8 +5331,11 @@ mod tests {
 
     #[test]
     fn the_rulebases_are_the_last_collections_of_the_default_set() {
-        let last: Vec<&str> = EXPORT_PATHS.iter().rev().take(2).map(|c| c.name).collect();
-        assert_eq!(last, ["security-rules-post", "security-rules"]);
+        let from = EXPORT_PATHS.iter().position(|c| c.ordered).unwrap();
+        assert!(EXPORT_PATHS[from..].iter().all(|c| c.ordered));
+        assert_eq!(EXPORT_PATHS[from].name, "security-rules");
+        assert_eq!(EXPORT_PATHS[from + 1].name, "security-rules-post");
+        assert_eq!(EXPORT_PATHS.len() - from, 20);
         let first: Vec<&str> = EXPORT_PATHS.iter().take(5).map(|c| c.name).collect();
         assert_eq!(
             first,
@@ -4098,7 +5518,7 @@ mod tests {
         t.respond(200, &token_body("tok-1", 900))
             .respond(200, &api_fixture("security-rules-snippet.json"));
         let items = client(&t, 200)
-            .list_snippet(SNIPPET_RULES.path, "example snippet", SNIPPET_RULES.query)
+            .list_snippet(of("security-rules").path, "example snippet", PRE)
             .unwrap();
         assert_eq!(
             names(&items),
@@ -4112,13 +5532,175 @@ mod tests {
         );
     }
 
+    /// The move request of every rulebase that has one: the collection's
+    /// own path, the id, and the rulebase the collection holds.
+    #[test]
+    fn move_rule_posts_to_the_path_of_the_rulebase() {
+        let movable: Vec<&Collection> = EXPORT_PATHS.iter().filter(|c| c.movable).collect();
+        let paths: std::collections::BTreeSet<&str> = movable.iter().map(|c| c.path).collect();
+        assert_eq!(
+            paths.into_iter().collect::<Vec<_>>(),
+            [
+                "/config/identity/v1/authentication-rules",
+                "/config/network/v1/qos-policy-rules",
+                "/config/security/v1/app-override-rules",
+                "/config/security/v1/decryption-rules",
+                "/config/security/v1/security-rules",
+            ]
+        );
+        for c in movable {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900)).respond(200, "{}");
+            client(&t, 200)
+                .move_rule(c, ID, &MoveTo::After(OTHER_ID.to_string()))
+                .unwrap();
+            let req = &t.requests()[1];
+            assert_eq!(req.method, Method::Post, "{}", c.name);
+            assert_eq!(req.url, format!("{API}{}/{ID}:move", c.path), "{}", c.name);
+            let rulebase = c.rulebase().unwrap().as_str();
+            assert_eq!(
+                String::from_utf8(req.body.clone()).unwrap(),
+                format!(
+                    r#"{{"destination":"after","destination_rule":"{OTHER_ID}","rulebase":"{rulebase}"}}"#
+                ),
+                "{}",
+                c.name
+            );
+            assert!(!req.retry_safe, "{}", c.name);
+        }
+    }
+
+    /// NAT, PBF, DoS protection, SD-WAN, and packet broker rules have no
+    /// working move request (HTTP 500 or 404 live), so none is ever sent.
+    #[test]
+    fn move_rule_refuses_a_rulebase_without_a_move_request_and_any_other_collection() {
+        let fixed = all_collections().filter(|c| !c.movable);
+        for c in fixed {
+            let t = FakeTransport::default();
+            let err = client(&t, 200).move_rule(c, ID, &MoveTo::Top).unwrap_err();
+            assert!(matches!(err, ClientError::BadArgument(_)), "{}", c.name);
+            assert_eq!(
+                err.to_string(),
+                format!("request not sent: {} has no move request", c.name),
+                "{}",
+                c.name
+            );
+            assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+            assert!(t.requests().is_empty(), "{}: nothing was sent", c.name);
+        }
+    }
+
+    /// Two rulebases answer a folder they do not serve with HTTP 200 and
+    /// one item that holds a count. That is no rule and no empty rulebase.
+    #[test]
+    fn a_listing_that_holds_only_a_count_is_folder_unavailable() {
+        let count_only = api_fixture("rules-count-only.json");
+        for name in ["sdwan-rules", "network_packet_broker_rules-post"] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(200, &count_only);
+            let err = client(&t, 200)
+                .list_collection(of(name), "Remote Networks")
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::FolderUnavailable { .. }),
+                "{name}: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("HTTP 200: the API does not list")
+                    && err
+                        .to_string()
+                        .ends_with("Server said: a count and no rules"),
+                "{err}"
+            );
+            assert_eq!(t.requests().len(), 2, "sent once");
+        }
+        assert!(is_count_only(&[json!({"count": 0})]));
+        assert!(is_count_only(&[json!({"count": 12})]));
+        for other in [
+            vec![],
+            vec![json!({"count": "0"})],
+            vec![json!({"count": 0, "name": "count"})],
+            vec![json!({"name": "count"})],
+            vec![json!({"count": 0}), json!({"count": 0})],
+        ] {
+            assert!(!is_count_only(&other), "{other:?}");
+        }
+    }
+
+    /// A count in place of a snippet's rules is no rule. It makes the
+    /// snippet unavailable, as it makes a folder's rulebase unavailable.
+    #[test]
+    fn a_snippet_listing_that_holds_only_a_count_is_snippet_unavailable() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, &api_fixture("rules-count-only.json"));
+        let err = client(&t, 200)
+            .list_snippet(of("sdwan-rules").path, "example-snippet", PRE)
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::SnippetUnavailable { status: 200, .. }),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("HTTP 200: the API does not list")
+                && err
+                    .to_string()
+                    .ends_with("Server said: a count and no rules"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_prisma_form_of_the_snippet_refusal_is_snippet_unavailable() {
+        let body = api_fixture("error-snippet-missing-prisma.json");
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(400, &body);
+        let err = client(&t, 200)
+            .list_snippet(of("sdwan-rules").path, "example-missing", PRE)
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::SnippetUnavailable { .. }),
+            "{err:?}"
+        );
+        // The same code with a folder sentence is no snippet refusal.
+        let folder = api_fixture("error-folder-missing-prisma.json");
+        assert!(is_snippet_refusal(body.as_bytes()));
+        assert!(!is_snippet_refusal(folder.as_bytes()));
+        assert!(is_folder_refusal(folder.as_bytes()));
+        assert!(!is_folder_refusal(body.as_bytes()));
+    }
+
+    /// The fixtures of the item 18 rulebases: every reference field of the
+    /// registry that a fixture holds names an `example-` object or a
+    /// literal, and each pre fixture ends with a snippet marker.
+    #[test]
+    fn the_rulebase_fixtures_hold_a_rule_and_a_marker() {
+        for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+            if c.path == SECURITY_RULES {
+                continue;
+            }
+            let fixture = json::parse(&fixture_for(c.name)).unwrap();
+            let items = fixture["data"].as_array().unwrap();
+            let post = c.rulebase() == Some(Rulebase::Post);
+            assert_eq!(items.len(), if post { 1 } else { 2 }, "{}", c.name);
+            assert!(items[0].get("folder").is_some(), "{}", c.name);
+            if !post {
+                let marker = items[1].as_object().unwrap();
+                assert_eq!(marker["name"], "example-snippet", "{}", c.name);
+                assert!(marker.len() <= 5, "{}: a marker has no content", c.name);
+            }
+        }
+    }
+
     #[test]
     fn a_400_that_refuses_the_snippet_is_snippet_unavailable() {
         let t = FakeTransport::default();
         t.respond(200, &token_body("tok-1", 900))
             .respond(400, SNIPPET_MISSING);
         let err = client(&t, 200)
-            .list_snippet(SNIPPET_RULES.path, "example-unused", SNIPPET_RULES.query)
+            .list_snippet(of("security-rules").path, "example-unused", PRE)
             .unwrap_err();
         assert!(
             matches!(err, ClientError::SnippetUnavailable { .. }),
@@ -4144,7 +5726,7 @@ mod tests {
             t.respond(200, &token_body("tok-1", 900))
                 .respond(status, body);
             client(&t, 200)
-                .list_snippet(SNIPPET_RULES.path, "x", SNIPPET_RULES.query)
+                .list_snippet(of("security-rules").path, "x", PRE)
                 .unwrap_err()
         };
         let plain = |e: ClientError| matches!(e, ClientError::Status { .. });

@@ -32,9 +32,9 @@ scmuggler import --tenant lab --from ./snapshots/prod --apply  # print the plan,
 
 ## Status
 
-scmuggler is at version 0.1.0 and in early development. It handles 90 kinds
-of folder config (see "Collections" below); rulebases other than security
-rules, settings without a name, and snippets, folders, and variables as
+scmuggler is at version 0.1.0 and in early development. It handles 108 kinds
+of folder config (see "Collections" below), among them every rulebase of the
+config API; settings without a name, and snippets, folders, and variables as
 config are not handled yet. The table says how far each command has been
 tested.
 
@@ -64,13 +64,27 @@ before showed no difference at the end. Three create requests were refused
 along the way for a reason in the request (see "Limitations"), and each time
 the import stopped there and the next run planned what was left.
 
+A third round on 2026-12-07 covered the other rulebases. Three pre rules and
+one post rule were created in each of the decryption, authentication,
+application override, QoS, NAT, policy-based forwarding, and DoS protection
+rulebases of the test folder, with a tag and an address they refer to (30
+creates and 16 moves in one plan). The rules were then reordered (four moves,
+one in each rulebase that has a move request, and three `?` lines for the
+ones that have none), one rule of each rulebase was updated, and everything
+was deleted again (30 deletes). Every plan applied as printed, and a diff
+against the snapshot taken before showed no difference at the end. SD-WAN and
+network packet broker rules could not be created on the lab tenant, because
+the profiles they need could not be created there, so they were only read.
+
 These parts of `import --apply` were not tried against a real tenant:
 
 - the HTTP 409 answers for folder config (an existing name, a delete of a
   referenced object)
 - writes to the network and identity collections (interfaces, zones, IKE and
   IPsec, server profiles, and the like), which were only read
-- writes to a post rulebase, and a rule that changes rulebase
+- writes to the post rulebase of security rules, and a rule that changes
+  rulebase
+- writes of SD-WAN and network packet broker rules
 - an unknown outcome in the middle of a plan (an HTTP 5xx or a lost
   connection after a write was sent), which was tested against a fake API only
 - a profile that names DLP data profiles, and a tenant without AI Security
@@ -202,22 +216,28 @@ before children. With `--folder` (repeatable), only the named folders are
 exported. The name must match exactly, including letter case, and child
 folders are not included.
 
-Without `--collection`, 89 collections are exported per folder; the section
+Without `--collection`, 107 collections are exported per folder; the section
 "Collections" lists them. With `--collection` (repeatable), only the named
 ones are read. The name is the file name without `.yaml`, and the word
-`default` stands for all 89. One collection, `applications`, is read only
+`default` stands for all 107. One collection, `applications`, is read only
 when it is named, because every folder lists the whole predefined application
 catalog and answers slowly (three and a half minutes for one folder on the
-lab tenant); the second example above reads everything. An export with `--collection` that lacks one of the 89
-leaves out the tenant-level AI Security config, and it leaves out the snippet
-rules unless `security-rules` or `security-rules-post` is among the names.
+lab tenant); the second example above reads everything. An export with `--collection` that lacks one of the 107
+leaves out the tenant-level AI Security config, and it reads the rules of the
+snippets only for the rulebases among the names (`nat-rules` or
+`nat-rules-post` for the NAT rules of the snippets, and so on).
 
 `--jobs N` sets how many list requests are sent at the same time while a
 folder is read, from 1 to 8. The default is 4. The requests of one folder are
 sent ahead on N connections that stay open for that folder, and the progress lines are then
-printed in the usual order. On the lab tenant a full export sends 1,348 list
-requests and takes about 66 seconds with the default, 131 seconds with two
-jobs, and more than five minutes when every request opens its own connection.
+printed in the usual order. On the lab tenant a full export sends 1,717 list
+requests and takes about 100 seconds with the default. The 110 requests for
+the rules of the snippets (ten rulebases for each of the eleven snippets that
+are attached to a folder of the lab tenant) are
+sent one after the other and take about a third of that time. Before the
+other rulebases were added, the export sent 1,348 requests and took 66
+seconds with the default, 131 seconds with two
+jobs, and more than five minutes when every request opened its own connection.
 The API's rate limit is not documented; no request was refused for its rate
 in these runs. Lower the number if you see `retrying` lines.
 
@@ -235,25 +255,33 @@ A folder's listing includes the objects it inherits from its parent folders,
 so a full export repeats those objects in the files of every folder below
 them.
 
-A security rule listing also holds one item for each snippet that is attached
-to the folder or to a folder above it and that has a place in the rulebase.
-Such an item has only `folder`, `name`, and `policy_type`, and its `name` is
-the snippet's name. It is a marker that shows where the snippet's rules sit
-among the folder's rules, and it is no rule itself. Export keeps the markers
-in the rulebase files, where they carry the order. It then reads the security
-rules of every snippet that is attached to an exported folder or to a folder
-above it, with or without a marker, and writes them to
-`snippets/<snippet>/security-rules.yaml`, in the order the API lists them. A
-snippet without security rules gets an empty file. On the lab tenant these
+A rule listing of any rulebase also holds one item for each snippet that is
+attached to the folder or to a folder above it and that has a place in the
+rulebase. Such an item has `folder` and `name` and at most a few fixed keys
+(`policy_type` in security rules, `snippet_ref` in SD-WAN rules), and its
+`name` is the snippet's name. It is a marker that shows where the snippet's
+rules sit among the folder's rules, and it is no rule itself. Export keeps
+the markers in the rulebase files, where they carry the order. It then reads
+the rules of every snippet that is attached to an exported folder or to a
+folder above it, with or without a marker, once per rulebase, and writes them
+to `snippets/<snippet>/<rulebase>.yaml` (`security-rules.yaml`,
+`decryption-rules.yaml`, `nat-rules.yaml`, and so on), in the order the API
+lists them. A snippet without rules of a kind gets an empty file for it. On the lab tenant these
 snippets are predefined ones such as `office365` and `optional-default`. A
 snippet the API does not list is skipped with a warning and recorded in the
 manifest. Two attached snippets whose names differ only in letter case cannot
 be in one export, because they would share a directory on a file system that
 ignores case.
 
-`export` prints a warning with a count when a pre rulebase holds a rule that
-has no `action` and is not a snippet marker, because the snapshot then lacks
-that rule's content. Earlier versions printed this warning for the markers.
+`export` prints a warning with a count when a rulebase holds a rule that
+lacks the field every rule of that kind has and is not a snippet marker,
+because the snapshot then lacks that rule's content. The field is `action`
+for security, decryption, QoS, and SD-WAN rules, `source` for authentication
+rules, `service` for NAT rules, and `protection` for DoS protection rules.
+Application override, policy-based forwarding, and network packet broker
+rules have no such field, and the post security rules are left out because
+web security rules have no `action`. Earlier versions printed this warning
+for the markers.
 
 The API refuses config requests for some folders the tenant lists. On the lab
 tenant, `Colo Connect` refuses every collection but one, `Service Connections`
@@ -400,8 +428,12 @@ A Shared/security-rules/new [position 1 of 3, at the top]
 D Shared/security-rules/old [was position 3 of 3, after deny]
 ```
 
-The rules of a snippet are compared in the same way, order included, and
-their lines start with `snippet <name>/security-rules`. With `--folder`, only
+The rules of a snippet are compared in the same way, order included, per
+rulebase, and their lines start with `snippet <name>/<rulebase>`, for example
+`snippet office365/decryption-rules`. A rulebase that only one side's snippet
+files hold gets one line `? snippet rules/<rulebase>` and is not compared; a
+snapshot written before scmuggler handled the other rulebases holds only the
+security rules of its snippets. With `--folder`, only
 the snippets that are attached to one of the named folders or have a marker
 in one of their rule listings are compared. A snippet that is attached to a
 folder above and has no marker is left out then, because a manifest does not
@@ -456,7 +488,18 @@ plan: 1 to create, 1 to update, 1 to move, 1 to delete
 The plan lists creates and updates first, ordered so that an object comes
 after the objects it refers to. The moves that put each rulebase in the
 snapshot's order follow, and the deletes come last, each after the deletes of
-the objects that refer to it. When the tenant already matches, the plan is the
+the objects that refer to it.
+
+Rules are moved in the security, decryption, authentication, application
+override, and QoS rulebases. The API has no working move request for NAT,
+policy-based forwarding, DoS protection, SD-WAN, and network packet broker
+rules (see "Limitations"), so `import` plans no move there. A new rule in one
+of these rulebases lands below the other rules of its folder, and `import`
+sends the creates of a folder in the snapshot's order. An empty rulebase is
+therefore filled in the right order. When the order still differs afterwards,
+because existing rules are in another order or a new rule belongs above an
+existing one, the plan prints a `?` line for that folder and rulebase and
+leaves the order as it is. When the tenant already matches, the plan is the
 line `nothing to do: the tenant matches the snapshot`.
 
 A line that starts with `?` names something the plan leaves out and says why.
@@ -516,8 +559,8 @@ apply ends.
 
 A snapshot is a directory with `manifest.yaml` and one directory per folder,
 which holds one YAML file per collection (`Shared/addresses.yaml`, and so on).
-The directory `snippets` holds one directory per snippet with that snippet's
-`security-rules.yaml`.
+The directory `snippets` holds one directory per snippet with one file per
+rulebase (`security-rules.yaml`, `decryption-rules.yaml`, and so on).
 The directory `tenant` holds one directory per tenant-level API with one file
 per collection (`tenant/airs/topics.yaml` and `tenant/airs/profiles.yaml`).
 The same tenant state always gives the same bytes, so you can commit a
@@ -575,7 +618,8 @@ tsg_id: "1234567890"
 | `folders[].dir` | Its directory in the snapshot |
 | `folders[].listed_as` | The name in the tenant's folder listing, when it differs from `name` |
 | `folders[].unavailable` | Collections the API refused for this folder. They have no file |
-| `ordered_collections` | The collections whose files keep the order of the API, which are the two rulebases |
+| `ordered_collections` | The collections whose files keep the order of the API, which are the rulebases |
+| `snippet_collections` | The rulebases each snippet directory holds a file of. A manifest without this key holds `security-rules.yaml` only |
 | `skipped_folders` | Folders the API refused every collection for. They have no directory |
 | `filter` | The folder names of an export that used `--folder`. It is absent after an export of every folder |
 | `attached_snippets` | The snippets attached to each folder of the tenant, sorted by name, for every folder that has one, exported or not. `diff` and `import` use it to tell a snippet marker from a rule. A snapshot written before snippet rules were exported has no such key |
@@ -616,21 +660,23 @@ Export changes the API's answer in these ways and no others:
 
 - `id` is removed from every object, and so is `override_id`, a server id
   seen on tags. No file holds an id.
-- `position` is removed from security rules, because the file already says
-  which rulebase a rule is in.
+- `position` is removed from rules, because the file already says which
+  rulebase a rule is in.
 - `folder` and `snippet` stay. They say where an object is defined, and
   `diff` identifies an object by its name, folder, and snippet.
 - In a security rule, the lists that the API spec defines as sets (`source`,
   `destination`, `from`, `to`, `application`, `service`, `category`,
   `source_user`, `destination_hip`, `tag`) are sorted. Every other list keeps
   the order the API returned.
-- Objects are sorted by name. The two security rule files are the exception:
-  they keep the order in which the API lists the rules, because a rulebase is
-  evaluated from top to bottom. A folder's listing puts the rules inherited
+- Objects are sorted by name. The rule files are the exception (two per
+  rulebase, `<rulebase>.yaml` for the pre rules and `<rulebase>-post.yaml` for
+  the post rules): they keep the order in which the API lists the rules,
+  because a rulebase is evaluated from top to bottom. A folder's listing puts the rules inherited
   from parent folders first.
 
 Some folders (`Mobile Users` and `Remote Networks` on the lab tenant) answer
-both the pre and the post request with one list of all their rules. Export
+both the pre and the post request with one list of all their rules, for
+security rules and for decryption rules. Export
 recognizes that by comparing the two answers and splits the list by each
 rule's own `position` field. An item in such a list that has no `position` is
 put in the pre file when it comes before the first post rule and in the post
@@ -666,7 +712,8 @@ objects it can refer to.
 | Certificates and identity | `certificates` (never written), `certificate-profiles`, `ocsp-responders`, `scep-profiles`, `tls-service-profiles`, `kerberos-server-profiles`, `ldap-server-profiles`, `radius-server-profiles`, `saml-server-profiles`, `tacacs-server-profiles`, `mfa-servers`, `local-users`, `local-user-groups`, `authentication-profiles`, `authentication-sequences` |
 | Log settings | `config-match-list`, `globalprotect-match-list`, `hipmatch-match-list`, `iptag-match-list`, `system-match-list`, `userid-match-list` |
 | Network | `interface-management-profiles`, `zone-protection-profiles`, `lldp-profiles`, `link-tags`, `ethernet-interfaces`, `aggregate-interfaces`, `layer2-subinterfaces`, `layer3-subinterfaces`, `vlan-interfaces`, `loopback-interfaces`, `tunnel-interfaces`, `dhcp-interfaces`, `zones`, `ike-crypto-profiles`, `ipsec-crypto-profiles`, `ike-gateways`, `ipsec-tunnels`, `gre-tunnels`, `dns-proxies`, `qos-profiles`, `network_packet_broker_profiles`, `bgp-auth-profiles`, `bgp-address-family-profiles`, `route-community-lists`, `route-path-access-lists`, `bgp-route-maps`, `bgp-route-map-redistributions`, `bgp-filtering-profiles`, `bgp-redistribution-profiles`, `ospf-auth-profiles`, `logical-routers`, `virtual-routers`, `sdwan-path-quality-profiles`, `sdwan-saas-quality-profiles`, `sdwan-error-correction-profiles`, `sdwan-traffic-distribution-profiles` |
-| Security | `anti-spyware-profiles`, `vulnerability-protection-profiles`, `wildfire-anti-virus-profiles`, `dns-security-profiles`, `file-blocking-profiles`, `url-access-profiles`, `data-objects`, `data-filtering-profiles`, `decryption-profiles`, `dos-protection-profiles`, `http-header-profiles`, `decryption-exclusions`, `profile-groups`, `security-rules` (the pre rulebase), `security-rules-post` |
+| Security | `anti-spyware-profiles`, `vulnerability-protection-profiles`, `wildfire-anti-virus-profiles`, `dns-security-profiles`, `file-blocking-profiles`, `url-access-profiles`, `data-objects`, `data-filtering-profiles`, `decryption-profiles`, `dos-protection-profiles`, `http-header-profiles`, `decryption-exclusions`, `profile-groups` |
+| Rulebases | `security-rules` (the pre rulebase) and `security-rules-post`, `decryption-rules` and `decryption-rules-post`, `authentication-rules` and `authentication-rules-post`, `app-override-rules` and `app-override-rules-post`, `qos-policy-rules` and `qos-policy-rules-post`, `nat-rules` and `nat-rules-post`, `pbf-rules` and `pbf-rules-post`, `dos-protection-rules` and `dos-protection-rules-post`, `sdwan-rules` and `sdwan-rules-post`, `network_packet_broker_rules` and `network_packet_broker_rules-post` |
 
 These fields hold a secret and are written as `<secret not exported>`:
 
@@ -787,8 +834,13 @@ each:
 - a snippet marker in a rulebase: scmuggler does not attach or detach a
   snippet, and it never moves a marker
 - a difference in the rules of a snippet, which gets one line per snippet
-- a security rule that the snapshot holds without an `action` (a snapshot
-  from before snippet rules were exported holds the markers this way)
+  and rulebase
+- a move in a rulebase the API cannot reorder (NAT, policy-based forwarding,
+  DoS protection, SD-WAN, network packet broker)
+- a rule that the snapshot holds without its content, which is the field
+  named under "export" above (`action` for a security rule; a snapshot from
+  before snippet rules were exported holds the markers this way). Writing it
+  would replace the tenant's rule with an empty one
 
 An object that several folders inherit is planned once, in the folder that
 defines it.
@@ -797,14 +849,16 @@ The plan fails as a whole, and prints nothing on stdout, when a delete would
 leave another object in the tenant referring to the deleted one, or when an
 update, delete, or move has no usable id. The error lists every such case.
 The reference check follows the members of address groups and service groups,
-`source`, `destination`, and `service` of rules, and `tag` on any object. The
+the addresses, services, zones, and profiles that the rules of every rulebase
+name (the decryption profile of a decryption rule and the DoS protection
+profile of a DoS protection rule, for example), and `tag` on any object. The
 rules of a snippet count as rules of the folder the snippet is attached to
 and of every folder below it, so a delete of an object that such a rule names
 is refused too.
 
 When the plan deletes an object and part of the tenant could not be checked
 for references (a folder the API refuses, a snippet the API did not list, or
-a rule of a folder or of a snippet that came back without an `action`), the
+a rule of a folder or of a snippet that came back without its content), the
 plan says so in a `?` line and keeps the delete. Read those lines before you confirm.
 
 An apply works like this:
@@ -872,10 +926,8 @@ rustls. The same token is used for both API hosts.
 
 - `import --apply` ran against one lab tenant on test objects only. The
   "Status" section lists what was not tried.
-- The 90 collections under "Collections" and the two AI Security collections
-  are handled. Not handled yet: the rulebases other than security rules (NAT,
-  decryption, authentication, application override, QoS, policy-based
-  forwarding, DoS protection, SD-WAN), settings that have no name or belong
+- The 108 collections under "Collections" and the two AI Security collections
+  are handled. Not handled yet: settings that have no name or belong
   to one folder (device settings, Prisma Access deployment, the mobile agent,
   decryption settings), custom threat signatures, and snippets, folders,
   variables, and labels as config. Of the collections that are handled, 47
@@ -902,11 +954,30 @@ rustls. The same token is used for both API hosts.
   one `?` line for each folder and collection the older one lacks; use
   `--collection` to compare what both have.
 - AI Security: see the limits at the end of the "AI Security" section.
-- Of a snippet, only the security rules are exported, and only when the
-  snippet is attached to an exported folder or to a folder above it. A
+- Of a snippet, only the rules are exported, and only when the snippet is
+  attached to an exported folder or to a folder above it. A
   snippet that is attached nowhere is not read.
 - A rule that has the name of a snippet marker in its own rulebase is never
   moved by `import`.
+- Where the API puts a new rule relative to a snippet marker of the same
+  folder was not checked, because no test folder has a snippet attached. For
+  a rulebase without a move request the plan prints a `?` line in that case.
+- A re-export stops when the API refuses a snippet whose files the snapshot
+  already holds. Export to another directory to drop that snippet.
+- NAT, policy-based forwarding, DoS protection, SD-WAN, and network packet
+  broker rules cannot be reordered through the API as far as was found: the
+  move request answers HTTP 500 for NAT and policy-based forwarding rules on
+  the lab tenant and does not exist for the other three. `import` creates the
+  rules of such a rulebase in the snapshot's order and prints a `?` line when
+  the order of existing rules differs. Fix that order in SCM.
+- On the lab tenant the API kept only the name, the class, and the
+  description of a QoS policy rule. Match fields sent with a create were
+  accepted and dropped, so a snapshot does not hold them.
+- An authentication rule that is written without `authentication_enforcement`
+  gets `default-no-captive-portal` from the server, which shows as a
+  difference after an import.
+- SD-WAN and network packet broker rules were read on the lab tenant and
+  never written there. Their fields follow the API spec.
 - Objects and rules that come from a snippet are exported, but never written
   by `import`, and `import` does not attach a snippet to a folder.
 - The reference check of `import` does not follow expressions (dynamic

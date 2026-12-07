@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"application": "example-applications", "destination": ["any"], "folder": "Shared", "from": ["example-zones"], "id": "00000000-0000-4000-8000-000000001808", "name": "example-app-override-rules-post", "port": "8080", "protocol": "tcp", "source": ["example-addresses"], "to": ["example-zones"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

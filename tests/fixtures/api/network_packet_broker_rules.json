@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"action": {"packet_broker_profile": "example-network_packet_broker_profiles"}, "application": ["any"], "destination": ["any"], "folder": "Shared", "from": ["example-zones"], "id": "00000000-0000-4000-8000-000000001825", "name": "example-network_packet_broker_rules", "service": ["any"], "source": ["example-addresses"], "source_user": ["any"], "to": ["example-zones"], "traffic_type": {"non_tls": true, "tls_decrypted": false, "tls_encrypted": true}},
+    {"folder": "example-branch", "id": "00000000-0000-4000-8000-000000001827", "loc": "example-branch", "name": "example-snippet", "type": "container"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

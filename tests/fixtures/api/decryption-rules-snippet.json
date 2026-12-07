@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"action": "decrypt", "category": ["any"], "description": "Synthetic decryption rule", "destination": ["example-addresses"], "destination_hip": ["any"], "disabled": false, "from": ["example-zones"], "id": "00000000-0000-4000-8000-000000001828", "log_fail": true, "log_setting": "example-log-forwarding-profiles", "log_success": true, "name": "example-snippet-decrypt", "profile": "example-decryption-profiles", "service": ["example-services"], "snippet": "example-snippet", "source": ["any"], "source_hip": ["any"], "source_user": ["any"], "to": ["example-zones"], "type": {"ssl_inbound_inspection": {"certificates": ["example-certificates"]}}},
+    {"action": "no-decrypt", "category": ["any"], "description": "Synthetic decryption rule", "destination": ["example-addresses"], "destination_hip": ["any"], "disabled": false, "from": ["example-zones"], "id": "00000000-0000-4000-8000-000000001829", "log_fail": true, "log_setting": "example-log-forwarding-profiles", "log_success": true, "name": "example-snippet-no-decrypt", "profile": "example-decryption-profiles", "service": ["example-services"], "snippet": "example-snippet", "source": ["any"], "source_hip": ["any"], "source_user": ["any"], "to": ["example-zones"], "type": {"ssl_inbound_inspection": {"certificates": ["example-certificates"]}}}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

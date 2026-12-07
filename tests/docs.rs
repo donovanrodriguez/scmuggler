@@ -429,7 +429,8 @@ fn short_flags_are_read_from_help_and_from_a_command_line() {
 }
 
 /// The registry as the source declares it: `(name, path)` of every
-/// `collection(..)` call and of the two rulebases.
+/// `collection(..)` call, of the two security rulebases, and of every
+/// `rulebase(..)` call.
 fn registry_in_the_source() -> Vec<(String, String)> {
     let source = read("src/client.rs");
     let source = source.split("#[cfg(test)]").next().unwrap();
@@ -459,24 +460,97 @@ fn registry_in_the_source() -> Vec<(String, String)> {
             "/config/security/v1/security-rules".to_string(),
         ));
     }
+    // `rulebase("name", PATH_CONSTANT, PRE)`: the path is a constant.
+    let mut rest = source;
+    while let Some(at) = rest.find("rulebase(") {
+        rest = &rest[at + "rulebase(".len()..];
+        let call = rest.split(')').next().unwrap_or_default();
+        let mut parts = call.split(',').map(str::trim);
+        let (name, constant) = (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        );
+        let quoted = name.len() > 2 && name.starts_with('"') && name.ends_with('"');
+        let is_constant =
+            !constant.is_empty() && constant.chars().all(|c| c.is_ascii_uppercase() || c == '_');
+        if !quoted || !is_constant {
+            continue;
+        }
+        let declared = format!("const {constant}: &str = \"");
+        let path = source
+            .split(&declared)
+            .nth(1)
+            .and_then(|after| after.split('"').next())
+            .unwrap_or_else(|| panic!("no path constant {constant}"));
+        found.push((name.trim_matches('"').to_string(), path.to_string()));
+    }
+    found
+}
+
+/// What the source says about each entry of the registry besides its name
+/// and path: the folder name it is asked by (`listed` or `config`) and its
+/// rulebase kind (`moves`, `no move`, or `-` for a collection that is no
+/// rulebase).
+fn registry_columns_in_the_source() -> Vec<(String, String, String)> {
+    let source = read("src/client.rs");
+    let from = source.find("pub const EXPORT_PATHS").expect("EXPORT_PATHS");
+    let to = source
+        .find("pub fn all_collections")
+        .expect("all_collections");
+    let block = &source[from..to];
+    let mut starts: Vec<(usize, &str, String)> = Vec::new();
+    for opener in ["collection(", "rulebase(", "rules("] {
+        let mut at = 0;
+        while let Some(found) = block[at..].find(opener) {
+            let begin = at + found;
+            at = begin + opener.len();
+            // `rulebase(` and `rules(` must not be the tail of another word.
+            let before = block[..begin].chars().next_back();
+            if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let rest = block[at..].trim_start();
+            if let Some(name) = rest.strip_prefix('"').and_then(|r| r.split('"').next()) {
+                starts.push((begin, opener, name.to_string()));
+            }
+        }
+    }
+    starts.sort();
+    let mut found = Vec::new();
+    for (i, (begin, opener, name)) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).map_or(block.len(), |next| next.0);
+        let entry = &block[*begin..end];
+        let folder = match entry.contains(".by_listed_folder_name()") {
+            true => "listed",
+            false => "config",
+        };
+        let rulebase = match (*opener, entry.contains(".movable()")) {
+            ("collection(", _) => "-",
+            ("rules(", _) | (_, true) => "moves",
+            _ => "no move",
+        };
+        found.push((name.clone(), folder.to_string(), rulebase.to_string()));
+    }
     found
 }
 
 /// The registry table under "Config paths" in CLAUDE.md names every
-/// collection of the source with its path, and nothing else.
+/// collection of the source with its path, the folder name it is asked by,
+/// and whether it is a rulebase with or without moves, and nothing else.
 #[test]
 fn the_registry_table_in_claude_md_matches_the_source() {
     let mut source = registry_in_the_source();
     assert!(
-        source.len() >= 90,
+        source.len() >= 108,
         "found only {} collections",
         source.len()
     );
     let text = read("CLAUDE.md");
     let mut table: Vec<(String, String)> = Vec::new();
+    let mut columns: Vec<(String, String, String)> = Vec::new();
     for line in text.lines() {
         let cells: Vec<&str> = line.split('|').map(str::trim).collect();
-        if cells.len() < 8 || cells[1].parse::<usize>().is_err() {
+        if cells.len() < 9 || cells[1].parse::<usize>().is_err() {
             continue;
         }
         let unquoted = |cell: &str| cell.trim_matches('`').to_string();
@@ -484,10 +558,24 @@ fn the_registry_table_in_claude_md_matches_the_source() {
             unquoted(cells[2]),
             format!("/config/{}", unquoted(cells[3])),
         ));
+        columns.push((
+            unquoted(cells[2]),
+            cells[5].to_string(),
+            cells[6].to_string(),
+        ));
     }
     source.sort();
     table.sort();
     assert_eq!(table, source);
+
+    let mut declared = registry_columns_in_the_source();
+    assert_eq!(declared.len(), source.len());
+    let count = |kind: &str| declared.iter().filter(|d| d.2 == kind).count();
+    assert_eq!((count("moves"), count("no move")), (10, 10));
+    assert_eq!(declared.iter().filter(|d| d.1 == "listed").count(), 47);
+    declared.sort();
+    columns.sort();
+    assert_eq!(columns, declared);
 }
 
 /// Every collection has a file name in the README's collection list.

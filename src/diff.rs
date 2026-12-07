@@ -8,7 +8,7 @@
 //! side is pulled with `export::pull`, the code `export` writes its files
 //! from, and is held in memory; no file is written for it.
 
-use crate::client::{self, Collection, ScmClient, EXPORT_PATHS, SNIPPET_RULES};
+use crate::client::{self, Collection, ScmClient, EXPORT_PATHS};
 use crate::error::{bail, Context, Result};
 use crate::export::{self, Pulled, Purpose};
 use crate::json::{self, Value};
@@ -328,14 +328,13 @@ impl Snapshot {
             }
         }
         for entry in self.manifest.snippets.iter().flat_map(|s| &s.exported) {
-            let items = self.snippet_items(entry)?;
-            files.insert(
-                (
-                    snapshot::snippet_dir(&entry.dir),
-                    SNIPPET_RULES.name.to_string(),
-                ),
-                items,
-            );
+            for c in self.snippet_collections() {
+                let items = self.snippet_items(entry, c.name)?;
+                files.insert(
+                    (snapshot::snippet_dir(&entry.dir), c.name.to_string()),
+                    items,
+                );
+            }
         }
         for api in scope::TENANT_APIS {
             for c in api.collections {
@@ -401,30 +400,52 @@ impl Snapshot {
         }
     }
 
-    /// The rules of a snippet this side's manifest lists. A missing file
-    /// means a damaged snapshot.
-    fn snippet_items(&self, entry: &SnippetEntry) -> Result<Vec<Value>> {
+    /// The rule collections this side holds a file of for every exported
+    /// snippet, in rank order. A name the registry does not know is left
+    /// out.
+    pub fn snippet_collections(&self) -> Vec<&'static Collection> {
+        let Some(data) = &self.manifest.snippets else {
+            return Vec::new();
+        };
+        let held = data.held();
+        EXPORT_PATHS
+            .iter()
+            .filter(|c| {
+                held.contains(&c.name) && client::snippet_collection_named(c.name).is_some()
+            })
+            .collect()
+    }
+
+    /// The rules of one rulebase of a snippet this side's manifest lists.
+    /// A missing file means a damaged snapshot.
+    fn snippet_items(&self, entry: &SnippetEntry, name: &str) -> Result<Vec<Value>> {
         let dir = snapshot::snippet_dir(&entry.dir);
-        let name = SNIPPET_RULES.name;
         let found = match &self.source {
             Source::Dir(root) => snapshot::read_collection_if_present(&root.join(&dir), name)?,
             Source::Memory(files) => files.get(&(dir, name.to_string())).cloned(),
         };
         found.with_context(|| {
             format!(
-                "{}: manifest.yaml lists the snippet {}, but the snapshot has no rules file for \
-                 it; the snapshot is incomplete, so export it again",
+                "{}: manifest.yaml lists the snippet {}, but the snapshot has no {name} file \
+                 for it; the snapshot is incomplete, so export it again",
                 self.shown,
                 printable(&entry.name)
             )
         })
     }
 
-    /// The security rules of the snippet `name` in listed order, or `None`
-    /// when this side does not hold them.
-    pub fn snippet_rules(&self, name: &str) -> Result<Option<Vec<Value>>> {
-        let entry = self.manifest.snippets.as_ref().and_then(|s| s.entry(name));
-        entry.map(|e| self.snippet_items(e)).transpose()
+    /// The rules of the snippet `name` in listed order, one list per rule
+    /// collection this side holds, or `None` when this side does not hold
+    /// the snippet.
+    pub fn snippet_rules(&self, name: &str) -> Result<Option<SnippetRules>> {
+        let Some(entry) = self.manifest.snippets.as_ref().and_then(|s| s.entry(name)) else {
+            return Ok(None);
+        };
+        let mut rules = Vec::new();
+        for c in self.snippet_collections() {
+            rules.push((c, self.snippet_items(entry, c.name)?));
+        }
+        Ok(Some(rules))
     }
 
     /// What this side holds for one collection of a tenant-level API. A
@@ -504,8 +525,9 @@ impl Snapshot {
         let Some(data) = &self.manifest.snippets else {
             return Ok(SnippetState::Absent);
         };
-        if let Some(entry) = data.entry(name) {
-            return self.snippet_items(entry).map(SnippetState::Held);
+        if data.entry(name).is_some() {
+            let rules = self.snippet_rules(name)?.unwrap_or_default();
+            return Ok(SnippetState::Held(rules));
         }
         Ok(match data.skipped.iter().any(|s| s == name) {
             true => SnippetState::Skipped,
@@ -647,9 +669,12 @@ enum TenantHave {
     Not(NoData),
 }
 
+/// The rules of one snippet, per rule collection.
+pub type SnippetRules = Vec<(&'static Collection, Vec<Value>)>;
+
 /// What a side holds for the rules of one snippet.
 enum SnippetState {
-    Held(Vec<Value>),
+    Held(SnippetRules),
     /// The export recorded it under `skipped_snippets`.
     Skipped,
     /// The manifest does not name the snippet.
@@ -782,6 +807,10 @@ pub enum Why {
     SnippetNotHeld(Which),
     /// The side's export recorded the snippet under `skipped_snippets`.
     SnippetSkipped(Which),
+    /// The side holds snippet rules, but none of this rule collection: it
+    /// was written before item 18, or its export did not read that
+    /// rulebase.
+    SnippetCollectionNotExported(Which),
     /// The side holds no tenant-level config at all: it was written before
     /// that was exported, or by an export limited with `--folder`.
     TenantNotExported(Which),
@@ -813,6 +842,8 @@ pub enum Item {
     /// `None`.
     SnippetNotCompared {
         snippet: Option<String>,
+        /// One rule collection of the snippets, or `None` for all of them.
+        collection: Option<&'static str>,
         why: Why,
     },
     /// A tenant-level API, or one collection of it.
@@ -1019,7 +1050,15 @@ pub fn compare_scoped(
         }
     }
     if with_rules {
-        compare_snippets(a, b, &folders, !only.is_empty(), &mut items, &mut warnings)?;
+        compare_snippets(
+            a,
+            b,
+            &folders,
+            !only.is_empty(),
+            in_scope,
+            &mut items,
+            &mut warnings,
+        )?;
     }
     // Tenant-level config belongs to no folder and no collection, so a
     // comparison limited to some of either leaves it out.
@@ -1044,6 +1083,7 @@ fn compare_snippets(
     b: &Snapshot,
     folders: &[&str],
     marked_only: bool,
+    in_scope: &[&'static Collection],
     items: &mut Vec<Item>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
@@ -1059,14 +1099,38 @@ fn compare_snippets(
         if !names.is_empty() {
             items.push(Item::SnippetNotCompared {
                 snippet: None,
+                collection: None,
                 why: Why::SnippetsNotExported(side),
             });
         }
         return Ok(());
     }
+    // A rule collection only one side's snippets hold is never compared.
+    let (held_a, held_b) = (a.snippet_collections(), b.snippet_collections());
+    let holds = |held: &[&Collection], c: &Collection| held.iter().any(|h| h.name == c.name);
+    let mut both: Vec<&'static Collection> = Vec::new();
+    for c in client::snippet_collections(in_scope) {
+        let side = match (holds(&held_a, c), holds(&held_b, c)) {
+            (true, true) => {
+                both.push(c);
+                continue;
+            }
+            (false, true) => Which::A,
+            (true, false) => Which::B,
+            (false, false) => continue,
+        };
+        if !names.is_empty() {
+            items.push(Item::SnippetNotCompared {
+                snippet: None,
+                collection: Some(c.name),
+                why: Why::SnippetCollectionNotExported(side),
+            });
+        }
+    }
     for name in names {
         let not_compared = |why: Why| Item::SnippetNotCompared {
             snippet: Some(name.clone()),
+            collection: None,
             why,
         };
         let (rules_a, rules_b) = match (a.snippet_state(&name)?, b.snippet_state(&name)?) {
@@ -1089,16 +1153,22 @@ fn compare_snippets(
             }
             _ => continue,
         };
-        let place = Place {
-            folder: name.clone(),
-            collection: SNIPPET_RULES.name,
-            scope: Scope::Snippet,
+        let of = |rules: &SnippetRules, c: &Collection| -> Vec<Value> {
+            let found = rules.iter().find(|(held, _)| held.name == c.name);
+            found.map(|(_, items)| items.clone()).unwrap_or_default()
         };
-        let mut la = a.load(rules_a, &place, false, warnings)?;
-        let mut lb = b.load(rules_b, &place, false, warnings)?;
-        pair_copies(&mut la, &mut lb);
-        diff_collection(&place, &la, &lb, (true, true), items);
-        diff_order(&place, &la, &lb, items);
+        for c in &both {
+            let place = Place {
+                folder: name.clone(),
+                collection: c.name,
+                scope: Scope::Snippet,
+            };
+            let mut la = a.load(of(&rules_a, c), &place, false, warnings)?;
+            let mut lb = b.load(of(&rules_b, c), &place, false, warnings)?;
+            pair_copies(&mut la, &mut lb);
+            diff_collection(&place, &la, &lb, (true, true), items);
+            diff_order(&place, &la, &lb, items);
+        }
     }
     Ok(())
 }
@@ -1570,6 +1640,10 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
             "not available in {} (the API did not list it), not compared",
             shown(s)
         ),
+        Why::SnippetCollectionNotExported(s) => format!(
+            "not exported to {} (its snippets hold no rules of this rulebase), not compared",
+            shown(s)
+        ),
         Why::TenantNotExported(s) => format!(
             "not exported to {} (written before tenant-level config was exported, or limited \
              with --folder), not compared",
@@ -1586,11 +1660,15 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
     }
 }
 
-/// The subject of a `?` line about snippet rules, escaped.
-pub fn snippet_subject(snippet: &Option<String>) -> String {
-    match snippet {
-        None => "snippet rules".to_string(),
-        Some(name) => format!("snippet {}/{}", printable(name), SNIPPET_RULES.name),
+/// The subject of a `?` line about snippet rules, escaped: every snippet,
+/// one rule collection of every snippet, one snippet, or one rule
+/// collection of one snippet.
+pub fn snippet_subject(snippet: &Option<String>, collection: Option<&str>) -> String {
+    match (snippet, collection) {
+        (None, None) => "snippet rules".to_string(),
+        (None, Some(c)) => format!("snippet rules/{c}"),
+        (Some(name), None) => format!("snippet {}", printable(name)),
+        (Some(name), Some(c)) => format!("snippet {}/{c}", printable(name)),
     }
 }
 
@@ -1663,9 +1741,14 @@ pub fn render(report: &Report) -> String {
             Item::NotHeld { collection } => {
                 out.push_str(&format!("? {collection}: {NOT_HELD}\n"));
             }
-            Item::SnippetNotCompared { snippet, why } => {
+            Item::SnippetNotCompared {
+                snippet,
+                collection,
+                why,
+            } => {
                 let reason = why_not_compared(why, &shown);
-                out.push_str(&format!("? {}: {reason}\n", snippet_subject(snippet)));
+                let subject = snippet_subject(snippet, *collection);
+                out.push_str(&format!("? {subject}: {reason}\n"));
             }
             Item::TenantNotCompared {
                 api,
@@ -2884,14 +2967,14 @@ mod tests {
         let absent = snippet_side("absent", shared_rules(), Vec::new());
         assert_eq!(
             rendered(&held, &skipped, &[]),
-            "? snippet s-all/security-rules: not available in skipped (the API did not list \
-             it), not compared\n\
+            "? snippet s-all: not available in skipped (the API did not list it), not \
+             compared\n\
              no differences in what was compared; 1 marked `?` not compared\n"
         );
         assert_eq!(
             rendered(&absent, &held, &[]),
-            "? snippet s-all/security-rules: not exported to absent (the snippet is attached \
-             to no folder that export covers), not compared\n\
+            "? snippet s-all: not exported to absent (the snippet is attached to no folder \
+             that export covers), not compared\n\
              no differences in what was compared; 1 marked `?` not compared\n"
         );
         assert_eq!(rendered(&skipped, &skipped, &[]), "no differences\n");
@@ -2995,11 +3078,11 @@ mod tests {
         let rules = renamed.listing("Lab", "security-rules").unwrap().unwrap();
         assert_eq!(rules, [marker("s-shared", "Lab")]);
         assert!(renamed.manifest().is_marker(&rules[0], "Lab"));
-        assert_eq!(
-            renamed.snippet_rules("s-shared").unwrap().unwrap(),
-            [snippet_rule("r", "s-shared", "allow")]
-        );
-        assert_eq!(renamed.snippet_rules("other").unwrap(), None);
+        let held = renamed.snippet_rules("s-shared").unwrap().unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0.name, "security-rules");
+        assert_eq!(held[0].1, [snippet_rule("r", "s-shared", "allow")]);
+        assert!(renamed.snippet_rules("other").unwrap().is_none());
     }
 
     /// A tenant with one folder that has the snippet `s` attached and marked.
@@ -3023,7 +3106,12 @@ mod tests {
             };
             t.respond(200, &page(items));
         }
+        // The snippet's security rules, then its other rulebases.
+        let all: Vec<&Collection> = EXPORT_PATHS.iter().collect();
         t.respond(200, &page(rules));
+        for _ in 1..client::snippet_collections(&all).len() {
+            t.respond(200, &page(Vec::new()));
+        }
         ScmClient::new(Box::new(t), authenticator(&FakeClock::new()))
     }
 
@@ -3068,7 +3156,7 @@ mod tests {
         let (result, _) = run_with(side, side, &[], Vec::new());
         let err = format!("{:#}", result.unwrap_err());
         assert!(
-            err.contains("lists the snippet s, but the snapshot has no rules file for it"),
+            err.contains("lists the snippet s, but the snapshot has no security-rules file for it"),
             "{err}"
         );
     }
@@ -3083,7 +3171,7 @@ mod tests {
             let report = compare(a, b, &[]).unwrap();
             assert_eq!(report.items.len(), 1);
             match &report.items[0] {
-                Item::SnippetNotCompared { snippet, why } => {
+                Item::SnippetNotCompared { snippet, why, .. } => {
                     assert_eq!(snippet.as_deref(), Some("s-all"));
                     why.clone()
                 }
@@ -3934,6 +4022,7 @@ mod tests {
                         dir: "s".into(),
                     }],
                     skipped: Vec::new(),
+                    collections: Vec::new(),
                 }),
                 tenant: None,
             };
@@ -3943,7 +4032,7 @@ mod tests {
                 .collect();
             files.push((
                 snapshot::snippet_dir("s"),
-                SNIPPET_RULES.name,
+                client::SNIPPET_SECURITY_RULES,
                 vec![json!({"name": "r", "snippet": "s", "action": action})],
             ));
             Snapshot::pulled(
@@ -3979,6 +4068,147 @@ mod tests {
             }
             let report = compare_in(&a, &b, &[], Some(&pick(&["tags", "addresses"]))).unwrap();
             assert!(report.clean(), "{:?}", report.items);
+        }
+    }
+    /// Item 18: every rulebase is an ordered collection, and a snippet has
+    /// one rules file per rulebase.
+    mod other_rulebases {
+        use super::*;
+
+        fn rule(name: &str, action: &str) -> Value {
+            json!({"name": name, "snippet": "s-all", "action": action})
+        }
+
+        /// A side whose snippet `s-all` holds `decryption` next to its
+        /// security rules, or only the security rules when it is `None`,
+        /// as a snapshot from before item 18 does.
+        fn side(shown: &str, decryption: Option<Vec<Value>>) -> Snapshot {
+            let mut side = snippet_side(shown, shared_rules(), vec![("s-all", Some(Vec::new()))]);
+            let Some(rules) = decryption else {
+                return side;
+            };
+            let data = side.manifest.snippets.as_mut().unwrap();
+            data.collections = vec!["security-rules".into(), "decryption-rules".into()];
+            let Source::Memory(files) = &mut side.source else {
+                panic!("a side in memory");
+            };
+            let key = (
+                snapshot::snippet_dir("s-all"),
+                "decryption-rules".to_string(),
+            );
+            files.insert(key, rules);
+            side
+        }
+
+        #[test]
+        fn the_rules_of_a_snippet_are_compared_per_rulebase() {
+            let a = side(
+                "a",
+                Some(vec![rule("first", "decrypt"), rule("second", "decrypt")]),
+            );
+            let b = side(
+                "b",
+                Some(vec![
+                    rule("second", "decrypt"),
+                    rule("first", "no-decrypt"),
+                    rule("new", "decrypt"),
+                ]),
+            );
+            let text = rendered(&a, &b, &[]);
+            let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with(' ')).collect();
+            assert_eq!(
+                lines,
+                [
+                    "M snippet s-all/decryption-rules/first",
+                    "A snippet s-all/decryption-rules/new [position 3 of 3, after first]",
+                    "O snippet s-all/decryption-rules: order changed",
+                ],
+                "{text}"
+            );
+            assert_eq!(rendered(&a, &a, &[]), "no differences\n");
+        }
+
+        /// A snapshot from before item 18 holds only the security rules of
+        /// its snippets. The other rulebases get one `?` line each, for all
+        /// snippets, and never an add or a delete.
+        #[test]
+        fn snippet_rules_of_a_rulebase_one_side_lacks_are_not_compared() {
+            let old = side("old", None);
+            let new = side("new", Some(vec![rule("r", "decrypt")]));
+            let note = |shown: &str| {
+                format!(
+                    "? snippet rules/decryption-rules: not exported to {shown} (its snippets hold \
+                     no rules of this rulebase), not compared\n\
+                     no differences in what was compared; 1 marked `?` not compared\n"
+                )
+            };
+            assert_eq!(rendered(&old, &new, &[]), note("old"));
+            assert_eq!(rendered(&new, &old, &[]), note("old"));
+            assert_eq!(rendered(&old, &old, &[]), "no differences\n");
+
+            // The line follows the selection of collections.
+            let pick = |names: &[&str]| {
+                let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+                client::select_collections(&names).unwrap()
+            };
+            let limited = compare_in(&old, &new, &[], Some(&pick(&["security-rules"]))).unwrap();
+            assert!(limited.clean(), "{:?}", limited.items);
+            let asked =
+                compare_in(&old, &new, &[], Some(&pick(&["decryption-rules-post"]))).unwrap();
+            // Neither side holds the folder collection, which is one more
+            // item.
+            assert_eq!(asked.items.len(), 2, "{:?}", asked.items);
+            assert!(matches!(asked.items[0], Item::NotHeld { .. }));
+            assert!(matches!(
+                &asked.items[1],
+                Item::SnippetNotCompared {
+                    snippet: None,
+                    collection: Some("decryption-rules"),
+                    why: Why::SnippetCollectionNotExported(Which::A),
+                }
+            ));
+        }
+
+        /// A folder rulebase the older snapshot does not list is `?`, and
+        /// its rules in the newer one are no adds.
+        #[test]
+        fn a_rulebase_an_older_snapshot_does_not_list_is_not_compared() {
+            let nat = json!({"name": "n", "folder": "Shared", "service": "any"});
+            let old = memory_of("old", "security-rules", Vec::new());
+            let new = memory_of("new", "nat-rules", vec![nat]);
+            let report = compare(&old, &new, &[]).unwrap();
+            let text = render(&report);
+            assert!(!text.contains("\nA ") && !text.contains("\nD "), "{text}");
+            assert!(
+                text.contains("? Shared/nat-rules: not exported to old"),
+                "{text}"
+            );
+            assert!(
+                text.contains("? Shared/security-rules: not exported to new"),
+                "{text}"
+            );
+        }
+
+        /// Order is reported for every rulebase whose order both manifests
+        /// record, with the place of an added rule.
+        #[test]
+        fn a_moved_rule_is_an_order_change_in_every_rulebase() {
+            for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+                let rule = |name: &str| json!({"name": name, "folder": "Shared", "x": "y"});
+                let a = memory_of("a", c.name, vec![rule("one"), rule("two")]);
+                let b = memory_of("b", c.name, vec![rule("two"), rule("one"), rule("three")]);
+                let text = rendered(&a, &b, &[]);
+                let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with(' ')).collect();
+                assert_eq!(
+                    lines,
+                    [
+                        format!("A Shared/{}/three [position 3 of 3, after one]", c.name),
+                        format!("O Shared/{}: order changed", c.name),
+                    ],
+                    "{}",
+                    c.name
+                );
+            }
         }
     }
 }

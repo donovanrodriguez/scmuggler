@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"action": {"class": "4"}, "description": "Synthetic QoS rule", "folder": "Shared", "id": "00000000-0000-4000-8000-000000001810", "name": "example-qos-policy-rules", "schedule": "example-schedules"},
+    {"folder": "example-branch", "id": "00000000-0000-4000-8000-000000001812", "name": "example-snippet"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

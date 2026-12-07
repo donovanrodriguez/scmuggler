@@ -4,7 +4,7 @@
 //! <snapshot>/
 //!   manifest.yaml              # tsg_id, timestamp, tool version, folders
 //!   <dir>/<collection>.yaml    # sorted sequence, one file per collection
-//!   snippets/<dir>/security-rules.yaml   # the rules of one snippet
+//!   snippets/<dir>/<rulebase>.yaml       # the rules of one snippet
 //!   tenant/<api>/<collection>.yaml       # tenant-level config of one API
 //! ```
 //!
@@ -24,7 +24,7 @@
 //!   server's order, and the manifest lists them under `ordered_collections`
 //! - server-assigned keys stripped from the top level of each item: `id`
 //!   and `override_id` everywhere, plus the collection's own
-//!   `Collection::strip` keys (`position` on security rules). A key with one
+//!   `Collection::strip` keys (`position` on the rulebases). A key with one
 //!   of these names deeper inside an item is kept
 //! - arrays inside an item keep the server's order, except the ones the
 //!   collection lists in `Collection::sets`, whose members are sorted
@@ -141,8 +141,8 @@ fn string_list(v: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
-/// One snippet whose security rules the snapshot holds, in
-/// `snippets/<dir>/security-rules.yaml`.
+/// One snippet whose rules the snapshot holds, in
+/// `snippets/<dir>/<rulebase>.yaml` (see `Snippets::collections`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnippetEntry {
     pub name: String,
@@ -161,9 +161,21 @@ pub struct Snippets {
     pub exported: Vec<SnippetEntry>,
     /// Snippets with a marker whose rules the API refused to list.
     pub skipped: Vec<String>,
+    /// The rule collections each exported snippet has a file of (see
+    /// `client::snippet_collections`). Empty stands for `security-rules`
+    /// alone, which is what a snapshot from before item 18 holds.
+    pub collections: Vec<String>,
 }
 
 impl Snippets {
+    /// The rule collections each exported snippet has a file of.
+    pub fn held(&self) -> Vec<&str> {
+        match self.collections.is_empty() {
+            true => vec![crate::client::SNIPPET_SECURITY_RULES],
+            false => self.collections.iter().map(String::as_str).collect(),
+        }
+    }
+
     pub fn entry(&self, name: &str) -> Option<&SnippetEntry> {
         self.exported.iter().find(|e| e.name == name)
     }
@@ -195,8 +207,19 @@ impl TenantEntry {
 }
 
 /// Keys a snippet marker can carry in a raw listing. `id` and `position`
-/// are stripped before a snapshot is written.
-const MARKER_KEYS: &[&str] = &["folder", "id", "name", "policy_type", "position"];
+/// are stripped before a snapshot is written. `policy_type` was seen on
+/// security rule markers, `snippet_ref` on SD-WAN ones, and `loc` and
+/// `type` on the one network packet broker marker of the lab tenant.
+const MARKER_KEYS: &[&str] = &[
+    "folder",
+    "id",
+    "loc",
+    "name",
+    "policy_type",
+    "position",
+    "snippet_ref",
+    "type",
+];
 
 /// True when `item`, listed for `listed_folder` in a security-rule
 /// collection, is a snippet marker and not a rule: it has no key outside
@@ -309,6 +332,9 @@ impl Manifest {
             }
             if !snippets.skipped.is_empty() {
                 m.insert("skipped_snippets".into(), strings(&snippets.skipped));
+            }
+            if snippets.held() != [crate::client::SNIPPET_SECURITY_RULES] {
+                m.insert("snippet_collections".into(), strings(&snippets.collections));
             }
         }
         if let Some(tenant) = &self.tenant {
@@ -524,6 +550,20 @@ fn snippets_from(v: &Value) -> Result<Option<Snippets>> {
     if let Some(list) = v.get("skipped_snippets") {
         found.skipped =
             string_list(list).context("\"skipped_snippets\" is not a list of strings")?;
+    }
+    if let Some(list) = v.get("snippet_collections") {
+        found.collections =
+            string_list(list).context("\"snippet_collections\" is not a list of strings")?;
+        // A name this version does not know would be a file that is never
+        // read, so its rules would drop out of every comparison unseen.
+        for (i, name) in found.collections.iter().enumerate() {
+            if crate::client::snippet_collection_named(name).is_none() {
+                bail!(
+                    "snippet_collections[{i}] is not a rulebase this version of scmuggler \
+                     knows (the pre rule collection of a rulebase, such as `security-rules`)"
+                );
+            }
+        }
     }
     Ok(Some(found))
 }
@@ -1855,6 +1895,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A manifest names the rule collections its snippets hold only when
+    /// they are more than the security rules, so a snapshot of security
+    /// rules alone reads and writes as it did before item 18.
+    #[test]
+    fn the_rule_collections_of_the_snippets_round_trip_through_the_manifest() {
+        let mut m = Manifest::from_value(
+            &yaml::parse(
+                "attached_snippets: []\nexported_at: \"2026-12-04T10:20:30Z\"\nfolders: []\n\
+             tool_version: \"0\"\ntsg_id: \"1\"\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let data = m.snippets.clone().unwrap();
+        assert!(data.collections.is_empty());
+        assert_eq!(data.held(), ["security-rules"]);
+        assert!(!yaml::emit(&m.to_value()).contains("snippet_collections"));
+
+        m.snippets.as_mut().unwrap().collections =
+            vec!["security-rules".to_string(), "nat-rules".to_string()];
+        let text = yaml::emit(&m.to_value());
+        assert!(
+            text.contains("snippet_collections:\n  - security-rules\n  - nat-rules\n"),
+            "{text}"
+        );
+        let back = Manifest::from_value(&yaml::parse(&text).unwrap()).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(
+            back.snippets.unwrap().held(),
+            ["security-rules", "nat-rules"]
+        );
+
+        let bad = Manifest::from_value(
+            &yaml::parse(
+                "attached_snippets: []\nexported_at: \"2026-12-04T10:20:30Z\"\nfolders: []\n\
+             snippet_collections: x\ntool_version: \"0\"\ntsg_id: \"1\"\n",
+            )
+            .unwrap(),
+        );
+        let err = format!("{:#}", bad.unwrap_err());
+        assert!(
+            err.contains("\"snippet_collections\" is not a list of strings"),
+            "{err}"
+        );
+
+        // A name that is no pre rule collection is refused, and the error
+        // gives its place and not its text.
+        for unknown in ["future-rules", "nat-rules-post", "tags"] {
+            let text = format!(
+                "attached_snippets: []\nexported_at: \"2026-12-04T10:20:30Z\"\nfolders: []\n\
+                 snippet_collections:\n  - security-rules\n  - {unknown}\n\
+                 tool_version: \"0\"\ntsg_id: \"1\"\n"
+            );
+            let err = Manifest::from_value(&yaml::parse(&text).unwrap()).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("snippet_collections[1] is not a rulebase this version"),
+                "{unknown}: {err}"
+            );
+            assert!(!err.contains(unknown), "{err}");
+        }
+    }
+
     fn snippet_data() -> Snippets {
         Snippets {
             attached: BTreeMap::from([
@@ -1875,6 +1978,7 @@ mod tests {
                 },
             ],
             skipped: vec!["rbi".into()],
+            collections: Vec::new(),
         }
     }
 
@@ -2146,7 +2250,8 @@ mod tests {
         );
         // Every key a marker may carry, and one more.
         let mut full = json!({"folder": "Shared", "id": "1", "name": "rbi",
-                              "policy_type": "Security", "position": "pre"});
+                              "policy_type": "Security", "position": "pre",
+                              "snippet_ref": "yes", "loc": "Shared", "type": "container"});
         assert_eq!(full.as_object().unwrap().len(), MARKER_KEYS.len());
         assert!(marker(full.clone(), "Shared"));
         for extra in ["description", "disabled", "tag", "override_id"] {

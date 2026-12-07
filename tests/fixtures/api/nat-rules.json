@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"description": "Synthetic NAT rule", "destination": ["any"], "destination_translation": {"translated_address": "example-addresses"}, "folder": "Shared", "from": ["example-zones"], "id": "00000000-0000-4000-8000-000000001813", "name": "example-nat-rules", "nat_type": "ipv4", "service": "example-services", "source": ["example-addresses"], "source_translation": {"dynamic_ip_and_port": {"interface_address": {"interface": "example-ethernet-interfaces"}}}, "to": ["example-zones"]},
+    {"folder": "example-branch", "id": "00000000-0000-4000-8000-000000001815", "name": "example-snippet"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}
