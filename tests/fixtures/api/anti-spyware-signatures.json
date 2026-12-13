@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"default_action": {"alert": {}}, "direction": "both", "folder": "Shared", "id": "00000000-0000-4000-8000-000000001906", "severity": "high", "signature": {"standard": [{"and_condition": [{"name": "And Condition 1", "or_condition": [{"name": "Or Condition 1", "operator": {"pattern_match": {"context": "http-req-host-header", "negate": false, "pattern": "example\\.com"}}}]}], "name": "example-standard", "order_free": false, "scope": "transaction"}]}, "threat_id": "15001", "threatname": "example-spyware-signature"},
+    {"default_action": {"alert": {}}, "direction": "both", "folder": "Shared", "id": "00000000-0000-4000-8000-000000001907", "severity": "high", "signature": {"standard": [{"and_condition": [{"name": "And Condition 1", "or_condition": [{"name": "Or Condition 1", "operator": {"pattern_match": {"context": "http-req-host-header", "negate": false, "pattern": "example\\.com"}}}]}], "name": "example-standard", "order_free": false, "scope": "transaction"}]}, "threat_id": "15002", "threatname": "example-other-signature"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

@@ -1,0 +1,10 @@
+{
+  "data": [
+    {"description": "example profile", "folder": "Mobile Users", "id": "00000000-0000-4000-8000-000000001942", "name": "example-forwarding-profiles", "type": {"ztna_agent": {"forwarding_rules": [{"connectivity": "example-forwarding-profile-regional-and-custom-proxies", "destinations": "example-forwarding-profile-destinations", "enabled": true, "name": "example-rule", "source_applications": "example-forwarding-profile-source-applications", "traffic_type": "dns-and-network-traffic", "user_locations": "example-forwarding-profile-user-locations"}]}}},
+    {"folder": "Mobile Users", "id": "00000000-0000-4000-8000-000000001943", "name": "example-forwarding-profiles-proxy", "type": {"global_protect_proxy": {"forwarding_rules": [{"connectivity": "example-forwarding-profile-regional-and-custom-proxies", "destinations": "example-forwarding-profile-destinations", "enabled": true, "name": "example-rule", "user_locations": "example-forwarding-profile-user-locations"}], "pac_upload": false}}},
+    {"folder": "Mobile Users", "id": "00000000-0000-4000-8000-000000001944", "name": "example-forwarding-profiles-pac", "type": {"pac_file": {"forwarding_rules": [{"connectivity": "example-forwarding-profile-regional-and-custom-proxies", "destinations": "example-forwarding-profile-destinations", "enabled": true, "name": "example-rule", "user_locations": "example-forwarding-profile-user-locations"}], "pac_upload": true}}}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 3
+}

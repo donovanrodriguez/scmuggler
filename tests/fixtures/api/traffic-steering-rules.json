@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"action": {"forward": {"target": "example-service-connection-groups"}}, "category": ["example-url-categories"], "destination": ["any"], "folder": "Service Connections", "id": "00000000-0000-4000-8000-000000001935", "name": "example-traffic-steering-rules-b", "service": ["example-services"], "source": ["example-addresses"], "source_user": ["any"]},
+    {"action": {"no-pbf": {}}, "destination": ["any"], "folder": "Service Connections", "id": "00000000-0000-4000-8000-000000001936", "name": "example-traffic-steering-rules-a", "service": ["any"], "source": ["any"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

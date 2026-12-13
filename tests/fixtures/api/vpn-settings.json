@@ -1,0 +1,3 @@
+[
+  {"folder": "Shared", "id": "00000000-0000-4000-8000-000000001924", "vpn": {"ikev2": {"certificate_cache_size": 500, "cookie_threshold": 500, "max_half_opened_sa": 65535}}}
+]

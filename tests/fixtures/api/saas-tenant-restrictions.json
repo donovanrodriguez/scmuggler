@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"domains": ["login.example.com"], "folder": "Shared", "headers": [{"header": "X-Example-Tenant", "name": "example-header", "value": "example"}], "id": "00000000-0000-4000-8000-000000001909", "name": "example-saas-tenant-restrictions", "saas_edl": ["example-external-dynamic-lists"], "snippet": "example-snippet"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

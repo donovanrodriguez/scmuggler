@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"description": "example segment", "folder": "All", "id": "00000000-0000-4000-8000-000000001926", "name": "example-device-context-segments"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

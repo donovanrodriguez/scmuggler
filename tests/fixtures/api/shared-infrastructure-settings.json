@@ -1,0 +1,1 @@
+{"api_key": "example-secret-value", "captive_portal_redirect_ip_address": "192.0.2.202", "egress_ip_notification_url": {"url": "https://hooks.example.com/example-secret-value"}, "folder": "Shared", "infra_bgp_as": "65534", "infrastructure_subnet": "192.0.2.0/24", "loopback_ips": ["192.0.2.200"], "tunnel_monitor_ip_address": "192.0.2.201"}

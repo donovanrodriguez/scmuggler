@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"applications": ["example-app"], "description": "example applications", "folder": "Mobile Users", "id": "00000000-0000-4000-8000-000000001939", "name": "example-forwarding-profile-source-applications"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

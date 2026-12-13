@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"backup_SC": "example-other-connection", "bgp_peer": {"local_ip_address": "192.0.2.20", "peer_ip_address": "192.0.2.21", "secret": "example-secret-value"}, "id": "00000000-0000-4000-8000-000000001933", "ipsec_tunnel": "example-ipsec-tunnels", "name": "example-service-connections", "onboarding_type": "classic", "protocol": {"bgp": {"enable": true, "peer_as": "65002", "secret": "example-secret-value"}}, "qos": {"enable": true, "qos_profile": "example-qos-profiles"}, "region": "example-region", "secondary_ipsec_tunnel": "example-ipsec-tunnels", "subnets": ["198.51.100.0/24"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

@@ -1,0 +1,3 @@
+[
+  {"folder": "Shared", "id": "00000000-0000-4000-8000-000000001916", "management_interface": {"mtu": 1500, "permitted_ip": [{"description": "example network", "name": "192.0.2.0/24"}], "service": {"disable_telnet": true}}}
+]

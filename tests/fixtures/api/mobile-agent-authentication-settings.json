@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"authentication_message": "example message", "authentication_profile": "example-authentication-profiles", "folder": "Mobile Users", "name": "example-b", "os": "Any", "user_credential_or_client_cert_required": false},
+    {"authentication_profile": "example-authentication-profiles", "folder": "Mobile Users", "name": "example-a", "os": "Windows"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

@@ -25,7 +25,8 @@
 //!   nothing makes the whole plan fail.
 
 use crate::client::{
-    self, ClientError, Collection, MoveTo, Reference, ScmClient, WriteOutcome, Writes, EXPORT_PATHS,
+    self, Address, ClientError, Collection, FolderIn, MoveTo, Reference, ScmClient, WriteOutcome,
+    Writes,
 };
 use crate::diff::{self, Item, Snapshot, Which};
 use crate::error::{bail, Context, Result};
@@ -68,6 +69,7 @@ const REFERRERS_SHOWN: usize = 5;
 static TAG: Reference = Reference {
     field: "tag",
     to: &["tags"],
+    peer: false,
 };
 
 /// The strings at `path` in `value`: the keys from the object down, joined
@@ -276,11 +278,13 @@ fn target_label(at: &Target) -> String {
 
 /// Indexes `0..deps.len()` in an order that puts every index after the ones
 /// in its `deps`, taking the lowest index that is ready each time. When the
-/// dependencies form a loop, one index on the loop goes next and is also
-/// returned in the second list: the first index met twice when following
-/// the lowest unfinished dependency from the lowest index left. An index
-/// that only waits for a loop is therefore never the one reported.
-fn in_dependency_order(deps: &[BTreeSet<usize>]) -> (Vec<usize>, Vec<usize>) {
+/// dependencies form a loop, one index on the loop goes next, and the loop
+/// is returned in the second list with that index first: the first index
+/// met twice when following the lowest unfinished dependency from the
+/// lowest index left, and after it the indexes the walk went through until
+/// it came back, each one a dependency of the one before. An index that
+/// only waits for a loop is therefore never part of what is reported.
+fn in_dependency_order(deps: &[BTreeSet<usize>]) -> (Vec<usize>, Vec<Vec<usize>>) {
     let mut waiting: Vec<usize> = deps.iter().map(BTreeSet::len).collect();
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); deps.len()];
     for (i, needed) in deps.iter().enumerate() {
@@ -298,15 +302,17 @@ fn in_dependency_order(deps: &[BTreeSet<usize>]) -> (Vec<usize>, Vec<usize>) {
             while done[lowest] {
                 lowest += 1;
             }
-            let mut walked = BTreeSet::new();
+            let mut walked: Vec<usize> = Vec::new();
             let mut at = lowest;
-            while walked.insert(at) {
+            while !walked.contains(&at) {
+                walked.push(at);
                 at = *deps[at]
                     .iter()
                     .find(|&&d| !done[d])
                     .expect("an index that is not ready waits for one that is not done");
             }
-            forced.push(at);
+            let start = walked.iter().position(|&w| w == at).unwrap_or(0);
+            forced.push(walked[start..].to_vec());
             at
         });
         done[next] = true;
@@ -551,6 +557,9 @@ pub fn plan_in(
             Item::NotHeld { collection } => {
                 notes.push(format!("{collection}: {}", diff::NOT_HELD));
             }
+            Item::NotServed { collection } => {
+                notes.push(format!("{collection}: {}", diff::not_served(collection)));
+            }
             Item::NotCompared {
                 folder,
                 collection,
@@ -713,7 +722,9 @@ pub fn plan_in(
             tenant: None,
         };
         let label = target_label(&at);
+        // Only a collection that is addressed by id needs one.
         let id = |problems: &mut Vec<String>, verb: &str| match ids.get(c.name, &key.object) {
+            _ if c.address != Address::Id => Some(String::new()),
             IdLookup::Known(id) if !client::is_uuid(id) => {
                 problems.push(format!(
                     "cannot {verb} {label}: the id the tenant listed for it is not a UUID"
@@ -744,6 +755,27 @@ pub fn plan_in(
         if let Writes::Never(why) = c.writes {
             note_once(format!(
                 "{label}: scmuggler never writes {} ({why}); not planned",
+                c.name
+            ));
+            continue;
+        }
+        // A settings object the API can only replace is neither created
+        // nor deleted.
+        if c.address == Address::Whole && kind != Kind::Update {
+            note_once(format!(
+                "{label}: only {} holds it, and the API has no request that creates or deletes \
+                 it; not planned",
+                match kind {
+                    Kind::Create => snap.shown(),
+                    _ => live.shown(),
+                }
+            ));
+            continue;
+        }
+        if c.address == Address::Name && !client::is_usable_name(&name) {
+            note_once(format!(
+                "{label}: its name is empty, and a request for {} names its object by name; \
+                 not planned",
                 c.name
             ));
             continue;
@@ -784,9 +816,19 @@ pub fn plan_in(
                 .and_then(|f| f.listed_as.clone()),
             false => None,
         };
+        // The plan prints the body the request carries, so a collection
+        // that takes the folder in the query or nowhere has none in it.
         let as_sent = |mut body: Value| {
-            if let (Some(listed), Some(fields)) = (&sent_folder, body.as_object_mut()) {
-                fields.insert("folder".to_string(), Value::from(listed.as_str()));
+            if let Some(fields) = body.as_object_mut() {
+                match (c.folder_in, &sent_folder) {
+                    (FolderIn::Body, Some(listed)) => {
+                        fields.insert("folder".to_string(), Value::from(listed.as_str()));
+                    }
+                    (FolderIn::Body, None) => {}
+                    (FolderIn::Query | FolderIn::Nowhere, _) => {
+                        fields.remove("folder");
+                    }
+                }
             }
             body
         };
@@ -829,7 +871,7 @@ pub fn plan_in(
                             .unwrap_or_default()
                             .iter()
                             .map(|v| {
-                                let key = ObjectKey::of(v, &place.folder);
+                                let key = ObjectKey::keyed(other, v, &place.folder);
                                 (key, v.get("position").is_some())
                             })
                             .collect();
@@ -921,7 +963,7 @@ pub fn plan_in(
         };
         // A rulebase without a move request keeps its rules in the order
         // they were created, so the creates follow the snapshot's order.
-        let listed_at = match (kind, c.ordered && !c.movable) {
+        let listed_at = match (kind, c.keeps_creation_order()) {
             (Kind::Create, true) => {
                 let there = (place.folder.clone(), c.name);
                 if !snapshot_order.contains_key(&there) {
@@ -929,7 +971,7 @@ pub fn plan_in(
                     let keys = keys
                         .iter()
                         .enumerate()
-                        .map(|(i, v)| (ObjectKey::of(v, &place.folder), i))
+                        .map(|(i, v)| (ObjectKey::keyed(c.name, v, &place.folder), i))
                         .collect();
                     snapshot_order.insert(there.clone(), keys);
                 }
@@ -1033,7 +1075,7 @@ pub fn plan_in(
             };
             let listing = items
                 .into_iter()
-                .map(|v| (ObjectKey::of(&v, &folder.name), v))
+                .map(|v| (ObjectKey::keyed(c.name, &v, &folder.name), v))
                 .collect();
             before.insert((folder.name.clone(), c.name), listing);
         }
@@ -1228,7 +1270,20 @@ pub fn plan_in(
                 collection,
                 printable(referrer.name.as_deref().unwrap_or("(no name)"))
             );
-            candidates.push((folder, collection, label, value));
+            candidates.push((folder, collection, label.clone(), value));
+            // A collection that is bound to a folder is listed there only,
+            // and some of them are not listed by folder at all (the auto
+            // VPN clusters are stored under `All`). Its objects can name
+            // an object of a folder below, so they are referrers there too.
+            if collection_named(collection).1.bound_to.is_empty() {
+                continue;
+            }
+            for lower in listed_folders
+                .iter()
+                .filter(|f| **f != folder.as_str() && tree.sees(f, folder))
+            {
+                candidates.push((lower, collection, label.clone(), value));
+            }
         }
     }
     for (attached_to, snippet, c, rules) in &snippet_rules {
@@ -1310,7 +1365,7 @@ pub fn plan_in(
         if !compared(&folder.name) {
             continue;
         }
-        for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+        for c in client::default_collections().filter(|c| c.ordered) {
             let place = (folder.name.clone(), c.name);
             let recorded =
                 live.manifest().keeps_order_of(c.name) && snap.manifest().keeps_order_of(c.name);
@@ -1344,7 +1399,7 @@ pub fn plan_in(
                 // the marker, so the plan says that this is a guess.
                 let own_marker = |v: &Value, m: &Manifest| {
                     m.is_marker(v, &folder.name)
-                        && ObjectKey::of(v, &folder.name).folder == folder.name
+                        && ObjectKey::keyed(c.name, v, &folder.name).folder == folder.name
                 };
                 let in_tenant = listed(&before, &folder.name, c.name)
                     .iter()
@@ -1381,7 +1436,7 @@ pub fn plan_in(
             let in_snapshot = wanted
                 .iter()
                 .filter(|v| snap.manifest().is_marker(v, &folder.name));
-            markers.extend(in_snapshot.map(|v| ObjectKey::of(v, &folder.name)));
+            markers.extend(in_snapshot.map(|v| ObjectKey::keyed(c.name, v, &folder.name)));
             let own = |key: &ObjectKey| {
                 key.folder == folder.name
                     && key.snippet.is_none()
@@ -1399,7 +1454,7 @@ pub fn plan_in(
                 .collect();
             let desired: Vec<ObjectKey> = wanted
                 .iter()
-                .map(|v| ObjectKey::of(v, &folder.name))
+                .map(|v| ObjectKey::keyed(c.name, v, &folder.name))
                 .filter(|k| own(k) && remaining.contains(k))
                 .collect();
             let current_at: BTreeMap<&ObjectKey, usize> =
@@ -1514,7 +1569,7 @@ pub fn plan_in(
     let reordered: BTreeSet<(&str, &'static str)> = reordered.into_iter().collect();
     let below = |folder: &str, defining: &str| folder != defining && tree.sees(folder, defining);
     for folder in live.manifest().folders.iter().map(|f| f.name.as_str()) {
-        for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+        for c in client::default_collections().filter(|c| c.ordered) {
             let collection = c.name;
             let changed = reordered.contains(&(folder, collection));
             let place = (folder.to_string(), collection);
@@ -1536,7 +1591,7 @@ pub fn plan_in(
                 .listing(folder, collection)?
                 .unwrap_or_default()
                 .iter()
-                .map(|value| rule_token(c, &ObjectKey::of(value, folder), value))
+                .map(|value| rule_token(c, &ObjectKey::keyed(c.name, value, folder), value))
                 .collect();
             let in_tenant: BTreeSet<&RuleToken> = now.iter().collect();
             let kept: BTreeSet<&RuleToken> = kept.iter().collect();
@@ -1560,8 +1615,8 @@ pub fn plan_in(
             let left = moved.iter().filter(|t| in_snapshot.contains(t));
             let right = wanted.iter().filter(|t| kept.contains(t));
             if !left.eq(right) {
-                notes.push(match c.movable {
-                    true => format!(
+                notes.push(match (c.movable, c.rulebase().is_some()) {
+                    (true, _) => format!(
                         "{}/{collection}: the order of the rules differs in a way the planned \
                          moves do not change (a rule is moved only in the folder that defines \
                          it, and a rule without a name, a snippet rule, a snippet marker, or a \
@@ -1569,7 +1624,16 @@ pub fn plan_in(
                          is left as it is",
                         printable(folder)
                     ),
-                    false => format!(
+                    // An ordered collection that is no rulebase (the
+                    // mobile-agent profiles, traffic steering rules).
+                    (false, false) => format!(
+                        "{}/{collection}: the order of the entries differs from {}, and \
+                         scmuggler sends no move request for this collection, so the order is \
+                         left as it is (reorder them by hand)",
+                        printable(folder),
+                        snap.shown()
+                    ),
+                    (false, true) => format!(
                         "{}/{collection}: the order of the rules differs from {}, and the API \
                          has no working move request for this rulebase; a rule gets its place \
                          only when it is created, below the other rules of its folder, so the \
@@ -1618,19 +1682,27 @@ pub fn plan_in(
     let creates_at = index_of(&writes, Some(Kind::Create));
     let deletes_at = index_of(&deletes, None);
     let mut write_deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); writes.len()];
+    // The dependencies that come from a reference two objects cannot both
+    // satisfy in a loop. A peer reference (`Reference::peer`) is not one.
+    let mut write_hard: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut delete_hard: BTreeSet<(usize, usize)> = BTreeSet::new();
     for (i, write) in writes.iter().enumerate() {
         let at = at_of(&write.op);
         for (reference, name) in references(at.collection, &write.value) {
+            let mut needed: Vec<usize> = Vec::new();
             for t in reference.to {
                 if has_listing(&after_names, &at.folder, t) {
                     for key in named(&after_names, &at.folder, t, name) {
-                        match creates_at.get(&(*t, *key)) {
-                            Some(&j) if j != i => write_deps[i].insert(j),
-                            _ => false,
-                        };
+                        needed.extend(creates_at.get(&(*t, *key)).filter(|&&j| j != i));
                     }
                 } else {
-                    write_deps[i].extend(unlisted(&writes, Kind::Create, t, name, &at.folder, i));
+                    needed.extend(unlisted(&writes, Kind::Create, t, name, &at.folder, i));
+                }
+            }
+            for j in needed {
+                write_deps[i].insert(j);
+                if !reference.peer {
+                    write_hard.insert((i, j));
                 }
             }
         }
@@ -1644,44 +1716,71 @@ pub fn plan_in(
     for (i, write) in writes.iter().enumerate() {
         let at = at_of(&write.op);
         let c = collection_named(at.collection).1;
-        if write.kind != Kind::Create || !c.ordered || c.movable || at.tenant.is_some() {
+        if write.kind != Kind::Create || !c.keeps_creation_order() || at.tenant.is_some() {
             continue;
         }
         if let Some(before) = last_create.insert((at.collection, at.folder.as_str()), i) {
             write_deps[i].insert(before);
+            write_hard.insert((i, before));
         }
     }
     let mut delete_deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); deletes.len()];
     for (j, delete) in deletes.iter().enumerate() {
         let at = at_of(&delete.op);
         for (reference, name) in references(at.collection, &delete.value) {
+            let mut waiting: Vec<usize> = Vec::new();
             for t in reference.to {
                 if has_listing(&before_names, &at.folder, t) {
                     for key in named(&before_names, &at.folder, t, name) {
-                        match deletes_at.get(&(*t, *key)) {
-                            Some(&i) if i != j => delete_deps[i].insert(j),
-                            _ => false,
-                        };
+                        waiting.extend(deletes_at.get(&(*t, *key)).filter(|&&i| i != j));
                     }
                 } else {
-                    for i in unlisted(&deletes, Kind::Delete, t, name, &at.folder, j) {
-                        delete_deps[i].insert(j);
-                    }
+                    waiting.extend(unlisted(&deletes, Kind::Delete, t, name, &at.folder, j));
+                }
+            }
+            for i in waiting {
+                delete_deps[i].insert(j);
+                if !reference.peer {
+                    delete_hard.insert((i, j));
                 }
             }
         }
     }
     let (write_order, write_loops) = in_dependency_order(&write_deps);
     let (delete_order, delete_loops) = in_dependency_order(&delete_deps);
-    for (verb, group, loops) in [
-        ("creates", &writes, write_loops),
-        ("deletes", &deletes, delete_loops),
+    for (verb, group, loops, hard) in [
+        ("creates", &writes, write_loops, &write_hard),
+        ("deletes", &deletes, delete_loops, &delete_hard),
     ] {
-        for i in loops {
-            problems.push(format!(
-                "cannot order the {verb}: {} is part of a loop of objects that refer to each \
-                 other",
-                target_label(at_of(&group[i].op))
+        for members in loops {
+            let label = |i: usize| target_label(at_of(&group[i].op));
+            let waits = |k: usize| (members[k], members[(k + 1) % members.len()]);
+            // Two objects may name each other through a peer reference (a
+            // service connection and its backup). No order satisfies both,
+            // so such a loop is noted and the plan stands.
+            if (0..members.len()).any(|k| hard.contains(&waits(k))) {
+                problems.push(format!(
+                    "cannot order the {verb}: {} is part of a loop of objects that refer to \
+                     each other",
+                    label(members[0])
+                ));
+                continue;
+            }
+            let c = collection_named(at_of(&group[members[0]].op).collection).1;
+            let fields: Vec<String> = c
+                .refs
+                .iter()
+                .filter(|r| r.peer)
+                .map(|r| format!("`{}`", r.field))
+                .collect();
+            let others: Vec<String> = members[1..].iter().map(|&i| label(i)).collect();
+            notes.push(format!(
+                "{}: it and {} name each other ({}), so no order of the {verb} satisfies every \
+                 reference; they stay in the plan in the usual order, and the tenant may refuse \
+                 one",
+                label(members[0]),
+                others.join(", "),
+                fields.join(", ")
             ));
         }
     }
@@ -2077,6 +2176,20 @@ fn usable_in(api: &TenantApi, ids: &IdMap, collection: &str, name: &str) -> bool
         .is_some_and(|l| client::is_uuid(&l.id))
 }
 
+/// What the line of a create or update adds about the folder, for a
+/// collection whose request does not carry it in the body. The printed body
+/// is the one that is sent, so it holds no `folder` there.
+fn folder_place(at: &Target) -> &'static str {
+    if at.tenant.is_some() {
+        return "";
+    }
+    match client::collection_named(at.collection).map(|(_, c)| c.folder_in) {
+        Some(FolderIn::Query) => " (folder sent in the query)",
+        Some(FolderIn::Nowhere) => " (the request names no folder)",
+        _ => "",
+    }
+}
+
 /// The plan as text. The same plan always gives the same bytes. Everything
 /// that comes from a snapshot or a tenant goes through `printable`.
 pub fn render(plan: &Plan) -> String {
@@ -2096,14 +2209,16 @@ pub fn render(plan: &Plan) -> String {
     for op in &plan.ops {
         let label = target_label(at_of(op));
         match op {
-            Op::Create { body, .. } => {
+            Op::Create { at, body } => {
                 counts[0] += 1;
-                out.push_str(&format!("create {label}\n"));
+                out.push_str(&format!("create {label}{}\n", folder_place(at)));
                 out.push_str(&indented(&yaml::emit(body), "+"));
             }
-            Op::Update { before, body, .. } => {
+            Op::Update {
+                at, before, body, ..
+            } => {
                 counts[1] += 1;
-                out.push_str(&format!("update {label}\n"));
+                out.push_str(&format!("update {label}{}\n", folder_place(at)));
                 let text = linediff::unified(&yaml::emit(before), &yaml::emit(body), CONTEXT_LINES);
                 out.push_str(&indented(&text, ""));
             }
@@ -2326,9 +2441,15 @@ fn send(
             }
             Ok(())
         }
-        Op::Update { at, id, body, .. } => client
-            .update(c, id, sent_folder(at, body), body)
-            .map(|_| ()),
+        Op::Update { at, id, body, .. } => {
+            let folder = sent_folder(at, body);
+            match c.address {
+                Address::Id => client.update(c, id, folder, body),
+                Address::Name => client.update_named(c, folder, body),
+                Address::Whole => client.replace(c, folder, body),
+            }
+            .map(|_| ())
+        }
         Op::Move { at, id, to } => {
             let id = match id {
                 Some(id) => id.clone(),
@@ -2341,7 +2462,10 @@ fn send(
             };
             client.move_rule(c, &id, &to)
         }
-        Op::Delete { id, .. } => client.delete(c, id),
+        Op::Delete { at, id } => match c.address {
+            Address::Name => client.delete_named(c, &at.folder, &at.name),
+            _ => client.delete(c, id),
+        },
     }
 }
 
@@ -2672,6 +2796,7 @@ mod tests {
     use super::*;
     use crate::auth::test_support::{authenticator, token_body, FakeClock};
     use crate::client::ScmClient;
+    use crate::client::EXPORT_PATHS;
     use crate::export::Pulled;
     use crate::http::fake::FakeTransport;
     use crate::http::Method;
@@ -2687,8 +2812,7 @@ mod tests {
 
     fn manifest(tsg: &str, folders: &[&str]) -> Manifest {
         let names = |ordered_only: bool| {
-            EXPORT_PATHS
-                .iter()
+            client::default_collections()
                 .filter(|c| c.ordered || !ordered_only)
                 .map(|c| c.name.to_string())
                 .collect()
@@ -2819,7 +2943,7 @@ mod tests {
     fn raw_side(shown: &str, manifest: Manifest, files: Files) -> Snapshot {
         let mut raw = Vec::new();
         for folder in &manifest.folders {
-            for c in EXPORT_PATHS {
+            for c in client::default_collections() {
                 let items = files
                     .iter()
                     .find(|(f, n, _)| *f == folder.name && *n == c.name)
@@ -3899,22 +4023,27 @@ mod tests {
         let none: Vec<usize> = Vec::new();
         assert_eq!(
             in_dependency_order(&deps(&[&[], &[], &[]])),
-            (vec![0, 1, 2], none.clone())
+            (vec![0, 1, 2], Vec::new())
         );
         assert_eq!(
             in_dependency_order(&deps(&[&[2], &[], &[1]])),
-            (vec![1, 2, 0], none.clone())
+            (vec![1, 2, 0], Vec::new())
         );
         assert_eq!(
             in_dependency_order(&deps(&[&[1], &[0], &[]])),
-            (vec![2, 0, 1], vec![0])
+            (vec![2, 0, 1], vec![vec![0, 1]])
         );
         // 0 only waits for the loop of 1 and 2, so 1 is the one forced.
         assert_eq!(
             in_dependency_order(&deps(&[&[1], &[2], &[1]])),
-            (vec![1, 0, 2], vec![1])
+            (vec![1, 0, 2], vec![vec![1, 2]])
         );
-        assert_eq!(in_dependency_order(&[]), (none.clone(), none));
+        // A loop of three, entered from an index outside it.
+        assert_eq!(
+            in_dependency_order(&deps(&[&[3], &[2], &[3], &[1]])),
+            (vec![3, 0, 2, 1], vec![vec![3, 1, 2]])
+        );
+        assert_eq!(in_dependency_order(&[]), (none, Vec::new()));
     }
 
     #[test]
@@ -4406,6 +4535,15 @@ mod tests {
                     .unwrap_or_default();
                 let total = data.len();
                 t.respond(200, &json!({"data": data, "total": total}).to_string());
+            }
+            // The shaped collections have a queue of their own.
+            for c in client::SHAPED_PATHS.iter().filter(|c| c.serves(folder)) {
+                let data = items
+                    .iter()
+                    .find(|(f, n, _)| f == folder && *n == c.name)
+                    .map(|(_, _, items)| items.clone())
+                    .unwrap_or_default();
+                t.respond_shaped_for(c.name, 200, &client::answer_of(c, &data));
             }
         }
         let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
@@ -8928,17 +9066,24 @@ mod tests {
     /// collection that declares secrets is covered through its fixture.
     #[test]
     fn an_object_with_a_secret_is_never_created_or_updated_in_any_secret_bearing_collection() {
-        let f = "Shared";
         for c in client::all_collections().filter(|c| !c.secrets.is_empty()) {
-            let path = format!(
-                "{}/tests/fixtures/api/{}.json",
-                env!("CARGO_MANIFEST_DIR"),
-                c.name
-            );
-            let page = json::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            let item = page["data"][0].clone();
-            let name = item["name"].as_str().unwrap().to_string();
+            // A bound collection lives in its own folder.
+            let f = c.bound_to.first().copied().unwrap_or("Shared");
+            let mut item = client::fixture_items(c).remove(0);
+            if item.get("folder").is_some() {
+                item = with(item, json!({"folder": f}));
+            }
+            let name = c.key_of(&item).unwrap();
             let changed = with(item.clone(), json!({"description": "changed"}));
+            let never = matches!(c.writes, Writes::Never(_));
+            let note = match never {
+                true => format!("? {f}/{}/{name}: scmuggler never writes {}", c.name, c.name),
+                false => format!(
+                    "? {f}/{}/{name}: it holds a secret, which a snapshot never contains, so a \
+                     write would be incomplete; not planned",
+                    c.name
+                ),
+            };
 
             let create = planned(
                 &live(&[f], Vec::new()),
@@ -8951,15 +9096,7 @@ mod tests {
             for (plan, what) in [(&create, "create"), (&update, "update")] {
                 assert!(plan.ops.is_empty(), "{} {what}: {:?}", c.name, plan.ops);
                 let text = render(plan);
-                assert!(
-                    text.contains(&format!(
-                        "? Shared/{}/{name}: it holds a secret, which a snapshot never \
-                         contains, so a write would be incomplete; not planned",
-                        c.name
-                    )),
-                    "{} {what}: {text}",
-                    c.name
-                );
+                assert!(text.contains(&note), "{} {what}: {text}", c.name);
                 assert!(!text.contains("example-secret-value"), "{} {what}", c.name);
                 assert!(
                     !text.contains("the tenant matches the snapshot"),
@@ -8969,7 +9106,7 @@ mod tests {
             }
 
             // The same object on both sides is no difference, and a delete
-            // sends no body, so it is planned.
+            // sends no body, so it is planned where the API has one.
             let same = planned(
                 &live(&[f], vec![(f, c.name, vec![item.clone()])]),
                 &snap(&[f], vec![(f, c.name, vec![item.clone()])]),
@@ -8979,10 +9116,10 @@ mod tests {
                 &live(&[f], vec![(f, c.name, vec![item])]),
                 &snap(&[f], Vec::new()),
             );
-            assert_eq!(
-                op_lines(&delete),
-                [format!("delete Shared/{}/{name}", c.name)]
-            );
+            match never || c.address == Address::Whole {
+                true => assert!(delete.ops.is_empty(), "{}", c.name),
+                false => assert_eq!(op_lines(&delete), [format!("delete {f}/{}/{name}", c.name)]),
+            }
         }
     }
 
@@ -9324,7 +9461,16 @@ mod tests {
                 ),
                 "{err}"
             );
-            assert_eq!(listed(&t).len(), EXPORT_PATHS.len());
+            let asked = t
+                .all_requests()
+                .iter()
+                .filter(|r| r.method == Method::Get && r.url.contains("?folder="))
+                .count();
+            assert_eq!(asked, client::asked_in("Shared").len());
+            assert!(
+                asked > EXPORT_PATHS.len(),
+                "the shaped collections are read too"
+            );
 
             let unused: Files = vec![("Shared", "tags", vec![tag(1, "T", "Shared")])];
             let (importer, _) = tenant(&every(), &unused);
@@ -11350,6 +11496,967 @@ mod tests {
                      for them"
                 ]
             );
+        }
+    }
+
+    /// Roadmap item 19: settings objects, objects addressed by name or not
+    /// at all, objects identified by another field, and collections bound
+    /// to one folder.
+    mod other_shapes {
+        use super::*;
+
+        const MU: &str = "Mobile Users";
+        const SC: &str = "Service Connections";
+        const RN: &str = "Remote Networks";
+
+        fn setting(n: u32, folder: &str, domain: &str) -> Value {
+            json!({"id": (id(n)), "folder": folder, "general": {"domain": domain}})
+        }
+
+        fn profile(name: &str, os: &str) -> Value {
+            json!({"name": name, "folder": MU, "os": [os]})
+        }
+
+        fn routing(accept: bool) -> Value {
+            json!({"folder": SC, "accept_route_over_SC": accept})
+        }
+
+        fn only_op(plan: &Plan) -> &Op {
+            assert_eq!(plan.ops.len(), 1, "{:?}", plan.ops);
+            &plan.ops[0]
+        }
+
+        /// A device setting has an id and no name. It is planned under the
+        /// word `settings` and written like any object with an id.
+        #[test]
+        fn a_settings_object_with_an_id_is_created_updated_and_deleted_by_id() {
+            let f = "All";
+            let c = "general-settings";
+            let create = planned(
+                &live(&[f], Vec::new()),
+                &snap(&[f], vec![(f, c, vec![setting(1, f, "a.example.com")])]),
+            );
+            assert_eq!(op_lines(&create), ["create All/general-settings/settings"]);
+            let Op::Create { body, .. } = only_op(&create) else {
+                panic!("a create");
+            };
+            assert_eq!(
+                body,
+                &json!({"folder": "All", "general": {"domain": "a.example.com"}})
+            );
+
+            let update = planned(
+                &live(&[f], vec![(f, c, vec![setting(1, f, "a.example.com")])]),
+                &snap(&[f], vec![(f, c, vec![setting(9, f, "b.example.com")])]),
+            );
+            assert_eq!(op_lines(&update), ["update All/general-settings/settings"]);
+            let Op::Update { id: sent, .. } = only_op(&update) else {
+                panic!("an update");
+            };
+            assert_eq!(sent, &id(1), "the tenant's id, not the snapshot's");
+
+            let delete = planned(
+                &live(&[f], vec![(f, c, vec![setting(1, f, "a.example.com")])]),
+                &snap(&[f], Vec::new()),
+            );
+            assert_eq!(op_lines(&delete), ["delete All/general-settings/settings"]);
+            assert!(create.notes.is_empty() && update.notes.is_empty() && delete.notes.is_empty());
+        }
+
+        /// The API has one request for such an object, a PUT of the whole
+        /// object. It cannot create or delete it, so an object only one
+        /// side holds is noted and left alone.
+        #[test]
+        fn the_one_object_of_a_folder_is_replaced_and_never_created_or_deleted() {
+            let c = "bgp-routing";
+            let update = planned(
+                &live(&[SC], vec![(SC, c, vec![routing(false)])]),
+                &snap(&[SC], vec![(SC, c, vec![routing(true)])]),
+            );
+            assert_eq!(
+                op_lines(&update),
+                ["update Service Connections/bgp-routing/settings (the request names no folder)"]
+            );
+            let Op::Update { id: sent, body, .. } = only_op(&update) else {
+                panic!("an update");
+            };
+            assert_eq!(sent, "", "it is addressed without an id");
+            assert_eq!(body, &json!({"accept_route_over_SC": true}));
+
+            let added = planned(
+                &live(&[SC], Vec::new()),
+                &snap(&[SC], vec![(SC, c, vec![routing(true)])]),
+            );
+            let removed = planned(
+                &live(&[SC], vec![(SC, c, vec![routing(true)])]),
+                &snap(&[SC], Vec::new()),
+            );
+            for (plan, holder) in [(&added, "snap"), (&removed, "tenant:lab")] {
+                assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+                assert_eq!(
+                    plan.notes,
+                    [format!(
+                        "Service Connections/bgp-routing/settings: only {holder} holds it, and the \
+                         API has no request that creates or deletes it; not planned"
+                    )]
+                );
+                assert!(!render(plan).contains("the tenant matches the snapshot"));
+            }
+        }
+
+        /// The mobile-agent API lists these objects without an id and
+        /// changes them by name, so no id is needed to plan the writes.
+        #[test]
+        fn an_object_addressed_by_name_is_planned_without_an_id() {
+            let c = "tunnel-profiles";
+            let plan = planned(
+                &live(
+                    &[MU],
+                    vec![(MU, c, vec![profile("kept", "any"), profile("gone", "any")])],
+                ),
+                &snap(
+                    &[MU],
+                    vec![(
+                        MU,
+                        c,
+                        vec![profile("kept", "Windows"), profile("new", "any")],
+                    )],
+                ),
+            );
+            assert_eq!(
+                op_lines(&plan),
+                [
+                    "update Mobile Users/tunnel-profiles/kept (folder sent in the query)",
+                    "create Mobile Users/tunnel-profiles/new (folder sent in the query)",
+                    "delete Mobile Users/tunnel-profiles/gone",
+                ]
+            );
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        }
+
+        /// The profiles are matched from the top and the API has no move
+        /// request the tool sends, so a different order is noted.
+        #[test]
+        fn a_reorder_of_profiles_is_noted_and_not_planned() {
+            let c = "agent-profiles";
+            let plan = planned(
+                &live(
+                    &[MU],
+                    vec![(MU, c, vec![profile("a", "any"), profile("b", "any")])],
+                ),
+                &snap(
+                    &[MU],
+                    vec![(MU, c, vec![profile("b", "any"), profile("a", "any")])],
+                ),
+            );
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+            assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+            assert_eq!(
+                plan.notes[0],
+                "Mobile Users/agent-profiles: the order of the entries differs from snap, and \
+                 scmuggler sends no move request for this collection, so the order is left as it \
+                 is (reorder them by hand)"
+            );
+            assert!(!render(&plan).contains("the tenant matches the snapshot"));
+        }
+
+        #[test]
+        fn a_signature_is_planned_under_its_threat_id() {
+            let f = "Shared";
+            let c = "anti-spyware-signatures";
+            let signature = |n: u32, threat: &str, severity: &str| {
+                json!({"id": (id(n)), "folder": f, "threat_id": threat, "threatname": "example",
+                       "severity": severity})
+            };
+            let plan = planned(
+                &live(
+                    &[f],
+                    vec![(
+                        f,
+                        c,
+                        vec![signature(1, "15001", "high"), signature(2, "15002", "low")],
+                    )],
+                ),
+                &snap(
+                    &[f],
+                    vec![(
+                        f,
+                        c,
+                        vec![signature(7, "15001", "low"), signature(8, "15003", "low")],
+                    )],
+                ),
+            );
+            assert_eq!(
+                op_lines(&plan),
+                [
+                    "update Shared/anti-spyware-signatures/15001",
+                    "create Shared/anti-spyware-signatures/15003",
+                    "delete Shared/anti-spyware-signatures/15002",
+                ]
+            );
+            let ids: Vec<&str> = plan
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Update { id, .. } | Op::Delete { id, .. } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids, [id(1), id(2)]);
+        }
+
+        #[test]
+        fn a_collection_that_is_never_written_gets_a_note_and_no_operation() {
+            let c = "bandwidth-allocations";
+            let allocation = |mbps: u32| json!({"name": "region", "allocated_bandwidth": mbps});
+            let plans = [
+                planned(
+                    &live(&[RN], vec![(RN, c, vec![allocation(50)])]),
+                    &snap(&[RN], vec![(RN, c, vec![allocation(100)])]),
+                ),
+                planned(
+                    &live(&[RN], Vec::new()),
+                    &snap(&[RN], vec![(RN, c, vec![allocation(100)])]),
+                ),
+                planned(
+                    &live(&[RN], vec![(RN, c, vec![allocation(50)])]),
+                    &snap(&[RN], Vec::new()),
+                ),
+            ];
+            for plan in &plans {
+                assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+                assert_eq!(
+                    plan.notes,
+                    [
+                        "Remote Networks/bandwidth-allocations/region: scmuggler never writes \
+                      bandwidth-allocations (a change provisions or removes Prisma Access \
+                      infrastructure, so it is made by hand); not planned"
+                    ]
+                );
+            }
+        }
+
+        /// A remote network names its IPsec tunnel, so the tunnel is
+        /// created first and cannot be deleted while the network names it.
+        #[test]
+        fn a_remote_network_waits_for_its_tunnel_and_keeps_it_from_being_deleted() {
+            let tunnel = named(1, "tunnel", RN);
+            let network = with(named(2, "branch", RN), json!({"ipsec_tunnel": "tunnel"}));
+            let both = vec![
+                (RN, "ipsec-tunnels", vec![tunnel]),
+                (RN, "remote-networks", vec![network.clone()]),
+            ];
+            let create = planned(&live(&[RN], Vec::new()), &snap(&[RN], both.clone()));
+            assert_eq!(
+                op_lines(&create),
+                [
+                    "create Remote Networks/ipsec-tunnels/tunnel",
+                    "create Remote Networks/remote-networks/branch",
+                ]
+            );
+            let problem = refused(
+                &live(&[RN], both),
+                &snap(&[RN], vec![(RN, "remote-networks", vec![network])]),
+            );
+            assert!(
+                problem.contains("Remote Networks/ipsec-tunnels/tunnel")
+                    && problem.contains("remote-networks/branch"),
+                "{problem}"
+            );
+        }
+
+        /// A bound collection is planned in its own folder only, also when
+        /// both sides list other folders.
+        #[test]
+        fn nothing_is_planned_for_a_bound_collection_in_another_folder() {
+            let plan = planned(
+                &live(&["All", MU], Vec::new()),
+                &snap(
+                    &["All", MU],
+                    vec![
+                        ("All", "tunnel-profiles", vec![profile("stray", "any")]),
+                        (MU, "tunnel-profiles", vec![profile("new", "any")]),
+                    ],
+                ),
+            );
+            assert_eq!(
+                op_lines(&plan),
+                ["create Mobile Users/tunnel-profiles/new (folder sent in the query)"]
+            );
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        }
+
+        fn tls_setting(n: u32, profile: &str) -> Value {
+            json!({"id": (id(n)), "folder": "All",
+                   "general": {"ssl_tls_service_profile": profile}})
+        }
+
+        /// A settings object has no name, and the tenant's listings hold it
+        /// under the key its collection gives it. The update of one is
+        /// therefore seen by the delete check: the object it names after
+        /// the plan is the one that cannot be deleted.
+        #[test]
+        fn an_updated_settings_object_keeps_the_profile_it_names_from_being_deleted() {
+            let f = "All";
+            let (p, q) = (named(1, "p", f), named(2, "q", f));
+            let problem = refused(
+                &live(
+                    &[f],
+                    vec![
+                        (f, "tls-service-profiles", vec![p.clone(), q.clone()]),
+                        (f, "general-settings", vec![tls_setting(3, "q")]),
+                    ],
+                ),
+                &snap(
+                    &[f],
+                    vec![
+                        (f, "tls-service-profiles", vec![q]),
+                        (f, "general-settings", vec![tls_setting(3, "p")]),
+                    ],
+                ),
+            );
+            assert!(
+                problem.contains(
+                    "cannot delete All/tls-service-profiles/p: still referenced by \
+                     All/general-settings/settings (general.ssl_tls_service_profile)"
+                ),
+                "{problem}"
+            );
+        }
+
+        /// A deleted settings object no longer names anything, so the
+        /// profile it named can be deleted after it.
+        #[test]
+        fn a_deleted_settings_object_lets_the_profile_it_named_be_deleted() {
+            let f = "All";
+            let plan = planned(
+                &live(
+                    &[f],
+                    vec![
+                        (f, "tls-service-profiles", vec![named(1, "p", f)]),
+                        (f, "general-settings", vec![tls_setting(3, "p")]),
+                    ],
+                ),
+                &snap(&[f], Vec::new()),
+            );
+            assert_eq!(
+                op_lines(&plan),
+                [
+                    "delete All/general-settings/settings",
+                    "delete All/tls-service-profiles/p",
+                ]
+            );
+        }
+
+        /// An ordered collection without a move request keeps its entries
+        /// in the order they are created, so the creates follow the
+        /// snapshot's order and not the names.
+        #[test]
+        fn creates_in_an_ordered_collection_that_is_no_rulebase_follow_the_snapshot_order() {
+            let plan = planned(
+                &live(&[MU], Vec::new()),
+                &snap(
+                    &[MU],
+                    vec![(
+                        MU,
+                        "agent-profiles",
+                        vec![
+                            profile("b", "any"),
+                            profile("a", "any"),
+                            profile("c", "any"),
+                        ],
+                    )],
+                ),
+            );
+            assert_eq!(
+                op_lines(&plan),
+                [
+                    "create Mobile Users/agent-profiles/b (folder sent in the query)",
+                    "create Mobile Users/agent-profiles/a (folder sent in the query)",
+                    "create Mobile Users/agent-profiles/c (folder sent in the query)",
+                ]
+            );
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        }
+
+        /// The auto VPN clusters are not listed by folder and are stored
+        /// under `All`. A cluster can name a logical router of any folder,
+        /// so it is a referrer in every folder below the one it is stored
+        /// under.
+        #[test]
+        fn a_cluster_keeps_a_router_of_a_lower_folder_from_being_deleted() {
+            let router = named(1, "lr", "Kid");
+            let cluster = json!({"id": (id(2)), "name": "c",
+                                 "branches": [{"name": "b", "logical_router": "lr"}]});
+            let tenant = || {
+                live(
+                    &["All", "Kid"],
+                    vec![
+                        ("Kid", "logical-routers", vec![router.clone()]),
+                        ("All", "auto-vpn-clusters", vec![cluster.clone()]),
+                    ],
+                )
+            };
+            let problem = refused(
+                &tenant(),
+                &snap(
+                    &["All", "Kid"],
+                    vec![("All", "auto-vpn-clusters", vec![cluster.clone()])],
+                ),
+            );
+            assert!(
+                problem.contains(
+                    "cannot delete Kid/logical-routers/lr: still referenced by \
+                     All/auto-vpn-clusters/c (branches.logical_router)"
+                ),
+                "{problem}"
+            );
+            // Without the cluster nothing names the router.
+            let plan = planned(&tenant(), &snap(&["All", "Kid"], Vec::new()));
+            assert_eq!(
+                op_lines(&plan),
+                [
+                    "delete All/auto-vpn-clusters/c",
+                    "delete Kid/logical-routers/lr",
+                ]
+            );
+            // A router of the same name in a folder that is not below `All`
+            // in the tenant is none the cluster can name.
+            let apart = live(
+                &["All", "Kid"],
+                vec![
+                    ("Kid", "logical-routers", vec![router.clone()]),
+                    ("All", "auto-vpn-clusters", vec![cluster.clone()]),
+                ],
+            );
+            let wanted = snap(
+                &["All", "Kid"],
+                vec![("All", "auto-vpn-clusters", vec![cluster.clone()])],
+            );
+            let plan = planned_in(&apart, &wanted, &Tree::from_pairs(&[]));
+            assert_eq!(op_lines(&plan), ["delete Kid/logical-routers/lr"]);
+        }
+
+        fn connection(n: u32, name: &str, backup: Option<&str>) -> Value {
+            let base = json!({"id": (id(n)), "name": name, "region": "r"});
+            match backup {
+                Some(backup) => with(base, json!({"backup_SC": backup})),
+                None => base,
+            }
+        }
+
+        /// Two service connections can name each other as backup. No order
+        /// of their creates or deletes satisfies both, and that must not
+        /// fail the plan: they are planned with a note.
+        #[test]
+        fn two_service_connections_that_back_each_other_up_are_planned_with_a_note() {
+            let c = "service-connections";
+            let pair = || {
+                vec![(
+                    SC,
+                    c,
+                    vec![connection(1, "a", Some("b")), connection(2, "b", Some("a"))],
+                )]
+            };
+            let creates = planned(&live(&[SC], Vec::new()), &snap(&[SC], pair()));
+            assert_eq!(
+                op_lines(&creates),
+                [
+                    "create Service Connections/service-connections/a (the request names no \
+                     folder)",
+                    "create Service Connections/service-connections/b (the request names no \
+                     folder)",
+                ]
+            );
+            assert_eq!(
+                creates.notes,
+                ["Service Connections/service-connections/a: it and Service \
+                  Connections/service-connections/b name each other (`backup_SC`), so no order \
+                  of the creates satisfies every reference; they stay in the plan in the usual \
+                  order, and the tenant may refuse one"]
+            );
+            let deletes = planned(&live(&[SC], pair()), &snap(&[SC], Vec::new()));
+            assert_eq!(
+                op_lines(&deletes),
+                [
+                    "delete Service Connections/service-connections/b",
+                    "delete Service Connections/service-connections/a",
+                ]
+            );
+            assert_eq!(deletes.notes.len(), 1, "{:?}", deletes.notes);
+            assert!(
+                deletes.notes[0].contains("no order of the deletes satisfies every reference"),
+                "{:?}",
+                deletes.notes
+            );
+        }
+
+        /// Without a loop the backup is still an order dependency and a
+        /// referrer.
+        #[test]
+        fn a_backup_connection_is_created_first_and_kept_while_it_is_named() {
+            let c = "service-connections";
+            let both = vec![(
+                SC,
+                c,
+                vec![connection(1, "a", Some("z")), connection(2, "z", None)],
+            )];
+            let creates = planned(&live(&[SC], Vec::new()), &snap(&[SC], both.clone()));
+            assert_eq!(
+                brief(&creates),
+                [
+                    "create Service Connections/service-connections/z",
+                    "create Service Connections/service-connections/a",
+                ]
+            );
+            assert!(creates.notes.is_empty(), "{:?}", creates.notes);
+            let problem = refused(
+                &live(&[SC], both),
+                &snap(&[SC], vec![(SC, c, vec![connection(1, "a", Some("z"))])]),
+            );
+            assert!(
+                problem.contains(
+                    "cannot delete Service Connections/service-connections/z: still referenced \
+                     by Service Connections/service-connections/a (backup_SC)"
+                ),
+                "{problem}"
+            );
+        }
+
+        /// A loop that holds a reference of another kind still fails the
+        /// plan, also when a backup reference is part of it.
+        #[test]
+        fn a_loop_through_a_group_still_fails_the_plan() {
+            let groups = vec![(
+                "All",
+                "address-groups",
+                vec![group(1, "a", "All", &["b"]), group(2, "b", "All", &["a"])],
+            )];
+            let problem = refused(&live(&["All"], Vec::new()), &snap(&["All"], groups));
+            assert!(problem.contains("is part of a loop"), "{problem}");
+        }
+
+        /// The body a plan prints is the body the request carries: without
+        /// `folder` where the request has it in the query or nowhere. The
+        /// operation line says where the folder goes.
+        #[test]
+        fn the_plan_prints_the_body_as_it_is_sent() {
+            let destination = json!({"id": (id(1)), "name": "d", "folder": MU,
+                                     "fqdn": [{"name": "a.example.com"}]});
+            let plan = planned(
+                &live(
+                    &["All", MU, SC],
+                    vec![
+                        (MU, "agent-profiles", vec![profile("kept", "any")]),
+                        (SC, "bgp-routing", vec![routing(false)]),
+                    ],
+                ),
+                &snap(
+                    &["All", MU, SC],
+                    vec![
+                        (
+                            "All",
+                            "general-settings",
+                            vec![setting(1, "All", "a.example.com")],
+                        ),
+                        (MU, "agent-profiles", vec![profile("kept", "Windows")]),
+                        (MU, "forwarding-profile-destinations", vec![destination]),
+                        (SC, "bgp-routing", vec![routing(true)]),
+                        (SC, "service-connections", vec![connection(4, "sc", None)]),
+                    ],
+                ),
+            );
+            assert_eq!(
+                render(&plan),
+                "import snap (tsg tsg-src) into tenant:lab (tsg tsg-lab)\n\
+                 create All/general-settings/settings\n  \
+                 +folder: All\n  +general:\n  +  domain: a.example.com\n\
+                 create Service Connections/service-connections/sc (the request names no folder)\n  \
+                 +name: sc\n  +region: r\n\
+                 update Service Connections/bgp-routing/settings (the request names no folder)\n  \
+                 @@ -1 +1 @@\n  -accept_route_over_SC: false\n  +accept_route_over_SC: true\n\
+                 update Mobile Users/agent-profiles/kept (folder sent in the query)\n  \
+                 @@ -1,3 +1,3 @@\n   name: kept\n   os:\n  -  - any\n  +  - Windows\n\
+                 create Mobile Users/forwarding-profile-destinations/d (folder sent in the query)\n  \
+                 +fqdn:\n  +  - name: a.example.com\n  +name: d\n\
+                 plan: 3 to create, 2 to update, 0 to move, 0 to delete\n"
+            );
+            for op in &plan.ops {
+                let (Op::Create { at, body } | Op::Update { at, body, .. }) = op else {
+                    panic!("a write");
+                };
+                let c = collection_named(at.collection).1;
+                let sent = client::write_refusal(c, &at.folder, body);
+                assert_eq!(sent, None, "{}", at.collection);
+                assert_eq!(
+                    body.get("folder").is_some(),
+                    c.folder_in == client::FolderIn::Body,
+                    "{}",
+                    at.collection
+                );
+            }
+        }
+
+        /// A request by name cannot name an object whose name is empty or
+        /// only whitespace, so such an object is noted and not planned.
+        #[test]
+        fn an_object_addressed_by_name_without_a_usable_name_is_not_planned() {
+            let c = "tunnel-profiles";
+            for name in ["", "  "] {
+                let delete = planned(
+                    &live(&[MU], vec![(MU, c, vec![profile(name, "any")])]),
+                    &snap(&[MU], Vec::new()),
+                );
+                let create = planned(
+                    &live(&[MU], Vec::new()),
+                    &snap(&[MU], vec![(MU, c, vec![profile(name, "any")])]),
+                );
+                let update = planned(
+                    &live(&[MU], vec![(MU, c, vec![profile(name, "any")])]),
+                    &snap(&[MU], vec![(MU, c, vec![profile(name, "Windows")])]),
+                );
+                for plan in [&delete, &create, &update] {
+                    assert!(plan.ops.is_empty(), "{name:?}: {:?}", plan.ops);
+                    assert_eq!(
+                        plan.notes,
+                        [format!(
+                            "Mobile Users/tunnel-profiles/{name}: its name is empty, and a request \
+                             for tunnel-profiles names its object by name; not planned"
+                        )],
+                        "{name:?}"
+                    );
+                    assert!(!render(plan).contains("the tenant matches the snapshot"));
+                }
+            }
+            // An object that is addressed by id needs no name for a delete.
+            let plan = planned(
+                &live(&[MU], vec![(MU, "tags", vec![tag(1, " ", MU)])]),
+                &snap(&[MU], Vec::new()),
+            );
+            assert_eq!(brief(&plan), ["delete Mobile Users/tags/ "]);
+        }
+
+        /// `--map-folder` does not carry a bound collection to another
+        /// folder. Data that is left out this way gets a note, so the plan
+        /// cannot say that the tenant matches the snapshot.
+        #[test]
+        fn a_bound_collection_of_a_renamed_folder_is_noted_and_not_planned() {
+            let renamed = snap(
+                &[MU],
+                vec![(MU, "agent-profiles", vec![profile("x", "any")])],
+            )
+            .renamed(&[(MU.to_string(), "Lab".to_string())])
+            .unwrap();
+            let plan = planned(&live(&["Lab"], Vec::new()), &renamed);
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+            assert_eq!(
+                plan.notes,
+                ["Lab/agent-profiles: snap holds this folder under another name (--map-folder), \
+                  and this collection exists only in the folder `Mobile Users`, not compared"]
+            );
+            assert!(render(&plan)
+                .ends_with("nothing to do in what was planned; 1 marked `?` not planned\n"));
+
+            // The tenant's own objects of that collection are noted too.
+            let onto = snap(&["Lab"], Vec::new())
+                .renamed(&[("Lab".to_string(), MU.to_string())])
+                .unwrap();
+            let tenant = live(
+                &[MU],
+                vec![(MU, "agent-profiles", vec![profile("x", "any")])],
+            );
+            let plan = planned(&tenant, &onto);
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+            assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+            assert!(plan.notes[0].starts_with("Mobile Users/agent-profiles: snap holds"));
+        }
+
+        /// A fake tenant that lists `folders` and answers the listings of
+        /// shaped collections with `answers`, in request order.
+        fn shaped_tenant(
+            folders: &[(&str, &str)],
+            answers: &[(&'static str, Vec<Value>)],
+        ) -> (ScmClient, FakeTransport) {
+            let (client, t) = client_reading(folders, &[], &Vec::new());
+            for (name, items) in answers {
+                let c = collection_named(name).1;
+                t.respond_shaped_for(c.name, 200, &client::answer_of(c, items));
+            }
+            (client, t)
+        }
+
+        fn shaped_paths(t: &FakeTransport) -> Vec<String> {
+            t.shaped_requests()
+                .iter()
+                .map(|r| {
+                    let path = r.url.split('?').next().unwrap();
+                    path.rsplit('/').next().unwrap().to_string()
+                })
+                .collect()
+        }
+
+        /// A snapshot that holds one bound collection: the other folders of
+        /// the tenant were asked nothing, and the plan must not say that
+        /// the tenant refused them.
+        #[test]
+        fn an_import_of_a_bound_collection_alone_does_not_call_other_folders_refused() {
+            let base = Scratch::new("import-bound-alone");
+            let dir = base.join("snap");
+            let folders = &[("All", ""), (RN, "All"), ("Branch", "All")];
+            let kept = named(1, "kept", RN);
+            let (mut exporter, _) =
+                shaped_tenant(folders, &[("remote-networks", vec![kept.clone()])]);
+            export::export_of(&mut exporter, "tsg-src", &dir, &[], &["remote-networks"]).unwrap();
+
+            let extra = named(2, "extra", RN);
+            let (importer, t) = shaped_tenant(
+                folders,
+                &[
+                    ("remote-networks", vec![kept, extra]),
+                    ("sites", Vec::new()),
+                ],
+            );
+            let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+            result.unwrap();
+            assert_eq!(
+                out,
+                format!(
+                    "import {} (tsg tsg-src) into tenant:lab (tsg tsg-lab)\n\
+                     delete Remote Networks/remote-networks/extra\n\
+                     plan: 0 to create, 0 to update, 0 to move, 1 to delete\n",
+                    dir.display()
+                )
+            );
+            assert_eq!(shaped_paths(&t), ["remote-networks", "sites"]);
+            assert_eq!(
+                t.all_requests().len(),
+                6,
+                "token, folders, two listings, two tenant-level listings"
+            );
+        }
+
+        /// The collections that can name an object the plan may delete are
+        /// read also when they are shaped ones: a remote network keeps its
+        /// tunnel although the snapshot holds tunnels alone.
+        #[test]
+        fn a_snapshot_of_tunnels_alone_reads_the_shaped_collections_that_name_a_tunnel() {
+            let base = Scratch::new("import-tunnels-alone");
+            let dir = base.join("snap");
+            let folders = &[(RN, "")];
+            let listing = |items: Vec<Value>| {
+                let total = items.len();
+                json!({"data": items, "total": total}).to_string()
+            };
+            let (mut exporter, t) = client_reading(folders, &[], &Vec::new());
+            t.respond(200, &listing(Vec::new()));
+            export::export_of(&mut exporter, "tsg-src", &dir, &[], &["ipsec-tunnels"]).unwrap();
+
+            let network = with(named(2, "branch", RN), json!({"ipsec_tunnel": "tunnel"}));
+            let (importer, t) = shaped_tenant(folders, &[("remote-networks", vec![network])]);
+            t.respond(200, &listing(vec![named(1, "tunnel", RN)]));
+            let (result, _, _) = run_with(&dir, &[], false, Some(importer));
+            let problem = result.unwrap_err().to_string();
+            assert!(
+                problem.contains(
+                    "cannot delete Remote Networks/ipsec-tunnels/tunnel: still referenced by \
+                     Remote Networks/remote-networks/branch (ipsec_tunnel)"
+                ),
+                "{problem}"
+            );
+            assert_eq!(shaped_paths(&t), ["remote-networks"]);
+            assert_eq!(
+                t.all_requests().len(),
+                6,
+                "token, folders, two listings, two tenant-level listings"
+            );
+        }
+
+        /// `--map-folder Shared="Prisma Access"` names the folder as the
+        /// tenant lists it. The folder keeps its config name in the end, so
+        /// the collections that are bound to it are compared.
+        #[test]
+        fn a_folder_mapped_to_its_listed_name_keeps_its_bound_collections() {
+            let base = Scratch::new("import-map-listed-bound");
+            let dir = base.join("snap");
+            let folders = &[("Prisma Access", "")];
+            let server = json!({"id": (id(1)), "name": "dns", "domain_name": ["example.com"]});
+            let source: Files = vec![("Shared", "internal-dns-servers", vec![server])];
+            let (mut exporter, _) = client_reading(folders, &["Shared"], &source);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+
+            let (importer, _) = client_reading(folders, &["Shared"], &Vec::new());
+            let (result, out, _) = run_with(&dir, &["Shared=Prisma Access"], false, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains(
+                    "create Shared/internal-dns-servers/dns (the request names no folder)\n"
+                ),
+                "{out}"
+            );
+            assert!(
+                out.ends_with("plan: 1 to create, 0 to update, 0 to move, 0 to delete\n"),
+                "{out}"
+            );
+        }
+
+        const TREE: &[(&str, &str)] = &[("All", ""), (MU, "All"), (SC, "All")];
+
+        fn body_of(request: &crate::http::Request) -> String {
+            String::from_utf8(request.body.clone()).unwrap()
+        }
+
+        /// One apply with a write of each kind: by id, by name, and of the
+        /// whole object, with the folder in the body, in the query, or
+        /// nowhere. The plan is complete on stdout before the first one.
+        #[test]
+        fn an_apply_prints_the_plan_and_then_sends_each_shape_with_its_own_request() {
+            let base = Scratch::new("apply-shapes");
+            let snap_dir = base.join("snap");
+            let destination = json!({"id": (id(30)), "name": "new", "folder": MU, "fqdn": [{"name": "a.example.com"}]});
+            let source: Files = vec![
+                (
+                    "All",
+                    "general-settings",
+                    vec![setting(1, "All", "a.example.com")],
+                ),
+                (MU, "agent-profiles", vec![profile("kept", "Windows")]),
+                (MU, "forwarding-profile-destinations", vec![destination]),
+                (SC, "bgp-routing", vec![routing(true)]),
+            ];
+            let (mut exporter, _) = client(TREE, &source);
+            export::export(&mut exporter, "tsg-src", &snap_dir, &[]).unwrap();
+
+            let target: Files = vec![
+                (MU, "agent-profiles", vec![profile("kept", "any")]),
+                (MU, "tunnel-profiles", vec![profile("gone", "any")]),
+                (SC, "bgp-routing", vec![routing(false)]),
+            ];
+            let (importer, t) = client(TREE, &target);
+            let reads = t.shaped_requests().len();
+            assert_eq!(reads, 0, "nothing is read before the import runs");
+            t.respond_shaped_for(
+                "general-settings",
+                201,
+                &json!({"id": (id(50))}).to_string(),
+            )
+            .respond_shaped_for("bgp-routing", 200, "{}")
+            .respond_shaped_for("agent-profiles", 200, "{}")
+            .respond_shaped_for(
+                "forwarding-profile-destinations",
+                201,
+                &json!({"id": (id(51))}).to_string(),
+            )
+            .respond_shaped_for("tunnel-profiles", 200, "{}");
+
+            let (result, out, _) = apply_with(&snap_dir, Consent::Yes, importer, &t);
+            result.unwrap();
+
+            let text = out.text();
+            let first_send = text.find("sending ").expect("a sending line");
+            let plan = &text[..first_send];
+            for line in [
+                "create All/general-settings/settings\n",
+                "update Service Connections/bgp-routing/settings (the request names no folder)\n",
+                "update Mobile Users/agent-profiles/kept (folder sent in the query)\n",
+                "create Mobile Users/forwarding-profile-destinations/new (folder sent in the \
+                 query)\n",
+                "delete Mobile Users/tunnel-profiles/gone\n",
+                "plan: 2 to create, 2 to update, 0 to move, 1 to delete\n",
+            ] {
+                assert!(plan.contains(line), "{line}: {plan}");
+            }
+            assert_eq!(out.writes_sent_by(first_send), 0, "the plan comes first");
+            assert!(
+                text.ends_with(&format!("applied all 5 operation(s). {PUSH_NOTE}")),
+                "{text}"
+            );
+
+            let requests = t.shaped_requests();
+            let writes: Vec<&crate::http::Request> = requests
+                .iter()
+                .filter(|r| r.method != Method::Get)
+                .collect();
+            let sent: Vec<(Method, &str, String)> = writes
+                .iter()
+                .map(|r| (r.method, path_of(&r.url), body_of(r)))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    (
+                        Method::Post,
+                        "/config/device/v1/general-settings",
+                        json!({"folder": "All", "general": {"domain": "a.example.com"}}).to_string()
+                    ),
+                    (
+                        Method::Put,
+                        "/config/deployment/v1/bgp-routing",
+                        json!({"accept_route_over_SC": true}).to_string()
+                    ),
+                    (
+                        Method::Put,
+                        "/config/mobile-agent/v1/agent-profiles?folder=Mobile%20Users",
+                        json!({"name": "kept", "os": ["Windows"]}).to_string()
+                    ),
+                    (
+                        Method::Post,
+                        "/config/mobile-agent/v1/forwarding-profile-destinations?folder=Mobile%20Users",
+                        json!({"fqdn": [{"name": "a.example.com"}], "name": "new"}).to_string()
+                    ),
+                    (
+                        Method::Delete,
+                        "/config/mobile-agent/v1/tunnel-profiles?name=gone&folder=Mobile%20Users",
+                        String::new()
+                    ),
+                ]
+            );
+            assert!(writes.iter().all(|r| !r.retry_safe));
+            // Every read of a shaped collection came before the first write.
+            let first_write = requests
+                .iter()
+                .position(|r| r.method != Method::Get)
+                .unwrap();
+            assert!(requests[first_write..]
+                .iter()
+                .all(|r| r.method != Method::Get));
+        }
+
+        /// A failed write of a shaped collection stops the run like any
+        /// other, and what follows is not sent.
+        #[test]
+        fn a_refused_replace_stops_the_apply_and_nothing_after_it_is_sent() {
+            let base = Scratch::new("apply-shapes-stop");
+            let snap_dir = base.join("snap");
+            let source: Files = vec![
+                (MU, "tunnel-profiles", vec![profile("new", "any")]),
+                (SC, "bgp-routing", vec![routing(true)]),
+            ];
+            let (mut exporter, _) = client(TREE, &source);
+            export::export(&mut exporter, "tsg-src", &snap_dir, &[]).unwrap();
+            let target: Files = vec![(SC, "bgp-routing", vec![routing(false)])];
+            let (importer, t) = client(TREE, &target);
+            let denied = r#"{"_errors":[{"code":"E007","message":"denied"}]}"#;
+            t.respond_shaped_for("bgp-routing", 403, denied);
+
+            let (result, out, _) = apply_with(&snap_dir, Consent::Yes, importer, &t);
+
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("stopped at operation 1 of 2"), "{e}");
+            let text = out.text();
+            assert!(
+                text.contains("FAILED update Service Connections/bgp-routing/settings"),
+                "{text}"
+            );
+            assert!(
+                text.contains("not sent: create Mobile Users/tunnel-profiles/new"),
+                "{text}"
+            );
+            let writes = t
+                .shaped_requests()
+                .iter()
+                .filter(|r| r.method != Method::Get)
+                .count();
+            assert_eq!(writes, 1);
         }
     }
 }

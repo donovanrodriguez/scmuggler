@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"authentication_profile": "example-authentication-profiles", "certificate_profile": "example-certificate-profiles", "folder": "Shared", "id": "00000000-0000-4000-8000-000000001905", "idle_timer": 15, "redirect_host": "portal.example.com", "timer": 60, "tls_service_profile": "example-tls-service-profiles"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

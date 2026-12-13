@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"choice": {"ip_addresses": [{"name": "192.0.2.0/24"}]}, "folder": "Mobile Users", "id": "00000000-0000-4000-8000-000000001940", "name": "example-forwarding-profile-user-locations"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"connectivity_preference": [{"enabled": true, "name": "tunnel"}, {"enabled": false, "name": "proxy"}], "description": "example proxy", "fallback_option": "fail-open", "folder": "Mobile Users", "id": "00000000-0000-4000-8000-000000001941", "name": "example-forwarding-profile-regional-and-custom-proxies", "type": "ztna-agent"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

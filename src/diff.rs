@@ -101,21 +101,21 @@ pub fn run_in(
     let to_read: Vec<&'static Collection> = match (&named, held) {
         (Some(named), _) => named.clone(),
         (None, Some(held)) => {
-            if EXPORT_PATHS.iter().any(|c| !held.contains(&c.name))
+            if client::default_collections().any(|c| !held.contains(&c.name))
                 && clients.iter().any(Option::is_some)
             {
                 eprintln!(
                     "note: the snapshot holds {} of the {} collections, so no other \
                      collection is read from the tenant",
                     held.len(),
-                    EXPORT_PATHS.len()
+                    client::default_collections().count()
                 );
             }
             client::all_collections()
                 .filter(|c| held.contains(&c.name))
                 .collect()
         }
-        (None, None) => EXPORT_PATHS.iter().collect(),
+        (None, None) => client::default_collections().collect(),
     };
     // Tenant-level config is in no collection, so it is read unless the
     // comparison is limited to fewer collections than the default set. A
@@ -154,6 +154,12 @@ pub struct Snapshot {
     shown: String,
     manifest: Manifest,
     source: Source,
+    /// The folders `renamed` gave another name, each with the name it had
+    /// when the side was read. A collection that is bound to named folders
+    /// is not compared in them: the folder it belongs to is the one the
+    /// export read. A folder that a later rename gives its first name
+    /// again is not in the map.
+    renamed: BTreeMap<String, String>,
 }
 
 enum Source {
@@ -165,12 +171,14 @@ enum Source {
 
 impl Snapshot {
     /// Reads the manifest of a snapshot directory and checks that every
-    /// folder it lists has its directory.
+    /// folder it lists has its directory. A folder that holds no file,
+    /// because none of the exported collections is served for it, needs
+    /// none.
     pub fn open(root: &Path) -> Result<Self> {
         let manifest = snapshot::read_manifest(root)?;
         let shown = printable(&root.display().to_string());
         for folder in &manifest.folders {
-            if !root.join(&folder.dir).is_dir() {
+            if manifest.expects_files_in(folder) && !root.join(&folder.dir).is_dir() {
                 bail!(
                     "{shown}: manifest.yaml lists folder {}, but the snapshot has no directory \
                      {} for it; the snapshot is incomplete, so export it again",
@@ -203,6 +211,7 @@ impl Snapshot {
             shown,
             manifest,
             source: Source::Dir(root.to_path_buf()),
+            renamed: BTreeMap::new(),
         })
     }
 
@@ -232,6 +241,7 @@ impl Snapshot {
     /// A tenant's config as `export::pull` returned it.
     pub fn pulled(shown: &str, pulled: Pulled) -> Self {
         Snapshot {
+            renamed: BTreeMap::new(),
             shown: printable(shown),
             manifest: pulled.manifest,
             source: Source::Memory(
@@ -253,6 +263,30 @@ impl Snapshot {
         &self.manifest
     }
 
+    /// True when this side can hold `c` for `folder`: the collection is
+    /// not bound to other folders, and a bound one is not looked for in a
+    /// folder that was renamed.
+    fn serves(&self, c: &Collection, folder: &str) -> bool {
+        c.serves(folder) && (c.bound_to.is_empty() || !self.renamed.contains_key(folder))
+    }
+
+    /// For a bound collection in a folder that was renamed: whether this
+    /// side holds an object of it there, read under the folder's first
+    /// name. `None` for any other place.
+    fn moved(&self, c: &Collection, entry: &FolderEntry) -> Result<Option<bool>> {
+        let Some(first) = self.renamed.get(&entry.name) else {
+            return Ok(None);
+        };
+        if c.bound_to.is_empty() {
+            return Ok(None);
+        }
+        let readable = c.serves(first)
+            && self.manifest.may_hold(c.name)
+            && !entry.unavailable.iter().any(|u| u == c.name);
+        let holds = readable && self.items(entry, c.name)?.is_some_and(|i| !i.is_empty());
+        Ok(Some(holds))
+    }
+
     /// The items of one collection of `folder` in file order, or `None`
     /// when this side does not list the folder or holds no data for the
     /// collection there.
@@ -260,7 +294,11 @@ impl Snapshot {
         let Some(entry) = self.manifest.folder(folder) else {
             return Ok(None);
         };
-        if entry.unavailable.iter().any(|u| u == collection) || !self.manifest.may_hold(collection)
+        let unserved =
+            client::collection_named(collection).is_some_and(|(_, c)| !self.serves(c, folder));
+        if entry.unavailable.iter().any(|u| u == collection)
+            || !self.manifest.may_hold(collection)
+            || unserved
         {
             return Ok(None);
         }
@@ -351,8 +389,15 @@ impl Snapshot {
             }
             snippets.attached = attached;
         }
+        // Every folder is looked up under the name it has before this call,
+        // so two folders that swap names do not take each other's entry.
+        let mut renamed = BTreeMap::new();
         for entry in &mut manifest.folders {
             let to = target(&entry.name);
+            let first = self.renamed.get(&entry.name).unwrap_or(&entry.name);
+            if *first != to {
+                renamed.insert(to.clone(), first.clone());
+            }
             if to != entry.name {
                 entry.name = to;
                 entry.listed_as = None;
@@ -387,6 +432,7 @@ impl Snapshot {
             shown: self.shown,
             manifest,
             source: Source::Memory(files),
+            renamed,
         })
     }
 
@@ -562,6 +608,12 @@ impl Snapshot {
         let Some(entry) = self.manifest.folder(folder) else {
             return Ok(Have::Items(Loaded::default()));
         };
+        if let Some(holds) = self.moved(c, entry)? {
+            return Ok(Have::Moved(holds));
+        }
+        if !self.serves(c, folder) {
+            return Ok(Have::Unserved);
+        }
         if entry.unavailable.iter().any(|u| u == c.name) {
             return Ok(Have::Not(NoData::Refused));
         }
@@ -610,7 +662,7 @@ impl Snapshot {
                     folder: String::new(),
                     snippet: None,
                 },
-                None => ObjectKey::of(&v, place.listed()),
+                None => ObjectKey::keyed(place.collection, &v, place.listed()),
             };
             // Every rule of a snippet's file names that snippet.
             if place.scope == Scope::Snippet
@@ -698,6 +750,14 @@ enum Absent {
 enum Have {
     Items(Loaded),
     Not(NoData),
+    /// The collection is bound to other folders (`Collection::bound_to`).
+    /// Such a place is not compared and gets no line.
+    Unserved,
+    /// The collection is bound to folders and this folder was renamed, so
+    /// it no longer is the one an export read the collection for. The
+    /// place is not compared. The flag says whether the side holds an
+    /// object of the collection that is left out this way.
+    Moved(bool),
 }
 
 /// Why a side has no data for a collection in a folder it lists. None of
@@ -820,6 +880,31 @@ pub enum Why {
     /// The side holds files of a tenant-level API that this version does
     /// not know, so they are not read.
     TenantApiUnknown(Which),
+    /// The side holds the folder under another name (`--map-folder`), and
+    /// the collection exists only in the folders named here, so it is not
+    /// carried to another folder.
+    FolderRenamed(Which, &'static [&'static str]),
+}
+
+/// The folders a bound collection exists in, as text for a `?` line.
+fn bound_folders(folders: &[&str]) -> String {
+    let names: Vec<String> = folders.iter().map(|f| format!("`{f}`")).collect();
+    let noun = if names.len() == 1 {
+        "folder"
+    } else {
+        "folders"
+    };
+    format!("the {noun} {}", names.join(", "))
+}
+
+/// What a `?` line says about a selected collection that none of the
+/// compared folders has.
+pub fn not_served(collection: &str) -> String {
+    let bound = client::collection_named(collection).map_or(&[][..], |(_, c)| c.bound_to);
+    format!(
+        "none of the compared folders has this collection (it exists only in {}), not compared",
+        bound_folders(bound)
+    )
 }
 
 /// What a `?` line says about a selected collection neither side holds.
@@ -836,6 +921,11 @@ pub enum Item {
     },
     /// A collection that `--collection` names and neither side holds.
     NotHeld {
+        collection: &'static str,
+    },
+    /// A collection that `--collection` names and that is bound to folders
+    /// of which none is compared.
+    NotServed {
         collection: &'static str,
     },
     /// The rules of one snippet, or of every snippet when `snippet` is
@@ -905,6 +995,7 @@ impl Report {
                     i,
                     Item::NotCompared { .. }
                         | Item::NotHeld { .. }
+                        | Item::NotServed { .. }
                         | Item::SnippetNotCompared { .. }
                         | Item::TenantNotCompared { .. }
                 )
@@ -951,7 +1042,7 @@ pub fn compare_scoped(
     in_scope: &[&'static Collection],
     whole: bool,
 ) -> Result<Report> {
-    let with_rules = in_scope.iter().any(|c| c.ordered);
+    let with_rules = in_scope.iter().any(|c| c.rulebase().is_some());
     let (man_a, man_b) = (&a.manifest, &b.manifest);
     let folders = folders_to_diff(man_a, man_b, only)?;
     let mut items = Vec::new();
@@ -960,6 +1051,8 @@ pub fn compare_scoped(
         for c in in_scope {
             if !man_a.may_hold(c.name) && !man_b.may_hold(c.name) {
                 items.push(Item::NotHeld { collection: c.name });
+            } else if !c.bound_to.is_empty() && !folders.iter().any(|f| c.serves(f)) {
+                items.push(Item::NotServed { collection: c.name });
             }
         }
     }
@@ -1011,8 +1104,32 @@ pub fn compare_scoped(
             };
             let have_a = a.have(folder, c, flag_markers, &mut warnings)?;
             let have_b = b.have(folder, c, flag_markers, &mut warnings)?;
+            // A bound collection of a renamed folder is not compared. Data
+            // that either side holds of it must not vanish without a line.
+            let moved = match (&have_a, &have_b) {
+                (Have::Moved(holds), other) => Some((Which::A, *holds, other)),
+                (other, Have::Moved(holds)) => Some((Which::B, *holds, other)),
+                _ => None,
+            };
+            if let Some((side, holds, other)) = moved {
+                let other_holds = match other {
+                    Have::Items(loaded) => !loaded.objects.is_empty(),
+                    Have::Moved(holds) => *holds,
+                    _ => false,
+                };
+                if (holds || other_holds) && one_sided.is_none() {
+                    items.push(Item::NotCompared {
+                        folder: folder.to_string(),
+                        collection: Some(c.name),
+                        why: Why::FolderRenamed(side, c.bound_to),
+                    });
+                }
+                continue;
+            }
             let (mut la, mut lb) = match (have_a, have_b) {
                 (Have::Items(la), Have::Items(lb)) => (la, lb),
+                (Have::Moved(_), _) | (_, Have::Moved(_)) => continue,
+                (Have::Unserved, _) | (_, Have::Unserved) => continue,
                 (Have::Not(_), Have::Not(_)) => continue,
                 (Have::Not(no), Have::Items(_)) => {
                     lacking(&mut items, no, Which::A);
@@ -1657,6 +1774,12 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
             "{} holds it, and this version of scmuggler does not know that API, not compared",
             shown(s)
         ),
+        Why::FolderRenamed(s, bound) => format!(
+            "{} holds this folder under another name (--map-folder), and this collection \
+             exists only in {}, not compared",
+            shown(s),
+            bound_folders(bound)
+        ),
     }
 }
 
@@ -1740,6 +1863,9 @@ pub fn render(report: &Report) -> String {
             }
             Item::NotHeld { collection } => {
                 out.push_str(&format!("? {collection}: {NOT_HELD}\n"));
+            }
+            Item::NotServed { collection } => {
+                out.push_str(&format!("? {collection}: {}\n", not_served(collection)));
             }
             Item::SnippetNotCompared {
                 snippet,
@@ -1891,6 +2017,20 @@ mod tests {
                     }
                     let total = data.len();
                     t.respond(200, &json!({"data": data, "total": total}).to_string());
+                }
+                // The shaped collections have a queue of their own.
+                for c in client::SHAPED_PATHS.iter().filter(|c| c.serves(folder)) {
+                    if self.refused.contains(&(*folder, c.name)) {
+                        t.respond_shaped_for(c.name, 400, REFUSAL);
+                        continue;
+                    }
+                    let data = self
+                        .items
+                        .iter()
+                        .find(|(f, n, _)| f == folder && *n == c.name)
+                        .map(|(_, _, items)| items.clone())
+                        .unwrap_or_default();
+                    t.respond_shaped_for(c.name, 200, &client::answer_of(c, &data));
                 }
             }
             let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
@@ -2227,7 +2367,9 @@ mod tests {
         let tenant = Tenant {
             folders: vec![("Shared", ""), ("Links", "Shared")],
             items: Vec::new(),
-            refused: EXPORT_PATHS.iter().map(|c| ("Links", c.name)).collect(),
+            refused: client::default_collections()
+                .map(|c| ("Links", c.name))
+                .collect(),
         };
         let (result, out) = run_with(
             "tenant:lab",
@@ -2740,7 +2882,9 @@ mod tests {
         let refused = Tenant {
             folders: vec![("Shared", "")],
             items: Vec::new(),
-            refused: EXPORT_PATHS.iter().map(|c| ("Shared", c.name)).collect(),
+            refused: client::default_collections()
+                .map(|c| ("Shared", c.name))
+                .collect(),
         };
         let (result, out) = run_with(
             "tenant:lab",
@@ -4209,6 +4353,517 @@ mod tests {
                     c.name
                 );
             }
+        }
+    }
+
+    /// Roadmap item 19: settings objects, objects identified by another
+    /// field, ordered collections that are no rulebase, and collections
+    /// bound to one folder.
+    mod other_shapes {
+        use super::*;
+
+        /// A side in memory that holds `collections` for `folders`, with
+        /// the given items and empty lists elsewhere.
+        fn side(
+            shown: &str,
+            folders: &[&str],
+            collections: Vec<&'static Collection>,
+            items: Vec<(&str, &'static str, Vec<Value>)>,
+        ) -> Snapshot {
+            let mut files = Vec::new();
+            for folder in folders {
+                for c in collections.iter().filter(|c| c.serves(folder)) {
+                    let held = items
+                        .iter()
+                        .find(|(f, n, _)| f == folder && *n == c.name)
+                        .map(|(_, _, held)| held.clone())
+                        .unwrap_or_default();
+                    files.push((folder.to_string(), c.name, snapshot::canonicalize(held, c)));
+                }
+            }
+            let names = |ordered_only: bool| {
+                collections
+                    .iter()
+                    .filter(|c| c.ordered || !ordered_only)
+                    .map(|c| c.name.to_string())
+                    .collect()
+            };
+            let manifest = Manifest {
+                tsg_id: "1".to_string(),
+                exported_at: "2026-12-07T00:00:00Z".to_string(),
+                tool_version: "0".to_string(),
+                folders: folders
+                    .iter()
+                    .map(|f| FolderEntry {
+                        name: f.to_string(),
+                        dir: f.to_string(),
+                        listed_as: None,
+                        unavailable: Vec::new(),
+                    })
+                    .collect(),
+                skipped_folders: Vec::new(),
+                filter: Vec::new(),
+                ordered_collections: names(true),
+                collections: names(false),
+                before_discovery: false,
+                snippets: None,
+                tenant: None,
+            };
+            Snapshot::pulled(
+                shown,
+                Pulled {
+                    manifest,
+                    files,
+                    ids: snapshot::IdMap::default(),
+                    tree: crate::folders::Tree::default(),
+                    warnings: Vec::new(),
+                    tenant_warnings: Vec::new(),
+                },
+            )
+        }
+
+        fn default_set() -> Vec<&'static Collection> {
+            client::default_collections().collect()
+        }
+
+        /// The lines of a rendered report that name a difference or
+        /// something that was not compared.
+        fn heads(report: &Report) -> Vec<String> {
+            render(report)
+                .lines()
+                .filter(|l| {
+                    ["A ", "M ", "D ", "O ", "? "]
+                        .iter()
+                        .any(|p| l.starts_with(p))
+                })
+                .map(str::to_string)
+                .collect()
+        }
+
+        const FOLDERS: &[&str] = &["All", "Service Connections", "Mobile Users"];
+
+        fn profiles(names: &[&str]) -> Vec<Value> {
+            names
+                .iter()
+                .map(|n| json!({"name": (*n), "folder": "Mobile Users", "os": ["any"]}))
+                .collect()
+        }
+
+        /// A settings object and a signature have no name. Each is paired
+        /// by what the registry says identifies it, so a change is one `M`
+        /// line and never a delete and an add.
+        #[test]
+        fn a_changed_settings_object_or_signature_is_modified() {
+            let items = |domain: &str, accept: bool, severity: &str, order: &[&str]| {
+                vec![
+                    (
+                        "All",
+                        "general-settings",
+                        vec![json!({"id": "1", "folder": "All", "general": {"domain": domain}})],
+                    ),
+                    (
+                        "All",
+                        "anti-spyware-signatures",
+                        vec![json!({"id": "2", "folder": "All", "threat_id": "15001",
+                                    "threatname": "example", "severity": severity})],
+                    ),
+                    (
+                        "Service Connections",
+                        "bgp-routing",
+                        vec![
+                            json!({"folder": "Service Connections", "accept_route_over_SC": accept}),
+                        ],
+                    ),
+                    ("Mobile Users", "agent-profiles", profiles(order)),
+                ]
+            };
+            let a = side(
+                "a",
+                FOLDERS,
+                default_set(),
+                items("a.example.com", false, "high", &["x", "y"]),
+            );
+            let b = side(
+                "b",
+                FOLDERS,
+                default_set(),
+                items("b.example.com", true, "low", &["y", "x"]),
+            );
+
+            let report = compare(&a, &b, &[]).unwrap();
+
+            assert_eq!(
+                heads(&report),
+                [
+                    "M All/anti-spyware-signatures/15001",
+                    "M All/general-settings/settings",
+                    "M Service Connections/bgp-routing/settings",
+                    "O Mobile Users/agent-profiles: order changed",
+                ]
+            );
+            let text = render(&report);
+            assert!(
+                text.contains("  -  domain: a.example.com\n  +  domain: b.example.com\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("  -accept_route_over_SC: false\n  +accept_route_over_SC: true\n"),
+                "{text}"
+            );
+            assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+            let same = compare(&a, &a, &[]).unwrap();
+            assert!(same.items.is_empty());
+        }
+
+        /// A settings object each folder defines is told apart by its
+        /// folder, also in the listing of a folder that inherits one.
+        #[test]
+        fn an_inherited_and_a_local_settings_object_are_two_objects() {
+            let inherited =
+                json!({"folder": "All", "snippet": "default", "update_schedule": {"x": 1}});
+            let local = json!({"id": "1", "folder": "Mobile Users", "update_schedule": {"x": 2}});
+            let a = side(
+                "a",
+                FOLDERS,
+                default_set(),
+                vec![("Mobile Users", "update-schedule", vec![inherited.clone()])],
+            );
+            let b = side(
+                "b",
+                FOLDERS,
+                default_set(),
+                vec![("Mobile Users", "update-schedule", vec![inherited, local])],
+            );
+            let report = compare(&a, &b, &[]).unwrap();
+            assert_eq!(heads(&report), ["A Mobile Users/update-schedule/settings"]);
+        }
+
+        /// A snapshot from before item 19 does not hold the shaped
+        /// collections. Nothing of them is an add or a delete: each gets
+        /// one `?` line where the other side has it.
+        #[test]
+        fn a_snapshot_without_the_shaped_collections_gets_question_marks_only() {
+            let standard: Vec<&'static Collection> = EXPORT_PATHS.iter().collect();
+            let old = side("old", &["Remote Networks"], standard, Vec::new());
+            let network = json!({"id": "1", "name": "branch", "folder": "Remote Networks"});
+            let new = side(
+                "new",
+                &["Remote Networks"],
+                default_set(),
+                vec![("Remote Networks", "remote-networks", vec![network])],
+            );
+            for (a, b) in [(&old, &new), (&new, &old)] {
+                let report = compare(a, b, &[]).unwrap();
+                let lines = heads(&report);
+                let shaped = client::SHAPED_PATHS
+                    .iter()
+                    .filter(|c| c.serves("Remote Networks"))
+                    .count();
+                assert_eq!(lines.len(), shaped);
+                assert!(lines.iter().all(|l| l.starts_with("? ")), "{lines:?}");
+                assert!(
+                    lines.contains(
+                        &"? Remote Networks/remote-networks: not exported to old (its manifest does \
+                          not list this collection), not compared"
+                            .to_string()
+                    ),
+                    "{lines:?}"
+                );
+                let text = render(&report);
+                assert!(
+                    text.ends_with(&format!(
+                        "no differences in what was compared; {shaped} marked `?` not compared\n"
+                    )),
+                    "{text}"
+                );
+            }
+        }
+
+        /// A collection that is bound to other folders has no file in this
+        /// one on either side, which is no difference and no gap. A lost
+        /// file of any other collection still fails the diff.
+        #[test]
+        fn a_bound_collection_is_not_looked_for_in_another_folder() {
+            let a = side("a", &["Branch"], default_set(), Vec::new());
+            let b = side("b", &["Branch"], default_set(), Vec::new());
+            assert!(compare(&a, &b, &[]).unwrap().items.is_empty());
+            assert!(a.listing("Branch", "remote-networks").unwrap().is_none());
+            assert!(a.listing("Branch", "general-settings").unwrap().is_some());
+
+            let mut broken = side("broken", &["Branch"], default_set(), Vec::new());
+            let Source::Memory(files) = &mut broken.source else {
+                panic!("a side in memory");
+            };
+            files.remove(&("Branch".to_string(), "general-settings".to_string()));
+            let err = compare(&a, &broken, &[]).unwrap_err().to_string();
+            assert!(
+                err.contains(
+                    "lists the collection general-settings, but folder Branch has no file"
+                ),
+                "{err}"
+            );
+        }
+
+        fn pair(from: &str, to: &str) -> (String, String) {
+            (from.to_string(), to.to_string())
+        }
+
+        /// A folder that was renamed is not the folder a bound collection
+        /// was read for, in either direction, so the collection is not
+        /// compared there. When a side holds data of it, that is said with
+        /// a `?` line, so the data cannot drop out of a comparison unseen.
+        #[test]
+        fn a_bound_collection_in_a_renamed_folder_is_marked_when_a_side_holds_data() {
+            let tenant = side(
+                "tenant",
+                &["Mobile Users"],
+                default_set(),
+                vec![("Mobile Users", "agent-profiles", profiles(&["x"]))],
+            );
+            let renamed = side("snap", &["Lab"], default_set(), Vec::new())
+                .renamed(&[pair("Lab", "Mobile Users")])
+                .unwrap();
+            let report = compare(&tenant, &renamed, &[]).unwrap();
+            assert_eq!(
+                heads(&report),
+                [
+                    "? Mobile Users/agent-profiles: snap holds this folder under another name \
+                  (--map-folder), and this collection exists only in the folder `Mobile Users`, \
+                  not compared"
+                ]
+            );
+            assert!(!report.clean());
+            // The other order of the sides names the same side.
+            let report = compare(&renamed, &tenant, &[]).unwrap();
+            assert_eq!(report.items.len(), 1);
+            assert!(matches!(
+                report.items[0],
+                Item::NotCompared {
+                    why: Why::FolderRenamed(Which::A, _),
+                    ..
+                }
+            ));
+            // Neither side holds anything of a bound collection: no line.
+            let empty = side("tenant", &["Mobile Users"], default_set(), Vec::new());
+            assert!(compare(&empty, &renamed, &[]).unwrap().items.is_empty());
+
+            let away = side(
+                "snap",
+                &["Mobile Users"],
+                default_set(),
+                vec![("Mobile Users", "agent-profiles", profiles(&["x"]))],
+            )
+            .renamed(&[pair("Mobile Users", "Lab")])
+            .unwrap();
+            let lab = side("tenant", &["Lab"], default_set(), Vec::new());
+            let report = compare(&lab, &away, &[]).unwrap();
+            assert_eq!(
+                heads(&report),
+                [
+                    "? Lab/agent-profiles: snap holds this folder under another name \
+                  (--map-folder), and this collection exists only in the folder `Mobile Users`, \
+                  not compared"
+                ]
+            );
+            // The file is still there, and the listing does not give it.
+            assert!(away.listing("Lab", "agent-profiles").unwrap().is_none());
+            assert!(away.listing("Lab", "tags").unwrap().is_some());
+        }
+
+        /// A folder that a second rename gives its own name again was not
+        /// renamed, so its bound collections are compared (`--map-folder
+        /// Shared="Prisma Access"` ends this way).
+        #[test]
+        fn a_folder_renamed_back_to_its_own_name_keeps_its_bound_collections() {
+            let server = json!({"id": "1", "name": "dns", "domain_name": ["example.com"]});
+            let snap = side(
+                "snap",
+                &["Shared"],
+                default_set(),
+                vec![("Shared", "internal-dns-servers", vec![server])],
+            )
+            .renamed(&[pair("Shared", "Prisma Access")])
+            .unwrap();
+            assert!(snap
+                .listing("Prisma Access", "internal-dns-servers")
+                .unwrap()
+                .is_none());
+            let back = snap.renamed(&[pair("Prisma Access", "Shared")]).unwrap();
+            assert_eq!(
+                back.listing("Shared", "internal-dns-servers")
+                    .unwrap()
+                    .map(|l| l.len()),
+                Some(1)
+            );
+            let tenant = side("tenant", &["Shared"], default_set(), Vec::new());
+            let report = compare(&tenant, &back, &[]).unwrap();
+            assert_eq!(heads(&report), ["A Shared/internal-dns-servers/dns"]);
+
+            // Two folders that swap names are both renamed.
+            let swapped = side(
+                "snap",
+                &["Mobile Users", "Remote Networks"],
+                default_set(),
+                vec![("Mobile Users", "agent-profiles", profiles(&["x"]))],
+            )
+            .renamed(&[
+                pair("Mobile Users", "Remote Networks"),
+                pair("Remote Networks", "Mobile Users"),
+            ])
+            .unwrap();
+            let tenant = side(
+                "tenant",
+                &["Mobile Users", "Remote Networks"],
+                default_set(),
+                Vec::new(),
+            );
+            let lines = heads(&compare(&tenant, &swapped, &[]).unwrap());
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with("? Remote Networks/agent-profiles: snap holds this folder"),
+                "{lines:?}"
+            );
+
+            // A rename through a third name is still a rename.
+            let moved = side("snap", &["Shared"], default_set(), Vec::new())
+                .renamed(&[pair("Shared", "X")])
+                .unwrap()
+                .renamed(&[pair("X", "Y")])
+                .unwrap();
+            assert!(moved
+                .listing("Y", "internal-dns-servers")
+                .unwrap()
+                .is_none());
+        }
+
+        /// A file in a place its collection is not served for is never
+        /// read, whoever put it there.
+        #[test]
+        fn a_stray_file_of_a_bound_collection_is_not_listed() {
+            let mut stray = side("stray", &["Branch"], default_set(), Vec::new());
+            let Source::Memory(files) = &mut stray.source else {
+                panic!("a side in memory");
+            };
+            files.insert(
+                ("Branch".to_string(), "remote-networks".to_string()),
+                vec![json!({"name": "stray", "folder": "Branch"})],
+            );
+            assert!(stray
+                .listing("Branch", "remote-networks")
+                .unwrap()
+                .is_none());
+            let clean = side("clean", &["Branch"], default_set(), Vec::new());
+            assert!(compare(&clean, &stray, &[]).unwrap().items.is_empty());
+        }
+
+        /// A comparison limited to a collection that none of the compared
+        /// folders has compares nothing, and says so.
+        #[test]
+        fn a_selected_collection_that_no_compared_folder_has_gets_a_question_mark() {
+            let folders = &["Branch", "Service Connections"];
+            let a = side("a", folders, default_set(), Vec::new());
+            let b = side("b", folders, default_set(), Vec::new());
+            let (_, routing) = client::collection_named("bgp-routing").unwrap();
+            let (_, tags) = client::collection_named("tags").unwrap();
+            let branch = ["Branch".to_string()];
+
+            let report = compare_in(&a, &b, &branch, Some(&[routing])).unwrap();
+            assert_eq!(
+                report.items,
+                [Item::NotServed {
+                    collection: "bgp-routing"
+                }]
+            );
+            assert!(!report.clean());
+            assert_eq!(report.not_compared(), 1);
+            assert_eq!(
+                heads(&report),
+                [
+                    "? bgp-routing: none of the compared folders has this collection (it exists \
+                  only in the folder `Service Connections`), not compared"
+                ]
+            );
+            assert!(render(&report)
+                .ends_with("no differences in what was compared; 1 marked `?` not compared\n"));
+
+            // The folder that has it is compared, so there is no line.
+            assert!(compare_in(&a, &b, &[], Some(&[routing])).unwrap().clean());
+            // A collection every folder has is never marked this way, and a
+            // comparison of everything gets no line per bound collection.
+            assert!(compare_in(&a, &b, &branch, Some(&[tags])).unwrap().clean());
+            assert!(compare_in(&a, &b, &branch, None).unwrap().clean());
+            // A collection neither side holds has its own line and no second.
+            let none = side("none", folders, vec![tags], Vec::new());
+            let report = compare_in(&none, &none, &branch, Some(&[routing])).unwrap();
+            assert_eq!(
+                report.items,
+                [Item::NotHeld {
+                    collection: "bgp-routing"
+                }]
+            );
+        }
+
+        /// Only a rulebase has snippet rules. A comparison of an ordered
+        /// collection that is none does not look at snippets.
+        #[test]
+        fn an_ordered_collection_that_is_no_rulebase_compares_no_snippet() {
+            let folders = &["Mobile Users"];
+            let a = side("a", folders, default_set(), Vec::new());
+            let mut b = side("b", folders, default_set(), Vec::new());
+            b.manifest.snippets = Some(snapshot::Snippets {
+                skipped: vec!["s".to_string()],
+                ..snapshot::Snippets::default()
+            });
+            let (_, profiles) = client::collection_named("agent-profiles").unwrap();
+            let (_, rules) = client::collection_named("security-rules").unwrap();
+            let report = compare_in(&a, &b, &[], Some(&[profiles])).unwrap();
+            assert!(report.items.is_empty(), "{:?}", report.items);
+            let report = compare_in(&a, &b, &[], Some(&[rules])).unwrap();
+            assert_eq!(
+                heads(&report),
+                [
+                    "? snippet rules: not exported to a (written before snippet rules were \
+                  exported), not compared"
+                ]
+            );
+        }
+
+        /// The items of an object collection and of a bare one come from a
+        /// tenant side as from a snapshot.
+        #[test]
+        fn a_tenant_side_reads_bare_and_object_answers() {
+            let tenant = |accept: bool| Tenant {
+                folders: vec![("Service Connections", "")],
+                items: vec![
+                    (
+                        "Service Connections",
+                        "bgp-routing",
+                        vec![
+                            json!({"folder": "Service Connections", "accept_route_over_SC": accept}),
+                        ],
+                    ),
+                    (
+                        "Service Connections",
+                        "tcp-settings",
+                        vec![
+                            json!({"id": "1", "folder": "Service Connections", "tcp": {"urgent_data": "clear"}}),
+                        ],
+                    ),
+                ],
+                refused: Vec::new(),
+            };
+            let (result, out) = run_with(
+                "tenant:lab",
+                "tenant:prod",
+                &[],
+                vec![
+                    ("lab", tenant(false).client(&["Service Connections"]).0),
+                    ("prod", tenant(true).client(&["Service Connections"]).0),
+                ],
+            );
+            assert!(!result.unwrap());
+            assert_eq!(lines(&out)[2], "M Service Connections/bgp-routing/settings");
+            assert!(!out.contains("tcp-settings"), "{out}");
         }
     }
 }

@@ -32,11 +32,11 @@ scmuggler import --tenant lab --from ./snapshots/prod --apply  # print the plan,
 
 ## Status
 
-scmuggler is at version 0.1.0 and in early development. It handles 108 kinds
+scmuggler is at version 0.1.0 and in early development. It handles 156 kinds
 of folder config (see "Collections" below), among them every rulebase of the
-config API; settings without a name, and snippets, folders, and variables as
-config are not handled yet. The table says how far each command has been
-tested.
+config API, the device settings, the Prisma Access deployment, and the mobile
+agent config; snippets, folders, variables, labels, and devices as config are
+not handled yet. The table says how far each command has been tested.
 
 | Command | Tested against a real tenant | Notes |
 |---|---|---|
@@ -76,7 +76,21 @@ against the snapshot taken before showed no difference at the end. SD-WAN and
 network packet broker rules could not be created on the lab tenant, because
 the profiles they need could not be created there, so they were only read.
 
+A fourth round on 2026-12-07 covered the settings, deployment, and mobile
+agent collections, and there the lab tenant was only read, with one
+exception: a custom spyware signature was created, updated, and deleted in
+the test folder, and a custom vulnerability signature was created and
+deleted. Every other write to these collections follows the API spec
+and was tested against a fake API only (see "Settings and other shapes"
+under "Collections").
+
 These parts of `import --apply` were not tried against a real tenant:
+
+- every write to a device setting, to the Prisma Access deployment (remote
+  networks, service connections and their groups, sites, traffic steering
+  rules, internal DNS servers, BGP routing), to the mobile agent config, to
+  the route lists, authentication portals, auto VPN, and the device context
+  collections
 
 - the HTTP 409 answers for folder config (an existing name, a delete of a
   referenced object)
@@ -216,16 +230,28 @@ before children. With `--folder` (repeatable), only the named folders are
 exported. The name must match exactly, including letter case, and child
 folders are not included.
 
-Without `--collection`, 107 collections are exported per folder; the section
-"Collections" lists them. With `--collection` (repeatable), only the named
-ones are read. The name is the file name without `.yaml`, and the word
-`default` stands for all 107. One collection, `applications`, is read only
-when it is named, because every folder lists the whole predefined application
-catalog and answers slowly (three and a half minutes for one folder on the
-lab tenant); the second example above reads everything. An export with `--collection` that lacks one of the 107
+Without `--collection`, 154 collections are exported; the section
+"Collections" lists them. 130 of them are read for every folder, and 24 exist
+in one folder only and are read there. With `--collection` (repeatable), only
+the named ones are read. The name is the file name without `.yaml`, and the
+word `default` stands for all 154. Two collections, `applications` and
+`vulnerability-protection-signatures`, are read only when they are named,
+because every folder lists a whole predefined catalog and answers slowly (two
+to four minutes for one folder on the lab tenant); the second example above
+adds the applications. An export with `--collection` that lacks one of the
+110 collections of the standard kind (every row of the first table under
+"Collections")
 leaves out the tenant-level AI Security config, and it reads the rules of the
 snippets only for the rulebases among the names (`nat-rules` or
 `nat-rules-post` for the NAT rules of the snippets, and so on).
+
+A collection that exists in one folder only is asked for that folder alone.
+An export of such a collection by itself (`--collection remote-networks`)
+therefore asks the other folders nothing. They are listed in the manifest
+like every exported folder, they get no directory and no warning, and they
+are not counted as skipped. When none of the exported folders has any of the
+named collections, the export fails and says in which folder each collection
+exists.
 
 `--jobs N` sets how many list requests are sent at the same time while a
 folder is read, from 1 to 8. The default is 4. The requests of one folder are
@@ -369,8 +395,10 @@ D Shared/addresses/db-01
 With `--collection` (repeatable) only the named collections are compared, and
 a tenant side reads no other. The tenant-level AI Security config is then
 left out, unless the names cover the whole default set (`--collection
-default`). A named collection that neither side holds gets a `?` line, so a
-comparison of nothing does not read as `no differences`. Without
+default`). A named collection that neither side holds gets a `?` line, and so
+does a named collection that exists in one folder only when that folder is
+not among the compared ones (`--collection bgp-routing --folder Branch`), so
+a comparison of nothing does not read as `no differences`. Without
 `--collection`, a tenant side reads the collections that the snapshot on the
 other side holds and the tenant-level config, so a snapshot from an older
 version is compared for what it has. `--jobs` works as for `export`.
@@ -412,6 +440,8 @@ objects are not shown as added or deleted:
 - the rules of one snippet, when one side holds them and the other side's
   export skipped that snippet or did not read it, because it is attached to
   no folder that export covers
+- a collection that exists in one folder only, when `import --map-folder`
+  gave that folder another name and either side holds an object of it
 
 When only `?` lines were printed, the last line says that there are no
 differences in what was compared and gives the count of `?` lines. A folder
@@ -510,7 +540,26 @@ get such a line,
 and the last line then counts them.
 
 `--map-folder FROM=TO` (repeatable) imports a folder of the snapshot into a
-tenant folder with another name. Without it, folders are matched by name.
+tenant folder with another name. Without it, folders are matched by name. A
+collection that exists in one folder only (`agent-profiles` in `Mobile
+Users`, for example) is not carried to a folder with another name. When the
+snapshot or the tenant holds an object of it in a renamed folder, the plan
+prints a `?` line for that collection and plans nothing for it. Mapping
+`Shared` to `Prisma Access`, the name the folder listing shows for it, is no
+rename, and the collections of `Shared` are planned as usual.
+
+The body under a `create` or `update` line is the body of the request. Most
+collections carry the folder in that body. For the ones that send it as a
+query parameter or not at all, the body has no `folder` line and the
+operation line ends with `(folder sent in the query)` or `(the request names
+no folder)`.
+
+Two service connections can name each other as backup. No order of their
+creates or deletes satisfies both references, so the plan keeps them in the
+usual order and prints a `?` line that names the pair. The tenant may refuse
+the first request, and then the backup has to be set by hand. A loop of any
+other kind, such as two address groups that contain each other, fails the
+plan.
 
 `--collection NAME` (repeatable) plans operations only for the named
 collections. The tenant is still read for every collection the snapshot
@@ -612,8 +661,8 @@ tsg_id: "1234567890"
 | Key | Meaning |
 |---|---|
 | `tsg_id`, `exported_at`, `tool_version` | The tenant, the time of the export in UTC, and the scmuggler version |
-| `collections` | Every collection the export asked for. A listed collection must have a file in each folder, unless it is `unavailable` there |
-| `folders` | One entry per exported folder, parents first |
+| `collections` | Every collection the export asked for. A listed collection must have a file in each folder that has it, unless it is `unavailable` there |
+| `folders` | One entry per exported folder, parents first. A folder that has none of the exported collections is listed too and has no directory |
 | `folders[].name` | The folder's name in the tenant's config API |
 | `folders[].dir` | Its directory in the snapshot |
 | `folders[].listed_as` | The name in the tenant's folder listing, when it differs from `name` |
@@ -704,16 +753,75 @@ decimal point and a signed exponent (`1.5e+5`). A mapping key longer than
 
 Each collection is one file per folder, named after the collection. They are
 exported and imported in this order, so that an object comes after the
-objects it can refer to.
+objects it can refer to. The first table holds the collections of the
+standard kind, which are named objects that every folder can hold.
 
 | Area | Collections |
 |---|---|
-| Objects | `addresses`, `address-groups`, `services`, `service-groups`, `tags`, `regions`, `schedules`, `application-filters`, `application-groups`, `external-dynamic-lists`, `url-categories`, `hip-objects`, `hip-profiles`, `dynamic-user-groups`, `syslog-server-profiles`, `http-server-profiles`, `log-forwarding-profiles`, and on request `applications` |
+| Objects | `addresses`, `address-groups`, `services`, `service-groups`, `tags`, `regions`, `schedules`, `application-filters`, `application-groups`, `external-dynamic-lists`, `url-categories`, `hip-objects`, `hip-profiles`, `dynamic-user-groups`, `syslog-server-profiles`, `http-server-profiles`, `log-forwarding-profiles`, `advanced-device-objects`, `application-tags`, and on request `applications` |
 | Certificates and identity | `certificates` (never written), `certificate-profiles`, `ocsp-responders`, `scep-profiles`, `tls-service-profiles`, `kerberos-server-profiles`, `ldap-server-profiles`, `radius-server-profiles`, `saml-server-profiles`, `tacacs-server-profiles`, `mfa-servers`, `local-users`, `local-user-groups`, `authentication-profiles`, `authentication-sequences` |
 | Log settings | `config-match-list`, `globalprotect-match-list`, `hipmatch-match-list`, `iptag-match-list`, `system-match-list`, `userid-match-list` |
 | Network | `interface-management-profiles`, `zone-protection-profiles`, `lldp-profiles`, `link-tags`, `ethernet-interfaces`, `aggregate-interfaces`, `layer2-subinterfaces`, `layer3-subinterfaces`, `vlan-interfaces`, `loopback-interfaces`, `tunnel-interfaces`, `dhcp-interfaces`, `zones`, `ike-crypto-profiles`, `ipsec-crypto-profiles`, `ike-gateways`, `ipsec-tunnels`, `gre-tunnels`, `dns-proxies`, `qos-profiles`, `network_packet_broker_profiles`, `bgp-auth-profiles`, `bgp-address-family-profiles`, `route-community-lists`, `route-path-access-lists`, `bgp-route-maps`, `bgp-route-map-redistributions`, `bgp-filtering-profiles`, `bgp-redistribution-profiles`, `ospf-auth-profiles`, `logical-routers`, `virtual-routers`, `sdwan-path-quality-profiles`, `sdwan-saas-quality-profiles`, `sdwan-error-correction-profiles`, `sdwan-traffic-distribution-profiles` |
-| Security | `anti-spyware-profiles`, `vulnerability-protection-profiles`, `wildfire-anti-virus-profiles`, `dns-security-profiles`, `file-blocking-profiles`, `url-access-profiles`, `data-objects`, `data-filtering-profiles`, `decryption-profiles`, `dos-protection-profiles`, `http-header-profiles`, `decryption-exclusions`, `profile-groups` |
+| Security | `anti-spyware-profiles`, `vulnerability-protection-profiles`, `wildfire-anti-virus-profiles`, `dns-security-profiles`, `file-blocking-profiles`, `url-access-profiles`, `data-objects`, `data-filtering-profiles`, `decryption-profiles`, `dos-protection-profiles`, `http-header-profiles`, `decryption-exclusions`, `profile-groups`, `saas-tenant-restrictions` (never written) |
 | Rulebases | `security-rules` (the pre rulebase) and `security-rules-post`, `decryption-rules` and `decryption-rules-post`, `authentication-rules` and `authentication-rules-post`, `app-override-rules` and `app-override-rules-post`, `qos-policy-rules` and `qos-policy-rules-post`, `nat-rules` and `nat-rules-post`, `pbf-rules` and `pbf-rules-post`, `dos-protection-rules` and `dos-protection-rules-post`, `sdwan-rules` and `sdwan-rules-post`, `network_packet_broker_rules` and `network_packet_broker_rules-post` |
+
+### Settings and other shapes
+
+The collections of the second table differ from the standard kind in one of
+these ways, and scmuggler handles each as the table says.
+
+- A settings object has no name. A folder defines at most one, and `diff`
+  and `import` show it as `<folder>/<collection>/settings`. A change is one
+  `M` line and one update.
+- Some settings exist once and the API can only replace them (`bgp-routing`,
+  `auto-vpn-settings`, `mobile-agent-global-settings`). `import` sends one
+  `PUT` of the whole object and never creates or deletes one. When only the
+  snapshot or only the tenant holds it, the plan prints a `?` line.
+- A collection that belongs to one folder is read, stored, and compared in
+  that folder only. The folders are `Remote Networks`, `Service Connections`,
+  `Mobile Users`, `Shared`, and `All`, which holds the config the API does
+  not list by folder. A tenant without a folder of that name does not have
+  the file.
+- The objects that are addressed by name (agent profiles, tunnel profiles,
+  and mobile authentication settings) need a name. One whose name is empty
+  or only spaces gets a `?` line in a plan and is never written.
+- A custom threat signature is identified by its `threat_id`, which is what
+  `diff` and `import` show in place of a name.
+- Four collections are ordered lists that are matched from the top. Their
+  files keep the order of the listing and `diff` reports a change of order.
+  `import` sends no move request for them and prints a `?` line when the
+  order differs.
+
+| Area | Collections | Kind |
+|---|---|---|
+| Device settings | `authentication-settings`, `content-id-settings`, `device-redistribution-collector`, `general-settings`, `management-interface`, `motd-banner-settings`, `service-route`, `service-settings`, `session-settings`, `session-timeouts`, `tcp-settings`, `update-schedule`, `vpn-settings`, `autoscale` (never written) | settings object per folder |
+| Identity and decryption | `authentication-portals`, `ssl-decryption-settings` (never written), `url-admin-override` (never written) | settings object per folder |
+| Routing | `route-access-lists`, `route-prefix-lists` | named objects per folder |
+| Threat signatures | `anti-spyware-signatures`, and on request `vulnerability-protection-signatures` | identified by `threat_id`; the predefined vulnerability signatures are left out |
+| Prisma Access, folder `Remote Networks` | `remote-networks`, `sites`, `bandwidth-allocations` (never written) | named objects |
+| Prisma Access, folder `Service Connections` | `service-connections`, `service-connection-groups`, `traffic-steering-rules` (ordered), `bgp-routing` (one object, replaced whole) | named objects and one settings object |
+| Prisma Access, folder `Shared` | `internal-dns-servers`, `shared-infrastructure-settings` (one object, never written) | named objects and one settings object |
+| Mobile agent, folder `Mobile Users` | `agent-profiles` (ordered), `tunnel-profiles` (ordered), `mobile-agent-authentication-settings` (ordered), `forwarding-profile-destinations`, `forwarding-profile-source-applications`, `forwarding-profile-user-locations`, `forwarding-profile-regional-and-custom-proxies`, `forwarding-profiles`, `mobile-agent-global-settings` (one object, replaced whole), `mobile-agent-infrastructure-settings` (never written), `mobile-agent-locations` (one object, never written) | named objects and settings objects |
+| Whole tenant, stored under `All` | `auto-vpn-clusters`, `auto-vpn-settings` (one object, replaced whole), `device-context-segments`, `device-context-segment-association` | named objects and one settings object |
+
+Nine collections are exported and compared and never written by `import`. A
+difference in one of them is a `?` line in the plan that gives the reason.
+
+| Collection | Reason |
+|---|---|
+| `certificates` | a certificate comes with a private key, which no listing returns |
+| `saas-tenant-restrictions`, `ssl-decryption-settings`, `autoscale` | the API changes them with a request that names neither an id nor the object |
+| `url-admin-override` | it holds a password, and the API has no update request for it |
+| `bandwidth-allocations`, `shared-infrastructure-settings`, `mobile-agent-infrastructure-settings`, `mobile-agent-locations` | a change provisions or removes Prisma Access infrastructure or capacity, so it is made by hand |
+
+Of the collections in this section, only custom threat signatures were
+written to a real tenant (a spyware signature was created, updated, and
+deleted in a test folder, and a vulnerability signature was created and
+deleted). The requests for every other one follow the API spec and ran
+against a fake API only. Treat an `import --apply` that touches a remote
+network, a service connection, a site, or the mobile agent config with care,
+because such a change can provision infrastructure once it is pushed. The
+plan shows every operation before anything is sent.
 
 These fields hold a secret and are written as `<secret not exported>`:
 
@@ -732,11 +840,19 @@ These fields hold a secret and are written as `<secret not exported>`:
 | `ethernet-interfaces` | the PPPoE password |
 | `bgp-auth-profiles`, `ospf-auth-profiles` | `secret`, `password`, and the MD5 keys |
 | `logical-routers`, `virtual-routers` | the keys and passwords of the routing protocol auth profiles inside |
+| `remote-networks`, `service-connections` | the BGP secrets (`protocol.bgp.secret`, the secret of the secondary or backup peer, and the one of each ECMP tunnel) |
+| `shared-infrastructure-settings` | `api_key` and `egress_ip_notification_url`, because a webhook URL can carry a token |
+| `service-settings` | the NTP authentication keys and `secure_proxy_password` |
+| `agent-profiles` | `agent_ui.passcode`, `agent_ui.uninstall_password`, and the value of every app setting (`gp_app_config.config`) except `connect-method` and `tunnel-mtu`, the two settings the API spec defines |
+| `url-admin-override` | `password` |
+| `autoscale` | the Azure `instrumentation_key` |
 
 The fields of local users, LDAP, RADIUS, and TACACS+ server profiles, BGP and
 OSPF auth profiles, and IKE gateways were checked against the lab tenant,
 which returns a hash or an encrypted string there. The others come from the
-API spec.
+API spec. Of the last six rows, the lab tenant holds a value for `api_key`,
+`egress_ip_notification_url`, and the app settings of its agent profile; its
+remote network and service connection use no BGP.
 
 ## AI Security
 
@@ -926,13 +1042,38 @@ rustls. The same token is used for both API hosts.
 
 - `import --apply` ran against one lab tenant on test objects only. The
   "Status" section lists what was not tried.
-- The 108 collections under "Collections" and the two AI Security collections
-  are handled. Not handled yet: settings that have no name or belong
-  to one folder (device settings, Prisma Access deployment, the mobile agent,
-  decryption settings), custom threat signatures, and snippets, folders,
-  variables, and labels as config. Of the collections that are handled, 47
-  hold nothing on the lab tenant, so their content was checked against the
-  API spec only.
+- The 156 collections under "Collections" and the two AI Security collections
+  are handled. Not handled yet: snippets, folders, variables, labels, and
+  devices as config, the high availability config of a device, and software
+  upgrade schedules. Of the collections that are handled, 75 hold nothing on
+  the lab tenant (47 of those added first, and 28 of the 47 settings,
+  deployment, and mobile agent collections added last), so their content was
+  checked against the API spec only.
+- For the settings, deployment, and mobile agent collections, every write but
+  those of the custom threat signatures follows the API spec and never ran
+  against a real tenant. Nine collections are never written at all (see
+  "Settings and other shapes").
+- A collection that belongs to one folder is found by the folder's name
+  (`Remote Networks`, `Service Connections`, `Mobile Users`, `Shared`,
+  `All`). `--map-folder` does not move it to a folder with another name; the
+  plan prints a `?` line when such a folder holds an object of it.
+- Two service connections that name each other as backup are planned with a
+  `?` line and in no special order, and the tenant may refuse one of the
+  requests.
+- The order of agent profiles, tunnel profiles, mobile authentication
+  settings, and traffic steering rules is kept and compared, and `import`
+  never changes it. That the listing order is the order they are matched in
+  was not checked.
+- Every app setting of an agent profile except `connect-method` and
+  `tunnel-mtu` is exported as `<secret not exported>`, because the API spec
+  does not say which other settings hold a passcode. An agent profile with
+  any other app setting is therefore never created or updated by `import`,
+  and `diff` cannot see a change in such a setting.
+- `probe` asks the collections of the standard kind only.
+- The settings, deployment, and mobile agent collections were read on one
+  lab tenant that has those products. A tenant that answers one of them with
+  an error scmuggler does not know as a refusal makes a default export fail;
+  name the collections to read with `--collection` in that case.
 - An object that holds a secret is exported without it and is never created
   or updated by `import`. Secret fields are found by a list per collection;
   a secret in a field that list does not name would be exported. `diff` and
@@ -947,7 +1088,8 @@ rustls. The same token is used for both API hosts.
   profile name may have at most 31 characters. `description` is not stored
   for application filters and decryption profiles, so it shows as a
   difference after an import.
-- Predefined applications and regions are not in a snapshot. A rule that
+- Predefined applications, regions, and vulnerability signatures are not in a
+  snapshot. A rule that
   names one keeps the name, which `import` treats as a literal.
 - A snapshot from an older scmuggler version holds fewer collections. `diff`
   against a tenant reads only those. `diff` against a newer snapshot prints

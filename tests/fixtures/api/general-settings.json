@@ -1,0 +1,3 @@
+[
+  {"folder": "Shared", "general": {"domain": "example.com", "locale": "en", "login_banner": "example banner", "ssl_tls_service_profile": "example-tls-service-profiles", "timezone": "UTC"}, "id": "00000000-0000-4000-8000-000000001915"}
+]

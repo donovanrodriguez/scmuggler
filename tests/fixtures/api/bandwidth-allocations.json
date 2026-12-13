@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"allocated_bandwidth": 100, "name": "example-region", "qos": {"enabled": true, "profile": "example-qos-profiles"}, "spn_name_list": ["example-spn"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

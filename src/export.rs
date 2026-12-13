@@ -324,8 +324,10 @@ fn owned_tenant_dirs(m: &Manifest) -> impl Iterator<Item = &str> {
 /// A collection the API refuses for a folder (`ClientError::FolderUnavailable`)
 /// is left out and recorded in the manifest. A folder with no collection at
 /// all is recorded under `skipped_folders` and gets no directory, unless it
-/// was asked for with `--folder`, which makes it an error. Every other
-/// failure ends the export.
+/// was asked for with `--folder`, which makes it an error. A folder that
+/// none of the selected collections is served for (`Collection::bound_to`)
+/// was asked nothing: the manifest lists it like any other folder, and it
+/// has no file and no directory. Every other failure ends the export.
 ///
 /// `previous` is the manifest of the snapshot this export will replace. A
 /// re-export removes the folder directories that manifest lists, so an
@@ -456,7 +458,7 @@ pub fn pull(
     let collections = wanted.collections.as_slice();
     // Snippets hold rules, so they are read when a rulebase is.
     let whole = wanted.tenant_level;
-    let with_rules = collections.iter().any(|c| c.ordered);
+    let with_rules = collections.iter().any(|c| c.rulebase().is_some());
     let (previous, lenient, verb, purpose_noun) = match purpose {
         Purpose::Export { previous } => (previous, false, "exporting", "this snapshot"),
         Purpose::Diff | Purpose::Import => (None, true, "reading", "this tenant side"),
@@ -567,6 +569,9 @@ pub fn pull(
     let mut files = Vec::new();
     let mut skipped_folders = Vec::new();
     let mut ids = IdMap::default();
+    // Folders that were asked for at least one collection, and how many of
+    // them answered for one.
+    let (mut asked, mut answered) = (0usize, 0usize);
     for (folder, dir) in selected.iter().zip(dirs) {
         let name = &folder.name;
         let shown = text::printable(name);
@@ -579,14 +584,33 @@ pub fn pull(
                         .is_some_and(|f| !f.unavailable.iter().any(|u| u == c.name))
             })
         };
-        let ahead: Vec<(&Collection, &str)> = collections
+        // A collection that is bound to other folders is not asked here.
+        let served: Vec<&Collection> = collections
+            .iter()
+            .copied()
+            .filter(|c| c.serves(name))
+            .collect();
+        // A folder none of the selected collections is served for was not
+        // asked anything. It is no skipped folder: the manifest lists it,
+        // and it has no file and so no directory.
+        if served.is_empty() {
+            entries.push(FolderEntry {
+                name: name.clone(),
+                dir,
+                listed_as: folder.listed_as.clone(),
+                unavailable,
+            });
+            continue;
+        }
+        asked += 1;
+        let ahead: Vec<(&Collection, &str)> = served
             .iter()
             .map(|c| (*c, c.folder_query(name, folder.listed_as.as_deref())))
             .collect();
         client
             .prefetch(&ahead)
             .with_context(|| format!("export folder `{shown}`"))?;
-        for &c in collections {
+        for &c in &served {
             eprint!("{verb} {shown}/{} ... ", c.name);
             let asked = c.folder_query(name, folder.listed_as.as_deref());
             let listed = if rulebase(c).is_some() {
@@ -665,7 +689,7 @@ pub fn pull(
             }
             files.push((dir.clone(), c.name, items));
         }
-        if unavailable.len() == collections.len() {
+        if unavailable.len() == served.len() {
             if !only.is_empty() && !lenient {
                 bail!(
                     "folder `{shown}` was named with --folder, but the API lists no \
@@ -683,6 +707,7 @@ pub fn pull(
                 short_list(&unavailable)
             );
         }
+        answered += 1;
         entries.push(FolderEntry {
             name: name.clone(),
             dir,
@@ -690,7 +715,15 @@ pub fn pull(
             unavailable,
         });
     }
-    if entries.is_empty() && (!lenient || only.is_empty()) {
+    if asked == 0 && !lenient {
+        let bound: Vec<String> = collections.iter().map(|c| bound_note(c)).collect();
+        bail!(
+            "none of the folders of this export has any of the selected collections, so \
+             nothing was asked for: {}",
+            bound.join(", ")
+        );
+    }
+    if asked > 0 && answered == 0 && (!lenient || only.is_empty()) {
         bail!("the API lists no collection for any of the tenant's folders");
     }
     let snippet_collections = client::snippet_collections(collections);
@@ -832,6 +865,17 @@ pub fn pull(
         warnings,
         tenant_warnings,
     })
+}
+
+/// Where a collection that is bound to folders exists, for an error.
+fn bound_note(c: &Collection) -> String {
+    let folders: Vec<String> = c.bound_to.iter().map(|f| format!("`{f}`")).collect();
+    format!(
+        "{} exists only in the folder{} {}",
+        c.name,
+        if folders.len() == 1 { "" } else { "s" },
+        folders.join(", ")
+    )
 }
 
 /// Lists every collection of every tenant-level API. A collection the API
@@ -1402,7 +1446,7 @@ mod tests {
     use crate::http::fake::FakeTransport;
 
     static DEFAULT: std::sync::LazyLock<Wanted> =
-        std::sync::LazyLock::new(|| Wanted::for_export(EXPORT_PATHS.iter().collect()));
+        std::sync::LazyLock::new(|| Wanted::for_export(client::default_collections().collect()));
 
     #[test]
     fn export_writes_pre_and_post_security_rules_to_separate_collections() {
@@ -1942,8 +1986,13 @@ mod tests {
             );
         }
         let manifest = snapshot::read_manifest(&base.join("a")).unwrap();
-        assert_eq!(manifest.ordered_collections, ordered);
-        let every: Vec<&str> = EXPORT_PATHS.iter().map(|c| c.name).collect();
+        let recorded: Vec<&str> = client::default_collections()
+            .filter(|c| c.ordered)
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(manifest.ordered_collections[..20], ordered);
+        assert_eq!(manifest.ordered_collections, recorded);
+        let every: Vec<&str> = client::default_collections().map(|c| c.name).collect();
         assert_eq!(manifest.collections, every);
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -2122,7 +2171,7 @@ mod tests {
         mode(0o755);
 
         assert!(format!("{err:#}").contains("must be writable"), "{err:#}");
-        assert_eq!(t.requests().len(), 0);
+        assert_eq!(t.all_requests().len(), 0);
         assert_eq!(names(&out, "addresses"), [json!("old")]);
         assert_eq!(top_level(&base), ["snap"]);
     }
@@ -2256,7 +2305,7 @@ mod tests {
 
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains("remove the stale staging entry"), "{error}");
-        assert_eq!(t.requests().len(), 0);
+        assert_eq!(t.all_requests().len(), 0);
         assert_eq!(top_level(&theirs), [] as [&str; 0]);
         assert!(staging.symlink_metadata().unwrap().file_type().is_symlink());
     }
@@ -2611,7 +2660,7 @@ mod tests {
         }
         let (mut client, t) = client_for(&folder_listing(&[("Shared", "")]), Vec::new());
         assert!(export(&mut client, "2", &out, &[]).is_err());
-        assert!(t.requests().is_empty(), "not even a token request");
+        assert!(t.all_requests().is_empty(), "not even a token request");
         assert_eq!(std::fs::read(out.join("Shared/tags.yaml")).unwrap(), before);
         assert_eq!(std::fs::read(out.join("manifest.yaml")).unwrap(), manifest);
         std::fs::remove_dir_all(&out).unwrap();
@@ -2882,7 +2931,7 @@ mod tests {
         assert!(text.contains("`Alpha`, `Mobile Users`"), "{text}");
         assert!(text.contains("limited with --folder"), "{text}");
         assert!(text.contains("another directory"), "{text}");
-        assert_eq!(t.requests().len(), 2, "token and folders listing only");
+        assert_eq!(t.all_requests().len(), 2, "token and folders listing only");
         assert_eq!(top_level(&out), before);
         assert!(snapshot::read_manifest(&out).unwrap().filter.is_empty());
         assert_eq!(top_level(&base), ["snap"]);
@@ -2967,7 +3016,7 @@ mod tests {
             text.contains("Folders: All, Alpha, Mobile Users, leaf"),
             "{text}"
         );
-        assert_eq!(t.requests().len(), 2, "token and folders listing only");
+        assert_eq!(t.all_requests().len(), 2, "token and folders listing only");
         assert_eq!(names(&out, "addresses"), [json!("old")]);
         assert_eq!(top_level(&base), ["snap"]);
         std::fs::remove_dir_all(&base).unwrap();
@@ -3014,8 +3063,9 @@ mod tests {
         for dir in top_level(&out) {
             if dir != "manifest.yaml" {
                 assert!(out.join(&dir).is_dir(), "{dir}");
+                // No folder of this test has a bound collection.
                 let files = std::fs::read_dir(out.join(&dir)).unwrap().count();
-                assert_eq!(files, EXPORT_PATHS.len());
+                assert_eq!(files, client::asked_in("no bound folder").len());
             }
         }
         assert!(out.join("manifest.yaml").is_file());
@@ -3069,7 +3119,7 @@ mod tests {
             format!("{err:#}").contains("`Branch` and `branch`"),
             "{err:#}"
         );
-        assert_eq!(t.requests().len(), 2);
+        assert_eq!(t.all_requests().len(), 2);
         assert!(top_level(&base).is_empty());
 
         let (mut client, _) = client_for(&listing, full_answers(&["branch", "other"]));
@@ -3125,6 +3175,8 @@ mod tests {
         );
         answers.extend(full_answers(&["zeta"]));
         let (mut client, t) = client_for(&listing, answers);
+        client::queue_shaped(&t, "All", None);
+        client::queue_shaped(&t, "unused", Some(FOLDER_MISSING));
 
         export(&mut client, "0", &out, &[]).unwrap();
 
@@ -3150,7 +3202,9 @@ mod tests {
                 .iter()
                 .map(|_| (400, FOLDER_MISSING.to_string())),
         );
-        let (mut client, _) = client_for(&listing, answers);
+        let (mut client, t) = client_for(&listing, answers);
+        client::queue_shaped(&t, "All", None);
+        client::queue_shaped(&t, "unused", Some(FOLDER_MISSING));
 
         let err = export(&mut client, "0", &out, &strings(&["All", "unused"])).unwrap_err();
 
@@ -3168,7 +3222,8 @@ mod tests {
             .iter()
             .map(|_| (400, FOLDER_MISSING.to_string()))
             .collect();
-        let (mut client, _) = client_for(&folder_listing(&[("only", "")]), answers);
+        let (mut client, t) = client_for(&folder_listing(&[("only", "")]), answers);
+        client::queue_shaped(&t, "only", Some(FOLDER_MISSING));
 
         let err = export(&mut client, "0", &out, &[]).unwrap_err();
 
@@ -3224,7 +3279,7 @@ mod tests {
             let (mut client, t) = client_for(&listing, vec![]);
             let err = export(&mut client, "0", &base.join("snap"), &[]).unwrap_err();
             assert!(format!("{err:#}").contains(needle), "{err:#}");
-            assert_eq!(t.requests().len(), 2);
+            assert_eq!(t.all_requests().len(), 2);
             assert!(top_level(&base).is_empty());
             let _ = std::fs::remove_dir_all(&base);
         }
@@ -3319,7 +3374,7 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         files.sort();
-        let mut expected: Vec<String> = EXPORT_PATHS
+        let mut expected: Vec<String> = client::asked_in("Shared")
             .iter()
             .map(|c| format!("{}.yaml", c.name))
             .collect();
@@ -4348,7 +4403,7 @@ mod tests {
             let out = scratch("tenant-filtered");
             export(&mut client, "0", &out, &["Shared".to_string()]).unwrap();
             assert!(t.tenant_requests().is_empty());
-            assert!(!read(&out.join("manifest.yaml")).contains("tenant"));
+            assert!(!read(&out.join("manifest.yaml")).contains("\ntenant:"));
             assert!(!out.join("tenant").exists());
         }
 
@@ -4369,7 +4424,7 @@ mod tests {
                  directory, or export without --folder"
             );
             // Only the token and the folders listing were requested.
-            assert_eq!(t.requests().len(), 2);
+            assert_eq!(t.all_requests().len(), 2);
             assert_eq!(read(&out.join("tenant/airs/profiles.yaml")), before);
         }
 
@@ -4573,7 +4628,7 @@ mod tests {
                     && text.contains("--collection default"),
                 "{text}"
             );
-            assert_eq!(t.requests().len(), 2, "no collection request was sent");
+            assert_eq!(t.all_requests().len(), 2, "no collection request was sent");
             assert_eq!(read(&out.join("tenant/airs/topics.yaml")), before);
         }
 
@@ -4713,7 +4768,7 @@ mod tests {
                 && text.contains("--collection"),
             "{text}"
         );
-        assert_eq!(t.requests().len(), 2, "no collection request was sent");
+        assert_eq!(t.all_requests().len(), 2, "no collection request was sent");
         assert_eq!(
             std::fs::read_to_string(out.join("manifest.yaml")).unwrap(),
             before
@@ -4740,7 +4795,10 @@ mod tests {
         let (mut b, _) = client_for(&listing, full_answers(&["new"]));
         export(&mut b, "0", &out, &[]).unwrap();
 
-        assert_eq!(top_level(&out.join("Shared")).len(), EXPORT_PATHS.len());
+        assert_eq!(
+            top_level(&out.join("Shared")).len(),
+            client::asked_in("Shared").len()
+        );
         assert_eq!(names_in(&out, "tags"), ["new"]);
     }
 
@@ -4986,9 +5044,24 @@ mod tests {
         assert!(urls
             .iter()
             .any(|u| u.contains("/zones?folder=Prisma%20Access&")));
+        // The shaped collections are fetched ahead with the URL their own
+        // listing uses: a bare or object answer has no `limit` or `offset`.
+        let shaped: Vec<&Collection> = client::SHAPED_PATHS
+            .iter()
+            .filter(|c| c.serves("Shared"))
+            .collect();
+        let shaped_urls: Vec<String> = t.shaped_requests().iter().map(|r| r.url.clone()).collect();
+        assert_eq!(shaped_urls.len(), shaped.len());
+        assert!(shaped_urls
+            .iter()
+            .any(|u| u.ends_with("/general-settings?folder=Prisma%20Access")));
 
         for jobs in [1, 4] {
             let workers = ByUrl::default();
+            for (c, url) in shaped.iter().zip(&shaped_urls) {
+                let empty = (200, client::answer_of(c, &[]));
+                workers.answers.lock().unwrap().insert(url.clone(), empty);
+            }
             for (c, url) in EXPORT_PATHS.iter().zip(&urls) {
                 let ahead = match c.name {
                     "tags" => (401, "expired".to_string()),
@@ -5019,6 +5092,7 @@ mod tests {
             let mut seen = workers.seen.lock().unwrap().clone();
             seen.sort();
             let mut wanted = urls.clone();
+            wanted.extend(shaped_urls.iter().cloned());
             wanted.sort();
             assert_eq!(
                 seen, wanted,
@@ -5066,7 +5140,7 @@ mod tests {
                 && err.contains("connection lost"),
             "{err}"
         );
-        assert_eq!(t.requests().len(), 2, "nothing was asked again");
+        assert_eq!(t.all_requests().len(), 2, "nothing was asked again");
     }
 
     /// A collection that knows `Shared` as `Prisma Access` returns that
@@ -5265,7 +5339,10 @@ mod tests {
                 assert!(!out.join(format!("Leaf/{name}.yaml")).exists(), "{name}");
             }
             assert!(out.join("Leaf/security-rules.yaml").is_file());
-            assert_eq!(manifest.collections.len(), EXPORT_PATHS.len());
+            assert_eq!(
+                manifest.collections.len(),
+                client::default_collections().count()
+            );
             // Both positions of a refused path were still asked, each once.
             let asked = |part: &str| t.requests().iter().filter(|r| r.url.contains(part)).count();
             assert_eq!(asked("/nat-rules?folder=Leaf&position=pre"), 1);
@@ -5621,6 +5698,411 @@ mod tests {
                     .count();
                 assert_eq!(asked, 2, "{name}");
             }
+        }
+    }
+
+    /// Roadmap item 19: collections bound to one folder, bare and object
+    /// answers, settings objects, and objects identified by another field.
+    mod other_shapes {
+        use super::*;
+
+        const NETWORKS: &str = include_str!("../tests/fixtures/api/remote-networks.json");
+        const ROUTING: &str = include_str!("../tests/fixtures/api/bgp-routing.json");
+        const SERVICES: &str = include_str!("../tests/fixtures/api/service-settings.json");
+        const PROFILES: &str = include_str!("../tests/fixtures/api/agent-profiles.json");
+        const SIGNATURES: &str = include_str!("../tests/fixtures/api/anti-spyware-signatures.json");
+        const REFUSED: &str =
+            include_str!("../tests/fixtures/api/error-folder-missing-prisma.json");
+
+        fn read(path: &Path) -> String {
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+
+        fn paths_asked(t: &FakeTransport) -> Vec<String> {
+            t.shaped_requests()
+                .iter()
+                .map(|r| {
+                    let rest = r.url.split("/v1/").nth(1).unwrap();
+                    rest.replace("%20", " ")
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_bound_collection_is_asked_and_stored_in_its_folder_only() {
+            let out = scratch("bound");
+            let listing = folder_listing(&[
+                ("All", ""),
+                ("Remote Networks", "All"),
+                ("Service Connections", "All"),
+            ]);
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_shaped_for("service-settings", 200, "[]")
+                .respond_shaped_for("service-settings", 200, "[]")
+                .respond_shaped_for("remote-networks", 200, NETWORKS)
+                .respond_shaped_for("service-settings", 200, SERVICES)
+                .respond_shaped_for("bgp-routing", 200, ROUTING);
+            let selected = ["service-settings", "remote-networks", "bgp-routing"];
+
+            let ids = export_of(&mut client, "0", &out, &[], &selected).unwrap();
+
+            assert_eq!(
+                paths_asked(&t),
+                [
+                    "service-settings?folder=All",
+                    "service-settings?folder=Remote Networks",
+                    "remote-networks?folder=Remote Networks&limit=200&offset=0",
+                    "service-settings?folder=Service Connections",
+                    "bgp-routing?folder=Service Connections",
+                ]
+            );
+            assert_eq!(top_level(&out.join("All")), ["service-settings.yaml"]);
+            assert_eq!(
+                top_level(&out.join("Remote Networks")),
+                ["remote-networks.yaml", "service-settings.yaml"]
+            );
+            assert_eq!(
+                top_level(&out.join("Service Connections")),
+                ["bgp-routing.yaml", "service-settings.yaml"]
+            );
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(manifest.collections, selected);
+            assert!(manifest.ordered_collections.is_empty());
+            assert!(manifest.folders.iter().all(|f| f.unavailable.is_empty()));
+            assert!(manifest.skipped_folders.is_empty());
+            assert!(manifest.snippets.is_none(), "no rulebase was read");
+            assert_eq!(
+                read(&out.join("Service Connections/bgp-routing.yaml")),
+                "- accept_route_over_SC: false\n  backbone_routing: no-asymmetric-routing\n  \
+                 folder: Service Connections\n  outbound_routes_for_services:\n    \
+                 - 198.51.100.0/24\n  routing_preference:\n    default: {}\n"
+            );
+            // The remote network is addressed by the id the listing gave.
+            let key = snapshot::ObjectKey {
+                name: Some("example-remote-networks".to_string()),
+                folder: "Remote Networks".to_string(),
+                snippet: None,
+            };
+            assert!(matches!(
+                ids.get("remote-networks", &key),
+                snapshot::IdLookup::Known(_)
+            ));
+        }
+
+        /// What the server computes for a remote network (`details`) and
+        /// its ids are left out, and no secret reaches the file.
+        #[test]
+        fn a_remote_network_is_stored_without_server_data_and_without_its_secrets() {
+            let out = scratch("remote-network");
+            let listing = folder_listing(&[("Remote Networks", "")]);
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_shaped_for("remote-networks", 200, NETWORKS);
+
+            export_of(&mut client, "0", &out, &[], &["remote-networks"]).unwrap();
+
+            let text = read(&out.join("Remote Networks/remote-networks.yaml"));
+            assert!(!text.contains("example-secret-value"), "{text}");
+            assert!(!text.contains("details"), "{text}");
+            assert!(!text.contains("00000000-"), "{text}");
+            assert_eq!(text.matches("secret: <secret not exported>").count(), 3);
+            assert!(
+                text.starts_with("- ecmp_load_balancing: enable\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("  ipsec_tunnel: example-ipsec-tunnels\n"),
+                "{text}"
+            );
+        }
+
+        /// A settings object has no name: the file holds what each folder
+        /// defines, sorted by folder, whatever order the server used.
+        #[test]
+        fn settings_objects_are_stored_sorted_by_folder_in_either_listing_order() {
+            let items =
+                client::fixture_items(client::collection_named("service-settings").unwrap().1);
+            let mut texts = Vec::new();
+            for (round, order) in [[0, 1], [1, 0]].iter().enumerate() {
+                let out = scratch(&format!("settings-{round}"));
+                let listing = folder_listing(&[("Shared", "")]);
+                let (mut client, t) = client_for(&listing, Vec::new());
+                let listed: Vec<Value> = order.iter().map(|i| items[*i].clone()).collect();
+                t.respond_shaped_for("service-settings", 200, &Value::Array(listed).to_string());
+                export_of(&mut client, "0", &out, &[], &["service-settings"]).unwrap();
+                texts.push(read(&out.join("Shared/service-settings.yaml")));
+            }
+            assert_eq!(texts[0], texts[1]);
+            assert!(texts[0].starts_with("- folder: Shared\n"), "{}", texts[0]);
+            assert!(
+                texts[0].contains("\n- folder: example-branch\n"),
+                "{}",
+                texts[0]
+            );
+            assert_eq!(texts[0].matches("<secret not exported>").count(), 5);
+            assert!(!texts[0].contains("example-secret-value"));
+        }
+
+        /// The agent profiles are matched from the top, so their file keeps
+        /// the order of the listing, and the manifest records that.
+        #[test]
+        fn an_ordered_collection_that_is_no_rulebase_keeps_the_listing_order() {
+            let out = scratch("agent-profiles");
+            let listing = folder_listing(&[("Mobile Users", "")]);
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_shaped_for("agent-profiles", 200, PROFILES);
+
+            export_of(&mut client, "0", &out, &[], &["agent-profiles"]).unwrap();
+
+            let text = read(&out.join("Mobile Users/agent-profiles.yaml"));
+            let names: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains("  name: example-"))
+                .collect();
+            assert_eq!(names, ["  name: example-b", "  name: example-a"]);
+            assert!(!text.contains("example-secret-value"), "{text}");
+            assert!(
+                text.contains("- user-logon"),
+                "an app setting that is no secret stays"
+            );
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(manifest.ordered_collections, ["agent-profiles"]);
+            assert!(
+                manifest.snippets.is_none(),
+                "it is no rulebase, so no snippet is read"
+            );
+            assert_eq!(t.shaped_requests().len(), 1);
+            assert_eq!(
+                t.all_requests().len(),
+                3,
+                "the token, the folders, one listing"
+            );
+        }
+
+        #[test]
+        fn custom_signatures_are_stored_in_the_same_order_whatever_the_listing_order() {
+            let items = client::fixture_items(
+                client::collection_named("anti-spyware-signatures")
+                    .unwrap()
+                    .1,
+            );
+            assert!(SIGNATURES.contains("\"total\": 2"));
+            let mut texts = Vec::new();
+            for (round, order) in [[0, 1], [1, 0]].iter().enumerate() {
+                let out = scratch(&format!("signatures-{round}"));
+                let (mut client, t) = client_for(&folder_listing(&[("Shared", "")]), Vec::new());
+                let listed: Vec<Value> = order.iter().map(|i| items[*i].clone()).collect();
+                t.respond_shaped(
+                    200,
+                    &client::answer_of(
+                        client::collection_named("anti-spyware-signatures")
+                            .unwrap()
+                            .1,
+                        &listed,
+                    ),
+                );
+                let ids =
+                    export_of(&mut client, "0", &out, &[], &["anti-spyware-signatures"]).unwrap();
+                texts.push(read(&out.join("Shared/anti-spyware-signatures.yaml")));
+                // The id is recorded under the threat id.
+                let key = snapshot::ObjectKey {
+                    name: Some("15001".to_string()),
+                    folder: "Shared".to_string(),
+                    snippet: None,
+                };
+                assert!(matches!(
+                    ids.get("anti-spyware-signatures", &key),
+                    snapshot::IdLookup::Known(_)
+                ));
+            }
+            assert_eq!(texts[0], texts[1]);
+        }
+
+        /// A folder that none of the selected collections is served for was
+        /// not asked anything. It is listed like any other folder, it is not
+        /// a skipped one, and it has no directory.
+        #[test]
+        fn a_folder_that_no_selected_collection_serves_is_listed_and_not_skipped() {
+            let out = scratch("bound-alone");
+            let listing = folder_listing(&[("All", ""), ("Remote Networks", "All")]);
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_shaped_for("remote-networks", 200, NETWORKS);
+
+            export_of(&mut client, "0", &out, &[], &["remote-networks"]).unwrap();
+
+            assert_eq!(
+                paths_asked(&t),
+                ["remote-networks?folder=Remote Networks&limit=200&offset=0"]
+            );
+            assert_eq!(t.all_requests().len(), 3, "token, folders, one listing");
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert!(manifest.skipped_folders.is_empty());
+            assert!(manifest.filter.is_empty());
+            let folders: Vec<(&str, &[String])> = manifest
+                .folders
+                .iter()
+                .map(|f| (f.name.as_str(), f.unavailable.as_slice()))
+                .collect();
+            let none: &[String] = &[];
+            assert_eq!(folders, [("All", none), ("Remote Networks", none)]);
+            assert_eq!(
+                top_level(&out),
+                ["Remote Networks", "manifest.yaml"],
+                "a folder that was asked nothing has no directory"
+            );
+            // The snapshot opens without that directory and compares clean
+            // with itself.
+            let side = crate::diff::Snapshot::open(&out).unwrap();
+            let report = crate::diff::compare(&side, &side, &[]).unwrap();
+            assert!(report.clean(), "{:?}", report.items);
+        }
+
+        /// Naming such a folder with `--folder` is no error either.
+        #[test]
+        fn a_named_folder_that_no_selected_collection_serves_does_not_fail_the_export() {
+            let out = scratch("bound-named");
+            let listing = folder_listing(&[("All", ""), ("Remote Networks", "All")]);
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_shaped_for("remote-networks", 200, NETWORKS);
+            let only = ["All".to_string(), "Remote Networks".to_string()];
+
+            export_of(&mut client, "0", &out, &only, &["remote-networks"]).unwrap();
+
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(manifest.filter, ["All", "Remote Networks"]);
+            assert!(manifest.skipped_folders.is_empty());
+            assert_eq!(manifest.folders.len(), 2);
+            assert_eq!(top_level(&out), ["Remote Networks", "manifest.yaml"]);
+        }
+
+        /// When no folder of the export has any of the selected collections,
+        /// nothing was asked, and the error says that and not that the API
+        /// refused something.
+        #[test]
+        fn an_export_that_asks_no_folder_for_anything_fails_and_says_why() {
+            // A tenant without the folders, and an export limited to a
+            // folder that has neither collection.
+            let without = folder_listing(&[("All", ""), ("Branch", "All")]);
+            let with = folder_listing(&[("All", ""), ("Remote Networks", "All")]);
+            for (listing, only) in [(without, None), (with, Some("All"))] {
+                let base = scratch("bound-nowhere");
+                let out = base.join("snap");
+                let (mut client, t) = client_for(&listing, Vec::new());
+                let only: Vec<String> = only.iter().map(|o| o.to_string()).collect();
+                let selected = ["remote-networks", "bgp-routing"];
+                let err = export_of(&mut client, "0", &out, &only, &selected).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "none of the folders of this export has any of the selected collections, so \
+                     nothing was asked for: remote-networks exists only in the folder `Remote \
+                     Networks`, bgp-routing exists only in the folder `Service Connections`"
+                );
+                assert!(t.shaped_requests().is_empty());
+                assert!(top_level(&base).is_empty());
+            }
+        }
+
+        /// A folder that was asked and refused everything is still a
+        /// skipped one when another folder was asked nothing.
+        #[test]
+        fn a_refused_folder_is_skipped_next_to_a_folder_that_was_asked_nothing() {
+            let out = scratch("bound-refused");
+            let listing = folder_listing(&[
+                ("All", ""),
+                ("Remote Networks", "All"),
+                ("Service Connections", "All"),
+            ]);
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_shaped_for("remote-networks", 200, NETWORKS)
+                .respond_shaped_for("bgp-routing", 400, REFUSED);
+            let selected = ["remote-networks", "bgp-routing"];
+            export_of(&mut client, "0", &out, &[], &selected).unwrap();
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(manifest.skipped_folders, ["Service Connections"]);
+            let names: Vec<&str> = manifest.folders.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["All", "Remote Networks"]);
+
+            // Every folder that was asked refused: that is still an error.
+            let base = scratch("bound-all-refused");
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_shaped_for("remote-networks", 400, REFUSED)
+                .respond_shaped_for("bgp-routing", 400, REFUSED);
+            let err = export_of(&mut client, "0", &base.join("snap"), &[], &selected).unwrap_err();
+            assert!(err.to_string().contains("no collection for any"), "{err}");
+        }
+
+        /// A diff or an import reads a tenant that has none of the folders a
+        /// bound collection lives in without an error.
+        #[test]
+        fn a_pull_for_a_diff_that_asks_no_folder_for_anything_is_no_error() {
+            let listing = folder_listing(&[("All", ""), ("Branch", "All")]);
+            let (mut client, t) = client_for(&listing, Vec::new());
+            let (_, networks) = client::collection_named("remote-networks").unwrap();
+            let wanted = Wanted {
+                collections: vec![networks],
+                tenant_level: false,
+            };
+            let got = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
+            assert!(t.shaped_requests().is_empty());
+            assert!(got.files.is_empty());
+            assert!(got.manifest.skipped_folders.is_empty());
+            assert_eq!(got.manifest.folders.len(), 2);
+        }
+
+        /// A folder that refuses a shaped collection is recorded like any
+        /// other refusal, and an HTTP 500 ends the export.
+        #[test]
+        fn a_refused_shaped_collection_is_unavailable_and_a_500_fails_the_export() {
+            let out = scratch("shaped-refused");
+            let listing = folder_listing(&[("All", ""), ("Colo Connect", "All")]);
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_shaped_for("general-settings", 200, "[]")
+                .respond_shaped_for("tcp-settings", 200, "[]")
+                .respond_shaped_for("general-settings", 400, REFUSED)
+                .respond_shaped_for("tcp-settings", 200, "[]");
+            let selected = ["general-settings", "tcp-settings"];
+            export_of(&mut client, "0", &out, &[], &selected).unwrap();
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(manifest.folders[1].unavailable, ["general-settings"]);
+            assert_eq!(top_level(&out.join("Colo Connect")), ["tcp-settings.yaml"]);
+
+            let failing = scratch("shaped-500");
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_shaped_for("general-settings", 500, "");
+            let err = export_of(&mut client, "0", &failing, &[], &selected).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("HTTP 500"), "{text}");
+            assert!(!failing.exists());
+        }
+
+        /// A default export reads every shaped collection once per folder
+        /// that has it, and `default` in a selection stands for them too.
+        #[test]
+        fn a_default_export_reads_the_shaped_collections_of_each_folder() {
+            let out = scratch("shaped-default");
+            let listing = folder_listing(&[("All", ""), ("Mobile Users", "All")]);
+            let (mut client, t) = client_for(&listing, full_answers(&["All", "Mobile Users"]));
+            export(&mut client, "0", &out, &[]).unwrap();
+            let shaped = |folder: &str| {
+                client::SHAPED_PATHS
+                    .iter()
+                    .filter(|c| c.serves(folder))
+                    .count()
+            };
+            assert_eq!(
+                t.shaped_requests().len(),
+                shaped("All") + shaped("Mobile Users")
+            );
+            assert_eq!(shaped("Mobile Users"), shaped("All") - 4 + 11);
+            assert!(out.join("Mobile Users/tunnel-profiles.yaml").is_file());
+            assert!(!out.join("All/tunnel-profiles.yaml").exists());
+            assert!(out.join("All/auto-vpn-settings.yaml").is_file());
+            assert!(!out.join("Mobile Users/auto-vpn-settings.yaml").exists());
+            assert_eq!(read(&out.join("All/auto-vpn-settings.yaml")), "[]\n");
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(
+                manifest.collections.len(),
+                client::default_collections().count()
+            );
         }
     }
 }

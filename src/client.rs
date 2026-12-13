@@ -61,12 +61,68 @@ pub struct Reference {
     pub field: &'static str,
     /// Collections a member can name.
     pub to: &'static [&'static str],
+    /// True when two objects of one collection may name each other through
+    /// this field (a service connection and its backup). Such a pair has
+    /// no order that satisfies both, so a loop made of these references
+    /// alone does not fail an import plan.
+    pub peer: bool,
 }
 
-/// One exported collection. An entry of `EXPORT_PATHS` is everything the
+/// How a GET of a collection answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// `{data, limit, offset, total}`, asked with `limit` and `offset`.
+    Paged,
+    /// A JSON array, asked without paging parameters. The device settings
+    /// answer HTTP 500 when `limit` and `offset` are sent (seen live).
+    Bare,
+    /// One JSON object, which is the collection's only item.
+    Object,
+}
+
+/// What identifies an object of a collection inside one listing, next to
+/// its `folder` and `snippet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// The string `name` of the object.
+    Name,
+    /// Another field, for objects without a `name` (`threat_id` of a
+    /// custom threat signature). A string or a number counts.
+    Field(&'static str),
+    /// Nothing: a folder defines at most one object (a settings object).
+    Single,
+}
+
+/// The name a settings object is shown and planned under, because it has
+/// none of its own.
+pub const SINGLE_NAME: &str = "settings";
+
+/// How an update or a delete names its object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Address {
+    /// `PUT <path>/<id>` and `DELETE <path>/<id>`.
+    Id,
+    /// `PUT <path>` with the name in the body, and `DELETE <path>` with a
+    /// `name` query parameter.
+    Name,
+    /// `PUT <path>` replaces the one object. It is never created or
+    /// deleted.
+    Whole,
+}
+
+/// Where a write request carries the folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderIn {
+    Body,
+    Query,
+    /// The request names no folder, and the body must not hold one.
+    Nowhere,
+}
+
+/// One exported collection. An entry of the registry is everything the
 /// tool knows about a collection: where it is listed, how its snapshot file
 /// is made canonical, what it refers to, and whether `import` writes it.
-/// Its index in `EXPORT_PATHS` is its dependency rank.
+/// Its index in `all_collections()` is its dependency rank.
 #[derive(Debug)]
 pub struct Collection {
     /// Snapshot file name; keep it filesystem-safe.
@@ -86,7 +142,8 @@ pub struct Collection {
     /// order.
     pub sets: &'static [&'static str],
     /// Paths of the fields that hold a secret, written like `sets`; a part
-    /// `*` stands for any one key. The snapshot holds
+    /// `*` stands for any one key, and a path may end in an allowlist
+    /// (`@!word,word`, see `snapshot::secret_at`). The snapshot holds
     /// `snapshot::SECRET_PLACEHOLDER` in place of each value, and `import`
     /// never creates or updates an object that carries the placeholder.
     pub secrets: &'static [&'static str],
@@ -114,6 +171,17 @@ pub struct Collection {
     /// has no such key (application override, PBF, and packet broker
     /// rules).
     pub content_key: Option<&'static str>,
+    /// The shape of a GET answer.
+    pub answer: Answer,
+    pub identity: Identity,
+    /// How an update or delete request names its object.
+    pub address: Address,
+    /// Where a write request carries the folder.
+    pub folder_in: FolderIn,
+    /// The config names of the only folders the API serves the collection
+    /// for. Empty for a collection every folder has. No other folder is
+    /// asked, and no other folder holds a file.
+    pub bound_to: &'static [&'static str],
 }
 
 impl Collection {
@@ -157,6 +225,84 @@ impl Collection {
         self
     }
 
+    const fn strip(mut self, keys: &'static [&'static str]) -> Self {
+        self.strip = keys;
+        self
+    }
+
+    const fn bare(mut self) -> Self {
+        self.answer = Answer::Bare;
+        self
+    }
+
+    const fn object(mut self) -> Self {
+        self.answer = Answer::Object;
+        self.identity = Identity::Single;
+        self.address = Address::Whole;
+        self.folder_in = FolderIn::Nowhere;
+        self
+    }
+
+    const fn single(mut self) -> Self {
+        self.identity = Identity::Single;
+        self
+    }
+
+    const fn keyed_by(mut self, field: &'static str) -> Self {
+        self.identity = Identity::Field(field);
+        self
+    }
+
+    const fn by_name(mut self) -> Self {
+        self.address = Address::Name;
+        self.folder_in = FolderIn::Query;
+        self
+    }
+
+    const fn folder_in(mut self, place: FolderIn) -> Self {
+        self.folder_in = place;
+        self
+    }
+
+    const fn bound_to(mut self, folders: &'static [&'static str]) -> Self {
+        self.bound_to = folders;
+        self
+    }
+
+    const fn in_order(mut self) -> Self {
+        self.ordered = true;
+        self
+    }
+
+    /// True when the entries of this collection keep the order they were
+    /// created in and nothing moves them afterwards: an ordered collection
+    /// without a move request. `import` sends the creates of such a
+    /// collection in the snapshot's order.
+    pub fn keeps_creation_order(&self) -> bool {
+        self.ordered && !self.movable
+    }
+
+    /// True when the API serves this collection for the folder with the
+    /// config name `folder`.
+    pub fn serves(&self, folder: &str) -> bool {
+        self.bound_to.is_empty() || self.bound_to.contains(&folder)
+    }
+
+    /// What identifies `item` in a listing of this collection: its `name`,
+    /// the value of the identity field, or `SINGLE_NAME` for a settings
+    /// object. `None` when the item lacks the field.
+    pub fn key_of(&self, item: &Value) -> Option<String> {
+        match self.identity {
+            Identity::Name => item.get("name")?.as_str().map(str::to_string),
+            Identity::Field(field) => match item.get(field)? {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            },
+            Identity::Single => Some(SINGLE_NAME.to_string()),
+        }
+    }
+
     /// The rulebase a rule collection holds, from its `position` query.
     pub fn rulebase(&self) -> Option<Rulebase> {
         let position = self.query.iter().find(|(k, _)| *k == "position")?;
@@ -188,9 +334,7 @@ impl Collection {
     /// both `position` values with the same rules (seen live for security
     /// and decryption rules), so one request and one file cover it.
     pub fn snippet_collection(&self) -> Option<&'static Collection> {
-        if !self.ordered {
-            return None;
-        }
+        self.rulebase()?;
         EXPORT_PATHS
             .iter()
             .find(|c| c.path == self.path && c.ordered)
@@ -241,7 +385,19 @@ const APPLICATION_KINDS: &[&str] = &["applications", "application-groups", "appl
 const CATEGORY_KINDS: &[&str] = &["url-categories", "external-dynamic-lists"];
 
 const fn to(field: &'static str, to: &'static [&'static str]) -> Reference {
-    Reference { field, to }
+    Reference {
+        field,
+        to,
+        peer: false,
+    }
+}
+
+const fn peer(field: &'static str, to: &'static [&'static str]) -> Reference {
+    Reference {
+        field,
+        to,
+        peer: true,
+    }
 }
 
 /// What a security rule can name (PAN-OS object semantics; see "Reference
@@ -535,6 +691,11 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         page_size: None,
         movable: false,
         content_key: None,
+        answer: Answer::Paged,
+        identity: Identity::Name,
+        address: Address::Id,
+        folder_in: FolderIn::Body,
+        bound_to: &[],
     }
 }
 
@@ -565,6 +726,104 @@ const fn rules(
         .refs(RULE_REFS)
         .movable()
         .content("action")
+}
+
+// Item 19: reasons a collection is exported and compared but never written.
+const NO_ADDRESS: &str =
+    "the API changes it with a request that names neither an id nor the object";
+const PROVISIONS: &str =
+    "a change provisions or removes Prisma Access infrastructure, so it is made by hand";
+const NO_UPDATE: &str = "it holds a password, and the API has no update request for it";
+
+const REMOTE_NETWORKS: &[&str] = &["Remote Networks"];
+const SERVICE_CONNECTIONS: &[&str] = &["Service Connections"];
+const MOBILE_USERS: &[&str] = &["Mobile Users"];
+const PRISMA_ACCESS: &[&str] = &["Shared"];
+const ROOT: &[&str] = &["All"];
+
+const COOKIE_CERT_REFS: &[Reference] = &[
+    to(
+        "authentication_override.cookie_encrypt_decrypt_cert",
+        &["certificates"],
+    ),
+    to(
+        "authentication_override.accept_cookie.cookie_encrypt_decrypt_cert",
+        &["certificates"],
+    ),
+];
+const FORWARDING_PROFILE_REFS: &[Reference] = &[
+    to(
+        "type.pac_file.forwarding_rules.user_locations",
+        &["forwarding-profile-user-locations"],
+    ),
+    to(
+        "type.pac_file.forwarding_rules.destinations",
+        &["forwarding-profile-destinations"],
+    ),
+    to(
+        "type.pac_file.forwarding_rules.connectivity",
+        &["forwarding-profile-regional-and-custom-proxies"],
+    ),
+    to(
+        "type.global_protect_proxy.forwarding_rules.user_locations",
+        &["forwarding-profile-user-locations"],
+    ),
+    to(
+        "type.global_protect_proxy.forwarding_rules.destinations",
+        &["forwarding-profile-destinations"],
+    ),
+    to(
+        "type.global_protect_proxy.forwarding_rules.connectivity",
+        &["forwarding-profile-regional-and-custom-proxies"],
+    ),
+    to(
+        "type.ztna_agent.forwarding_rules.user_locations",
+        &["forwarding-profile-user-locations"],
+    ),
+    to(
+        "type.ztna_agent.forwarding_rules.source_applications",
+        &["forwarding-profile-source-applications"],
+    ),
+    to(
+        "type.ztna_agent.forwarding_rules.destinations",
+        &["forwarding-profile-destinations"],
+    ),
+    to(
+        "type.ztna_agent.forwarding_rules.connectivity",
+        &["forwarding-profile-regional-and-custom-proxies"],
+    ),
+];
+const NTP_KEYS: &[&str] = &[
+    "services.ntp_servers.primary_ntp_server.authentication_type.symmetric_key.algorithm.md5.authentication_key",
+    "services.ntp_servers.primary_ntp_server.authentication_type.symmetric_key.algorithm.sha1.authentication_key",
+    "services.ntp_servers.secondary_ntp_server.authentication_type.symmetric_key.algorithm.md5.authentication_key",
+    "services.ntp_servers.secondary_ntp_server.authentication_type.symmetric_key.algorithm.sha1.authentication_key",
+    "services.secure_proxy_password",
+];
+
+/// The app settings of an agent profile are name and value pairs. The value
+/// of every entry is hidden, except for the two names the spec defines,
+/// which are plain modes (`connect-method` and `tunnel-mtu`). Whether the
+/// API returns a passcode under another name was not seen, so every other
+/// entry counts as a secret.
+const APP_SETTINGS: &str = "gp_app_config.config.value@!connect-method,tunnel-mtu";
+
+/// A device setting: every folder defines at most one object, which has an
+/// `id` and no `name`, and the listing is a bare array (HTTP 500 when
+/// `limit` and `offset` are sent, seen live).
+const fn device_setting(name: &'static str, path: &'static str) -> Collection {
+    collection(name, path)
+        .bare()
+        .single()
+        .by_listed_folder_name()
+}
+
+/// A collection of the mobile-agent API, which exists in the folder
+/// `Mobile Users` only and takes the folder as a query parameter.
+const fn mobile_agent(name: &'static str, path: &'static str) -> Collection {
+    collection(name, path)
+        .bound_to(MOBILE_USERS)
+        .folder_in(FolderIn::Query)
 }
 
 /// Config collections exported per snapshot, in dependency order (objects
@@ -940,6 +1199,22 @@ pub const EXPORT_PATHS: &[Collection] = &[
         "/config/security/v1/decryption-exclusions",
     ),
     collection("profile-groups", "/config/security/v1/profile-groups").refs(PROFILE_GROUP_REFS),
+    // Item 19: three more collections of the standard shape.
+    collection(
+        "advanced-device-objects",
+        "/config/objects/v1/advanced-device-objects",
+    )
+    .by_listed_folder_name(),
+    collection("application-tags", "/config/objects/v1/application-tags")
+        .by_listed_folder_name()
+        .refs(&[to("tags", &["tags"])]),
+    collection(
+        "saas-tenant-restrictions",
+        "/config/security/v1/saas-tenant-restrictions",
+    )
+    .by_listed_folder_name()
+    .refs(&[to("saas_edl", &["external-dynamic-lists"])])
+    .never_written(NO_ADDRESS),
     rules("security-rules", PRE),
     rules("security-rules-post", POST),
     // The other rulebases (item 18). The first four have a working
@@ -1010,22 +1285,333 @@ pub const EXPORT_PATHS: &[Collection] = &[
     .by_listed_folder_name(),
 ];
 
+/// The collections whose shape differs from the one `EXPORT_PATHS` holds
+/// (roadmap item 19), read by default like those. Each differs in what its
+/// entry says: the answer is a bare array or one object (`answer`), the
+/// objects have no `name` (`identity`), a write names its object in
+/// another way (`address`, `folder_in`), or only some folders have the
+/// collection (`bound_to`). They rank after `EXPORT_PATHS`, and among
+/// themselves in dependency order.
+pub const SHAPED_PATHS: &[Collection] = &[
+    collection(
+        "route-access-lists",
+        "/config/network/v1/route-access-lists",
+    )
+    .bare()
+    .by_listed_folder_name(),
+    collection(
+        "route-prefix-lists",
+        "/config/network/v1/route-prefix-lists",
+    )
+    .bare()
+    .by_listed_folder_name(),
+    collection(
+        "authentication-portals",
+        "/config/identity/v1/authentication-portals",
+    )
+    .single()
+    .refs(&[
+        to(
+            "authentication_profile",
+            &["authentication-profiles", "authentication-sequences"],
+        ),
+        to("certificate_profile", &["certificate-profiles"]),
+        to("tls_service_profile", &["tls-service-profiles"]),
+    ]),
+    collection(
+        "anti-spyware-signatures",
+        "/config/security/v1/anti-spyware-signatures",
+    )
+    .keyed_by("threat_id"),
+    collection(
+        "ssl-decryption-settings",
+        "/config/security/v1/ssl-decryption-settings",
+    )
+    .single()
+    .by_listed_folder_name()
+    .refs(&[
+        to(
+            "ssl_decrypt.forward_trust_certificate.rsa",
+            &["certificates"],
+        ),
+        to(
+            "ssl_decrypt.forward_trust_certificate.ecdsa",
+            &["certificates"],
+        ),
+        to(
+            "ssl_decrypt.forward_untrust_certificate.rsa",
+            &["certificates"],
+        ),
+        to(
+            "ssl_decrypt.forward_untrust_certificate.ecdsa",
+            &["certificates"],
+        ),
+    ])
+    .never_written(NO_ADDRESS),
+    collection(
+        "url-admin-override",
+        "/config/security/v1/url-admin-override",
+    )
+    .single()
+    .by_listed_folder_name()
+    .secrets(&["password"])
+    .refs(&[to("ssl_tls_service_profile", &["tls-service-profiles"])])
+    .never_written(NO_UPDATE),
+    device_setting(
+        "authentication-settings",
+        "/config/device/v1/authentication-settings",
+    )
+    .refs(&[
+        to(
+            "authentication.authentication_profile",
+            &["authentication-profiles", "authentication-sequences"],
+        ),
+        to(
+            "authentication.certificate_profile",
+            &["certificate-profiles"],
+        ),
+    ]),
+    device_setting("autoscale", "/config/device/v1/autoscale")
+        .secrets(&["azure_advanced_metrics.instrumentation_key"])
+        .never_written(NO_ADDRESS),
+    device_setting(
+        "content-id-settings",
+        "/config/device/v1/content-id-settings",
+    ),
+    device_setting(
+        "device-redistribution-collector",
+        "/config/device/v1/device-redistribution-collector",
+    ),
+    device_setting("general-settings", "/config/device/v1/general-settings").refs(&[to(
+        "general.ssl_tls_service_profile",
+        &["tls-service-profiles"],
+    )]),
+    device_setting(
+        "management-interface",
+        "/config/device/v1/management-interface",
+    ),
+    device_setting(
+        "motd-banner-settings",
+        "/config/device/v1/motd-banner-settings",
+    ),
+    device_setting("service-route", "/config/device/v1/service-route"),
+    device_setting("service-settings", "/config/device/v1/service-settings").secrets(NTP_KEYS),
+    device_setting("session-settings", "/config/device/v1/session-settings"),
+    device_setting("session-timeouts", "/config/device/v1/session-timeouts"),
+    device_setting("tcp-settings", "/config/device/v1/tcp-settings"),
+    device_setting("update-schedule", "/config/device/v1/update-schedule"),
+    device_setting("vpn-settings", "/config/device/v1/vpn-settings"),
+    collection(
+        "device-context-segments",
+        "/config/objects/v1/device-context-segments",
+    )
+    .bound_to(ROOT),
+    collection(
+        "device-context-segment-association",
+        "/config/device/v1/device-context-segment-association",
+    )
+    .bound_to(ROOT),
+    collection("auto-vpn-clusters", "/config/network/v1/auto-vpn-clusters")
+        .bound_to(ROOT)
+        .folder_in(FolderIn::Nowhere)
+        .refs(&[
+            to("branches.logical_router", &["logical-routers"]),
+            to("gateways.logical_router", &["logical-routers"]),
+            to(
+                "branches.bgp_redistribution_profile",
+                &["bgp-redistribution-profiles"],
+            ),
+            to(
+                "gateways.bgp_redistribution_profile",
+                &["bgp-redistribution-profiles"],
+            ),
+        ]),
+    collection("auto-vpn-settings", "/config/network/v1/auto-vpn-settings")
+        .object()
+        .bound_to(ROOT),
+    collection(
+        "shared-infrastructure-settings",
+        "/config/deployment/v1/shared-infrastructure-settings",
+    )
+    .object()
+    .bound_to(PRISMA_ACCESS)
+    .secrets(&["api_key", "egress_ip_notification_url"])
+    .never_written(PROVISIONS),
+    collection(
+        "internal-dns-servers",
+        "/config/deployment/v1/internal-dns-servers",
+    )
+    .bound_to(PRISMA_ACCESS)
+    .folder_in(FolderIn::Nowhere),
+    collection(
+        "bandwidth-allocations",
+        "/config/deployment/v1/bandwidth-allocations",
+    )
+    .bound_to(REMOTE_NETWORKS)
+    .refs(&[to("qos.profile", &["qos-profiles"])])
+    .never_written(PROVISIONS),
+    collection("remote-networks", "/config/deployment/v1/remote-networks")
+        .bound_to(REMOTE_NETWORKS)
+        .strip(&["details"])
+        .secrets(&[
+            "protocol.bgp.secret",
+            "protocol.bgp_peer.secret",
+            "ecmp_tunnels.protocol.bgp.secret",
+        ])
+        .refs(&[
+            to("ipsec_tunnel", &["ipsec-tunnels"]),
+            to("secondary_ipsec_tunnel", &["ipsec-tunnels"]),
+            to("ecmp_tunnels.ipsec_tunnel", &["ipsec-tunnels"]),
+        ]),
+    collection("sites", "/config/deployment/v1/sites")
+        .bound_to(REMOTE_NETWORKS)
+        .folder_in(FolderIn::Nowhere)
+        .refs(&[
+            to("members.remote_network", &["remote-networks"]),
+            to("qos.profile", &["qos-profiles"]),
+        ]),
+    collection(
+        "service-connections",
+        "/config/deployment/v1/service-connections",
+    )
+    .bound_to(SERVICE_CONNECTIONS)
+    .folder_in(FolderIn::Nowhere)
+    .secrets(&["bgp_peer.secret", "protocol.bgp.secret"])
+    .refs(&[
+        to("ipsec_tunnel", &["ipsec-tunnels"]),
+        to("secondary_ipsec_tunnel", &["ipsec-tunnels"]),
+        to("qos.qos_profile", &["qos-profiles"]),
+        peer("backup_SC", &["service-connections"]),
+    ]),
+    collection(
+        "service-connection-groups",
+        "/config/deployment/v1/service-connection-groups",
+    )
+    .bound_to(SERVICE_CONNECTIONS)
+    .folder_in(FolderIn::Nowhere)
+    .refs(&[to("target", &["service-connections"])]),
+    collection(
+        "traffic-steering-rules",
+        "/config/deployment/v1/traffic-steering-rules",
+    )
+    .bound_to(SERVICE_CONNECTIONS)
+    .folder_in(FolderIn::Query)
+    .in_order()
+    .refs(&[
+        to("source", ADDRESS_KINDS),
+        to("destination", ADDRESS_KINDS),
+        to("service", SERVICE_KINDS),
+        to("category", CATEGORY_KINDS),
+        to("action.forward.target", &["service-connection-groups"]),
+    ]),
+    collection("bgp-routing", "/config/deployment/v1/bgp-routing")
+        .object()
+        .bound_to(SERVICE_CONNECTIONS),
+    Collection {
+        answer: Answer::Bare,
+        ..mobile_agent(
+            "mobile-agent-infrastructure-settings",
+            "/config/mobile-agent/v1/infrastructure-settings",
+        )
+    }
+    .refs(&[to(
+        "portal_hostname.custom_domain.ssl_tls_service_profile",
+        &["tls-service-profiles"],
+    )])
+    .never_written(PROVISIONS),
+    mobile_agent(
+        "mobile-agent-locations",
+        "/config/mobile-agent/v1/locations",
+    )
+    .object()
+    .never_written(PROVISIONS),
+    mobile_agent(
+        "mobile-agent-global-settings",
+        "/config/mobile-agent/v1/global-settings",
+    )
+    .object(),
+    mobile_agent(
+        "mobile-agent-authentication-settings",
+        "/config/mobile-agent/v1/authentication-settings",
+    )
+    .by_name()
+    .in_order()
+    .refs(&[to(
+        "authentication_profile",
+        &["authentication-profiles", "authentication-sequences"],
+    )]),
+    mobile_agent("agent-profiles", "/config/mobile-agent/v1/agent-profiles")
+        .by_name()
+        .in_order()
+        .secrets(&[
+            "agent_ui.passcode",
+            "agent_ui.uninstall_password",
+            APP_SETTINGS,
+        ])
+        .refs(COOKIE_CERT_REFS),
+    mobile_agent("tunnel-profiles", "/config/mobile-agent/v1/tunnel-profiles")
+        .by_name()
+        .in_order()
+        .refs(COOKIE_CERT_REFS),
+    mobile_agent(
+        "forwarding-profile-destinations",
+        "/config/mobile-agent/v1/forwarding-profile-destinations",
+    ),
+    mobile_agent(
+        "forwarding-profile-source-applications",
+        "/config/mobile-agent/v1/forwarding-profile-source-applications",
+    ),
+    mobile_agent(
+        "forwarding-profile-user-locations",
+        "/config/mobile-agent/v1/forwarding-profile-user-locations",
+    ),
+    mobile_agent(
+        "forwarding-profile-regional-and-custom-proxies",
+        "/config/mobile-agent/v1/forwarding-profile-regional-and-custom-proxies",
+    ),
+    mobile_agent(
+        "forwarding-profiles",
+        "/config/mobile-agent/v1/forwarding-profiles",
+    )
+    .refs(FORWARDING_PROFILE_REFS),
+];
+
 /// Collections that are read only when `--collection` names them, because
-/// listing one takes minutes. They rank after `EXPORT_PATHS`; the import
+/// listing one takes minutes. They rank after `SHAPED_PATHS`; the import
 /// planner still writes an object before the objects that refer to it.
 ///
 /// `applications`: every folder lists the predefined catalog (11,218
 /// entries on the lab tenant, each name twice, about 15 s per page), so the
 /// predefined entries are left out and only custom applications are kept.
-pub const ON_REQUEST_PATHS: &[Collection] = &[Collection {
-    drop_predefined: true,
-    page_size: Some(1000),
-    ..collection("applications", "/config/objects/v1/applications")
-}];
+///
+/// `vulnerability-protection-signatures`: every folder lists 25,491
+/// predefined entries (26 pages, about two minutes per folder on the lab
+/// tenant), which are left out. A custom one is identified by `threat_id`.
+pub const ON_REQUEST_PATHS: &[Collection] = &[
+    Collection {
+        drop_predefined: true,
+        page_size: Some(1000),
+        ..collection("applications", "/config/objects/v1/applications")
+    },
+    Collection {
+        drop_predefined: true,
+        page_size: Some(1000),
+        ..collection(
+            "vulnerability-protection-signatures",
+            "/config/security/v1/vulnerability-protection-signatures",
+        )
+    }
+    .keyed_by("threat_id"),
+];
+
+/// The collections a run without `--collection` reads, in rank order.
+pub fn default_collections() -> impl Iterator<Item = &'static Collection> {
+    EXPORT_PATHS.iter().chain(SHAPED_PATHS)
+}
 
 /// Every collection the tool knows, in rank order.
 pub fn all_collections() -> impl Iterator<Item = &'static Collection> {
-    EXPORT_PATHS.iter().chain(ON_REQUEST_PATHS)
+    default_collections().chain(ON_REQUEST_PATHS)
 }
 
 /// The collection named `name` and its dependency rank.
@@ -1033,22 +1619,23 @@ pub fn collection_named(name: &str) -> Option<(usize, &'static Collection)> {
     all_collections().enumerate().find(|(_, c)| c.name == name)
 }
 
-/// True when `collections` holds every collection of `EXPORT_PATHS`, so
-/// the selection is no narrower than a run without `--collection`.
+/// True when `collections` holds every collection of `EXPORT_PATHS`. Such
+/// a selection counts as a whole one: tenant-level config is read with it.
+/// A snapshot from before item 19 holds exactly these, so the shaped
+/// collections are not asked for here.
 pub fn covers_default(collections: &[&Collection]) -> bool {
     EXPORT_PATHS
         .iter()
         .all(|e| collections.iter().any(|c| c.name == e.name))
 }
 
-/// The collections of `EXPORT_PATHS` whose objects can name an object of
+/// The collections of the default set whose objects can name an object of
 /// one of `targets`: the ones with a reference to it, and every collection
 /// when `tags` is a target, because any object can carry a tag. The import
 /// reads them so that a delete is checked against every possible referrer.
 pub fn referrers_of(targets: &[&Collection]) -> Vec<&'static Collection> {
     let named = |name: &str| targets.iter().any(|t| t.name == name);
-    EXPORT_PATHS
-        .iter()
+    default_collections()
         .filter(|c| {
             named("tags")
                 || c.refs
@@ -1058,22 +1645,22 @@ pub fn referrers_of(targets: &[&Collection]) -> Vec<&'static Collection> {
         .collect()
 }
 
-/// The word that stands for every collection of `EXPORT_PATHS` in a
-/// `--collection` list.
+/// The word that stands for every collection of the default set
+/// (`EXPORT_PATHS` and `SHAPED_PATHS`) in a `--collection` list.
 pub const DEFAULT_SET: &str = "default";
 
 /// Looks up the collections `names` gives, in rank order. `default` stands
-/// for every collection of `EXPORT_PATHS`, so `default` plus `applications`
-/// selects everything. An empty list selects the default set. An unknown
-/// name is an error that shows the name escaped.
+/// for every collection of the default set, so `default` plus the names of
+/// `ON_REQUEST_PATHS` selects everything. An empty list selects the default
+/// set. An unknown name is an error that shows the name escaped.
 pub fn select_collections(names: &[String]) -> Result<Vec<&'static Collection>, String> {
     if names.is_empty() {
-        return Ok(EXPORT_PATHS.iter().collect());
+        return Ok(default_collections().collect());
     }
     let mut wanted = vec![false; all_collections().count()];
     for name in names {
         if name == DEFAULT_SET {
-            wanted[..EXPORT_PATHS.len()].fill(true);
+            wanted[..default_collections().count()].fill(true);
             continue;
         }
         match collection_named(name) {
@@ -1085,7 +1672,7 @@ pub fn select_collections(names: &[String]) -> Result<Vec<&'static Collection>, 
                     "`{}` is not a collection. `{DEFAULT_SET}` stands for these: {}. Read \
                      only when named: {}",
                     crate::text::printable(name),
-                    list(EXPORT_PATHS),
+                    [list(EXPORT_PATHS), list(SHAPED_PATHS)].join(", "),
                     list(ON_REQUEST_PATHS),
                 ));
             }
@@ -1103,7 +1690,7 @@ pub fn select_collections(names: &[String]) -> Result<Vec<&'static Collection>, 
 /// keeps the server's order.
 pub fn snippet_collections(collections: &[&Collection]) -> Vec<&'static Collection> {
     let mut found: Vec<&'static Collection> = Vec::new();
-    for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+    for c in EXPORT_PATHS.iter().filter(|c| c.rulebase().is_some()) {
         let wanted = collections.iter().any(|w| w.ordered && w.path == c.path);
         if wanted && !found.iter().any(|f| f.path == c.path) {
             found.push(c);
@@ -1470,7 +2057,9 @@ impl ScmClient {
                 let size = c.page_size.unwrap_or(self.page_size).to_string();
                 let mut query = vec![("folder", *folder)];
                 query.extend_from_slice(c.query);
-                query.extend([("limit", size.as_str()), ("offset", "0")]);
+                if c.answer == Answer::Paged {
+                    query.extend([("limit", size.as_str()), ("offset", "0")]);
+                }
                 format!("{BASE_URL}{}?{}", c.path, http::encode_pairs(&query))
             })
             .collect();
@@ -1511,6 +2100,9 @@ impl ScmClient {
         collection: &Collection,
         folder: &str,
     ) -> Result<Vec<Value>, ClientError> {
+        if collection.answer != Answer::Paged {
+            return self.list_unpaged(collection, folder);
+        }
         let usual = self.page_size;
         if let Some(size) = collection.page_size {
             self.page_size = size;
@@ -1524,6 +2116,52 @@ impl ScmClient {
                 body: "a count and no rules".to_string(),
             }),
             other => other,
+        }
+    }
+
+    /// Lists a collection whose answer is not paged: one GET with `folder`
+    /// and the collection's fixed query, and no `limit` or `offset`. A
+    /// `Bare` answer must be an array of objects. An `Object` answer must
+    /// be one object, which is the only item; an empty object means the
+    /// folder has none. An object that holds only a count is what the API
+    /// sends for a folder it does not serve (see `is_count_only`), and the
+    /// envelope of a paged list is an error, so neither is stored as the
+    /// settings object.
+    fn list_unpaged(
+        &mut self,
+        collection: &Collection,
+        folder: &str,
+    ) -> Result<Vec<Value>, ClientError> {
+        let path = collection.path;
+        let invalid = |msg: String| ClientError::InvalidJson {
+            method: Method::Get,
+            path: path.to_string(),
+            msg,
+        };
+        let mut query = vec![("folder", folder)];
+        query.extend_from_slice(collection.query);
+        let body = self.get_json(path, &query)?;
+        match (collection.answer, body) {
+            (Answer::Object, Value::Object(fields)) if fields.is_empty() => Ok(Vec::new()),
+            (Answer::Object, body @ Value::Object(_))
+                if is_count_only(std::slice::from_ref(&body)) =>
+            {
+                Err(ClientError::FolderUnavailable {
+                    path: path.to_string(),
+                    status: 200,
+                    body: "a count and no settings object".to_string(),
+                })
+            }
+            (Answer::Object, Value::Object(fields)) if is_paged_envelope(&fields) => Err(invalid(
+                "the response is a paged list and not one object".to_string(),
+            )),
+            (Answer::Object, body @ Value::Object(_)) => Ok(vec![body]),
+            (Answer::Object, _) => Err(invalid("the response is not an object".to_string())),
+            (_, Value::Array(items)) => match items.iter().position(|v| v.as_object().is_none()) {
+                Some(i) => Err(invalid(format!("item {i} of the list is not an object"))),
+                None => Ok(items),
+            },
+            _ => Err(invalid("the response is not an array".to_string())),
         }
     }
 
@@ -1671,8 +2309,18 @@ impl ScmClient {
         folder: &str,
         object: &Value,
     ) -> Result<Value, ClientError> {
+        if collection.address == Address::Whole {
+            return Err(no_request(collection, "create"));
+        }
         let body = write_body(collection, folder, object)?;
-        let resp = self.send(Method::Post, collection.path, collection.query, Some(&body))?;
+        if collection.address == Address::Name {
+            named(body.get("name").and_then(Value::as_str))?;
+        }
+        let mut query = collection.query.to_vec();
+        if collection.folder_in == FolderIn::Query {
+            query.push(("folder", folder));
+        }
+        let resp = self.send(Method::Post, collection.path, &query, Some(&body))?;
         parse_object(Method::Post, collection.path, &resp)
     }
 
@@ -1687,10 +2335,73 @@ impl ScmClient {
         folder: &str,
         object: &Value,
     ) -> Result<Value, ClientError> {
+        if collection.address != Address::Id {
+            return Err(no_request(collection, "update by id"));
+        }
         let path = item_path(collection.path, id)?;
         let body = write_body(collection, folder, object)?;
         let resp = self.send(Method::Put, &path, &[], Some(&body))?;
         parse_object(Method::Put, &path, &resp)
+    }
+
+    /// Replaces an object of a collection that is addressed by name
+    /// (`Address::Name`): `PUT <collection path>?folder=<folder>` with the
+    /// object, whose `name` says which one is meant. Built from the spec of
+    /// the mobile-agent API; it never ran against a tenant.
+    pub fn update_named(
+        &mut self,
+        collection: &Collection,
+        folder: &str,
+        object: &Value,
+    ) -> Result<Value, ClientError> {
+        if collection.address != Address::Name {
+            return Err(no_request(collection, "update by name"));
+        }
+        let body = write_body(collection, folder, object)?;
+        named(body.get("name").and_then(Value::as_str))?;
+        let query = [("folder", folder)];
+        let resp = self.send(Method::Put, collection.path, &query, Some(&body))?;
+        parse_object(Method::Put, collection.path, &resp)
+    }
+
+    /// Deletes the object `name` of a collection that is addressed by name:
+    /// `DELETE <collection path>?name=<name>&folder=<folder>`. Spec only.
+    pub fn delete_named(
+        &mut self,
+        collection: &Collection,
+        folder: &str,
+        name: &str,
+    ) -> Result<(), ClientError> {
+        never_written(collection)?;
+        if collection.address != Address::Name {
+            return Err(no_request(collection, "delete by name"));
+        }
+        if folder.is_empty() {
+            return Err(ClientError::BadArgument(
+                "the folder name is empty".to_string(),
+            ));
+        }
+        named(Some(name))?;
+        let query = [("name", name), ("folder", folder)];
+        self.send(Method::Delete, collection.path, &query, None)?;
+        Ok(())
+    }
+
+    /// Replaces the one object of a collection that has no create or delete
+    /// (`Address::Whole`): `PUT <collection path>` with the object and no
+    /// query. Spec only.
+    pub fn replace(
+        &mut self,
+        collection: &Collection,
+        folder: &str,
+        object: &Value,
+    ) -> Result<Value, ClientError> {
+        if collection.address != Address::Whole {
+            return Err(no_request(collection, "replace"));
+        }
+        let body = write_body(collection, folder, object)?;
+        let resp = self.send(Method::Put, collection.path, &[], Some(&body))?;
+        parse_object(Method::Put, collection.path, &resp)
     }
 
     /// Deletes the object `id`: `DELETE <collection path>/<id>` with no query
@@ -1698,6 +2409,9 @@ impl ScmClient {
     /// the body is ignored. An object that is still referenced is a 409.
     pub fn delete(&mut self, collection: &Collection, id: &str) -> Result<(), ClientError> {
         never_written(collection)?;
+        if collection.address != Address::Id {
+            return Err(no_request(collection, "delete by id"));
+        }
         let path = item_path(collection.path, id)?;
         self.send(Method::Delete, &path, &[], None)?;
         Ok(())
@@ -2062,6 +2776,15 @@ fn is_count_only(items: &[Value]) -> bool {
     }
 }
 
+/// True for an object that is the envelope of a paged list (a `data` array
+/// next to `total`, `limit`, or `offset`) and so no settings object.
+fn is_paged_envelope(fields: &json::Map) -> bool {
+    matches!(fields.get("data"), Some(Value::Array(_)))
+        && ["total", "limit", "offset"]
+            .iter()
+            .any(|k| fields.contains_key(*k))
+}
+
 /// True for the HTTP 400 bodies the live API sends when a list request
 /// names a `snippet` it does not know: `API_I00013` with `details.message`
 /// "Snippet <name> doesn't exist. ...", and `PRISMA_ACCESS_API_I00013` with
@@ -2207,8 +2930,32 @@ fn never_written(collection: &Collection) -> Result<(), ClientError> {
     }
 }
 
-/// Builds the body of a create or update: `object` with `folder` set and
-/// without `id`, which the spec marks read-only.
+/// Refuses a missing name and one that is only whitespace, for a request
+/// that names its object by name.
+fn named(name: Option<&str>) -> Result<(), ClientError> {
+    match name {
+        Some(name) if is_usable_name(name) => Ok(()),
+        _ => Err(ClientError::BadArgument(
+            "the object name is empty".to_string(),
+        )),
+    }
+}
+
+/// True when `name` can name an object in a request: it holds more than
+/// whitespace.
+pub fn is_usable_name(name: &str) -> bool {
+    !name.trim().is_empty()
+}
+
+/// The error for a write request the API does not have for `collection`.
+fn no_request(collection: &Collection, what: &str) -> ClientError {
+    ClientError::BadArgument(format!("{} has no {what} request", collection.name))
+}
+
+/// Builds the body of a create or update: `object` without `id`, which the
+/// spec marks read-only, and with `folder` set when the collection takes
+/// the folder in the body (`FolderIn::Body`). For any other collection the
+/// body holds no `folder`.
 ///
 /// The spec requires exactly one of `folder`, `snippet`, and `device` in the
 /// body, so an object that names a snippet or a device is refused, and so is
@@ -2241,7 +2988,14 @@ fn write_body(collection: &Collection, folder: &str, object: &Value) -> Result<V
     }
     let mut map = map.clone();
     map.remove("id");
-    map.insert("folder".to_string(), Value::from(folder));
+    match collection.folder_in {
+        FolderIn::Body => {
+            map.insert("folder".to_string(), Value::from(folder));
+        }
+        FolderIn::Query | FolderIn::Nowhere => {
+            map.remove("folder");
+        }
+    }
     Ok(Value::from(map))
 }
 
@@ -2251,6 +3005,71 @@ pub fn write_refusal(collection: &Collection, folder: &str, object: &Value) -> O
     match write_body(collection, folder, object) {
         Err(ClientError::BadArgument(msg)) => Some(msg),
         _ => None,
+    }
+}
+
+/// The items of the fixture `tests/fixtures/api/<name>.json` of a
+/// collection, read as its answer shape says.
+#[cfg(test)]
+pub(crate) fn fixture_items(c: &Collection) -> Vec<Value> {
+    let path = format!(
+        "{}/tests/fixtures/api/{}.json",
+        env!("CARGO_MANIFEST_DIR"),
+        c.name
+    );
+    let body = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let mut page = json::parse(&body).unwrap();
+    match c.answer {
+        Answer::Object => vec![page],
+        Answer::Bare => page.as_array().expect("an array").clone(),
+        Answer::Paged => match page.get_mut("data").map(Value::take) {
+            Some(Value::Array(items)) => items,
+            _ => panic!("{path} has no data array"),
+        },
+    }
+}
+
+/// The default collections an export asks for the folder `folder`.
+#[cfg(test)]
+pub(crate) fn asked_in(folder: &str) -> Vec<&'static Collection> {
+    default_collections().filter(|c| c.serves(folder)).collect()
+}
+
+/// The answer of a collection that holds `items`, in the shape the
+/// collection answers with.
+#[cfg(test)]
+pub(crate) fn answer_of(c: &Collection, items: &[Value]) -> String {
+    match c.answer {
+        Answer::Paged => {
+            let mut page = json::Map::new();
+            page.insert("data".to_string(), Value::Array(items.to_vec()));
+            page.insert("total".to_string(), Value::from(items.len() as u64));
+            Value::from(page).to_string()
+        }
+        Answer::Bare => Value::Array(items.to_vec()).to_string(),
+        Answer::Object => match items {
+            [] => "{}".to_string(),
+            [one] => one.to_string(),
+            _ => panic!("{} holds one object", c.name),
+        },
+    }
+}
+
+/// Queues an answer for every shaped collection an export asks for
+/// `folder`: `refusal` as an HTTP 400 body, or else an empty answer. A test
+/// that refuses a folder calls this for the folders before it too, because
+/// the shaped collections have one queue.
+#[cfg(test)]
+pub(crate) fn queue_shaped(
+    t: &crate::http::fake::FakeTransport,
+    folder: &str,
+    refusal: Option<&str>,
+) {
+    for c in SHAPED_PATHS.iter().filter(|c| c.serves(folder)) {
+        match refusal {
+            Some(body) => t.respond_shaped_for(c.name, 400, body),
+            None => t.respond_shaped_for(c.name, 200, &answer_of(c, &[])),
+        };
     }
 }
 
@@ -2435,19 +3254,33 @@ mod tests {
             let (name, path) = (c.name, c.path);
             let body = fixture_for(name);
             let fixture = json::parse(&body).unwrap();
-            let total = fixture["total"].as_u64().unwrap() as usize;
+            let total = match c.answer {
+                Answer::Paged => fixture["total"].as_u64().unwrap() as usize,
+                Answer::Bare => fixture.as_array().unwrap().len(),
+                Answer::Object => 1,
+            };
 
             let t = FakeTransport::default();
-            t.respond(200, &token_body("tok-1", 900))
-                .respond(200, &body);
-            let items = client(&t, 200).list_all(path, "Shared", c.query).unwrap();
+            t.respond(200, &token_body("tok-1", 900));
+            match SHAPED_PATHS.iter().any(|s| s.name == name) {
+                true => t.respond_shaped(200, &body),
+                false => t.respond(200, &body),
+            };
+            let items = client(&t, 200).list_collection(c, "Shared").unwrap();
 
             assert_eq!(items.len(), total, "{name}");
             assert!(
-                items.iter().all(|i| i["name"].as_str().is_some()),
-                "{name}: every item has a name"
+                items.iter().all(|i| c.key_of(i).is_some()),
+                "{name}: every item has what identifies it"
             );
-            assert_eq!(t.requests().len(), 2, "{name}: one page is enough");
+            let requests = t.all_requests();
+            assert_eq!(requests.len(), 2, "{name}: one page is enough");
+            assert!(requests[1].url.contains(&format!("{path}?folder=Shared")));
+            assert_eq!(
+                requests[1].url.contains("limit="),
+                c.answer == Answer::Paged,
+                "{name}: only a paged listing sends limit and offset"
+            );
         }
     }
 
@@ -4114,6 +4947,12 @@ mod tests {
                 "data_filtering",
                 &["data-filtering-profiles"],
             ),
+            ("application-tags", "tags", &["tags"]),
+            (
+                "saas-tenant-restrictions",
+                "saas_edl",
+                &["external-dynamic-lists"],
+            ),
             (
                 "security-rules",
                 "source",
@@ -5114,6 +5953,223 @@ mod tests {
                 &["network_packet_broker_profiles"],
             ),
             ("network_packet_broker_rules-post", "group_tag", &["tags"]),
+            (
+                "authentication-portals",
+                "authentication_profile",
+                &["authentication-profiles", "authentication-sequences"],
+            ),
+            (
+                "authentication-portals",
+                "certificate_profile",
+                &["certificate-profiles"],
+            ),
+            (
+                "authentication-portals",
+                "tls_service_profile",
+                &["tls-service-profiles"],
+            ),
+            (
+                "ssl-decryption-settings",
+                "ssl_decrypt.forward_trust_certificate.rsa",
+                &["certificates"],
+            ),
+            (
+                "ssl-decryption-settings",
+                "ssl_decrypt.forward_trust_certificate.ecdsa",
+                &["certificates"],
+            ),
+            (
+                "ssl-decryption-settings",
+                "ssl_decrypt.forward_untrust_certificate.rsa",
+                &["certificates"],
+            ),
+            (
+                "ssl-decryption-settings",
+                "ssl_decrypt.forward_untrust_certificate.ecdsa",
+                &["certificates"],
+            ),
+            (
+                "url-admin-override",
+                "ssl_tls_service_profile",
+                &["tls-service-profiles"],
+            ),
+            (
+                "authentication-settings",
+                "authentication.authentication_profile",
+                &["authentication-profiles", "authentication-sequences"],
+            ),
+            (
+                "authentication-settings",
+                "authentication.certificate_profile",
+                &["certificate-profiles"],
+            ),
+            (
+                "general-settings",
+                "general.ssl_tls_service_profile",
+                &["tls-service-profiles"],
+            ),
+            (
+                "auto-vpn-clusters",
+                "branches.logical_router",
+                &["logical-routers"],
+            ),
+            (
+                "auto-vpn-clusters",
+                "gateways.logical_router",
+                &["logical-routers"],
+            ),
+            (
+                "auto-vpn-clusters",
+                "branches.bgp_redistribution_profile",
+                &["bgp-redistribution-profiles"],
+            ),
+            (
+                "auto-vpn-clusters",
+                "gateways.bgp_redistribution_profile",
+                &["bgp-redistribution-profiles"],
+            ),
+            ("bandwidth-allocations", "qos.profile", &["qos-profiles"]),
+            ("remote-networks", "ipsec_tunnel", &["ipsec-tunnels"]),
+            (
+                "remote-networks",
+                "secondary_ipsec_tunnel",
+                &["ipsec-tunnels"],
+            ),
+            (
+                "remote-networks",
+                "ecmp_tunnels.ipsec_tunnel",
+                &["ipsec-tunnels"],
+            ),
+            ("sites", "members.remote_network", &["remote-networks"]),
+            ("sites", "qos.profile", &["qos-profiles"]),
+            ("service-connections", "ipsec_tunnel", &["ipsec-tunnels"]),
+            (
+                "service-connections",
+                "secondary_ipsec_tunnel",
+                &["ipsec-tunnels"],
+            ),
+            ("service-connections", "qos.qos_profile", &["qos-profiles"]),
+            ("service-connections", "backup_SC", &["service-connections"]),
+            (
+                "service-connection-groups",
+                "target",
+                &["service-connections"],
+            ),
+            (
+                "traffic-steering-rules",
+                "source",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "traffic-steering-rules",
+                "destination",
+                &[
+                    "addresses",
+                    "address-groups",
+                    "regions",
+                    "external-dynamic-lists",
+                ],
+            ),
+            (
+                "traffic-steering-rules",
+                "service",
+                &["services", "service-groups"],
+            ),
+            (
+                "traffic-steering-rules",
+                "category",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "traffic-steering-rules",
+                "action.forward.target",
+                &["service-connection-groups"],
+            ),
+            (
+                "mobile-agent-infrastructure-settings",
+                "portal_hostname.custom_domain.ssl_tls_service_profile",
+                &["tls-service-profiles"],
+            ),
+            (
+                "mobile-agent-authentication-settings",
+                "authentication_profile",
+                &["authentication-profiles", "authentication-sequences"],
+            ),
+            (
+                "agent-profiles",
+                "authentication_override.cookie_encrypt_decrypt_cert",
+                &["certificates"],
+            ),
+            (
+                "agent-profiles",
+                "authentication_override.accept_cookie.cookie_encrypt_decrypt_cert",
+                &["certificates"],
+            ),
+            (
+                "tunnel-profiles",
+                "authentication_override.cookie_encrypt_decrypt_cert",
+                &["certificates"],
+            ),
+            (
+                "tunnel-profiles",
+                "authentication_override.accept_cookie.cookie_encrypt_decrypt_cert",
+                &["certificates"],
+            ),
+            (
+                "forwarding-profiles",
+                "type.pac_file.forwarding_rules.user_locations",
+                &["forwarding-profile-user-locations"],
+            ),
+            (
+                "forwarding-profiles",
+                "type.pac_file.forwarding_rules.destinations",
+                &["forwarding-profile-destinations"],
+            ),
+            (
+                "forwarding-profiles",
+                "type.pac_file.forwarding_rules.connectivity",
+                &["forwarding-profile-regional-and-custom-proxies"],
+            ),
+            (
+                "forwarding-profiles",
+                "type.global_protect_proxy.forwarding_rules.user_locations",
+                &["forwarding-profile-user-locations"],
+            ),
+            (
+                "forwarding-profiles",
+                "type.global_protect_proxy.forwarding_rules.destinations",
+                &["forwarding-profile-destinations"],
+            ),
+            (
+                "forwarding-profiles",
+                "type.global_protect_proxy.forwarding_rules.connectivity",
+                &["forwarding-profile-regional-and-custom-proxies"],
+            ),
+            (
+                "forwarding-profiles",
+                "type.ztna_agent.forwarding_rules.user_locations",
+                &["forwarding-profile-user-locations"],
+            ),
+            (
+                "forwarding-profiles",
+                "type.ztna_agent.forwarding_rules.source_applications",
+                &["forwarding-profile-source-applications"],
+            ),
+            (
+                "forwarding-profiles",
+                "type.ztna_agent.forwarding_rules.destinations",
+                &["forwarding-profile-destinations"],
+            ),
+            (
+                "forwarding-profiles",
+                "type.ztna_agent.forwarding_rules.connectivity",
+                &["forwarding-profile-regional-and-custom-proxies"],
+            ),
         ];
         let actual: Vec<(&str, &str, &[&str])> = all_collections()
             .flat_map(|c| c.refs.iter().map(|r| (c.name, r.field, r.to)))
@@ -5170,19 +6226,42 @@ mod tests {
             "sdwan-traffic-distribution-profiles",
             "data-objects",
             "data-filtering-profiles",
+            "advanced-device-objects",
+            "application-tags",
+            "saas-tenant-restrictions",
             "nat-rules",
             "nat-rules-post",
             "sdwan-rules",
             "sdwan-rules-post",
             "network_packet_broker_rules",
             "network_packet_broker_rules-post",
+            // Item 19 (live, 2026-12-07): `folder=Shared` is answered with
+            // the folder-missing body.
+            "route-access-lists",
+            "route-prefix-lists",
+            "ssl-decryption-settings",
+            "url-admin-override",
+            "authentication-settings",
+            "autoscale",
+            "content-id-settings",
+            "device-redistribution-collector",
+            "general-settings",
+            "management-interface",
+            "motd-banner-settings",
+            "service-route",
+            "service-settings",
+            "session-settings",
+            "session-timeouts",
+            "tcp-settings",
+            "update-schedule",
+            "vpn-settings",
         ];
         let actual: Vec<&str> = all_collections()
             .filter(|c| c.listed_folder_name)
             .map(|c| c.name)
             .collect();
         assert_eq!(actual, expected);
-        assert_eq!(actual.len(), 47);
+        assert_eq!(actual.len(), 68);
     }
 
     #[test]
@@ -5218,7 +6297,7 @@ mod tests {
         assert_eq!(referrers(&["security-rules"]), Vec::<&str>::new());
         assert_eq!(
             referrers(&["tags"]).len(),
-            EXPORT_PATHS.len(),
+            default_collections().count(),
             "anything can carry a tag"
         );
         assert!(covers_default(&EXPORT_PATHS.iter().collect::<Vec<_>>()));
@@ -5292,14 +6371,20 @@ mod tests {
                 "{}",
                 c.path
             );
+            // A mobile-agent collection whose path name another API also
+            // uses carries the API in its name.
+            let plain = c.name.strip_prefix("mobile-agent-").unwrap_or(c.name);
             assert!(
-                c.path.ends_with(c.name) || c.ordered,
+                c.path.ends_with(plain) || c.rulebase().is_some(),
                 "{} at {}",
                 c.name,
                 c.path
             );
         }
-        assert_eq!(seen.len(), EXPORT_PATHS.len() + ON_REQUEST_PATHS.len());
+        assert_eq!(
+            seen.len(),
+            EXPORT_PATHS.len() + SHAPED_PATHS.len() + ON_REQUEST_PATHS.len()
+        );
     }
 
     /// Dependency order: a collection ranks after the ones its objects can
@@ -5405,7 +6490,8 @@ mod tests {
                 .map(|c| c.name)
                 .collect()
         };
-        let default: Vec<&str> = EXPORT_PATHS.iter().map(|c| c.name).collect();
+        let default: Vec<&str> = default_collections().map(|c| c.name).collect();
+        assert_eq!(default.len(), EXPORT_PATHS.len() + SHAPED_PATHS.len());
         assert_eq!(names(&[]), default);
         assert_eq!(names(&["default"]), default);
         assert!(!default.contains(&"applications"));
@@ -5465,21 +6551,41 @@ mod tests {
     }
 
     #[test]
-    fn the_predefined_catalog_is_left_out_of_regions_and_applications_only() {
+    fn the_predefined_catalog_is_left_out_of_exactly_these() {
         let dropping: Vec<&str> = all_collections()
             .filter(|c| c.drop_predefined)
             .map(|c| c.name)
             .collect();
-        assert_eq!(dropping, ["regions", "applications"]);
+        assert_eq!(
+            dropping,
+            [
+                "regions",
+                "applications",
+                "vulnerability-protection-signatures"
+            ]
+        );
     }
 
     #[test]
-    fn certificates_are_the_only_collection_import_never_writes() {
+    fn the_collections_import_never_writes_are_exactly_these() {
         let never: Vec<&str> = all_collections()
             .filter(|c| matches!(c.writes, Writes::Never(_)))
             .map(|c| c.name)
             .collect();
-        assert_eq!(never, ["certificates"]);
+        assert_eq!(
+            never,
+            [
+                "certificates",
+                "saas-tenant-restrictions",
+                "ssl-decryption-settings",
+                "url-admin-override",
+                "autoscale",
+                "shared-infrastructure-settings",
+                "bandwidth-allocations",
+                "mobile-agent-infrastructure-settings",
+                "mobile-agent-locations",
+            ]
+        );
     }
 
     #[test]
@@ -6282,6 +7388,877 @@ mod tests {
                 .tenant_create(&AIRS, topics(), &json!({"topic_name": "a"}))
                 .unwrap_err();
             assert_eq!(e.write_outcome(), WriteOutcome::Applied);
+        }
+    }
+
+    /// Roadmap item 19: bare and object answers, objects without a name,
+    /// collections bound to one folder, and writes that name their object
+    /// in another way.
+    mod other_shapes {
+        use super::*;
+
+        const REFUSAL: &str =
+            include_str!("../tests/fixtures/api/error-folder-missing-prisma.json");
+
+        fn shaped_client(t: &FakeTransport) -> ScmClient {
+            t.respond(200, &token_body("tok-1", 900));
+            client(t, 200)
+        }
+
+        fn invalid(result: Result<Vec<Value>, ClientError>) -> String {
+            match result.unwrap_err() {
+                ClientError::InvalidJson { msg, .. } => msg,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// Every shaped collection, with what its entry declares. A changed
+        /// entry fails here.
+        #[test]
+        fn the_shapes_of_the_registry_are_exactly_these() {
+            use Address::{Id, Name, Whole};
+            use Answer::{Bare, Object, Paged};
+            use FolderIn::{Body, Nowhere, Query};
+            let single = Identity::Single;
+            let name = Identity::Name;
+            let mu: &[&str] = &["Mobile Users"];
+            let rn: &[&str] = &["Remote Networks"];
+            let sc: &[&str] = &["Service Connections"];
+            let pa: &[&str] = &["Shared"];
+            let all: &[&str] = &["All"];
+            let any: &[&str] = &[];
+            type Shape = (
+                &'static str,
+                Answer,
+                Identity,
+                Address,
+                FolderIn,
+                &'static [&'static str],
+                bool,
+            );
+            let expected: &[Shape] = &[
+                ("route-access-lists", Bare, name, Id, Body, any, false),
+                ("route-prefix-lists", Bare, name, Id, Body, any, false),
+                (
+                    "authentication-portals",
+                    Paged,
+                    single,
+                    Id,
+                    Body,
+                    any,
+                    false,
+                ),
+                (
+                    "anti-spyware-signatures",
+                    Paged,
+                    Identity::Field("threat_id"),
+                    Id,
+                    Body,
+                    any,
+                    false,
+                ),
+                (
+                    "ssl-decryption-settings",
+                    Paged,
+                    single,
+                    Id,
+                    Body,
+                    any,
+                    false,
+                ),
+                ("url-admin-override", Paged, single, Id, Body, any, false),
+                (
+                    "authentication-settings",
+                    Bare,
+                    single,
+                    Id,
+                    Body,
+                    any,
+                    false,
+                ),
+                ("autoscale", Bare, single, Id, Body, any, false),
+                ("content-id-settings", Bare, single, Id, Body, any, false),
+                (
+                    "device-redistribution-collector",
+                    Bare,
+                    single,
+                    Id,
+                    Body,
+                    any,
+                    false,
+                ),
+                ("general-settings", Bare, single, Id, Body, any, false),
+                ("management-interface", Bare, single, Id, Body, any, false),
+                ("motd-banner-settings", Bare, single, Id, Body, any, false),
+                ("service-route", Bare, single, Id, Body, any, false),
+                ("service-settings", Bare, single, Id, Body, any, false),
+                ("session-settings", Bare, single, Id, Body, any, false),
+                ("session-timeouts", Bare, single, Id, Body, any, false),
+                ("tcp-settings", Bare, single, Id, Body, any, false),
+                ("update-schedule", Bare, single, Id, Body, any, false),
+                ("vpn-settings", Bare, single, Id, Body, any, false),
+                ("device-context-segments", Paged, name, Id, Body, all, false),
+                (
+                    "device-context-segment-association",
+                    Paged,
+                    name,
+                    Id,
+                    Body,
+                    all,
+                    false,
+                ),
+                ("auto-vpn-clusters", Paged, name, Id, Nowhere, all, false),
+                (
+                    "auto-vpn-settings",
+                    Object,
+                    single,
+                    Whole,
+                    Nowhere,
+                    all,
+                    false,
+                ),
+                (
+                    "shared-infrastructure-settings",
+                    Object,
+                    single,
+                    Whole,
+                    Nowhere,
+                    pa,
+                    false,
+                ),
+                ("internal-dns-servers", Paged, name, Id, Nowhere, pa, false),
+                ("bandwidth-allocations", Paged, name, Id, Body, rn, false),
+                ("remote-networks", Paged, name, Id, Body, rn, false),
+                ("sites", Paged, name, Id, Nowhere, rn, false),
+                ("service-connections", Paged, name, Id, Nowhere, sc, false),
+                (
+                    "service-connection-groups",
+                    Paged,
+                    name,
+                    Id,
+                    Nowhere,
+                    sc,
+                    false,
+                ),
+                ("traffic-steering-rules", Paged, name, Id, Query, sc, true),
+                ("bgp-routing", Object, single, Whole, Nowhere, sc, false),
+                (
+                    "mobile-agent-infrastructure-settings",
+                    Bare,
+                    name,
+                    Id,
+                    Query,
+                    mu,
+                    false,
+                ),
+                (
+                    "mobile-agent-locations",
+                    Object,
+                    single,
+                    Whole,
+                    Nowhere,
+                    mu,
+                    false,
+                ),
+                (
+                    "mobile-agent-global-settings",
+                    Object,
+                    single,
+                    Whole,
+                    Nowhere,
+                    mu,
+                    false,
+                ),
+                (
+                    "mobile-agent-authentication-settings",
+                    Paged,
+                    name,
+                    Name,
+                    Query,
+                    mu,
+                    true,
+                ),
+                ("agent-profiles", Paged, name, Name, Query, mu, true),
+                ("tunnel-profiles", Paged, name, Name, Query, mu, true),
+                (
+                    "forwarding-profile-destinations",
+                    Paged,
+                    name,
+                    Id,
+                    Query,
+                    mu,
+                    false,
+                ),
+                (
+                    "forwarding-profile-source-applications",
+                    Paged,
+                    name,
+                    Id,
+                    Query,
+                    mu,
+                    false,
+                ),
+                (
+                    "forwarding-profile-user-locations",
+                    Paged,
+                    name,
+                    Id,
+                    Query,
+                    mu,
+                    false,
+                ),
+                (
+                    "forwarding-profile-regional-and-custom-proxies",
+                    Paged,
+                    name,
+                    Id,
+                    Query,
+                    mu,
+                    false,
+                ),
+                ("forwarding-profiles", Paged, name, Id, Query, mu, false),
+            ];
+            let actual: Vec<_> = SHAPED_PATHS
+                .iter()
+                .map(|c| {
+                    (
+                        c.name,
+                        c.answer,
+                        c.identity,
+                        c.address,
+                        c.folder_in,
+                        c.bound_to,
+                        c.ordered,
+                    )
+                })
+                .collect();
+            assert_eq!(actual.len(), expected.len());
+            for (got, want) in actual.iter().zip(expected) {
+                assert_eq!(got, want);
+            }
+            // Everything else has the standard shape, but for the custom
+            // vulnerability signatures, which have no name.
+            for c in EXPORT_PATHS.iter().chain(ON_REQUEST_PATHS) {
+                let identity = match c.name {
+                    "vulnerability-protection-signatures" => Identity::Field("threat_id"),
+                    _ => Identity::Name,
+                };
+                let shape = (c.answer, c.identity, c.address, c.folder_in, c.bound_to);
+                assert_eq!(shape, (Paged, identity, Id, Body, any), "{}", c.name);
+            }
+            // A shaped collection is no rulebase and has no move request.
+            assert!(SHAPED_PATHS
+                .iter()
+                .all(|c| c.rulebase().is_none() && !c.movable && c.query.is_empty()));
+        }
+
+        /// Only a backup pair may form a loop that a plan tolerates, and no
+        /// collection that is asked by its listed folder name takes the
+        /// folder in the query, which the planner relies on.
+        #[test]
+        fn the_peer_references_and_the_folder_places_are_as_the_planner_expects() {
+            let peers: Vec<(&str, &str)> = all_collections()
+                .flat_map(|c| c.refs.iter().filter(|r| r.peer).map(|r| (c.name, r.field)))
+                .collect();
+            assert_eq!(peers, [("service-connections", "backup_SC")]);
+            for c in all_collections().filter(|c| c.listed_folder_name) {
+                assert_eq!(c.folder_in, FolderIn::Body, "{}", c.name);
+            }
+            let in_order: Vec<&str> = all_collections()
+                .filter(|c| c.keeps_creation_order())
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(in_order.len(), 14, "{in_order:?}");
+            assert!(in_order.contains(&"nat-rules") && in_order.contains(&"agent-profiles"));
+            assert!(!in_order.contains(&"security-rules") && !in_order.contains(&"tags"));
+        }
+
+        /// The words the registry table of CLAUDE.md uses for a shape.
+        fn shape_words(c: &Collection) -> String {
+            let mut words: Vec<String> = Vec::new();
+            match c.answer {
+                Answer::Paged => {}
+                Answer::Bare => words.push("bare list".to_string()),
+                Answer::Object => words.push("one object".to_string()),
+            }
+            match c.identity {
+                Identity::Name => {}
+                Identity::Field(field) => words.push(format!("keyed by `{field}`")),
+                Identity::Single => words.push("no name".to_string()),
+            }
+            match c.address {
+                Address::Id => {}
+                Address::Name => words.push("written by name".to_string()),
+                Address::Whole => words.push("replaced whole".to_string()),
+            }
+            match c.folder_in {
+                FolderIn::Body => {}
+                FolderIn::Query => words.push("folder in the query".to_string()),
+                FolderIn::Nowhere => words.push("no folder in a write".to_string()),
+            }
+            if c.ordered && c.rulebase().is_none() {
+                words.push("ordered".to_string());
+            }
+            if !c.bound_to.is_empty() {
+                let folders: Vec<String> = c.bound_to.iter().map(|f| format!("`{f}`")).collect();
+                words.push(format!("only in {}", folders.join(", ")));
+            }
+            match words.is_empty() {
+                true => "standard".to_string(),
+                false => words.join("; "),
+            }
+        }
+
+        /// The registry table of CLAUDE.md says for every collection
+        /// whether import writes it, which fields are secrets, which fields
+        /// are references, and how its shape differs. `tests/docs.rs`
+        /// checks the other columns from the source text.
+        #[test]
+        fn the_registry_table_in_claude_md_states_writes_secrets_references_and_shapes() {
+            let path = format!("{}/CLAUDE.md", env!("CARGO_MANIFEST_DIR"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            let listed = |fields: Vec<&str>| match fields.is_empty() {
+                true => "-".to_string(),
+                false => {
+                    let quoted: Vec<String> = fields.iter().map(|f| format!("`{f}`")).collect();
+                    quoted.join(", ")
+                }
+            };
+            let mut rows = 0;
+            for line in text.lines() {
+                let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+                if cells.len() < 11 || cells[1].parse::<usize>().is_err() {
+                    continue;
+                }
+                let name = cells[2].trim_matches('`');
+                let (rank, c) = super::super::collection_named(name)
+                    .unwrap_or_else(|| panic!("{name} is no collection"));
+                assert_eq!(cells[1], (rank + 1).to_string(), "{name}: rank");
+                let written = match c.writes {
+                    Writes::Allowed => "yes",
+                    Writes::Never(_) => "no",
+                };
+                assert_eq!(cells[4], written, "{name}: written by import");
+                assert_eq!(cells[7], listed(c.secrets.to_vec()), "{name}: secrets");
+                let refs = c.refs.iter().map(|r| r.field).collect();
+                assert_eq!(cells[8], listed(refs), "{name}: references");
+                assert_eq!(cells[9], shape_words(c), "{name}: shape");
+                rows += 1;
+            }
+            assert_eq!(rows, all_collections().count());
+        }
+
+        #[test]
+        fn an_object_is_identified_by_what_its_collection_declares() {
+            let rule = json!({"name": "n", "threat_id": "15001"});
+            assert_eq!(of("addresses").key_of(&rule), Some("n".to_string()));
+            let signatures = of("anti-spyware-signatures");
+            assert_eq!(signatures.key_of(&rule), Some("15001".to_string()));
+            assert_eq!(
+                signatures.key_of(&json!({"threat_id": 15001})),
+                Some("15001".to_string())
+            );
+            assert_eq!(signatures.key_of(&json!({"name": "n"})), None);
+            assert_eq!(signatures.key_of(&json!({"threat_id": ["x"]})), None);
+            let settings = of("general-settings");
+            assert_eq!(settings.key_of(&json!({})), Some("settings".to_string()));
+            assert_eq!(settings.key_of(&rule), Some(SINGLE_NAME.to_string()));
+        }
+
+        #[test]
+        fn a_bound_collection_is_served_in_its_folders_only() {
+            let networks = of("remote-networks");
+            assert!(networks.serves("Remote Networks"));
+            assert!(!networks.serves("remote networks"));
+            assert!(!networks.serves("Shared"));
+            assert!(of("addresses").serves("anything"));
+            let asked = |folder: &str| asked_in(folder).len();
+            assert_eq!(asked("x"), default_collections().count() - 24);
+            assert_eq!(asked("Mobile Users"), asked("x") + 11);
+            assert_eq!(asked("Service Connections"), asked("x") + 4);
+            assert_eq!(asked("Remote Networks"), asked("x") + 3);
+            assert_eq!(asked("Shared"), asked("x") + 2);
+            assert_eq!(asked("All"), asked("x") + 4);
+        }
+
+        /// A device setting answers HTTP 500 when `limit` and `offset` are
+        /// sent, so a bare listing is one request without them.
+        #[test]
+        fn a_bare_listing_is_one_request_without_paging_parameters() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            t.respond_shaped(200, &fixture_for("service-settings"));
+            let items = c
+                .list_collection(of("service-settings"), "Prisma Access")
+                .unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[1]["folder"], "example-branch");
+            let sent = t.shaped_requests();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].method, Method::Get);
+            assert_eq!(
+                sent[0].url,
+                format!("{API}/config/device/v1/service-settings?folder=Prisma%20Access")
+            );
+            assert!(sent[0].retry_safe);
+        }
+
+        #[test]
+        fn a_bare_listing_must_be_an_array_of_objects() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let list = of("general-settings");
+            t.respond_shaped(200, r#"{"data": [], "total": 0}"#);
+            assert_eq!(
+                invalid(c.list_collection(list, "All")),
+                "the response is not an array"
+            );
+            t.respond_shaped(200, r#"[{"id": "a"}, 7]"#);
+            assert_eq!(
+                invalid(c.list_collection(list, "All")),
+                "item 1 of the list is not an object"
+            );
+            t.respond_shaped(200, "[]");
+            assert!(c.list_collection(list, "All").unwrap().is_empty());
+        }
+
+        #[test]
+        fn an_object_answer_is_the_one_item_and_an_empty_object_is_none() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let routing = of("bgp-routing");
+            t.respond_shaped(200, &fixture_for("bgp-routing"));
+            let items = c.list_collection(routing, "Service Connections").unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["backbone_routing"], "no-asymmetric-routing");
+            assert_eq!(
+                t.shaped_requests()[0].url,
+                format!("{API}/config/deployment/v1/bgp-routing?folder=Service%20Connections")
+            );
+            t.respond_shaped(200, "{}");
+            assert!(c
+                .list_collection(routing, "Service Connections")
+                .unwrap()
+                .is_empty());
+            t.respond_shaped(200, "[]");
+            assert_eq!(
+                invalid(c.list_collection(routing, "Service Connections")),
+                "the response is not an object"
+            );
+        }
+
+        /// A refusal is recognized for every answer shape, and nothing else
+        /// counts as one: an HTTP 500 stays an error.
+        #[test]
+        fn a_refused_folder_is_unavailable_in_every_shape_and_a_500_is_an_error() {
+            for name in ["general-settings", "bgp-routing", "agent-profiles"] {
+                let t = FakeTransport::default();
+                let mut c = shaped_client(&t);
+                t.respond_shaped(400, REFUSAL);
+                let err = c.list_collection(of(name), "Colo Connect").unwrap_err();
+                assert!(
+                    matches!(err, ClientError::FolderUnavailable { .. }),
+                    "{name}: {err:?}"
+                );
+                t.respond_shaped(500, "");
+                let err = c.list_collection(of(name), "All").unwrap_err();
+                assert!(
+                    matches!(err, ClientError::Status { status: 500, .. }),
+                    "{name}: {err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_create_carries_the_folder_where_the_collection_takes_it() {
+            let object = json!({"id": ID, "name": "a", "folder": "Mobile Users", "x": 1});
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            t.respond_shaped(201, r#"{"id": "1", "name": "a"}"#);
+            c.create(of("forwarding-profiles"), "Mobile Users", &object)
+                .unwrap();
+            let sent = &t.shaped_requests()[0];
+            assert_eq!(sent.method, Method::Post);
+            assert_eq!(
+                sent.url,
+                format!("{API}/config/mobile-agent/v1/forwarding-profiles?folder=Mobile%20Users")
+            );
+            assert_eq!(body_text(sent), r#"{"name":"a","x":1}"#);
+            assert!(!sent.retry_safe);
+
+            let connection = json!({"name": "a", "region": "r"});
+            t.respond_shaped(201, r#"{"id": "1", "name": "a"}"#);
+            c.create(
+                of("service-connections"),
+                "Service Connections",
+                &connection,
+            )
+            .unwrap();
+            let sent = &t.shaped_requests()[1];
+            assert_eq!(
+                sent.url,
+                format!("{API}/config/deployment/v1/service-connections")
+            );
+            assert_eq!(body_text(sent), r#"{"name":"a","region":"r"}"#);
+
+            t.respond_shaped(201, r#"{"id": "1", "name": "a"}"#);
+            c.create(of("remote-networks"), "Remote Networks", &connection)
+                .unwrap();
+            let sent = &t.shaped_requests()[2];
+            assert_eq!(
+                sent.url,
+                format!("{API}/config/deployment/v1/remote-networks")
+            );
+            assert_eq!(
+                body_text(sent),
+                r#"{"folder":"Remote Networks","name":"a","region":"r"}"#
+            );
+        }
+
+        #[test]
+        fn an_update_by_id_of_a_setting_puts_to_the_id_path() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let setting = json!({"folder": "All", "general": {"domain": "example.com"}});
+            t.respond_shaped(200, r#"{"id": "1"}"#);
+            c.update(of("general-settings"), ID, "All", &setting)
+                .unwrap();
+            t.respond_shaped(200, "{}");
+            c.delete(of("general-settings"), ID).unwrap();
+            let sent = t.shaped_requests();
+            assert_eq!(sent[0].method, Method::Put);
+            assert_eq!(
+                sent[0].url,
+                format!("{API}/config/device/v1/general-settings/{ID}")
+            );
+            assert_eq!(
+                body_text(&sent[0]),
+                r#"{"folder":"All","general":{"domain":"example.com"}}"#
+            );
+            assert_eq!(sent[1].method, Method::Delete);
+            assert_eq!(
+                sent[1].url,
+                format!("{API}/config/device/v1/general-settings/{ID}")
+            );
+        }
+
+        #[test]
+        fn an_update_and_a_delete_by_name_go_to_the_collection_path() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let profile = json!({"name": "a b", "folder": "Mobile Users", "os": ["any"]});
+            t.respond_shaped(200, r#"{"name": "a b"}"#);
+            c.update_named(of("agent-profiles"), "Mobile Users", &profile)
+                .unwrap();
+            t.respond_shaped(200, "{}");
+            c.delete_named(of("agent-profiles"), "Mobile Users", "a b")
+                .unwrap();
+            let sent = t.shaped_requests();
+            assert_eq!(sent[0].method, Method::Put);
+            assert_eq!(
+                sent[0].url,
+                format!("{API}/config/mobile-agent/v1/agent-profiles?folder=Mobile%20Users")
+            );
+            assert_eq!(body_text(&sent[0]), r#"{"name":"a b","os":["any"]}"#);
+            assert!(!sent[0].retry_safe);
+            assert_eq!(sent[1].method, Method::Delete);
+            assert_eq!(
+                sent[1].url,
+                format!(
+                    "{API}/config/mobile-agent/v1/agent-profiles?name=a%20b&folder=Mobile%20Users"
+                )
+            );
+            assert!(sent[1].body.is_empty());
+            assert!(!sent[1].retry_safe);
+        }
+
+        #[test]
+        fn a_replace_puts_the_whole_object_to_the_collection_path() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let routing = json!({"folder": "Service Connections", "accept_route_over_SC": true});
+            t.respond_shaped(200, "{}");
+            c.replace(of("bgp-routing"), "Service Connections", &routing)
+                .unwrap();
+            let sent = &t.shaped_requests()[0];
+            assert_eq!(sent.method, Method::Put);
+            assert_eq!(sent.url, format!("{API}/config/deployment/v1/bgp-routing"));
+            assert_eq!(body_text(sent), r#"{"accept_route_over_SC":true}"#);
+            assert!(!sent.retry_safe);
+        }
+
+        /// A count in place of the settings object says the folder is not
+        /// served, as it does in a rule listing, and a paged list is no
+        /// settings object at all.
+        #[test]
+        fn an_object_answer_that_is_a_count_or_a_paged_list_is_not_stored() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let routing = of("bgp-routing");
+            t.respond_shaped(200, r#"{"count": 0}"#);
+            let err = c
+                .list_collection(routing, "Service Connections")
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::FolderUnavailable { status: 200, .. }),
+                "{err:?}"
+            );
+            for envelope in [
+                r#"{"data": [], "limit": 200, "offset": 0, "total": 0}"#,
+                r#"{"data": [{"accept_route_over_SC": true}], "total": 1}"#,
+                r#"{"data": [], "offset": 0}"#,
+            ] {
+                t.respond_shaped(200, envelope);
+                assert_eq!(
+                    invalid(c.list_collection(routing, "Service Connections")),
+                    "the response is a paged list and not one object",
+                    "{envelope}"
+                );
+            }
+            // A settings object may hold a count or a `data` key of its own.
+            for kept in [
+                r#"{"count": 2, "enabled": true}"#,
+                r#"{"count": "two"}"#,
+                r#"{"data": {"x": 1}, "total": 1}"#,
+                r#"{"data": []}"#,
+            ] {
+                t.respond_shaped(200, kept);
+                let items = c.list_collection(routing, "Service Connections").unwrap();
+                assert_eq!(items.len(), 1, "{kept}");
+            }
+        }
+
+        /// An update or a delete by id names the object in the path alone,
+        /// also where a create carries the folder in the query (the spec
+        /// lists only the id for both).
+        #[test]
+        fn a_write_by_id_carries_no_folder_where_a_create_has_it_in_the_query() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let profile = json!({"id": ID, "name": "a", "folder": "Mobile Users", "x": 1});
+            t.respond_shaped(200, r#"{"id": "1", "name": "a"}"#);
+            c.update(of("forwarding-profiles"), ID, "Mobile Users", &profile)
+                .unwrap();
+            t.respond_shaped(200, "{}");
+            c.delete(of("forwarding-profiles"), ID).unwrap();
+            let sent = t.shaped_requests();
+            let url = format!("{API}/config/mobile-agent/v1/forwarding-profiles/{ID}");
+            assert_eq!(sent[0].method, Method::Put);
+            assert_eq!(sent[0].url, url);
+            assert_eq!(body_text(&sent[0]), r#"{"name":"a","x":1}"#);
+            assert_eq!(sent[1].method, Method::Delete);
+            assert_eq!(sent[1].url, url);
+            assert!(sent[1].body.is_empty());
+        }
+
+        /// A request that names its object by name needs a name that is
+        /// more than whitespace, and a folder.
+        #[test]
+        fn a_write_by_name_needs_a_name_and_a_folder() {
+            let t = FakeTransport::default();
+            let mut c = client(&t, 200);
+            let profiles = of("agent-profiles");
+            let no_name = "request not sent: the object name is empty";
+            for name in ["", " ", "\t\n"] {
+                let err = c.delete_named(profiles, "Mobile Users", name).unwrap_err();
+                assert_eq!(err.to_string(), no_name);
+                let object = json!({"name": name, "os": ["any"]});
+                let err = c
+                    .update_named(profiles, "Mobile Users", &object)
+                    .unwrap_err();
+                assert_eq!(err.to_string(), no_name);
+                let err = c.create(profiles, "Mobile Users", &object).unwrap_err();
+                assert_eq!(err.to_string(), no_name);
+            }
+            let err = c
+                .create(profiles, "Mobile Users", &json!({"os": ["any"]}))
+                .unwrap_err();
+            assert_eq!(err.to_string(), no_name);
+            let err = c.delete_named(profiles, "", "a").unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "request not sent: the folder name is empty"
+            );
+            // A collection that is never written is refused whatever its
+            // address.
+            let never = Collection {
+                writes: Writes::Never("it is a test"),
+                ..mobile_agent("things", "/config/mobile-agent/v1/things").by_name()
+            };
+            let err = c.delete_named(&never, "Mobile Users", "a").unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "request not sent: things is a collection scmuggler never writes"
+            );
+            assert!(t.all_requests().is_empty(), "not even a token request");
+        }
+
+        /// The client sends no request the API does not have for a
+        /// collection, and none to a collection that is never written.
+        #[test]
+        fn a_request_the_collection_does_not_have_is_refused_before_anything_is_sent() {
+            let t = FakeTransport::default();
+            let mut c = client(&t, 200);
+            let o = json!({"name": "a"});
+            let refused: Vec<(Result<(), ClientError>, &str)> = vec![
+                (
+                    c.create(of("bgp-routing"), "Service Connections", &o)
+                        .map(|_| ()),
+                    "bgp-routing has no create request",
+                ),
+                (
+                    c.delete(of("bgp-routing"), ID),
+                    "bgp-routing has no delete by id request",
+                ),
+                (
+                    c.update(of("bgp-routing"), ID, "Service Connections", &o)
+                        .map(|_| ()),
+                    "bgp-routing has no update by id request",
+                ),
+                (
+                    c.update(of("agent-profiles"), ID, "Mobile Users", &o)
+                        .map(|_| ()),
+                    "agent-profiles has no update by id request",
+                ),
+                (
+                    c.delete(of("agent-profiles"), ID),
+                    "agent-profiles has no delete by id request",
+                ),
+                (
+                    c.update_named(of("addresses"), "Shared", &o).map(|_| ()),
+                    "addresses has no update by name request",
+                ),
+                (
+                    c.delete_named(of("addresses"), "Shared", "a"),
+                    "addresses has no delete by name request",
+                ),
+                (
+                    c.replace(of("addresses"), "Shared", &o).map(|_| ()),
+                    "addresses has no replace request",
+                ),
+                (
+                    c.replace(of("agent-profiles"), "Mobile Users", &o)
+                        .map(|_| ()),
+                    "agent-profiles has no replace request",
+                ),
+                (
+                    c.update_named(of("agent-profiles"), "Mobile Users", &json!({"os": []}))
+                        .map(|_| ()),
+                    "the object name is empty",
+                ),
+                (
+                    c.delete_named(of("agent-profiles"), "Mobile Users", ""),
+                    "the object name is empty",
+                ),
+            ];
+            for (result, why) in refused {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!("request not sent: {why}")
+                );
+            }
+            for name in [
+                "saas-tenant-restrictions",
+                "ssl-decryption-settings",
+                "url-admin-override",
+                "autoscale",
+                "bandwidth-allocations",
+                "mobile-agent-infrastructure-settings",
+            ] {
+                let never =
+                    format!("request not sent: {name} is a collection scmuggler never writes");
+                let create = c.create(of(name), "Shared", &o).unwrap_err();
+                assert_eq!(create.to_string(), never);
+                let update = c.update(of(name), ID, "Shared", &o).unwrap_err();
+                assert_eq!(update.to_string(), never);
+                assert_eq!(c.delete(of(name), ID).unwrap_err().to_string(), never);
+            }
+            for name in ["shared-infrastructure-settings", "mobile-agent-locations"] {
+                let err = c.replace(of(name), "Shared", &o).unwrap_err();
+                assert!(err.to_string().ends_with("never writes"), "{err}");
+            }
+            assert!(t.all_requests().is_empty(), "not even a token request");
+        }
+
+        #[test]
+        fn a_write_with_a_secret_is_refused_in_every_shape() {
+            let t = FakeTransport::default();
+            let mut c = client(&t, 200);
+            let network = json!({"name": "a", "protocol": {"bgp": {"secret": "typed by hand"}}});
+            let profile = json!({"name": "a", "agent_ui": {"passcode": null}});
+            let keyed = json!({"name": "a", "gp_app_config": {"config": [
+                {"name": "connect-method", "value": ["user-logon"]},
+                {"name": "welcome-page", "value": ["typed by hand"]}
+            ]}});
+            let hook = json!({"egress_ip_notification_url": {"url": "typed by hand"}});
+            for refused in [
+                c.create(of("remote-networks"), "Remote Networks", &network)
+                    .map(|_| ()),
+                c.update(of("remote-networks"), ID, "Remote Networks", &network)
+                    .map(|_| ()),
+                c.create(of("agent-profiles"), "Mobile Users", &profile)
+                    .map(|_| ()),
+                c.update_named(of("agent-profiles"), "Mobile Users", &profile)
+                    .map(|_| ()),
+                c.update_named(of("agent-profiles"), "Mobile Users", &keyed)
+                    .map(|_| ()),
+                Err(ClientError::BadArgument(
+                    write_refusal(
+                        &Collection {
+                            writes: Writes::Allowed,
+                            ..collection("things", "")
+                                .secrets(of("shared-infrastructure-settings").secrets)
+                        },
+                        "Shared",
+                        &hook,
+                    )
+                    .expect("refused"),
+                )),
+            ] {
+                let text = refused.unwrap_err().to_string();
+                assert!(text.contains("secret field"), "{text}");
+                assert!(!text.contains("typed by hand"), "{text}");
+            }
+            assert!(t.all_requests().is_empty());
+        }
+
+        /// None of the three requests is repeated, by the client or by the
+        /// retry layer, and a 5xx leaves the outcome unknown.
+        #[test]
+        fn a_write_by_name_or_of_the_whole_object_is_sent_once() {
+            let profile = json!({"name": "a", "os": ["any"]});
+            let routing = json!({"accept_route_over_SC": true});
+            type Send<'a> = &'a dyn Fn(&mut ScmClient) -> Result<(), ClientError>;
+            let sends: [Send; 3] = [
+                &|c| {
+                    c.update_named(of("agent-profiles"), "Mobile Users", &profile)
+                        .map(|_| ())
+                },
+                &|c| c.delete_named(of("agent-profiles"), "Mobile Users", "a"),
+                &|c| {
+                    c.replace(of("bgp-routing"), "Service Connections", &routing)
+                        .map(|_| ())
+                },
+            ];
+            for send in sends {
+                let t = FakeTransport::default();
+                t.respond(200, &token_body("tok-1", 900));
+                t.respond_shaped(503, "busy");
+                let retrying = crate::retry::RetryTransport::new(t.clone());
+                let mut c = ScmClient::new(Box::new(retrying), authenticator(&FakeClock::new()));
+                let err = send(&mut c).unwrap_err();
+                assert_eq!(err.write_outcome(), WriteOutcome::Unknown, "{err}");
+                assert_eq!(t.shaped_requests().len(), 1, "sent once");
+
+                let t = FakeTransport::default();
+                t.respond(200, &token_body("tok-1", 900));
+                t.fail_shaped("connection reset");
+                let retrying = crate::retry::RetryTransport::new(t.clone());
+                let mut c = ScmClient::new(Box::new(retrying), authenticator(&FakeClock::new()));
+                let err = send(&mut c).unwrap_err();
+                assert_eq!(err.write_outcome(), WriteOutcome::Unknown, "{err}");
+                assert_eq!(t.shaped_requests().len(), 1, "sent once");
+            }
         }
     }
 }

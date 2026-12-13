@@ -1,0 +1,3 @@
+[
+  {"folder": "Shared", "id": "00000000-0000-4000-8000-000000001921", "session_timeouts": {"timeout_default": 30, "timeout_tcp": 3600, "timeout_udp": 30}}
+]

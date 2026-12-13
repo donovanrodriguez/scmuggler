@@ -1,0 +1,3 @@
+[
+  {"azure_advanced_metrics": {"enable": true, "instrumentation_key": "example-secret-value", "update_interval": 5}, "folder": "Shared", "id": "00000000-0000-4000-8000-000000001912"}
+]

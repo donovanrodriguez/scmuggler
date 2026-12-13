@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"domain_name": ["*.example.com"], "id": "00000000-0000-4000-8000-000000001929", "name": "example-internal-dns-servers", "primary": "192.0.2.53", "secondary": "198.51.100.53"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

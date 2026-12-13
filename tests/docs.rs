@@ -428,26 +428,32 @@ fn short_flags_are_read_from_help_and_from_a_command_line() {
     );
 }
 
+/// The calls that declare a registry entry with a literal name and path:
+/// `collection(..)` and the two helpers of roadmap item 19.
+const ENTRY_OPENERS: [&str; 3] = ["collection(", "device_setting(", "mobile_agent("];
+
 /// The registry as the source declares it: `(name, path)` of every
-/// `collection(..)` call, of the two security rulebases, and of every
-/// `rulebase(..)` call.
+/// `collection(..)`, `device_setting(..)`, and `mobile_agent(..)` call, of
+/// the two security rulebases, and of every `rulebase(..)` call.
 fn registry_in_the_source() -> Vec<(String, String)> {
     let source = read("src/client.rs");
     let source = source.split("#[cfg(test)]").next().unwrap();
     let mut found = Vec::new();
-    let mut rest = source;
-    while let Some(at) = rest.find("collection(") {
-        rest = &rest[at + "collection(".len()..];
-        let mut strings = rest.split('"');
-        let (before, name, between, path) = (
-            strings.next().unwrap_or_default(),
-            strings.next().unwrap_or_default(),
-            strings.next().unwrap_or_default(),
-            strings.next().unwrap_or_default(),
-        );
-        let only_space = |s: &str| s.chars().all(|c| c.is_whitespace() || c == ',');
-        if only_space(before) && only_space(between) && path.starts_with("/config/") {
-            found.push((name.to_string(), path.to_string()));
+    for opener in ENTRY_OPENERS {
+        let mut rest = source;
+        while let Some(at) = rest.find(opener) {
+            rest = &rest[at + opener.len()..];
+            let mut strings = rest.split('"');
+            let (before, name, between, path) = (
+                strings.next().unwrap_or_default(),
+                strings.next().unwrap_or_default(),
+                strings.next().unwrap_or_default(),
+                strings.next().unwrap_or_default(),
+            );
+            let only_space = |s: &str| s.chars().all(|c| c.is_whitespace() || c == ',');
+            if only_space(before) && only_space(between) && path.starts_with("/config/") {
+                found.push((name.to_string(), path.to_string()));
+            }
         }
     }
     for rulebase in ["security-rules", "security-rules-post"] {
@@ -490,16 +496,17 @@ fn registry_in_the_source() -> Vec<(String, String)> {
 /// What the source says about each entry of the registry besides its name
 /// and path: the folder name it is asked by (`listed` or `config`) and its
 /// rulebase kind (`moves`, `no move`, or `-` for a collection that is no
-/// rulebase).
+/// rulebase). The block read holds `EXPORT_PATHS`, `SHAPED_PATHS`, and
+/// `ON_REQUEST_PATHS`.
 fn registry_columns_in_the_source() -> Vec<(String, String, String)> {
     let source = read("src/client.rs");
     let from = source.find("pub const EXPORT_PATHS").expect("EXPORT_PATHS");
     let to = source
-        .find("pub fn all_collections")
-        .expect("all_collections");
+        .find("pub fn default_collections")
+        .expect("default_collections");
     let block = &source[from..to];
     let mut starts: Vec<(usize, &str, String)> = Vec::new();
-    for opener in ["collection(", "rulebase(", "rules("] {
+    for opener in ["rulebase(", "rules("].into_iter().chain(ENTRY_OPENERS) {
         let mut at = 0;
         while let Some(found) = block[at..].find(opener) {
             let begin = at + found;
@@ -520,14 +527,16 @@ fn registry_columns_in_the_source() -> Vec<(String, String, String)> {
     for (i, (begin, opener, name)) in starts.iter().enumerate() {
         let end = starts.get(i + 1).map_or(block.len(), |next| next.0);
         let entry = &block[*begin..end];
-        let folder = match entry.contains(".by_listed_folder_name()") {
+        // Every device setting is asked by the listed folder name.
+        let listed = entry.contains(".by_listed_folder_name()") || *opener == "device_setting(";
+        let folder = match listed {
             true => "listed",
             false => "config",
         };
         let rulebase = match (*opener, entry.contains(".movable()")) {
-            ("collection(", _) => "-",
-            ("rules(", _) | (_, true) => "moves",
-            _ => "no move",
+            ("rules(", _) | ("rulebase(", true) => "moves",
+            ("rulebase(", false) => "no move",
+            _ => "-",
         };
         found.push((name.clone(), folder.to_string(), rulebase.to_string()));
     }
@@ -541,7 +550,7 @@ fn registry_columns_in_the_source() -> Vec<(String, String, String)> {
 fn the_registry_table_in_claude_md_matches_the_source() {
     let mut source = registry_in_the_source();
     assert!(
-        source.len() >= 108,
+        source.len() >= 156,
         "found only {} collections",
         source.len()
     );
@@ -572,7 +581,7 @@ fn the_registry_table_in_claude_md_matches_the_source() {
     assert_eq!(declared.len(), source.len());
     let count = |kind: &str| declared.iter().filter(|d| d.2 == kind).count();
     assert_eq!((count("moves"), count("no move")), (10, 10));
-    assert_eq!(declared.iter().filter(|d| d.1 == "listed").count(), 47);
+    assert_eq!(declared.iter().filter(|d| d.1 == "listed").count(), 68);
     declared.sort();
     columns.sort();
     assert_eq!(columns, declared);

@@ -82,9 +82,10 @@ enum Command {
         /// Export only this collection (repeatable), named as its snapshot
         /// file without `.yaml`. `default` stands for every collection an
         /// export reads without this flag, so `--collection default
-        /// --collection applications` adds the one that is read only on
-        /// request. Tenant-level config is left out when the selection
-        /// lacks one of the default collections
+        /// --collection applications` adds one of the two that are read
+        /// only on request. Tenant-level config is left out when the
+        /// selection lacks a collection of the standard kind (the first
+        /// table under "Collections" in the README)
         #[arg(long = "collection", value_name = "NAME")]
         collections: Vec<String>,
         /// List requests sent at the same time while a folder is read, from

@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"authentication_override": {"accept_cookie": {"cookie_lifetime": {"lifetime_in_hours": 24}}, "cookie_encrypt_decrypt_cert": "example-certificates", "generate_cookie": true}, "folder": "Mobile Users", "name": "example-b", "os": ["any"], "source_user": ["any"], "split_tunneling": {"access_route": ["198.51.100.0/24"]}},
+    {"folder": "Mobile Users", "name": "example-a", "os": ["Mac"], "source_user": ["any"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

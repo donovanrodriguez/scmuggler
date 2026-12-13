@@ -265,14 +265,28 @@ pub mod fake {
     /// a GET to such a host is answered with HTTP 404, which is what a
     /// tenant without that product is taken to send, and any other request
     /// to it panics.
+    ///
+    /// Requests for a collection of `client::SHAPED_PATHS` (roadmap item
+    /// 19) are kept apart in the same way: they have their own queue and
+    /// request list, so a test of the standard collections queues nothing
+    /// for them. With nothing queued, a GET of such a path gets the empty
+    /// answer of its shape, and any other request to it panics. An answer
+    /// queued with `respond_shaped_for` names its collection, and a request
+    /// for another collection that takes it panics.
     #[derive(Clone, Default)]
     pub struct FakeTransport {
         responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
         requests: Rc<RefCell<Vec<Request>>>,
+        shaped_responses: Rc<RefCell<VecDeque<ShapedAnswer>>>,
+        shaped_requests: Rc<RefCell<Vec<Request>>>,
         tenant_responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
         tenant_requests: Rc<RefCell<Vec<Request>>>,
         all_requests: Rc<RefCell<Vec<Request>>>,
     }
+
+    /// A queued answer for a shaped collection, and the collection it was
+    /// queued for when the test said so.
+    type ShapedAnswer = (Option<&'static str>, Result<Response, HttpError>);
 
     fn is_tenant_api(url: &str) -> bool {
         crate::scope::TENANT_APIS.iter().any(|a| {
@@ -281,7 +295,60 @@ pub mod fake {
         })
     }
 
+    /// The shaped collection a URL asks for: its path, with or without an
+    /// id behind it.
+    fn shaped(url: &str) -> Option<&'static crate::client::Collection> {
+        let path = url.split('?').next().unwrap_or_default();
+        let path = path.strip_prefix("https://api.strata.paloaltonetworks.com")?;
+        crate::client::SHAPED_PATHS.iter().find(|c| {
+            path.strip_prefix(c.path)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    }
+
     impl FakeTransport {
+        /// Queues an answer for the next request for a shaped collection.
+        pub fn respond_shaped(&self, status: u16, body: &str) -> &Self {
+            self.queue_shaped(None, status, body)
+        }
+
+        /// As `respond_shaped`, for a request for the collection
+        /// `collection`. The transport panics when the answer is taken by a
+        /// request for another collection, so a test that queues one answer
+        /// per collection cannot hand an answer to the wrong one.
+        pub fn respond_shaped_for(
+            &self,
+            collection: &'static str,
+            status: u16,
+            body: &str,
+        ) -> &Self {
+            self.queue_shaped(Some(collection), status, body)
+        }
+
+        fn queue_shaped(&self, collection: Option<&'static str>, status: u16, body: &str) -> &Self {
+            let response = Response {
+                status,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            };
+            self.shaped_responses
+                .borrow_mut()
+                .push_back((collection, Ok(response)));
+            self
+        }
+
+        pub fn fail_shaped(&self, msg: &str) -> &Self {
+            self.shaped_responses
+                .borrow_mut()
+                .push_back((None, Err(HttpError::Network(msg.to_string()))));
+            self
+        }
+
+        /// The requests sent for shaped collections.
+        pub fn shaped_requests(&self) -> Vec<Request> {
+            self.shaped_requests.borrow().clone()
+        }
+
         pub fn respond(&self, status: u16, body: &str) -> &Self {
             self.respond_bytes(status, body.as_bytes())
         }
@@ -364,6 +431,37 @@ pub mod fake {
                     _ => panic!("unexpected request: {:?} {}", req.method, req.url),
                 });
             }
+            if let Some(c) = shaped(&req.url) {
+                self.shaped_requests.borrow_mut().push(req.clone());
+                let queued = self.shaped_responses.borrow_mut().pop_front();
+                if let Some((Some(expected), _)) = &queued {
+                    assert_eq!(
+                        *expected, c.name,
+                        "the answer queued for {expected} was taken by {:?} {}",
+                        req.method, req.url
+                    );
+                }
+                let queued = queued.map(|(_, answer)| answer);
+                return queued.unwrap_or_else(|| match (req.method, c.answer) {
+                    (Method::Get, crate::client::Answer::Paged) => Ok(Response {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: b"{\"data\": [], \"limit\": 200, \"offset\": 0, \"total\": 0}"
+                            .to_vec(),
+                    }),
+                    (Method::Get, crate::client::Answer::Bare) => Ok(Response {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: b"[]".to_vec(),
+                    }),
+                    (Method::Get, crate::client::Answer::Object) => Ok(Response {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: b"{}".to_vec(),
+                    }),
+                    _ => panic!("unexpected request: {:?} {}", req.method, req.url),
+                });
+            }
             self.requests.borrow_mut().push(req.clone());
             self.responses
                 .borrow_mut()
@@ -376,6 +474,25 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "the answer queued for bgp-routing was taken by")]
+    fn a_shaped_answer_taken_for_another_collection_panics() {
+        let t = fake::FakeTransport::default();
+        t.respond_shaped_for("bgp-routing", 200, "{}");
+        let url =
+            "https://api.strata.paloaltonetworks.com/config/device/v1/tcp-settings?folder=All";
+        let _ = t.send(&Request::get(url));
+    }
+
+    #[test]
+    fn a_shaped_answer_is_given_to_the_collection_it_was_queued_for() {
+        let t = fake::FakeTransport::default();
+        t.respond_shaped_for("bgp-routing", 200, r#"{"x": 1}"#);
+        let url = "https://api.strata.paloaltonetworks.com/config/deployment/v1/bgp-routing";
+        let answer = t.send(&Request::get(url)).unwrap();
+        assert_eq!(answer.body, br#"{"x": 1}"#);
+    }
 
     #[test]
     fn base64_matches_rfc4648_vectors() {

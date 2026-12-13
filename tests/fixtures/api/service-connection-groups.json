@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"disable_snat": false, "id": "00000000-0000-4000-8000-000000001934", "name": "example-service-connection-groups", "pbf_only": true, "target": ["example-service-connections"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

@@ -433,6 +433,17 @@ impl Manifest {
     }
 
     /// The entry for the folder called `name` in the tenant.
+    /// True when the snapshot holds at least one collection file for
+    /// `entry`, so its directory must exist. A folder that none of the
+    /// exported collections is served for has no file and no directory.
+    pub fn expects_files_in(&self, entry: &FolderEntry) -> bool {
+        crate::client::all_collections().any(|c| {
+            self.may_hold(c.name)
+                && c.serves(&entry.name)
+                && !entry.unavailable.iter().any(|u| u == c.name)
+        })
+    }
+
     pub fn folder(&self, name: &str) -> Option<&FolderEntry> {
         self.folders.iter().find(|f| f.name == name)
     }
@@ -718,12 +729,57 @@ fn path_matches(pattern: &str, path: &[&str]) -> bool {
     }
 }
 
+/// True when `pattern` names the place `path` inside an object whose `name`
+/// is `owner`. A pattern is a path as for `path_matches`.
+///
+/// It may end in `@!word,word`, for a list of name and value pairs in which
+/// only some names are known to hold no secret. The last part of the path
+/// is then the value key of an entry, and the part before it is the list.
+/// Every value of an entry counts, except the value of an entry whose
+/// `name` is exactly one of the words, and except a `name` that is a
+/// string. So an entry with another name, an entry without a string name,
+/// any other key of an entry, and an entry that is a map of setting names
+/// to values are all hidden.
+fn secret_at(pattern: &str, path: &[&str], owner: Option<&str>) -> bool {
+    let Some((plain, allowed)) = pattern.split_once("@!") else {
+        return path_matches(pattern, path);
+    };
+    let (Some((list, value_key)), Some((key, above))) = (plain.rsplit_once('.'), path.split_last())
+    else {
+        return false;
+    };
+    if !path_matches(list, above) {
+        return false;
+    }
+    if *key == "name" {
+        return owner.is_none();
+    }
+    if *key != value_key {
+        return true;
+    }
+    !owner.is_some_and(|name| allowed.split(',').any(|word| word == name))
+}
+
+fn name_of(map: &json::Map) -> Option<String> {
+    map.get("name").and_then(Value::as_str).map(str::to_string)
+}
+
 /// Replaces every value at a `secrets` path with `SECRET_PLACEHOLDER`.
-/// Paths are written as for `sort_sets`. The whole value goes, whatever its
-/// type, and when the value is an array each member is replaced, so the
-/// number of entries stays visible. A `null` stays, because it is no secret.
+/// Paths are written as for `sort_sets`, with the `@!` form of `secret_at`.
+/// The whole value goes, whatever its type, and when the value is an array
+/// each member is replaced, so the number of entries stays visible. A
+/// `null` stays, because it is no secret.
 fn hide_secrets<'a>(v: &'a mut Value, path: &mut Vec<&'a str>, secrets: &[&str]) {
-    if !path.is_empty() && secrets.iter().any(|s| path_matches(s, path)) {
+    hide_below(v, path, secrets, None);
+}
+
+fn hide_below<'a>(
+    v: &'a mut Value,
+    path: &mut Vec<&'a str>,
+    secrets: &[&str],
+    owner: Option<&str>,
+) {
+    if !path.is_empty() && secrets.iter().any(|s| secret_at(s, path, owner)) {
         match v {
             Value::Null => {}
             Value::Array(members) => {
@@ -737,15 +793,16 @@ fn hide_secrets<'a>(v: &'a mut Value, path: &mut Vec<&'a str>, secrets: &[&str])
     }
     match v {
         Value::Object(map) => {
+            let name = name_of(map);
             for (k, child) in map.iter_mut() {
                 path.push(k);
-                hide_secrets(child, path, secrets);
+                hide_below(child, path, secrets, name.as_deref());
                 path.pop();
             }
         }
         Value::Array(members) => {
             for m in members {
-                hide_secrets(m, path, secrets);
+                hide_below(m, path, secrets, owner);
             }
         }
         _ => {}
@@ -756,11 +813,17 @@ fn hide_secrets<'a>(v: &'a mut Value, path: &mut Vec<&'a str>, secrets: &[&str])
 /// matches. Any value counts, also a `null`, the placeholder, and a text
 /// someone wrote into a snapshot by hand.
 pub fn secret_hits(v: &Value, secrets: &[&str]) -> Vec<bool> {
-    fn walk<'a>(v: &'a Value, path: &mut Vec<&'a str>, secrets: &[&str], hits: &mut [bool]) {
+    fn walk<'a>(
+        v: &'a Value,
+        path: &mut Vec<&'a str>,
+        secrets: &[&str],
+        hits: &mut [bool],
+        owner: Option<&str>,
+    ) {
         if !path.is_empty() {
             let mut at_secret = false;
             for (hit, pattern) in hits.iter_mut().zip(secrets) {
-                if path_matches(pattern, path) {
+                if secret_at(pattern, path, owner) {
                     *hit = true;
                     at_secret = true;
                 }
@@ -771,22 +834,23 @@ pub fn secret_hits(v: &Value, secrets: &[&str]) -> Vec<bool> {
         }
         match v {
             Value::Object(map) => {
+                let name = name_of(map);
                 for (k, child) in map.iter() {
                     path.push(k);
-                    walk(child, path, secrets, hits);
+                    walk(child, path, secrets, hits, name.as_deref());
                     path.pop();
                 }
             }
             Value::Array(members) => {
                 for m in members {
-                    walk(m, path, secrets, hits);
+                    walk(m, path, secrets, hits, owner);
                 }
             }
             _ => {}
         }
     }
     let mut hits = vec![false; secrets.len()];
-    walk(v, &mut Vec::new(), secrets, &mut hits);
+    walk(v, &mut Vec::new(), secrets, &mut hits, None);
     hits
 }
 
@@ -848,6 +912,18 @@ impl ObjectKey {
             snippet: field("snippet"),
         }
     }
+
+    /// The key of an object of the collection `collection`, which says what
+    /// identifies its objects (`Collection::key_of`): the name, another
+    /// field, or nothing but the folder for a settings object. A collection
+    /// the registry does not know is keyed by `name`.
+    pub fn keyed(collection: &str, v: &Value, listed_folder: &str) -> Self {
+        let mut key = Self::of(v, listed_folder);
+        if let Some((_, c)) = crate::client::collection_named(collection) {
+            key.name = c.key_of(v);
+        }
+        key
+    }
 }
 
 /// What `IdMap::get` knows about an object.
@@ -882,7 +958,10 @@ impl IdMap {
         for item in items {
             if let Some(id) = item.get("id").and_then(Value::as_str) {
                 self.ids
-                    .entry((collection.to_string(), ObjectKey::of(item, listed_folder)))
+                    .entry((
+                        collection.to_string(),
+                        ObjectKey::keyed(collection, item, listed_folder),
+                    ))
                     .or_default()
                     .insert(id.to_string());
             }
@@ -1100,16 +1179,8 @@ mod tests {
     const PLAIN: Collection = collection("things", "");
 
     fn fixture_items(name: &str) -> Vec<Value> {
-        let path = format!(
-            "{}/tests/fixtures/api/{name}.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let body = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-        let mut page = json::parse(&body).unwrap();
-        match page.get_mut("data").map(Value::take) {
-            Some(Value::Array(items)) => items,
-            _ => panic!("{path} has no data array"),
-        }
+        let (_, c) = crate::client::collection_named(name).expect("a registry collection");
+        crate::client::fixture_items(c)
     }
 
     /// The fixture of every collection that declares secrets holds the
@@ -1142,6 +1213,13 @@ mod tests {
                 "ospf-auth-profiles",
                 "logical-routers",
                 "virtual-routers",
+                "url-admin-override",
+                "autoscale",
+                "service-settings",
+                "shared-infrastructure-settings",
+                "remote-networks",
+                "service-connections",
+                "agent-profiles",
             ]
         );
         for c in bearing {
@@ -1181,6 +1259,81 @@ mod tests {
                 c.name
             );
         }
+    }
+
+    /// A list of name and value pairs is hidden but for the entries whose
+    /// name is on the allowlist of the pattern (the app settings of an
+    /// agent profile). An entry of any other shape is hidden too.
+    #[test]
+    fn a_secret_pattern_with_an_allowlist_hides_every_other_entry() {
+        let c = Collection {
+            secrets: &["app.config.value@!connect-method,tunnel-mtu"],
+            ..collection("things", "")
+        };
+        let hidden = SECRET_PLACEHOLDER;
+        let raw = json!({"name": "connect-method", "value": "outside the list", "app": {"config": [
+            {"name": "connect-method", "value": ["user-logon"]},
+            {"name": "tunnel-mtu", "value": [1400]},
+            {"name": "Connect-Method", "value": "another letter case"},
+            {"name": "connect-method-2", "value": "a longer name"},
+            {"name": "agent-user-override-key", "value": ["one", "two"]},
+            {"name": "quiet", "value": null},
+            {"value": "no name"},
+            {"name": 7, "value": "a name that is no string"},
+            {"name": "tunnel-mtu", "value": [1400], "note": "another key"},
+            {"connect-method": "map style"}
+        ]}});
+        let items = canonicalize(vec![raw], &c);
+        assert_eq!(
+            items,
+            [
+                json!({"name": "connect-method", "value": "outside the list", "app": {"config": [
+                    {"name": "connect-method", "value": ["user-logon"]},
+                    {"name": "tunnel-mtu", "value": [1400]},
+                    {"name": "Connect-Method", "value": hidden},
+                    {"name": "connect-method-2", "value": hidden},
+                    {"name": "agent-user-override-key", "value": [hidden, hidden]},
+                    {"name": "quiet", "value": null},
+                    {"value": hidden},
+                    {"name": hidden, "value": hidden},
+                    {"name": "tunnel-mtu", "value": [1400], "note": hidden},
+                    {"connect-method": hidden}
+                ]}})
+            ]
+        );
+        assert!(has_secret_field(&items[0], c.secrets));
+        let hit = |config: Value| has_secret_field(&json!({"app": {"config": config}}), c.secrets);
+        assert!(!hit(json!([{"name": "connect-method", "value": ["x"]}])));
+        assert!(!hit(json!([])));
+        assert!(hit(json!([{"name": "other", "value": ["x"]}])));
+        assert!(hit(json!([{"name": "other", "value": null}])));
+        assert!(hit(json!([{"value": ["x"]}])));
+        assert!(hit(json!({"connect-method": ["user-logon"]})));
+        // The same keys outside the list are no secret.
+        assert!(!has_secret_field(
+            &json!({"config": [{"name": "other", "value": 1}], "app": {"value": 2}}),
+            c.secrets
+        ));
+    }
+
+    #[test]
+    fn a_secret_pattern_matches_by_its_path_and_its_allowlist() {
+        let open = "a.b.value@!x,y";
+        assert!(!secret_at(open, &["a", "b", "value"], Some("x")));
+        assert!(!secret_at(open, &["a", "b", "value"], Some("y")));
+        assert!(secret_at(open, &["a", "b", "value"], Some("z")));
+        assert!(secret_at(open, &["a", "b", "value"], Some("X")));
+        assert!(secret_at(open, &["a", "b", "value"], Some("")));
+        assert!(secret_at(open, &["a", "b", "value"], None));
+        assert!(secret_at(open, &["a", "b", "other"], Some("x")));
+        assert!(!secret_at(open, &["a", "b", "name"], Some("z")));
+        assert!(secret_at(open, &["a", "b", "name"], None));
+        assert!(!secret_at(open, &["a", "b"], Some("z")));
+        assert!(!secret_at(open, &["a", "value"], Some("z")));
+        assert!(!secret_at(open, &["a", "b", "value", "deep"], Some("z")));
+        assert!(!secret_at(open, &["value"], None));
+        assert!(secret_at("a.b", &["a", "b"], None));
+        assert!(!secret_at("a.b", &["a", "c"], None));
     }
 
     #[test]

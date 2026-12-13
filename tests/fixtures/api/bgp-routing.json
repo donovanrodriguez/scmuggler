@@ -1,0 +1,1 @@
+{"accept_route_over_SC": false, "backbone_routing": "no-asymmetric-routing", "folder": "Service Connections", "outbound_routes_for_services": ["198.51.100.0/24"], "routing_preference": {"default": {}}}

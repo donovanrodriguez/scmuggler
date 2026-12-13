@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"agent_ui": {"max_agent_user_overrides": 3, "passcode": "example-secret-value", "uninstall_password": "example-secret-value"}, "authentication_override": {"accept_cookie": {"cookie_lifetime": {"lifetime_in_hours": 24}}, "cookie_encrypt_decrypt_cert": "example-certificates", "generate_cookie": true}, "folder": "Mobile Users", "gp_app_config": {"config": [{"name": "connect-method", "value": ["user-logon"]}, {"name": "tunnel-mtu", "value": [1400]}, {"name": "agent-user-override-key", "value": ["example-secret-value"]}, {"value": ["example-secret-value"]}, {"example-setting": "example-secret-value"}]}, "hip_collection": {"collect_hip_data": true}, "name": "example-b", "os": ["any"], "source_user": ["any"]},
+    {"agent_ui": {"passcode": "example-secret-value"}, "folder": "Mobile Users", "gp_app_config": {"config": [{"name": "connect-method", "value": ["on-demand"]}]}, "name": "example-a", "os": ["Windows"], "source_user": ["any"]}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

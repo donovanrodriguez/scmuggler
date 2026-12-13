@@ -2140,3 +2140,199 @@ fn an_unknown_snippet_rulebase_in_a_manifest_fails() {
     );
     std::fs::remove_dir_all(odd).unwrap();
 }
+
+/// A snapshot with the folders `Branch` and `Service Connections`, the
+/// given collections in its manifest, and the given files as
+/// `(folder, collection, YAML)`.
+fn shaped_snapshot(name: &str, collections: &[&str], files: &[(&str, &str, &str)]) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("diff-cli")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut manifest = String::from(
+        "tsg_id: \"1111111111\"\nexported_at: \"2026-12-07T00:00:00Z\"\ntool_version: \"0.1.0\"\n\
+         folders:\n  - dir: Branch\n    name: Branch\n  - dir: Service Connections\n    \
+         name: Service Connections\ncollections:\n",
+    );
+    for c in collections {
+        manifest.push_str(&format!("  - {c}\n"));
+    }
+    for (folder, collection, text) in files {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        std::fs::write(dir.join(folder).join(format!("{collection}.yaml")), text).unwrap();
+    }
+    std::fs::write(dir.join("manifest.yaml"), manifest).unwrap();
+    dir
+}
+
+const ROUTING: &str = "- accept_route_over_SC: false\n  folder: Service Connections\n";
+const SIGNATURE: &str = "- folder: Branch\n  severity: high\n  threat_id: \"15001\"\n  \
+                         threatname: example\n";
+
+/// A settings object and a custom signature have no name. A change to
+/// either is one `M` line, and a collection that belongs to another folder
+/// needs no file in this one.
+#[test]
+fn a_settings_object_and_a_signature_are_reported_as_modified() {
+    let collections = ["tags", "bgp-routing", "anti-spyware-signatures"];
+    let files = |routing: &'static str, signature: &'static str| {
+        [
+            ("Branch", "tags", "[]\n"),
+            ("Branch", "anti-spyware-signatures", signature),
+            ("Service Connections", "tags", "[]\n"),
+            ("Service Connections", "anti-spyware-signatures", "[]\n"),
+            ("Service Connections", "bgp-routing", routing),
+        ]
+    };
+    let before = shaped_snapshot("shaped-before", &collections, &files(ROUTING, SIGNATURE));
+    let changed_routing = "- accept_route_over_SC: true\n  folder: Service Connections\n";
+    let changed_signature = "- folder: Branch\n  severity: low\n  threat_id: \"15001\"\n  \
+                             threatname: example\n";
+    let after = shaped_snapshot(
+        "shaped-after",
+        &collections,
+        &files(changed_routing, changed_signature),
+    );
+
+    let out = run_diff(&before, &after);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        changes(&out),
+        [
+            "M Branch/anti-spyware-signatures/15001",
+            "  @@ -1,4 +1,4 @@",
+            "   folder: Branch",
+            "  -severity: high",
+            "  +severity: low",
+            "   threat_id: \"15001\"",
+            "   threatname: example",
+            "M Service Connections/bgp-routing/settings",
+            "  @@ -1,2 +1,2 @@",
+            "  -accept_route_over_SC: false",
+            "  +accept_route_over_SC: true",
+            "   folder: Service Connections",
+        ]
+    );
+    let same = run_diff(&before, &before);
+    assert_eq!(same.status.code(), Some(0));
+    std::fs::remove_dir_all(before).unwrap();
+    std::fs::remove_dir_all(after).unwrap();
+}
+
+/// A snapshot from before the settings collections existed does not list
+/// them. What the newer one holds there is not an add or a delete.
+#[test]
+fn a_snapshot_without_a_settings_collection_gets_a_question_mark_line() {
+    let files = [
+        ("Branch", "tags", "[]\n"),
+        ("Service Connections", "tags", "[]\n"),
+    ];
+    let old = shaped_snapshot("shaped-old", &["tags"], &files);
+    let mut held = files.to_vec();
+    held.push(("Service Connections", "bgp-routing", ROUTING));
+    let new = shaped_snapshot("shaped-new", &["tags", "bgp-routing"], &held);
+    for (a, b) in [(&old, &new), (&new, &old)] {
+        let out = run_diff(a, b);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            changes(&out),
+            [
+                format!(
+                    "? Service Connections/bgp-routing: not exported to {} (its manifest does \
+                     not list this collection), not compared",
+                    old.display()
+                ),
+                "no differences in what was compared; 1 marked `?` not compared".to_string(),
+            ]
+        );
+    }
+    std::fs::remove_dir_all(old).unwrap();
+    std::fs::remove_dir_all(new).unwrap();
+}
+
+/// The file of a collection the manifest lists must exist in the folder
+/// the collection belongs to.
+#[test]
+fn a_lost_file_of_a_bound_collection_in_its_own_folder_fails() {
+    let files = [
+        ("Branch", "tags", "[]\n"),
+        ("Service Connections", "tags", "[]\n"),
+        ("Service Connections", "bgp-routing", ROUTING),
+    ];
+    let whole = shaped_snapshot("shaped-whole", &["tags", "bgp-routing"], &files);
+    let damaged = shaped_snapshot("shaped-damaged", &["tags", "bgp-routing"], &files[..2]);
+    let out = run_diff(&whole, &damaged);
+    assert!(errored(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "lists the collection bgp-routing, but folder Service Connections has no file"
+        ),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(whole).unwrap();
+    std::fs::remove_dir_all(damaged).unwrap();
+}
+
+/// A snapshot of one bound collection lists the folders that were asked
+/// nothing and has no directory for them. It opens, and such a folder is
+/// neither a difference nor a gap.
+#[test]
+fn a_folder_that_holds_no_file_needs_no_directory() {
+    let files = [("Service Connections", "bgp-routing", ROUTING)];
+    let a = shaped_snapshot("bound-alone-a", &["bgp-routing"], &files);
+    let b = shaped_snapshot("bound-alone-b", &["bgp-routing"], &files);
+    assert!(!a.join("Branch").exists());
+    let out = run_diff(&a, &b);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with("no differences\n"));
+
+    // The folder that holds a file still needs its directory.
+    std::fs::remove_dir_all(b.join("Service Connections")).unwrap();
+    let out = run_diff(&a, &b);
+    assert!(errored(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("lists folder Service Connections, but the snapshot has no directory"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}
+
+/// A comparison limited to a collection and to a folder that does not have
+/// it compares nothing. It says so and does not exit with 0.
+#[test]
+fn a_collection_no_compared_folder_has_is_not_reported_as_no_differences() {
+    let files = [
+        ("Branch", "tags", "[]\n"),
+        ("Service Connections", "tags", "[]\n"),
+        ("Service Connections", "bgp-routing", ROUTING),
+    ];
+    let a = shaped_snapshot("unserved-a", &["tags", "bgp-routing"], &files);
+    let b = shaped_snapshot("unserved-b", &["tags", "bgp-routing"], &files);
+    let run = |folder: &str| {
+        scmuggler()
+            .arg("diff")
+            .arg(&a)
+            .arg(&b)
+            .args(["--collection", "bgp-routing", "--folder", folder])
+            .output()
+            .unwrap()
+    };
+    let out = run("Branch");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.ends_with(
+            "? bgp-routing: none of the compared folders has this collection (it exists only \
+             in the folder `Service Connections`), not compared\n\
+             no differences in what was compared; 1 marked `?` not compared\n"
+        ),
+        "{stdout}"
+    );
+    let out = run("Service Connections");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    std::fs::remove_dir_all(a).unwrap();
+    std::fs::remove_dir_all(b).unwrap();
+}

@@ -1,0 +1,9 @@
+{
+  "data": [
+    {"connection_type": "prisma-access", "details": {"ebgp_router": ["192.0.2.201"], "fqdn": "example.gw.example.com", "loopback_ip_address": "192.0.2.200", "name": "example-remote-networks", "service_ip_address": "203.0.113.10"}, "ecmp_load_balancing": "disable", "folder": "Remote Networks", "id": "00000000-0000-4000-8000-000000001930", "ipsec_tunnel": "example-ipsec-tunnels", "license_type": "FWAAS-AGGREGATE", "name": "example-remote-networks", "protocol": {"bgp": {"enable": true, "local_ip_address": "192.0.2.11", "peer_as": "65001", "peer_ip_address": "192.0.2.10", "secret": "example-secret-value"}, "bgp_peer": {"peer_ip_address": "192.0.2.12", "same_as_primary": false, "secret": "example-secret-value"}}, "region": "example-region", "secondary_ipsec_tunnel": "example-ipsec-tunnels", "spn_name": "example-spn", "subnets": ["198.51.100.0/24"]},
+    {"ecmp_load_balancing": "enable", "ecmp_tunnels": [{"ipsec_tunnel": "example-ipsec-tunnels", "name": "example-ecmp-1", "protocol": {"bgp": {"enable": true, "local_ip_address": "192.0.2.11", "peer_as": "65001", "peer_ip_address": "192.0.2.10", "secret": "example-secret-value"}}}], "folder": "Remote Networks", "id": "00000000-0000-4000-8000-000000001931", "license_type": "FWAAS-AGGREGATE", "name": "example-ecmp-network", "region": "example-region", "spn_name": "example-spn"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

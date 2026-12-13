@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"folder": "Mobile Users", "fqdn": [{"name": "*.example.com", "port": 443}], "id": "00000000-0000-4000-8000-000000001938", "ip_addresses": [{"name": "198.51.100.0/24", "port": 80}], "name": "example-forwarding-profile-destinations"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

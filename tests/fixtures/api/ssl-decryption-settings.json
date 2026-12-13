@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"folder": "Shared", "ssl_decrypt": {"forward_trust_certificate": {"rsa": "example-certificates"}, "forward_untrust_certificate": {"rsa": "example-certificates"}, "ssl_exclude_cert": [{"description": "example exclusion", "exclude": true, "name": "*.example.com"}]}}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

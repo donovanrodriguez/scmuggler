@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"branches": [{"logical_router": "example-logical-routers", "name": "000000000002", "site": "example-branch"}], "enable_sdwan": true, "gateways": [{"bgp_redistribution_profile": "example-bgp-redistribution-profiles", "logical_router": "example-logical-routers", "name": "000000000001", "priority": "1", "site": "example-hub"}], "id": "00000000-0000-4000-8000-000000001928", "name": "example-auto-vpn-clusters", "type": "hub-spoke"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}
