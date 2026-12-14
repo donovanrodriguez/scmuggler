@@ -312,6 +312,7 @@ fn body(c: &Collection, value: &Value) -> Value {
             fields.remove(*key);
         }
     }
+    c.drop_refused_empties(&mut body);
     body
 }
 
@@ -1022,6 +1023,23 @@ fn plan_pass(
     // The objects left where they are because they change between two
     // collections that share their names, by label, each with the reason.
     let mut left_in_place: BTreeMap<String, String> = BTreeMap::new();
+    // The places of a collection whose new entries the server names where
+    // the snapshot holds an entry the tenant lacks. `diff` has paired the
+    // entries that differ only in their name already, so an entry the
+    // tenant holds there may still be one made by hand after the note.
+    let unmatched_entries: BTreeSet<(&str, &str)> = report
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Added { place, .. }
+                if client::collection_named(place.collection)
+                    .is_some_and(|(_, c)| c.server_named) =>
+            {
+                Some((place.folder.as_str(), place.collection))
+            }
+            _ => None,
+        })
+        .collect();
     for item in &report.items {
         let (place, key, kind) = match item {
             Item::Added { place, key, .. } => (place, key, Kind::Create),
@@ -1494,6 +1512,15 @@ fn plan_pass(
                         continue;
                     }
                 }
+                if c.server_named {
+                    note_once(format!(
+                        "{label}: the API gives a new entry of this collection a name of its \
+                         own, so a create would add an entry under another name with every \
+                         run; not planned (create it by hand; an entry the tenant holds with \
+                         the same content under any name counts as this one)"
+                    ));
+                    continue;
+                }
                 let body = body(c, value);
                 if let Some(note) = unwritable(&body) {
                     note_once(note);
@@ -1509,11 +1536,16 @@ fn plan_pass(
                 }
                 let (old, new) = (body(c, before), body(c, after));
                 if old == new {
-                    let left_out: Vec<&str> = NOT_WRITTEN
+                    let empties = c
+                        .unsent_when_empty
+                        .iter()
+                        .map(|k| format!("{k} (when empty)"));
+                    let left_out: Vec<String> = NOT_WRITTEN
                         .iter()
                         .chain(snapshot::STRIP_KEYS)
                         .chain(c.strip)
-                        .copied()
+                        .map(|k| k.to_string())
+                        .chain(empties)
                         .collect();
                     note_once(format!(
                         "{label}: differs only in fields a write does not send ({}){}; not \
@@ -1542,6 +1574,23 @@ fn plan_pass(
                 let Some(id) = id(&mut problems, "update") else {
                     continue;
                 };
+                // The key is left out of the body when the snapshot's list is
+                // empty. The API stored an empty list for such a PUT, but it
+                // was never seen to clear a list that holds entries.
+                for key in c.unsent_when_empty {
+                    let listed = |v: &Value| match v.get(key) {
+                        Some(Value::Array(entries)) => Some(entries.is_empty()),
+                        _ => None,
+                    };
+                    if listed(before) == Some(false) && listed(after) != Some(false) {
+                        note_once(format!(
+                            "{label}: the snapshot's `{key}` is empty or absent and the \
+                             tenant's is not; the update leaves the key out, because the API \
+                             refuses an empty list there, and expects that to clear the list, \
+                             which was never seen against a tenant (check the tenant afterwards)"
+                        ));
+                    }
+                }
                 let op = Op::Update {
                     at,
                     id,
@@ -1551,6 +1600,17 @@ fn plan_pass(
                 (op, after)
             }
             Item::Deleted { value, .. } => {
+                if c.server_named
+                    && unmatched_entries.contains(&(place.folder.as_str(), place.collection))
+                {
+                    note_once(format!(
+                        "{label}: {} does not hold this entry, but it holds one here that the \
+                         tenant lacks, and the API names a new entry itself, so this may be that \
+                         entry made by hand; not deleted (delete it by hand if it is not wanted)",
+                        snap.shown()
+                    ));
+                    continue;
+                }
                 let Some(id) = id(&mut problems, "delete") else {
                     continue;
                 };
@@ -2385,10 +2445,27 @@ fn plan_pass(
             };
             let now = tokens(&before);
             let kept = tokens(&after);
-            let wanted: Vec<RuleToken> = listing_of(snap, folder, collection)?
-                .unwrap_or_default()
+            let snapshot_listing = listing_of(snap, folder, collection)?.unwrap_or_default();
+            let mut wanted_keys: Vec<(ObjectKey, &Value)> = snapshot_listing
                 .iter()
-                .map(|value| rule_token(c, &key_in(c.name, value, folder), value))
+                .map(|value| (key_in(c.name, value, folder), value))
+                .collect();
+            // The entries `diff` paired by content stand for the tenant's.
+            if c.server_named {
+                let tenant: Vec<(ObjectKey, &Value)> = listed(&before, folder, collection)
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v))
+                    .collect();
+                let pairs = diff::pair_by_content(&tenant, &wanted_keys);
+                for (key, _) in &mut wanted_keys {
+                    if let Some(partner) = pairs.get(key) {
+                        *key = partner.clone();
+                    }
+                }
+            }
+            let wanted: Vec<RuleToken> = wanted_keys
+                .iter()
+                .map(|(key, value)| rule_token(c, key, value))
                 .collect();
             let in_tenant: BTreeSet<&RuleToken> = now.iter().collect();
             let kept: BTreeSet<&RuleToken> = kept.iter().collect();
@@ -13486,6 +13563,160 @@ mod tests {
             }
         }
 
+        /// Seen live on 2026-12-14: the API lists an empty
+        /// `outbound_routes_for_services` and refuses it in a PUT, so the
+        /// planned body leaves it out, and an object that differs only in
+        /// that empty list is no change.
+        #[test]
+        fn the_planned_body_of_the_routing_settings_has_no_empty_route_list() {
+            let c = "bgp-routing";
+            let listed = |accept: bool| {
+                json!({"folder": SC, "accept_route_over_SC": accept,
+                       "outbound_routes_for_services": []})
+            };
+            let update = planned(
+                &live(&[SC], vec![(SC, c, vec![listed(false)])]),
+                &snap(&[SC], vec![(SC, c, vec![listed(true)])]),
+            );
+            let Op::Update { body, .. } = only_op(&update) else {
+                panic!("an update");
+            };
+            assert_eq!(body, &json!({"accept_route_over_SC": true}));
+            assert!(!render(&update).contains("outbound_routes_for_services"));
+        }
+
+        #[test]
+        fn a_route_list_with_entries_is_planned_and_an_empty_one_is_no_difference() {
+            let c = "bgp-routing";
+            let with = |routes: Option<&[&str]>| {
+                let mut v = json!({"folder": SC, "accept_route_over_SC": true});
+                if let Some(routes) = routes {
+                    let list: Vec<Value> = routes.iter().map(|r| Value::from(*r)).collect();
+                    v.as_object_mut().unwrap().insert(
+                        "outbound_routes_for_services".to_string(),
+                        Value::Array(list),
+                    );
+                }
+                v
+            };
+            let plan_of = |tenant: Value, snapshot: Value| {
+                planned(
+                    &live(&[SC], vec![(SC, c, vec![tenant])]),
+                    &snap(&[SC], vec![(SC, c, vec![snapshot])]),
+                )
+            };
+            // The snapshot's entries are sent.
+            let fill = plan_of(with(Some(&[])), with(Some(&["192.0.2.0/24"])));
+            let Op::Update { body, .. } = only_op(&fill) else {
+                panic!("an update");
+            };
+            assert_eq!(
+                body,
+                &json!({"accept_route_over_SC": true,
+                        "outbound_routes_for_services": ["192.0.2.0/24"]})
+            );
+            // Emptying the list is an update whose body has no such key, which is
+            // the request the API was seen to store the empty list for.
+            let empty = plan_of(with(Some(&["192.0.2.0/24"])), with(Some(&[])));
+            let Op::Update { body, .. } = only_op(&empty) else {
+                panic!("an update");
+            };
+            assert_eq!(body, &json!({"accept_route_over_SC": true}));
+            // An empty list against no list is no operation in either direction,
+            // and the plan does not end in "the tenant matches the snapshot".
+            for (tenant, snapshot) in [(with(Some(&[])), with(None)), (with(None), with(Some(&[])))]
+            {
+                let same = plan_of(tenant, snapshot);
+                assert!(same.ops.is_empty(), "{:?}", same.ops);
+                assert_eq!(same.notes.len(), 1, "{:?}", same.notes);
+                assert!(
+                    same.notes[0].starts_with(
+                        "Service Connections/bgp-routing/settings: differs only in fields a write does \
+                         not send"
+                    ),
+                    "{:?}",
+                    same.notes
+                );
+            }
+        }
+
+        /// A snapshot from before item 22 holds the id of a remote network inside
+        /// each member of a site. That id is no change, and no body holds it.
+        #[test]
+        fn the_member_ids_of_a_site_in_an_older_snapshot_are_no_change_and_are_never_sent() {
+            let c = "sites";
+            let site = |name: &str, member_id: Option<&str>, mode: &str| {
+                let mut member = json!({"name": "rn", "remote_network": "rn", "mode": mode});
+                if let Some(member_id) = member_id {
+                    member
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("id".to_string(), Value::from(member_id));
+                }
+                json!({"id": (id(7)), "name": name, "type": "third-party-branch", "members": [member]})
+            };
+            let old = "99999999-9999-4999-8999-999999999999";
+            // `raw_side` keeps the file as an older export wrote it; `snap` would
+            // canonicalize it with today's strip keys.
+            let old_snap = |sites: Vec<Value>| {
+                raw_side("snap", manifest("tsg-src", &[RN]), vec![(RN, c, sites)])
+            };
+            let same = planned(
+                &live(&[RN], vec![(RN, c, vec![site("branch", None, "active")])]),
+                &old_snap(vec![site("branch", Some(old), "active")]),
+            );
+            assert!(same.ops.is_empty(), "{:?}", same.ops);
+            assert_eq!(same.notes.len(), 1, "{:?}", same.notes);
+            assert!(
+                same.notes[0].contains("differs only in fields a write does not send")
+                    && same.notes[0].contains("members.id"),
+                "{:?}",
+                same.notes
+            );
+            let plan = planned(
+                &live(&[RN], vec![(RN, c, vec![site("branch", None, "active")])]),
+                &old_snap(vec![
+                    site("branch", Some(old), "backup"),
+                    site("new", Some(old), "active"),
+                ]),
+            );
+            assert_eq!(plan.ops.len(), 2, "{:?}", plan.ops);
+            for op in &plan.ops {
+                let (Op::Create { body, .. } | Op::Update { body, .. }) = op else {
+                    panic!("a create or an update: {op:?}");
+                };
+                assert!(body["members"][0].get("id").is_none(), "{body:?}");
+                assert_eq!(body["members"][0]["remote_network"].as_str(), Some("rn"));
+            }
+            assert!(!render(&plan).contains(old));
+        }
+
+        /// The note about a server-named entry is given once per entry, a snapshot
+        /// that only adds entries does not end in "nothing to do", and the two
+        /// other collections that are written by name keep their create.
+        #[test]
+        fn only_the_create_of_a_server_named_entry_is_left_out() {
+            let c = "mobile-agent-authentication-settings";
+            let entry = |name: &str| json!({"name": name, "folder": MU, "os": "Any", "authentication_profile": "local"});
+            let adds = planned(
+                &live(&[MU], vec![(MU, c, vec![])]),
+                &snap(&[MU], vec![(MU, c, vec![entry("one"), entry("two")])]),
+            );
+            assert!(adds.ops.is_empty(), "{:?}", adds.ops);
+            assert_eq!(adds.notes.len(), 2, "{:?}", adds.notes);
+            assert!(adds.notes.iter().all(|n| n.contains("a name of its own")));
+            let text = render(&adds);
+            assert!(!text.contains("the tenant matches the snapshot"), "{text}");
+            for other in ["tunnel-profiles", "agent-profiles"] {
+                let plan = planned(
+                    &live(&[MU], vec![(MU, other, vec![])]),
+                    &snap(&[MU], vec![(MU, other, vec![profile("new", "any")])]),
+                );
+                assert!(matches!(only_op(&plan), Op::Create { .. }), "{other}");
+                assert!(plan.notes.is_empty(), "{other}: {:?}", plan.notes);
+            }
+        }
+
         /// The mobile-agent API lists these objects without an id and
         /// changes them by name, so no id is needed to plan the writes.
         #[test]
@@ -13514,6 +13745,267 @@ mod tests {
                 ]
             );
             assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        }
+
+        /// Seen live on 2026-12-14: a create of a mobile-agent
+        /// authentication setting ignores the `name` of the body and stores
+        /// the entry under a name the server makes up, so each run of the
+        /// same import would add one more entry. The create is noted and
+        /// left. An entry the tenant holds under another name may be the one
+        /// made by hand after that note, so it is not deleted while the
+        /// snapshot holds an entry the tenant lacks.
+        #[test]
+        fn an_entry_that_the_server_names_itself_is_never_created() {
+            let c = "mobile-agent-authentication-settings";
+            let entry = |name: &str, message: &str| {
+                json!({"name": name, "folder": MU, "os": "Any",
+                       "authentication_profile": "local", "authentication_message": message})
+            };
+            let plan = planned(
+                &live(
+                    &[MU],
+                    vec![(MU, c, vec![entry("kept", "a"), entry("gone", "a")])],
+                ),
+                &snap(
+                    &[MU],
+                    vec![(MU, c, vec![entry("kept", "b"), entry("new", "c")])],
+                ),
+            );
+            assert_eq!(
+                op_lines(&plan),
+                [
+                    "update Mobile Users/mobile-agent-authentication-settings/kept (folder sent \
+                  in the query)"
+                ]
+            );
+            assert_eq!(
+                plan.notes,
+                [
+                    "Mobile Users/mobile-agent-authentication-settings/new: the API gives a new \
+                     entry of this collection a name of its own, so a create would add an entry \
+                     under another name with every run; not planned (create it by hand; an \
+                     entry the tenant holds with the same content under any name counts as \
+                     this one)",
+                    "Mobile Users/mobile-agent-authentication-settings/gone: snap does not hold \
+                     this entry, but it holds one here that the tenant lacks, and the API names \
+                     a new entry itself, so this may be that entry made by hand; not deleted \
+                     (delete it by hand if it is not wanted)",
+                ]
+            );
+            assert!(!render(&plan).contains("the tenant matches the snapshot"));
+            // With no entry of the snapshot left unmatched, the tenant's
+            // extra entry is deleted.
+            let plan = planned(
+                &live(
+                    &[MU],
+                    vec![(MU, c, vec![entry("kept", "a"), entry("gone", "a")])],
+                ),
+                &snap(&[MU], vec![(MU, c, vec![entry("kept", "a")])]),
+            );
+            assert_eq!(
+                op_lines(&plan),
+                ["delete Mobile Users/mobile-agent-authentication-settings/gone"]
+            );
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        }
+
+        /// An entry the snapshot holds and one the tenant holds under
+        /// another name with the same content are one entry: the server
+        /// named one of them. A pair counts in its place for the order, so
+        /// it gives no order note where the order is the same and one where
+        /// it is not. `diff` pairs them too.
+        #[test]
+        fn entries_that_differ_only_in_the_name_the_server_gave_are_one_entry() {
+            let c = "mobile-agent-authentication-settings";
+            let entry = |name: &str, message: &str| {
+                json!({"name": name, "folder": MU, "os": "Any",
+                       "authentication_profile": "local", "authentication_message": message})
+            };
+            let tenant = live(
+                &[MU],
+                vec![(
+                    MU,
+                    c,
+                    vec![
+                        entry("DEFAULT", "d"),
+                        entry("UserAuth_222", "x"),
+                        entry("UserAuth_333", "y"),
+                    ],
+                )],
+            );
+            let same = snap(
+                &[MU],
+                vec![(
+                    MU,
+                    c,
+                    vec![
+                        entry("DEFAULT", "d"),
+                        entry("UserAuth_111", "x"),
+                        entry("UserAuth_444", "y"),
+                    ],
+                )],
+            );
+            let plan = planned(&tenant, &same);
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+            assert!(render(&plan).contains("the tenant matches the snapshot"));
+            let report = diff::compare(&tenant.0, &same, &[]).unwrap();
+            assert!(report.items.is_empty(), "{:?}", report.items);
+            let moved = snap(
+                &[MU],
+                vec![(
+                    MU,
+                    c,
+                    vec![
+                        entry("UserAuth_444", "y"),
+                        entry("DEFAULT", "d"),
+                        entry("UserAuth_111", "x"),
+                    ],
+                )],
+            );
+            let plan = planned(&tenant, &moved);
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+            assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+            assert!(
+                plan.notes[0].starts_with(
+                    "Mobile Users/mobile-agent-authentication-settings: the order of the entries \
+                     differs"
+                ),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        #[test]
+        fn review_a_hand_made_entry_with_the_servers_name_is_not_deleted() {
+            let c = "mobile-agent-authentication-settings";
+            let entry = |name: &str| {
+                json!({"name": name, "folder": MU, "os": "Any",
+                       "authentication_profile": "local", "authentication_message": "a"})
+            };
+            let plan = planned(
+                &live(
+                    &[MU],
+                    vec![(MU, c, vec![entry("DEFAULT"), entry("UserAuth_222")])],
+                ),
+                &snap(
+                    &[MU],
+                    vec![(MU, c, vec![entry("DEFAULT"), entry("UserAuth_111")])],
+                ),
+            );
+            assert!(
+                plan.ops.is_empty(),
+                "{:?} {:?}",
+                op_lines(&plan),
+                plan.notes
+            );
+        }
+
+        #[test]
+        fn review_a_note_about_unsent_fields_names_the_empty_route_list() {
+            let c = "bgp-routing";
+            let plan = planned(
+                &live(
+                    &[SC],
+                    vec![(
+                        SC,
+                        c,
+                        vec![json!({"folder": SC, "accept_route_over_SC": true,
+                       "outbound_routes_for_services": []})],
+                    )],
+                ),
+                &snap(
+                    &[SC],
+                    vec![(
+                        SC,
+                        c,
+                        vec![json!({"folder": SC, "accept_route_over_SC": true})],
+                    )],
+                ),
+            );
+            assert!(plan.ops.is_empty());
+            assert!(
+                plan.notes[0].contains("outbound_routes_for_services"),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// The API was seen to store an empty route list for a PUT without
+        /// the key, but never to clear a list that holds entries that way.
+        /// The update is planned, and a note says so.
+        #[test]
+        fn emptying_a_route_list_by_leaving_the_key_out_is_noted() {
+            let c = "bgp-routing";
+            let with = |routes: Vec<Value>| {
+                json!({"folder": SC, "accept_route_over_SC": true,
+                       "outbound_routes_for_services": (Value::Array(routes))})
+            };
+            let plan = planned(
+                &live(
+                    &[SC],
+                    vec![(SC, c, vec![with(vec![Value::from("192.0.2.0/24")])])],
+                ),
+                &snap(&[SC], vec![(SC, c, vec![with(Vec::new())])]),
+            );
+            let Op::Update { body, .. } = only_op(&plan) else {
+                panic!("an update");
+            };
+            assert_eq!(body, &json!({"accept_route_over_SC": true}));
+            assert_eq!(
+                plan.notes,
+                ["Service Connections/bgp-routing/settings: the snapshot's \
+                  `outbound_routes_for_services` is empty or absent and the tenant's is not; the \
+                  update leaves the key out, because the API refuses an empty list there, and \
+                  expects that to clear the list, which was never seen against a tenant (check \
+                  the tenant afterwards)"]
+            );
+            // Filling an empty list, and an empty list on both sides, get
+            // no such note.
+            let plan = planned(
+                &live(&[SC], vec![(SC, c, vec![with(Vec::new())])]),
+                &snap(
+                    &[SC],
+                    vec![(SC, c, vec![with(vec![Value::from("192.0.2.0/24")])])],
+                ),
+            );
+            only_op(&plan);
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        }
+
+        /// The fixture holds the listing as the lab tenant gave it, with an
+        /// empty route list. It goes through the export and the planner, and
+        /// no planned body holds the empty list.
+        #[test]
+        fn the_listed_routing_settings_go_through_the_export_and_the_planner() {
+            let c = "bgp-routing";
+            let (_, routing) = client::collection_named(c).unwrap();
+            let listed = client::fixture_items(routing);
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0]["outbound_routes_for_services"], json!([]));
+            let mut changed = listed[0].clone();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .insert("accept_route_over_SC".to_string(), Value::from(true));
+            let plan = planned(
+                &live(&[SC], vec![(SC, c, listed.clone())]),
+                &snap(&[SC], vec![(SC, c, vec![changed])]),
+            );
+            let Op::Update { body, .. } = only_op(&plan) else {
+                panic!("an update");
+            };
+            assert!(
+                body.get("outbound_routes_for_services").is_none(),
+                "{body:?}"
+            );
+            assert_eq!(body["accept_route_over_SC"], json!(true));
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+            let same = planned(
+                &live(&[SC], vec![(SC, c, listed.clone())]),
+                &snap(&[SC], vec![(SC, c, listed)]),
+            );
+            assert!(same.ops.is_empty() && same.notes.is_empty());
         }
 
         /// The profiles are matched from the top and the API has no move
@@ -14342,6 +14834,86 @@ mod tests {
                 .filter(|r| r.method != Method::Get)
                 .count();
             assert_eq!(writes, 1);
+        }
+
+        #[test]
+        fn an_apply_takes_a_list_answer_and_sends_no_create_for_a_server_named_entry() {
+            let base = Scratch::new("apply-item-22");
+            let snap_dir = base.join("snap");
+            let auth = "mobile-agent-authentication-settings";
+            let entry = |name: &str, message: &str| {
+                json!({"name": name, "folder": MU, "os": "Any",
+                       "authentication_profile": "local", "authentication_message": message})
+            };
+            let routes = |accept: bool| {
+                json!({"folder": SC, "accept_route_over_SC": accept,
+                       "outbound_routes_for_services": []})
+            };
+            let source: Files = vec![
+                (MU, "tunnel-profiles", vec![profile("new", "any")]),
+                (MU, auth, vec![entry("kept", "b"), entry("new", "c")]),
+                (SC, "bgp-routing", vec![routes(true)]),
+            ];
+            let (mut exporter, _) = client(TREE, &source);
+            export::export(&mut exporter, "tsg-src", &snap_dir, &[]).unwrap();
+            let target: Files = vec![
+                (MU, auth, vec![entry("kept", "a"), entry("gone", "a")]),
+                (SC, "bgp-routing", vec![routes(false)]),
+            ];
+            let (importer, t) = client(TREE, &target);
+            t.respond_shaped_for("bgp-routing", 200, "{}")
+                .respond_shaped_for(auth, 200, r#"[{"name": "kept", "folder": "Mobile Users"}]"#)
+                .respond_shaped_for(
+                    "tunnel-profiles",
+                    201,
+                    r#"[{"name": "new", "folder": "Mobile Users", "os": ["any"]}]"#,
+                );
+
+            let (result, out, _) = apply_with(&snap_dir, Consent::Yes, importer, &t);
+            result.unwrap();
+
+            let text = out.text();
+            assert!(text.contains("applied all 3 operation(s)"), "{text}");
+            assert!(!text.contains("UNREAD"), "{text}");
+            assert!(
+                text.contains(
+                    "? Mobile Users/mobile-agent-authentication-settings/new: the API gives a new entry"
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains("? Mobile Users/mobile-agent-authentication-settings/gone: ")
+                    && text.contains("this may be that entry made by hand; not deleted"),
+                "{text}"
+            );
+            let requests = t.shaped_requests();
+            let sent: Vec<(Method, &str, String)> = requests
+                .iter()
+                .filter(|r| r.method != Method::Get)
+                .map(|r| (r.method, path_of(&r.url), body_of(r)))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    (
+                        Method::Put,
+                        "/config/deployment/v1/bgp-routing",
+                        json!({"accept_route_over_SC": true}).to_string()
+                    ),
+                    (
+                        Method::Put,
+                        "/config/mobile-agent/v1/authentication-settings?folder=Mobile%20Users",
+                        json!({"authentication_message": "b", "authentication_profile": "local",
+                               "name": "kept", "os": "Any"})
+                        .to_string()
+                    ),
+                    (
+                        Method::Post,
+                        "/config/mobile-agent/v1/tunnel-profiles?folder=Mobile%20Users",
+                        json!({"name": "new", "os": ["any"]}).to_string()
+                    ),
+                ]
+            );
         }
     }
 

@@ -5929,6 +5929,29 @@ mod tests {
                 .collect()
         }
 
+        /// The fixture of a site holds the id the server gives each member,
+        /// as the lab tenant listed it. The snapshot holds no id.
+        #[test]
+        fn the_member_ids_of_a_site_are_not_exported() {
+            const SITES: &str = include_str!("../tests/fixtures/api/sites.json");
+            let member_id = "00000000-0000-4000-8000-000000001930";
+            assert!(SITES.contains(member_id));
+            let out = scratch("site-members");
+            let listing = folder_listing(&[("All", ""), ("Remote Networks", "All")]);
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_shaped_for("sites", 200, SITES);
+
+            export_of(&mut client, "0", &out, &[], &["sites"]).unwrap();
+
+            let text = read(&out.join("Remote Networks/sites.yaml"));
+            assert!(!text.contains(member_id), "{text}");
+            assert!(!text.contains("id:"), "{text}");
+            assert!(
+                text.contains("remote_network: example-remote-networks"),
+                "{text}"
+            );
+        }
+
         #[test]
         fn a_bound_collection_is_asked_and_stored_in_its_folder_only() {
             let out = scratch("bound");
@@ -5980,8 +6003,8 @@ mod tests {
             assert_eq!(
                 read(&out.join("Service Connections/bgp-routing.yaml")),
                 "- accept_route_over_SC: false\n  backbone_routing: no-asymmetric-routing\n  \
-                 folder: Service Connections\n  outbound_routes_for_services:\n    \
-                 - 198.51.100.0/24\n  routing_preference:\n    default: {}\n"
+                 folder: Service Connections\n  outbound_routes_for_services: []\n  \
+                 routing_preference:\n    default: {}\n"
             );
             // The remote network is addressed by the id the listing gave.
             let key = snapshot::ObjectKey {

@@ -46,7 +46,7 @@ far each command has been tested.
 | `export` | Yes, read-only | Two exports in a row give byte-identical files |
 | `diff` | Yes, read-only | Snapshot against tenant and tenant against itself |
 | `import` (dry run) | Yes, read-only | Sends list requests only |
-| `import --apply` | Yes, on test objects in one lab tenant | Creates, updates, moves, and deletes were applied and removed again. See the list below for what was not tried |
+| `import --apply` | Yes, on test objects in one lab tenant, in every area of the config API | Creates, updates, moves, and deletes were applied and removed again. See the list below for what was not tried |
 
 `import --apply` ran against the lab tenant on 2026-12-06 with objects named
 `scmuggler-test-*`: tags, addresses, an address group, a service, a service
@@ -82,26 +82,27 @@ A fourth round on 2026-12-07 covered the settings, deployment, and mobile
 agent collections, and there the lab tenant was only read, with one
 exception: a custom spyware signature was created, updated, and deleted in
 the test folder, and a custom vulnerability signature was created and
-deleted. Every other write to these collections follows the API spec
-and was tested against a fake API only (see "Settings and other shapes"
-under "Collections").
+deleted. Every other write to these collections followed the API spec
+and was tested against a fake API only until the seventh round below (see
+"Settings and other shapes" under "Collections").
 
 These parts of `import --apply` were not tried against a real tenant:
 
-- every write to a device setting, to the Prisma Access deployment (remote
-  networks, service connections and their groups, sites, traffic steering
-  rules, internal DNS servers, BGP routing), to the mobile agent config, to
-  the route lists, authentication portals, auto VPN, and the device context
-  collections
-
+- a service connection that names a backup connection (the lab tenant refused
+  every value that was tried for it), an update of an agent profile, and
+  writes to auto VPN clusters and to ten of the thirteen device settings
+- an update of `bgp-routing` that empties a route list that holds entries
+  (the request leaves the list out, and the plan says so with a `?` line)
 - the HTTP 409 answer to a delete of a referenced object inside a plan. A
   direct delete of a tag that an address carried was refused with HTTP 409,
   as the API spec says, and `import` refuses to plan such a delete
-- writes to the network and identity collections (interfaces, zones, IKE and
-  IPsec, server profiles, and the like), which were only read
+- writes to local users and their groups, to the server profiles that hold a
+  secret, to interfaces other than a tunnel interface, and to routers
 - writes of SD-WAN and network packet broker rules
 - an unknown outcome in the middle of a plan (an HTTP 5xx or a lost
-  connection after a write was sent), which was tested against a fake API only
+  connection after a write was sent), which was tested against a fake API
+  only. A plan that stopped at a request the API refused was seen, with its
+  report of what was applied and what was not sent
 - a profile that names DLP data profiles, and a tenant without AI Security
 - a label on a snippet, a folder below one of the Prisma Access folders, and
   a rule of a snippet in a rulebase other than the security rules
@@ -121,6 +122,27 @@ rulebase of the security rules, a rule that changes its rulebase, and
 descriptions with text that YAML could misread. Five bugs were found and
 fixed (see "Limitations" for what remains), and a diff against the snapshot
 taken before showed no difference at the end.
+
+A seventh round on 2026-12-14 sent every kind of write that had only run
+against a fake API. Test objects were created, updated, and deleted in the
+folder that holds the Prisma Access config (objects, profiles, and rules of
+four rulebases), among the network and identity collections (crypto
+profiles, an IPsec tunnel, a zone, a tunnel interface, certificate and TLS
+service profiles, authentication profiles, a sequence, and a rule), under
+`Service Connections` (two service connections, a group, traffic steering
+rules, an internal DNS server), under `Remote Networks` (a remote network
+and a site), under `Mobile Users` (forwarding profiles and their parts, a
+tunnel profile, an agent profile, an authentication setting), and in a test
+folder (two device settings, route lists, an authentication portal). An AI
+Security topic and profile went through the same steps again. Four settings
+objects that the tenant already had (`bgp-routing`, `auto-vpn-settings`,
+`mobile-agent-global-settings`, and the service settings of one folder) were
+each changed in one field and restored, and the answer of the API afterwards
+was byte for byte the one saved before. Four bugs were found and fixed (see
+"Limitations" for what remains). At the end a diff against the snapshot
+taken before showed no difference, and a new export held no test object.
+Nothing was pushed, so what such a change does once it is pushed was not
+seen.
 
 Try a new kind of change on a test object first.
 
@@ -906,14 +928,45 @@ difference in one of them is a `?` line in the plan that gives the reason.
 | `url-admin-override` | it holds a password, and the API has no update request for it |
 | `bandwidth-allocations`, `shared-infrastructure-settings`, `mobile-agent-infrastructure-settings`, `mobile-agent-locations` | a change provisions or removes Prisma Access infrastructure or capacity, so it is made by hand |
 
-Of the collections in this section, only custom threat signatures were
-written to a real tenant (a spyware signature was created, updated, and
-deleted in a test folder, and a vulnerability signature was created and
-deleted). The requests for every other one follow the API spec and ran
-against a fake API only. Treat an `import --apply` that touches a remote
-network, a service connection, a site, or the mobile agent config with care,
-because such a change can provision infrastructure once it is pushed. The
-plan shows every operation before anything is sent.
+The collections in this section were written to a real tenant on test
+objects: custom threat signatures, remote networks, sites, service
+connections and their groups, traffic steering rules, internal DNS servers,
+the mobile agent forwarding objects, tunnel and agent profiles, two device
+settings, the route lists, an authentication portal, and the device context
+collections, and the settings that exist once were changed and restored
+(see "Status"). Not written: auto VPN clusters, ten of the device settings,
+and the nine collections above. Treat an `import --apply` that touches a
+remote network, a service connection, a site, or the mobile agent config
+with care, because such a change can provision infrastructure once it is
+pushed. The plan shows every operation before anything is sent.
+
+What the lab tenant showed for these collections:
+
+- A new mobile authentication setting gets its name from the API
+  (`UserAuth_` and digits), whatever name the request holds. `import`
+  therefore creates none and prints a `?` line; it updates and deletes the
+  ones the tenant has. Two authentication settings that differ only in their
+  name count as the same entry in `diff` and `import`, so an entry you
+  create by hand after that `?` line matches the snapshot on the next run.
+  An entry that only the tenant has is not deleted while the snapshot has an
+  entry the tenant lacks in that folder; the plan prints a `?` line for it
+  instead.
+- The API fills a new agent profile with app settings. A snapshot hides
+  their values, so `import` does not update such a profile.
+- A new entry of an ordered list (agent profiles, tunnel profiles,
+  authentication settings, traffic steering rules) lands at the end.
+- `bgp-routing` is sent without `outbound_routes_for_services` when that
+  list is empty, because the API refuses the empty list. A request without
+  the key stored an empty list on the lab tenant. Whether it also clears a
+  list that holds entries was not seen, so when the tenant's list has
+  entries and the snapshot's is empty, the plan prints a `?` line next to
+  the update; check the tenant afterwards.
+- A write that names its object by name (agent profiles, tunnel profiles,
+  authentication settings) stops the run when the API answers with an
+  object of another name. The report counts it as applied (`UNREAD`).
+- The device context segments are stored under `All` only, although the API
+  lists them for every folder, so a segment that is defined in a lower
+  folder is not exported.
 
 These fields hold a secret and are written as `<secret not exported>`:
 
@@ -1232,17 +1285,19 @@ rustls. The same token is used for both API hosts.
   the lab tenant (47 of those added first, and 28 of the 47 settings,
   deployment, and mobile agent collections added last), so their content was
   checked against the API spec only.
-- For the settings, deployment, and mobile agent collections, every write but
-  those of the custom threat signatures follows the API spec and never ran
-  against a real tenant. Nine collections are never written at all (see
-  "Settings and other shapes").
+- Of the settings, deployment, and mobile agent collections, nine are never
+  written at all, a mobile authentication setting is never created, and an
+  agent profile is in practice never updated (see "Settings and other
+  shapes"). A snapshot made before 2026-12-14 holds the id of a remote
+  network inside each site, and `diff` shows such a site as modified until
+  it is exported again.
 - A collection that belongs to one folder is found by the folder's name
   (`Remote Networks`, `Service Connections`, `Mobile Users`, `Shared`,
   `All`). `--map-folder` does not move it to a folder with another name; the
   plan prints a `?` line when such a folder holds an object of it.
 - Two service connections that name each other as backup are planned with a
-  `?` line and in no special order, and the tenant may refuse one of the
-  requests.
+  `?` line and in no special order. The lab tenant refused every backup
+  value that was tried, so this was never seen to work.
 - The order of agent profiles, tunnel profiles, mobile authentication
   settings, and traffic steering rules is kept and compared, and `import`
   never changes it. That the listing order is the order they are matched in

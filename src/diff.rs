@@ -1280,6 +1280,9 @@ pub fn compare_scoped(
                     continue;
                 }
             };
+            if c.server_named {
+                pair_server_names(&la, &mut lb);
+            }
             if c.ordered {
                 pair_copies(&mut la, &mut lb);
             }
@@ -1790,6 +1793,69 @@ fn pair_copies(a: &mut Loaded, b: &mut Loaded) {
     }
     a.renumber(numbers_a, next.clone());
     b.renumber(numbers_b, next);
+}
+
+/// Pairs the entries of a collection whose new entries the server names
+/// itself (`Collection::server_named`). An entry whose key only `b` holds
+/// and one whose key only `a` holds are one entry when they are equal
+/// without `name`, because the same entry gets another name in each tenant
+/// and when it is made again by hand. Entries pair in the order given, the
+/// first free partner first. The result maps each paired key of `b` to its
+/// partner in `a`. The import planner uses it for the order check too.
+pub fn pair_by_content<K: Ord + Clone>(a: &[(K, &Value)], b: &[(K, &Value)]) -> BTreeMap<K, K> {
+    let without_name = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("name");
+        }
+        v
+    };
+    let in_a: BTreeSet<&K> = a.iter().map(|(k, _)| k).collect();
+    let in_b: BTreeSet<&K> = b.iter().map(|(k, _)| k).collect();
+    let mut free: Vec<(&K, Value)> = a
+        .iter()
+        .filter(|(k, _)| !in_b.contains(k))
+        .map(|(k, v)| (k, without_name(v)))
+        .collect();
+    let mut pairs = BTreeMap::new();
+    for (k, v) in b.iter().filter(|(k, _)| !in_a.contains(k)) {
+        let v = without_name(v);
+        if let Some(at) = free.iter().position(|(_, other)| *other == v) {
+            let (partner, _) = free.remove(at);
+            pairs.insert(k.clone(), partner.clone());
+        }
+    }
+    pairs
+}
+
+/// Gives each entry of `b` that `pair_by_content` pairs with an entry of
+/// `a` the key and the name of that entry, so the pair is no difference and
+/// keeps its place for the order comparison.
+fn pair_server_names(a: &Loaded, b: &mut Loaded) {
+    let side = |l: &Loaded| -> Vec<(Key, Value)> {
+        l.order
+            .iter()
+            .filter_map(|k| l.objects.get(k).map(|v| (k.clone(), v.clone())))
+            .collect()
+    };
+    let (sa, sb) = (side(a), side(b));
+    let ra: Vec<(Key, &Value)> = sa.iter().map(|(k, v)| (k.clone(), v)).collect();
+    let rb: Vec<(Key, &Value)> = sb.iter().map(|(k, v)| (k.clone(), v)).collect();
+    let renamed = pair_by_content(&ra, &rb);
+    for (old, new) in &renamed {
+        let Some(mut value) = b.objects.remove(old) else {
+            continue;
+        };
+        if let (Some(fields), Some(name)) = (value.as_object_mut(), &new.object.name) {
+            fields.insert("name".to_string(), Value::from(name.as_str()));
+        }
+        b.objects.insert(new.clone(), value);
+    }
+    for k in &mut b.order {
+        if let Some(new) = renamed.get(k) {
+            *k = new.clone();
+        }
+    }
 }
 
 /// The rules of both sides as text, one per line from top to bottom. A line

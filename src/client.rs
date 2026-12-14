@@ -154,6 +154,8 @@ pub struct Collection {
     /// sorting by name, and `diff` reports a change of order.
     pub ordered: bool,
     /// Top-level keys removed from each item besides `snapshot::STRIP_KEYS`.
+    /// A key with a `.` is a path into the item, written like a `sets` path:
+    /// `members.id` is the `id` of each object in `members`.
     pub strip: &'static [&'static str],
     /// Paths of the arrays that are sets: the snapshot sorts their members.
     /// A path is the keys from the item down, joined with `.`; an array on
@@ -205,12 +207,44 @@ pub struct Collection {
     /// snippet: a snippet's listing repeats the whole predefined catalog,
     /// which takes minutes per snippet (the two on-request collections).
     pub folders_only: bool,
+    /// True when a create stores the entry under a name the server makes
+    /// up, whatever `name` the body holds (seen live for the mobile-agent
+    /// authentication settings). `import` then plans no create, because
+    /// each run would add one more entry, and `create_in` refuses one.
+    pub server_named: bool,
+    /// Top-level keys that a write leaves out when their value is an empty
+    /// array: the API lists the empty array and refuses it in a write
+    /// (seen live for `outbound_routes_for_services` of the BGP routing
+    /// settings). A write without the key stores the empty array.
+    pub unsent_when_empty: &'static [&'static str],
 }
 
 impl Collection {
     const fn folders_only(mut self) -> Self {
         self.folders_only = true;
         self
+    }
+
+    const fn named_by_server(mut self) -> Self {
+        self.server_named = true;
+        self
+    }
+
+    const fn unsent_when_empty(mut self, keys: &'static [&'static str]) -> Self {
+        self.unsent_when_empty = keys;
+        self
+    }
+
+    /// Removes from a write body the keys the API refuses with an empty
+    /// array (`unsent_when_empty`).
+    pub fn drop_refused_empties(&self, body: &mut Value) {
+        if let Some(fields) = body.as_object_mut() {
+            for key in self.unsent_when_empty {
+                if matches!(fields.get(*key), Some(Value::Array(items)) if items.is_empty()) {
+                    fields.remove(*key);
+                }
+            }
+        }
     }
 
     /// True when a snippet's objects of this collection are listed with
@@ -756,6 +790,8 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         folder_in: FolderIn::Body,
         bound_to: &[],
         folders_only: false,
+        server_named: false,
+        unsent_when_empty: &[],
     }
 }
 
@@ -1530,6 +1566,7 @@ pub const SHAPED_PATHS: &[Collection] = &[
         ]),
     collection("sites", "/config/deployment/v1/sites")
         .bound_to(REMOTE_NETWORKS)
+        .strip(&["members.id"])
         .folder_in(FolderIn::Nowhere)
         .refs(&[
             to("members.remote_network", &["remote-networks"]),
@@ -1571,7 +1608,8 @@ pub const SHAPED_PATHS: &[Collection] = &[
     ]),
     collection("bgp-routing", "/config/deployment/v1/bgp-routing")
         .object()
-        .bound_to(SERVICE_CONNECTIONS),
+        .bound_to(SERVICE_CONNECTIONS)
+        .unsent_when_empty(&["outbound_routes_for_services"]),
     Collection {
         answer: Answer::Bare,
         ..mobile_agent(
@@ -1601,6 +1639,7 @@ pub const SHAPED_PATHS: &[Collection] = &[
     )
     .by_name()
     .in_order()
+    .named_by_server()
     .refs(&[to(
         "authentication_profile",
         &["authentication-profiles", "authentication-sequences"],
@@ -2412,7 +2451,7 @@ impl ScmClient {
         container: Container,
         object: &Value,
     ) -> Result<Value, ClientError> {
-        if collection.address == Address::Whole {
+        if collection.address == Address::Whole || collection.server_named {
             return Err(no_request(collection, "create"));
         }
         let body = write_body_in(collection, container, object)?;
@@ -2424,7 +2463,12 @@ impl ScmClient {
             query.push(container.pair());
         }
         let resp = self.send(Method::Post, collection.path, &query, Some(&body))?;
-        parse_object(Method::Post, collection.path, &resp)
+        parse_stored(
+            collection,
+            Method::Post,
+            &resp,
+            body.get("name").and_then(Value::as_str),
+        )
     }
 
     /// Replaces the object `id` with `object` and returns the stored object.
@@ -2461,8 +2505,8 @@ impl ScmClient {
 
     /// Replaces an object of a collection that is addressed by name
     /// (`Address::Name`): `PUT <collection path>?folder=<folder>` with the
-    /// object, whose `name` says which one is meant. Built from the spec of
-    /// the mobile-agent API; it never ran against a tenant.
+    /// object, whose `name` says which one is meant. Seen live on
+    /// 2026-12-14 for a tunnel profile and an authentication setting.
     pub fn update_named(
         &mut self,
         collection: &Collection,
@@ -2476,11 +2520,17 @@ impl ScmClient {
         named(body.get("name").and_then(Value::as_str))?;
         let query = [("folder", folder)];
         let resp = self.send(Method::Put, collection.path, &query, Some(&body))?;
-        parse_object(Method::Put, collection.path, &resp)
+        parse_stored(
+            collection,
+            Method::Put,
+            &resp,
+            body.get("name").and_then(Value::as_str),
+        )
     }
 
     /// Deletes the object `name` of a collection that is addressed by name:
-    /// `DELETE <collection path>?name=<name>&folder=<folder>`. Spec only.
+    /// `DELETE <collection path>?name=<name>&folder=<folder>`. Seen live on
+    /// 2026-12-14 for the three mobile-agent collections that use it.
     pub fn delete_named(
         &mut self,
         collection: &Collection,
@@ -2504,7 +2554,8 @@ impl ScmClient {
 
     /// Replaces the one object of a collection that has no create or delete
     /// (`Address::Whole`): `PUT <collection path>` with the object and no
-    /// query. Spec only.
+    /// query. Seen live on 2026-12-14 for the three collections that use
+    /// it.
     pub fn replace(
         &mut self,
         collection: &Collection,
@@ -3091,6 +3142,44 @@ fn parse_object(method: Method, path: &str, resp: &Response) -> Result<Value, Cl
     Ok(value)
 }
 
+/// Parses the answer to a write on the collection path. A collection that
+/// is addressed by name answers a create with a list that holds the stored
+/// object (seen live for tunnel and agent profiles on 2026-12-14), so a list
+/// of exactly one object is taken as that object there. Such a write names
+/// its object only by `sent`, so a stored object with another string `name`
+/// is reported like an answer that cannot be read: the write may have been
+/// applied, to an object the request did not mean.
+fn parse_stored(
+    collection: &Collection,
+    method: Method,
+    resp: &Response,
+    sent: Option<&str>,
+) -> Result<Value, ClientError> {
+    if collection.address != Address::Name {
+        return parse_object(method, collection.path, resp);
+    }
+    let stored = match parse_body(method, collection.path, resp)? {
+        Value::Array(mut items) if items.len() == 1 && items[0].as_object().is_some() => {
+            items.remove(0)
+        }
+        _ => parse_object(method, collection.path, resp)?,
+    };
+    if let (Some(got), Some(sent)) = (stored.get("name").and_then(Value::as_str), sent) {
+        if got != sent {
+            return Err(ClientError::InvalidJson {
+                method,
+                path: collection.path.to_string(),
+                msg: format!(
+                    "the stored object has another name ({}) than the one sent ({})",
+                    crate::text::printable(got),
+                    crate::text::printable(sent)
+                ),
+            });
+        }
+    }
+    Ok(stored)
+}
+
 fn tenant_body(body: &Value) -> Result<(), ClientError> {
     match body.as_object() {
         Some(_) => Ok(()),
@@ -3239,7 +3328,9 @@ fn write_body_in(
             map.remove("folder");
         }
     }
-    Ok(Value::from(map))
+    let mut body = Value::from(map);
+    collection.drop_refused_empties(&mut body);
+    Ok(body)
 }
 
 /// Why `create` or `update` would refuse to send `object` to `folder`, so
@@ -8006,6 +8097,17 @@ mod tests {
                 Address::Name => words.push("written by name".to_string()),
                 Address::Whole => words.push("replaced whole".to_string()),
             }
+            if c.server_named {
+                words.push("named by the server".to_string());
+            }
+            if !c.unsent_when_empty.is_empty() {
+                let keys: Vec<String> = c
+                    .unsent_when_empty
+                    .iter()
+                    .map(|k| format!("`{k}`"))
+                    .collect();
+                words.push(format!("{} left out when empty", keys.join(", ")));
+            }
             match c.folder_in {
                 FolderIn::Body => {}
                 FolderIn::Query => words.push("folder in the query".to_string()),
@@ -8287,6 +8389,176 @@ mod tests {
             assert!(!sent[1].retry_safe);
         }
 
+        /// Seen live on 2026-12-14: the create of a tunnel profile answers
+        /// HTTP 201 with an array that holds the stored object.
+        #[test]
+        fn a_write_by_name_takes_an_answer_that_is_a_list_of_the_one_object() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let profile = json!({"name": "a", "folder": "Mobile Users", "os": ["any"]});
+            t.respond_shaped(
+                201,
+                r#"[{"name": "a", "folder": "Mobile Users", "os": ["any"]}]"#,
+            );
+            let stored = c
+                .create(of("tunnel-profiles"), "Mobile Users", &profile)
+                .unwrap();
+            assert_eq!(stored["name"].as_str(), Some("a"));
+            t.respond_shaped(200, r#"[{"name": "a", "folder": "Mobile Users"}]"#);
+            let stored = c
+                .update_named(of("tunnel-profiles"), "Mobile Users", &profile)
+                .unwrap();
+            assert_eq!(stored["folder"].as_str(), Some("Mobile Users"));
+            for body in [
+                "[]",
+                r#"[{"name": "a"}, {"name": "b"}]"#,
+                r#"["a"]"#,
+                r#""a""#,
+            ] {
+                t.respond_shaped(201, body);
+                let err = c
+                    .create(of("tunnel-profiles"), "Mobile Users", &profile)
+                    .unwrap_err();
+                assert_eq!(err.write_outcome(), WriteOutcome::Applied, "{body}");
+            }
+            t.respond(201, r#"[{"id": "1", "name": "a"}]"#);
+            let err = c
+                .create(
+                    of("addresses"),
+                    "Shared",
+                    &json!({"name": "a", "folder": "Shared"}),
+                )
+                .unwrap_err();
+            assert_eq!(err.write_outcome(), WriteOutcome::Applied);
+        }
+
+        /// A write by name names its object only by the name, so a stored
+        /// object with another name means the server did something else
+        /// than was asked. The write may have been applied, and the run
+        /// stops as for an answer that cannot be read.
+        #[test]
+        fn a_write_by_name_whose_answer_has_another_name_counts_as_unread() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let profile = json!({"name": "a", "folder": "Mobile Users", "os": ["any"]});
+            for body in [
+                r#"[{"name": "UserAuth_1", "folder": "Mobile Users"}]"#,
+                r#"{"name": "b", "folder": "Mobile Users"}"#,
+            ] {
+                t.respond_shaped(201, body);
+                let err = c
+                    .create(of("tunnel-profiles"), "Mobile Users", &profile)
+                    .unwrap_err();
+                assert!(matches!(err, ClientError::InvalidJson { .. }), "{err:?}");
+                assert_eq!(err.write_outcome(), WriteOutcome::Applied, "{body}");
+                assert!(err.to_string().contains("another name"), "{err}");
+                t.respond_shaped(200, body);
+                let err = c
+                    .update_named(of("tunnel-profiles"), "Mobile Users", &profile)
+                    .unwrap_err();
+                assert_eq!(err.write_outcome(), WriteOutcome::Applied, "{body}");
+            }
+            // A stored object without a name, or with the name sent, is
+            // taken as it is.
+            for body in [r#"[{"folder": "Mobile Users"}]"#, r#"{"name": "a"}"#] {
+                t.respond_shaped(201, body);
+                c.create(of("tunnel-profiles"), "Mobile Users", &profile)
+                    .unwrap();
+            }
+            // A write by id says which object it means by the id, and a
+            // name in its answer is not looked at.
+            t.respond(201, r#"{"id": "1", "name": "other"}"#);
+            c.create(
+                of("addresses"),
+                "Shared",
+                &json!({"name": "a", "folder": "Shared"}),
+            )
+            .unwrap();
+        }
+
+        /// Seen live on 2026-12-14: the server stores a new authentication
+        /// setting under a name of its own, so the client sends no create.
+        #[test]
+        fn a_create_in_a_collection_the_server_names_is_refused_before_anything_is_sent() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let named: Vec<&str> = all_collections()
+                .filter(|c| c.server_named)
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(named, ["mobile-agent-authentication-settings"]);
+            let entry = json!({"name": "a", "folder": "Mobile Users", "os": "Any"});
+            let err = c.create(of(named[0]), "Mobile Users", &entry).unwrap_err();
+            assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+            assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+            assert!(t.all_requests().is_empty());
+        }
+
+        #[test]
+        fn an_entry_the_server_named_is_still_updated_and_deleted_by_its_name() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let settings = of("mobile-agent-authentication-settings");
+            assert!(settings.server_named);
+            let entry = json!({"name": "UserAuth_1", "folder": "Mobile Users", "os": "Any",
+                               "authentication_profile": "local"});
+            t.respond_shaped(
+                200,
+                r#"[{"name": "UserAuth_1", "folder": "Mobile Users", "os": "Any"}]"#,
+            );
+            let stored = c.update_named(settings, "Mobile Users", &entry).unwrap();
+            assert_eq!(stored["name"].as_str(), Some("UserAuth_1"));
+            t.respond_shaped(200, "{}");
+            c.delete_named(settings, "Mobile Users", "UserAuth_1")
+                .unwrap();
+            let sent = t.shaped_requests();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].method, Method::Put);
+            assert_eq!(
+                sent[0].url,
+                format!(
+                    "{API}/config/mobile-agent/v1/authentication-settings?folder=Mobile%20Users"
+                )
+            );
+            assert_eq!(
+                body_text(&sent[0]),
+                r#"{"authentication_profile":"local","name":"UserAuth_1","os":"Any"}"#
+            );
+            assert_eq!(sent[1].method, Method::Delete);
+            assert_eq!(
+                sent[1].url,
+                format!(
+                    "{API}/config/mobile-agent/v1/authentication-settings?name=UserAuth_1&folder=Mobile%20Users"
+                )
+            );
+            // The other collections that are written by name keep their create.
+            for name in ["tunnel-profiles", "agent-profiles"] {
+                assert!(!of(name).server_named, "{name}");
+            }
+        }
+
+        #[test]
+        fn the_strip_keys_of_the_shaped_collections_are_the_documented_ones() {
+            let with: Vec<(&str, &[&str])> = SHAPED_PATHS
+                .iter()
+                .chain(ON_REQUEST_PATHS)
+                .filter(|c| !c.strip.is_empty())
+                .map(|c| (c.name, c.strip))
+                .collect();
+            let expected: [(&str, &[&str]); 2] = [
+                ("remote-networks", &["details"]),
+                ("sites", &["members.id"]),
+            ];
+            assert_eq!(with, expected);
+            let path = format!("{}/CLAUDE.md", env!("CARGO_MANIFEST_DIR"));
+            let text = std::fs::read_to_string(&path).unwrap().replace('\n', " ");
+            assert!(text
+                .contains("`details` in `remote-networks`, and the path `members.id` in `sites`"));
+            // The one field that is left out when empty is named where the shape
+            // fields are explained, because the registry table has no column for it.
+            assert!(text.contains("`unsent_when_empty` that holds an empty array (`outbound_routes_for_services` of `bgp-routing`)"));
+        }
+
         #[test]
         fn a_replace_puts_the_whole_object_to_the_collection_path() {
             let t = FakeTransport::default();
@@ -8300,6 +8572,94 @@ mod tests {
             assert_eq!(sent.url, format!("{API}/config/deployment/v1/bgp-routing"));
             assert_eq!(body_text(sent), r#"{"accept_route_over_SC":true}"#);
             assert!(!sent.retry_safe);
+        }
+
+        /// Seen live on 2026-12-14: the listing of the BGP routing settings
+        /// holds `outbound_routes_for_services: []`, and a PUT with that
+        /// empty list is refused with HTTP 400 (`is invalid`), while a PUT
+        /// without the key is accepted and stores the empty list.
+        #[test]
+        fn a_replace_leaves_out_a_list_the_api_refuses_when_it_is_empty() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let listed = json!({"folder": "Service Connections", "accept_route_over_SC": true,
+                                "outbound_routes_for_services": []});
+            t.respond_shaped(200, "{}");
+            c.replace(of("bgp-routing"), "Service Connections", &listed)
+                .unwrap();
+            let filled = json!({"accept_route_over_SC": true,
+                                "outbound_routes_for_services": ["192.0.2.0/24"]});
+            t.respond_shaped(200, "{}");
+            c.replace(of("bgp-routing"), "Service Connections", &filled)
+                .unwrap();
+            let sent = t.shaped_requests();
+            assert_eq!(body_text(&sent[0]), r#"{"accept_route_over_SC":true}"#);
+            assert_eq!(
+                body_text(&sent[1]),
+                r#"{"accept_route_over_SC":true,"outbound_routes_for_services":["192.0.2.0/24"]}"#
+            );
+            let with: Vec<&str> = all_collections()
+                .filter(|c| !c.unsent_when_empty.is_empty())
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(with, ["bgp-routing"]);
+        }
+
+        #[test]
+        fn only_an_empty_array_at_the_named_key_is_left_out_of_a_write() {
+            let routing = of("bgp-routing");
+            let cases = [
+                (json!({"outbound_routes_for_services": []}), "{}"),
+                (
+                    json!({"outbound_routes_for_services": null}),
+                    r#"{"outbound_routes_for_services":null}"#,
+                ),
+                (
+                    json!({"outbound_routes_for_services": {}}),
+                    r#"{"outbound_routes_for_services":{}}"#,
+                ),
+                (
+                    json!({"outbound_routes_for_services": ""}),
+                    r#"{"outbound_routes_for_services":""}"#,
+                ),
+                (
+                    json!({"outbound_routes_for_services": [[]]}),
+                    r#"{"outbound_routes_for_services":[[]]}"#,
+                ),
+                (
+                    json!({"accept_route_over_SC": false}),
+                    r#"{"accept_route_over_SC":false}"#,
+                ),
+                (
+                    json!({"other_list": [], "outbound_routes_for_services": []}),
+                    r#"{"other_list":[]}"#,
+                ),
+                (
+                    json!({"routing_preference": {"outbound_routes_for_services": []}}),
+                    r#"{"routing_preference":{"outbound_routes_for_services":[]}}"#,
+                ),
+            ];
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            for (object, _) in &cases {
+                t.respond_shaped(200, "{}");
+                c.replace(routing, "Service Connections", object).unwrap();
+            }
+            let sent = t.shaped_requests();
+            for ((object, want), request) in cases.iter().zip(&sent) {
+                assert_eq!(body_text(request), *want, "{object:?}");
+            }
+            // A value that is no object is left as it is and is no panic.
+            let mut text = json!("x");
+            routing.drop_refused_empties(&mut text);
+            assert_eq!(text, json!("x"));
+            // A collection without the field sends its empty lists.
+            let mut group = json!({"name": "g", "static": [], "outbound_routes_for_services": []});
+            of("address-groups").drop_refused_empties(&mut group);
+            assert_eq!(
+                group,
+                json!({"name": "g", "static": [], "outbound_routes_for_services": []})
+            );
         }
 
         /// A count in place of the settings object says the folder is not

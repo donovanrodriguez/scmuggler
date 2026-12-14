@@ -1,6 +1,6 @@
 {
   "data": [
-    {"city": "Example City", "country": "Example Country", "id": "00000000-0000-4000-8000-000000001932", "license_type": "FWAAS-SITE-25Mbps", "members": [{"mode": "active", "name": "example-member", "remote_network": "example-remote-networks"}], "name": "example-sites", "qos": {"cir": 10, "profile": "example-qos-profiles"}, "type": "third-party-branch"}
+    {"city": "Example City", "country": "Example Country", "id": "00000000-0000-4000-8000-000000001932", "license_type": "FWAAS-SITE-25Mbps", "members": [{"id": "00000000-0000-4000-8000-000000001930", "mode": "active", "name": "example-member", "remote_network": "example-remote-networks"}], "name": "example-sites", "qos": {"cir": 10, "profile": "example-qos-profiles"}, "type": "third-party-branch"}
   ],
   "limit": 200,
   "offset": 0,

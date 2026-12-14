@@ -18,7 +18,15 @@
 //! PBF rules answer a move with HTTP 500, and DoS protection, SD-WAN, and
 //! packet broker rules with HTTP 404; a PUT replaces the object; a name is
 //! unique over both rulebases of a rule path and over addresses and
-//! address groups (HTTP 400); and the defaults `normalize` adds.
+//! address groups (HTTP 400); and the defaults `normalize` adds. From item
+//! 22: a bare list and a one-object answer are listed as such; a
+//! collection that is written by name or replaced whole lists no id; a
+//! create by name answers a list that holds the stored object; `PUT` and
+//! `DELETE` on the collection path name an object by its name and folder;
+//! a new mobile-agent authentication setting gets a name of the model's
+//! own (`UserAuth_<n>`); and the BGP routing settings refuse an empty
+//! `outbound_routes_for_services` in a `PUT` and store an empty list when
+//! the key is left out.
 //!
 //! What the model assumes, because no tenant showed it:
 //! - the marker of a snippet that is attached to a folder with rules lands
@@ -33,15 +41,20 @@
 //!   of the folder still names an object of that snippet;
 //! - names are shared between addresses and address groups in a snippet as
 //!   they are in a folder.
+//! - an update by name answers a list that holds the stored object, as a
+//!   create by name does (the answer was not recorded);
+//! - an object that is replaced whole is kept in the first folder its
+//!   collection is bound to.
 //!
 //! What the model leaves out: the merged rule listings of three Prisma
 //! Access folders, the count-only answers, the `Prisma Access` and `Shared`
-//! naming, refusals of a collection for a folder, and paging beyond
-//! `limit` and `offset`. A reference is checked only for names registered
+//! naming, refusals of a collection for a folder, paging beyond `limit`
+//! and `offset`, and an update by id of a collection whose folder goes in
+//! the query or nowhere (the model wants the folder in the body). A reference is checked only for names registered
 //! with `Sim::know`, so a test that registers none checks no order.
 
 use crate::auth::test_support::{authenticator, token_body, FakeClock};
-use crate::client::{self, Answer, Collection, FolderIn, ScmClient};
+use crate::client::{self, Address, Answer, Collection, FolderIn, ScmClient};
 use crate::http::{HttpError, Method, Request, Response, Transport};
 use crate::json::{self, Map, Value};
 use std::cell::RefCell;
@@ -52,6 +65,13 @@ const API: &str = "https://api.strata.paloaltonetworks.com";
 const FOLDERS: &str = "/config/setup/v1/folders";
 const SNIPPETS: &str = "/config/setup/v1/snippets";
 const LABELS: &str = "/config/setup/v1/labels";
+
+/// The collection whose new entries the server names itself, and the
+/// settings object that refuses an empty list at one key in a PUT and
+/// stores the empty list when the key is left out ("Item 22 API facts").
+const SERVER_NAMED: &str = "/config/mobile-agent/v1/authentication-settings";
+const ROUTING: &str = "/config/deployment/v1/bgp-routing";
+const ROUTES: &str = "outbound_routes_for_services";
 
 /// The paths whose `:move` request the lab tenant answered with HTTP 500,
 /// and the ones that have no such route (HTTP 404).
@@ -305,7 +325,11 @@ impl State {
 
     fn render(&self, o: &Obj, folder: Option<&str>) -> Value {
         let mut item = o.value.clone();
-        item.insert("id".to_string(), Value::from(o.id.as_str()));
+        // The collections that are written by name or replaced whole list
+        // no id (seen live).
+        if collection_at(o.path).is_none_or(|c| c.address == Address::Id) {
+            item.insert("id".to_string(), Value::from(o.id.as_str()));
+        }
         match (&o.home, folder) {
             (Home::Folder(h), _) => {
                 item.insert("folder".to_string(), Value::from(h.as_str()));
@@ -557,6 +581,10 @@ impl State {
         }
         self.normalize(path, &mut value);
         let id = self.new_id();
+        if path == SERVER_NAMED {
+            let name = format!("UserAuth_{}", self.next_id);
+            value.insert("name".to_string(), Value::from(name));
+        }
         let obj = Obj {
             id,
             path,
@@ -567,7 +595,11 @@ impl State {
         };
         let stored = self.render(&obj, None);
         self.objects.push(obj);
-        answer(201, &stored)
+        match c.address {
+            // A create by name answers a list that holds the stored object.
+            Address::Name => answer(201, &Value::Array(vec![stored])),
+            _ => answer(201, &stored),
+        }
     }
 
     fn update(&mut self, path: &'static str, id: &str, body: &Value) -> Response {
@@ -600,6 +632,118 @@ impl State {
         self.normalize(path, &mut value);
         self.objects[at].value = value;
         answer(200, &self.render(&self.objects[at], None))
+    }
+
+    /// `PUT <path>?folder=<folder>` of an object that is written by name,
+    /// and `PUT <path>` of the one object that is replaced whole.
+    fn update_at_path(
+        &mut self,
+        c: &'static Collection,
+        query: &[(String, String)],
+        body: &Value,
+    ) -> Response {
+        let Some(fields) = body.as_object() else {
+            return error(400, "API_I00035", "Invalid Request Payload");
+        };
+        let mut value = fields.clone();
+        value.remove("folder");
+        if value.contains_key("id") {
+            return error(400, "API_I00035", "id is read-only");
+        }
+        match c.address {
+            Address::Name => {
+                let Some(folder) = param(query, "folder") else {
+                    return error(400, "API_I00035", "folder is required");
+                };
+                let home = Home::folder(folder);
+                let name = value.get("name").and_then(Value::as_str).unwrap_or("");
+                let Some(at) = self
+                    .objects
+                    .iter()
+                    .position(|o| o.path == c.path && o.home == home && o.name() == name)
+                else {
+                    return error(404, "API_I00013", "Object Not Present");
+                };
+                self.normalize(c.path, &mut value);
+                self.objects[at].value = value;
+                answer(
+                    200,
+                    &Value::Array(vec![self.render(&self.objects[at], None)]),
+                )
+            }
+            Address::Whole => {
+                if c.path == ROUTING {
+                    match value.get(ROUTES) {
+                        Some(Value::Array(routes)) if routes.is_empty() => {
+                            return error(
+                                400,
+                                "API_I00013",
+                                "outbound-routes-for-services is invalid",
+                            )
+                        }
+                        None => {
+                            value.insert(ROUTES.to_string(), Value::Array(Vec::new()));
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(folder) = c.bound_to.first() else {
+                    return error(
+                        400,
+                        "API_I00035",
+                        "the model knows no folder for this object",
+                    );
+                };
+                let home = Home::folder(folder);
+                self.normalize(c.path, &mut value);
+                match self
+                    .objects
+                    .iter()
+                    .position(|o| o.path == c.path && o.home == home)
+                {
+                    Some(at) => self.objects[at].value = value,
+                    None => {
+                        let id = self.new_id();
+                        self.objects.push(Obj {
+                            id,
+                            path: c.path,
+                            home,
+                            post: false,
+                            marker: false,
+                            value,
+                        });
+                    }
+                }
+                let stored = self
+                    .objects
+                    .iter()
+                    .find(|o| o.path == c.path)
+                    .expect("stored");
+                answer(200, &self.render(stored, None))
+            }
+            Address::Id => error(405, "E405", "Method Not Allowed"),
+        }
+    }
+
+    /// `DELETE <path>?name=<name>&folder=<folder>` of an object that is
+    /// written by name.
+    fn delete_at_path(&mut self, c: &'static Collection, query: &[(String, String)]) -> Response {
+        if c.address != Address::Name {
+            return error(405, "E405", "Method Not Allowed");
+        }
+        let (Some(name), Some(folder)) = (param(query, "name"), param(query, "folder")) else {
+            return error(400, "API_I00035", "name and folder are required");
+        };
+        let home = Home::folder(folder);
+        let Some(at) = self
+            .objects
+            .iter()
+            .position(|o| o.path == c.path && o.home == home && o.name() == name)
+        else {
+            return error(404, "API_I00013", "Object Not Present");
+        };
+        let gone = self.objects.remove(at);
+        answer(200, &self.render(&gone, None))
     }
 
     fn delete(&mut self, path: &'static str, id: &str) -> Response {
@@ -910,21 +1054,19 @@ impl State {
         };
         let c = collection_at(base).expect("a registry path");
         match (req.method, id, action, body) {
-            (Method::Get, None, None, _) => {
-                if c.answer != Answer::Paged {
-                    let empty = match c.answer {
-                        Answer::Bare => Value::Array(Vec::new()),
-                        _ => Value::from(Map::new()),
-                    };
-                    return answer(200, &empty);
+            (Method::Get, None, None, _) => match (self.listing(base, &query), c.answer) {
+                (Err(refusal), _) => refusal,
+                (Ok(items), Answer::Paged) => Self::page(items, &query),
+                (Ok(items), Answer::Bare) => answer(200, &Value::Array(items)),
+                (Ok(items), Answer::Object) => {
+                    let one = items.into_iter().next();
+                    answer(200, &one.unwrap_or_else(|| Value::from(Map::new())))
                 }
-                match self.listing(base, &query) {
-                    Ok(items) => Self::page(items, &query),
-                    Err(refusal) => refusal,
-                }
-            }
+            },
             (Method::Post, None, None, Some(body)) => self.create(base, &query, &body),
             (Method::Put, Some(id), None, Some(body)) => self.update(base, id, &body),
+            (Method::Put, None, None, Some(body)) => self.update_at_path(c, &query, &body),
+            (Method::Delete, None, None, None) => self.delete_at_path(c, &query),
             (Method::Delete, Some(id), None, None) => self.delete(base, id),
             (Method::Post, Some(id), Some("move"), Some(body)) => self.move_rule(base, id, &body),
             _ => error(405, "E405", "Method Not Allowed"),

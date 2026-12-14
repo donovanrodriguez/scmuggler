@@ -693,7 +693,8 @@ const PREDEFINED_SNIPPET: &str = "predefined-snippet";
 
 /// Canonical form of one listing: leaves out the predefined catalog entries
 /// of a collection that says so, strips `STRIP_KEYS` and the collection's
-/// own `strip` keys from the top level of each item, puts
+/// own `strip` keys from the top level of each item (a dotted `strip` key
+/// only at its path inside the item), puts
 /// `SECRET_PLACEHOLDER` in place of every value at a `secrets` path, sorts
 /// the members of the arrays the collection declares as `sets` at any
 /// depth, and, unless the collection is `ordered`, sorts the items. An
@@ -705,8 +706,14 @@ pub fn canonicalize(mut items: Vec<Value>, c: &Collection) -> Vec<Value> {
     }
     for item in &mut items {
         if let Some(obj) = item.as_object_mut() {
-            for k in STRIP_KEYS.iter().chain(c.strip) {
+            for k in STRIP_KEYS {
                 obj.remove(*k);
+            }
+        }
+        if item.as_object().is_some() {
+            for k in c.strip {
+                let parts: Vec<&str> = k.split('.').collect();
+                strip_path(item, &parts);
             }
         }
         if !c.secrets.is_empty() {
@@ -718,6 +725,49 @@ pub fn canonicalize(mut items: Vec<Value>, c: &Collection) -> Vec<Value> {
         items.sort_by_cached_key(sort_key);
     }
     items
+}
+
+/// Removes the key a dotted strip key names from inside an item: `parts`
+/// are the object keys from `v` down, and an array on the way adds no part,
+/// so `members.id` names the `id` of each object in `members`.
+fn strip_path(v: &mut Value, parts: &[&str]) {
+    match v {
+        Value::Array(members) => members.iter_mut().for_each(|m| strip_path(m, parts)),
+        Value::Object(map) => match parts {
+            [last] => {
+                map.remove(*last);
+            }
+            [first, rest @ ..] => {
+                if let Some(child) = map.get_mut(*first) {
+                    strip_path(child, rest);
+                }
+            }
+            [] => {}
+        },
+        _ => {}
+    }
+}
+
+/// True when `item` holds the key a strip key names: a top-level key, or
+/// for a dotted strip key the key at that path, where an array on the way
+/// adds no part.
+#[cfg(test)]
+pub fn holds_strip_key(item: &Value, key: &str) -> bool {
+    fn walk(v: &Value, parts: &[&str]) -> bool {
+        match v {
+            Value::Array(members) => members.iter().any(|m| walk(m, parts)),
+            Value::Object(map) => match parts {
+                [last] => map.contains_key(*last),
+                [first, rest @ ..] => map.get(*first).is_some_and(|c| walk(c, rest)),
+                [] => false,
+            },
+            _ => false,
+        }
+    }
+    match item {
+        Value::Object(_) => walk(item, &key.split('.').collect::<Vec<_>>()),
+        _ => false,
+    }
 }
 
 /// True when the object keys `path` match the dotted `pattern`, in which a
@@ -1557,6 +1607,138 @@ mod tests {
                 "entries": [{"id": "kept", "position": "1"}]
             })
         );
+    }
+
+    #[test]
+    fn a_dotted_strip_key_removes_a_server_id_inside_the_members_of_a_site() {
+        let (_, sites) = crate::client::collection_named("sites").unwrap();
+        let out = canon_one(
+            json!({
+                "id": "11111111-1111-4111-8111-111111111111",
+                "name": "branch",
+                "members": [
+                    {"id": "22222222-2222-4222-8222-222222222222", "name": "rn", "remote_network": "rn", "mode": "active"},
+                    {"name": "rn2", "remote_network": "rn2", "mode": "backup"}
+                ],
+                "qos": {"id": "kept"}
+            }),
+            sites,
+        );
+        assert_eq!(
+            out,
+            json!({
+                "name": "branch",
+                "members": [
+                    {"name": "rn", "remote_network": "rn", "mode": "active"},
+                    {"name": "rn2", "remote_network": "rn2", "mode": "backup"}
+                ],
+                "qos": {"id": "kept"}
+            })
+        );
+    }
+
+    #[test]
+    fn a_dotted_strip_key_removes_the_key_at_its_own_depth_only() {
+        let (_, sites) = crate::client::collection_named("sites").unwrap();
+        let out = canon_one(
+            json!({
+                "name": "branch",
+                "members": [
+                    {"id": "a", "name": "rn", "peer": {"id": "kept below a member"}},
+                    {"id": "b", "name": "rn2", "members": [{"id": "kept in a nested list"}]},
+                    "a member that is no object",
+                    null,
+                    [{"id": "c", "name": "in a list inside the list"}]
+                ],
+                "site": {"members": [{"id": "kept under another key"}]}
+            }),
+            sites,
+        );
+        assert_eq!(
+            out,
+            json!({
+                "name": "branch",
+                "members": [
+                    {"name": "rn", "peer": {"id": "kept below a member"}},
+                    {"name": "rn2", "members": [{"id": "kept in a nested list"}]},
+                    "a member that is no object",
+                    null,
+                    [{"name": "in a list inside the list"}]
+                ],
+                "site": {"members": [{"id": "kept under another key"}]}
+            })
+        );
+        // `members` that is one object, a scalar, or absent is no error.
+        for (given, kept) in [
+            (
+                json!({"name": "s", "members": {"id": "x", "name": "m"}}),
+                json!({"name": "s", "members": {"name": "m"}}),
+            ),
+            (
+                json!({"name": "s", "members": "none"}),
+                json!({"name": "s", "members": "none"}),
+            ),
+            (json!({"name": "s"}), json!({"name": "s"})),
+        ] {
+            assert_eq!(canon_one(given, sites), kept);
+        }
+    }
+
+    #[test]
+    fn a_dotted_strip_key_leaves_a_key_of_that_name_at_the_top_level_and_deeper() {
+        let (_, sites) = crate::client::collection_named("sites").unwrap();
+        let made = Collection {
+            strip: &["a.b.gone", "plain"],
+            ..*sites
+        };
+        let out = canon_one(
+            json!({
+                "name": "n",
+                "plain": 1,
+                "gone": "kept at the top level",
+                "b": {"gone": "kept: no a above it"},
+                "a": [
+                    {"gone": "kept one level up", "plain": "kept below the top level",
+                     "b": [{"gone": 1, "stays": 2, "b": {"gone": "kept one level down"}}]},
+                    {"b": {"gone": 3}}
+                ]
+            }),
+            &made,
+        );
+        assert_eq!(
+            out,
+            json!({
+                "name": "n",
+                "gone": "kept at the top level",
+                "b": {"gone": "kept: no a above it"},
+                "a": [
+                    {"gone": "kept one level up", "plain": "kept below the top level",
+                     "b": [{"stays": 2, "b": {"gone": "kept one level down"}}]},
+                    {"b": {}}
+                ]
+            })
+        );
+    }
+
+    /// A dotted strip key names a place inside the item only. A key that
+    /// is literally called `members.id` at the top level is ordinary
+    /// content, and `holds_strip_key` finds what `canonicalize` strips.
+    #[test]
+    fn a_dotted_strip_key_is_a_path_and_never_a_top_level_key() {
+        let (_, sites) = crate::client::collection_named("sites").unwrap();
+        let item = json!({"name": "s", "members.id": "kept", "members": [{"id": "x"}]});
+        assert!(holds_strip_key(&item, "members.id"));
+        assert!(holds_strip_key(&item, "name"));
+        assert!(!holds_strip_key(&item, "members.name"));
+        let out = canon_one(item, sites);
+        assert_eq!(
+            out,
+            json!({"name": "s", "members.id": "kept", "members": [{}]})
+        );
+        assert!(!holds_strip_key(&out, "members.id"));
+        assert!(!holds_strip_key(&json!({"members.id": 1}), "members.id"));
+        assert!(holds_strip_key(&json!({"a": [[{"b": 1}]]}), "a.b"));
+        assert!(!holds_strip_key(&json!("text"), "a"));
     }
 
     #[test]

@@ -581,7 +581,7 @@ fn check_writes(sim: &Sim) {
             .expect("a registry path");
         let fields = body.as_object().expect("a body is an object");
         for key in snapshot::STRIP_KEYS.iter().chain(c.strip) {
-            assert!(!fields.contains_key(*key), "{key} in {w:?}");
+            assert!(!snapshot::holds_strip_key(body, key), "{key} in {w:?}");
         }
         let containers = ["folder", "snippet", "device"]
             .iter()
@@ -3340,5 +3340,162 @@ mod places {
             "{}",
             run.out
         );
+    }
+}
+
+/// The write shapes of roadmap item 22 against the model: a create by name
+/// that answers a list, an entry the server names itself, and the whole
+/// object of the BGP routing settings, which refuses an empty route list.
+mod item_22 {
+    use super::*;
+
+    const MU: &str = "Mobile Users";
+    const SC: &str = "Service Connections";
+
+    fn tenant() -> Sim {
+        Sim::new(&[("All", ""), (MU, "All"), (SC, "All")])
+    }
+
+    fn setting(name: &str) -> Value {
+        json!({"name": name, "os": "Any", "authentication_profile": "local"})
+    }
+
+    fn routing(accept: bool) -> Value {
+        json!({"accept_route_over_SC": accept, "outbound_routes_for_services": []})
+    }
+
+    #[test]
+    fn an_import_writes_by_name_and_replaces_whole_and_creates_no_server_named_entry() {
+        let source = tenant();
+        source.seed(
+            "tunnel-profiles",
+            Home::folder(MU),
+            &json!({"name": "tp", "os": ["any"]}),
+        );
+        source.seed(
+            "mobile-agent-authentication-settings",
+            Home::folder(MU),
+            &setting("UserAuth_1"),
+        );
+        source.seed("bgp-routing", Home::folder(SC), &routing(true));
+        let target = tenant();
+        target.seed(
+            "mobile-agent-authentication-settings",
+            Home::folder(MU),
+            &setting("UserAuth_7"),
+        );
+        target.seed("bgp-routing", Home::folder(SC), &routing(false));
+        let dir = Scratch::new("permute-item-22");
+        export_to(&source, &dir);
+
+        let run = import_into(&target, &dir, true);
+
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}\n{}", run.out, run.notices));
+        assert!(
+            run.out.contains("applied all 2 operation(s)"),
+            "{}",
+            run.out
+        );
+        assert!(run.notes().is_empty(), "{:?}", run.notes());
+        check_writes(&target);
+        let sent: Vec<(Method, String)> = target
+            .written()
+            .iter()
+            .map(|w| (w.method, w.url.split("/v1/").nth(1).unwrap().to_string()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (Method::Put, "bgp-routing".to_string()),
+                (
+                    Method::Post,
+                    "tunnel-profiles?folder=Mobile%20Users".to_string()
+                ),
+            ]
+        );
+        assert!(diff_of(&dir, &target).ends_with("\nno differences\n"));
+        // A new entry the snapshot holds is noted, and the tenant's own one
+        // is left while it may be that entry made by hand.
+        source.edit(|objects| {
+            for o in objects.iter_mut().filter(|o| o.name() == "UserAuth_1") {
+                o.value
+                    .insert("authentication_message".to_string(), Value::from("m"));
+            }
+        });
+        let changed = Scratch::new("permute-item-22-changed");
+        export_to(&source, &changed);
+        let dry = import_into(&target, &changed, false);
+        dry.result.as_ref().unwrap();
+        assert_eq!(dry.notes().len(), 2, "{}", dry.out);
+        assert!(
+            !dry.out
+                .lines()
+                .any(|l| l.starts_with("create ") || l.starts_with("delete ")),
+            "{}",
+            dry.out
+        );
+    }
+
+    /// The model answers by name and whole-object writes as the lab tenant
+    /// did, and names a new authentication setting itself.
+    #[test]
+    fn the_model_answers_the_shaped_writes_as_the_lab_tenant_did() {
+        let sim = tenant();
+        let mut client = sim.client();
+        let of = |name: &str| client::collection_named(name).unwrap().1;
+        let created = client
+            .create(
+                of("tunnel-profiles"),
+                MU,
+                &json!({"name": "tp", "os": ["any"]}),
+            )
+            .unwrap();
+        assert_eq!(created.get("id"), None);
+        client
+            .update_named(
+                of("tunnel-profiles"),
+                MU,
+                &json!({"name": "tp", "os": ["mac"]}),
+            )
+            .unwrap();
+        let listed = client.list_collection(of("tunnel-profiles"), MU).unwrap();
+        assert_eq!(listed, [json!({"name": "tp", "folder": MU, "os": ["mac"]})]);
+        client
+            .delete_named(of("tunnel-profiles"), MU, "tp")
+            .unwrap();
+        assert!(client
+            .list_collection(of("tunnel-profiles"), MU)
+            .unwrap()
+            .is_empty());
+        let e = client
+            .replace(
+                of("bgp-routing"),
+                SC,
+                &json!({"accept_route_over_SC": true, "outbound_routes_for_services": []}),
+            )
+            .map(|_| ());
+        assert!(e.is_ok(), "the client leaves the empty list out: {e:?}");
+        let listed = client.list_collection(of("bgp-routing"), SC).unwrap();
+        assert_eq!(listed[0]["outbound_routes_for_services"], json!([]));
+        assert!(sim.written().iter().all(|w| !w
+            .body
+            .as_ref()
+            .is_some_and(|b| b.get("outbound_routes_for_services").is_some())));
+        // The client sends no create of an authentication setting; the
+        // model stores one under a name of its own, as the lab tenant did.
+        use crate::http::{Request, Transport};
+        let url = "https://api.strata.paloaltonetworks.com/config/mobile-agent/v1/\
+                   authentication-settings?folder=Mobile%20Users";
+        let answer = sim
+            .send(&Request::post(url).json(&setting("mine")))
+            .unwrap();
+        assert_eq!(answer.status, 201);
+        let listed = client
+            .list_collection(of("mobile-agent-authentication-settings"), MU)
+            .unwrap();
+        let name = listed[0]["name"].as_str().unwrap();
+        assert!(name.starts_with("UserAuth_"), "{name}");
     }
 }
