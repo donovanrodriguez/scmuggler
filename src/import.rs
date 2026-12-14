@@ -649,6 +649,37 @@ pub fn plan_in(
     tree: &Tree,
     collections: Option<&[&'static Collection]>,
 ) -> Result<Plan> {
+    // A rule that changes its rulebase is deleted right before it is
+    // created again. When that create may be refused, the pair is held
+    // back and the plan is computed once more without it, so everything
+    // else in the plan is as if the rule had not changed.
+    let mut held_back = HeldBack::new();
+    loop {
+        let (plan, risky) = plan_pass(live, snap, ids, tree, collections, &held_back)?;
+        let before = held_back.len();
+        held_back.extend(risky);
+        if held_back.len() == before {
+            return Ok(plan);
+        }
+    }
+}
+
+/// The rules whose change of rulebase is not planned, by container key,
+/// the collection the rule would be created in, and name, each with the
+/// reason as a note says it.
+type HeldBack = BTreeMap<(String, &'static str, String), String>;
+
+/// One pass of `plan_in`. It also gives the rulebase changes found to be
+/// risky in this pass, which the next pass holds back.
+fn plan_pass(
+    live: &Snapshot,
+    snap: &Snapshot,
+    ids: &IdMap,
+    tree: &Tree,
+    collections: Option<&[&'static Collection]>,
+    held_back: &HeldBack,
+) -> Result<(Plan, HeldBack)> {
+    let mut risky = HeldBack::new();
     // The tenant side can hold more collections than the snapshot, read
     // for the reference check; only what the snapshot holds is compared.
     let held = snap.collections();
@@ -988,6 +1019,9 @@ pub fn plan_in(
     let mut snippet_away: Vec<(&'static str, ObjectKey)> = Vec::new();
     let mut other_rulebase: BTreeMap<Place, BTreeMap<ObjectKey, bool>> = BTreeMap::new();
     let mut snapshot_order: BTreeMap<Place, BTreeMap<ObjectKey, usize>> = BTreeMap::new();
+    // The objects left where they are because they change between two
+    // collections that share their names, by label, each with the reason.
+    let mut left_in_place: BTreeMap<String, String> = BTreeMap::new();
     for item in &report.items {
         let (place, key, kind) = match item {
             Item::Added { place, key, .. } => (place, key, Kind::Create),
@@ -1236,6 +1270,32 @@ pub fn plan_in(
             _ => false,
         };
         if marker && follows {
+            // A marker that comes with a new folder is the first item of
+            // that folder (the order check knows it). One that comes to a
+            // folder the tenant has gets a place this plan cannot know or
+            // change, because it has no id before the folder is written.
+            let arrives = kind == Kind::Create
+                && !is_new_folder(&place.folder)
+                && !attached_before(&place.folder).contains(name.as_str());
+            let own_rules = || -> Result<bool> {
+                let wanted = listing_of(snap, &place.folder, c.name)?.unwrap_or_default();
+                Ok(wanted.iter().any(|v| {
+                    v.get("folder").and_then(Value::as_str) == Some(place.folder.as_str())
+                        && v.get("snippet").is_none()
+                        && !snap.manifest().is_marker(v, &place.folder)
+                }))
+            };
+            if arrives && own_rules()? {
+                note_once(format!(
+                    "{}/{}: this plan attaches the snippet {} to the folder, and where the API \
+                     puts the marker of a newly attached snippet among the rules of the folder \
+                     was never seen, so the rules are not arranged around it; run the import \
+                     again after this plan was applied",
+                    printable(&place.folder),
+                    c.name,
+                    printable(&name)
+                ));
+            }
             continue;
         }
         if marker {
@@ -1251,6 +1311,94 @@ pub fn plan_in(
                 }
             ));
             continue;
+        }
+        // The own objects of this container that a side lists in a
+        // collection under this name. A snippet's own listing holds them
+        // with `snippet` and no `folder`.
+        let own = |side: &Snapshot, collection: &str| -> Result<bool> {
+            let listing = listing_of(side, &folder_key, collection)?.unwrap_or_default();
+            let (here, elsewhere) = match in_snippet {
+                true => ("snippet", "folder"),
+                false => ("folder", "snippet"),
+            };
+            Ok(listing.iter().any(|v| {
+                v.get("name").and_then(Value::as_str) == Some(name.as_str())
+                    && v.get(here).and_then(Value::as_str) == Some(place.folder.as_str())
+                    && v.get(elsewhere).is_none()
+                    && !side.manifest().is_marker(v, &place.folder)
+            }))
+        };
+        // An object that the snapshot holds in one collection and the
+        // tenant in another collection that shares its names (an address
+        // that became an address group) can be neither created, while the
+        // old object exists, nor swapped in one request. Both are left.
+        // The API was asked for a folder; a snippet is taken to behave the
+        // same.
+        if kind != Kind::Update {
+            let shared = client::SHARED_NAMES.iter().filter(|g| g.contains(&c.name));
+            let mut swapped: Option<(&str, &str)> = None;
+            for other in shared.flat_map(|g| g.iter()).filter(|o| **o != c.name) {
+                // (the collection the tenant holds it in, the one wanted)
+                let (held, wanted) = match kind {
+                    Kind::Create => (*other, c.name),
+                    _ => (c.name, *other),
+                };
+                if own(live, held)? && own(snap, wanted)? && !own(live, wanted)? {
+                    swapped = Some((held, wanted));
+                }
+            }
+            if let Some((held, wanted)) = swapped {
+                let shown = shown_container(&folder_key);
+                let name = printable(&name);
+                note_once(format!(
+                    "{shown}/{wanted}/{name}: the tenant holds an object of this name in {held}, \
+                     and the API refuses a create under a name that {held} still holds (seen \
+                     live: `is already in use`); nothing is planned for either. Delete the \
+                     object in the tenant by hand, after removing whatever names it there, and \
+                     run the import again"
+                ));
+                left_in_place.insert(
+                    format!("{shown}/{held}/{name}"),
+                    format!(
+                        "is left in place because the snapshot holds an object of that name in \
+                         {wanted}, and the API refuses that create while the old object exists"
+                    ),
+                );
+                continue;
+            }
+        }
+        // A rule name is unique over both rulebases of a folder (seen
+        // live). A snippet has one list of rules per path.
+        if let Some(other) = c.other_rulebase().filter(|_| !in_snippet) {
+            let (created_in, deleted_from) = match kind {
+                Kind::Create => (c.name, other.name),
+                _ => (other.name, c.name),
+            };
+            let pair = (folder_key.clone(), created_in, name.clone());
+            if let Some(why) = held_back.get(&pair).filter(|_| kind != Kind::Update) {
+                note_once(format!(
+                    "{}/{created_in}/{}: the tenant holds this rule in {deleted_from}, and it \
+                     would be deleted there before it is created here; the create names an \
+                     object the tenant will not have after this plan ({why}), so the tenant may \
+                     refuse it and would then be without the rule. Neither the delete nor the \
+                     create is planned",
+                    shown_container(&folder_key),
+                    printable(&name)
+                ));
+                continue;
+            }
+            // The rule the tenant holds in the other rulebase stays when
+            // that rulebase is not part of this import.
+            let left_out = !in_scope.iter().any(|s| s.name == other.name);
+            if kind == Kind::Create && left_out && own(live, other.name)? {
+                note_once(format!(
+                    "{label}: the tenant holds a rule of this name in {}, which this import \
+                     leaves out (--collection), and the API refuses a rule under a name the \
+                     other rulebase holds; not planned (name both rulebases)",
+                    other.name
+                ));
+                continue;
+            }
         }
         // Some collections know a folder only by the name the folders
         // listing gives it (`Prisma Access` for `Shared`): a create with the
@@ -1754,6 +1902,16 @@ pub fn plan_in(
     // snapshot either is a literal such as `any` or an address.
     let mut snapshot_names: BTreeMap<(&str, &'static str), Option<BTreeSet<String>>> =
         BTreeMap::new();
+    // The rules of folders that the plan deletes, by collection, folder,
+    // and name.
+    let rule_deletes: BTreeSet<(&'static str, &str, &str)> = pending
+        .iter()
+        .filter(|p| p.kind == Kind::Delete)
+        .map(|p| at_of(&p.op))
+        .filter(|at| at.tenant.is_none() && snippet_of(&at.folder).is_none())
+        .filter(|at| collection_named(at.collection).1.rulebase().is_some())
+        .map(|at| (at.collection, at.folder.as_str(), at.name.as_str()))
+        .collect();
     for p in pending.iter().filter(|p| p.kind != Kind::Delete) {
         let at = at_of(&p.op);
         for (reference, name) in references(at.collection, &p.value) {
@@ -1783,6 +1941,17 @@ pub fn plan_in(
                 .iter()
                 .any(|t| !named(&after_names, &at.folder, t, name).is_empty());
             if in_snapshot && tenant_read && !resolves {
+                let twin = collection_named(at.collection).1.other_rulebase();
+                let leaves = twin.filter(|twin| {
+                    p.kind == Kind::Create
+                        && rule_deletes.contains(&(twin.name, at.folder.as_str(), at.name.as_str()))
+                });
+                if leaves.is_some() {
+                    risky.insert(
+                        (at.folder.clone(), at.collection, at.name.clone()),
+                        format!("`{}` names `{}`", reference.field, printable(name)),
+                    );
+                }
                 notes.push(format!(
                     "{}: its `{}` names `{}`, which the tenant will not have after this plan \
                      (the snapshot's object of that name is not written); the {} stays in the \
@@ -2412,13 +2581,59 @@ pub fn plan_in(
     // their deletes last, so that a folder object that names one finds it.
     notes.append(&mut tenant_notes);
     problems.append(&mut tenant_problems);
+    // A rule name is unique over both rulebases of a folder: the create of
+    // a rule in one is refused while the other still holds a rule of that
+    // name (seen live, HTTP 400 `is already in use`). A rule that changes
+    // its rulebase is therefore deleted right before it is created, so no
+    // other write can fail between the two. Nothing names a rule, so that
+    // delete waits for nothing.
+    let mut delete_of: BTreeMap<(&'static str, &str, &str), usize> = BTreeMap::new();
+    for (i, delete) in deletes.iter().enumerate() {
+        let at = at_of(&delete.op);
+        let twin = collection_named(at.collection).1.other_rulebase();
+        if let Some(twin) = twin.filter(|_| snippet_of(&at.folder).is_none()) {
+            delete_of.insert((twin.name, at.folder.as_str(), at.name.as_str()), i);
+        }
+    }
     let mut ops: Vec<Op> = Vec::new();
+    let mut brought_forward: BTreeSet<usize> = BTreeSet::new();
     ops.extend(tenant.writes);
-    ops.extend(write_order.into_iter().map(|i| writes[i].op.clone()));
+    for i in write_order {
+        let at = at_of(&writes[i].op);
+        let old = delete_of.get(&(at.collection, at.folder.as_str(), at.name.as_str()));
+        if let Some(&old) = old.filter(|_| writes[i].kind == Kind::Create) {
+            let from = at_of(&deletes[old].op).collection;
+            notes.push(format!(
+                "{}: the tenant holds this rule in {from}, and the API refuses a rule under a \
+                 name the other rulebase holds, so the rule is deleted before it is created \
+                 here; if that create fails, the tenant is without the rule until the import \
+                 runs again",
+                target_label(at)
+            ));
+            ops.push(deletes[old].op.clone());
+            brought_forward.insert(old);
+        }
+        ops.push(writes[i].op.clone());
+    }
     ops.extend(moves);
-    ops.extend(delete_order.into_iter().map(|i| deletes[i].op.clone()));
+    let last = delete_order
+        .into_iter()
+        .filter(|i| !brought_forward.contains(i));
+    ops.extend(last.map(|i| deletes[i].op.clone()));
     ops.extend(tenant.deletes);
 
+    // A failed plan prints no notes, so a problem that an object left in
+    // place causes says why it was left.
+    for problem in problems.iter_mut() {
+        for (label, why) in &left_in_place {
+            if problem.contains(&format!("{label} (")) {
+                problem.push_str(&format!(
+                    ". {label} {why}: delete {label} in the tenant by hand and run the import \
+                     again"
+                ));
+            }
+        }
+    }
     if !problems.is_empty() {
         problems.sort();
         problems.dedup();
@@ -2429,14 +2644,63 @@ pub fn plan_in(
         );
     }
 
-    Ok(Plan {
+    let plan = Plan {
         source: (snap.shown().to_string(), report.b.1.clone()),
         target: (live.shown().to_string(), report.a.1.clone()),
         ops,
         notes,
         warnings: report.warnings,
         tenant_ids: tenant.ids,
-    })
+    };
+    Ok((plan, risky))
+}
+
+/// For a run that stopped at `failure`: the sentence about a rule that
+/// changes its rulebase and may now be in neither. Such a rule is deleted
+/// right before it is created again (`plan_in`).
+fn missing_rule(plan: &Plan, failure: &Failure) -> Option<String> {
+    let pair = |delete: &Op, create: &Op| -> Option<(String, String, &'static str, &'static str)> {
+        let (Op::Delete { at: old, .. }, Op::Create { at: new, .. }) = (delete, create) else {
+            return None;
+        };
+        let twin = client::collection_named(old.collection)?
+            .1
+            .other_rulebase()?;
+        let same = twin.name == new.collection
+            && old.tenant.is_none()
+            && new.tenant.is_none()
+            && old.folder == new.folder
+            && old.name == new.name;
+        same.then(|| {
+            (
+                target_label(old),
+                target_label(new),
+                old.collection,
+                new.collection,
+            )
+        })
+    };
+    let at = failure.index;
+    let as_create = at
+        .checked_sub(1)
+        .and_then(|k| pair(plan.ops.get(k)?, plan.ops.get(at)?));
+    let as_delete = pair(plan.ops.get(at)?, plan.ops.get(at + 1)?);
+    match (failure.outcome, as_create, as_delete) {
+        (WriteOutcome::NotApplied, Some((_, new, from, _)), _) => Some(format!(
+            "The rule {new} is now missing from the tenant: it was deleted from {from} and was \
+             not created again. Run the import again to create it.\n"
+        )),
+        (WriteOutcome::Unknown, Some((_, new, from, _)), _) => Some(format!(
+            "The rule {new} may be missing from the tenant: it was deleted from {from}, and the \
+             outcome of its create is unknown. Check the tenant, and run the import again.\n"
+        )),
+        (WriteOutcome::Unknown, None, Some((old, _, _, to))) => Some(format!(
+            "The rule {old} may be missing from the tenant: the outcome of its delete is \
+             unknown, and it was not created in {to}. Check the tenant, and run the import \
+             again.\n"
+        )),
+        _ => None,
+    }
 }
 
 /// The tenant-level part of a plan.
@@ -3466,6 +3730,9 @@ pub fn report(plan: &Plan, applied: &Applied) -> String {
     for op in unsent {
         out.push_str(&format!("not sent: {}\n", describe(op)));
     }
+    if let Some(missing) = missing_rule(plan, failure) {
+        out.push_str(&missing);
+    }
     if applied.applied > 0 || failure.outcome == WriteOutcome::Unknown {
         out.push_str(pushed);
     }
@@ -3532,8 +3799,18 @@ fn collections_to_read(
         None => client::all_collections().filter(is_held).collect(),
     };
     let referrers = client::referrers_of(&may_delete);
+    // A create is refused under a name that the other rulebase of its
+    // path, or a collection that shares its names, still holds, so those
+    // are read too.
+    let collides = |c: &&'static Collection| {
+        may_delete.iter().any(|m| {
+            let twin = m.other_rulebase().is_some_and(|twin| twin.name == c.name);
+            let shares = |g: &&&[&str]| g.contains(&m.name) && g.contains(&c.name);
+            twin || client::SHARED_NAMES.iter().any(|g| shares(&g))
+        })
+    };
     client::all_collections()
-        .filter(|c| is_held(c) || referrers.iter().any(|r| r.name == c.name))
+        .filter(|c| is_held(c) || referrers.iter().any(|r| r.name == c.name) || collides(c))
         .collect()
 }
 
@@ -3899,6 +4176,10 @@ mod tests {
 
     fn tag(n: u32, name: &str, folder: &str) -> Value {
         json!({"id": (id(n)), "name": name, "folder": folder, "color": "Red"})
+    }
+
+    fn strings(items: &[&str]) -> Value {
+        Value::Array(items.iter().map(|m| Value::from(*m)).collect())
     }
 
     fn group(n: u32, name: &str, folder: &str, members: &[&str]) -> Value {
@@ -4292,48 +4573,39 @@ mod tests {
         assert!(e.contains("cannot delete Child/addresses/web"), "{e}");
     }
 
-    /// A group with the name takes the place of the address, so the
-    /// reference still resolves.
+    /// A service group with the name takes the place of the service, so
+    /// the reference still resolves. Whether the API accepts the create
+    /// while the service exists was never seen; for an address and an
+    /// address group it does not, and the plan leaves those alone.
     #[test]
     fn a_delete_is_allowed_when_a_create_takes_over_the_name() {
+        let service = json!({"id": (id(1)), "name": "web", "folder": "Shared",
+                             "protocol": {"tcp": {"port": "80"}}});
+        let named = |n: u32, name: &str, members: &[&str]| json!({"id": (id(n)), "name": name, "folder": "Shared", "members": (strings(members))});
         let live = live(
             &["Shared"],
             vec![
-                (
-                    "Shared",
-                    "addresses",
-                    vec![address(1, "web", "Shared", "10.0.0.1/32")],
-                ),
-                (
-                    "Shared",
-                    "address-groups",
-                    vec![group(2, "g", "Shared", &["web"])],
-                ),
+                ("Shared", "services", vec![service]),
+                ("Shared", "service-groups", vec![named(2, "g", &["web"])]),
             ],
         );
         let snap = snap(
             &["Shared"],
             vec![(
                 "Shared",
-                "address-groups",
-                vec![
-                    group(2, "g", "Shared", &["web"]),
-                    group(3, "web", "Shared", &["any"]),
-                ],
+                "service-groups",
+                vec![named(2, "g", &["web"]), named(3, "web", &["service-http"])],
             )],
         );
         assert_eq!(
             brief(&planned(&live, &snap)),
             [
-                "create Shared/address-groups/web",
-                "delete Shared/addresses/web"
+                "create Shared/service-groups/web",
+                "delete Shared/services/web"
             ]
         );
     }
 
-    /// A reference only counts for the collections its field can name: a
-    /// rule's `service` member does not keep an address alive, and a tag
-    /// with the name of an address is not a reference to it.
     #[test]
     fn a_name_in_a_field_that_cannot_refer_to_the_collection_does_not_block() {
         let mut allow = rule(2, "allow", "Shared");
@@ -4390,6 +4662,623 @@ mod tests {
                 "cannot delete Shared/{to}/x: still referenced by Shared/{from}/r ({field})"
             );
             assert!(e.contains(&expected), "{from}.{field}: {e}");
+        }
+    }
+
+    /// A rule name is unique over both rulebases of a folder: the lab
+    /// tenant refused the create of a post rule while a pre rule of that
+    /// name existed (HTTP 400, `is already in use`). A rule that changes
+    /// its rulebase is therefore deleted first, then created and moved.
+    #[test]
+    fn a_rule_that_changes_its_rulebase_is_deleted_before_it_is_created() {
+        for (from, to) in [
+            ("security-rules", "security-rules-post"),
+            ("security-rules-post", "security-rules"),
+            ("nat-rules", "nat-rules-post"),
+        ] {
+            let moved = rule(1, "moved", "Shared");
+            let stays = rule(2, "stays", "Shared");
+            let tenant = live(
+                &["Shared"],
+                vec![
+                    ("Shared", from, vec![moved.clone()]),
+                    ("Shared", to, vec![stays.clone()]),
+                    ("Shared", "tags", vec![tag(3, "old", "Shared")]),
+                ],
+            );
+            let wanted = snap(
+                &["Shared"],
+                vec![
+                    ("Shared", to, vec![stays, moved]),
+                    ("Shared", "tags", vec![tag(4, "new", "Shared")]),
+                ],
+            );
+            let mut expected = vec![
+                "create Shared/tags/new".to_string(),
+                format!("delete Shared/{from}/moved"),
+                format!("create Shared/{to}/moved"),
+                format!("move Shared/{to}/moved after stays"),
+                "delete Shared/tags/old".to_string(),
+            ];
+            if from.starts_with("nat") {
+                expected.remove(3);
+            }
+            let plan = planned(&tenant, &wanted);
+            assert_eq!(brief(&plan), expected, "{from}");
+            assert_eq!(
+                plan.notes,
+                [format!(
+                    "Shared/{to}/moved: the tenant holds this rule in {from}, and the API refuses \
+                     a rule under a name the other rulebase holds, so the rule is deleted before \
+                     it is created here; if that create fails, the tenant is without the rule \
+                     until the import runs again"
+                )]
+            );
+        }
+    }
+
+    /// The delete sits right before its create, so a write that fails
+    /// earlier in the plan cannot leave the tenant without the rule.
+    #[test]
+    fn the_delete_of_a_rule_that_changes_its_rulebase_is_right_before_its_create() {
+        let moved = rule(1, "deny-all", "Shared");
+        let tenant = live(
+            &["Shared"],
+            vec![("Shared", "security-rules", vec![moved.clone()])],
+        );
+        let wanted = snap(
+            &["Shared"],
+            vec![
+                ("Shared", "security-rules-post", vec![moved]),
+                ("Shared", "tags", vec![tag(4, "new", "Shared")]),
+            ],
+        );
+        let plan = planned(&tenant, &wanted);
+        let ops = brief(&plan);
+        let at = |line: &str| ops.iter().position(|o| o == line).unwrap();
+        assert_eq!(
+            at("delete Shared/security-rules/deny-all") + 1,
+            at("create Shared/security-rules-post/deny-all"),
+            "{ops:#?}"
+        );
+        assert!(render(&plan).contains("deleted before it is created"));
+    }
+
+    /// Two rules that swap their rulebases: each delete is right before
+    /// its create, so no create meets its own name in the other rulebase.
+    #[test]
+    fn two_rules_that_swap_their_rulebases_are_each_deleted_right_before_their_create() {
+        let (a, b) = (rule(1, "a", "Shared"), rule(2, "b", "Shared"));
+        let tenant = live(
+            &["Shared"],
+            vec![
+                ("Shared", "security-rules", vec![a.clone()]),
+                ("Shared", "security-rules-post", vec![b.clone()]),
+            ],
+        );
+        let wanted = snap(
+            &["Shared"],
+            vec![
+                ("Shared", "security-rules", vec![b]),
+                ("Shared", "security-rules-post", vec![a]),
+            ],
+        );
+        let plan = planned(&tenant, &wanted);
+        assert_eq!(
+            brief(&plan)[..4],
+            [
+                "delete Shared/security-rules-post/b",
+                "create Shared/security-rules/b",
+                "delete Shared/security-rules/a",
+                "create Shared/security-rules-post/a",
+            ]
+        );
+        assert_eq!(plan.notes.len(), 2, "{:#?}", plan.notes);
+    }
+
+    /// A rule that changes its rulebase and its folder at once is not
+    /// deleted first, because the name is in use in another folder.
+    /// Whether the API keeps rule names apart per folder was not seen;
+    /// this pins what the planner does.
+    #[test]
+    fn a_rule_that_changes_its_rulebase_and_its_folder_is_deleted_last() {
+        let tenant = live(
+            &["Shared", "Child"],
+            vec![("Shared", "security-rules", vec![rule(1, "moved", "Shared")])],
+        );
+        let wanted = snap(
+            &["Shared", "Child"],
+            vec![(
+                "Child",
+                "security-rules-post",
+                vec![rule(1, "moved", "Child")],
+            )],
+        );
+        let plan = planned(&tenant, &wanted);
+        let lines = brief(&plan);
+        assert_eq!(
+            (lines.first(), lines.last()),
+            (
+                Some(&"create Child/security-rules-post/moved".to_string()),
+                Some(&"delete Shared/security-rules/moved".to_string())
+            ),
+            "{lines:#?}"
+        );
+        assert!(plan.notes.is_empty(), "{:#?}", plan.notes);
+    }
+
+    /// Only the rule that changes its rulebase is deleted early. Another
+    /// rule that leaves the same rulebase is deleted at the end, where
+    /// every other delete is.
+    #[test]
+    fn only_the_rule_that_changes_its_rulebase_is_deleted_early() {
+        let tenant = live(
+            &["Shared"],
+            vec![(
+                "Shared",
+                "security-rules",
+                vec![rule(1, "moved", "Shared"), rule(2, "gone", "Shared")],
+            )],
+        );
+        let wanted = snap(
+            &["Shared"],
+            vec![(
+                "Shared",
+                "security-rules-post",
+                vec![rule(1, "moved", "Shared"), rule(3, "new", "Shared")],
+            )],
+        );
+        let lines = brief(&planned(&tenant, &wanted));
+        assert_eq!(
+            (
+                lines[0].as_str(),
+                lines[1].as_str(),
+                lines.last().unwrap().as_str()
+            ),
+            (
+                "delete Shared/security-rules/moved",
+                "create Shared/security-rules-post/moved",
+                "delete Shared/security-rules/gone"
+            ),
+            "{lines:#?}"
+        );
+    }
+
+    /// The create of a rule that changes its rulebase names an object the
+    /// tenant will not have, so the tenant may refuse it, and the rule
+    /// would then be gone. Neither the delete nor the create is planned.
+    #[test]
+    fn a_rulebase_change_whose_create_may_be_refused_is_not_planned() {
+        let mut moved = rule(1, "deny-all", "Shared");
+        let tenant = live(
+            &["Shared"],
+            vec![("Shared", "security-rules", vec![moved.clone()])],
+        );
+        let fields = moved.as_object_mut().unwrap();
+        fields.insert("source".to_string(), json!(["theirs"]));
+        let theirs = json!({"id": (id(7)), "name": "theirs", "folder": "Shared",
+                            "snippet": "s", "fqdn": "a.example"});
+        let wanted = snap(
+            &["Shared"],
+            vec![
+                ("Shared", "addresses", vec![theirs]),
+                ("Shared", "security-rules-post", vec![moved]),
+            ],
+        );
+        let plan = planned(&tenant, &wanted);
+        assert_eq!(brief(&plan), Vec::<String>::new());
+        let about: Vec<&String> = plan
+            .notes
+            .iter()
+            .filter(|n| n.contains("deny-all"))
+            .collect();
+        assert_eq!(
+            about,
+            ["Shared/security-rules-post/deny-all: the tenant holds this rule in security-rules, \
+              and it would be deleted there before it is created here; the create names an \
+              object the tenant will not have after this plan (`source` names `theirs`), so the \
+              tenant may refuse it and would then be without the rule. Neither the delete nor \
+              the create is planned"]
+        );
+    }
+
+    /// A rule the snapshot holds without its content in the other
+    /// rulebase is not created, so its delete is not moved forward: it
+    /// stays where every delete is, with the note about the stub.
+    #[test]
+    fn a_rulebase_change_to_a_rule_without_content_moves_no_delete_forward() {
+        let stub = json!({"id": (id(9)), "name": "deny-all", "folder": "Shared"});
+        let tenant = live(
+            &["Shared"],
+            vec![
+                (
+                    "Shared",
+                    "security-rules",
+                    vec![rule(1, "deny-all", "Shared")],
+                ),
+                ("Shared", "tags", vec![tag(3, "old", "Shared")]),
+            ],
+        );
+        let wanted = snap(
+            &["Shared"],
+            vec![
+                ("Shared", "decryption-rules-post", vec![stub.clone()]),
+                ("Shared", "security-rules-post", vec![stub]),
+                ("Shared", "tags", vec![tag(4, "new", "Shared")]),
+            ],
+        );
+        let plan = planned(&tenant, &wanted);
+        assert_eq!(
+            brief(&plan),
+            [
+                "create Shared/tags/new",
+                "delete Shared/security-rules/deny-all",
+                "delete Shared/tags/old"
+            ]
+        );
+        assert!(
+            plan.notes.iter().all(|n| n.contains("without its content")),
+            "{:#?}",
+            plan.notes
+        );
+    }
+
+    /// `--collection security-rules-post` leaves the pre rulebase out of
+    /// the plan, so the rule the tenant holds there is not deleted, and the
+    /// API would refuse the create. It is noted and not planned.
+    #[test]
+    fn a_create_under_the_name_of_a_rule_of_the_rulebase_left_out_is_noted() {
+        let moved = rule(1, "moved", "Shared");
+        let (tenant, ids) = live(
+            &["Shared"],
+            vec![("Shared", "security-rules", vec![moved.clone()])],
+        );
+        let wanted = snap(
+            &["Shared"],
+            vec![(
+                "Shared",
+                "security-rules-post",
+                vec![moved, rule(2, "new", "Shared")],
+            )],
+        );
+        let post = collection_named("security-rules-post").1;
+        let plan = plan_in(&tenant, &wanted, &ids, &chain(&tenant), Some(&[post])).unwrap();
+        assert_eq!(
+            brief(&plan),
+            [
+                "create Shared/security-rules-post/new",
+                "move Shared/security-rules-post/new top"
+            ]
+        );
+        assert_eq!(
+            plan.notes,
+            [
+                "Shared/security-rules-post/moved: the tenant holds a rule of this name in \
+              security-rules, which this import leaves out (--collection), and the API refuses \
+              a rule under a name the other rulebase holds; not planned (name both rulebases)"
+            ]
+        );
+    }
+
+    /// The tenant is read for the other rulebase of a selected one, and
+    /// for the collection that shares its names with a selected one, so
+    /// the planner sees a name that is in use there.
+    #[test]
+    fn the_tenant_is_read_for_the_collections_a_create_can_collide_with() {
+        let names = |held: &[&str], named: &[&str]| -> Vec<&'static str> {
+            let named: Vec<&'static Collection> =
+                named.iter().map(|n| collection_named(n).1).collect();
+            collections_to_read(held, Some(&named))
+                .iter()
+                .map(|c| c.name)
+                .collect()
+        };
+        assert_eq!(
+            names(&["nat-rules-post"], &["nat-rules-post"]),
+            ["nat-rules", "nat-rules-post"]
+        );
+        assert!(names(&["address-groups"], &["address-groups"]).contains(&"addresses"));
+        assert_eq!(names(&["schedules"], &["schedules"])[0], "schedules");
+        assert!(!names(&["schedules"], &["schedules"]).contains(&"addresses"));
+    }
+
+    /// The closing report of a run that stopped between the delete and the
+    /// create of a rule that changes its rulebase says that the rule is
+    /// missing.
+    #[test]
+    fn the_report_names_a_rule_that_a_stopped_run_left_deleted() {
+        let at = |collection: &'static str, name: &str| Target {
+            collection,
+            folder: "Shared".to_string(),
+            name: name.to_string(),
+            tenant: None,
+        };
+        let plan = plan_of(vec![
+            Op::Delete {
+                at: at("security-rules", "deny\u{1b}all"),
+                id: id(1),
+            },
+            Op::Create {
+                at: at("security-rules-post", "deny\u{1b}all"),
+                body: json!({"name": "deny\u{1b}all"}),
+            },
+            Op::Delete {
+                at: at("tags", "old"),
+                id: id(2),
+            },
+        ]);
+        let stopped = |index: usize, applied: usize, outcome: WriteOutcome| {
+            report(
+                &plan,
+                &Applied {
+                    applied,
+                    failure: Some(Failure {
+                        index,
+                        outcome,
+                        message: "HTTP 400".to_string(),
+                    }),
+                },
+            )
+        };
+        let missing = "The rule Shared/security-rules-post/deny\\u{1b}all is now missing from the \
+                       tenant: it was deleted from security-rules and was not created again. Run \
+                       the import again to create it.\n";
+        assert!(stopped(1, 1, WriteOutcome::NotApplied).contains(missing));
+        let maybe = "The rule Shared/security-rules-post/deny\\u{1b}all may be missing from the \
+                     tenant: it was deleted from security-rules, and the outcome of its create is \
+                     unknown. Check the tenant, and run the import again.\n";
+        assert!(stopped(1, 1, WriteOutcome::Unknown).contains(maybe));
+        let open = "The rule Shared/security-rules/deny\\u{1b}all may be missing from the tenant: \
+                    the outcome of its delete is unknown, and it was not created in \
+                    security-rules-post. Check the tenant, and run the import again.\n";
+        assert!(stopped(0, 0, WriteOutcome::Unknown).contains(open));
+        for clean in [
+            stopped(0, 0, WriteOutcome::NotApplied),
+            stopped(1, 2, WriteOutcome::Applied),
+            stopped(2, 2, WriteOutcome::NotApplied),
+            report(
+                &plan,
+                &Applied {
+                    applied: 3,
+                    failure: None,
+                },
+            ),
+        ] {
+            assert!(!clean.contains("missing"), "{clean}");
+        }
+    }
+
+    /// A literal in one of the web security fields or in
+    /// `authentication_enforcement` gives no note and holds nothing back.
+    #[test]
+    fn a_literal_in_a_web_security_or_enforcement_field_is_no_reference() {
+        let web = json!({"id": (id(2)), "name": "web", "folder": "Shared", "action": "allow",
+                         "policy_type": "Internet",
+                         "block_url_category": ["malware", "any"],
+                         "allow_url_category": [{"name": "news", "decryption": "enabled"}],
+                         "block_web_application": ["any"],
+                         "allow_web_application": [{"name": "ssl", "type": "application"}]});
+        let auth = json!({"id": (id(3)), "name": "auth", "folder": "Shared", "source": ["any"],
+                          "authentication_enforcement": "default-web-form"});
+        let tenant = live(&["Shared"], vec![]);
+        let wanted = snap(
+            &["Shared"],
+            vec![
+                ("Shared", "security-rules-post", vec![web]),
+                ("Shared", "authentication-rules", vec![auth]),
+            ],
+        );
+        let plan = planned(&tenant, &wanted);
+        assert_eq!(
+            brief(&plan),
+            [
+                "create Shared/security-rules-post/web",
+                "create Shared/authentication-rules/auth",
+                "move Shared/security-rules-post/web top",
+                "move Shared/authentication-rules/auth top",
+            ]
+        );
+        assert_eq!(plan.notes, Vec::<String>::new());
+    }
+
+    /// The group that is left in place still names its member, so the
+    /// delete of the member fails the plan. The problem says why the group
+    /// stays, because a failed plan prints no notes.
+    #[test]
+    fn a_delete_that_a_left_address_or_group_blocks_says_why_it_was_left() {
+        let tenant = live(
+            &["Shared"],
+            vec![
+                (
+                    "Shared",
+                    "addresses",
+                    vec![address(2, "y", "Shared", "10.0.0.2/32")],
+                ),
+                (
+                    "Shared",
+                    "address-groups",
+                    vec![group(3, "x", "Shared", &["y"])],
+                ),
+            ],
+        );
+        let wanted = snap(
+            &["Shared"],
+            vec![(
+                "Shared",
+                "addresses",
+                vec![address(1, "x", "Shared", "10.0.0.1/32")],
+            )],
+        );
+        let e = refused(&tenant, &wanted);
+        assert!(
+            e.contains(
+                "cannot delete Shared/addresses/y: still referenced by \
+                 Shared/address-groups/x (static), which the plan leaves in place; remove the \
+                 reference in the snapshot's source or keep the object. \
+                 Shared/address-groups/x is left in place because the snapshot holds an object \
+                 of that name in addresses, and the API refuses that create while the old object \
+                 exists: delete Shared/address-groups/x in the tenant by hand and run the import \
+                 again"
+            ),
+            "{e}"
+        );
+    }
+
+    /// The note escapes the name it prints.
+    #[test]
+    fn the_note_about_an_address_and_group_swap_escapes_the_name() {
+        let evil = "x\u{1b}[31m\u{202e}\ny";
+        let a =
+            json!({"id": (id(1)), "name": evil, "folder": "Shared", "ip_netmask": "10.0.0.1/32"});
+        let g = json!({"id": (id(3)), "name": evil, "folder": "Shared", "static": ["any"]});
+        let tenant = live(&["Shared"], vec![("Shared", "addresses", vec![a])]);
+        let wanted = snap(&["Shared"], vec![("Shared", "address-groups", vec![g])]);
+        let plan = planned(&tenant, &wanted);
+        assert!(plan.ops.is_empty());
+        assert_eq!(plan.notes.len(), 1);
+        assert!(!plan.notes[0]
+            .chars()
+            .any(crate::text::is_unsafe_for_terminal));
+    }
+
+    /// Addresses and address groups share their names: the lab tenant
+    /// refused the create of a group while an address of that name existed
+    /// (HTTP 400, `is already in use`), and the address cannot be deleted
+    /// first while a rule names it. The plan leaves both alone and says so.
+    #[test]
+    fn an_object_that_changes_between_address_and_group_is_noted_and_left() {
+        let named_x = json!({"id": (id(5)), "name": "r", "folder": "Shared", "action": "allow",
+                             "source": ["x"], "destination": ["any"], "service": ["any"]});
+        let y = address(2, "y", "Shared", "10.0.0.2/32");
+        let as_address: Files = vec![
+            (
+                "Shared",
+                "addresses",
+                vec![address(1, "x", "Shared", "10.0.0.1/32")],
+            ),
+            ("Shared", "security-rules", vec![named_x.clone()]),
+        ];
+        let as_group: Files = vec![
+            ("Shared", "addresses", vec![y.clone()]),
+            (
+                "Shared",
+                "address-groups",
+                vec![group(3, "x", "Shared", &["y"])],
+            ),
+            ("Shared", "security-rules", vec![named_x.clone()]),
+        ];
+        let note = |holds: &str, wanted: &str| {
+            format!(
+                "Shared/{wanted}/x: the tenant holds an object of this name in {holds}, and the \
+                 API refuses a create under a name that {holds} still holds (seen live: `is \
+                 already in use`); nothing is planned for either. Delete the object in the \
+                 tenant by hand, after removing whatever names it there, and run the import again"
+            )
+        };
+        let plan = planned(
+            &live(&["Shared"], as_address.clone()),
+            &snap(&["Shared"], as_group.clone()),
+        );
+        assert_eq!(brief(&plan), ["create Shared/addresses/y"]);
+        assert_eq!(plan.notes, [note("addresses", "address-groups")]);
+
+        // The other way round, with the member on both sides.
+        let both: Files = vec![
+            (
+                "Shared",
+                "addresses",
+                vec![y, address(1, "x", "Shared", "10.0.0.1/32")],
+            ),
+            ("Shared", "security-rules", vec![named_x]),
+        ];
+        let plan = planned(&live(&["Shared"], as_group), &snap(&["Shared"], both));
+        assert_eq!(brief(&plan), Vec::<String>::new());
+        assert_eq!(plan.notes, [note("address-groups", "addresses")]);
+    }
+
+    /// The lab tenant refused an authentication rule whose
+    /// `authentication_enforcement` named nothing it knew, and said that
+    /// the value must be an authentication object, profile, or sequence.
+    /// Profiles and sequences are exported, so the field is followed.
+    #[test]
+    fn an_authentication_rule_keeps_the_profile_or_sequence_it_enforces() {
+        for to in ["authentication-profiles", "authentication-sequences"] {
+            let target = json!({"id": (id(1)), "name": "x", "folder": "Shared"});
+            let referrer = json!({"id": (id(2)), "name": "r", "folder": "Shared",
+                                  "source": ["any"], "authentication_enforcement": "x"});
+            let live = live(
+                &["Shared"],
+                vec![
+                    ("Shared", to, vec![target]),
+                    ("Shared", "authentication-rules", vec![referrer.clone()]),
+                ],
+            );
+            let snap = snap(
+                &["Shared"],
+                vec![("Shared", "authentication-rules", vec![referrer])],
+            );
+            let e = refused(&live, &snap);
+            let expected = format!(
+                "cannot delete Shared/{to}/x: still referenced by Shared/authentication-rules/r \
+                 (authentication_enforcement)"
+            );
+            assert!(e.contains(&expected), "{to}: {e}");
+        }
+    }
+
+    /// A web security rule (the kind a post rulebase of Prisma Access
+    /// holds) names URL categories and applications in fields of its own.
+    /// One that carries an `action` is a full rule, so the stub note does
+    /// not cover it, and the delete check must follow those fields.
+    #[test]
+    fn a_web_security_rule_keeps_the_categories_and_applications_it_names() {
+        let cases: [(&str, Value, &str); 6] = [
+            ("block_url_category", json!(["x"]), "url-categories"),
+            ("block_url_category", json!(["x"]), "external-dynamic-lists"),
+            (
+                "allow_url_category",
+                json!([{"name": "x", "decryption": "enabled"}]),
+                "url-categories",
+            ),
+            ("block_web_application", json!(["x"]), "application-groups"),
+            (
+                "allow_web_application",
+                json!([{"name": "x", "type": "group"}]),
+                "application-groups",
+            ),
+            (
+                "allow_web_application",
+                json!([{"name": "x"}]),
+                "application-filters",
+            ),
+        ];
+        for (field, value, to) in cases {
+            let target = json!({"id": (id(1)), "name": "x", "folder": "Shared"});
+            let mut web = json!({"id": (id(2)), "name": "web", "folder": "Shared",
+                                 "action": "allow", "policy_type": "Internet"});
+            let fields = web.as_object_mut().unwrap();
+            fields.insert(field.to_string(), value);
+            let live = live(
+                &["Shared"],
+                vec![
+                    ("Shared", to, vec![target]),
+                    ("Shared", "security-rules-post", vec![web.clone()]),
+                ],
+            );
+            let snap = snap(
+                &["Shared"],
+                vec![("Shared", "security-rules-post", vec![web])],
+            );
+            let e = refused(&live, &snap);
+            let path = match field.starts_with("allow") {
+                true => format!("{field}.name"),
+                false => field.to_string(),
+            };
+            let expected = format!(
+                "cannot delete Shared/{to}/x: still referenced by Shared/security-rules-post/web \
+                 ({path})"
+            );
+            assert!(e.contains(&expected), "{field}: {e}");
         }
     }
 
@@ -14542,6 +15431,31 @@ mod tests {
             assert_eq!(lines(&plan)[0], "create All/security-rules/new");
         }
 
+        /// A folder whose definition the plan writes for another reason
+        /// already has the snippet attached, so the plan attaches nothing
+        /// and the note about a new marker is not printed.
+        #[test]
+        fn a_folder_update_that_attaches_nothing_gets_no_note_about_a_new_marker() {
+            let mut live = base();
+            live.folders.push(("Leaf", "Shared"));
+            live.attached = vec![("Leaf", vec!["mine"])];
+            live.files = vec![("Leaf", "security-rules", vec![rule(1, "r1", "Leaf")])];
+            let mut snap = live.clone();
+            snap.files = vec![(
+                "Leaf",
+                "security-rules",
+                vec![rule(1, "r1", "Leaf"), marker(7, "mine", "Leaf")],
+            )];
+            snap.folder_extra = vec![("Leaf", json!({"description": "now described"}))];
+            let plan = planned(&live, &snap);
+            assert_eq!(lines(&plan), ["update tenant setup/folders/Leaf"]);
+            assert!(
+                !plan.notes.iter().any(|n| n.contains("this plan attaches")),
+                "{:#?}",
+                plan.notes
+            );
+        }
+
         /// The marker of a snippet this plan detaches goes with it.
         #[test]
         fn the_marker_of_a_snippet_the_plan_detaches_gets_no_note() {
@@ -14555,6 +15469,48 @@ mod tests {
             let plan = planned(&live, &snap);
             assert_eq!(lines(&plan), ["update tenant setup/folders/Leaf"]);
             assert_eq!(plan.notes, Vec::<String>::new());
+        }
+
+        /// A snippet this plan attaches to a folder that already exists
+        /// brings a marker, and where the API puts it among the rules of
+        /// the folder was never seen. The rules cannot be moved next to a
+        /// marker that has no id yet, so the place gets a note when the
+        /// snapshot holds rules of that folder there, and none otherwise.
+        #[test]
+        fn a_marker_that_comes_with_an_attachment_gets_a_note_where_the_folder_has_rules() {
+            let mut live = base();
+            live.folders.push(("Leaf", "Shared"));
+            live.attached = Vec::new();
+            live.files = vec![(
+                "Leaf",
+                "security-rules",
+                vec![rule(1, "r1", "Leaf"), rule(2, "r2", "Leaf")],
+            )];
+            let mut snap = live.clone();
+            snap.attached = vec![("Leaf", vec!["mine"])];
+            snap.files = vec![
+                (
+                    "Leaf",
+                    "security-rules",
+                    vec![
+                        rule(1, "r1", "Leaf"),
+                        marker(7, "mine", "Leaf"),
+                        rule(2, "r2", "Leaf"),
+                    ],
+                ),
+                ("Leaf", "nat-rules", vec![marker(8, "mine", "Leaf")]),
+            ];
+            let plan = planned(&live, &snap);
+            assert_eq!(lines(&plan), ["update tenant setup/folders/Leaf"]);
+            assert_eq!(
+                plan.notes,
+                [
+                    "Leaf/security-rules: this plan attaches the snippet mine to the folder, and \
+                  where the API puts the marker of a newly attached snippet among the rules of \
+                  the folder was never seen, so the rules are not arranged around it; run the \
+                  import again after this plan was applied"
+                ]
+            );
         }
 
         /// A `$name` is followed in the values of an object, not in what

@@ -439,6 +439,12 @@ const fn peer(field: &'static str, to: &'static [&'static str]) -> Reference {
     }
 }
 
+/// Collections whose objects share one set of names in a folder: the API
+/// refuses a create in one under a name the other holds. Seen live on
+/// 2026-12-14 for an address group under the name of an address (HTTP 400,
+/// `is already in use`); no other pair was tried.
+pub const SHARED_NAMES: &[&[&str]] = &[&["addresses", "address-groups"]];
+
 /// What a security rule can name (PAN-OS object semantics; see "Reference
 /// fields" in CLAUDE.md for what was seen live).
 const RULE_REFS: &[Reference] = &[
@@ -455,6 +461,13 @@ const RULE_REFS: &[Reference] = &[
     to("schedule", &["schedules"]),
     to("log_setting", &["log-forwarding-profiles"]),
     to("profile_setting.group", &["profile-groups"]),
+    // The fields of a web security rule (**spec**, `security-rule-type`
+    // of `security-services.yaml`; no such rule could be written to the
+    // lab tenant).
+    to("block_url_category", CATEGORY_KINDS),
+    to("allow_url_category.name", CATEGORY_KINDS),
+    to("block_web_application", APPLICATION_KINDS),
+    to("allow_web_application.name", APPLICATION_KINDS),
 ];
 
 /// Interfaces a rule can name. Interface objects are named by the variable
@@ -503,6 +516,13 @@ const AUTHENTICATION_RULE_REFS: &[Reference] = &[
     to("to", &["zones"]),
     to("log_setting", &["log-forwarding-profiles"]),
     to("group_tag", &["tags"]),
+    // The lab tenant says the value "must be a valid authentication-object,
+    // authentication-profile, or authentication-sequence" (seen live on
+    // 2026-12-14). Authentication objects are in no exported collection.
+    to(
+        "authentication_enforcement",
+        &["authentication-profiles", "authentication-sequences"],
+    ),
 ];
 
 const APP_OVERRIDE_RULE_REFS: &[Reference] = &[
@@ -5246,6 +5266,26 @@ mod tests {
                 &["profile-groups"],
             ),
             (
+                "security-rules",
+                "block_url_category",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "security-rules",
+                "allow_url_category.name",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "security-rules",
+                "block_web_application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            (
+                "security-rules",
+                "allow_web_application.name",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            (
                 "security-rules-post",
                 "source",
                 &[
@@ -5299,6 +5339,26 @@ mod tests {
                 "security-rules-post",
                 "profile_setting.group",
                 &["profile-groups"],
+            ),
+            (
+                "security-rules-post",
+                "block_url_category",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "security-rules-post",
+                "allow_url_category.name",
+                &["url-categories", "external-dynamic-lists"],
+            ),
+            (
+                "security-rules-post",
+                "block_web_application",
+                &["applications", "application-groups", "application-filters"],
+            ),
+            (
+                "security-rules-post",
+                "allow_web_application.name",
+                &["applications", "application-groups", "application-filters"],
             ),
             (
                 "decryption-rules",
@@ -5447,6 +5507,11 @@ mod tests {
             ),
             ("authentication-rules", "group_tag", &["tags"]),
             (
+                "authentication-rules",
+                "authentication_enforcement",
+                &["authentication-profiles", "authentication-sequences"],
+            ),
+            (
                 "authentication-rules-post",
                 "source",
                 &[
@@ -5500,6 +5565,11 @@ mod tests {
                 &["log-forwarding-profiles"],
             ),
             ("authentication-rules-post", "group_tag", &["tags"]),
+            (
+                "authentication-rules-post",
+                "authentication_enforcement",
+                &["authentication-profiles", "authentication-sequences"],
+            ),
             (
                 "app-override-rules",
                 "source",

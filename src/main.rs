@@ -9,12 +9,16 @@ mod http;
 mod import;
 mod json;
 mod linediff;
+#[cfg(test)]
+mod permute;
 mod probe;
 mod reqwest_transport;
 mod retry;
 mod scope;
 #[cfg(test)]
 mod scratch;
+#[cfg(test)]
+mod sim;
 mod snapshot;
 mod text;
 mod toml;

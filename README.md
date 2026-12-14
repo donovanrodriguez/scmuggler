@@ -94,13 +94,11 @@ These parts of `import --apply` were not tried against a real tenant:
   the route lists, authentication portals, auto VPN, and the device context
   collections
 
-- the HTTP 409 answers inside a plan (an existing name, a delete of a
-  referenced object). A direct delete of a tag that an address carried was
-  refused with HTTP 409, as the API spec says
+- the HTTP 409 answer to a delete of a referenced object inside a plan. A
+  direct delete of a tag that an address carried was refused with HTTP 409,
+  as the API spec says, and `import` refuses to plan such a delete
 - writes to the network and identity collections (interfaces, zones, IKE and
   IPsec, server profiles, and the like), which were only read
-- writes to the post rulebase of security rules, and a rule that changes
-  rulebase
 - writes of SD-WAN and network packet broker rules
 - an unknown outcome in the middle of a plan (an HTTP 5xx or a lost
   connection after a write was sent), which was tested against a fake API only
@@ -110,6 +108,19 @@ These parts of `import --apply` were not tried against a real tenant:
 
 A fifth round on 2026-12-13 covered snippets, folders, labels, and
 variables. A test snippet with a tag, an address, a variable, and two rules, a test label, and a test folder with the label and the snippet attached and with a variable, an address that uses the variable, and security, NAT, and decryption rules were created in one plan of 14 operations. A second plan updated the tag and the folder, moved a rule of the folder above the snippet's marker, and reordered the snippet's rules (4 operations). A third moved a rule to right below the marker, and a fourth detached the snippet and deleted the objects again (12 operations). Every plan applied as printed, and the diffs against the tenant were clean. The folder, the snippet, and the label were then deleted by hand, because `import` never deletes these, and a diff against the snapshot taken before showed no difference.
+
+A sixth round on 2026-12-14 was a search for bugs. Tests now generate the
+variants of every rulebase and of the objects rules refer to (each action and
+option, each reference to a local, an inherited, and a snippet object, hostile
+text, every order of three rules) and run them through export, diff, and
+import against a model of the API. A subset ran on the lab tenant: 64 objects
+and 50 rules of the security, decryption, authentication, application
+override, QoS, NAT, policy-based forwarding, and DoS protection rulebases
+were created, changed, reordered, and deleted, among them rules in the post
+rulebase of the security rules, a rule that changes its rulebase, and
+descriptions with text that YAML could misread. Five bugs were found and
+fixed (see "Limitations" for what remains), and a diff against the snapshot
+taken before showed no difference at the end.
 
 Try a new kind of change on a test object first.
 
@@ -329,7 +340,7 @@ for security, decryption, QoS, and SD-WAN rules, `source` for authentication
 rules, `service` for NAT rules, and `protection` for DoS protection rules.
 Application override, policy-based forwarding, and network packet broker
 rules have no such field, and the post security rules are left out because
-web security rules have no `action`. Earlier versions printed this warning
+web security rules were seen there without an `action`. Earlier versions printed this warning
 for the markers.
 
 The API refuses config requests for some folders the tenant lists. On the lab
@@ -576,6 +587,27 @@ snapshot's order and need no move. An object of a snippet has the label
 `snippet <name>/<collection>/<object>`, and its body carries `snippet` where
 a folder object has `folder`. "Folder and snippet definitions" says what
 `import` does with the definitions and what it never does.
+
+A rule that moves from the pre to the post rulebase of its folder, or back, is
+deleted and then created and moved, because the API refuses a rule under a
+name that the other rulebase still holds. The delete is sent right before the
+create, and the plan prints a `?` line for the rule, because the tenant is
+without it between the two requests. If the create fails, the closing report
+says that the rule is missing, and the next run creates it. When the create
+names an object the tenant will not have, so that the tenant may refuse it,
+neither request is planned. With `--collection` naming only one of the two
+rulebases, the rule is left where it is with a `?` line.
+
+An object that is an address on one side and an address group of the same
+name on the other is left alone with a `?` line, in a folder and in a snippet:
+the API refuses the create while the old object exists, and the old object
+cannot be deleted while something names it, so that swap has to be made by
+hand. When the object that stays still names something the plan would delete,
+the plan fails, and the error says which object to delete by hand.
+
+When a plan attaches a snippet to a folder that has rules, the place of the
+snippet's marker among them is not known in advance. The plan then prints a
+`?` line for that rulebase, and a second import arranges the rules.
 
 A line that starts with `?` names something the plan leaves out and says why.
 A difference that only shows in the copy of an object that a lower folder
@@ -1109,8 +1141,10 @@ leave another object in the tenant referring to the deleted one, or when an
 update, delete, or move has no usable id. The error lists every such case.
 The reference check follows the members of address groups and service groups,
 the addresses, services, zones, and profiles that the rules of every rulebase
-name (the decryption profile of a decryption rule and the DoS protection
-profile of a DoS protection rule, for example), and `tag` on any object. The
+name (the decryption profile of a decryption rule, the DoS protection
+profile of a DoS protection rule, the authentication profile or sequence an
+authentication rule enforces, and the URL categories and applications a web
+security rule allows or blocks, for example), and `tag` on any object. The
 objects and rules of a snippet count for the folder the snippet is attached
 to and for every folder below it, so a delete of an object that one of them
 names is refused too. A value that starts with `$` counts as a reference to
@@ -1304,6 +1338,30 @@ rustls. The same token is used for both API hosts.
 - A folder that the API refuses is recognized by four error answers seen on
   one tenant. A tenant that words a refusal differently makes a full export
   fail with the server's text; name the working folders with `--folder`.
+- A snapshot written by hand lacks what the API adds to a rule it stores
+  (`log_end`, `log_setting`, and `policy_type` on a security rule,
+  `authentication_enforcement` on an authentication rule, `source_user` on a
+  policy-based forwarding rule, `send_to_panorama` in a log forwarding
+  profile). It stays different from the tenant after its import, and every
+  import plans the same updates again. A snapshot made by `export` holds
+  these fields.
+- The API answers HTTP 500 to a description that holds the control character
+  U+0001, and `import` then stops with an unknown outcome. Line breaks, tabs,
+  quotes, non-ASCII text, and the words YAML reads as other types were
+  stored and returned unchanged.
+- The API refuses these characters in the name of an address: `#`, `'`, `(`,
+  `,`, `/`, `:`, and a non-ASCII letter. A space, `.`, `_`, and up to 63
+  characters are accepted. Other kinds of object were not tried.
+- An address that became an address group of the same name, or the reverse,
+  is not written (see "import"). The API was asked for a folder; a snippet
+  is treated the same way. Whether services and service groups share
+  their names in the same way was not tried; a plan for such a pair creates
+  the new object first and stops if the API refuses it.
+- A rule that changes its rulebase is deleted right before it is created
+  again, so a create that fails there leaves the tenant without the rule
+  until the next run. The plan and the closing report say so. A rule that
+  changes its rulebase and its folder at once is created first and deleted
+  last, and whether the API accepts that was not tried.
 - `import` has no `--folder` flag. Its scope is the snapshot's.
 - There is no rollback and no resume after a failed apply.
 - scmuggler never pushes config in SCM.
@@ -1319,5 +1377,8 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-The tests open no network connection and need no tenant. `CLAUDE.md` holds
-the architecture, the API facts that were verified, and the roadmap.
+The tests open no network connection and need no tenant. About 80 of them
+run export, diff, and import against a model of the API with generated
+rules and objects; they take most of the test time (about 100 s of CPU time,
+spread over the test threads). `CLAUDE.md` holds the architecture, the API
+facts that were verified, and the roadmap.

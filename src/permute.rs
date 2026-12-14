@@ -1,0 +1,3344 @@
+//! Permutation tests of policies (roadmap item 21). Each test builds a
+//! model tenant (`crate::sim`) that holds many variants of one kind of
+//! rule or object, and runs `export`, `diff`, and `import --apply` against
+//! it as a user would. The variants change one factor of a base value at a
+//! time, plus a fixed number of combinations drawn from a seeded
+//! generator, because the full product of all factors is far too large.
+//! "Item 21 findings" in CLAUDE.md lists the factors and what was found.
+
+use crate::client::{self, Collection, FolderIn, ScmClient};
+use crate::diff::{self, Snapshot};
+use crate::error::Result;
+use crate::export::{self, Pulled, Purpose, Wanted};
+use crate::http::Method;
+use crate::import::{self, Consent, Limits, Mode, Op};
+use crate::json::{json, Map, Value};
+use crate::scratch::Scratch;
+use crate::sim::{Home, Obj, Sim};
+use crate::snapshot;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+const TSG: &str = "1234567890";
+const SNIPPET: &str = "snip";
+/// How many leaves of one object the change check goes through.
+const ROUNDS: usize = 12;
+
+/// xorshift64*, seeded with a constant, so every run draws the same
+/// values.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.below(i + 1));
+        }
+    }
+}
+
+fn connect_to(sim: &Sim) -> impl FnMut(&str) -> Result<(ScmClient, String)> + '_ {
+    |_| Ok((sim.client(), TSG.to_string()))
+}
+
+fn export_to(sim: &Sim, out: &Path) {
+    let mut client = sim.client();
+    export::export_of(&mut client, TSG, out, &[], &[]).expect("the export works");
+}
+
+/// The output of `diff <dir> tenant:x`, where the tenant is `sim`.
+fn diff_of(dir: &Path, sim: &Sim) -> String {
+    let mut out = Vec::new();
+    let result = diff::run_in(
+        dir.to_str().unwrap(),
+        "tenant:x",
+        &[],
+        &[],
+        &mut connect_to(sim),
+        &mut out,
+    );
+    let text = String::from_utf8(out).unwrap();
+    result.unwrap_or_else(|e| panic!("diff failed: {e:?}\n{text}"));
+    text
+}
+
+struct Imported {
+    result: Result<()>,
+    out: String,
+    notices: String,
+}
+
+impl Imported {
+    fn notes(&self) -> Vec<&str> {
+        self.out.lines().filter(|l| l.starts_with("? ")).collect()
+    }
+
+    fn summary(&self) -> &str {
+        self.out
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("plan: ") || l.starts_with("nothing to do"))
+            .unwrap_or("")
+    }
+}
+
+/// Runs `import --tenant x --from <dir>`, with `--apply --yes` when
+/// `apply` is set.
+fn import_into(sim: &Sim, from: &Path, apply: bool) -> Imported {
+    let (mut out, mut notices) = (Vec::new(), Vec::new());
+    let limits = Limits {
+        map_folders: &[],
+        collections: &[],
+    };
+    let mode = match apply {
+        true => Mode::Apply(Consent::Yes),
+        false => Mode::DryRun,
+    };
+    let result = import::run_for(
+        "x",
+        from.to_str().unwrap(),
+        &limits,
+        mode,
+        &mut connect_to(sim),
+        &mut out,
+        &mut notices,
+    );
+    Imported {
+        result,
+        out: String::from_utf8(out).unwrap(),
+        notices: String::from_utf8(notices).unwrap(),
+    }
+}
+
+/// Every file of a snapshot by its relative path, without the one line
+/// of the manifest that holds the time of the export.
+fn files_of(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, found: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, found);
+                continue;
+            }
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let mut bytes = std::fs::read(&path).unwrap();
+            if name == "manifest.yaml" {
+                let text = String::from_utf8(bytes).unwrap();
+                let kept: Vec<&str> = text
+                    .lines()
+                    .filter(|l| !l.starts_with("exported_at:"))
+                    .collect();
+                bytes = kept.join("\n").into_bytes();
+            }
+            found.insert(name, bytes);
+        }
+    }
+    let mut found = BTreeMap::new();
+    walk(dir, dir, &mut found);
+    found
+}
+
+fn pull(sim: &Sim, purpose: Purpose) -> Pulled {
+    let wanted = Wanted::for_export(client::default_collections().collect());
+    export::pull(&mut sim.client(), TSG, &[], &wanted, purpose).expect("the pull works")
+}
+
+// ---------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------
+
+fn strs(items: &[&str]) -> Value {
+    Value::Array(items.iter().map(|s| Value::from(*s)).collect())
+}
+
+/// `base` with the value at the dotted `path` set, or removed when
+/// `value` is `Null`.
+fn with(base: &Value, path: &str, value: Value) -> Value {
+    fn set(at: &mut Map, parts: &[&str], value: Value) {
+        match parts {
+            [last] => {
+                match value {
+                    Value::Null => at.remove(*last),
+                    value => at.insert(last.to_string(), value),
+                };
+            }
+            [first, rest @ ..] => {
+                let next = at
+                    .entry(first.to_string())
+                    .or_insert_with(|| Value::from(Map::new()));
+                if !matches!(next, Value::Object(_)) {
+                    *next = Value::from(Map::new());
+                }
+                set(next.as_object_mut().unwrap(), rest, value);
+            }
+            [] => {}
+        }
+    }
+    let mut out = base.clone();
+    let parts: Vec<&str> = path.split('.').collect();
+    set(out.as_object_mut().unwrap(), &parts, value);
+    out
+}
+
+fn named(value: &Value, name: &str) -> Value {
+    with(value, "name", Value::from(name))
+}
+
+/// Strings the YAML emitter must quote or escape, and some it need not.
+const HOSTILE: &[&str] = &[
+    "yes",
+    "null",
+    "~",
+    "1e5",
+    "0x1f",
+    "80,443",
+    "10.0.0.1",
+    " leading space",
+    "trailing space ",
+    "key: value",
+    "text #comment",
+    "- dash",
+    "[flow]",
+    "{flow}",
+    "'single' \"double\" back\\slash",
+    "line one\nline two\r\n\ttabbed",
+    "caf\u{e9} \u{4e2d}\u{6587} \u{1f600}",
+    "bidi \u{202e}reversed\u{202c} mark\u{200f}",
+    "control \u{1}\u{7f}\u{85}\u{2028}\u{2029}\u{feff}",
+    "",
+    "<secret not exported>",
+    "2026-12-13T10:00:00Z",
+    "...",
+    "<<",
+    "=",
+    "@at `tick` %percent &anchor *alias !tag |pipe >fold",
+];
+
+/// One factor of a value: the dotted path of a field and the values it
+/// takes. `Null` stands for "absent".
+type Factor = (&'static str, Vec<Value>);
+
+/// One variant per value of each factor, the other factors as in `base`,
+/// then `combos` variants in which every factor takes a drawn value.
+fn variants(
+    prefix: &str,
+    base: &Value,
+    factors: &[Factor],
+    combos: usize,
+    rng: &mut Rng,
+) -> Vec<Value> {
+    let mut found = vec![base.clone()];
+    for (path, values) in factors {
+        for value in values {
+            let variant = with(base, path, value.clone());
+            if !found.contains(&variant) {
+                found.push(variant);
+            }
+        }
+    }
+    for _ in 0..combos {
+        let mut variant = base.clone();
+        for (path, values) in factors {
+            variant = with(&variant, path, values[rng.below(values.len())].clone());
+        }
+        found.push(variant);
+    }
+    found
+        .iter()
+        .enumerate()
+        .map(|(i, v)| named(v, &format!("{prefix}-{i:03}")))
+        .collect()
+}
+
+fn bools() -> Vec<Value> {
+    vec![Value::from(true), Value::from(false)]
+}
+
+fn hostile() -> Vec<Value> {
+    HOSTILE.iter().map(|s| Value::from(*s)).collect()
+}
+
+/// Member lists of a field that names objects of `kinds`: `any`, one
+/// object of each place a rule of this home can name, several in an order
+/// that is not sorted, and a literal that is no object.
+fn members(kinds: &[&str], homes: &[&str], literal: &str) -> Vec<Value> {
+    let mut found = vec![strs(&["any"]), strs(&[literal])];
+    let mut all = Vec::new();
+    for kind in kinds {
+        for home in homes {
+            let name = format!("{kind}-{home}");
+            found.push(strs(&[&name]));
+            all.push(name);
+        }
+    }
+    all.reverse();
+    all.push(literal.to_string());
+    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    found.push(strs(&refs));
+    found
+}
+
+/// The values of a field that names one object of `kind`.
+fn one_of(kind: &str, homes: &[&str]) -> Vec<Value> {
+    let mut found = vec![Value::Null];
+    found.extend(homes.iter().map(|h| Value::from(format!("{kind}-{h}"))));
+    found
+}
+
+// ---------------------------------------------------------------------
+// The objects rules refer to
+// ---------------------------------------------------------------------
+
+/// One object of every kind a rule can name, for the place `home` (the
+/// suffix of each name), in an order in which every object comes after
+/// the ones it names.
+fn pool(home: &str) -> Vec<(&'static str, Value)> {
+    let n = |kind: &str| format!("{kind}-{home}");
+    vec![
+        ("tags", json!({"name": (n("tag")), "color": "Red"})),
+        ("tags", json!({"name": (n("mtag")), "color": "Blue"})),
+        (
+            "addresses",
+            json!({"name": (n("addr")), "ip_netmask": "192.0.2.1/32"}),
+        ),
+        (
+            "addresses",
+            json!({"name": (n("maddr")), "fqdn": "member.example", "tag": [(n("mtag"))]}),
+        ),
+        (
+            "variables",
+            json!({"name": (format!("$var-{home}")), "type": "fqdn", "value": "variable.example"}),
+        ),
+        (
+            "addresses",
+            json!({"name": (n("vaddr")), "fqdn": (format!("$var-{home}"))}),
+        ),
+        (
+            "address-groups",
+            json!({"name": (n("ag")), "static": [(n("maddr"))]}),
+        ),
+        (
+            "services",
+            json!({"name": (n("svc")), "protocol": {"tcp": {"port": "8080"}}}),
+        ),
+        (
+            "services",
+            json!({"name": (n("msvc")), "protocol": {"udp": {"port": "53"}}}),
+        ),
+        (
+            "service-groups",
+            json!({"name": (n("sg")), "members": [(n("msvc"))]}),
+        ),
+        (
+            "regions",
+            json!({"name": (n("reg")), "address": ["198.51.100.0/24"]}),
+        ),
+        (
+            "schedules",
+            json!({"name": (n("sch")), "schedule_type": {"recurring": {"daily": ["08:00-17:00"]}}}),
+        ),
+        (
+            "application-filters",
+            json!({"name": (n("apf")), "risk": [5]}),
+        ),
+        (
+            "application-filters",
+            json!({"name": (n("mapf")), "risk": [1]}),
+        ),
+        (
+            "application-groups",
+            json!({"name": (n("apg")), "members": ["ssl", (n("mapf"))]}),
+        ),
+        (
+            "external-dynamic-lists",
+            json!({"name": (n("edl")), "type": {"ip": {"url": "https://lists.example/ip.txt", "recurring": {"hourly": {}}}}}),
+        ),
+        (
+            "url-categories",
+            json!({"name": (n("urlc")), "type": "URL List", "list": ["example.com/"]}),
+        ),
+        (
+            "url-categories",
+            json!({"name": (n("murlc")), "type": "URL List", "list": ["member.example/"]}),
+        ),
+        (
+            "hip-objects",
+            json!({"name": (n("hipo")), "host_info": {"criteria": {"os": {"contains": {"Microsoft": "All"}}}}}),
+        ),
+        (
+            "hip-profiles",
+            json!({"name": (n("hip")), "match": (format!("'{}'", n("hipo")))}),
+        ),
+        (
+            "dynamic-user-groups",
+            json!({"name": (n("dug")), "filter": (format!("'{}'", n("mtag")))}),
+        ),
+        (
+            "certificate-profiles",
+            json!({"name": (n("cp")), "ca_certificates": [{"name": "a-certificate"}]}),
+        ),
+        (
+            "syslog-server-profiles",
+            json!({"name": (n("syslog")), "server": [{"name": "s", "server": "192.0.2.5"}]}),
+        ),
+        (
+            "http-server-profiles",
+            json!({"name": (n("http")), "server": [{"name": "h", "address": "192.0.2.6"}]}),
+        ),
+        (
+            "log-forwarding-profiles",
+            json!({"name": (n("lfp")), "match_list": [{"name": "all", "log_type": "traffic", "filter": "All Logs"}]}),
+        ),
+        ("zone-protection-profiles", json!({"name": (n("zpp"))})),
+        (
+            "tunnel-interfaces",
+            json!({"name": (n("if")), "comment": "an interface"}),
+        ),
+        (
+            "zones",
+            json!({"name": (n("zone")), "network": {"layer3": []}}),
+        ),
+        (
+            "network_packet_broker_profiles",
+            json!({"name": (n("npbp"))}),
+        ),
+        ("sdwan-path-quality-profiles", json!({"name": (n("sdpq"))})),
+        ("sdwan-saas-quality-profiles", json!({"name": (n("sdsq"))})),
+        (
+            "sdwan-error-correction-profiles",
+            json!({"name": (n("sdec"))}),
+        ),
+        (
+            "sdwan-traffic-distribution-profiles",
+            json!({"name": (n("sdtd")), "traffic_distribution": "Best Available Path"}),
+        ),
+        ("anti-spyware-profiles", json!({"name": (n("as"))})),
+        (
+            "vulnerability-protection-profiles",
+            json!({"name": (n("vp"))}),
+        ),
+        ("wildfire-anti-virus-profiles", json!({"name": (n("wf"))})),
+        ("dns-security-profiles", json!({"name": (n("dns"))})),
+        ("file-blocking-profiles", json!({"name": (n("fb"))})),
+        (
+            "url-access-profiles",
+            json!({"name": (n("ua")), "block": [(n("murlc"))]}),
+        ),
+        ("decryption-profiles", json!({"name": (n("dp"))})),
+        (
+            "dos-protection-profiles",
+            json!({"name": (n("dosp")), "type": "aggregate"}),
+        ),
+        (
+            "profile-groups",
+            json!({
+                "name": (n("pg")),
+                "spyware": [(n("as"))],
+                "vulnerability": [(n("vp"))],
+                "virus_and_wildfire_analysis": [(n("wf"))],
+                "dns_security": [(n("dns"))],
+                "file_blocking": [(n("fb"))],
+                "url_filtering": [(n("ua"))]
+            }),
+        ),
+    ]
+}
+
+/// The suffixes of the pool objects by the place that defines them.
+const PLACES: &[(&str, &str)] = &[("inh", "All"), ("loc", "Mid"), ("snp", SNIPPET)];
+
+fn home_of(suffix: &str) -> Home {
+    match suffix {
+        "inh" => Home::folder("All"),
+        "loc" => Home::folder("Mid"),
+        "low" => Home::folder("Leaf"),
+        _ => Home::snippet(SNIPPET),
+    }
+}
+
+/// A tenant with the folders `All` above `Mid` above `Leaf`, `Side` next
+/// to `Mid`, a custom snippet, and the pool objects in `All`, `Mid`, and
+/// the snippet. The snippet is not attached yet.
+fn world() -> Sim {
+    let sim = Sim::new(&[
+        ("All", ""),
+        ("Mid", "All"),
+        ("Leaf", "Mid"),
+        ("Side", "All"),
+    ]);
+    sim.add_snippet(SNIPPET);
+    for (suffix, _) in PLACES {
+        for (collection, value) in pool(suffix) {
+            sim.know([value["name"].as_str().unwrap().to_string()]);
+            sim.seed(collection, home_of(suffix), &value);
+        }
+    }
+    sim
+}
+
+// ---------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum Seg {
+    Key(String),
+    Index(usize),
+}
+
+/// The paths of the leaves of `value`: scalars, and empty arrays and
+/// objects.
+fn leaves(value: &Value, at: &mut Vec<Seg>, found: &mut Vec<Vec<Seg>>) {
+    match value {
+        Value::Object(fields) if !fields.is_empty() => {
+            for (key, v) in fields {
+                if at.is_empty() && key == "name" {
+                    continue;
+                }
+                at.push(Seg::Key(key.clone()));
+                leaves(v, at, found);
+                at.pop();
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            for (i, v) in items.iter().enumerate() {
+                at.push(Seg::Index(i));
+                leaves(v, at, found);
+                at.pop();
+            }
+        }
+        _ => found.push(at.clone()),
+    }
+}
+
+fn change_at(value: &mut Value, path: &[Seg]) {
+    let Some((first, rest)) = path.split_first() else {
+        *value = match &*value {
+            Value::String(s) => Value::from(format!("{s}~")),
+            Value::Bool(b) => Value::from(!b),
+            Value::Number(n) if n.to_string() == "41" => Value::from(43u64),
+            Value::Number(_) => Value::from(41u64),
+            Value::Null => Value::from("was null"),
+            Value::Array(_) => strs(&["was empty"]),
+            Value::Object(_) => json!({"was": "empty"}),
+        };
+        return;
+    };
+    let next = match (first, value) {
+        (Seg::Key(k), Value::Object(fields)) => fields.get_mut(k),
+        (Seg::Index(i), Value::Array(items)) => items.get_mut(*i),
+        _ => None,
+    };
+    change_at(next.expect("the path exists"), rest);
+}
+
+/// The number of listings an export holds an object in: one for each
+/// folder that lists it, and for an object of a snippet also the snippet.
+fn copies(sim: &Sim, o: &Obj) -> usize {
+    let rule = client::all_collections().any(|c| c.path == o.path && c.rulebase().is_some());
+    match (&o.home, rule) {
+        (Home::Snippet(_), true) => 1,
+        (Home::Snippet(_), false) => 1 + sim.folders_seeing(&o.home).len(),
+        (Home::Folder(_), _) => sim.folders_seeing(&o.home).len(),
+    }
+}
+
+fn lines_with<'t>(text: &'t str, start: &str) -> Vec<&'t str> {
+    text.lines().filter(|l| l.starts_with(start)).collect()
+}
+
+/// Checks a write request against what the registry says a write holds.
+fn check_writes(sim: &Sim) {
+    for w in sim.written() {
+        assert!((200..300).contains(&w.status), "refused: {w:?}");
+        let path = w.url.split('?').next().unwrap();
+        if path.contains("/config/setup/v1/") && !path.contains("/variables")
+            || path.ends_with(":move")
+        {
+            continue;
+        }
+        let Some(body) = &w.body else {
+            assert_eq!(w.method, Method::Delete, "{w:?}");
+            continue;
+        };
+        let c: &Collection = client::all_collections()
+            .find(|c| path.contains(c.path))
+            .expect("a registry path");
+        let fields = body.as_object().expect("a body is an object");
+        for key in snapshot::STRIP_KEYS.iter().chain(c.strip) {
+            assert!(!fields.contains_key(*key), "{key} in {w:?}");
+        }
+        let containers = ["folder", "snippet", "device"]
+            .iter()
+            .filter(|k| fields.contains_key(**k))
+            .count();
+        match c.folder_in {
+            FolderIn::Body => assert_eq!(containers, 1, "{w:?}"),
+            _ => assert_eq!(containers, 0, "{w:?}"),
+        }
+        assert!(!snapshot::has_secret_field(body, c.secrets), "{w:?}");
+        if c.rulebase().is_some() && w.method == Method::Post {
+            assert!(w.url.contains("position="), "{w:?}");
+        }
+    }
+}
+
+/// What a scenario is allowed to leave out of an import.
+#[derive(Default)]
+struct Allow {
+    /// Parts of the `?` notes that may appear in the plan for an empty
+    /// tenant. Any other note fails the test.
+    notes: Vec<&'static str>,
+    /// The same for the import into a tenant whose rules are in another
+    /// order.
+    scrambled: Vec<&'static str>,
+}
+
+/// The lines of a diff or plan that are no body.
+fn brief(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            !l.starts_with(' ') && !l.starts_with('+') && !l.starts_with('-') && !l.starts_with('@')
+        })
+        .take(40)
+        .collect();
+    lines.join("\n")
+}
+
+/// Export and diff: what is written reads back, the listing order does
+/// not matter, the snapshot matches its tenant, and a changed leaf of an
+/// object is one `M` line per listing of the object.
+fn check_reads(name: &str, sim: &Sim) {
+    let dir = Scratch::new(&format!("permute-{name}-reads-a"));
+    let again = Scratch::new(&format!("permute-{name}-reads-b"));
+    export_to(sim, &dir);
+
+    let pulled = pull(sim, Purpose::Export { previous: None });
+    for (folder, collection, items) in &pulled.files {
+        let read = snapshot::read_collection(&dir.join(folder), collection).unwrap();
+        assert_eq!(
+            &read, items,
+            "{name}: {folder}/{collection} does not read back"
+        );
+    }
+
+    let shuffled = sim.fork();
+    shuffled.edit(|objects| {
+        let mut rng = Rng(0x5eed_0000_0000_0001);
+        let is_rule = |o: &Obj| client::all_collections().any(|c| c.path == o.path && c.ordered);
+        let slots: Vec<usize> = (0..objects.len())
+            .filter(|i| !is_rule(&objects[*i]))
+            .collect();
+        let mut order = slots.clone();
+        rng.shuffle(&mut order);
+        let moved: Vec<Obj> = order.iter().map(|i| objects[*i].clone()).collect();
+        for (slot, o) in slots.into_iter().zip(moved) {
+            objects[slot] = o;
+        }
+        for o in objects.iter_mut() {
+            let sets = client::all_collections()
+                .find(|c| c.path == o.path)
+                .map(|c| c.sets);
+            for set in sets.unwrap_or_default() {
+                if let Some(Value::Array(members)) = o.value.get_mut(*set) {
+                    members.reverse();
+                }
+            }
+        }
+    });
+    export_to(&shuffled, &again);
+    let (first, second) = (files_of(&dir), files_of(&again));
+    assert_eq!(
+        first.keys().collect::<Vec<_>>(),
+        second.keys().collect::<Vec<_>>()
+    );
+    for (file, bytes) in &first {
+        assert!(
+            bytes == &second[file],
+            "{name}: {file} depends on the listing order"
+        );
+    }
+
+    let text = diff_of(&dir, sim);
+    assert!(text.ends_with("\nno differences\n"), "{name}: {text}");
+
+    // An object with more leaves than there are rounds has a spread of
+    // them changed.
+    let objects: Vec<Obj> = sim.objects().into_iter().filter(|o| !o.marker).collect();
+    let leaves_of = |o: &Obj| {
+        let mut found = Vec::new();
+        leaves(&Value::from(o.value.clone()), &mut Vec::new(), &mut found);
+        found
+    };
+    let most = objects
+        .iter()
+        .map(|o| leaves_of(o).len())
+        .max()
+        .unwrap_or(0);
+    let rounds = most.min(ROUNDS);
+    let held = Snapshot::pulled("snap", pulled);
+    for round in 0..rounds {
+        let changed = sim.fork();
+        let mut expected = 0;
+        let mut names = Vec::new();
+        changed.edit(|stored| {
+            // A changed secret cannot be seen: both sides hold the
+            // placeholder.
+            for o in stored
+                .iter_mut()
+                .filter(|o| !o.marker && !o.name().ends_with("-secret"))
+            {
+                let found = leaves_of(o);
+                let at = match found.len() > rounds {
+                    true => round * found.len() / rounds,
+                    false => round,
+                };
+                let Some(path) = found.get(at) else { continue };
+                let mut value = Value::from(o.value.clone());
+                change_at(&mut value, path);
+                o.value = value.as_object().unwrap().clone();
+                expected += copies(sim, o);
+                names.push(format!("{} {path:?}", o.name()));
+            }
+        });
+        let other = Snapshot::pulled("tenant:x", pull(&changed, Purpose::Diff));
+        let text = diff::render(&diff::compare(&held, &other, &[]).unwrap());
+        let modified = lines_with(&text, "M ").len();
+        let rest: Vec<&str> = text
+            .lines()
+            .filter(|l| ["A ", "D ", "O ", "? "].iter().any(|s| l.starts_with(s)))
+            .collect();
+        assert!(
+            modified == expected && rest.is_empty(),
+            "{name}, round {round}: {modified} modified, expected {expected}; other lines {rest:?}\n\
+             changed: {names:?}\n{}",
+            lines_with(&text, "M ").join("\n")
+        );
+    }
+}
+
+/// The `A`, `M`, `D`, `O`, and `?` lines of a diff, without the lines
+/// that start with one of `allowed` and hold `about`.
+fn unexplained<'t>(text: &'t str, allowed: &[&str], about: &str) -> Vec<&'t str> {
+    text.lines()
+        .filter(|l| {
+            ["A ", "M ", "D ", "O ", "? "]
+                .iter()
+                .any(|s| l.starts_with(s))
+        })
+        .filter(|l| !(allowed.iter().any(|s| l.starts_with(s)) && l.contains(about)))
+        .collect()
+}
+
+fn failed(name: &str, what: &str, run: &Imported) -> ! {
+    let report: Vec<&str> = run
+        .out
+        .lines()
+        .filter(|l| {
+            ["FAILED", "UNKNOWN", "UNREAD", "applied "]
+                .iter()
+                .any(|s| l.starts_with(s))
+        })
+        .collect();
+    panic!(
+        "{name}: {what}: {:?}\n{}\n{}\n{}",
+        run.result,
+        run.notes().join("\n"),
+        report.join("\n"),
+        run.notices
+    )
+}
+
+/// Import: the snapshot goes into a tenant that has the folders and the
+/// snippet and no object, and the tenant then matches it; the snapshot of
+/// that empty tenant goes into the full one, which is empty afterwards.
+/// The model refuses a create that names a missing object and a delete of
+/// an object that is still named, so a wrong order fails the run.
+fn check_import(name: &str, sim: &Sim, allow: &Allow) {
+    let dir = Scratch::new(&format!("permute-{name}-import"));
+    export_to(sim, &dir);
+    let target = sim.emptied();
+    let run = import_into(&target, &dir, true);
+    if run.result.is_err() {
+        failed(name, "the import failed", &run);
+    }
+    for note in run.notes() {
+        assert!(
+            allow.notes.iter().any(|part| note.contains(part)),
+            "{name}: unexpected note: {note}"
+        );
+    }
+    check_writes(&target);
+    if run.notes().is_empty() {
+        let text = diff_of(&dir, &target);
+        assert!(
+            text.ends_with("\nno differences\n"),
+            "{name}: after the import: {}",
+            text.lines()
+                .filter(|l| !l.starts_with(' '))
+                .take(40)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let rerun = import_into(&target, &dir, false);
+        assert_eq!(
+            rerun.summary(),
+            "nothing to do: the tenant matches the snapshot",
+            "{name}"
+        );
+        // An export of the target is the snapshot again, byte for byte.
+        let back = Scratch::new(&format!("permute-{name}-back"));
+        export_to(&target, &back);
+        let (first, second) = (files_of(&dir), files_of(&back));
+        assert_eq!(
+            first.keys().collect::<Vec<_>>(),
+            second.keys().collect::<Vec<_>>(),
+            "{name}"
+        );
+        for (file, bytes) in &first {
+            assert!(
+                bytes == &second[file],
+                "{name}: {file} differs after the import"
+            );
+        }
+    } else {
+        // Only an object a note is about may differ.
+        let text = diff_of(&dir, &target);
+        let other = unexplained(&text, &["D "], "-secret");
+        assert!(
+            other.is_empty(),
+            "{name}: after the import with notes: {other:#?}"
+        );
+    }
+
+    // Into a copy of the tenant in which a leaf of every object differs.
+    for round in [0, 5] {
+        let changed = sim.fork();
+        changed.edit(|stored| {
+            for o in stored.iter_mut().filter(|o| !o.marker) {
+                let mut value = Value::from(o.value.clone());
+                let mut found = Vec::new();
+                leaves(&value, &mut Vec::new(), &mut found);
+                if let Some(path) = found.get(round % found.len().max(1)) {
+                    change_at(&mut value, path);
+                    o.value = value.as_object().unwrap().clone();
+                }
+            }
+        });
+        let run = import_into(&changed, &dir, true);
+        if run.result.is_err() {
+            failed(name, "the update run failed", &run);
+        }
+        assert!(
+            run.notes().is_empty(),
+            "{name}: update run: {:?}",
+            run.notes()
+        );
+        assert!(
+            !run.summary().contains(" 0 to update"),
+            "{name}: {}",
+            run.summary()
+        );
+        check_writes(&changed);
+        let text = diff_of(&dir, &changed);
+        assert!(
+            text.ends_with("\nno differences\n"),
+            "{name}: after the updates: {}",
+            brief(&text)
+        );
+    }
+
+    // Into a copy that lacks a third of the objects, holds others of its
+    // own, and has the rules of `Mid` in another order.
+    let scrambled = sim.fork();
+    scrambled.know(["extra-tag", "extra-addr"].map(String::from));
+    scrambled.seed("tags", Home::folder("Mid"), &json!({"name": "extra-tag"}));
+    scrambled.seed(
+        "addresses",
+        Home::folder("Mid"),
+        &json!({"name": "extra-addr", "fqdn": "extra.example", "tag": ["extra-tag"]}),
+    );
+    scrambled.seed(
+        "address-groups",
+        Home::folder("Leaf"),
+        &json!({"name": "extra-group", "static": ["extra-addr"], "tag": ["extra-tag"]}),
+    );
+    scrambled.edit(|stored| {
+        let mut rng = Rng(0x5c8a_0000_0000_0001);
+        stored.retain(|o| o.marker || o.name().starts_with("extra-") || rng.below(3) != 0);
+        let is_rule = |o: &Obj| client::all_collections().any(|c| c.path == o.path && c.ordered);
+        let slots: Vec<usize> = (0..stored.len())
+            .filter(|i| {
+                is_rule(&stored[*i]) && !stored[*i].marker && stored[*i].home == Home::folder("Mid")
+            })
+            .collect();
+        let mut order = slots.clone();
+        rng.shuffle(&mut order);
+        let moved: Vec<Obj> = order.iter().map(|i| stored[*i].clone()).collect();
+        for (slot, o) in slots.into_iter().zip(moved) {
+            stored[slot] = o;
+        }
+    });
+    let run = import_into(&scrambled, &dir, true);
+    if run.result.is_err() {
+        failed(name, "the import into the scrambled tenant failed", &run);
+    }
+    for note in run.notes() {
+        assert!(
+            allow.scrambled.iter().any(|part| note.contains(part)),
+            "{name}: unexpected note for the scrambled tenant: {note}"
+        );
+    }
+    check_writes(&scrambled);
+    let text = diff_of(&dir, &scrambled);
+    if run.notes().is_empty() {
+        assert!(
+            text.ends_with("\nno differences\n"),
+            "{name}: after the scrambled import: {}",
+            brief(&text)
+        );
+    } else {
+        // The notes are about rule order and the object with a secret.
+        let other: Vec<&str> = unexplained(&text, &["D "], "-secret")
+            .into_iter()
+            .filter(|l| !l.starts_with("O "))
+            .collect();
+        assert!(
+            other.is_empty(),
+            "{name}: after the scrambled import with notes: {other:#?}"
+        );
+    }
+
+    let none = Scratch::new(&format!("permute-{name}-none"));
+    export_to(&sim.emptied(), &none);
+    let full = sim.fork();
+    let run = import_into(&full, &none, true);
+    if run.result.is_err() {
+        failed(name, "the delete run failed", &run);
+    }
+    check_writes(&full);
+    let left: Vec<String> = full
+        .objects()
+        .iter()
+        .filter(|o| !o.marker)
+        .map(|o| o.name().to_string())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "{name}: left after the delete run: {left:?}"
+    );
+    for note in run.notes() {
+        assert!(
+            allow.notes.iter().any(|part| note.contains(part)),
+            "{name}: unexpected note in the delete run: {note}"
+        );
+    }
+}
+
+fn without_ids(mut pulled: Pulled) -> Pulled {
+    pulled.ids = Default::default();
+    pulled.tree = Default::default();
+    pulled
+}
+
+fn copy_of(manifest: &snapshot::Manifest, files: &[(String, &'static str, Vec<Value>)]) -> Pulled {
+    Pulled {
+        manifest: manifest.clone(),
+        files: files.to_vec(),
+        ids: Default::default(),
+        tree: Default::default(),
+        warnings: Vec::new(),
+        tenant_warnings: Vec::new(),
+    }
+}
+
+/// The delete check of the planner against the model. First every
+/// object that nothing names is removed from the snapshot alone, and the
+/// plan must be that one delete. Then, for each rule alone in the tenant,
+/// each object the rule names (the name of a visible object in any
+/// string of the rule) is removed from the snapshot, and the plan must
+/// fail and name the rule.
+fn check_deletes(name: &str, sim: &Sim) {
+    check_deletes_of(name, sim, &|c, _| c.rulebase().is_some())
+}
+
+/// As `check_deletes`, where `variant` says which items are the ones
+/// that name others: each is left alone in the tenant in turn.
+fn check_deletes_of(name: &str, sim: &Sim, variant: &dyn Fn(&Collection, &str) -> bool) {
+    // Only the collections that hold an object are read, which keeps a
+    // plan fast; the tenant-level config is read with them.
+    let mut names: Vec<String> = Vec::new();
+    for o in sim.objects() {
+        for c in client::all_collections().filter(|c| c.path == o.path) {
+            if !names.iter().any(|n| n == c.name) {
+                names.push(c.name.to_string());
+            }
+        }
+    }
+    let wanted = Wanted {
+        collections: client::select_collections(&names).unwrap(),
+        tenant_level: true,
+        snippets: None,
+    };
+    let read_for = |purpose: Purpose| {
+        export::pull(&mut sim.client(), TSG, &[], &wanted, purpose).expect("the pull works")
+    };
+    let held = without_ids(read_for(Purpose::Export { previous: None }));
+    let mut read = read_for(Purpose::Import);
+    let ids = std::mem::take(&mut read.ids);
+    let tree = std::mem::take(&mut read.tree);
+    let read = without_ids(read);
+    let is_variant =
+        |o: &Obj| client::all_collections().any(|c| c.path == o.path && variant(c, o.name()));
+    let objects: Vec<Obj> = sim.objects().into_iter().filter(|o| !o.marker).collect();
+    let is_it = |o: &Obj, item: &Value| {
+        let snippet = match &o.home {
+            Home::Snippet(s) => Some(s.as_str()),
+            Home::Folder(_) => None,
+        };
+        item["name"] == o.name()
+            && item.get("snippet").and_then(Value::as_str) == snippet
+            && match &o.home {
+                Home::Folder(f) => item["folder"] == f.as_str(),
+                Home::Snippet(_) => true,
+            }
+    };
+    // The files of a side without the object `gone`, and with no rule
+    // but `only` when that is given.
+    let files_for = |side: &Pulled, gone: Option<&Obj>, only: Option<&Obj>| {
+        side.files
+            .iter()
+            .map(|(dir, collection, items)| {
+                let Some((_, c)) =
+                    client::collection_named(collection).filter(|_| !dir.starts_with("tenant/"))
+                else {
+                    return (dir.clone(), *collection, items.clone());
+                };
+                let kept = items
+                    .iter()
+                    .filter(|i| !gone.is_some_and(|o| o.path == c.path && is_it(o, i)))
+                    .filter(|i| {
+                        let item = i["name"].as_str().unwrap_or_default();
+                        let marker = c.rulebase().is_some() && item == SNIPPET;
+                        marker
+                            || !variant(c, item)
+                            || only.is_none_or(|r| r.path == c.path && item == r.name())
+                    })
+                    .cloned()
+                    .collect();
+                (dir.clone(), *collection, kept)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let live = Snapshot::pulled("tenant:x", copy_of(&read.manifest, &read.files));
+    let mut tried = 0;
+    for o in objects.iter() {
+        let c = client::all_collections()
+            .find(|c| c.path == o.path)
+            .unwrap();
+        if c.rulebase().is_some() || !sim.referrers_of(&o.id).is_empty() {
+            continue;
+        }
+        // Of the variants, every tenth is tried.
+        tried += 1;
+        if is_variant(o) && tried % 10 != 0 {
+            continue;
+        }
+        let c = client::all_collections()
+            .find(|c| c.path == o.path)
+            .unwrap();
+        let snap = Snapshot::pulled(
+            "snap",
+            copy_of(&held.manifest, &files_for(&held, Some(o), None)),
+        );
+        let plan = import::plan_in(&live, &snap, &ids, &tree, Some(&[c])).unwrap_or_else(|e| {
+            panic!(
+                "{name}: nothing names {} {}, and its delete is refused: {e}",
+                c.name,
+                o.name()
+            )
+        });
+        let deletes = plan
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Delete { at, .. } if at.name == o.name() && at.collection == c.name))
+            .count();
+        assert_eq!(
+            (deletes, plan.ops.len()),
+            (1, 1),
+            "{name}: {} {}: {:?}",
+            c.name,
+            o.name(),
+            plan.notes
+        );
+    }
+
+    // One check for each field of a rule of one place that names one
+    // object: the variant with several members repeats the fields of the
+    // variants with one.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pairs = 0;
+    for rule in objects.iter().filter(|o| is_variant(o)) {
+        let mut found = Vec::new();
+        leaves(
+            &Value::from(rule.value.clone()),
+            &mut Vec::new(),
+            &mut found,
+        );
+        let mut named = sim.named_by(&rule.id);
+        named.retain(|o| {
+            let mut fresh = false;
+            for path in &found {
+                let mut at = &Value::from(rule.value.clone());
+                let mut keys = Vec::new();
+                for seg in path {
+                    at = match seg {
+                        Seg::Key(k) => {
+                            keys.push(k.as_str());
+                            &at[k.as_str()]
+                        }
+                        Seg::Index(i) => &at[*i],
+                    };
+                }
+                if *at == o.name() {
+                    fresh |= seen.insert((
+                        rule.path,
+                        rule.post,
+                        rule.home.clone(),
+                        keys.join("."),
+                        o.name().to_string(),
+                    ));
+                }
+            }
+            fresh
+        });
+        if named.is_empty() {
+            continue;
+        }
+        let live = Snapshot::pulled(
+            "tenant:x",
+            copy_of(&read.manifest, &files_for(&read, None, Some(rule))),
+        );
+        for o in &named {
+            let c = client::all_collections()
+                .find(|c| c.path == o.path)
+                .unwrap();
+            let files = files_for(&held, Some(o), Some(rule));
+            let snap = Snapshot::pulled("snap", copy_of(&held.manifest, &files));
+            pairs += 1;
+            match import::plan_in(&live, &snap, &ids, &tree, Some(&[c])) {
+                Ok(plan) => panic!(
+                    "{name}: the rule {} names {} {} ({}), and its delete is planned: {:?} {:?}",
+                    rule.name(),
+                    c.name,
+                    o.name(),
+                    Value::from(rule.value.clone()),
+                    plan.ops.len(),
+                    plan.notes
+                ),
+                Err(e) => assert!(
+                    format!("{e:?}").contains(rule.name()),
+                    "{name}: the refusal for {} does not name the rule {}: {e:?}",
+                    o.name(),
+                    rule.name()
+                ),
+            }
+        }
+    }
+    assert!(pairs > 0, "{name}: no variant names an object");
+}
+
+// ---------------------------------------------------------------------
+// Rulebases
+// ---------------------------------------------------------------------
+
+const ADDRESS_KINDS: &[&str] = &["addr", "ag", "reg", "edl"];
+const HOMES: &[&str] = &["loc", "inh", "snp"];
+
+fn security_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
+    let base = json!({
+        "action": "allow",
+        "from": ["any"],
+        "to": ["any"],
+        "source": ["any"],
+        "destination": ["any"],
+        "source_user": ["any"],
+        "application": ["any"],
+        "service": ["any"],
+        "category": ["any"]
+    });
+    let factors: Vec<Factor> = vec![
+        (
+            "action",
+            ["deny", "drop", "reset-client", "reset-server", "reset-both"]
+                .map(Value::from)
+                .to_vec(),
+        ),
+        ("disabled", bools()),
+        ("negate_source", bools()),
+        ("negate_destination", bools()),
+        ("description", hostile()),
+        ("tag", members(&["tag"], homes, "no-such-tag")[2..].to_vec()),
+        ("from", members(&["zone"], homes, "trust")),
+        ("to", members(&["zone"], homes, "untrust")),
+        ("source", members(ADDRESS_KINDS, homes, "10.0.0.0/8")),
+        ("destination", members(ADDRESS_KINDS, homes, "example.com")),
+        ("source_user", members(&["dug"], homes, "known-user")),
+        (
+            "service",
+            members(&["svc", "sg"], homes, "application-default"),
+        ),
+        (
+            "application",
+            members(&["apg", "apf"], homes, "web-browsing"),
+        ),
+        ("category", members(&["urlc", "edl"], homes, "malware")),
+        ("source_hip", members(&["hip"], homes, "no-such-hip")),
+        ("destination_hip", members(&["hip"], homes, "no-such-hip")),
+        ("schedule", one_of("sch", homes)),
+        ("log_setting", one_of("lfp", homes)),
+        ("log_start", bools()),
+        ("log_end", bools()),
+        (
+            "profile_setting.group",
+            members(&["pg"], homes, "best-practice")[1..].to_vec(),
+        ),
+        (
+            "tenant_restrictions",
+            vec![strs(&["any"]), strs(&["b", "a"])],
+        ),
+    ];
+    variants(
+        prefix,
+        &base,
+        &factors,
+        combos,
+        &mut Rng(0x5ec0_0000_0000_0001),
+    )
+}
+
+fn texts(values: &[&str]) -> Vec<Value> {
+    values.iter().map(|v| Value::from(*v)).collect()
+}
+
+fn decryption_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
+    let base = json!({
+        "action": "decrypt",
+        "type": {"ssl_forward_proxy": {}},
+        "from": ["any"],
+        "to": ["any"],
+        "source": ["any"],
+        "destination": ["any"],
+        "source_user": ["any"],
+        "service": ["any"],
+        "category": ["any"]
+    });
+    let factors: Vec<Factor> = vec![
+        ("action", texts(&["no-decrypt"])),
+        (
+            "type",
+            vec![
+                json!({"ssl_inbound_inspection": {"certificates": ["a-certificate"]}}),
+                json!({"ssl_inbound_inspection": {"certificates": ["b-certificate", "a-certificate"]}}),
+            ],
+        ),
+        ("profile", one_of("dp", homes)),
+        ("disabled", bools()),
+        ("negate_source", bools()),
+        ("negate_destination", bools()),
+        ("log_fail", bools()),
+        ("log_success", bools()),
+        ("log_setting", one_of("lfp", homes)),
+        ("description", hostile()),
+        ("tag", members(&["tag"], homes, "no-such-tag")[2..].to_vec()),
+        ("from", members(&["zone"], homes, "trust")),
+        ("to", members(&["zone"], homes, "untrust")),
+        ("source", members(ADDRESS_KINDS, homes, "10.0.0.0/8")),
+        ("destination", members(ADDRESS_KINDS, homes, "example.com")),
+        ("source_user", members(&["dug"], homes, "known-user")),
+        ("service", members(&["svc", "sg"], homes, "service-https")),
+        (
+            "category",
+            members(&["urlc", "edl"], homes, "financial-services"),
+        ),
+        ("source_hip", members(&["hip"], homes, "no-such-hip")),
+        ("destination_hip", members(&["hip"], homes, "no-such-hip")),
+    ];
+    variants(
+        prefix,
+        &base,
+        &factors,
+        combos,
+        &mut Rng(0xdec0_0000_0000_0001),
+    )
+}
+
+fn authentication_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
+    let base = json!({
+        "from": ["any"],
+        "to": ["any"],
+        "source": ["any"],
+        "destination": ["any"],
+        "service": ["service-http"]
+    });
+    let factors: Vec<Factor> = vec![
+        (
+            "authentication_enforcement",
+            texts(&[
+                "default-web-form",
+                "default-no-captive-portal",
+                "default-browser-challenge",
+            ]),
+        ),
+        (
+            "timeout",
+            vec![Value::from(1u64), Value::from(60u64), Value::from(1440u64)],
+        ),
+        ("log_authentication_timeout", bools()),
+        ("log_setting", one_of("lfp", homes)),
+        ("group_tag", one_of("tag", homes)),
+        ("disabled", bools()),
+        ("negate_source", bools()),
+        ("negate_destination", bools()),
+        ("description", hostile()),
+        ("tag", members(&["tag"], homes, "no-such-tag")[2..].to_vec()),
+        ("from", members(&["zone"], homes, "trust")),
+        ("to", members(&["zone"], homes, "untrust")),
+        ("source", members(ADDRESS_KINDS, homes, "10.0.0.0/8")),
+        ("destination", members(ADDRESS_KINDS, homes, "example.com")),
+        ("source_user", members(&["dug"], homes, "known-user")),
+        ("service", members(&["svc", "sg"], homes, "service-https")),
+        (
+            "category",
+            members(&["urlc", "edl"], homes, "financial-services"),
+        ),
+        ("source_hip", members(&["hip"], homes, "no-such-hip")),
+        ("destination_hip", members(&["hip"], homes, "no-such-hip")),
+        ("hip_profiles", members(&["hip"], homes, "no-such-hip")),
+    ];
+    variants(
+        prefix,
+        &base,
+        &factors,
+        combos,
+        &mut Rng(0xa07e_0000_0000_0001),
+    )
+}
+
+fn app_override_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
+    let base = json!({
+        "application": "ssl",
+        "port": "8443",
+        "protocol": "tcp",
+        "from": ["any"],
+        "to": ["any"],
+        "source": ["any"],
+        "destination": ["any"]
+    });
+    let factors: Vec<Factor> = vec![
+        ("protocol", texts(&["udp"])),
+        ("port", texts(&["80,443", "1-65535", "0"])),
+        ("application", one_of("apg", homes)[1..].to_vec()),
+        ("group_tag", one_of("tag", homes)),
+        ("disabled", bools()),
+        ("negate_source", bools()),
+        ("negate_destination", bools()),
+        ("description", hostile()),
+        ("tag", members(&["tag"], homes, "no-such-tag")[2..].to_vec()),
+        ("from", members(&["zone"], homes, "trust")),
+        ("to", members(&["zone"], homes, "untrust")),
+        ("source", members(ADDRESS_KINDS, homes, "10.0.0.0/8")),
+        ("destination", members(ADDRESS_KINDS, homes, "example.com")),
+    ];
+    variants(
+        prefix,
+        &base,
+        &factors,
+        combos,
+        &mut Rng(0xa990_0000_0000_0001),
+    )
+}
+
+fn qos_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
+    let base = json!({"action": {"class": "1"}});
+    let codepoint = |kind: Value| json!({"codepoints": [{"name": "c", "type": kind}]});
+    let factors: Vec<Factor> = vec![
+        ("action.class", texts(&["2", "3", "4", "5", "6", "7", "8"])),
+        ("description", hostile()),
+        ("disabled", bools()),
+        ("schedule", one_of("sch", homes)),
+        (
+            "dscp_tos",
+            vec![
+                codepoint(json!({"ef": {}})),
+                codepoint(json!({"af": {"codepoint": "af11"}})),
+                codepoint(json!({"cs": {"codepoint": "cs0"}})),
+                codepoint(json!({"tos": {"codepoint": "cs0"}})),
+                codepoint(
+                    json!({"custom": {"codepoint": {"binary_value": "101010", "codepoint_name": "x"}}}),
+                ),
+            ],
+        ),
+    ];
+    variants(
+        prefix,
+        &base,
+        &factors,
+        combos,
+        &mut Rng(0x0905_0000_0000_0001),
+    )
+}
+
+fn nat_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
+    let h = homes[0];
+    let base = json!({
+        "nat_type": "ipv4",
+        "from": ["any"],
+        "to": [(format!("zone-{h}"))],
+        "source": ["any"],
+        "destination": ["any"],
+        "service": "any"
+    });
+    let addr = |kind: &str, home: &str| format!("{kind}-{home}");
+    let mut source_translation = vec![
+        json!({"dynamic_ip_and_port": {"interface_address": {"interface": (addr("if", h))}}}),
+        json!({"dynamic_ip_and_port": {"interface_address": {"interface": (addr("if", h)), "ip": "192.0.2.9"}}}),
+        json!({"dynamic_ip_and_port": {"interface_address": {"interface": "ethernet1/1", "floating_ip": "192.0.2.10"}}}),
+        json!({"dynamic_ip": {"translated_address": ["192.0.2.11", "192.0.2.10"]}}),
+        json!({"static_ip": {"translated_address": "192.0.2.12", "bi_directional": "yes"}}),
+        json!({"static_ip": {"translated_address": "192.0.2.12", "bi_directional": "no"}}),
+    ];
+    let mut destination_translation = vec![
+        json!({"translated_address": "192.0.2.20"}),
+        json!({"translated_address": "192.0.2.20", "translated_port": 8080}),
+        json!({"translated_address": "192.0.2.20", "dns_rewrite": {"direction": "reverse"}}),
+        json!({"translated_address": "192.0.2.20", "dns_rewrite": {"direction": "forward"}}),
+    ];
+    let mut dynamic = Vec::new();
+    for home in homes {
+        source_translation.extend([
+            json!({"dynamic_ip_and_port": {"translated_address": [(addr("ag", home)), (addr("addr", home))]}}),
+            json!({"dynamic_ip": {"translated_address": [(addr("addr", home))]}}),
+            json!({"dynamic_ip": {
+                "translated_address": [(addr("addr", home))],
+                "fallback": {"translated_address": [(addr("ag", home))]}
+            }}),
+            json!({"dynamic_ip": {
+                "translated_address": ["192.0.2.13"],
+                "fallback": {"interface_address": {"interface": (addr("if", home)), "ip": "192.0.2.14"}}
+            }}),
+            json!({"static_ip": {"translated_address": (addr("addr", home))}}),
+        ]);
+        destination_translation
+            .push(json!({"translated_address": (addr("addr", home)), "translated_port": 443}));
+        for distribution in [
+            "round-robin",
+            "source-ip-hash",
+            "ip-modulo",
+            "ip-hash",
+            "least-sessions",
+        ] {
+            dynamic.push(
+                json!({"translated_address": (addr("ag", home)), "distribution": distribution}),
+            );
+        }
+    }
+    let factors: Vec<Factor> = vec![
+        ("nat_type", texts(&["nat64", "nptv6"])),
+        (
+            "active_active_device_binding",
+            texts(&["primary", "both", "0", "1"]),
+        ),
+        ("to_interface", one_of("if", homes)),
+        (
+            "service",
+            [one_of("svc", homes), texts(&["service-http"])].concat()[1..].to_vec(),
+        ),
+        ("source_translation", source_translation),
+        ("destination_translation", destination_translation),
+        ("dynamic_destination_translation", dynamic),
+        ("disabled", bools()),
+        ("description", hostile()),
+        ("tag", members(&["tag"], homes, "no-such-tag")[2..].to_vec()),
+        ("from", members(&["zone"], homes, "trust")),
+        ("to", members(&["zone"], homes, "untrust")[1..].to_vec()),
+        ("source", members(ADDRESS_KINDS, homes, "10.0.0.0/8")),
+        ("destination", members(ADDRESS_KINDS, homes, "example.com")),
+    ];
+    variants(
+        prefix,
+        &base,
+        &factors,
+        combos,
+        &mut Rng(0x0a70_0000_0000_0001),
+    )
+}
+
+fn pbf_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
+    let h = homes[0];
+    let base = json!({
+        "from": {"zone": [(format!("zone-{h}"))]},
+        "source": ["any"],
+        "destination": ["any"],
+        "service": ["any"],
+        "application": ["any"],
+        "action": {"no_pbf": {}}
+    });
+    let mut from = Vec::new();
+    let mut action = vec![
+        json!({"discard": {}}),
+        json!({"forward": {"egress_interface": "ethernet1/2", "nexthop": {"ip_address": "192.0.2.1"}}}),
+        json!({"forward": {"egress_interface": "ethernet1/2", "nexthop": {"fqdn": "next.example"}}}),
+        json!({"forward": {
+            "egress_interface": "ethernet1/2",
+            "monitor": {"profile": "default", "disable_if_unreachable": true, "ip_address": "192.0.2.2"}
+        }}),
+    ];
+    for home in homes {
+        from.push(json!({"zone": [(format!("zone-{home}")), "trust"]}));
+        from.push(json!({"interface": [(format!("if-{home}"))]}));
+        action.push(json!({"forward": {"egress_interface": (format!("if-{home}"))}}));
+    }
+    let factors: Vec<Factor> = vec![
+        ("from", from),
+        ("action", action),
+        (
+            "enforce_symmetric_return",
+            vec![
+                json!({"enabled": false}),
+                json!({"enabled": true, "nexthop_address_list": [{"name": "192.0.2.3"}, {"name": "192.0.2.1"}]}),
+            ],
+        ),
+        ("schedule", one_of("sch", homes)),
+        ("disabled", bools()),
+        ("description", hostile()),
+        ("tag", members(&["tag"], homes, "no-such-tag")[2..].to_vec()),
+        ("source", members(ADDRESS_KINDS, homes, "10.0.0.0/8")),
+        ("destination", members(ADDRESS_KINDS, homes, "example.com")),
+        ("source_user", members(&["dug"], homes, "known-user")),
+        ("service", members(&["svc", "sg"], homes, "service-https")),
+        (
+            "application",
+            members(&["apg", "apf"], homes, "web-browsing"),
+        ),
+    ];
+    variants(
+        prefix,
+        &base,
+        &factors,
+        combos,
+        &mut Rng(0x0bf0_0000_0000_0001),
+    )
+}
+
+fn dos_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
+    let h = homes[0];
+    let base = json!({
+        "from": {"zone": [(format!("zone-{h}"))]},
+        "to": {"zone": [(format!("zone-{h}"))]},
+        "source": ["any"],
+        "destination": ["any"],
+        "service": ["any"],
+        "action": {"deny": {}},
+        "protection": {}
+    });
+    let mut places = Vec::new();
+    let mut protection = Vec::new();
+    for home in homes {
+        places.push(json!({"zone": ["untrust", (format!("zone-{home}"))]}));
+        places.push(json!({"interface": [(format!("if-{home}"))]}));
+        places.push(strs(&[&format!("zone-{home}")]));
+        let profile = format!("dosp-{home}");
+        protection.push(json!({"aggregate": {"profile": (profile.clone())}}));
+        for criteria in ["source-ip-only", "destination-ip-only", "src-dest-ip-both"] {
+            protection.push(json!({"classified": {
+                "profile": (profile.clone()),
+                "classification-criteria": {"address": criteria}
+            }}));
+        }
+        protection.push(json!({
+            "aggregate": {"profile": (profile.clone())},
+            "classified": {"profile": (profile.clone())}
+        }));
+    }
+    let factors: Vec<Factor> = vec![
+        ("action", vec![json!({"allow": {}}), json!({"protect": {}})]),
+        ("protection", protection),
+        ("from", places.clone()),
+        ("to", places),
+        ("schedule", one_of("sch", homes)),
+        ("log_setting", one_of("lfp", homes)),
+        ("disabled", bools()),
+        ("description", hostile()),
+        ("tag", members(&["tag"], homes, "no-such-tag")[2..].to_vec()),
+        ("source", members(ADDRESS_KINDS, homes, "10.0.0.0/8")),
+        ("destination", members(ADDRESS_KINDS, homes, "example.com")),
+        ("source_user", members(&["dug"], homes, "known-user")),
+        ("service", members(&["svc", "sg"], homes, "service-https")),
+    ];
+    variants(
+        prefix,
+        &base,
+        &factors,
+        combos,
+        &mut Rng(0x0d05_0000_0000_0001),
+    )
+}
+
+fn sdwan_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
+    let h = homes[0];
+    let base = json!({
+        "from": ["any"],
+        "to": ["any"],
+        "source": ["any"],
+        "source_user": ["any"],
+        "destination": ["any"],
+        "application": ["any"],
+        "service": ["any"],
+        "path_quality_profile": (format!("sdpq-{h}")),
+        "action": {"traffic_distribution_profile": (format!("sdtd-{h}"))}
+    });
+    let factors: Vec<Factor> = vec![
+        ("path_quality_profile", one_of("sdpq", homes)[1..].to_vec()),
+        ("saas_quality_profile", one_of("sdsq", homes)),
+        ("error_correction_profile", one_of("sdec", homes)),
+        (
+            "action.traffic_distribution_profile",
+            one_of("sdtd", homes)[1..].to_vec(),
+        ),
+        ("disabled", bools()),
+        ("negate_source", bools()),
+        ("negate_destination", bools()),
+        ("description", hostile()),
+        ("tag", members(&["tag"], homes, "no-such-tag")[2..].to_vec()),
+        ("from", members(&["zone"], homes, "trust")),
+        ("to", members(&["zone"], homes, "untrust")),
+        ("source", members(ADDRESS_KINDS, homes, "10.0.0.0/8")),
+        ("destination", members(ADDRESS_KINDS, homes, "example.com")),
+        ("source_user", members(&["dug"], homes, "known-user")),
+        ("service", members(&["svc", "sg"], homes, "service-https")),
+        (
+            "application",
+            members(&["apg", "apf"], homes, "web-browsing"),
+        ),
+    ];
+    variants(
+        prefix,
+        &base,
+        &factors,
+        combos,
+        &mut Rng(0x5d0a_0000_0000_0001),
+    )
+}
+
+fn packet_broker_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
+    let h = homes[0];
+    let base = json!({"action": {"packet_broker_profile": (format!("npbp-{h}"))}});
+    let factors: Vec<Factor> = vec![
+        (
+            "action.packet_broker_profile",
+            one_of("npbp", homes)[1..].to_vec(),
+        ),
+        ("traffic_type.non_tls", bools()),
+        ("traffic_type.tls_encrypted", bools()),
+        ("traffic_type.tls_decrypted", bools()),
+        ("group_tag", one_of("tag", homes)),
+        ("disabled", bools()),
+        ("negate_source", bools()),
+        ("negate_destination", bools()),
+        ("description", hostile()),
+        ("tag", members(&["tag"], homes, "no-such-tag")[2..].to_vec()),
+        ("from", members(&["zone"], homes, "trust")),
+        ("to", members(&["zone"], homes, "untrust")),
+        ("source", members(ADDRESS_KINDS, homes, "10.0.0.0/8")),
+        ("destination", members(ADDRESS_KINDS, homes, "example.com")),
+        ("source_user", members(&["dug"], homes, "known-user")),
+        ("service", members(&["svc", "sg"], homes, "service-https")),
+        (
+            "application",
+            members(&["apg", "apf"], homes, "web-browsing"),
+        ),
+        ("source_hip", members(&["hip"], homes, "no-such-hip")),
+        ("destination_hip", members(&["hip"], homes, "no-such-hip")),
+    ];
+    variants(
+        prefix,
+        &base,
+        &factors,
+        combos,
+        &mut Rng(0x0b0c_0000_0000_0001),
+    )
+}
+
+type Rules = fn(&str, &[&str], usize) -> Vec<Value>;
+
+/// A tenant that holds the variants of one rulebase: in both rulebases of
+/// `Mid`, and a few in `All`, in `Leaf`, and in the snippet. In a
+/// rulebase the API can move rules in, the marker of the snippet sits in
+/// the middle of the rules of `Mid`; in any other it sits above them,
+/// because a created rule lands below the marker and cannot be moved.
+fn rulebase_world(collection: &'static str, rules: Rules, combos: usize) -> Sim {
+    let sim = world();
+    let (_, c) = client::collection_named(collection).unwrap();
+    if !c.movable {
+        sim.attach("Mid", SNIPPET);
+    }
+    let post = format!("{collection}-post");
+    let all = rules("mid", HOMES, combos);
+    for (i, rule) in all.iter().enumerate() {
+        if c.movable && i == all.len() / 2 {
+            sim.attach("Mid", SNIPPET);
+        }
+        let to = if i % 7 == 6 {
+            post.as_str()
+        } else {
+            collection
+        };
+        sim.seed(to, Home::folder("Mid"), rule);
+    }
+    for rule in rules("up", &["inh"], 2).iter().step_by(9) {
+        sim.seed(collection, Home::folder("All"), rule);
+    }
+    for rule in rules("low", HOMES, 2).iter().step_by(9) {
+        sim.seed(collection, Home::folder("Leaf"), rule);
+    }
+    for rule in rules("snp", &["snp"], 2).iter().step_by(9) {
+        sim.seed(collection, Home::snippet(SNIPPET), rule);
+    }
+    sim
+}
+
+macro_rules! rulebase_tests {
+    ($module:ident, $collection:literal, $rules:ident) => {
+        mod $module {
+            use super::*;
+
+            #[test]
+            fn export_and_diff() {
+                check_reads(
+                    stringify!($module),
+                    &rulebase_world($collection, $rules, 12),
+                );
+            }
+
+            #[test]
+            fn import_and_delete() {
+                let sim = rulebase_world($collection, $rules, 12);
+                let movable = client::collection_named($collection).unwrap().1.movable;
+                let allow = Allow {
+                    notes: Vec::new(),
+                    scrambled: match movable {
+                        true => Vec::new(),
+                        false => vec!["the API has no working move request for this rulebase"],
+                    },
+                };
+                check_import(stringify!($module), &sim, &allow);
+            }
+
+            #[test]
+            fn delete_checks() {
+                check_deletes(stringify!($module), &rulebase_world($collection, $rules, 0));
+            }
+        }
+    };
+}
+
+rulebase_tests!(security, "security-rules", security_rules);
+rulebase_tests!(decryption, "decryption-rules", decryption_rules);
+rulebase_tests!(authentication, "authentication-rules", authentication_rules);
+rulebase_tests!(app_override, "app-override-rules", app_override_rules);
+rulebase_tests!(qos, "qos-policy-rules", qos_rules);
+rulebase_tests!(nat, "nat-rules", nat_rules);
+rulebase_tests!(pbf, "pbf-rules", pbf_rules);
+rulebase_tests!(dos_protection, "dos-protection-rules", dos_rules);
+rulebase_tests!(sdwan, "sdwan-rules", sdwan_rules);
+rulebase_tests!(
+    packet_broker,
+    "network_packet_broker_rules",
+    packet_broker_rules
+);
+
+/// Web security rules (the kind a post rulebase of Prisma Access holds),
+/// with an `action`, so each is a full rule and no stub.
+fn web_security_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
+    let base = json!({
+        "action": "allow",
+        "policy_type": "Internet",
+        "from": ["any"],
+        "to": ["any"],
+        "source": ["any"],
+        "source_user": ["any"]
+    });
+    let entries = |kinds: &[&str], literal: &str, key: &str, value: &str| -> Vec<Value> {
+        let mut found = vec![json!([{"name": literal}])];
+        let mut all = Vec::new();
+        for kind in kinds {
+            for home in homes {
+                let name = format!("{kind}-{home}");
+                let mut entry = Map::new();
+                entry.insert("name".to_string(), Value::from(name.as_str()));
+                entry.insert(key.to_string(), Value::from(value));
+                found.push(Value::Array(vec![Value::from(entry.clone())]));
+                all.push(Value::from(entry));
+            }
+        }
+        all.reverse();
+        all.push(json!({"name": literal}));
+        found.push(Value::Array(all));
+        found
+    };
+    let factors: Vec<Factor> = vec![
+        (
+            "block_url_category",
+            members(&["urlc", "edl"], homes, "malware"),
+        ),
+        (
+            "allow_url_category",
+            entries(&["urlc", "edl"], "news", "decryption", "enabled"),
+        ),
+        (
+            "block_web_application",
+            members(&["apg", "apf"], homes, "web-browsing"),
+        ),
+        (
+            "allow_web_application",
+            entries(&["apg", "apf"], "ssl", "type", "group"),
+        ),
+        ("disabled", bools()),
+        ("description", hostile()),
+    ];
+    variants(
+        prefix,
+        &base,
+        &factors,
+        combos,
+        &mut Rng(0x0eb0_0000_0000_0001),
+    )
+}
+
+rulebase_tests!(web_security, "security-rules", web_security_rules);
+
+// ---------------------------------------------------------------------
+// Rule order
+// ---------------------------------------------------------------------
+
+fn permutations(items: &[&'static str]) -> Vec<Vec<&'static str>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut found = Vec::new();
+    for (i, first) in items.iter().enumerate() {
+        let mut rest = items.to_vec();
+        rest.remove(i);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, first);
+            found.push(tail);
+        }
+    }
+    found
+}
+
+/// The marker of the snippet in a list of rule names.
+const MARKER: &str = SNIPPET;
+
+/// A tenant whose folder `Mid` holds the rules `order` in one rulebase,
+/// with the snippet attached at the place of `MARKER` when that is in the
+/// list. `All` and `Leaf` hold one rule each, so the listing of `Leaf` has
+/// three blocks.
+fn ordered_world(collection: &'static str, base: &Value, order: &[&str]) -> Sim {
+    let sim = Sim::new(&[("All", ""), ("Mid", "All"), ("Leaf", "Mid")]);
+    sim.add_snippet(SNIPPET);
+    sim.seed(collection, Home::folder("All"), &named(base, "up"));
+    for name in order {
+        match *name == MARKER {
+            true => sim.attach("Mid", SNIPPET),
+            false => sim.seed(collection, Home::folder("Mid"), &named(base, name)),
+        }
+    }
+    sim.seed(collection, Home::folder("Leaf"), &named(base, "low"));
+    sim
+}
+
+/// Imports the rule order `wanted` into a tenant that holds `present`,
+/// and checks what the tenant holds afterwards. A rulebase the API moves
+/// rules in must end in the wanted order with no note. In any other no
+/// move is planned, a created rule lands below the rules of its folder,
+/// and the plan has a note exactly when that is not the wanted order.
+fn reorder(
+    collection: &'static str,
+    base: &Value,
+    present: &[&'static str],
+    wanted: &[&'static str],
+) {
+    let (_, c) = client::collection_named(collection).unwrap();
+    let names = [
+        collection.to_string(),
+        c.other_rulebase().unwrap().name.to_string(),
+    ];
+    let reading = Wanted {
+        collections: client::select_collections(&names).unwrap(),
+        tenant_level: false,
+        snippets: None,
+    };
+    let source = ordered_world(collection, base, wanted);
+    let target = ordered_world(collection, base, present);
+    let case = format!("{collection}: {present:?} to {wanted:?}");
+    let read = |sim: &Sim, purpose: Purpose| {
+        export::pull(&mut sim.client(), TSG, &[], &reading, purpose)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+    };
+    let held = read(&source, Purpose::Export { previous: None });
+    let plan_for = |sim: &Sim| {
+        let snap = Snapshot::pulled("snap", copy_of(&held.manifest, &held.files));
+        let mut live = read(sim, Purpose::Import);
+        let ids = std::mem::take(&mut live.ids);
+        let tree = std::mem::take(&mut live.tree);
+        let live = Snapshot::pulled("tenant:x", live);
+        import::plan_in(&live, &snap, &ids, &tree, Some(&reading.collections))
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+    };
+    let plan = plan_for(&target);
+    let applied = import::execute(&plan, &mut target.client(), &mut Vec::new());
+    assert!(
+        applied.failure.is_none(),
+        "{case}: {:?}\n{}",
+        applied.failure,
+        import::render(&plan)
+    );
+    check_writes(&target);
+    let home = Home::folder("Mid");
+    let (after, goal) = (
+        target.order(collection, &home),
+        source.order(collection, &home),
+    );
+    let moves = plan
+        .ops
+        .iter()
+        .filter(|op| matches!(op, Op::Move { .. }))
+        .count();
+    if c.movable {
+        assert_eq!(after, goal, "{case}\n{}", import::render(&plan));
+        assert!(plan.notes.is_empty(), "{case}: {:?}", plan.notes);
+        assert!(moves <= wanted.len(), "{case}: {moves} moves");
+        let again = plan_for(&target);
+        assert!(
+            again.ops.is_empty() && again.notes.is_empty(),
+            "{case}: {}",
+            import::render(&again)
+        );
+    } else {
+        assert_eq!(moves, 0, "{case}");
+        assert_eq!(
+            !plan.notes.is_empty(),
+            after != goal,
+            "{case}: the tenant holds {after:?}; notes {:?}",
+            plan.notes
+        );
+    }
+}
+
+/// Every order of the rules `rules` against every order of them, and
+/// against every order of them without `b`, which the import then
+/// creates.
+fn reorder_all(collection: &'static str, base: &Value, rules: &[&'static str]) {
+    let fewer: Vec<&'static str> = rules.iter().copied().filter(|r| *r != "b").collect();
+    for wanted in permutations(rules) {
+        for present in permutations(rules) {
+            reorder(collection, base, &present, &wanted);
+        }
+        for present in permutations(&fewer) {
+            reorder(collection, base, &present, &wanted);
+        }
+    }
+}
+
+macro_rules! order_tests {
+    ($module:ident, $collection:literal, $rules:ident) => {
+        mod $module {
+            use super::*;
+
+            fn base() -> Value {
+                $rules("r", &["inh"], 0).remove(0)
+            }
+
+            #[test]
+            fn three_rules() {
+                reorder_all($collection, &base(), &["a", "b", "c"]);
+            }
+
+            #[test]
+            fn three_rules_in_the_post_rulebase() {
+                reorder_all(concat!($collection, "-post"), &base(), &["a", "b", "c"]);
+            }
+        }
+    };
+}
+
+order_tests!(security_order, "security-rules", security_rules);
+order_tests!(decryption_order, "decryption-rules", decryption_rules);
+order_tests!(
+    authentication_order,
+    "authentication-rules",
+    authentication_rules
+);
+order_tests!(app_override_order, "app-override-rules", app_override_rules);
+order_tests!(qos_order, "qos-policy-rules", qos_rules);
+order_tests!(nat_order, "nat-rules", nat_rules);
+order_tests!(pbf_order, "pbf-rules", pbf_rules);
+order_tests!(dos_protection_order, "dos-protection-rules", dos_rules);
+order_tests!(sdwan_order, "sdwan-rules", sdwan_rules);
+order_tests!(
+    packet_broker_order,
+    "network_packet_broker_rules",
+    packet_broker_rules
+);
+
+/// The marker of a snippet between the rules, for two rulebases the API
+/// moves rules in and two it does not: the planner asks only whether a
+/// rulebase has a move request, so the others add nothing.
+#[test]
+fn three_rules_and_a_marker_in_every_order() {
+    let cases: [(&'static str, Rules); 4] = [
+        ("security-rules", security_rules),
+        ("decryption-rules", decryption_rules),
+        ("nat-rules", nat_rules),
+        ("dos-protection-rules", dos_rules),
+    ];
+    std::thread::scope(|scope| {
+        for (collection, rules) in cases {
+            scope.spawn(move || {
+                let base = rules("r", &["inh"], 0).remove(0);
+                reorder_all(collection, &base, &["a", "b", "c", MARKER]);
+            });
+        }
+    });
+}
+
+#[test]
+fn four_rules_in_every_order() {
+    let base = authentication_rules("r", &["inh"], 0).remove(0);
+    reorder_all("authentication-rules", &base, &["a", "b", "c", "d"]);
+}
+
+// ---------------------------------------------------------------------
+// Objects
+// ---------------------------------------------------------------------
+
+/// As `variants`, with further base values: each is a variant of its
+/// own, and the factors apply to the first.
+fn kinds(prefix: &str, bases: Vec<Value>, factors: &[Factor], rng: &mut Rng) -> Vec<Value> {
+    let mut found = variants(prefix, &bases[0], factors, 4, rng);
+    for base in &bases[1..] {
+        found.push(named(base, &format!("{prefix}-{:03}", found.len())));
+    }
+    found
+}
+
+fn numbers() -> Vec<Value> {
+    [
+        "0",
+        "1",
+        "-1",
+        "65535",
+        "4294967296",
+        "18446744073709551616",
+        "1.5",
+        "-0.0",
+        "1e5",
+        "1E+2",
+        "1.5e+5",
+        "2.50",
+    ]
+    .iter()
+    .map(|n| crate::json::parse(n).unwrap())
+    .collect()
+}
+
+/// Variants of every kind of object a rule can name, for the folder
+/// `Mid`. Each names only pool objects.
+fn object_variants() -> Vec<(&'static str, Value)> {
+    let homes = HOMES;
+    let rng = &mut Rng(0x0b1e_0000_0000_0001);
+    let tags = members(&["mtag"], homes, "no-such-tag")[2..].to_vec();
+    // Every kind gets four of the hostile strings, each kind others.
+    let mut turn = 0;
+    let mut some_hostile = || -> Vec<Value> {
+        turn += 4;
+        (0..4)
+            .map(|i| Value::from(HOSTILE[(turn + i) % HOSTILE.len()]))
+            .collect()
+    };
+    let mut found: Vec<(&'static str, Value)> = Vec::new();
+    let mut add = |collection: &'static str, values: Vec<Value>| {
+        found.extend(values.into_iter().map(|v| (collection, v)));
+    };
+    add(
+        "tags",
+        kinds(
+            "tagv",
+            vec![json!({})],
+            &[
+                (
+                    "color",
+                    texts(&[
+                        "Red",
+                        "Light Green",
+                        "Blue Gray",
+                        "Olive",
+                        "Azure Blue",
+                        "color1",
+                    ]),
+                ),
+                ("comments", hostile()),
+            ],
+            rng,
+        ),
+    );
+    add(
+        "addresses",
+        kinds(
+            "addrv",
+            vec![
+                json!({"ip_netmask": "192.0.2.0/24"}),
+                json!({"ip_netmask": "2001:db8::/32"}),
+                json!({"ip_netmask": "192.0.2.7"}),
+                json!({"ip_range": "192.0.2.1-192.0.2.9"}),
+                json!({"ip_wildcard": "10.0.0.0/0.0.255.0"}),
+                json!({"fqdn": "host.example.com"}),
+                json!({"fqdn": "$a-variable"}),
+            ],
+            &[("description", some_hostile()), ("tag", tags.clone())],
+            rng,
+        ),
+    );
+    add(
+        "address-groups",
+        kinds(
+            "agv",
+            vec![
+                json!({"static": ["maddr-loc"]}),
+                json!({"static": ["maddr-snp", "maddr-inh", "ag-loc", "maddr-loc"]}),
+                json!({"dynamic": {"filter": "'mtag-loc' and 'mtag-inh' or not 'x'"}}),
+            ],
+            &[("description", some_hostile()), ("tag", tags.clone())],
+            rng,
+        ),
+    );
+    add(
+        "services",
+        kinds(
+            "svcv",
+            vec![
+                json!({"protocol": {"tcp": {"port": "80"}}}),
+                json!({"protocol": {"udp": {"port": "53"}}}),
+                json!({"protocol": {"udp": {"port": "53,123", "source_port": "1024-65535", "override": {"timeout": 30}}}}),
+            ],
+            &[
+                (
+                    "protocol.tcp.port",
+                    texts(&["80,443", "1-1024", "0-65535", "8080,8443,9000-9010"]),
+                ),
+                ("protocol.tcp.source_port", texts(&["1024-65535", "500"])),
+                ("protocol.tcp.override.timeout", numbers()),
+                (
+                    "protocol.tcp.override.halfclose_timeout",
+                    numbers()[..4].to_vec(),
+                ),
+                (
+                    "protocol.tcp.override.timewait_timeout",
+                    numbers()[..4].to_vec(),
+                ),
+                ("description", some_hostile()),
+                ("tag", tags.clone()),
+            ],
+            rng,
+        ),
+    );
+    add(
+        "service-groups",
+        kinds(
+            "sgv",
+            vec![
+                json!({"members": ["msvc-loc"]}),
+                json!({"members": ["msvc-snp", "sg-inh", "msvc-loc", "service-http"]}),
+            ],
+            &[("tag", tags.clone())],
+            rng,
+        ),
+    );
+    add(
+        "schedules",
+        kinds(
+            "schv",
+            vec![
+                json!({"schedule_type": {"recurring": {"daily": ["08:00-17:00"]}}}),
+                json!({"schedule_type": {"recurring": {"daily": ["18:00-23:59", "00:00-06:00"]}}}),
+                json!({"schedule_type": {"recurring": {"weekly": {
+                    "monday": ["08:00-12:00", "13:00-17:00"],
+                    "sunday": ["00:00-23:59"],
+                    "friday": []
+                }}}}),
+                json!({"schedule_type": {"non_recurring": ["2026/12/24@00:00-2026/12/26@23:59"]}}),
+                json!({"schedule_type": {"non_recurring": ["2027/01/01@00:00-2027/01/01@12:00", "2026/01/01@00:00-2026/01/01@12:00"]}}),
+            ],
+            &[],
+            rng,
+        ),
+    );
+    add(
+        "application-filters",
+        kinds(
+            "apfv",
+            vec![json!({"risk": [3]})],
+            &[
+                ("risk", vec![json!([1]), json!([5, 1, 3])]),
+                (
+                    "category",
+                    vec![strs(&["networking"]), strs(&["saas", "collaboration"])],
+                ),
+                ("subcategory", vec![strs(&["email"])]),
+                ("technology", vec![strs(&["peer-to-peer", "browser-based"])]),
+                ("saas_certifications", vec![strs(&["soc1"])]),
+                ("saas_risk", vec![strs(&["ip-based-restrictions"])]),
+                ("exclude", vec![strs(&["ssl", "dns"])]),
+                (
+                    "tagging",
+                    vec![json!({"no_tag": true}), json!({"tag": ["Web App"]})],
+                ),
+                ("evasive", bools()),
+                ("excessive_bandwidth_use", bools()),
+                ("used_by_malware", bools()),
+                ("transfers_files", bools()),
+                ("has_known_vulnerabilities", bools()),
+                ("tunnels_other_apps", bools()),
+                ("prone_to_misuse", bools()),
+                ("pervasive", bools()),
+                ("is_saas", bools()),
+                ("new_appid", bools()),
+            ],
+            rng,
+        ),
+    );
+    add(
+        "application-groups",
+        kinds(
+            "apgv",
+            vec![
+                json!({"members": ["ssl"]}),
+                json!({"members": ["web-browsing", "mapf-loc", "apg-inh", "mapf-snp", "dns"]}),
+            ],
+            &[],
+            rng,
+        ),
+    );
+    add(
+        "url-categories",
+        kinds(
+            "urlcv",
+            vec![
+                json!({"type": "URL List", "list": ["example.com/"]}),
+                json!({"type": "URL List", "list": ["*.example.org/", "example.com/path?x=1#frag", "^.example.net"]}),
+                json!({"type": "URL List", "list": []}),
+                json!({"type": "Category Match", "list": ["news", "high-risk"]}),
+                json!({"list": ["no-type.example/"]}),
+            ],
+            &[("description", some_hostile())],
+            rng,
+        ),
+    );
+    let recurring = vec![
+        json!({"five_minute": {}}),
+        json!({"hourly": {}}),
+        json!({"daily": {"at": "03"}}),
+        json!({"weekly": {"day_of_week": "sunday", "at": "00"}}),
+        json!({"monthly": {"day_of_month": 31, "at": "23"}}),
+    ];
+    let mut lists = kinds(
+        "edlv",
+        vec![
+            json!({"type": {"ip": {"url": "https://lists.example/ip.txt", "recurring": {"hourly": {}}}}}),
+            json!({"type": {"predefined_ip": {"url": "panw-bulletproof-ip-list"}}}),
+            json!({"type": {"predefined_url": {"url": "panw-auth-portal-exclude-list", "exception_list": ["b", "a"]}}}),
+            json!({"type": {"domain": {
+                "url": "https://lists.example/d.txt",
+                "recurring": {"daily": {"at": "01"}},
+                "expand_domain": true
+            }}}),
+            json!({"type": {"url": {"url": "http://lists.example/u.txt", "recurring": {"five_minute": {}}}}}),
+            json!({"type": {"imsi": {"url": "https://lists.example/imsi", "recurring": {"hourly": {}}}}}),
+            json!({"type": {"imei": {"url": "https://lists.example/imei", "recurring": {"hourly": {}}}}}),
+        ],
+        &[
+            ("type.ip.recurring", recurring),
+            (
+                "type.ip.certificate_profile",
+                one_of("cp", homes)[1..].to_vec(),
+            ),
+            ("type.ip.description", some_hostile()),
+            (
+                "type.ip.exception_list",
+                vec![strs(&["192.0.2.9", "192.0.2.1"])],
+            ),
+        ],
+        rng,
+    );
+    lists.push(json!({
+        "name": "edlv-secret",
+        "type": {"ip": {
+            "url": "https://lists.example/private.txt",
+            "recurring": {"hourly": {}},
+            "certificate_profile": "cp-loc",
+            "auth": {"username": "reader", "password": "example-secret-value"}
+        }}
+    }));
+    add("external-dynamic-lists", lists);
+    add(
+        "hip-objects",
+        kinds(
+            "hipov",
+            vec![
+                json!({"host_info": {"criteria": {"os": {"contains": {"Microsoft": "All"}}}}}),
+                json!({"host_info": {"criteria": {"domain": {"is": "example.com"}, "managed": true}}}),
+                json!({"disk_encryption": {"criteria": {"is_installed": true, "encrypted_locations": [
+                    {"name": "C:", "encryption_state": {"is": "encrypted"}}
+                ]}, "vendor": [{"name": "Microsoft Corporation", "product": ["BitLocker Drive Encryption"]}]}}),
+                json!({"patch_management": {"criteria": {"missing_patches": {"check": "has-any", "severity": 3}}}}),
+                json!({"custom_checks": {"criteria": {"registry_key": [
+                    {"name": "HKLM\\Software\\Example", "negate": false, "registry_value": [{"name": "v", "value_data": "1"}]}
+                ]}}}),
+                Value::from(Map::from([(
+                    "x".repeat(1025),
+                    Value::from("a key of 1,025 characters"),
+                )])),
+            ],
+            &[("description", some_hostile())],
+            rng,
+        ),
+    );
+    add(
+        "hip-profiles",
+        kinds(
+            "hipv",
+            vec![
+                json!({"match": "'hipo-loc'"}),
+                json!({"match": "\"hipo-loc\" and not ('hipo-inh' or 'hipo-snp')"}),
+            ],
+            &[("description", some_hostile())],
+            rng,
+        ),
+    );
+    add(
+        "regions",
+        kinds(
+            "regv",
+            vec![
+                json!({"address": ["198.51.100.0/24"]}),
+                json!({"address": ["203.0.113.9", "198.51.100.1-198.51.100.9"], "geo_location": {"latitude": (crate::json::parse("37.5").unwrap()), "longitude": (crate::json::parse("-122.25").unwrap())}}),
+                json!({"geo_location": {"latitude": 0, "longitude": 0}}),
+            ],
+            &[
+                ("geo_location.latitude", numbers()),
+                ("geo_location.longitude", numbers()),
+            ],
+            rng,
+        ),
+    );
+    add(
+        "dynamic-user-groups",
+        kinds(
+            "dugv",
+            vec![
+                json!({"filter": "'mtag-loc'"}),
+                json!({"filter": "'mtag-inh' and 'mtag-snp'"}),
+            ],
+            &[("description", some_hostile()), ("tag", tags.clone())],
+            rng,
+        ),
+    );
+    let log_types = [
+        "traffic",
+        "threat",
+        "wildfire",
+        "url",
+        "data",
+        "tunnel",
+        "auth",
+        "decryption",
+        "dns-security",
+        "gtp",
+        "sctp",
+    ];
+    let mut matches: Vec<Value> = log_types
+        .iter()
+        .map(|t| json!([{"name": (format!("m-{t}")), "log_type": (*t), "filter": "All Logs"}]))
+        .collect();
+    for home in homes {
+        matches.push(json!([{
+            "name": "to servers",
+            "log_type": "traffic",
+            "filter": "(addr.src in 10.0.0.0/8) and (action eq deny)",
+            "action_desc": "a description",
+            "send_syslog": [(format!("syslog-{home}"))],
+            "send_http": [(format!("http-{home}"))],
+            "send_snmptrap": ["no-such-profile"],
+            "send_email": ["no-such-profile"]
+        }]));
+    }
+    matches.push(json!([
+        {"name": "b", "log_type": "url", "filter": "All Logs", "send_syslog": ["syslog-snp", "syslog-loc"]},
+        {"name": "a", "log_type": "threat", "filter": "All Logs", "send_http": ["http-inh", "http-loc"]}
+    ]));
+    add(
+        "log-forwarding-profiles",
+        kinds(
+            "lfpv",
+            vec![
+                json!({"match_list": [{"name": "all", "log_type": "traffic", "filter": "All Logs"}]}),
+            ],
+            &[("match_list", matches), ("description", some_hostile())],
+            rng,
+        ),
+    );
+    add(
+        "zones",
+        kinds(
+            "zonev",
+            vec![
+                json!({"network": {"layer3": []}}),
+                json!({"network": {"layer3": ["ethernet1/2", "ethernet1/1"]}}),
+                json!({"network": {"layer2": ["ethernet1/3"]}}),
+                json!({"network": {"virtual_wire": ["ethernet1/4"]}}),
+                json!({"network": {"tap": ["ethernet1/5"]}}),
+                json!({"network": {"tunnel": {}}}),
+                json!({"network": {"external": ["vsys2"]}}),
+            ],
+            &[
+                ("network.zone_protection_profile", one_of("zpp", homes)),
+                ("network.log_setting", one_of("lfp", homes)),
+                ("network.enable_packet_buffer_protection", bools()),
+                ("enable_user_identification", bools()),
+                ("enable_device_identification", bools()),
+                (
+                    "user_acl",
+                    vec![json!({"include_list": ["b", "a"], "exclude_list": ["c"]})],
+                ),
+                (
+                    "device_acl",
+                    vec![json!({"include_list": ["any"], "exclude_list": []})],
+                ),
+            ],
+            rng,
+        ),
+    );
+    let profile = |kind: &str| -> Vec<Value> {
+        let mut found = vec![Value::Null];
+        for home in homes {
+            found.push(strs(&[&format!("{kind}-{home}")]));
+        }
+        found
+    };
+    add(
+        "profile-groups",
+        kinds(
+            "pgv",
+            vec![json!({})],
+            &[
+                ("spyware", profile("as")),
+                ("vulnerability", profile("vp")),
+                ("virus_and_wildfire_analysis", profile("wf")),
+                ("dns_security", profile("dns")),
+                ("file_blocking", profile("fb")),
+                ("url_filtering", profile("ua")),
+                ("saas_security", vec![strs(&["a-saas-profile"])]),
+                ("ai_security", vec![strs(&["an-ai-profile"])]),
+            ],
+            rng,
+        ),
+    );
+    let categories = members(&["murlc"], homes, "news");
+    add(
+        "url-access-profiles",
+        kinds(
+            "uav",
+            vec![json!({})],
+            &[
+                ("alert", categories.clone()),
+                ("allow", categories.clone()),
+                ("block", categories.clone()),
+                ("continue", categories.clone()),
+                ("redirect", categories.clone()),
+                ("credential_enforcement.alert", categories.clone()),
+                ("credential_enforcement.allow", categories.clone()),
+                ("credential_enforcement.block", categories.clone()),
+                ("credential_enforcement.continue", categories.clone()),
+                (
+                    "credential_enforcement.log_severity",
+                    texts(&["medium", "high"]),
+                ),
+                (
+                    "credential_enforcement.mode",
+                    vec![
+                        json!({"disabled": {}}),
+                        json!({"ip_user": {}}),
+                        json!({"group_mapping": "a-group"}),
+                    ],
+                ),
+                ("cloud_inline_cat", bools()),
+                ("local_inline_cat", bools()),
+                ("log_container_page_only", bools()),
+                ("log_http_hdr_referer", bools()),
+                ("safe_search_enforcement", bools()),
+                ("mlav_category_exception", vec![strs(&["b", "a"])]),
+                ("description", some_hostile()),
+            ],
+            rng,
+        ),
+    );
+    for (collection, prefix) in [
+        ("anti-spyware-profiles", "asv"),
+        ("vulnerability-protection-profiles", "vpv"),
+        ("wildfire-anti-virus-profiles", "wfv"),
+        ("dns-security-profiles", "dnsv"),
+        ("file-blocking-profiles", "fbv"),
+        ("dos-protection-profiles", "dospv"),
+    ] {
+        let rules = vec![
+            json!([{"name": "r1", "severity": ["critical", "high"], "action": {"alert": {}}, "packet_capture": "disable"}]),
+            json!([
+                {"name": "z", "severity": ["any"], "action": {"reset_both": {}}},
+                {"name": "a", "severity": ["low"], "action": {"block_ip": {"track_by": "source", "duration": 300}}}
+            ]),
+        ];
+        add(
+            collection,
+            kinds(
+                prefix,
+                vec![json!({})],
+                &[("description", some_hostile()), ("rules", rules)],
+                rng,
+            ),
+        );
+    }
+    found
+}
+
+fn objects_world() -> Sim {
+    let sim = world();
+    sim.attach("Mid", SNIPPET);
+    for (collection, value) in object_variants() {
+        sim.seed(collection, Home::folder("Mid"), &value);
+    }
+    sim
+}
+
+mod objects {
+    use super::*;
+
+    #[test]
+    fn export_and_diff() {
+        check_reads("objects", &objects_world());
+    }
+
+    #[test]
+    fn import_and_delete() {
+        let allow = Allow {
+            notes: vec!["edlv-secret: it holds a secret"],
+            scrambled: vec!["edlv-secret: it holds a secret"],
+        };
+        check_import("objects", &objects_world(), &allow);
+    }
+
+    #[test]
+    fn delete_checks() {
+        let variant = |_: &Collection, name: &str| {
+            name.split('-')
+                .next()
+                .is_some_and(|kind| kind.ends_with('v'))
+        };
+        check_deletes_of("objects", &objects_world(), &variant);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Places
+// ---------------------------------------------------------------------
+
+/// What the note about a rule that changes its rulebase says. The rule is
+/// planned, so such a note leaves nothing out.
+const CHANGES_RULEBASE: &str = "is deleted before it is created here";
+
+/// Imports the export of `source` into `target` and gives the run.
+fn carry(name: &str, source: &Sim, target: &Sim) -> Imported {
+    let dir = Scratch::new(&format!("permute-{name}"));
+    export_to(source, &dir);
+    let run = import_into(target, &dir, true);
+    if run.result.is_err() {
+        failed(name, "the import failed", &run);
+    }
+    check_writes(target);
+    if run.notes().iter().all(|n| n.contains(CHANGES_RULEBASE)) {
+        let text = diff_of(&dir, target);
+        assert!(
+            text.ends_with("\nno differences\n"),
+            "{name}: after the import: {}",
+            brief(&text)
+        );
+    }
+    run
+}
+
+mod places {
+    use super::*;
+
+    /// A tenant that has only the root folder gets the snippet, the
+    /// folders, and everything in them. Where the marker of the snippet
+    /// sits between the rules of a new folder, the first run leaves the
+    /// order with a note, because it moves no rule in a folder it
+    /// creates, and a second run puts the rules in place.
+    #[test]
+    fn a_bare_tenant_gets_the_folders_the_snippet_and_the_config() {
+        let order = "the order of the rules differs in a way the planned moves do not change";
+        for (collection, rules, noted) in [
+            (
+                "security-rules",
+                security_rules as Rules,
+                vec!["? Mid/security-rules", "? Leaf/security-rules"],
+            ),
+            ("nat-rules", nat_rules as Rules, Vec::new()),
+        ] {
+            let sim = rulebase_world(collection, rules, 0);
+            let target = sim.bare();
+            let run = carry(&format!("bare-{collection}"), &sim, &target);
+            let places: Vec<&str> = run
+                .notes()
+                .iter()
+                .map(|n| n.split(':').next().unwrap())
+                .collect();
+            assert_eq!(places, noted, "{collection}: {:#?}", run.notes());
+            assert!(
+                run.notes().iter().all(|n| n.contains(order)),
+                "{:#?}",
+                run.notes()
+            );
+            let again = carry(&format!("bare-{collection}-again"), &sim, &target);
+            assert!(
+                again.notes().is_empty(),
+                "{collection}: {:#?}",
+                again.notes()
+            );
+            assert_eq!(
+                again.summary().contains("0 to create, 0 to update"),
+                !noted.is_empty(),
+                "{}",
+                again.summary()
+            );
+        }
+    }
+
+    fn tiny() -> Sim {
+        let sim = Sim::new(&[
+            ("All", ""),
+            ("Mid", "All"),
+            ("Leaf", "Mid"),
+            ("Side", "All"),
+        ]);
+        sim.add_snippet(SNIPPET);
+        sim
+    }
+
+    fn rule(name: &str, source: &[&str]) -> Value {
+        let base = security_rules("r", &["inh"], 0).remove(0);
+        named(&with(&base, "source", strs(source)), name)
+    }
+
+    fn addr(name: &str) -> Value {
+        json!({"name": name, "fqdn": "host.example"})
+    }
+
+    fn put(sim: &Sim, collection: &str, home: Home, value: Value) {
+        sim.know([value["name"].as_str().unwrap().to_string()]);
+        sim.seed(collection, home, &value);
+    }
+
+    /// The lines of a plan that name an operation, without the header.
+    fn ops(run: &Imported) -> Vec<String> {
+        run.out
+            .lines()
+            .filter(|l| {
+                ["create ", "update ", "move ", "delete "]
+                    .iter()
+                    .any(|s| l.starts_with(s))
+            })
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
+    fn mid() -> Home {
+        Home::folder("Mid")
+    }
+
+    /// An object that moves between a folder, the folder above it, and a
+    /// snippet attached to it is created in the new place before the old
+    /// one is deleted, and the rule that names it stays as it is.
+    #[test]
+    fn an_object_that_changes_its_place_is_created_there_and_deleted_here() {
+        let build = |home: Home| {
+            let sim = tiny();
+            sim.attach("Mid", SNIPPET);
+            put(&sim, "addresses", home, addr("x"));
+            sim.seed("security-rules", mid(), &rule("r", &["x"]));
+            sim
+        };
+        let homes = [
+            (Home::folder("All"), "All/addresses/x"),
+            (mid(), "Mid/addresses/x"),
+            (Home::snippet(SNIPPET), "snippet snip/addresses/x"),
+        ];
+        for (to, created) in &homes {
+            for (from, deleted) in homes.iter().filter(|(from, _)| from != to) {
+                let run = carry("place-change", &build(to.clone()), &build(from.clone()));
+                assert_eq!(
+                    ops(&run),
+                    [format!("create {created}"), format!("delete {deleted}")]
+                );
+                assert!(run.notes().is_empty(), "{:?}", run.notes());
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_that_changes_its_folder_is_created_there_and_deleted_here() {
+        let build = |folder: &str| {
+            let sim = tiny();
+            put(&sim, "addresses", mid(), addr("x"));
+            sim.seed("security-rules", Home::folder(folder), &rule("r", &["x"]));
+            sim
+        };
+        let run = carry("rule-down", &build("Leaf"), &build("Mid"));
+        assert_eq!(
+            ops(&run),
+            [
+                "create Leaf/security-rules/r",
+                "move Leaf/security-rules/r: to the top of the folder's rules",
+                "delete Mid/security-rules/r"
+            ]
+        );
+        let run = carry("rule-up", &build("Mid"), &build("Leaf"));
+        assert_eq!(ops(&run)[2], "delete Leaf/security-rules/r");
+    }
+
+    /// An address that becomes an address group of the same name. The
+    /// model refuses the create while the address exists, as the lab
+    /// tenant did, so the plan leaves both objects and says so.
+    #[test]
+    fn an_object_that_changes_between_address_and_group_is_left_with_a_note() {
+        let before = tiny();
+        put(&before, "addresses", mid(), addr("x"));
+        before.seed("security-rules", mid(), &rule("r", &["x"]));
+        let after = tiny();
+        put(&after, "addresses", mid(), addr("y"));
+        put(
+            &after,
+            "address-groups",
+            mid(),
+            json!({"name": "x", "static": ["y"]}),
+        );
+        after.seed("security-rules", mid(), &rule("r", &["x"]));
+        let run = carry("kind", &after, &before);
+        assert_eq!(ops(&run), ["create Mid/addresses/y"]);
+        assert_eq!(run.notes().len(), 1, "{:#?}", run.notes());
+        assert!(run.notes()[0].starts_with(
+            "? Mid/address-groups/x: the tenant holds an object of this name in addresses"
+        ));
+    }
+
+    /// A rule that changes its rulebase, in every rulebase and both ways.
+    /// The model refuses a create under the name of a rule of the other
+    /// rulebase, as the lab tenant did.
+    #[test]
+    fn a_rule_that_changes_its_rulebase_is_deleted_and_created_again() {
+        let all: [(&'static str, Rules); 10] = [
+            ("security-rules", security_rules),
+            ("decryption-rules", decryption_rules),
+            ("authentication-rules", authentication_rules),
+            ("app-override-rules", app_override_rules),
+            ("qos-policy-rules", qos_rules),
+            ("nat-rules", nat_rules),
+            ("pbf-rules", pbf_rules),
+            ("dos-protection-rules", dos_rules),
+            ("sdwan-rules", sdwan_rules),
+            ("network_packet_broker_rules", packet_broker_rules),
+        ];
+        for (pre, rules) in all {
+            let post = client::collection_named(pre)
+                .unwrap()
+                .1
+                .other_rulebase()
+                .unwrap()
+                .name;
+            let base = rules("r", &["inh"], 0).remove(0);
+            let build = |moved_to: &str| {
+                let sim = tiny();
+                sim.seed(pre, mid(), &named(&base, "stays-pre"));
+                sim.seed(post, mid(), &named(&base, "stays-post"));
+                sim.seed(moved_to, mid(), &named(&base, "moved"));
+                sim
+            };
+            for (from, to) in [(pre, post), (post, pre)] {
+                let target = build(from);
+                let run = carry(&format!("rulebase-{to}"), &build(to), &target);
+                assert_eq!(
+                    ops(&run)[0],
+                    format!("delete Mid/{from}/moved"),
+                    "{:#?}",
+                    ops(&run)
+                );
+                assert_eq!(ops(&run)[1], format!("create Mid/{to}/moved"));
+                assert_eq!(run.notes().len(), 1, "{to}: {:#?}", run.notes());
+                assert!(run.notes()[0].contains(CHANGES_RULEBASE));
+                assert_eq!(
+                    target.order(to, &mid()).last().map(String::as_str),
+                    Some("moved")
+                );
+            }
+        }
+    }
+
+    /// A name that a folder and the folder above it both define: the lower
+    /// object can go, because the name still resolves, and the upper one
+    /// cannot while a folder next to the lower one names it.
+    #[test]
+    fn a_name_defined_twice_resolves_to_the_nearest_object() {
+        let both = tiny();
+        put(&both, "addresses", Home::folder("All"), addr("x"));
+        put(
+            &both,
+            "addresses",
+            mid(),
+            json!({"name": "x", "fqdn": "other.example"}),
+        );
+        both.seed("security-rules", mid(), &rule("r", &["x"]));
+        both.seed("security-rules", Home::folder("Side"), &rule("s", &["x"]));
+        let upper = both.fork();
+        upper.edit(|o| o.retain(|o| !(o.name() == "x" && o.home == mid())));
+        let run = carry("shadow-lower-gone", &upper, &both.fork());
+        assert_eq!(ops(&run), ["delete Mid/addresses/x"]);
+
+        let lower = both.fork();
+        lower.edit(|o| o.retain(|o| !(o.name() == "x" && o.home == Home::folder("All"))));
+        let dir = Scratch::new("permute-shadow-upper-gone");
+        export_to(&lower, &dir);
+        let target = both.fork();
+        let run = import_into(&target, &dir, true);
+        let error = format!("{:?}", run.result.unwrap_err());
+        assert!(
+            error.contains(
+                "cannot delete All/addresses/x: still referenced by Side/security-rules/s (source)"
+            ),
+            "{error}"
+        );
+        assert!(target.written().is_empty());
+    }
+
+    /// Two folders that do not see each other hold the same names.
+    #[test]
+    fn folders_next_to_each_other_can_hold_the_same_names() {
+        let sim = tiny();
+        for folder in ["Mid", "Side"] {
+            put(&sim, "tags", Home::folder(folder), json!({"name": "t"}));
+            put(
+                &sim,
+                "addresses",
+                Home::folder(folder),
+                json!({"name": "x", "fqdn": "a.example", "tag": ["t"]}),
+            );
+            put(
+                &sim,
+                "address-groups",
+                Home::folder(folder),
+                json!({"name": "g", "static": ["x"]}),
+            );
+            sim.seed("security-rules", Home::folder(folder), &rule("r", &["g"]));
+        }
+        let run = carry("siblings", &sim, &sim.emptied());
+        assert_eq!(
+            run.summary(),
+            "plan: 8 to create, 0 to update, 2 to move, 0 to delete"
+        );
+        let run = carry("siblings-gone", &sim.emptied(), &sim.fork());
+        assert_eq!(
+            run.summary(),
+            "plan: 0 to create, 0 to update, 0 to move, 8 to delete"
+        );
+    }
+
+    /// Names that YAML could read as another type, that need quoting or
+    /// escaping, or that differ only in letter case, on objects and in the
+    /// rule that names them.
+    #[test]
+    fn hostile_names_survive_export_diff_and_import() {
+        let sim = tiny();
+        let mut names: Vec<&str> = HOSTILE.iter().copied().filter(|n| !n.is_empty()).collect();
+        names.extend(["Prod", "prod", "PROD", "any ", "True", "0", "-1", "1.0"]);
+        for name in &names {
+            put(&sim, "tags", mid(), json!({"name": (*name)}));
+            put(
+                &sim,
+                "addresses",
+                mid(),
+                json!({"name": (*name), "fqdn": "a.example", "tag": [(*name)]}),
+            );
+        }
+        sim.seed(
+            "security-rules",
+            mid(),
+            &with(&rule("r", &names), "tag", strs(&names)),
+        );
+        check_reads("hostile-names", &sim);
+        let run = carry("hostile-names", &sim, &sim.emptied());
+        assert!(run.notes().is_empty(), "{:?}", run.notes());
+        let run = carry("hostile-names-gone", &sim.emptied(), &sim.fork());
+        assert_eq!(
+            run.summary(),
+            format!(
+                "plan: 0 to create, 0 to update, 0 to move, {} to delete",
+                2 * names.len() + 1
+            )
+        );
+    }
+
+    /// Values a server can send and a person would not write: `null`,
+    /// empty strings, arrays, and objects, and numbers in every spelling.
+    #[test]
+    fn empty_and_null_values_and_number_spellings_survive() {
+        let sim = tiny();
+        let mut value = json!({
+            "name": "odd",
+            "description": "",
+            "tag": [],
+            "nothing": null,
+            "empty": {},
+            "nested": {"list": [[], {}, null, "", [null]], "deep": {"deeper": {"deepest": []}}},
+            "fqdn": "a.example"
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("numbers".to_string(), Value::Array(numbers()));
+        sim.seed("addresses", mid(), &value);
+        check_reads("odd-values", &sim);
+        let run = carry("odd-values", &sim, &sim.emptied());
+        assert!(run.notes().is_empty(), "{:?}", run.notes());
+    }
+
+    /// A snippet that the plan attaches to a folder with rules: the first
+    /// run says that the rules are not arranged around the new marker, and
+    /// a second run puts them in place.
+    #[test]
+    fn an_attached_snippet_gets_its_rules_in_place_with_the_second_run() {
+        let source = tiny();
+        source.seed("security-rules", mid(), &rule("r1", &["any"]));
+        source.attach("Mid", SNIPPET);
+        source.seed("security-rules", mid(), &rule("r2", &["any"]));
+        let target = source.fork();
+        target.detach("Mid", SNIPPET);
+        let run = carry("attach", &source, &target);
+        assert_eq!(ops(&run), ["update tenant setup/folders/Mid"]);
+        assert_eq!(run.notes().len(), 1, "{:?}", run.notes());
+        assert!(
+            run.notes()[0].starts_with("? Mid/security-rules: this plan attaches the snippet snip")
+        );
+        let run = carry("attach-again", &source, &target);
+        assert!(run.notes().is_empty(), "{:?}", run.notes());
+        assert_eq!(target.order("security-rules", &mid()), ["r1", "snip", "r2"]);
+
+        // The other way round the marker goes with the attachment.
+        let detached = source.fork();
+        detached.detach("Mid", SNIPPET);
+        let run = carry("detach", &detached, &source.fork());
+        assert_eq!(ops(&run), ["update tenant setup/folders/Mid"]);
+        assert!(run.notes().is_empty(), "{:?}", run.notes());
+    }
+
+    /// A detach that would leave a rule of the folder without the object
+    /// of the snippet it names fails the plan.
+    #[test]
+    fn a_detach_is_refused_while_the_folder_names_an_object_of_the_snippet() {
+        let attached = tiny();
+        attached.attach("Mid", SNIPPET);
+        put(&attached, "addresses", Home::snippet(SNIPPET), addr("x"));
+        attached.seed("security-rules", mid(), &rule("r", &["x"]));
+        let detached = attached.fork();
+        detached.detach("Mid", SNIPPET);
+        let dir = Scratch::new("permute-detach-named");
+        export_to(&detached, &dir);
+        let target = attached.fork();
+        let run = import_into(&target, &dir, true);
+        let error = format!("{:?}", run.result.unwrap_err());
+        assert!(error.contains("cannot detach snippet snip: its addresses/x is still referenced by Mid/security-rules/r"), "{error}");
+        assert!(target.written().is_empty());
+    }
+
+    /// More rules and objects than one page of a listing holds.
+    #[test]
+    fn listings_longer_than_one_page_round_trip() {
+        let sim = tiny();
+        for i in 0..401 {
+            let name = format!("a{i:03}");
+            put(
+                &sim,
+                "addresses",
+                mid(),
+                json!({"name": (name.clone()), "ip_netmask": (format!("10.0.{}.{}", i / 250, i % 250))}),
+            );
+            sim.seed(
+                "security-rules",
+                mid(),
+                &rule(&format!("r{i:03}"), &[&name]),
+            );
+        }
+        let dir = Scratch::new("permute-pages");
+        export_to(&sim, &dir);
+        assert_eq!(
+            snapshot::read_collection(&dir.join("Mid"), "security-rules")
+                .unwrap()
+                .len(),
+            401
+        );
+        assert!(diff_of(&dir, &sim).ends_with("\nno differences\n"));
+        let run = carry("pages", &sim, &sim.emptied());
+        assert_eq!(
+            run.summary(),
+            "plan: 802 to create, 0 to update, 401 to move, 0 to delete"
+        );
+    }
+
+    /// A rule that has the name of an inherited rule, and one that has
+    /// the name of the marker of its folder.
+    #[test]
+    fn rules_that_share_a_name_with_an_inherited_rule_are_ordered() {
+        let base = security_rules("r", &["inh"], 0).remove(0);
+        for wanted in permutations(&["a", "up", "c"]) {
+            for present in permutations(&["a", "up", "c"]) {
+                reorder("security-rules", &base, &present, &wanted);
+            }
+        }
+    }
+
+    /// A snapshot written by hand lacks what the server adds to a rule it
+    /// stores (seen live for security, authentication, and PBF rules).
+    /// After its import the rules differ in exactly those fields, and the
+    /// next import plans the same updates again, because a PUT without
+    /// them gets them back.
+    #[test]
+    fn server_defaults_keep_a_hand_made_snapshot_different_from_the_tenant() {
+        let sim = world();
+        let cases: [(&str, Rules, &[&str]); 3] = [
+            (
+                "security-rules",
+                security_rules,
+                &["log_end", "log_setting", "policy_type"],
+            ),
+            (
+                "authentication-rules",
+                authentication_rules,
+                &["authentication_enforcement"],
+            ),
+            ("pbf-rules", pbf_rules, &["source_user"]),
+        ];
+        for (collection, rules, _) in &cases {
+            sim.seed(collection, mid(), &rules("hand", &["inh"], 0).remove(0));
+        }
+        sim.edit(|stored| {
+            for o in stored.iter_mut().filter(|o| o.name() == "hand-000") {
+                for (_, _, added) in &cases {
+                    o.value.retain(|k, _| !added.contains(&k.as_str()));
+                }
+            }
+        });
+        let dir = Scratch::new("permute-hand-made");
+        export_to(&sim, &dir);
+        let target = sim.emptied();
+        let run = import_into(&target, &dir, true);
+        run.result.unwrap();
+        let text = diff_of(&dir, &target);
+        // Each rule shows in the listing of `Mid` and of `Leaf`.
+        assert_eq!(lines_with(&text, "M ").len(), 6, "{}", brief(&text));
+        let added: Vec<&str> = text.lines().filter(|l| l.starts_with("  +")).collect();
+        assert_eq!(added.len(), 2 * (3 + 1 + 2), "{added:#?}");
+        for _ in 0..2 {
+            let again = import_into(&target, &dir, true);
+            assert!(again.result.is_ok(), "{:?}", again.result);
+            assert_eq!(
+                again.summary(),
+                "plan: 0 to create, 3 to update, 0 to move, 0 to delete"
+            );
+        }
+    }
+
+    /// Two rules that swap their rulebases. Each delete comes right before
+    /// its create, or the model refuses a create.
+    #[test]
+    fn two_rules_that_swap_their_rulebases_are_both_deleted_first() {
+        let cases: [(&'static str, Rules); 2] =
+            [("security-rules", security_rules), ("nat-rules", nat_rules)];
+        for (pre, rules) in cases {
+            let post = client::collection_named(pre)
+                .unwrap()
+                .1
+                .other_rulebase()
+                .unwrap()
+                .name;
+            let base = rules("r", &["inh"], 0).remove(0);
+            let build = |a: &str, b: &str| {
+                let sim = world();
+                sim.seed(a, mid(), &named(&base, "a"));
+                sim.seed(b, mid(), &named(&base, "b"));
+                sim
+            };
+            let target = build(pre, post);
+            let run = carry(&format!("swap-{pre}"), &build(post, pre), &target);
+            let lines = ops(&run);
+            assert_eq!(
+                lines[..4],
+                [
+                    format!("delete Mid/{post}/b"),
+                    format!("create Mid/{pre}/b"),
+                    format!("delete Mid/{pre}/a"),
+                    format!("create Mid/{post}/a"),
+                ],
+                "{pre}"
+            );
+            assert_eq!(run.notes().len(), 2, "{pre}: {:#?}", run.notes());
+            assert_eq!(target.order(pre, &mid()), ["b"]);
+            assert_eq!(target.order(post, &mid()), ["a"]);
+        }
+    }
+
+    /// A snippet has one list of rules per path, so a rule that
+    /// was created in the other rulebase of a snippet is no difference,
+    /// and nothing is deleted first.
+    #[test]
+    fn a_snippet_rule_has_no_rulebase_to_change() {
+        let build = |collection: &str| {
+            let sim = tiny();
+            sim.seed(collection, Home::snippet(SNIPPET), &rule("r", &["any"]));
+            sim
+        };
+        let target = build("security-rules");
+        let run = carry("snippet-rulebase", &build("security-rules-post"), &target);
+        assert_eq!(
+            run.summary(),
+            "nothing to do: the tenant matches the snapshot"
+        );
+        assert!(target.written().is_empty());
+    }
+
+    /// An address in one folder and an address group of the same
+    /// name in the folder below it are two objects in two sets of names
+    /// (as the model has it; no tenant was asked), so both are planned
+    /// and nothing is noted.
+    #[test]
+    fn an_address_and_a_group_of_one_name_in_two_folders_are_planned() {
+        let before = tiny();
+        put(&before, "addresses", Home::folder("All"), addr("x"));
+        let after = before.fork();
+        put(&after, "addresses", mid(), addr("y"));
+        put(
+            &after,
+            "address-groups",
+            mid(),
+            json!({"name": "x", "static": ["y"]}),
+        );
+        let run = carry("kind-two-folders", &after, &before.fork());
+        assert_eq!(
+            ops(&run),
+            ["create Mid/addresses/y", "create Mid/address-groups/x"]
+        );
+        assert!(run.notes().is_empty(), "{:#?}", run.notes());
+        let run = carry("kind-two-folders-back", &before, &after.fork());
+        assert_eq!(
+            ops(&run),
+            ["delete Mid/address-groups/x", "delete Mid/addresses/y"]
+        );
+        assert!(run.notes().is_empty(), "{:#?}", run.notes());
+
+        // The copy a folder lists of a snippet's address is no address of
+        // that folder either.
+        let attached = tiny();
+        attached.attach("Mid", SNIPPET);
+        put(&attached, "addresses", Home::snippet(SNIPPET), addr("x"));
+        let grouped = attached.fork();
+        put(&grouped, "addresses", mid(), addr("y"));
+        put(
+            &grouped,
+            "address-groups",
+            mid(),
+            json!({"name": "x", "static": ["y"]}),
+        );
+        let run = carry("kind-snippet-copy", &grouped, &attached.fork());
+        assert_eq!(
+            ops(&run),
+            ["create Mid/addresses/y", "create Mid/address-groups/x"]
+        );
+        assert!(run.notes().is_empty(), "{:#?}", run.notes());
+    }
+
+    /// An address of a snippet that becomes an address
+    /// group of the same name. The model refuses the create of the group
+    /// while the address exists, as it does in a folder, so the run must
+    /// not send it.
+    #[test]
+    fn an_address_of_a_snippet_that_becomes_a_group_is_not_sent_to_a_refusal() {
+        let home = || Home::snippet(SNIPPET);
+        let before = tiny();
+        put(&before, "addresses", home(), addr("x"));
+        let after = tiny();
+        put(&after, "addresses", home(), addr("y"));
+        put(
+            &after,
+            "address-groups",
+            home(),
+            json!({"name": "x", "static": ["y"]}),
+        );
+        let dir = Scratch::new("permute-kind-snippet");
+        export_to(&after, &dir);
+        let target = before.fork();
+        let run = import_into(&target, &dir, true);
+        let refused: Vec<_> = target
+            .written()
+            .into_iter()
+            .filter(|w| !(200..300).contains(&w.status))
+            .collect();
+        assert!(
+            run.result.is_ok() && refused.is_empty(),
+            "{:?}\n{refused:#?}\n{}",
+            run.result,
+            run.notes().join("\n")
+        );
+    }
+
+    /// The attach note is for the folder the snippet is attached to. A
+    /// folder below it lists the marker too and has rules of its own, and
+    /// it gets no note, because its rules are below the whole block of the
+    /// folder above. The folder itself has no rule of its own (the one it
+    /// lists is inherited), so it gets none either.
+    #[test]
+    fn an_attachment_is_noted_for_the_folder_and_not_for_the_folder_below() {
+        let source = tiny();
+        source.seed("security-rules", Home::folder("All"), &rule("up", &["any"]));
+        source.seed(
+            "security-rules",
+            Home::folder("Leaf"),
+            &rule("low", &["any"]),
+        );
+        source.attach("Mid", SNIPPET);
+        let target = source.fork();
+        target.detach("Mid", SNIPPET);
+        let run = carry("attach-above", &source, &target);
+        assert_eq!(ops(&run), ["update tenant setup/folders/Mid"]);
+        assert!(run.notes().is_empty(), "{:#?}", run.notes());
+    }
+
+    /// An authentication rule that
+    /// enforces a profile or a sequence. The model answers 409 to a delete
+    /// of the profile while the rule names it, so the planner must refuse
+    /// it first (`check_deletes`), and the round trip must be clean.
+    #[test]
+    fn an_authentication_rule_that_enforces_a_profile_or_a_sequence_round_trips() {
+        let sim = tiny();
+        put(
+            &sim,
+            "authentication-profiles",
+            Home::folder("All"),
+            json!({"name": "ap", "method": {"local_database": {}}}),
+        );
+        put(
+            &sim,
+            "authentication-sequences",
+            mid(),
+            json!({"name": "seq", "authentication_profiles": ["ap"]}),
+        );
+        let base = authentication_rules("r", &["inh"], 0).remove(0);
+        for (name, enforced) in [("by-profile", "ap"), ("by-sequence", "seq")] {
+            let value = with(
+                &named(&base, name),
+                "authentication_enforcement",
+                Value::from(enforced),
+            );
+            sim.seed("authentication-rules", mid(), &value);
+        }
+        check_reads("auth-enforcement", &sim);
+        check_import("auth-enforcement", &sim, &Allow::default());
+        check_deletes("auth-enforcement", &sim);
+    }
+
+    /// A write that fails earlier in the plan does not leave the tenant
+    /// without a rule that changes its rulebase, because the rule is
+    /// deleted right before its own create.
+    #[test]
+    fn a_write_that_fails_before_a_rulebase_change_leaves_the_rule_in_place() {
+        let build = |collection: &str| {
+            let sim = tiny();
+            sim.know(["ghost".to_string()]);
+            sim.seed(collection, mid(), &rule("deny-all", &["any"]));
+            sim
+        };
+        let source = build("security-rules-post");
+        source.seed(
+            "address-groups",
+            mid(),
+            &json!({"name": "g", "static": ["ghost"]}),
+        );
+        let target = build("security-rules");
+        let dir = Scratch::new("permute-early-delete");
+        export_to(&source, &dir);
+        let run = import_into(&target, &dir, true);
+        assert!(run.result.is_err());
+        assert_eq!(target.order("security-rules", &mid()), ["deny-all"]);
+        assert!(!run.out.contains("missing from the tenant"), "{}", run.out);
+    }
+
+    /// The create of the rule itself fails after its delete: the report
+    /// says that the rule is missing.
+    #[test]
+    fn a_refused_create_after_the_delete_is_reported_as_a_missing_rule() {
+        let source = tiny();
+        source.seed("security-rules-post", mid(), &rule("deny-all", &["any"]));
+        let target = tiny();
+        target.seed("security-rules", mid(), &rule("deny-all", &["any"]));
+        // A rule of that name in the folder's post rulebase that the
+        // listing does not show stands for any refusal of the create.
+        let dir = Scratch::new("permute-missing-rule");
+        export_to(&source, &dir);
+        target.refuse_creates_of("deny-all");
+        let run = import_into(&target, &dir, true);
+        assert!(run.result.is_err());
+        assert!(target.order("security-rules", &mid()).is_empty());
+        assert!(
+            run.out.contains(
+                "The rule Mid/security-rules-post/deny-all is now missing from the tenant: it \
+                 was deleted from security-rules and was not created again."
+            ),
+            "{}",
+            run.out
+        );
+    }
+}
