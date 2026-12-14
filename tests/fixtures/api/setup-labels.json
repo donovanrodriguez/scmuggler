@@ -1,0 +1,8 @@
+{
+  "data": [
+    {"description": "An example label", "id": "00000000-0000-4000-8000-000000000101", "name": "example-label"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

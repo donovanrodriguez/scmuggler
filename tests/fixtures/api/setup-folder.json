@@ -1,0 +1,12 @@
+{
+  "children": [
+    {"device_only": true, "id": "00000000-0000-4000-8000-000000000005", "model": "example-model", "name": "000000000000001", "parent": "example-branch", "serial_number": "000000000000001", "type": "on-prem"}
+  ],
+  "description": "An example branch folder",
+  "id": "00000000-0000-4000-8000-000000000003",
+  "labels": ["example-label"],
+  "name": "example-branch",
+  "parent": "example-firewalls",
+  "snippets": ["example-snippet"],
+  "type": "container"
+}

@@ -254,6 +254,12 @@ impl Tree {
         Tree { parents }
     }
 
+    /// This tree with the folder `name` added below `parent`.
+    pub fn with(mut self, name: &str, parent: &str) -> Tree {
+        self.parents.insert(name.to_string(), parent.to_string());
+        self
+    }
+
     /// The folder itself, then its parent, and so on up to its root.
     pub fn lineage<'a>(&'a self, folder: &'a str) -> Vec<&'a str> {
         let mut line = vec![folder];

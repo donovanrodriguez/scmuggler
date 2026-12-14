@@ -281,6 +281,10 @@ pub mod fake {
         shaped_requests: Rc<RefCell<Vec<Request>>>,
         tenant_responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
         tenant_requests: Rc<RefCell<Vec<Request>>>,
+        setup_responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
+        setup_requests: Rc<RefCell<Vec<Request>>>,
+        snippet_responses: Rc<RefCell<VecDeque<ShapedAnswer>>>,
+        snippet_requests: Rc<RefCell<Vec<Request>>>,
         all_requests: Rc<RefCell<Vec<Request>>>,
     }
 
@@ -288,10 +292,59 @@ pub mod fake {
     /// queued for when the test said so.
     type ShapedAnswer = (Option<&'static str>, Result<Response, HttpError>);
 
+    const CONFIG_API: &str = "https://api.strata.paloaltonetworks.com";
+
     fn is_tenant_api(url: &str) -> bool {
-        crate::scope::TENANT_APIS.iter().any(|a| {
-            url.strip_prefix(a.base_url)
-                .is_some_and(|rest| rest.starts_with('/'))
+        crate::scope::TENANT_APIS
+            .iter()
+            .filter(|a| a.base_url != CONFIG_API)
+            .any(|a| {
+                url.strip_prefix(a.base_url)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+    }
+
+    /// True for a request of the setup API (`scope::SETUP`, roadmap item
+    /// 20) that a test of the folder config does not queue: everything
+    /// under the list path of one of its collections, except the folders
+    /// listing itself, which every pull starts with.
+    fn is_setup(req: &Request) -> bool {
+        let path = req.url.split('?').next().unwrap_or_default();
+        let Some(path) = path.strip_prefix(CONFIG_API) else {
+            return false;
+        };
+        let listing = req.method == Method::Get && path == crate::client::FOLDERS_PATH;
+        !listing
+            && crate::scope::SETUP.collections.iter().any(|c| {
+                path.strip_prefix(c.list_path)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+    }
+
+    /// The collection a list request with a `snippet` query asks for,
+    /// unless it is a rulebase: the tests of snippet rules queue those
+    /// answers themselves.
+    fn snippet_listing(req: &Request) -> Option<&'static crate::client::Collection> {
+        let (path, query) = req.url.split_once('?')?;
+        let path = path.strip_prefix(CONFIG_API)?;
+        if req.method != Method::Get || !query.split('&').any(|p| p.starts_with("snippet=")) {
+            return None;
+        }
+        crate::client::all_collections().find(|c| c.path == path && c.rulebase().is_none())
+    }
+
+    fn empty_answer(answer: crate::client::Answer) -> Result<Response, HttpError> {
+        let body: &[u8] = match answer {
+            crate::client::Answer::Paged => {
+                b"{\"data\": [], \"limit\": 200, \"offset\": 0, \"total\": 0}"
+            }
+            crate::client::Answer::Bare => b"[]",
+            crate::client::Answer::Object => b"{}",
+        };
+        Ok(Response {
+            status: 200,
+            headers: Vec::new(),
+            body: body.to_vec(),
         })
     }
 
@@ -400,6 +453,45 @@ pub mod fake {
             self
         }
 
+        /// Queues an answer for the next request of the setup API that is
+        /// not the folders listing. With nothing queued, a list request
+        /// gets an empty list and a GET by id an empty object.
+        pub fn respond_setup(&self, status: u16, body: &str) -> &Self {
+            self.setup_responses.borrow_mut().push_back(Ok(Response {
+                status,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            }));
+            self
+        }
+
+        /// The requests of the setup API, without the folders listings.
+        pub fn setup_requests(&self) -> Vec<Request> {
+            self.setup_requests.borrow().clone()
+        }
+
+        /// Queues an answer for the next list request of `collection` with
+        /// a `snippet` query. Only a collection that is no rulebase has
+        /// this queue; with nothing queued the answer is an empty one. The
+        /// transport panics when a request for another collection takes it.
+        pub fn respond_snippet(&self, collection: &'static str, status: u16, body: &str) -> &Self {
+            let response = Response {
+                status,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            };
+            self.snippet_responses
+                .borrow_mut()
+                .push_back((Some(collection), Ok(response)));
+            self
+        }
+
+        /// The list requests with a `snippet` query for collections that
+        /// are no rulebase.
+        pub fn snippet_requests(&self) -> Vec<Request> {
+            self.snippet_requests.borrow().clone()
+        }
+
         /// The requests sent to the token host and the SCM config API.
         pub fn requests(&self) -> Vec<Request> {
             self.requests.borrow().clone()
@@ -430,6 +522,28 @@ pub mod fake {
                     }),
                     _ => panic!("unexpected request: {:?} {}", req.method, req.url),
                 });
+            }
+            if is_setup(req) {
+                self.setup_requests.borrow_mut().push(req.clone());
+                let queued = self.setup_responses.borrow_mut().pop_front();
+                let by_id = !crate::scope::SETUP.collections.iter().any(|c| {
+                    req.url.split('?').next() == Some(&format!("{CONFIG_API}{}", c.list_path))
+                });
+                return queued.unwrap_or_else(|| match (req.method, by_id) {
+                    (Method::Get, false) => empty_answer(crate::client::Answer::Paged),
+                    (Method::Get, true) => empty_answer(crate::client::Answer::Object),
+                    _ => panic!("unexpected request: {:?} {}", req.method, req.url),
+                });
+            }
+            if let Some(c) = snippet_listing(req) {
+                self.snippet_requests.borrow_mut().push(req.clone());
+                // The answers are queued per collection, and a snippet is
+                // asked for many collections, so the first answer queued
+                // for this collection is the one taken.
+                let mut queue = self.snippet_responses.borrow_mut();
+                let at = queue.iter().position(|(name, _)| *name == Some(c.name));
+                let queued = at.and_then(|at| queue.remove(at)).map(|(_, answer)| answer);
+                return queued.unwrap_or_else(|| empty_answer(c.answer));
             }
             if let Some(c) = shaped(&req.url) {
                 self.shaped_requests.borrow_mut().push(req.clone());

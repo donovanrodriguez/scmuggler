@@ -1,0 +1,11 @@
+{
+  "data": [
+    {"description": "An example custom snippet", "enable_prefix": false, "id": "00000000-0000-4000-8000-000000000201", "labels": ["example-label"], "name": "example-snippet"},
+    {"display_name": "Example Predefined", "id": "00000000-0000-4000-8000-000000000202", "name": "example-predefined", "type": "predefined"},
+    {"id": "00000000-0000-4000-8000-000000000203", "name": "example-readonly", "type": "readonly"},
+    {"id": "00000000-0000-4000-8000-000000000204", "name": "predefined-snippet"}
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 4
+}

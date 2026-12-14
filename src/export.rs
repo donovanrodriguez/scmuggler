@@ -1,8 +1,9 @@
-//! Export: pull every collection in client::EXPORT_PATHS for each folder, the
-//! rules of the attached snippets, and the tenant-level collections in
-//! scope::TENANT_APIS, and write a snapshot.
+//! Export: pull the collections of the registry for each folder and for
+//! each snippet the export covers, and the tenant-level collections in
+//! scope::TENANT_APIS (AI Security, and the labels, snippet definitions, and
+//! folder tree of the setup API), and write a snapshot.
 
-use crate::client::{self, ClientError, Collection, ScmClient, EXPORT_PATHS};
+use crate::client::{self, ClientError, Collection, Container, ScmClient, EXPORT_PATHS};
 use crate::config::Config;
 use crate::error::{bail, Context, Error, Result};
 use crate::folders;
@@ -380,6 +381,12 @@ pub struct Wanted {
     pub collections: Vec<&'static Collection>,
     /// Read the tenant-level APIs (only a pull of every folder does).
     pub tenant_level: bool,
+    /// The collections to read for each snippet, when they differ from
+    /// what `collections` gives (`client::snippet_collections`): a tenant
+    /// side of `diff` reads what the snapshot on the other side holds of
+    /// its snippets, so an older snapshot costs no request it has no file
+    /// to compare with.
+    pub snippets: Option<Vec<&'static Collection>>,
 }
 
 impl Wanted {
@@ -390,6 +397,7 @@ impl Wanted {
         Wanted {
             collections,
             tenant_level,
+            snippets: None,
         }
     }
 }
@@ -414,6 +422,10 @@ pub struct Pulled {
     #[cfg_attr(not(test), allow(dead_code))]
     pub tenant_warnings: Vec<String>,
 }
+
+/// Raw listings of tenant-level collections, by API and collection, that
+/// were read before `pull_tenant` runs.
+type Listings = BTreeMap<(&'static str, &'static str), Vec<Value>>;
 
 fn warn(all: &mut Vec<String>, warning: String) {
     eprintln!("{warning}");
@@ -441,13 +453,15 @@ pub enum Purpose<'a> {
     Import,
 }
 
-/// Lists the tenant's folders and every collection in `EXPORT_PATHS` for
-/// each selected one, canonicalized, then the rules of every snippet that
-/// is attached to a read folder or has a marker in one of the rule
-/// listings (one listing per rulebase path among the collections), and,
-/// when `only` is empty, the tenant-level collections of
-/// `scope::TENANT_APIS`. Writes nothing to disk; progress and warnings go
-/// to stderr.
+/// Lists the tenant's folders and every wanted collection for each selected
+/// one, canonicalized, then the same collections for every snippet the pull
+/// covers, as far as a snippet has them (`client::snippet_collections`):
+/// the snippets attached to a read folder or to a folder above it, the ones
+/// with a marker in a rule listing, and, when `only` is empty and the
+/// tenant level is read, every snippet that is not predefined or read-only.
+/// A snippet's file holds the objects the snippet defines. With `only`
+/// empty it also reads the tenant-level collections of `scope::TENANT_APIS`.
+/// Writes nothing to disk; progress and warnings go to stderr.
 pub fn pull(
     client: &mut ScmClient,
     tsg_id: &str,
@@ -456,9 +470,13 @@ pub fn pull(
     purpose: Purpose,
 ) -> Result<Pulled> {
     let collections = wanted.collections.as_slice();
-    // Snippets hold rules, so they are read when a rulebase is.
     let whole = wanted.tenant_level;
-    let with_rules = collections.iter().any(|c| c.rulebase().is_some());
+    // A snippet is read for the selected collections that exist in one.
+    let snippet_collections = match &wanted.snippets {
+        Some(named) => named.clone(),
+        None => client::snippet_collections(collections),
+    };
+    let with_snippets = !snippet_collections.is_empty();
     let (previous, lenient, verb, purpose_noun) = match purpose {
         Purpose::Export { previous } => (previous, false, "exporting", "this snapshot"),
         Purpose::Diff | Purpose::Import => (None, true, "reading", "this tenant side"),
@@ -546,6 +564,20 @@ pub fn pull(
         }
     }
     let dirs = folders::dir_names(selected.iter().map(|f| f.name.as_str()))?;
+    // The setup API says which snippets the tenant has. Its listings are
+    // read here and written with the other tenant-level config below.
+    let mut listed_ahead: Listings = BTreeMap::new();
+    if only.is_empty() && whole {
+        for c in scope::SETUP.collections {
+            let raw = match c.list_path == client::FOLDERS_PATH {
+                true => listing.clone(),
+                false => client
+                    .list_tenant(&scope::SETUP, c)
+                    .with_context(|| format!("list the tenant's {}", c.name))?,
+            };
+            listed_ahead.insert((scope::SETUP.name, c.name), raw);
+        }
+    }
     // Config name of each folder by the name the folders listing gives it.
     let config_names: BTreeMap<&str, &str> = found
         .folders
@@ -635,8 +667,10 @@ pub fn pull(
                     // A marker has an id of its own, and nothing addresses it.
                     match c.ordered {
                         true => {
-                            let rules = items.iter().filter(|i| !is_marker(i));
-                            ids.record(c.name, name, &rules.cloned().collect::<Vec<_>>());
+                            let (markers, rules): (Vec<Value>, Vec<Value>) =
+                                items.iter().cloned().partition(|i| is_marker(i));
+                            ids.record(c.name, name, &rules);
+                            ids.record_markers(c.name, name, &markers);
                         }
                         false => ids.record(c.name, name, &items),
                     }
@@ -726,7 +760,6 @@ pub fn pull(
     if asked > 0 && answered == 0 && (!lenient || only.is_empty()) {
         bail!("the API lists no collection for any of the tenant's folders");
     }
-    let snippet_collections = client::snippet_collections(collections);
     let mut snippets = Snippets {
         attached,
         collections: match snippet_collections.as_slice() {
@@ -737,13 +770,26 @@ pub fn pull(
     };
     // Every snippet attached to an exported folder or to a folder above it
     // is read, also one without a marker, and so is any other marked one.
+    // A pull of the whole tenant also reads every snippet that is not
+    // predefined or read-only, attached or not.
     let tree = folders::Tree::of(&found.folders);
     let mut wanted = marked;
-    for entry in entries.iter().filter(|_| with_rules) {
+    for entry in entries.iter().filter(|_| with_snippets) {
         for folder in tree.lineage(&entry.name) {
             wanted.extend(snippets.attached.get(folder).into_iter().flatten().cloned());
         }
     }
+    if with_snippets {
+        if let Some(c) = scope::SETUP.collection(scope::SETUP_SNIPPETS) {
+            let listed = listed_ahead.get(&(scope::SETUP.name, c.name));
+            let custom = listed
+                .into_iter()
+                .flatten()
+                .filter(|item| c.holds(item) && !c.is_locked(item));
+            wanted.extend(custom.filter_map(|item| c.name_of(item).map(str::to_string)));
+        }
+    }
+    wanted.remove("");
     let mut snippet_dirs: BTreeMap<String, &str> = BTreeMap::new();
     for (index, name) in wanted.iter().enumerate() {
         let shown = text::printable(name);
@@ -763,12 +809,23 @@ pub fn pull(
                 text::printable(other)
             );
         }
+        let ahead: Vec<(&Collection, Container)> = snippet_collections
+            .iter()
+            .map(|c| (*c, Container::Snippet(name)))
+            .collect();
+        client
+            .prefetch_in(&ahead)
+            .with_context(|| format!("export snippet `{shown}`"))?;
         let mut read: Vec<(&'static str, Vec<Value>)> = Vec::new();
         let mut refused = false;
         for c in &snippet_collections {
             eprint!("{verb} snippet {shown}/{} ... ", c.name);
-            match client.list_snippet(c.path, name, c.query) {
-                Ok(items) => {
+            match client.list_in(c, Container::Snippet(name)) {
+                Ok(mut items) => {
+                    // The listing also holds the predefined objects every
+                    // snippet sees; the file holds what the snippet defines.
+                    items.retain(|i| i.get("snippet").and_then(Value::as_str) == Some(name));
+                    ids.record(c.name, "", &items);
                     let items = snapshot::canonicalize(items, c);
                     eprintln!("{}", items.len());
                     if c.warns_without_content() {
@@ -785,17 +842,19 @@ pub fn pull(
                 }
                 Err(e @ ClientError::SnippetUnavailable { .. }) => {
                     eprintln!("not available");
-                    let was_held = previous.is_some_and(|p| {
-                        let held = p.snippets.as_ref();
-                        held.is_some_and(|s| s.entry(name).is_some() && s.held().contains(&c.name))
-                    });
+                    // A refused snippet is skipped as a whole, so every
+                    // file the previous snapshot holds of it would go,
+                    // whichever collection the API refuses.
+                    let was_held = previous
+                        .and_then(|p| p.snippets.as_ref())
+                        .is_some_and(|s| s.entry(name).is_some());
                     if was_held {
                         return Err(e).with_context(|| {
                             format!(
-                                "the snapshot in --out holds the {} of snippet `{shown}`, and \
-                                 the API does not list them now; the export stops and the \
-                                 previous snapshot is unchanged (export to another directory \
-                                 if the tenant no longer serves them)",
+                                "the snapshot in --out holds snippet `{shown}`, and the API \
+                                 does not list its {} now; the export stops and the previous \
+                                 snapshot is unchanged (export to another directory if the \
+                                 tenant no longer serves them)",
                                 c.name
                             )
                         });
@@ -810,7 +869,7 @@ pub fn pull(
                 }
             }
         }
-        // A snippet the API refuses for one rulebase is not held at all,
+        // A snippet the API refuses for one collection is not held at all,
         // so a snippet directory always has every file the manifest names.
         if refused {
             snippets.skipped.push(name.clone());
@@ -832,6 +891,7 @@ pub fn pull(
             client,
             verb,
             previous,
+            &mut listed_ahead,
             &mut files,
             &mut ids,
             &mut tenant_warnings,
@@ -856,7 +916,7 @@ pub fn pull(
             ordered_collections: names(true),
             collections: names(false),
             before_discovery: false,
-            snippets: with_rules.then_some(snippets),
+            snippets: with_snippets.then_some(snippets),
             tenant,
         },
         files,
@@ -889,6 +949,7 @@ fn pull_tenant(
     client: &mut ScmClient,
     verb: &str,
     previous: Option<&Manifest>,
+    listed_ahead: &mut Listings,
     files: &mut Vec<(String, &'static str, Vec<Value>)>,
     ids: &mut IdMap,
     warnings: &mut Vec<String>,
@@ -905,7 +966,18 @@ fn pull_tenant(
             eprint!("{verb} tenant {}/{} ... ", api.name, c.name);
             entry.collections.push(c.name.to_string());
             let what = || format!("export the tenant-level {} config", api.title);
-            match client.list_tenant(api, c) {
+            let listed = match listed_ahead.remove(&(api.name, c.name)) {
+                Some(raw) => Ok(raw),
+                None => client.list_tenant(api, c),
+            };
+            let listed = listed.and_then(|mut raw| {
+                raw.retain(|item| c.holds(item));
+                if !c.detail.is_empty() {
+                    client.tenant_details(c, &mut raw)?;
+                }
+                Ok(raw)
+            });
+            match listed {
                 Ok(raw) => {
                     for listed in raw.iter().filter_map(|item| c.listed(item)) {
                         ids.record_tenant(api.name, c.name, listed);
@@ -2855,7 +2927,10 @@ mod tests {
         export(&mut client, "0", &out, &[]).unwrap();
 
         assert_eq!(folders_requested(&t), ["All", "Shared"]);
-        assert_eq!(top_level(&out), ["All", "Shared", "manifest.yaml"]);
+        assert_eq!(
+            top_level(&out),
+            ["All", "Shared", "manifest.yaml", "tenant"]
+        );
         let manifest = snapshot::read_manifest(&out).unwrap();
         assert_eq!(
             manifest.folders,
@@ -2966,7 +3041,7 @@ mod tests {
 
         let manifest = snapshot::read_manifest(&out).unwrap();
         assert!(manifest.filter.is_empty());
-        assert_eq!(top_level(&out), ["Other", "manifest.yaml"]);
+        assert_eq!(top_level(&out), ["Other", "manifest.yaml", "tenant"]);
         let raw = std::fs::read_to_string(out.join("manifest.yaml")).unwrap();
         assert!(!raw.contains("\nfilter:"), "{raw}");
         std::fs::remove_dir_all(&out).unwrap();
@@ -3056,12 +3131,13 @@ mod tests {
             "c%5Cd".into(),
             "manifest.yaml".into(),
             "tab%09here".into(),
+            "tenant".into(),
             "x%E2%80%AEy".into(),
         ];
         expected.sort();
         assert_eq!(top_level(&out), expected);
         for dir in top_level(&out) {
-            if dir != "manifest.yaml" {
+            if dir != "manifest.yaml" && dir != "tenant" {
                 assert!(out.join(&dir).is_dir(), "{dir}");
                 // No folder of this test has a bound collection.
                 let files = std::fs::read_dir(out.join(&dir)).unwrap().count();
@@ -3090,7 +3166,10 @@ mod tests {
         let listing = folder_listing(&[("a/b", ""), ("gone", ""), ("kept", "")]);
         let (mut first, _) = client_for(&listing, full_answers(&["old", "old", "old"]));
         export(&mut first, "0", &out, &[]).unwrap();
-        assert_eq!(top_level(&out), ["a%2Fb", "gone", "kept", "manifest.yaml"]);
+        assert_eq!(
+            top_level(&out),
+            ["a%2Fb", "gone", "kept", "manifest.yaml", "tenant"]
+        );
         std::fs::write(out.join("NOTES.md"), "mine\n").unwrap();
 
         let listing = folder_listing(&[("a/b", ""), ("kept", "")]);
@@ -3099,7 +3178,7 @@ mod tests {
 
         assert_eq!(
             top_level(&out),
-            ["NOTES.md", "a%2Fb", "kept", "manifest.yaml"]
+            ["NOTES.md", "a%2Fb", "kept", "manifest.yaml", "tenant"]
         );
         let items = snapshot::read_collection(&out.join("a%2Fb"), "tags").unwrap();
         assert_eq!(items, vec![json!({"name": "new"})]);
@@ -3187,7 +3266,7 @@ mod tests {
             [FolderEntry::plain("All"), FolderEntry::plain("zeta")]
         );
         assert_eq!(manifest.skipped_folders, ["unused"]);
-        assert_eq!(top_level(&out), ["All", "manifest.yaml", "zeta"]);
+        assert_eq!(top_level(&out), ["All", "manifest.yaml", "tenant", "zeta"]);
         std::fs::remove_dir_all(&out).unwrap();
     }
 
@@ -3550,7 +3629,7 @@ mod tests {
 
     /// The files of one snippet directory, sorted by name.
     fn snippet_files() -> Vec<String> {
-        let all: Vec<&Collection> = EXPORT_PATHS.iter().collect();
+        let all: Vec<&Collection> = client::default_collections().collect();
         let held = client::snippet_collections(&all);
         let mut names: Vec<String> = held.iter().map(|c| format!("{}.yaml", c.name)).collect();
         names.sort();
@@ -3559,7 +3638,8 @@ mod tests {
 
     /// The rulebases a snippet is asked for besides its security rules.
     fn other_rulebases() -> usize {
-        client::snippet_collections(&EXPORT_PATHS.iter().collect::<Vec<_>>()).len() - 1
+        let held = client::snippet_collections(&EXPORT_PATHS.iter().collect::<Vec<_>>());
+        held.iter().filter(|c| c.ordered).count() - 1
     }
 
     /// `answers` holds one answer per snippet, for its security rules. A
@@ -3652,7 +3732,7 @@ mod tests {
         );
         assert_eq!(
             top_level(&out),
-            ["All", "Shared", "manifest.yaml", "snippets"]
+            ["All", "Shared", "manifest.yaml", "snippets", "tenant"]
         );
         assert_eq!(
             top_level(&out.join("snippets")),
@@ -3782,7 +3862,7 @@ mod tests {
     fn a_tenant_without_snippets_asks_for_none_and_records_that() {
         let out = scratch("no-snippets");
         export(&mut client_with("x", None), "0", &out, &[]).unwrap();
-        assert_eq!(top_level(&out), ["Shared", "manifest.yaml"]);
+        assert_eq!(top_level(&out), ["Shared", "manifest.yaml", "tenant"]);
         let m = snapshot::read_manifest(&out).unwrap();
         let held = snippet_files();
         let data = m.snippets.unwrap();
@@ -4116,7 +4196,7 @@ mod tests {
         );
         let two = export_with(
             &[
-                ("B", "All", &["s2", "s1"]),
+                ("B", "All", &["s1", "s2"]),
                 ("A", "All", &[]),
                 ("All", "", &["s3"]),
             ],
@@ -4289,17 +4369,17 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                pulled.manifest.tenant,
-                Some(vec![TenantEntry {
+                pulled.manifest.tenant.as_ref().map(|t| &t[0]),
+                Some(&TenantEntry {
                     api: "airs".to_string(),
                     collections: vec!["topics".to_string(), "profiles".to_string()],
                     unavailable: vec!["topics".to_string(), "profiles".to_string()],
-                }])
+                })
             );
             assert!(pulled
                 .files
                 .iter()
-                .all(|(dir, _, _)| !dir.starts_with("tenant")));
+                .all(|(dir, _, _)| !dir.starts_with("tenant/airs")));
             assert_eq!(
                 pulled.tenant_warnings.len(),
                 2,
@@ -4323,7 +4403,7 @@ mod tests {
             let (mut client, _t) = tenant("a");
             let out = scratch("tenant-absent");
             export(&mut client, "0", &out, &[]).unwrap();
-            assert!(!out.join("tenant").exists());
+            assert!(!out.join("tenant/airs").exists());
             let manifest = read(&out.join("manifest.yaml"));
             assert!(
                 manifest.contains("    unavailable:\n      - topics\n      - profiles\n"),
@@ -4419,8 +4499,8 @@ mod tests {
             let err = export(&mut client, "0", &out, &["Shared".to_string()]).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "the snapshot in --out also holds tenant-level config (airs), which an export \
-                 limited with --folder does not read and would remove; export to another \
+                "the snapshot in --out also holds tenant-level config (airs, setup), which an \
+                 export limited with --folder does not read and would remove; export to another \
                  directory, or export without --folder"
             );
             // Only the token and the folders listing were requested.
@@ -4501,7 +4581,8 @@ mod tests {
             export(&mut client, "0", &out, &[]).unwrap();
             let (mut client, _t) = tenant("b");
             export(&mut client, "0", &out, &[]).unwrap();
-            assert!(!out.join("tenant").exists());
+            assert!(!out.join("tenant/airs").exists());
+            assert!(out.join("tenant/setup/folders.yaml").is_file());
         }
 
         #[test]
@@ -4533,7 +4614,12 @@ mod tests {
                 .unwrap();
                 let (mut client, _t) = tenant("a");
                 export(&mut client, "0", &out, &[]).unwrap();
-                assert!(!out.join(dir).exists(), "{dir} was kept");
+                // The export writes its own `tenant/setup` there.
+                let old = out.join(dir);
+                assert!(
+                    !old.join("tags.yaml").exists() && !old.join("airs").exists(),
+                    "{dir} was kept"
+                );
                 assert!(out.join("Shared/tags.yaml").is_file());
             }
         }
@@ -4624,7 +4710,7 @@ mod tests {
                 export_of(&mut limited, "0", &out, &[], snapshot::FIRST_COLLECTIONS).unwrap_err();
             let text = format!("{err:#}");
             assert!(
-                text.contains("also holds tenant-level config (airs)")
+                text.contains("also holds tenant-level config (airs, setup)")
                     && text.contains("--collection default"),
                 "{text}"
             );
@@ -4646,6 +4732,7 @@ mod tests {
                 let wanted = Wanted {
                     collections: seven.clone(),
                     tenant_level,
+                    snippets: None,
                 };
                 let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
                 assert_eq!(pulled.manifest.tenant.is_some(), tenant_level);
@@ -4725,7 +4812,7 @@ mod tests {
         assert_eq!(asked("security-rules"), "Shared");
         assert_eq!(asked("zones"), "Prisma%20Access");
         assert_eq!(asked("log-forwarding-profiles"), "Prisma%20Access");
-        assert_eq!(top_level(&out), ["Shared", "manifest.yaml"]);
+        assert_eq!(top_level(&out), ["Shared", "manifest.yaml", "tenant"]);
         assert_eq!(names_in(&out, "zones"), ["Shared"]);
     }
 
@@ -4746,7 +4833,12 @@ mod tests {
         let manifest = snapshot::read_manifest(&out).unwrap();
         assert_eq!(manifest.collections, ["addresses", "tags"]);
         assert!(manifest.ordered_collections.is_empty());
-        assert_eq!(manifest.snippets, None);
+        // No snippet is attached, so none is read; the manifest says which
+        // collections a snippet would have a file of.
+        let data = manifest.snippets.as_ref().expect("snippet data");
+        assert_eq!(data.collections, ["addresses", "tags"]);
+        assert!(data.exported.is_empty() && data.attached.is_empty());
+        assert!(t.snippet_requests().is_empty() && t.setup_requests().is_empty());
         assert_eq!(manifest.tenant, None);
         assert!(manifest.may_hold("tags") && !manifest.may_hold("zones"));
     }
@@ -4919,15 +5011,39 @@ mod tests {
         }
     }
 
+    /// Since item 20 a snippet holds objects of every collection, so an
+    /// export without a rulebase reads the selected collections of each
+    /// attached snippet and no rule listing.
     #[test]
-    fn an_export_without_a_rulebase_reads_no_snippet() {
+    fn an_export_without_a_rulebase_reads_the_snippet_for_what_it_selects() {
         let out = scratch("snippets-none");
         let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
         let (mut client, t) = client_for(&listing, answers_for(&["tags"], "t"));
+        t.respond_snippet(
+            "tags",
+            200,
+            &page(vec![
+                json!({"id": "1", "name": "own", "snippet": "s", "color": "Red"}),
+                json!({"name": "seen-by-every-snippet", "snippet": "predefined"}),
+            ])
+            .1,
+        );
         export_of(&mut client, "0", &out, &[], &["tags"]).unwrap();
-        assert!(snippets_asked(&t).is_empty());
-        assert_eq!(snapshot::read_manifest(&out).unwrap().snippets, None);
-        assert_eq!(top_level(&out), ["Shared", "manifest.yaml"]);
+        assert!(snippets_asked(&t).is_empty(), "no rule listing");
+        let asked: Vec<String> = t.snippet_requests().into_iter().map(|r| r.url).collect();
+        assert_eq!(asked.len(), 1);
+        assert!(
+            asked[0].ends_with("/config/objects/v1/tags?snippet=s&limit=200&offset=0"),
+            "{asked:?}"
+        );
+        let data = snapshot::read_manifest(&out).unwrap().snippets.unwrap();
+        assert_eq!(data.collections, ["tags"]);
+        assert_eq!(top_level(&out), ["Shared", "manifest.yaml", "snippets"]);
+        assert_eq!(
+            std::fs::read_to_string(out.join("snippets/s/tags.yaml")).unwrap(),
+            "- color: Red\n  name: own\n  snippet: s\n",
+            "only what the snippet defines, without its id"
+        );
     }
 
     /// A manifest from before item 11 lists no collections. It holds the
@@ -5405,7 +5521,8 @@ mod tests {
             let (mut client, _) = client_for(&listing, all);
             let got = pulled(&mut client, EXPORT).unwrap();
             let held = client::snippet_collections(&EXPORT_PATHS.iter().collect::<Vec<_>>());
-            let expected: Vec<String> = held[1..]
+            let rules: Vec<&&Collection> = held.iter().filter(|c| c.ordered).collect();
+            let expected: Vec<String> = rules[1..]
                 .iter()
                 .filter_map(|c| {
                     Some(format!(
@@ -5518,12 +5635,83 @@ mod tests {
                 let err = export(&mut tenant(answers), "0", &out, &[]).unwrap_err();
                 let text = format!("{err:#}");
                 assert!(
-                    text.contains("of snippet `s`, and the API does not list them now")
+                    text.contains("holds snippet `s`, and the API does not list its ")
                         && text.contains("the previous snapshot is unchanged"),
                     "{text}"
                 );
                 assert_eq!(tree_of(&out), before);
             }
+        }
+
+        /// A snippet the previous snapshot holds may not be dropped
+        /// because the API refuses a collection that snapshot did not hold
+        /// of it: the snippet is skipped as a whole, so its held files
+        /// would go with it.
+        #[test]
+        fn a_reexport_stops_when_a_held_snippet_is_refused_for_a_collection_it_did_not_hold() {
+            let out = scratch("snippet-held-widened");
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let rule = || {
+                page(vec![
+                    json!({"name": "r", "snippet": "s", "action": "allow"}),
+                ])
+            };
+            let narrow = vec![page(Vec::new()), page(Vec::new()), rule()];
+            let (mut client, _) = client_for(&listing, narrow);
+            export_of(&mut client, "0", &out, &[], &["security-rules"]).unwrap();
+            let before = tree_of(&out);
+            assert!(before
+                .iter()
+                .any(|(f, _)| f == "snippets/s/security-rules.yaml"));
+
+            let wider = vec![page(Vec::new()), page(Vec::new()), page(Vec::new()), rule()];
+            let (mut client, t) = client_for(&listing, wider);
+            t.respond_snippet("tags", 200, COUNT_ONLY);
+            let err =
+                export_of(&mut client, "0", &out, &[], &["tags", "security-rules"]).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains(
+                    "the snapshot in --out holds snippet `s`, and the API does not list its \
+                     tags now; the export stops and the previous snapshot is unchanged"
+                ),
+                "{text}"
+            );
+            assert_eq!(tree_of(&out), before);
+        }
+
+        /// The same for a snapshot from before item 20, whose snippets hold
+        /// security rules only.
+        #[test]
+        fn a_reexport_over_an_older_snapshot_stops_when_its_snippet_is_refused() {
+            let out = scratch("snippet-held-older");
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let tenant = || {
+                let mut all = answers(&|_| None);
+                all.extend(snippet_pages(vec![page(vec![
+                    json!({"name": "r", "snippet": "s", "action": "allow"}),
+                ])]));
+                client_for(&listing, all)
+            };
+            export(&mut tenant().0, "0", &out, &[]).unwrap();
+            let mut manifest = snapshot::read_manifest(&out).unwrap();
+            manifest.snippets.as_mut().unwrap().collections = Vec::new();
+            assert_eq!(
+                manifest.snippets.as_ref().unwrap().held(),
+                ["security-rules"]
+            );
+            snapshot::write_manifest(&out, &manifest).unwrap();
+            let before = tree_of(&out);
+
+            let (mut client, t) = tenant();
+            t.respond_snippet("addresses", 200, COUNT_ONLY);
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("holds snippet `s`, and the API does not list its addresses now"),
+                "{text}"
+            );
+            assert_eq!(tree_of(&out), before);
         }
 
         #[test]
@@ -5541,7 +5729,11 @@ mod tests {
 
             let dir = out.join("snippets/example-snippet");
             assert_eq!(top_level(&dir), snippet_files());
-            assert_eq!(snippet_files().len(), 10);
+            let rule_files = snippet_files()
+                .iter()
+                .filter(|f| f.ends_with("-rules.yaml") || f.ends_with("_rules.yaml"))
+                .count();
+            assert_eq!(rule_files, 10);
             let rules = snapshot::read_collection(&dir, "decryption-rules").unwrap();
             assert_eq!(
                 names(&rules),
@@ -5575,11 +5767,18 @@ mod tests {
 
             let manifest = snapshot::read_manifest(&out).unwrap();
             let data = manifest.snippets.unwrap();
-            assert_eq!(data.held().len(), 10);
-            assert_eq!(data.held()[..2], ["security-rules", "decryption-rules"]);
+            let rules: Vec<&str> = data
+                .held()
+                .into_iter()
+                .filter(|c| client::collection_named(c).is_some_and(|(_, c)| c.ordered))
+                .collect();
+            assert_eq!(rules.len(), 10);
+            assert_eq!(rules[..2], ["security-rules", "decryption-rules"]);
+            assert_eq!(data.held()[..2], ["addresses", "address-groups"]);
             let text = std::fs::read_to_string(out.join("manifest.yaml")).unwrap();
             assert!(
-                text.contains("snippet_collections:\n  - security-rules\n"),
+                text.contains("snippet_collections:\n  - addresses\n  - address-groups\n")
+                    && text.contains("\n  - security-rules\n  - decryption-rules\n"),
                 "{text}"
             );
         }
@@ -5617,6 +5816,7 @@ mod tests {
             let only = Wanted {
                 collections: client::select_collections(&strings(&["nat-rules-post"])).unwrap(),
                 tenant_level: false,
+                snippets: None,
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let (mut client, t) = client_for(&listing, all);
@@ -5640,6 +5840,7 @@ mod tests {
             let only = Wanted {
                 collections: client::select_collections(&strings(&["security-rules"])).unwrap(),
                 tenant_level: false,
+                snippets: None,
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let got = pull(&mut client_for(&listing, all).0, "0", &[], &only, EXPORT).unwrap();
@@ -5770,7 +5971,12 @@ mod tests {
             assert!(manifest.ordered_collections.is_empty());
             assert!(manifest.folders.iter().all(|f| f.unavailable.is_empty()));
             assert!(manifest.skipped_folders.is_empty());
-            assert!(manifest.snippets.is_none(), "no rulebase was read");
+            let data = manifest.snippets.as_ref().expect("snippet data");
+            assert!(
+                data.exported.is_empty(),
+                "no snippet is attached, and a bound collection is never read for one"
+            );
+            assert!(!data.collections.iter().any(|c| c == "bgp-routing"));
             assert_eq!(
                 read(&out.join("Service Connections/bgp-routing.yaml")),
                 "- accept_route_over_SC: false\n  backbone_routing: no-asymmetric-routing\n  \
@@ -6040,6 +6246,7 @@ mod tests {
             let wanted = Wanted {
                 collections: vec![networks],
                 tenant_level: false,
+                snippets: None,
             };
             let got = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
             assert!(t.shaped_requests().is_empty());
@@ -6103,6 +6310,412 @@ mod tests {
                 manifest.collections.len(),
                 client::default_collections().count()
             );
+        }
+    }
+
+    mod item_20 {
+        use super::*;
+
+        const UUID_A: &str = "00000000-0000-4000-8000-00000000000a";
+        const UUID_B: &str = "00000000-0000-4000-8000-00000000000b";
+        const UUID_C: &str = "00000000-0000-4000-8000-00000000000c";
+        const UUID_D: &str = "00000000-0000-4000-8000-00000000000d";
+
+        fn read(path: &Path) -> String {
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+
+        /// The snippet definitions of a tenant: a custom one that is
+        /// attached to no folder, a predefined one, a read-only one, and the
+        /// entry without a `type` that holds the predefined objects.
+        fn definitions() -> String {
+            page(vec![
+                json!({"id": UUID_B, "name": "free", "description": "custom", "enable_prefix": false}),
+                json!({"id": UUID_A, "name": "unused-default", "type": "predefined"}),
+                json!({"id": UUID_C, "name": "locked", "type": "readonly"}),
+                json!({"id": UUID_D, "name": "predefined-snippet"}),
+            ])
+            .1
+        }
+
+        fn snippet_answers() -> Vec<(u16, String)> {
+            (0..=other_rulebases()).map(|_| page(Vec::new())).collect()
+        }
+
+        #[test]
+        fn an_export_of_the_whole_tenant_reads_every_custom_snippet_attached_or_not() {
+            let out = scratch("custom-snippets");
+            let mut answers = full_answers(&["x"]);
+            answers.extend(snippet_answers());
+            let (mut client, t) = client_for(&folder_listing(&[("Shared", "")]), answers);
+            t.respond_setup(200, &page(vec![json!({"id": UUID_A, "name": "site"})]).1);
+            t.respond_setup(200, &definitions());
+            t.respond_snippet(
+                "addresses",
+                200,
+                &page(vec![
+                    json!({"id": UUID_A, "name": "own", "snippet": "free", "fqdn": "a.example.com"}),
+                    json!({"name": "everywhere", "snippet": "predefined", "fqdn": "b.example.com"}),
+                ])
+                .1,
+            );
+
+            let ids = export(&mut client, "0", &out, &[]).unwrap();
+
+            assert_eq!(top_level(&out.join("snippets")), ["free"]);
+            assert_eq!(
+                read(&out.join("snippets/free/addresses.yaml")),
+                "- fqdn: a.example.com\n  name: own\n  snippet: free\n"
+            );
+            let asked: BTreeSet<String> = t
+                .snippet_requests()
+                .iter()
+                .chain(&t.requests())
+                .filter_map(|r| {
+                    Some(
+                        r.url
+                            .split_once("snippet=")?
+                            .1
+                            .split('&')
+                            .next()?
+                            .to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(asked, BTreeSet::from(["free".to_string()]));
+            assert_eq!(
+                read(&out.join("tenant/setup/snippets.yaml")),
+                "- description: custom\n  enable_prefix: false\n  name: free\n\
+                 - name: locked\n  type: readonly\n\
+                 - name: predefined-snippet\n\
+                 - name: unused-default\n  type: predefined\n"
+            );
+            assert_eq!(
+                read(&out.join("tenant/setup/labels.yaml")),
+                "- name: site\n"
+            );
+            assert_eq!(
+                read(&out.join("tenant/setup/folders.yaml")),
+                "- name: Shared\n  parent: \"\"\n  type: container\n"
+            );
+            let m = snapshot::read_manifest(&out).unwrap();
+            let entry = m.tenant_entry("setup").expect("the setup API is recorded");
+            assert_eq!(entry.collections, ["labels", "snippets", "folders"]);
+            // The id of the snippet's object is kept for an import.
+            let key = snapshot::ObjectKey {
+                name: Some("own".to_string()),
+                folder: String::new(),
+                snippet: Some("free".to_string()),
+            };
+            assert_eq!(
+                ids.get("addresses", &key),
+                snapshot::IdLookup::Known(UUID_A)
+            );
+            assert_eq!(ids.revisions("setup", "snippets", "free")[0].id, UUID_B);
+        }
+
+        #[test]
+        fn an_export_limited_with_folder_reads_no_definition_and_no_unattached_snippet() {
+            let out = scratch("custom-snippets-folder");
+            let listing = folder_listing(&[("Shared", "")]);
+            let (mut client, t) = client_for(&listing, full_answers(&["x"]));
+            t.respond_setup(200, &page(Vec::new()).1);
+            t.respond_setup(200, &definitions());
+            export(&mut client, "0", &out, &strings(&["Shared"])).unwrap();
+            assert!(t.setup_requests().is_empty());
+            assert!(t.snippet_requests().is_empty());
+            assert!(!out.join("tenant").exists() && !out.join("snippets").exists());
+        }
+
+        #[test]
+        fn the_folder_definitions_leave_out_devices_and_take_the_rest_from_each_folder() {
+            let out = scratch("folder-definitions");
+            let serial = "000000000000001";
+            let listing = json!({"data": [
+                {"id": UUID_A, "name": "All", "parent": "", "type": "container",
+                 "display_name": "Global", "snippets": ["z", "a"]},
+                {"id": UUID_B, "name": "Branch", "parent": "All", "type": "container"},
+                {"id": UUID_C, "name": serial, "parent": "Branch", "type": "on-prem",
+                 "serial_number": serial, "model": "example", "device_only": false},
+            ], "total": 3})
+            .to_string();
+            let mut answers = full_answers(&["a", "b"]);
+            answers.extend(snippet_answers());
+            answers.extend(snippet_answers());
+            let (mut client, t) = client_for(&listing, answers);
+            t.respond_setup(200, &page(Vec::new()).1);
+            t.respond_setup(200, &page(Vec::new()).1);
+            let detail = |name: &str, description: &str| {
+                json!({"id": UUID_A, "name": name, "description": description, "labels": []})
+                    .to_string()
+            };
+            t.respond_setup(200, &detail("All", ""));
+            t.respond_setup(200, &detail("Branch", "a branch office"));
+
+            export(&mut client, "0", &out, &[]).unwrap();
+
+            let text = read(&out.join("tenant/setup/folders.yaml"));
+            assert_eq!(
+                text,
+                "- description: \"\"\n  display_name: Global\n  labels: []\n  name: All\n  \
+                 parent: \"\"\n  snippets:\n    - z\n    - a\n  type: container\n\
+                 - description: a branch office\n  labels: []\n  name: Branch\n  parent: All\n  \
+                 type: container\n"
+            );
+            for file in ["tenant/setup/folders.yaml", "manifest.yaml"] {
+                assert!(!read(&out.join(file)).contains(serial), "{file}");
+            }
+            let by_id: Vec<String> = t
+                .setup_requests()
+                .iter()
+                .map(|r| r.url.rsplit('/').next().unwrap().to_string())
+                .filter(|last| last.len() == 36)
+                .collect();
+            assert_eq!(
+                by_id,
+                [UUID_A, UUID_B],
+                "one request per folder, none for the device"
+            );
+        }
+
+        /// Every collection with a secret field that a snippet can hold:
+        /// the snippet's file has the placeholder, as a folder's file does.
+        #[test]
+        fn no_secret_of_a_snippet_object_reaches_the_snapshot() {
+            let out = scratch("snippet-secrets");
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let mut answers = folder_answers(Vec::new(), Vec::new());
+            answers.extend(snippet_answers());
+            let (mut client, t) = client_for(&listing, answers);
+            let mut held = Vec::new();
+            for c in client::default_collections()
+                .filter(|c| c.in_snippets() && !c.secrets.is_empty() && !c.ordered)
+            {
+                let items: Vec<Value> = client::fixture_items(c)
+                    .into_iter()
+                    .map(|mut item| {
+                        let fields = item.as_object_mut().unwrap();
+                        fields.remove("folder");
+                        fields.insert("snippet".to_string(), Value::from("s"));
+                        item
+                    })
+                    .collect();
+                assert!(items
+                    .iter()
+                    .any(|i| i.to_string().contains("example-secret-value")));
+                t.respond_snippet(c.name, 200, &client::answer_of(c, &items));
+                held.push(c.name);
+            }
+            assert!(held.len() > 15, "{held:?}");
+
+            export(&mut client, "0", &out, &[]).unwrap();
+
+            for name in held {
+                let text = read(&out.join(format!("snippets/s/{name}.yaml")));
+                assert!(
+                    text.contains(snapshot::SECRET_PLACEHOLDER),
+                    "{name}: {text}"
+                );
+                assert!(!text.contains("example-secret-value"), "{name}: {text}");
+            }
+        }
+
+        /// The same tenant state in another listing order gives the same
+        /// bytes, for the definitions and for a snippet's objects.
+        #[test]
+        fn the_definitions_and_the_snippet_files_do_not_depend_on_the_listing_order() {
+            let run = |reverse: bool, name: &str| {
+                let out = scratch(name);
+                let mut answers = full_answers(&["x"]);
+                answers.extend(snippet_answers());
+                answers.extend(snippet_answers());
+                let (mut client, t) = client_for(&folder_listing(&[("Shared", "")]), answers);
+                let mut labels = vec![
+                    json!({"id": UUID_A, "name": "b"}),
+                    json!({"id": UUID_B, "name": "a"}),
+                ];
+                let mut snippets = vec![
+                    json!({"id": UUID_A, "name": "two"}),
+                    json!({"id": UUID_B, "name": "one"}),
+                ];
+                let tags = |snippet: &str| {
+                    let mut tags = vec![
+                        json!({"id": UUID_A, "name": "w", "snippet": snippet}),
+                        json!({"id": UUID_B, "name": "x", "snippet": snippet}),
+                    ];
+                    if reverse {
+                        tags.reverse();
+                    }
+                    page(tags).1
+                };
+                if reverse {
+                    labels.reverse();
+                    snippets.reverse();
+                }
+                t.respond_setup(200, &page(labels).1);
+                t.respond_setup(200, &page(snippets).1);
+                t.respond_snippet("tags", 200, &tags("one"));
+                t.respond_snippet("tags", 200, &tags("two"));
+                export(&mut client, "0", &out, &[]).unwrap();
+                [
+                    "tenant/setup/labels.yaml",
+                    "tenant/setup/snippets.yaml",
+                    "snippets/one/tags.yaml",
+                    "snippets/two/tags.yaml",
+                ]
+                .map(|f| read(&out.join(f)))
+            };
+            let first = run(false, "order-a");
+            assert_eq!(first, run(true, "order-b"));
+            assert_eq!(
+                first[2],
+                "- name: w\n  snippet: one\n- name: x\n  snippet: one\n"
+            );
+        }
+
+        /// The id of a marker is kept apart from the rule ids, so a rule
+        /// can be moved to right below the marker.
+        #[test]
+        fn the_id_of_a_marker_is_kept_as_an_anchor_for_a_move() {
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let mut answers = folder_answers(vec![marker(1, "s", "Shared")], Vec::new());
+            answers.extend(snippet_pages(vec![page(Vec::new())]));
+            let got = pulled(&mut client_for(&listing, answers).0, EXPORT).unwrap();
+            let key = snapshot::ObjectKey {
+                name: Some("s".to_string()),
+                folder: "Shared".to_string(),
+                snippet: None,
+            };
+            assert_eq!(got.ids.marker("security-rules", &key), Some("m1"));
+            assert_eq!(
+                got.ids.get("security-rules", &key),
+                snapshot::IdLookup::Unknown
+            );
+        }
+
+        /// `Wanted::snippets` limits what is asked of a snippet.
+        #[test]
+        fn a_pull_reads_a_snippet_only_for_the_collections_the_caller_names() {
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let mut answers = folder_answers(Vec::new(), Vec::new());
+            answers.push(page(vec![
+                json!({"id": "r1", "name": "r", "snippet": "s", "action": "allow"}),
+            ]));
+            let (mut client, t) = client_for(&listing, answers);
+            let rules = client::collection_named("security-rules").unwrap().1;
+            let wanted = Wanted {
+                snippets: Some(vec![rules]),
+                ..Wanted::for_export(client::default_collections().collect())
+            };
+            let got = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
+            assert!(t.snippet_requests().is_empty());
+            let asked = t
+                .requests()
+                .iter()
+                .filter(|r| r.url.contains("snippet=s"))
+                .count();
+            assert_eq!(asked, 1);
+            let data = got.manifest.snippets.expect("snippet data");
+            assert_eq!(data.held(), ["security-rules"]);
+        }
+
+        /// The setup fixtures through an export: the labels, the snippet
+        /// definitions, and the folders with the answer by id, which also
+        /// describes a device. Only the keys of a folder that are config
+        /// reach the file.
+        #[test]
+        fn the_setup_fixtures_are_exported_without_the_device_data_of_a_folder() {
+            let out = scratch("setup-fixtures");
+            let listing = include_str!("../tests/fixtures/api/folders.json");
+            let detail = include_str!("../tests/fixtures/api/setup-folder.json");
+            let mut answers = full_answers(&["a", "b", "c", "d"]);
+            answers.extend(snippet_answers());
+            let (mut client, t) = client_for(listing, answers);
+            t.respond_setup(200, include_str!("../tests/fixtures/api/setup-labels.json"));
+            t.respond_setup(
+                200,
+                include_str!("../tests/fixtures/api/setup-snippets.json"),
+            );
+            // In listing order: the root, two containers, and the cloud folder.
+            let plain = r#"{"description": "", "labels": []}"#;
+            for answer in [plain, plain, detail, plain] {
+                t.respond_setup(200, answer);
+            }
+
+            export(&mut client, "0", &out, &[]).unwrap();
+
+            assert_eq!(
+                read(&out.join("tenant/setup/labels.yaml")),
+                "- description: An example label\n  name: example-label\n"
+            );
+            assert_eq!(
+                read(&out.join("tenant/setup/snippets.yaml")),
+                "- display_name: Example Predefined\n  name: example-predefined\n  type: \
+                 predefined\n\
+                 - name: example-readonly\n  type: readonly\n\
+                 - description: An example custom snippet\n  enable_prefix: false\n  labels:\n    \
+                 - example-label\n  name: example-snippet\n\
+                 - name: predefined-snippet\n"
+            );
+            let text = read(&out.join("tenant/setup/folders.yaml"));
+            for word in ["children", "000000000000001", "model", "device_only"] {
+                assert!(!text.contains(word), "{word}: {text}");
+            }
+            let folders = snapshot::read_collection(&out.join("tenant/setup"), "folders").unwrap();
+            assert_eq!(folders.len(), 4);
+            let allowed = [
+                "name",
+                "parent",
+                "type",
+                "display_name",
+                "description",
+                "labels",
+                "snippets",
+            ];
+            for folder in &folders {
+                let keys = folder.as_object().unwrap().keys();
+                assert!(keys.into_iter().all(|k| allowed.contains(&k.as_str())));
+            }
+            assert_eq!(
+                folders[1],
+                json!({"name": "example-branch", "parent": "example-firewalls",
+                       "type": "container", "description": "An example branch folder",
+                       "labels": ["example-label"], "snippets": ["example-snippet"]})
+            );
+            // Only the custom snippet is read.
+            assert_eq!(top_level(&out.join("snippets")), ["example-snippet"]);
+        }
+
+        /// A snippet definition with an empty name names no snippet, so
+        /// nothing is asked for it and it gets no directory.
+        #[test]
+        fn a_snippet_definition_with_an_empty_name_is_not_read_as_a_snippet() {
+            let out = scratch("snippet-empty-name");
+            let mut answers = full_answers(&["x"]);
+            answers.extend(snippet_answers());
+            let (mut client, t) = client_for(&folder_listing(&[("Shared", "")]), answers);
+            t.respond_setup(200, &page(Vec::new()).1);
+            t.respond_setup(
+                200,
+                &page(vec![
+                    json!({"id": UUID_A, "name": "", "description": "nameless"}),
+                    json!({"id": UUID_B, "name": "free", "description": "custom"}),
+                ])
+                .1,
+            );
+            export(&mut client, "0", &out, &[]).unwrap();
+            assert_eq!(top_level(&out.join("snippets")), ["free"]);
+            let asked = t.requests().into_iter().chain(t.snippet_requests());
+            let mut asked: Vec<String> = asked
+                .filter_map(|r| Some(r.url.split_once("snippet=")?.1.to_string()))
+                .map(|rest| rest.split('&').next().unwrap_or_default().to_string())
+                .collect();
+            asked.dedup();
+            assert_eq!(asked, ["free"]);
+            let m = snapshot::read_manifest(&out).unwrap();
+            let data = m.snippets.unwrap();
+            assert_eq!(data.exported.len(), 1);
+            assert!(data.skipped.is_empty());
         }
     }
 }

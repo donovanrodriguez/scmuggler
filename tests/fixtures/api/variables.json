@@ -1,0 +1,16 @@
+{
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-000000002001",
+      "name": "$example_gateway",
+      "folder": "Shared",
+      "description": "example variable",
+      "type": "ip-netmask",
+      "value": "192.0.2.1/32",
+      "used_in": []
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

@@ -119,6 +119,25 @@ pub enum FolderIn {
     Nowhere,
 }
 
+/// The place a list or write request names: a folder or a snippet. The API
+/// takes exactly one of them, as the query parameter of a list request and
+/// in the body of a write (spec: one of `folder`, `snippet`, `device`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Container<'a> {
+    Folder(&'a str),
+    Snippet(&'a str),
+}
+
+impl<'a> Container<'a> {
+    /// The parameter name and its value.
+    pub fn pair(self) -> (&'static str, &'a str) {
+        match self {
+            Container::Folder(name) => ("folder", name),
+            Container::Snippet(name) => ("snippet", name),
+        }
+    }
+}
+
 /// One exported collection. An entry of the registry is everything the
 /// tool knows about a collection: where it is listed, how its snapshot file
 /// is made canonical, what it refers to, and whether `import` writes it.
@@ -182,9 +201,28 @@ pub struct Collection {
     /// for. Empty for a collection every folder has. No other folder is
     /// asked, and no other folder holds a file.
     pub bound_to: &'static [&'static str],
+    /// True when the collection is read for folders only and never for a
+    /// snippet: a snippet's listing repeats the whole predefined catalog,
+    /// which takes minutes per snippet (the two on-request collections).
+    pub folders_only: bool,
 }
 
 impl Collection {
+    const fn folders_only(mut self) -> Self {
+        self.folders_only = true;
+        self
+    }
+
+    /// True when a snippet's objects of this collection are listed with
+    /// `snippet=<name>` and stored in the snippet's directory. A collection
+    /// that is bound to folders answers such a request with the data of its
+    /// folder (seen live), so it is not asked. A snippet answers both
+    /// `position` values of a rulebase path with one list, which is stored
+    /// as the pre collection, so a post collection is not asked either.
+    pub fn in_snippets(&self) -> bool {
+        self.bound_to.is_empty() && !self.folders_only && self.rulebase() != Some(Rulebase::Post)
+    }
+
     const fn secrets(mut self, secrets: &'static [&'static str]) -> Self {
         self.secrets = secrets;
         self
@@ -333,6 +371,7 @@ impl Collection {
     /// path are listed and stored as: the pre rulebase. A snippet answers
     /// both `position` values with the same rules (seen live for security
     /// and decryption rules), so one request and one file cover it.
+    #[cfg(test)]
     pub fn snippet_collection(&self) -> Option<&'static Collection> {
         self.rulebase()?;
         EXPORT_PATHS
@@ -696,6 +735,7 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         address: Address::Id,
         folder_in: FolderIn::Body,
         bound_to: &[],
+        folders_only: false,
     }
 }
 
@@ -1215,6 +1255,11 @@ pub const EXPORT_PATHS: &[Collection] = &[
     .by_listed_folder_name()
     .refs(&[to("saas_edl", &["external-dynamic-lists"])])
     .never_written(NO_ADDRESS),
+    // Item 20. A variable is named like `$name`, and any string value of
+    // another object can be that name (`import.rs` follows it). `used_in`
+    // is computed by the server (and stays empty for a variable an address
+    // uses, seen live); the spec marks `overridden` read-only.
+    collection("variables", "/config/setup/v1/variables").strip(&["used_in", "overridden"]),
     rules("security-rules", PRE),
     rules("security-rules-post", POST),
     // The other rulebases (item 18). The first four have a working
@@ -1592,7 +1637,8 @@ pub const ON_REQUEST_PATHS: &[Collection] = &[
         drop_predefined: true,
         page_size: Some(1000),
         ..collection("applications", "/config/objects/v1/applications")
-    },
+    }
+    .folders_only(),
     Collection {
         drop_predefined: true,
         page_size: Some(1000),
@@ -1601,7 +1647,8 @@ pub const ON_REQUEST_PATHS: &[Collection] = &[
             "/config/security/v1/vulnerability-protection-signatures",
         )
     }
-    .keyed_by("threat_id"),
+    .keyed_by("threat_id")
+    .folders_only(),
 ];
 
 /// The collections a run without `--collection` reads, in rank order.
@@ -1631,13 +1678,15 @@ pub fn covers_default(collections: &[&Collection]) -> bool {
 
 /// The collections of the default set whose objects can name an object of
 /// one of `targets`: the ones with a reference to it, and every collection
-/// when `tags` is a target, because any object can carry a tag. The import
+/// when `tags` or `variables` is a target, because any object can carry a
+/// tag and any value can be the name of a variable. The import
 /// reads them so that a delete is checked against every possible referrer.
 pub fn referrers_of(targets: &[&Collection]) -> Vec<&'static Collection> {
     let named = |name: &str| targets.iter().any(|t| t.name == name);
     default_collections()
         .filter(|c| {
             named("tags")
+                || named("variables")
                 || c.refs
                     .iter()
                     .any(|r| r.to.iter().any(|target| named(target)))
@@ -1684,26 +1733,25 @@ pub fn select_collections(names: &[String]) -> Result<Vec<&'static Collection>, 
         .collect())
 }
 
-/// The collections the rules of a snippet are listed and stored as when a
-/// pull reads `collections`: the pre rulebase of every rulebase path among
-/// them, in rank order. Each is listed with `snippet=<name>` and its file
-/// keeps the server's order.
+/// The collections a snippet is listed and stored as when a pull reads
+/// `collections`: every selected collection that exists in a snippet
+/// (`Collection::in_snippets`), and the pre rulebase of every rulebase path
+/// among them, in rank order. Each is listed with `snippet=<name>`, and a
+/// rulebase file keeps the server's order.
 pub fn snippet_collections(collections: &[&Collection]) -> Vec<&'static Collection> {
-    let mut found: Vec<&'static Collection> = Vec::new();
-    for c in EXPORT_PATHS.iter().filter(|c| c.rulebase().is_some()) {
-        let wanted = collections.iter().any(|w| w.ordered && w.path == c.path);
-        if wanted && !found.iter().any(|f| f.path == c.path) {
-            found.push(c);
-        }
-    }
-    found
+    all_collections()
+        .filter(|c| c.in_snippets())
+        .filter(|c| match c.rulebase() {
+            Some(_) => collections.iter().any(|w| w.ordered && w.path == c.path),
+            None => collections.iter().any(|w| w.name == c.name),
+        })
+        .collect()
 }
 
-/// The collection a snippet's rules are stored as under `name`, if any.
+/// The collection a snippet's objects are stored as under `name`, if any.
 pub fn snippet_collection_named(name: &str) -> Option<&'static Collection> {
     let (_, c) = collection_named(name)?;
-    let own = c.snippet_collection()?;
-    (own.name == c.name).then_some(own)
+    c.in_snippets().then_some(c)
 }
 
 /// The snippet rules a snapshot from before item 18 holds.
@@ -2019,6 +2067,7 @@ impl ScmClient {
     /// snapshot holding one could not be read back.
     ///
     /// `extra` query pairs go between `folder` and the paging parameters.
+    #[cfg(test)]
     pub fn list_all(
         &mut self,
         path: &str,
@@ -2044,6 +2093,18 @@ impl ScmClient {
     /// worker factory does nothing here and sends every request when it is
     /// asked for.
     pub fn prefetch(&mut self, listings: &[(&Collection, &str)]) -> Result<(), ClientError> {
+        let listings: Vec<(&Collection, Container)> = listings
+            .iter()
+            .map(|(c, folder)| (*c, Container::Folder(folder)))
+            .collect();
+        self.prefetch_in(&listings)
+    }
+
+    /// As `prefetch`, for listings of folders and of snippets.
+    pub fn prefetch_in(
+        &mut self,
+        listings: &[(&Collection, Container)],
+    ) -> Result<(), ClientError> {
         let Some(factory) = &self.workers else {
             return Ok(());
         };
@@ -2053,9 +2114,9 @@ impl ScmClient {
         let token = self.auth.token(self.transport.as_ref())?;
         let urls: Vec<String> = listings
             .iter()
-            .map(|(c, folder)| {
+            .map(|(c, container)| {
                 let size = c.page_size.unwrap_or(self.page_size).to_string();
-                let mut query = vec![("folder", *folder)];
+                let mut query = vec![container.pair()];
                 query.extend_from_slice(c.query);
                 if c.answer == Answer::Paged {
                     query.extend([("limit", size.as_str()), ("offset", "0")]);
@@ -2063,32 +2124,25 @@ impl ScmClient {
                 format!("{BASE_URL}{}?{}", c.path, http::encode_pairs(&query))
             })
             .collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let answers = std::sync::Mutex::new(Vec::new());
-        std::thread::scope(|scope| {
-            for _ in 0..self.jobs.min(urls.len()) {
-                scope.spawn(|| {
-                    let Ok(transport) = factory() else {
-                        return;
-                    };
-                    loop {
-                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(url) = urls.get(at) else {
-                            return;
-                        };
-                        let request =
-                            Request::get(url).header("Authorization", format!("Bearer {token}"));
-                        let answer = transport.send(&request);
-                        if let Ok(mut done) = answers.lock() {
-                            done.push((url.clone(), answer));
-                        }
-                    }
-                });
-            }
-        });
+        let answers = fetch_ahead(factory, self.jobs, &token, &urls);
         self.prefetched.clear();
-        self.prefetched
-            .extend(answers.into_inner().unwrap_or_default());
+        self.prefetched.extend(answers);
+        Ok(())
+    }
+
+    /// Sends a GET for each of `urls` on the worker threads and keeps the
+    /// answers, as `prefetch` does for list requests.
+    fn prefetch_urls(&mut self, urls: Vec<String>) -> Result<(), ClientError> {
+        let Some(factory) = &self.workers else {
+            return Ok(());
+        };
+        if urls.len() < 2 {
+            return Ok(());
+        }
+        let token = self.auth.token(self.transport.as_ref())?;
+        let answers = fetch_ahead(factory, self.jobs, &token, &urls);
+        self.prefetched.clear();
+        self.prefetched.extend(answers);
         Ok(())
     }
 
@@ -2100,37 +2154,56 @@ impl ScmClient {
         collection: &Collection,
         folder: &str,
     ) -> Result<Vec<Value>, ClientError> {
+        self.list_in(collection, Container::Folder(folder))
+    }
+
+    /// Lists `collection` for a folder or a snippet. A snippet's listing
+    /// also holds the predefined objects every snippet sees (seen live),
+    /// so the caller keeps the items it wants. A count in place of the
+    /// items (see `is_count_only`) means the place does not have the
+    /// collection.
+    pub fn list_in(
+        &mut self,
+        collection: &Collection,
+        container: Container,
+    ) -> Result<Vec<Value>, ClientError> {
+        let unavailable = |what: &str| {
+            let (path, status, body) = (collection.path.to_string(), 200, what.to_string());
+            match container {
+                Container::Folder(_) => ClientError::FolderUnavailable { path, status, body },
+                Container::Snippet(_) => ClientError::SnippetUnavailable { path, status, body },
+            }
+        };
         if collection.answer != Answer::Paged {
-            return self.list_unpaged(collection, folder);
+            return self.list_unpaged(collection, container, &unavailable);
         }
         let usual = self.page_size;
         if let Some(size) = collection.page_size {
             self.page_size = size;
         }
-        let listed = self.list_all(collection.path, folder, collection.query);
+        let mut query = vec![container.pair()];
+        query.extend_from_slice(collection.query);
+        let listed = self.list_paged(collection.path, &query);
         self.page_size = usual;
         match listed {
-            Ok(items) if is_count_only(&items) => Err(ClientError::FolderUnavailable {
-                path: collection.path.to_string(),
-                status: 200,
-                body: "a count and no rules".to_string(),
-            }),
+            Ok(items) if is_count_only(&items) => Err(unavailable("a count and no rules")),
             other => other,
         }
     }
 
-    /// Lists a collection whose answer is not paged: one GET with `folder`
-    /// and the collection's fixed query, and no `limit` or `offset`. A
-    /// `Bare` answer must be an array of objects. An `Object` answer must
-    /// be one object, which is the only item; an empty object means the
-    /// folder has none. An object that holds only a count is what the API
-    /// sends for a folder it does not serve (see `is_count_only`), and the
-    /// envelope of a paged list is an error, so neither is stored as the
-    /// settings object.
+    /// Lists a collection whose answer is not paged: one GET with the
+    /// container and the collection's fixed query, and no `limit` or
+    /// `offset`. A `Bare` answer must be an array of objects. An `Object`
+    /// answer must be one object, which is the only item; an empty object
+    /// means the folder has none. An object that holds only a count is what
+    /// the API sends for a folder it does not serve (see `is_count_only`),
+    /// and the envelope of a paged list is an error, so neither is stored
+    /// as the settings object.
     fn list_unpaged(
         &mut self,
         collection: &Collection,
-        folder: &str,
+        container: Container,
+        unavailable: &dyn Fn(&str) -> ClientError,
     ) -> Result<Vec<Value>, ClientError> {
         let path = collection.path;
         let invalid = |msg: String| ClientError::InvalidJson {
@@ -2138,7 +2211,7 @@ impl ScmClient {
             path: path.to_string(),
             msg,
         };
-        let mut query = vec![("folder", folder)];
+        let mut query = vec![container.pair()];
         query.extend_from_slice(collection.query);
         let body = self.get_json(path, &query)?;
         match (collection.answer, body) {
@@ -2146,11 +2219,7 @@ impl ScmClient {
             (Answer::Object, body @ Value::Object(_))
                 if is_count_only(std::slice::from_ref(&body)) =>
             {
-                Err(ClientError::FolderUnavailable {
-                    path: path.to_string(),
-                    status: 200,
-                    body: "a count and no settings object".to_string(),
-                })
+                Err(unavailable("a count and no settings object"))
             }
             (Answer::Object, Value::Object(fields)) if is_paged_envelope(&fields) => Err(invalid(
                 "the response is a paged list and not one object".to_string(),
@@ -2168,6 +2237,7 @@ impl ScmClient {
     /// Lists the items of `path` that the snippet `snippet` holds, with the
     /// same paging checks as `list_all`. `extra` query pairs go between
     /// `snippet` and the paging parameters.
+    #[cfg(test)]
     pub fn list_snippet(
         &mut self,
         path: &str,
@@ -2303,22 +2373,35 @@ impl ScmClient {
     /// `folder` in the body, so it is written there. See `write_body` for
     /// what is refused. The request is sent once; a name that already exists
     /// is a 409 per the spec.
+    #[cfg(test)]
     pub fn create(
         &mut self,
         collection: &Collection,
         folder: &str,
         object: &Value,
     ) -> Result<Value, ClientError> {
+        self.create_in(collection, Container::Folder(folder), object)
+    }
+
+    /// As `create`, in a folder or in a snippet. A snippet takes the place
+    /// of the folder in the body (`"snippet": "<name>"`, seen live for
+    /// tags, addresses, variables, and security rules of a custom snippet).
+    pub fn create_in(
+        &mut self,
+        collection: &Collection,
+        container: Container,
+        object: &Value,
+    ) -> Result<Value, ClientError> {
         if collection.address == Address::Whole {
             return Err(no_request(collection, "create"));
         }
-        let body = write_body(collection, folder, object)?;
+        let body = write_body_in(collection, container, object)?;
         if collection.address == Address::Name {
             named(body.get("name").and_then(Value::as_str))?;
         }
         let mut query = collection.query.to_vec();
         if collection.folder_in == FolderIn::Query {
-            query.push(("folder", folder));
+            query.push(container.pair());
         }
         let resp = self.send(Method::Post, collection.path, &query, Some(&body))?;
         parse_object(Method::Post, collection.path, &resp)
@@ -2328,6 +2411,7 @@ impl ScmClient {
     ///
     /// `PUT <collection path>/<id>` with no query (the spec lists none, also
     /// for security rules). The body is built as for `create`.
+    #[cfg(test)]
     pub fn update(
         &mut self,
         collection: &Collection,
@@ -2335,11 +2419,22 @@ impl ScmClient {
         folder: &str,
         object: &Value,
     ) -> Result<Value, ClientError> {
+        self.update_in(collection, id, Container::Folder(folder), object)
+    }
+
+    /// As `update`, for an object of a folder or of a snippet.
+    pub fn update_in(
+        &mut self,
+        collection: &Collection,
+        id: &str,
+        container: Container,
+        object: &Value,
+    ) -> Result<Value, ClientError> {
         if collection.address != Address::Id {
             return Err(no_request(collection, "update by id"));
         }
         let path = item_path(collection.path, id)?;
-        let body = write_body(collection, folder, object)?;
+        let body = write_body_in(collection, container, object)?;
         let resp = self.send(Method::Put, &path, &[], Some(&body))?;
         parse_object(Method::Put, &path, &resp)
     }
@@ -2483,7 +2578,15 @@ impl ScmClient {
         api: &TenantApi,
         c: &TenantCollection,
     ) -> Result<Vec<Value>, ClientError> {
-        let Paging::OffsetWithTotalItems = api.paging;
+        if api.paging == Paging::OffsetWithTotal {
+            let usual = std::mem::replace(
+                &mut self.page_size,
+                self.tenant_page_size.unwrap_or(api.page_size),
+            );
+            let listed = self.list_paged(c.list_path, &[]);
+            self.page_size = usual;
+            return listed;
+        }
         let path = c.list_path;
         let fail = |msg: String| ClientError::Pagination {
             path: path.to_string(),
@@ -2610,6 +2713,44 @@ impl ScmClient {
         )))
     }
 
+    /// Reads each of `items` by its id (`GET <list_path>/<id>`) and adds
+    /// the fields of `TenantCollection::detail` that the listing left out;
+    /// a field the listing gave is kept, and every other key of the answer
+    /// is dropped. An item without a UUID id is left as it is. The requests
+    /// go through the prefetch workers first.
+    pub fn tenant_details(
+        &mut self,
+        c: &TenantCollection,
+        items: &mut [Value],
+    ) -> Result<(), ClientError> {
+        let paths: Vec<Option<String>> = items
+            .iter()
+            .map(|item| {
+                let id = item.get(c.id_key).and_then(Value::as_str)?;
+                is_uuid(id).then(|| format!("{}/{id}", c.list_path))
+            })
+            .collect();
+        let urls: Vec<String> = paths
+            .iter()
+            .flatten()
+            .map(|path| format!("{BASE_URL}{path}"))
+            .collect();
+        self.prefetch_urls(urls)?;
+        for (item, path) in items.iter_mut().zip(&paths) {
+            let Some(path) = path else { continue };
+            let detail = self.get_json(path, &[])?;
+            let (Some(fields), Value::Object(found)) = (item.as_object_mut(), detail) else {
+                continue;
+            };
+            for (key, value) in found {
+                if c.detail.contains(&key.as_str()) {
+                    fields.entry(key).or_insert(value);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Creates an object in a tenant-level collection and returns the
     /// object the server stored, which carries the new id.
     /// `POST <create_path>` with `body` as it is; the caller builds it with
@@ -2642,13 +2783,20 @@ impl ScmClient {
 
     /// Deletes the object `id` of a tenant-level collection:
     /// `DELETE <delete_path>/<id>` with no query and no body. The answer's
-    /// body is ignored. Sent once.
+    /// body is ignored. Sent once. A collection that is never deleted from
+    /// (`TenantCollection::deletes`) is refused before anything is sent.
     pub fn tenant_delete(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
         id: &str,
     ) -> Result<(), ClientError> {
+        if !c.deletes || c.delete_path.is_empty() {
+            return Err(ClientError::BadArgument(format!(
+                "scmuggler never deletes a {} of tenant {}",
+                c.noun, api.name
+            )));
+        }
         let path = item_path(c.delete_path, id)?;
         self.send_to(api.base_url, Method::Delete, &path, &[], None)?;
         Ok(())
@@ -2759,6 +2907,40 @@ impl ScmClient {
             }
         }
     }
+}
+
+/// Sends a GET with `token` for each URL on up to `jobs` threads, each with
+/// a transport of its own from `factory`, and returns the answers by URL.
+fn fetch_ahead(
+    factory: &TransportFactory,
+    jobs: usize,
+    token: &str,
+    urls: &[String],
+) -> Vec<(String, Result<Response, HttpError>)> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let answers = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(urls.len()) {
+            scope.spawn(|| {
+                let Ok(transport) = factory() else {
+                    return;
+                };
+                loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(url) = urls.get(at) else {
+                        return;
+                    };
+                    let request =
+                        Request::get(url).header("Authorization", format!("Bearer {token}"));
+                    let answer = transport.send(&request);
+                    if let Ok(mut done) = answers.lock() {
+                        done.push((url.clone(), answer));
+                    }
+                }
+            });
+        }
+    });
+    answers.into_inner().unwrap_or_default()
 }
 
 /// True for the answer two rulebases give in place of a rule listing for a
@@ -2967,32 +3149,73 @@ fn no_request(collection: &Collection, what: &str) -> ClientError {
 /// leaves such objects out already; this is the second line. Messages never
 /// quote the object.
 fn write_body(collection: &Collection, folder: &str, object: &Value) -> Result<Value, ClientError> {
+    write_body_in(collection, Container::Folder(folder), object)
+}
+
+/// The snippets that hold the predefined objects: `predefined-snippet` is
+/// in the snippets listing, and `predefined` is the `snippet` value of the
+/// objects every snippet's listing repeats (seen live). No write names one.
+const LOCKED_SNIPPETS: &[&str] = &[crate::scope::PREDEFINED_SNIPPET, "predefined"];
+
+/// As `write_body`, for a folder or a snippet. For a snippet the body
+/// carries `snippet` in place of `folder`; an object that names a folder,
+/// a device, or another snippet is refused, and so is a collection that
+/// does not exist in a snippet or does not take its container in the body.
+fn write_body_in(
+    collection: &Collection,
+    container: Container,
+    object: &Value,
+) -> Result<Value, ClientError> {
     let bad = |msg: &str| Err(ClientError::BadArgument(msg.to_string()));
     never_written(collection)?;
     let Some(map) = object.as_object() else {
         return bad("the object to write must be a JSON object");
     };
-    if folder.is_empty() {
-        return bad("the folder name is empty");
+    let (own_key, name) = container.pair();
+    if name.is_empty() {
+        return bad(match container {
+            Container::Folder(_) => "the folder name is empty",
+            Container::Snippet(_) => "the snippet name is empty",
+        });
     }
-    if map.contains_key("snippet") || map.contains_key("device") {
-        return bad("the object is defined in a snippet or on a device, not in a folder");
+    match container {
+        Container::Folder(_) => {
+            if map.contains_key("snippet") || map.contains_key("device") {
+                return bad("the object is defined in a snippet or on a device, not in a folder");
+            }
+        }
+        Container::Snippet(snippet) => {
+            if LOCKED_SNIPPETS.contains(&snippet) {
+                return bad("the snippet holds predefined objects, which are never written");
+            }
+            if !collection.in_snippets() || collection.folder_in != FolderIn::Body {
+                return bad("the collection has no write request for a snippet");
+            }
+            if map.contains_key("folder") || map.contains_key("device") {
+                return bad("the object is defined in a folder or on a device, not in a snippet");
+            }
+        }
     }
-    match map.get("folder") {
-        None => {}
-        Some(Value::String(own)) if own == folder => {}
-        Some(_) => return bad("the object's folder field does not name the target folder"),
+    match (map.get(own_key), container) {
+        (None, _) => {}
+        (Some(Value::String(own)), _) if own == name => {}
+        (Some(_), Container::Folder(_)) => {
+            return bad("the object's folder field does not name the target folder")
+        }
+        (Some(_), Container::Snippet(_)) => {
+            return bad("the object's snippet field does not name the target snippet")
+        }
     }
     if crate::snapshot::has_secret_field(object, collection.secrets) {
         return bad("the object has a value in a secret field, which is never sent");
     }
     let mut map = map.clone();
     map.remove("id");
-    match collection.folder_in {
-        FolderIn::Body => {
-            map.insert("folder".to_string(), Value::from(folder));
+    match (collection.folder_in, container) {
+        (FolderIn::Body, _) => {
+            map.insert(own_key.to_string(), Value::from(name));
         }
-        FolderIn::Query | FolderIn::Nowhere => {
+        (FolderIn::Query | FolderIn::Nowhere, _) => {
             map.remove("folder");
         }
     }
@@ -3001,8 +3224,18 @@ fn write_body(collection: &Collection, folder: &str, object: &Value) -> Result<V
 
 /// Why `create` or `update` would refuse to send `object` to `folder`, so
 /// the import planner can leave such an object out before anything is sent.
+#[cfg(test)]
 pub fn write_refusal(collection: &Collection, folder: &str, object: &Value) -> Option<String> {
-    match write_body(collection, folder, object) {
+    write_refusal_in(collection, Container::Folder(folder), object)
+}
+
+/// As `write_refusal`, for a folder or a snippet.
+pub fn write_refusal_in(
+    collection: &Collection,
+    container: Container,
+    object: &Value,
+) -> Option<String> {
+    match write_body_in(collection, container, object) {
         Err(ClientError::BadArgument(msg)) => Some(msg),
         _ => None,
     }
@@ -3719,12 +3952,21 @@ mod tests {
         }
         assert_eq!(of("tags").rulebase(), None);
         assert!(of("tags").other_rulebase().is_none() && of("tags").snippet_collection().is_none());
-        let picked = snippet_collections(&[of("tags"), of("nat-rules-post"), of("security-rules")]);
+        let picked = snippet_collections(&[
+            of("tags"),
+            of("nat-rules-post"),
+            of("security-rules"),
+            of("remote-networks"),
+            of("applications"),
+        ]);
         let names: Vec<&str> = picked.iter().map(|c| c.name).collect();
-        assert_eq!(names, ["security-rules", "nat-rules"]);
+        assert_eq!(names, ["tags", "security-rules", "nat-rules"]);
         assert!(snippet_collection_named("nat-rules").is_some());
         assert!(snippet_collection_named("nat-rules-post").is_none());
-        assert!(snippet_collection_named("tags").is_none());
+        assert!(snippet_collection_named("tags").is_some());
+        assert!(snippet_collection_named("remote-networks").is_none());
+        assert!(snippet_collection_named("applications").is_none());
+        assert!(snippet_collection_named("no such collection").is_none());
     }
 
     #[test]
@@ -3756,6 +3998,9 @@ mod tests {
                     "{}",
                     c.name
                 );
+            } else if c.name == "variables" {
+                assert_eq!(c.strip, ["used_in", "overridden"]);
+                assert!(c.sets.is_empty());
             } else {
                 assert!(c.strip.is_empty() && c.sets.is_empty(), "{}", c.name);
             }
@@ -8259,6 +8504,472 @@ mod tests {
                 assert_eq!(err.write_outcome(), WriteOutcome::Unknown, "{err}");
                 assert_eq!(t.shaped_requests().len(), 1, "sent once");
             }
+        }
+    }
+
+    mod item_20 {
+        use super::*;
+        use crate::scope;
+
+        const UUID_A: &str = "00000000-0000-4000-8000-0000000000a1";
+        const UUID_B: &str = "00000000-0000-4000-8000-0000000000b2";
+
+        /// The listings of a snippet go through the prefetch workers like
+        /// the listings of a folder, with `snippet` in place of `folder`.
+        #[test]
+        fn the_listings_of_a_snippet_are_fetched_ahead_and_used_once() {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            let (mut c, workers) = client_with_workers(&t, 2);
+            let listings = [
+                (of("tags"), Container::Snippet("example snippet")),
+                (of("security-rules"), Container::Snippet("example snippet")),
+                (of("update-schedule"), Container::Snippet("example snippet")),
+            ];
+            c.prefetch_in(&listings).unwrap();
+            let mut urls: Vec<String> = workers
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(u, _)| u.clone())
+                .collect();
+            urls.sort();
+            assert_eq!(
+                urls,
+                [
+                    format!("{API}/config/device/v1/update-schedule?snippet=example%20snippet"),
+                    format!(
+                        "{API}/config/objects/v1/tags?snippet=example%20snippet&limit=2&offset=0"
+                    ),
+                    format!(
+                        "{API}/config/security/v1/security-rules?snippet=example%20snippet&\
+                         position=pre&limit=2&offset=0"
+                    ),
+                ]
+            );
+            t.respond_snippet("tags", 200, &page_with_total(&["later"], 3));
+            let tags = c
+                .list_in(of("tags"), Container::Snippet("example snippet"))
+                .unwrap();
+            assert_eq!(names(&tags), ["ahead-1", "ahead-2", "later"]);
+            assert_eq!(
+                t.requests().len() + t.snippet_requests().len(),
+                2,
+                "the token and page two"
+            );
+        }
+
+        #[test]
+        fn a_bare_list_of_a_snippet_is_asked_without_paging() {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond_snippet(
+                "update-schedule",
+                200,
+                r#"[{"snippet": "s", "update_schedule": {}}]"#,
+            );
+            let items = client(&t, 200)
+                .list_in(of("update-schedule"), Container::Snippet("s"))
+                .unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(
+                t.snippet_requests()[0].url,
+                format!("{API}/config/device/v1/update-schedule?snippet=s")
+            );
+        }
+
+        /// A count in place of a snippet's objects, and the refusal body,
+        /// say that the snippet is not available, whatever the collection.
+        #[test]
+        fn a_snippet_the_api_does_not_know_is_unavailable_for_an_object_collection_too() {
+            let missing = api_fixture("error-snippet-missing.json");
+            let count = api_fixture("rules-count-only.json");
+            for (status, body) in [(400, missing), (200, count)] {
+                let t = FakeTransport::default();
+                t.respond(200, &token_body("tok-1", 900));
+                t.respond_snippet("tags", status, &body);
+                let err = client(&t, 200)
+                    .list_in(of("tags"), Container::Snippet("example-unused"))
+                    .unwrap_err();
+                assert!(
+                    matches!(err, ClientError::SnippetUnavailable { status: s, .. } if s == status),
+                    "{err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn create_and_update_in_a_snippet_carry_the_snippet_in_the_body() {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond(201, r#"{"id": "x", "name": "t"}"#);
+            t.respond(201, r#"{"id": "x", "name": "r"}"#);
+            t.respond(200, r#"{"id": "x", "name": "t"}"#);
+            let mut c = client(&t, 200);
+            let tag = json!({"id": "old", "name": "t", "snippet": "mine", "color": "Red"});
+            c.create_in(of("tags"), Container::Snippet("mine"), &tag)
+                .unwrap();
+            let rule = json!({"name": "r", "action": "allow"});
+            c.create_in(of("security-rules"), Container::Snippet("mine"), &rule)
+                .unwrap();
+            c.update_in(of("tags"), UUID_A, Container::Snippet("mine"), &tag)
+                .unwrap();
+            let requests = t.requests();
+            let sent: Vec<(Method, String, &str)> = requests[1..]
+                .iter()
+                .map(|r| (r.method, r.url.replace(API, ""), body_text(r)))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    (
+                        Method::Post,
+                        "/config/objects/v1/tags".to_string(),
+                        r#"{"color":"Red","name":"t","snippet":"mine"}"#
+                    ),
+                    (
+                        Method::Post,
+                        "/config/security/v1/security-rules?position=pre".to_string(),
+                        r#"{"action":"allow","name":"r","snippet":"mine"}"#
+                    ),
+                    (
+                        Method::Put,
+                        format!("/config/objects/v1/tags/{UUID_A}"),
+                        r#"{"color":"Red","name":"t","snippet":"mine"}"#
+                    ),
+                ]
+            );
+            assert!(t.requests()[1..].iter().all(|r| !r.retry_safe));
+        }
+
+        /// What cannot be written into a snippet is refused before a token
+        /// is asked for.
+        #[test]
+        fn a_write_into_a_snippet_that_the_registry_forbids_sends_nothing() {
+            let t = FakeTransport::default();
+            let mut c = client(&t, 200);
+            let cases: [(&str, Value, &str); 7] = [
+                (
+                    "tags",
+                    json!({"name": "t", "folder": "Shared"}),
+                    "defined in a folder",
+                ),
+                (
+                    "tags",
+                    json!({"name": "t", "device": "d"}),
+                    "defined in a folder",
+                ),
+                (
+                    "tags",
+                    json!({"name": "t", "snippet": "other"}),
+                    "does not name the target snippet",
+                ),
+                (
+                    "tags",
+                    json!({"name": "t", "snippet": 7}),
+                    "does not name the target snippet",
+                ),
+                (
+                    "remote-networks",
+                    json!({"name": "n"}),
+                    "no write request for a snippet",
+                ),
+                (
+                    "security-rules-post",
+                    json!({"name": "r"}),
+                    "no write request for a snippet",
+                ),
+                ("certificates", json!({"name": "c"}), "never writes"),
+            ];
+            for (collection, object, needle) in cases {
+                let c_ = of(collection);
+                let err = c
+                    .create_in(c_, Container::Snippet("mine"), &object)
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, ClientError::BadArgument(m) if m.contains(needle)),
+                    "{collection}: {err}"
+                );
+                assert!(write_refusal_in(c_, Container::Snippet("mine"), &object).is_some());
+            }
+            let secret = json!({"name": "p", "bind_password": "x"});
+            let ldap = of("ldap-server-profiles");
+            assert!(c
+                .create_in(ldap, Container::Snippet("mine"), &secret)
+                .is_err());
+            assert!(c
+                .create_in(of("tags"), Container::Snippet(""), &json!({"name": "t"}))
+                .is_err());
+            assert!(t.all_requests().is_empty());
+        }
+
+        #[test]
+        fn the_collections_a_snippet_holds_are_the_unbound_ones_and_the_pre_rulebases() {
+            for c in all_collections() {
+                let expected = c.bound_to.is_empty()
+                    && c.rulebase() != Some(Rulebase::Post)
+                    && !ON_REQUEST_PATHS.iter().any(|o| o.name == c.name);
+                assert_eq!(c.in_snippets(), expected, "{}", c.name);
+                // A write into a snippet puts the snippet in the body.
+                if c.in_snippets() {
+                    assert_eq!(c.folder_in, FolderIn::Body, "{}", c.name);
+                    assert_ne!(c.answer, Answer::Object, "{}", c.name);
+                }
+            }
+            let held = snippet_collections(&default_collections().collect::<Vec<_>>());
+            assert_eq!(held.len(), 121);
+            assert_eq!(held.iter().filter(|c| c.ordered).count(), 10);
+        }
+
+        /// The setup API pages like a config collection, with the checks of
+        /// `list_all`.
+        #[test]
+        fn a_setup_listing_is_paged_by_total_and_fails_on_a_short_one() {
+            let snippets = scope::SETUP.collection(scope::SETUP_SNIPPETS).unwrap();
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond_setup(200, &page_with_total(&["a", "b"], 3));
+            t.respond_setup(200, &page_with_total(&["c"], 3));
+            let mut c = client(&t, 200);
+            c.tenant_page_size = Some(2);
+            let items = c.list_tenant(&scope::SETUP, snippets).unwrap();
+            assert_eq!(names(&items), ["a", "b", "c"]);
+            let urls: Vec<String> = t.setup_requests().into_iter().map(|r| r.url).collect();
+            assert_eq!(
+                urls,
+                [
+                    format!("{API}/config/setup/v1/snippets?limit=2&offset=0"),
+                    format!("{API}/config/setup/v1/snippets?limit=2&offset=2"),
+                ]
+            );
+
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond_setup(200, &page_with_total(&["a"], 3));
+            t.respond_setup(200, &page_with_total(&[], 3));
+            let err = client(&t, 200)
+                .list_tenant(&scope::SETUP, snippets)
+                .unwrap_err();
+            assert!(matches!(err, ClientError::Pagination { .. }), "{err:?}");
+
+            // A 403 is a failure here, not a product the tenant lacks.
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond_setup(403, "{}");
+            let err = client(&t, 200)
+                .list_tenant(&scope::SETUP, snippets)
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::Status { status: 403, .. }),
+                "{err:?}"
+            );
+        }
+
+        #[test]
+        fn the_details_of_a_folder_add_what_the_listing_left_out() {
+            let folders = scope::SETUP.collection(scope::SETUP_FOLDERS).unwrap();
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond_setup(
+                200,
+                &json!({"id": UUID_A, "name": "from-detail", "description": "d", "labels": []})
+                    .to_string(),
+            );
+            let mut items = vec![
+                json!({"id": UUID_A, "name": "A", "parent": ""}),
+                json!({"id": "not a uuid", "name": "B", "parent": "A"}),
+                json!({"name": "C", "parent": "A"}),
+            ];
+            client(&t, 200).tenant_details(folders, &mut items).unwrap();
+            assert_eq!(
+                items[0],
+                json!({"id": UUID_A, "name": "A", "parent": "", "description": "d", "labels": []}),
+                "a field the listing gave is kept"
+            );
+            assert_eq!(items[1].get("description"), None);
+            let urls: Vec<String> = t.setup_requests().into_iter().map(|r| r.url).collect();
+            assert_eq!(urls, [format!("{API}/config/setup/v1/folders/{UUID_A}")]);
+        }
+
+        /// The answer by id also describes the devices of a folder. Only
+        /// the fields the registry names are taken from it.
+        #[test]
+        fn the_details_of_a_folder_take_only_the_allowlisted_keys() {
+            let folders = scope::SETUP.collection(scope::SETUP_FOLDERS).unwrap();
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond_setup(
+                200,
+                &json!({"id": UUID_A, "name": "A", "description": "d", "labels": ["l"],
+                        "snippets": ["s"], "children": ["000000000000001"],
+                        "serial_number": "000000000000001", "model": "m",
+                        "devices": ["000000000000001"],
+                        "last_update": "2026-12-13T00:00:00Z"})
+                .to_string(),
+            );
+            let mut items =
+                vec![json!({"id": UUID_A, "name": "A", "parent": "P", "type": "container"})];
+            client(&t, 200).tenant_details(folders, &mut items).unwrap();
+            assert_eq!(
+                items[0],
+                json!({"id": UUID_A, "name": "A", "parent": "P", "type": "container",
+                       "description": "d", "labels": ["l"], "snippets": ["s"]})
+            );
+            assert_eq!(
+                folders.canonicalize(items),
+                [
+                    json!({"name": "A", "parent": "P", "type": "container", "description": "d",
+                        "labels": ["l"], "snippets": ["s"]})
+                ]
+            );
+        }
+
+        /// No folder, snippet, or label is ever deleted. The client refuses
+        /// the request itself, before a token is asked for.
+        #[test]
+        fn a_delete_in_the_setup_api_is_refused_before_anything_is_sent() {
+            for c in scope::SETUP.collections {
+                assert!(!c.deletes && c.delete_path.is_empty(), "{}", c.name);
+                let t = FakeTransport::default();
+                let err = client(&t, 200)
+                    .tenant_delete(&scope::SETUP, c, UUID_A)
+                    .unwrap_err();
+                assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+                assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+                assert!(t.all_requests().is_empty(), "{}", c.name);
+            }
+        }
+
+        /// The snippets that hold the predefined objects are never written
+        /// to, whatever the planner asks.
+        #[test]
+        fn a_write_into_a_predefined_snippet_is_refused_before_anything_is_sent() {
+            let tag = json!({"name": "t", "color": "Red"});
+            for snippet in ["predefined-snippet", "predefined"] {
+                let to = Container::Snippet(snippet);
+                assert_eq!(
+                    write_refusal_in(of("tags"), to, &tag).as_deref(),
+                    Some("the snippet holds predefined objects, which are never written")
+                );
+                let t = FakeTransport::default();
+                let mut c = client(&t, 200);
+                let created = c.create_in(of("tags"), to, &tag).unwrap_err();
+                let updated = c.update_in(of("tags"), UUID_A, to, &tag).unwrap_err();
+                for err in [created, updated] {
+                    assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+                }
+                assert!(t.all_requests().is_empty(), "{snippet}");
+            }
+            assert_eq!(
+                write_refusal_in(of("tags"), Container::Snippet("mine"), &tag),
+                None
+            );
+        }
+
+        #[test]
+        fn setup_writes_go_to_the_collection_path_and_are_sent_once() {
+            let folders = scope::SETUP.collection(scope::SETUP_FOLDERS).unwrap();
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond_setup(201, r#"{"id": "x"}"#);
+            t.respond_setup(200, r#"{"id": "x"}"#);
+            t.respond_setup(503, "busy");
+            let mut c = client(&t, 200);
+            let body = json!({"name": "New", "parent": "All"});
+            c.tenant_create(&scope::SETUP, folders, &body).unwrap();
+            c.tenant_update(&scope::SETUP, folders, UUID_B, &body)
+                .unwrap();
+            let err = c.tenant_create(&scope::SETUP, folders, &body).unwrap_err();
+            assert_eq!(err.write_outcome(), WriteOutcome::Unknown);
+            let sent: Vec<(Method, String)> = t
+                .setup_requests()
+                .iter()
+                .map(|r| (r.method, r.url.replace(API, "")))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    (Method::Post, "/config/setup/v1/folders".to_string()),
+                    (Method::Put, format!("/config/setup/v1/folders/{UUID_B}")),
+                    (Method::Post, "/config/setup/v1/folders".to_string()),
+                ]
+            );
+            assert!(t.setup_requests().iter().all(|r| !r.retry_safe));
+            assert!(c
+                .tenant_update(&scope::SETUP, folders, "no-uuid", &body)
+                .is_err());
+        }
+
+        #[test]
+        fn a_setup_listing_asks_for_200_items_and_leaves_the_page_size_as_it_was() {
+            let labels = scope::SETUP.collection("labels").unwrap();
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond(200, &page(&[]));
+            let mut c = client(&t, 7);
+            c.list_tenant(&scope::SETUP, labels).unwrap();
+            c.list_all("/config/objects/v1/tags", "Shared", &[])
+                .unwrap();
+            let urls: Vec<String> = t.all_requests().into_iter().map(|r| r.url).collect();
+            assert_eq!(
+                urls[1..],
+                [
+                    format!("{API}/config/setup/v1/labels?limit=200&offset=0"),
+                    format!("{API}/config/objects/v1/tags?folder=Shared&limit=7&offset=0"),
+                ]
+            );
+        }
+
+        /// The setup fixtures through the client: the listings page like
+        /// any config listing, the lock rules read the snippet types, and
+        /// the answer by id of a folder gives up only its config keys.
+        #[test]
+        fn the_setup_fixtures_are_listed_and_the_folder_detail_keeps_only_config() {
+            let labels = scope::SETUP.collection("labels").unwrap();
+            let snippets = scope::SETUP.collection(scope::SETUP_SNIPPETS).unwrap();
+            let folders = scope::SETUP.collection(scope::SETUP_FOLDERS).unwrap();
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond_setup(200, &api_fixture("setup-labels.json"));
+            t.respond_setup(200, &api_fixture("setup-snippets.json"));
+            t.respond_setup(200, &api_fixture("setup-folder.json"));
+            let mut c = client(&t, 200);
+            let listed = c.list_tenant(&scope::SETUP, labels).unwrap();
+            assert_eq!(
+                labels.canonicalize(listed),
+                [json!({"name": "example-label", "description": "An example label"})]
+            );
+            let listed = c.list_tenant(&scope::SETUP, snippets).unwrap();
+            let locks: Vec<(&str, bool)> = listed
+                .iter()
+                .map(|v| (snippets.name_of(v).unwrap(), snippets.is_locked(v)))
+                .collect();
+            assert_eq!(
+                locks,
+                [
+                    ("example-snippet", false),
+                    ("example-predefined", true),
+                    ("example-readonly", true),
+                    ("predefined-snippet", true),
+                ]
+            );
+            let mut branch: Vec<Value> = json::parse(&api_fixture("folders.json")).unwrap()["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["name"] == "example-branch")
+                .cloned()
+                .collect();
+            c.tenant_details(folders, &mut branch).unwrap();
+            assert_eq!(
+                folders.canonicalize(branch),
+                [
+                    json!({"name": "example-branch", "parent": "example-firewalls",
+                        "type": "container", "description": "An example branch folder",
+                        "labels": ["example-label"], "snippets": ["example-snippet"]})
+                ]
+            );
         }
     }
 }

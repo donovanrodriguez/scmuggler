@@ -4,7 +4,7 @@
 //! <snapshot>/
 //!   manifest.yaml              # tsg_id, timestamp, tool version, folders
 //!   <dir>/<collection>.yaml    # sorted sequence, one file per collection
-//!   snippets/<dir>/<rulebase>.yaml       # the rules of one snippet
+//!   snippets/<dir>/<collection>.yaml     # the objects and rules of one snippet
 //!   tenant/<api>/<collection>.yaml       # tenant-level config of one API
 //! ```
 //!
@@ -141,8 +141,8 @@ fn string_list(v: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
-/// One snippet whose rules the snapshot holds, in
-/// `snippets/<dir>/<rulebase>.yaml` (see `Snippets::collections`).
+/// One snippet whose objects and rules the snapshot holds, in
+/// `snippets/<dir>/<collection>.yaml` (see `Snippets::collections`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnippetEntry {
     pub name: String,
@@ -157,18 +157,22 @@ pub struct Snippets {
     /// holds one marker per attached snippet that has rules (see
     /// `is_marker`), and this map is what tells a marker from a rule.
     pub attached: BTreeMap<String, Vec<String>>,
-    /// The snippets with a marker in an exported rule listing, by name.
+    /// The snippets the snapshot holds files of, by name: the ones
+    /// attached to an exported folder or a folder above it, the ones with a
+    /// marker in an exported rule listing, and, in an export of the whole
+    /// tenant, every snippet that is not predefined or read-only.
     pub exported: Vec<SnippetEntry>,
-    /// Snippets with a marker whose rules the API refused to list.
+    /// Snippets the export wanted and the API refused to list.
     pub skipped: Vec<String>,
-    /// The rule collections each exported snippet has a file of (see
+    /// The collections each exported snippet has a file of (see
     /// `client::snippet_collections`). Empty stands for `security-rules`
-    /// alone, which is what a snapshot from before item 18 holds.
+    /// alone, which is what a snapshot from before item 18 holds; one from
+    /// before item 20 lists the ten rule collections.
     pub collections: Vec<String>,
 }
 
 impl Snippets {
-    /// The rule collections each exported snippet has a file of.
+    /// The collections each exported snippet has a file of.
     pub fn held(&self) -> Vec<&str> {
         match self.collections.is_empty() {
             true => vec![crate::client::SNIPPET_SECURITY_RULES],
@@ -566,12 +570,13 @@ fn snippets_from(v: &Value) -> Result<Option<Snippets>> {
         found.collections =
             string_list(list).context("\"snippet_collections\" is not a list of strings")?;
         // A name this version does not know would be a file that is never
-        // read, so its rules would drop out of every comparison unseen.
+        // read, so its objects would drop out of every comparison unseen.
         for (i, name) in found.collections.iter().enumerate() {
             if crate::client::snippet_collection_named(name).is_none() {
                 bail!(
-                    "snippet_collections[{i}] is not a rulebase this version of scmuggler \
-                     knows (the pre rule collection of a rulebase, such as `security-rules`)"
+                    "snippet_collections[{i}] is not a collection this version of scmuggler \
+                     reads for a snippet (a collection that is not bound to folders, or the \
+                     pre rule collection of a rulebase, such as `security-rules`)"
                 );
             }
         }
@@ -945,6 +950,10 @@ pub enum IdLookup<'a> {
 #[derive(Debug, Default)]
 pub struct IdMap {
     ids: BTreeMap<(String, ObjectKey), BTreeSet<String>>,
+    /// The ids of the snippet markers in the rule listings, by collection
+    /// and key. A marker is not addressed by a write; a rule can be moved
+    /// to right below one (seen live).
+    markers: BTreeMap<(String, ObjectKey), BTreeSet<String>>,
     /// The revisions the tenant listed for each tenant-level object, by
     /// API, collection, and name, lowest revision first.
     tenant: BTreeMap<(String, String, String), Vec<scope::Listed>>,
@@ -965,6 +974,28 @@ impl IdMap {
                     .or_default()
                     .insert(id.to_string());
             }
+        }
+    }
+
+    /// Records the id of each snippet marker in `items`, one raw rule
+    /// listing of `listed_folder`.
+    pub fn record_markers(&mut self, collection: &str, listed_folder: &str, items: &[Value]) {
+        for item in items {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                let key = ObjectKey::keyed(collection, item, listed_folder);
+                let ids = self.markers.entry((collection.to_string(), key));
+                ids.or_default().insert(id.to_string());
+            }
+        }
+    }
+
+    /// The id of the marker `key` in `collection`, when every listing gave
+    /// the same one.
+    pub fn marker(&self, collection: &str, key: &ObjectKey) -> Option<&str> {
+        let ids = self.markers.get(&(collection.to_string(), key.clone()))?;
+        match ids.len() {
+            1 => ids.iter().next().map(String::as_str),
+            _ => None,
         }
     }
 
@@ -2093,9 +2124,9 @@ mod tests {
             "{err}"
         );
 
-        // A name that is no pre rule collection is refused, and the error
-        // gives its place and not its text.
-        for unknown in ["future-rules", "nat-rules-post", "tags"] {
+        // A name that is no collection a snippet holds is refused, and the
+        // error gives its place and not its text.
+        for unknown in ["future-rules", "nat-rules-post", "remote-networks"] {
             let text = format!(
                 "attached_snippets: []\nexported_at: \"2026-12-04T10:20:30Z\"\nfolders: []\n\
                  snippet_collections:\n  - security-rules\n  - {unknown}\n\
@@ -2104,7 +2135,7 @@ mod tests {
             let err = Manifest::from_value(&yaml::parse(&text).unwrap()).unwrap_err();
             let err = format!("{err:#}");
             assert!(
-                err.contains("snippet_collections[1] is not a rulebase this version"),
+                err.contains("snippet_collections[1] is not a collection this version"),
                 "{unknown}: {err}"
             );
             assert!(!err.contains(unknown), "{err}");
@@ -2873,5 +2904,27 @@ mod tests {
             assert_eq!(m.before_discovery, expected, "{folders}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_marker_id_is_kept_by_listed_folder_and_only_when_it_is_the_only_one() {
+        let mut ids = IdMap::default();
+        ids.record_markers(
+            "security-rules",
+            "Shared",
+            &[json!({"id": "m1", "name": "s"})],
+        );
+        let key = |folder: &str| ObjectKey {
+            name: Some("s".to_string()),
+            folder: folder.to_string(),
+            snippet: None,
+        };
+        assert_eq!(ids.marker("security-rules", &key("Shared")), Some("m1"));
+        assert_eq!(ids.marker("security-rules", &key("")), None);
+        assert_eq!(ids.marker("nat-rules", &key("Shared")), None);
+        assert_eq!(ids.get("security-rules", &key("Shared")), IdLookup::Unknown);
+        let again = json!({"id": "m2", "name": "s", "folder": "Shared"});
+        ids.record_markers("security-rules", "Shared", &[again]);
+        assert_eq!(ids.marker("security-rules", &key("Shared")), None);
     }
 }

@@ -437,7 +437,7 @@ const ENTRY_OPENERS: [&str; 3] = ["collection(", "device_setting(", "mobile_agen
 /// the two security rulebases, and of every `rulebase(..)` call.
 fn registry_in_the_source() -> Vec<(String, String)> {
     let source = read("src/client.rs");
-    let source = source.split("#[cfg(test)]").next().unwrap();
+    let source = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
     let mut found = Vec::new();
     for opener in ENTRY_OPENERS {
         let mut rest = source;

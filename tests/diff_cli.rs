@@ -2072,8 +2072,7 @@ fn an_older_snapshot_against_one_with_more_rulebases_prints_only_question_lines(
         };
         let no_snippet_rules = |rulebase: &str| {
             format!(
-                "? snippet rules/{rulebase}: not exported to {} (its snippets hold no rules of \
-                 this rulebase), not compared",
+                "? snippet rules/{rulebase}: not exported to {} (its snippets hold no file of this collection), not compared",
                 old.display()
             )
         };
@@ -2135,7 +2134,7 @@ fn an_unknown_snippet_rulebase_in_a_manifest_fails() {
     assert!(errored(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("snippet_collections[2] is not a rulebase this version"),
+        stderr.contains("snippet_collections[2] is not a collection this version"),
         "{stderr}"
     );
     std::fs::remove_dir_all(odd).unwrap();
@@ -2335,4 +2334,227 @@ fn a_collection_no_compared_folder_has_is_not_reported_as_no_differences() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     std::fs::remove_dir_all(a).unwrap();
     std::fs::remove_dir_all(b).unwrap();
+}
+
+/// A snapshot as an export since roadmap item 20 writes it: one folder, the
+/// snippet `mine` with a tags file, and the definitions under
+/// `tenant/setup`. `tag` is the color of the snippet's tag `t`, and `folder`
+/// the description of the folder `Shared`.
+fn setup_snapshot(name: &str, tag: Option<&str>, description: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("diff-cli")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Shared")).unwrap();
+    std::fs::create_dir_all(dir.join("tenant/setup")).unwrap();
+    let mut manifest = String::from(
+        "attached_snippets: []\ncollections:\n  - tags\nexported_at: \"2026-12-13T00:00:00Z\"\n\
+         folders:\n  - dir: Shared\n    name: Shared\nsnippet_collections:\n  - tags\n",
+    );
+    if let Some(color) = tag {
+        manifest.push_str("snippets:\n  - dir: mine\n    name: mine\n");
+        std::fs::create_dir_all(dir.join("snippets/mine")).unwrap();
+        let tags = format!("- color: {color}\n  name: t\n  snippet: mine\n");
+        std::fs::write(dir.join("snippets/mine/tags.yaml"), tags).unwrap();
+    }
+    manifest.push_str(
+        "tenant:\n  - api: setup\n    collections:\n      - labels\n      - snippets\n      \
+         - folders\ntool_version: \"0.1.0\"\ntsg_id: \"1\"\n",
+    );
+    std::fs::write(dir.join("manifest.yaml"), manifest).unwrap();
+    std::fs::write(dir.join("Shared/tags.yaml"), "[]\n").unwrap();
+    std::fs::write(dir.join("tenant/setup/labels.yaml"), "[]\n").unwrap();
+    let snippets = match tag {
+        Some(_) => "- description: made here\n  name: mine\n",
+        None => "[]\n",
+    };
+    std::fs::write(dir.join("tenant/setup/snippets.yaml"), snippets).unwrap();
+    let folders = format!(
+        "- description: {description}\n  name: Shared\n  parent: \"\"\n  type: container\n"
+    );
+    std::fs::write(dir.join("tenant/setup/folders.yaml"), folders).unwrap();
+    dir
+}
+
+/// The objects of a snippet and the definitions of the folders are compared
+/// through the binary: a changed tag of a snippet, and a changed folder.
+#[test]
+fn a_changed_snippet_object_and_a_changed_folder_definition_are_reported() {
+    let a = setup_snapshot("setup-a", Some("Red"), "old text");
+    let b = setup_snapshot("setup-b", Some("Blue"), "new text");
+    let out = run_diff(&a, &b);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout_of(&out);
+    let lines: Vec<&str> = text.lines().skip(2).collect();
+    assert_eq!(
+        lines,
+        [
+            "M snippet mine/tags/t",
+            "  @@ -1,3 +1,3 @@",
+            "  -color: Red",
+            "  +color: Blue",
+            "   name: t",
+            "   snippet: mine",
+            "M tenant setup/folders/Shared",
+            "  @@ -1,3 +1,3 @@",
+            "  -description: old text",
+            "  +description: new text",
+            "   name: Shared",
+            "   parent: \"\"",
+        ]
+    );
+    let same = run_diff(&a, &a);
+    assert_eq!(same.status.code(), Some(0));
+    for dir in [a, b] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A snippet that only one tenant has is a difference when both snapshots
+/// hold the snippet definitions, in the definitions and in its objects.
+#[test]
+fn a_snippet_only_one_tenant_has_is_added_with_its_objects() {
+    let with = setup_snapshot("setup-with", Some("Red"), "text");
+    let without = setup_snapshot("setup-without", None, "text");
+    let out = run_diff(&without, &with);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout_of(&out);
+    let lines: Vec<&str> = text.lines().skip(2).collect();
+    assert_eq!(
+        lines,
+        ["A snippet mine/tags/t", "A tenant setup/snippets/mine"]
+    );
+    for dir in [with, without] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A snapshot whose snippet directory lost a file the manifest names fails,
+/// also for a collection that is no rulebase.
+#[test]
+fn a_missing_object_file_of_a_snippet_fails() {
+    let a = setup_snapshot("setup-lost", Some("Red"), "text");
+    std::fs::remove_file(a.join("snippets/mine/tags.yaml")).unwrap();
+    let out = run_diff(&a, &a);
+    assert!(errored(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("lists the snippet mine, but the snapshot has no tags file"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(a).unwrap();
+}
+
+/// A snapshot with the folder `Shared` and the snippet `mine`, whose
+/// directory holds a file for each of `held`. Every file is empty but
+/// `Shared/variables.yaml` and `Shared/tags.yaml`, which hold `variable`
+/// and `tag`.
+fn held_snapshot(name: &str, held: &[&str], variable: &str, tag: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("diff-cli")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Shared")).unwrap();
+    std::fs::create_dir_all(dir.join("snippets/mine")).unwrap();
+    let all = [
+        "addresses",
+        "services",
+        "tags",
+        "regions",
+        "variables",
+        "security-rules",
+    ];
+    let mut manifest = String::from("attached_snippets: []\ncollections:\n");
+    for collection in all {
+        manifest.push_str(&format!("  - {collection}\n"));
+    }
+    manifest.push_str(
+        "exported_at: \"2026-12-13T00:00:00Z\"\nfolders:\n  - dir: Shared\n    name: Shared\n\
+         ordered_collections:\n  - security-rules\nsnippet_collections:\n",
+    );
+    for collection in held {
+        manifest.push_str(&format!("  - {collection}\n"));
+        std::fs::write(dir.join(format!("snippets/mine/{collection}.yaml")), "[]\n").unwrap();
+    }
+    manifest.push_str(
+        "snippets:\n  - dir: mine\n    name: mine\ntool_version: \"0.1.0\"\ntsg_id: \"1\"\n",
+    );
+    std::fs::write(dir.join("manifest.yaml"), manifest).unwrap();
+    for collection in all {
+        let text = match collection {
+            "variables" => {
+                format!("- folder: Shared\n  name: $gw\n  type: fqdn\n  value: {variable}\n")
+            }
+            "tags" => format!("- color: {tag}\n  folder: Shared\n  name: t\n"),
+            _ => "[]\n".to_string(),
+        };
+        std::fs::write(dir.join(format!("Shared/{collection}.yaml")), text).unwrap();
+    }
+    dir
+}
+
+/// A snapshot from before roadmap item 20 holds only the rules of its
+/// snippets. Against a newer one, the collections its snippets lack get one
+/// `? snippets` line together, and nothing is an add or a delete.
+#[test]
+fn the_collections_the_snippets_of_an_older_snapshot_lack_get_one_line() {
+    let rules = ["security-rules"];
+    let old = held_snapshot("snippets-old", &rules, "a.example.com", "Red");
+    let new = held_snapshot(
+        "snippets-new",
+        &["addresses", "services", "tags", "regions", "security-rules"],
+        "a.example.com",
+        "Red",
+    );
+    let out = run_diff(&old, &new);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout_of(&out);
+    let lines: Vec<&str> = text.lines().skip(2).collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0]
+            .starts_with("? snippets: 4 of the 5 collections of a snippet are not exported to ")
+            && lines[0].ends_with(
+                "snippets-old (it holds only the rules of its snippets, or was limited with \
+             --collection), not compared"
+            ),
+        "{text}"
+    );
+    assert_eq!(
+        lines[1],
+        "no differences in what was compared; 1 marked `?` not compared"
+    );
+    for dir in [old, new] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// `--collection variables` compares the variables and nothing else.
+#[test]
+fn a_diff_limited_to_variables_reports_only_a_changed_variable() {
+    let rules = ["security-rules"];
+    let a = held_snapshot("variables-a", &rules, "a.example.com", "Red");
+    let b = held_snapshot("variables-b", &rules, "b.example.com", "Blue");
+    let out = diff_with(&a, &b, &["--collection", "variables"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout_of(&out);
+    let lines: Vec<&str> = text.lines().skip(2).collect();
+    assert_eq!(
+        lines,
+        [
+            "M Shared/variables/$gw",
+            "  @@ -2,3 +2,3 @@",
+            "   name: $gw",
+            "   type: fqdn",
+            "  -value: a.example.com",
+            "  +value: b.example.com",
+        ]
+    );
+    let whole = stdout_of(&run_diff(&a, &b));
+    assert!(whole.contains("M Shared/tags/t"), "{whole}");
+    let same = diff_with(&a, &a, &["--collection", "variables"]);
+    assert_eq!(same.status.code(), Some(0));
+    for dir in [a, b] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

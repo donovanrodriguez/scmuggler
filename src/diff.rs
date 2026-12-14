@@ -26,6 +26,10 @@ use std::path::{Path, PathBuf};
 /// `./tenant:x`.
 const TENANT_PREFIX: &str = "tenant:";
 
+/// More collections than this that one side's snippets lack get one `?`
+/// line together.
+const MANY_COLLECTIONS: usize = 3;
+
 /// Unchanged lines printed around each change in a unified diff.
 const CONTEXT_LINES: usize = 2;
 
@@ -121,9 +125,29 @@ pub fn run_in(
     // comparison is limited to fewer collections than the default set. A
     // snapshot that holds fewer collections does not limit it: an older
     // snapshot can still hold tenant-level files.
+    // A snippet is read for the collections the snapshot's snippets hold.
+    let snippets = match &named {
+        Some(_) => None,
+        None => sides
+            .iter()
+            .flatten()
+            .find(|s| s.manifest.snippets.is_some())
+            .map(Snapshot::snippet_collections),
+    };
+    if let (Some(held), true) = (&snippets, clients.iter().any(Option::is_some)) {
+        let usual = client::snippet_collections(&to_read).len();
+        if held.len() < usual {
+            eprintln!(
+                "note: the snippets of the snapshot hold {} of the {usual} collections, so no \
+                 other collection is read from the tenant's snippets",
+                held.len()
+            );
+        }
+    }
     let reading = export::Wanted {
         tenant_level: named.as_deref().is_none_or(client::covers_default),
         collections: to_read,
+        snippets,
     };
     for ((slot, client), arg) in sides.iter_mut().zip(clients).zip([a, b]) {
         if let Some((name, (mut client, tsg_id))) = client {
@@ -254,6 +278,11 @@ impl Snapshot {
         }
     }
 
+    /// True when `--map-folder` gave a folder of this side the name `name`.
+    pub fn was_renamed(&self, name: &str) -> bool {
+        self.renamed.contains_key(name)
+    }
+
     /// The name this side is shown by, already escaped.
     pub fn shown(&self) -> &str {
         &self.shown
@@ -315,6 +344,51 @@ impl Snapshot {
     /// (copies inherited from an ancestor an export with `--folder` left
     /// out): the renamed folder's objects would look like those copies.
     pub fn renamed(self, renames: &[(String, String)]) -> Result<Snapshot> {
+        self.rename_with(renames, true)
+    }
+
+    /// As `renamed`, for the names a tenant's folders listing shows
+    /// (`Prisma Access`) in place of the config names (`Shared`). The
+    /// folder definitions keep the listed names, as the API gives them.
+    pub fn with_config_names(self, renames: &[(String, String)]) -> Result<Snapshot> {
+        self.rename_with(renames, false)
+    }
+
+    /// This side with the folder definitions renamed: each pair gives the
+    /// folder a `--map-folder` target names by its config name (`Shared`)
+    /// the name the tenant's folders listing has for it (`Prisma Access`),
+    /// so that it pairs with the tenant's definition of that folder.
+    pub fn with_listed_definitions(mut self, pairs: &[(String, String)]) -> Result<Snapshot> {
+        if pairs.is_empty() {
+            return Ok(self);
+        }
+        let mut files = match std::mem::replace(&mut self.source, Source::Memory(BTreeMap::new())) {
+            Source::Memory(files) => files,
+            dir @ Source::Dir(_) => {
+                self.source = dir;
+                return Ok(self);
+            }
+        };
+        for api in scope::TENANT_APIS {
+            for c in api.collections.iter().filter(|c| c.is_folders) {
+                let key = (snapshot::tenant_dir(api.name), c.name.to_string());
+                for item in files.get_mut(&key).into_iter().flatten() {
+                    for field in [Some(c.name_key), c.parent_key].into_iter().flatten() {
+                        let now = item.get(field).and_then(Value::as_str);
+                        let to = now.and_then(|n| pairs.iter().find(|(config, _)| config == n));
+                        if let (Some((_, listed)), Some(fields)) = (to, item.as_object_mut()) {
+                            let listed = Value::from(listed.as_str());
+                            fields.insert(field.to_string(), listed);
+                        }
+                    }
+                }
+            }
+        }
+        self.source = Source::Memory(files);
+        Ok(self)
+    }
+
+    fn rename_with(self, renames: &[(String, String)], definitions: bool) -> Result<Snapshot> {
         if renames.is_empty() {
             return Ok(self);
         }
@@ -374,11 +448,33 @@ impl Snapshot {
                 );
             }
         }
+        // The folder definitions carry the names of the folders listing,
+        // so a folder is looked up by its config name before it is renamed.
+        let config_name = |listed: &str| -> String {
+            let entries = self.manifest.folders.iter();
+            let found = entries
+                .into_iter()
+                .find(|f| f.listed_as.as_deref() == Some(listed));
+            found.map_or(listed, |f| f.name.as_str()).to_string()
+        };
         for api in scope::TENANT_APIS {
             for c in api.collections {
-                if let TenantHave::Items(items) = self.tenant_have(api, c)? {
-                    files.insert((snapshot::tenant_dir(api.name), c.name.to_string()), items);
+                let TenantHave::Items(mut items) = self.tenant_have(api, c)? else {
+                    continue;
+                };
+                for item in items.iter_mut().filter(|_| c.is_folders && definitions) {
+                    for key in [Some(c.name_key), c.parent_key].into_iter().flatten() {
+                        let Some(now) = item.get(key).and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let known = config_name(now);
+                        let to = target(&known);
+                        if let (true, Some(fields)) = (to != known, item.as_object_mut()) {
+                            fields.insert(key.to_string(), Value::from(to));
+                        }
+                    }
                 }
+                files.insert((snapshot::tenant_dir(api.name), c.name.to_string()), items);
             }
         }
         let mut manifest = self.manifest;
@@ -446,7 +542,7 @@ impl Snapshot {
         }
     }
 
-    /// The rule collections this side holds a file of for every exported
+    /// The collections this side holds a file of for every exported
     /// snippet, in rank order. A name the registry does not know is left
     /// out.
     pub fn snippet_collections(&self) -> Vec<&'static Collection> {
@@ -454,11 +550,8 @@ impl Snapshot {
             return Vec::new();
         };
         let held = data.held();
-        EXPORT_PATHS
-            .iter()
-            .filter(|c| {
-                held.contains(&c.name) && client::snippet_collection_named(c.name).is_some()
-            })
+        client::all_collections()
+            .filter(|c| held.contains(&c.name) && c.in_snippets())
             .collect()
     }
 
@@ -492,6 +585,44 @@ impl Snapshot {
             rules.push((c, self.snippet_items(entry, c.name)?));
         }
         Ok(Some(rules))
+    }
+
+    /// The objects of one collection of the snippet `name` in file order,
+    /// or `None` when this side does not hold the snippet or holds no file
+    /// of that collection for its snippets.
+    pub fn snippet_listing(&self, name: &str, collection: &str) -> Result<Option<Vec<Value>>> {
+        let Some(entry) = self.manifest.snippets.as_ref().and_then(|s| s.entry(name)) else {
+            return Ok(None);
+        };
+        if !self
+            .snippet_collections()
+            .iter()
+            .any(|c| c.name == collection)
+        {
+            return Ok(None);
+        }
+        self.snippet_items(entry, collection).map(Some)
+    }
+
+    /// The tenant's snippet definitions as this side holds them (the
+    /// `snippets` collection of `scope::SETUP`), or `None` when it has
+    /// none. A side with definitions read every snippet that is not locked,
+    /// so a snippet it does not define is not in its tenant.
+    pub fn snippet_definitions(&self) -> Result<Option<Vec<Value>>> {
+        match scope::SETUP.collection(scope::SETUP_SNIPPETS) {
+            Some(c) => self.tenant_listing(&scope::SETUP, c),
+            None => Ok(None),
+        }
+    }
+
+    /// True when this side's tenant has no snippet called `name`: the side
+    /// holds the snippet definitions, and none has that name.
+    fn lacks_snippet(&self, name: &str) -> Result<bool> {
+        let Some(defined) = self.snippet_definitions()? else {
+            return Ok(false);
+        };
+        let named = |v: &Value| v.get("name").and_then(Value::as_str) == Some(name);
+        Ok(!defined.iter().any(named))
     }
 
     /// What this side holds for one collection of a tenant-level API. A
@@ -861,6 +992,10 @@ pub enum Why {
     OrderNotRecorded(Option<Which>),
     /// The side was written before snippet rules were exported.
     SnippetsNotExported(Which),
+    /// The side holds no snippet data because its `--collection` selection
+    /// named no rulebase at a time when only the rules of a snippet were
+    /// exported.
+    SnippetsNotSelected(Which),
     /// The side holds snippet rules, but not of this snippet: its export
     /// did not read it, because it is attached to no folder that export
     /// covered.
@@ -871,6 +1006,9 @@ pub enum Why {
     /// was written before item 18, or its export did not read that
     /// rulebase.
     SnippetCollectionNotExported(Which),
+    /// As `SnippetCollectionNotExported`, for more collections than get a
+    /// line each: how many the side lacks, and how many the other holds.
+    SnippetCollectionsNotExported(Which, usize, usize),
     /// The side holds no tenant-level config at all: it was written before
     /// that was exported, or by an export limited with `--folder`.
     TenantNotExported(Which),
@@ -1034,7 +1172,9 @@ pub fn compare_in(
 
 /// Compares the collections `in_scope`, and tenant-level config when
 /// `whole` is set and no folder is named. Without `whole`, a collection in
-/// scope that neither side holds gets a `NotHeld` item.
+/// scope that neither side holds gets a `NotHeld` item. Inside a snippet
+/// the collections of `in_scope` that exist in one are compared
+/// (`client::snippet_collections`).
 pub fn compare_scoped(
     a: &Snapshot,
     b: &Snapshot,
@@ -1042,7 +1182,7 @@ pub fn compare_scoped(
     in_scope: &[&'static Collection],
     whole: bool,
 ) -> Result<Report> {
-    let with_rules = in_scope.iter().any(|c| c.rulebase().is_some());
+    let of_snippets = client::snippet_collections(in_scope);
     let (man_a, man_b) = (&a.manifest, &b.manifest);
     let folders = folders_to_diff(man_a, man_b, only)?;
     let mut items = Vec::new();
@@ -1166,13 +1306,13 @@ pub fn compare_scoped(
             }
         }
     }
-    if with_rules {
+    if !of_snippets.is_empty() {
         compare_snippets(
             a,
             b,
             &folders,
             !only.is_empty(),
-            in_scope,
+            &of_snippets,
             &mut items,
             &mut warnings,
         )?;
@@ -1200,7 +1340,7 @@ fn compare_snippets(
     b: &Snapshot,
     folders: &[&str],
     marked_only: bool,
-    in_scope: &[&'static Collection],
+    of_snippets: &[&'static Collection],
     items: &mut Vec<Item>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
@@ -1213,11 +1353,24 @@ fn compare_snippets(
         (Some(_), None) => Some(Which::B),
     };
     if let Some(side) = lacking {
+        // A manifest that lists its collections and no rulebase among them
+        // comes from an export limited with `--collection`, not from the
+        // time before snippet rules were exported.
+        let listed = match side {
+            Which::A => &a.manifest.collections,
+            Which::B => &b.manifest.collections,
+        };
+        let is_rulebase =
+            |name: &String| client::collection_named(name).is_some_and(|(_, c)| c.ordered);
+        let why = match !listed.is_empty() && !listed.iter().any(is_rulebase) {
+            true => Why::SnippetsNotSelected(side),
+            false => Why::SnippetsNotExported(side),
+        };
         if !names.is_empty() {
             items.push(Item::SnippetNotCompared {
                 snippet: None,
                 collection: None,
-                why: Why::SnippetsNotExported(side),
+                why,
             });
         }
         return Ok(());
@@ -1226,17 +1379,39 @@ fn compare_snippets(
     let (held_a, held_b) = (a.snippet_collections(), b.snippet_collections());
     let holds = |held: &[&Collection], c: &Collection| held.iter().any(|h| h.name == c.name);
     let mut both: Vec<&'static Collection> = Vec::new();
-    for c in client::snippet_collections(in_scope) {
-        let side = match (holds(&held_a, c), holds(&held_b, c)) {
-            (true, true) => {
-                both.push(c);
-                continue;
-            }
-            (false, true) => Which::A,
-            (true, false) => Which::B,
-            (false, false) => continue,
-        };
-        if !names.is_empty() {
+    let mut lacking: Vec<(&'static Collection, Which)> = Vec::new();
+    for &c in of_snippets {
+        match (holds(&held_a, c), holds(&held_b, c)) {
+            (true, true) => both.push(c),
+            (false, true) => lacking.push((c, Which::A)),
+            (true, false) => lacking.push((c, Which::B)),
+            (false, false) => {}
+        }
+    }
+    // A snapshot from before item 20 holds only the rules of its snippets,
+    // so it lacks more than a hundred collections. Those get one line.
+    for side in [Which::A, Which::B] {
+        let mine: Vec<&'static Collection> = lacking
+            .iter()
+            .filter(|(_, s)| *s == side)
+            .map(|(c, _)| *c)
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        if mine.len() > MANY_COLLECTIONS {
+            let other = match side {
+                Which::A => held_b.len(),
+                Which::B => held_a.len(),
+            };
+            items.push(Item::SnippetNotCompared {
+                snippet: None,
+                collection: None,
+                why: Why::SnippetCollectionsNotExported(side, mine.len(), other),
+            });
+            continue;
+        }
+        for c in mine {
             items.push(Item::SnippetNotCompared {
                 snippet: None,
                 collection: Some(c.name),
@@ -1260,6 +1435,14 @@ fn compare_snippets(
                 items.push(not_compared(Why::SnippetSkipped(Which::A)));
                 continue;
             }
+            // A snippet the other side's tenant does not have is a real
+            // difference: its objects are compared with nothing.
+            (SnippetState::Held(rules), SnippetState::Absent) if b.lacks_snippet(&name)? => {
+                (rules, SnippetRules::new())
+            }
+            (SnippetState::Absent, SnippetState::Held(rules)) if a.lacks_snippet(&name)? => {
+                (SnippetRules::new(), rules)
+            }
             (SnippetState::Held(_), SnippetState::Absent) => {
                 items.push(not_compared(Why::SnippetNotHeld(Which::B)));
                 continue;
@@ -1282,6 +1465,10 @@ fn compare_snippets(
             };
             let mut la = a.load(of(&rules_a, c), &place, false, warnings)?;
             let mut lb = b.load(of(&rules_b, c), &place, false, warnings)?;
+            if !c.ordered {
+                diff_collection(&place, &la, &lb, (false, false), items);
+                continue;
+            }
             pair_copies(&mut la, &mut lb);
             diff_collection(&place, &la, &lb, (true, true), items);
             diff_order(&place, &la, &lb, items);
@@ -1748,9 +1935,14 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
             "not exported to {} (written before snippet rules were exported), not compared",
             shown(s)
         ),
+        Why::SnippetsNotSelected(s) => format!(
+            "not exported to {} (it was limited with --collection to no rulebase, and when it \
+             was written an export read only the rules of a snippet), not compared",
+            shown(s)
+        ),
         Why::SnippetNotHeld(s) => format!(
-            "not exported to {} (the snippet is attached to no folder that export covers), \
-             not compared",
+            "not exported to {} (the snippet is attached to no folder that export covers, and \
+             that export did not read the snippets that are attached to none), not compared",
             shown(s)
         ),
         Why::SnippetSkipped(s) => format!(
@@ -1758,7 +1950,12 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
             shown(s)
         ),
         Why::SnippetCollectionNotExported(s) => format!(
-            "not exported to {} (its snippets hold no rules of this rulebase), not compared",
+            "not exported to {} (its snippets hold no file of this collection), not compared",
+            shown(s)
+        ),
+        Why::SnippetCollectionsNotExported(s, lacks, of) => format!(
+            "{lacks} of the {of} collections of a snippet are not exported to {} (it holds only \
+             the rules of its snippets, or was limited with --collection), not compared",
             shown(s)
         ),
         Why::TenantNotExported(s) => format!(
@@ -1786,10 +1983,19 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
 /// The subject of a `?` line about snippet rules, escaped: every snippet,
 /// one rule collection of every snippet, one snippet, or one rule
 /// collection of one snippet.
-pub fn snippet_subject(snippet: &Option<String>, collection: Option<&str>) -> String {
+pub fn snippet_subject(snippet: &Option<String>, collection: Option<&str>, why: &Why) -> String {
+    if matches!(
+        why,
+        Why::SnippetCollectionsNotExported(..) | Why::SnippetsNotSelected(_)
+    ) {
+        return "snippets".to_string();
+    }
     match (snippet, collection) {
         (None, None) => "snippet rules".to_string(),
-        (None, Some(c)) => format!("snippet rules/{c}"),
+        (None, Some(c)) if client::collection_named(c).is_some_and(|(_, c)| c.ordered) => {
+            format!("snippet rules/{c}")
+        }
+        (None, Some(c)) => format!("snippets/{c}"),
         (Some(name), None) => format!("snippet {}", printable(name)),
         (Some(name), Some(c)) => format!("snippet {}/{c}", printable(name)),
     }
@@ -1873,7 +2079,7 @@ pub fn render(report: &Report) -> String {
                 why,
             } => {
                 let reason = why_not_compared(why, &shown);
-                let subject = snippet_subject(snippet, *collection);
+                let subject = snippet_subject(snippet, *collection, why);
                 out.push_str(&format!("? {subject}: {reason}\n"));
             }
             Item::TenantNotCompared {
@@ -2295,10 +2501,12 @@ mod tests {
                 vec![("lab", a.client(pull_a).0), ("prod", client_b)],
             );
             assert!(!result.unwrap());
-            assert_eq!(
-                lines(&out)[2..],
-                ["folder Branch is only in tenant:lab", "D Branch/tags/t"]
-            );
+            // Without `--folder` the folder definitions are compared too.
+            let mut expected = vec!["folder Branch is only in tenant:lab", "D Branch/tags/t"];
+            if only.is_empty() {
+                expected.push("D tenant setup/folders/Branch");
+            }
+            assert_eq!(lines(&out)[2..], expected);
             assert_eq!(t.requests().len(), 2 + pull_b.len() * EXPORT_PATHS.len());
         }
     }
@@ -3118,7 +3326,8 @@ mod tests {
         assert_eq!(
             rendered(&absent, &held, &[]),
             "? snippet s-all: not exported to absent (the snippet is attached to no folder \
-             that export covers), not compared\n\
+             that export covers, and that export did not read the snippets that are attached \
+             to none), not compared\n\
              no differences in what was compared; 1 marked `?` not compared\n"
         );
         assert_eq!(rendered(&skipped, &skipped, &[]), "no differences\n");
@@ -3922,7 +4131,8 @@ mod tests {
         }
 
         #[test]
-        fn an_older_snapshot_against_a_tenant_with_tenant_config_gets_one_question_mark_line() {
+        fn an_older_snapshot_against_a_tenant_with_tenant_config_gets_one_question_mark_line_per_api(
+        ) {
             let tenant = Tenant::shared("tags", vec![]);
             let base = scratch("tenant-older");
             let snap = base.join("snap");
@@ -3948,7 +4158,12 @@ mod tests {
                          config was exported, or limited with --folder), not compared"
                     )
                     .as_str(),
-                    "no differences in what was compared; 1 marked `?` not compared",
+                    format!(
+                        "? tenant setup: not exported to {side} (written before tenant-level \
+                         config was exported, or limited with --folder), not compared"
+                    )
+                    .as_str(),
+                    "no differences in what was compared; 2 marked `?` not compared",
                 ]
             );
         }
@@ -4281,8 +4496,7 @@ mod tests {
             let new = side("new", Some(vec![rule("r", "decrypt")]));
             let note = |shown: &str| {
                 format!(
-                    "? snippet rules/decryption-rules: not exported to {shown} (its snippets hold \
-                     no rules of this rulebase), not compared\n\
+                    "? snippet rules/decryption-rules: not exported to {shown} (its snippets hold no file of this collection), not compared\n\
                      no differences in what was compared; 1 marked `?` not compared\n"
                 )
             };
@@ -4864,6 +5078,449 @@ mod tests {
             assert!(!result.unwrap());
             assert_eq!(lines(&out)[2], "M Service Connections/bgp-routing/settings");
             assert!(!out.contains("tcp-settings"), "{out}");
+        }
+    }
+
+    mod item_20 {
+        use super::*;
+        use crate::snapshot::{SnippetEntry, Snippets, TenantEntry};
+
+        /// The files of one snippet, by collection.
+        type Held = Vec<(&'static str, Vec<Value>)>;
+
+        /// A side with one folder, `Shared`, the snippets `held` with the
+        /// given files, and, when `defined` is given, the setup data with
+        /// those snippet definitions and the given folder definitions.
+        fn side(
+            shown: &str,
+            held: Vec<(&str, Held)>,
+            collections: &[&'static str],
+            defined: Option<Vec<Value>>,
+            folders: Vec<Value>,
+        ) -> Snapshot {
+            let mut snap = memory(shown, Vec::new());
+            snap.manifest.collections = EXPORT_PATHS.iter().map(|c| c.name.to_string()).collect();
+            let Source::Memory(files) = &mut snap.source else {
+                panic!("memory builds a snapshot in memory")
+            };
+            for c in EXPORT_PATHS.iter().filter(|c| c.name != "tags") {
+                files.insert(("Shared".to_string(), c.name.to_string()), Vec::new());
+            }
+            let mut data = Snippets {
+                collections: collections.iter().map(|c| c.to_string()).collect(),
+                ..Snippets::default()
+            };
+            for (name, given) in held {
+                data.exported.push(SnippetEntry {
+                    name: name.to_string(),
+                    dir: name.to_string(),
+                });
+                for c in collections {
+                    let found = given.iter().find(|(n, _)| n == c);
+                    let items = found.map(|(_, items)| items.clone()).unwrap_or_default();
+                    files.insert((snapshot::snippet_dir(name), c.to_string()), items);
+                }
+            }
+            snap.manifest.snippets = Some(data);
+            if let Some(defined) = defined {
+                let api = &scope::SETUP;
+                let dir = snapshot::tenant_dir(api.name);
+                files.insert((dir.clone(), "labels".to_string()), Vec::new());
+                files.insert((dir.clone(), "snippets".to_string()), defined);
+                files.insert((dir, "folders".to_string()), folders);
+                snap.manifest.tenant = Some(vec![TenantEntry {
+                    api: api.name.to_string(),
+                    collections: api.collections.iter().map(|c| c.name.to_string()).collect(),
+                    unavailable: Vec::new(),
+                }]);
+            }
+            snap
+        }
+
+        fn tag(name: &str, color: &str) -> Value {
+            json!({"name": name, "snippet": "mine", "color": color})
+        }
+
+        const HELD: &[&str] = &["tags", "security-rules"];
+
+        #[test]
+        fn the_objects_of_a_snippet_are_compared_by_name_and_without_order() {
+            let a = side(
+                "a",
+                vec![(
+                    "mine",
+                    vec![("tags", vec![tag("x", "Red"), tag("gone", "Red")])],
+                )],
+                HELD,
+                None,
+                Vec::new(),
+            );
+            let b = side(
+                "b",
+                vec![(
+                    "mine",
+                    vec![("tags", vec![tag("new", "Red"), tag("x", "Blue")])],
+                )],
+                HELD,
+                None,
+                Vec::new(),
+            );
+            let text = rendered(&a, &b, &[]);
+            assert!(
+                text.starts_with("A snippet mine/tags/new\nM snippet mine/tags/x\n"),
+                "{text}"
+            );
+            assert!(text.ends_with("D snippet mine/tags/gone\n"), "{text}");
+            assert!(
+                !text.contains("order changed") && !text.contains("position"),
+                "{text}"
+            );
+            assert!(text.contains("  -color: Red\n  +color: Blue\n"), "{text}");
+        }
+
+        /// A snippet the other tenant does not have is a difference, and one
+        /// the other side did not read is not compared.
+        #[test]
+        fn a_snippet_the_other_tenant_lacks_is_added_and_one_it_did_not_read_is_not_compared() {
+            let mine = || vec![("mine", vec![("tags", vec![tag("x", "Red")])])];
+            let definition = json!({"name": "mine"});
+            let with = side(
+                "with",
+                mine(),
+                HELD,
+                Some(vec![definition.clone()]),
+                Vec::new(),
+            );
+            let without = side("without", Vec::new(), HELD, Some(Vec::new()), Vec::new());
+            assert_eq!(
+                rendered(&without, &with, &[]),
+                "A snippet mine/tags/x\nA tenant setup/snippets/mine\n"
+            );
+            assert_eq!(
+                rendered(&with, &without, &[]),
+                "D snippet mine/tags/x\nD tenant setup/snippets/mine\n"
+            );
+
+            // The tenant has the snippet, and the export did not read it.
+            let unread = side(
+                "unread",
+                Vec::new(),
+                HELD,
+                Some(vec![definition]),
+                Vec::new(),
+            );
+            let text = rendered(&unread, &with, &[]);
+            assert!(
+                text.starts_with("? snippet mine: not exported to unread (the snippet is"),
+                "{text}"
+            );
+            assert!(
+                text.ends_with("no differences in what was compared; 1 marked `?` not compared\n")
+            );
+
+            // A side without the definitions says nothing about its tenant.
+            let older = side("older", Vec::new(), HELD, None, Vec::new());
+            let text = rendered(&older, &with, &[]);
+            assert!(
+                text.starts_with("? snippet mine: not exported to older"),
+                "{text}"
+            );
+            assert!(!text.contains("\nA "), "{text}");
+        }
+
+        /// A snapshot from before item 20 holds the ten rule files of each
+        /// snippet. The many collections it lacks get one line together.
+        #[test]
+        fn the_collections_an_older_snapshots_snippets_lack_get_one_line() {
+            let all: Vec<&'static str> =
+                client::snippet_collections(&client::default_collections().collect::<Vec<_>>())
+                    .iter()
+                    .map(|c| c.name)
+                    .collect();
+            let rules: Vec<&'static str> = all
+                .iter()
+                .copied()
+                .filter(|c| client::collection_named(c).unwrap().1.ordered)
+                .collect();
+            let new = side(
+                "new",
+                vec![("mine", vec![("tags", vec![tag("x", "Red")])])],
+                &all,
+                None,
+                Vec::new(),
+            );
+            let old = side("old", vec![("mine", Vec::new())], &rules, None, Vec::new());
+            let lacking = all.len() - rules.len();
+            assert_eq!(
+                rendered(&old, &new, &[]),
+                format!(
+                    "? snippets: {lacking} of the {} collections of a snippet are not exported \
+                     to old (it holds only the rules of its snippets, or was limited with \
+                     --collection), not compared\n\
+                     no differences in what was compared; 1 marked `?` not compared\n",
+                    all.len()
+                )
+            );
+
+            // Four lacking collections are still more than get a line each.
+            let five = side(
+                "five",
+                vec![("mine", Vec::new())],
+                &["addresses", "services", "tags", "regions", "security-rules"],
+                None,
+                Vec::new(),
+            );
+            let one = side(
+                "one",
+                vec![("mine", Vec::new())],
+                &["security-rules"],
+                None,
+                Vec::new(),
+            );
+            assert_eq!(
+                rendered(&one, &five, &[]),
+                "? snippets: 4 of the 5 collections of a snippet are not exported to one (it \
+                 holds only the rules of its snippets, or was limited with --collection), not \
+                 compared\n\
+                 no differences in what was compared; 1 marked `?` not compared\n"
+            );
+
+            // One lacking collection gets a line of its own.
+            let two = side(
+                "two",
+                vec![("mine", Vec::new())],
+                &["tags", "security-rules"],
+                None,
+                Vec::new(),
+            );
+            let one = side(
+                "one",
+                vec![("mine", Vec::new())],
+                &["security-rules"],
+                None,
+                Vec::new(),
+            );
+            assert_eq!(
+                rendered(&one, &two, &[]),
+                "? snippets/tags: not exported to one (its snippets hold no file of this \
+                 collection), not compared\n\
+                 no differences in what was compared; 1 marked `?` not compared\n"
+            );
+        }
+
+        #[test]
+        fn the_definitions_of_folders_snippets_and_labels_are_compared() {
+            let folder = |name: &str, description: &str, snippets: &[&str]| {
+                let snippets: Vec<Value> = snippets.iter().map(|s| Value::from(*s)).collect();
+                json!({"name": name, "parent": "", "type": "container",
+                       "description": description, "snippets": snippets})
+            };
+            let a = side(
+                "a",
+                Vec::new(),
+                HELD,
+                Some(vec![json!({"name": "mine", "description": "one"})]),
+                vec![folder("Shared", "", &[]), folder("Gone", "", &[])],
+            );
+            let b = side(
+                "b",
+                Vec::new(),
+                HELD,
+                Some(vec![json!({"name": "mine", "description": "two"})]),
+                vec![folder("Shared", "branch offices", &["mine"])],
+            );
+            let text = rendered(&a, &b, &[]);
+            for line in [
+                "M tenant setup/snippets/mine\n",
+                "M tenant setup/folders/Shared\n",
+                "D tenant setup/folders/Gone\n",
+                "  +description: branch offices\n",
+                "  +  - mine\n",
+            ] {
+                assert!(text.contains(line), "{line}: {text}");
+            }
+            // A folder selection leaves the definitions out.
+            assert_eq!(rendered(&a, &b, &["Shared"]), "no differences\n");
+        }
+
+        #[test]
+        fn a_renamed_folder_is_renamed_in_the_definitions_with_its_children() {
+            let folder = |name: &str, parent: &str| json!({"name": name, "parent": parent, "type": "container"});
+            let snap = side(
+                "snap",
+                Vec::new(),
+                HELD,
+                Some(Vec::new()),
+                vec![folder("Shared", "All"), folder("Child", "Shared")],
+            );
+            let renamed = snap
+                .renamed(&[("Shared".to_string(), "Lab".to_string())])
+                .unwrap();
+            assert!(renamed.was_renamed("Lab") && !renamed.was_renamed("Shared"));
+            let folders = scope::SETUP.collection(scope::SETUP_FOLDERS).unwrap();
+            let defined = renamed
+                .tenant_listing(&scope::SETUP, folders)
+                .unwrap()
+                .unwrap();
+            assert_eq!(defined, [folder("Lab", "All"), folder("Child", "Lab")]);
+
+            // A target the tenant lists under another name gets that name.
+            let listed = renamed
+                .with_listed_definitions(&[("Lab".to_string(), "Lab as listed".to_string())])
+                .unwrap();
+            let defined = listed
+                .tenant_listing(&scope::SETUP, folders)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                defined,
+                [
+                    folder("Lab as listed", "All"),
+                    folder("Child", "Lab as listed")
+                ]
+            );
+        }
+
+        #[test]
+        fn three_lacking_collections_get_a_line_each_and_none_without_a_snippet() {
+            let few = side(
+                "few",
+                vec![("mine", Vec::new())],
+                &["security-rules"],
+                None,
+                Vec::new(),
+            );
+            let more = side(
+                "more",
+                vec![("mine", Vec::new())],
+                &["addresses", "services", "tags", "security-rules"],
+                None,
+                Vec::new(),
+            );
+            let text = rendered(&few, &more, &[]);
+            assert_eq!(
+                text.lines()
+                    .filter(|l| l.starts_with("? snippets/"))
+                    .count(),
+                3,
+                "{text}"
+            );
+            assert!(!text.contains("? snippets:"), "{text}");
+
+            // No snippet is in scope, so there is nothing to say.
+            let all: Vec<&'static str> =
+                client::snippet_collections(&client::default_collections().collect::<Vec<_>>())
+                    .iter()
+                    .map(|c| c.name)
+                    .collect();
+            let few = side("few", Vec::new(), &["security-rules"], None, Vec::new());
+            let more = side("more", Vec::new(), &all, None, Vec::new());
+            assert_eq!(rendered(&few, &more, &[]), "no differences\n");
+        }
+
+        #[test]
+        fn a_rename_leaves_a_snippet_that_has_the_folders_name_alone() {
+            let snippet = json!({"name": "Shared", "description": "a snippet"});
+            let snap = side(
+                "snap",
+                Vec::new(),
+                HELD,
+                Some(vec![snippet.clone()]),
+                vec![json!({"name": "Shared", "parent": "All", "type": "container"})],
+            );
+            let renamed = snap
+                .renamed(&[("Shared".to_string(), "Lab".to_string())])
+                .unwrap();
+            let snippets = scope::SETUP.collection(scope::SETUP_SNIPPETS).unwrap();
+            let defined = renamed
+                .tenant_listing(&scope::SETUP, snippets)
+                .unwrap()
+                .unwrap();
+            assert_eq!(defined, [snippet]);
+        }
+
+        /// Against a snapshot whose snippets hold only security rules, the
+        /// tenant's snippets are asked for security rules and nothing else.
+        #[test]
+        fn a_tenant_side_reads_its_snippets_for_what_an_older_snapshot_holds() {
+            let rules = || vec![json!({"id": "1", "name": "b", "snippet": "s", "action": "allow"})];
+            let base = scratch("snippet-older");
+            let snap = base.join("snap");
+            export::export(&mut tenant_with_a_snippet(rules()), "tsg-lab", &snap, &[]).unwrap();
+            let mut manifest = snapshot::read_manifest(&snap).unwrap();
+            manifest.snippets.as_mut().unwrap().collections = Vec::new();
+            snapshot::write_manifest(&snap, &manifest).unwrap();
+
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            let page = |items: Vec<Value>| {
+                let total = items.len();
+                json!({"data": items, "total": total}).to_string()
+            };
+            t.respond(
+                200,
+                &page(vec![
+                    json!({"name": "Shared", "parent": "", "type": "container", "snippets": ["s"]}),
+                ]),
+            );
+            for c in EXPORT_PATHS {
+                let items = match c.name {
+                    "security-rules" => vec![json!({"id": "m", "name": "s", "folder": "Shared"})],
+                    _ => Vec::new(),
+                };
+                t.respond(200, &page(items));
+            }
+            t.respond(200, &page(rules()));
+            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            let (result, out) = run_with(
+                snap.to_str().unwrap(),
+                "tenant:lab",
+                &[],
+                vec![("lab", client)],
+            );
+            assert!(result.unwrap(), "{out}");
+            assert!(t.snippet_requests().is_empty());
+            let asked = t
+                .requests()
+                .iter()
+                .filter(|r| r.url.contains("snippet=s"))
+                .count();
+            assert_eq!(asked, 1);
+        }
+
+        /// A snapshot made with `--collection tags` before item 20 holds no
+        /// snippet data at all, and it was not written before snippet rules
+        /// were exported. The line says what is true for it.
+        #[test]
+        fn a_narrow_older_snapshot_without_snippet_data_is_not_called_older_than_snippet_rules() {
+            let new = side(
+                "new",
+                vec![("mine", vec![("tags", vec![tag("x", "Red")])])],
+                &["tags"],
+                None,
+                Vec::new(),
+            );
+            let mut old = side("old", Vec::new(), &["tags"], None, Vec::new());
+            old.manifest.snippets = None;
+            for s in [&new, &old] {
+                assert!(s.manifest.may_hold("tags"));
+            }
+            let narrow = |mut s: Snapshot| {
+                s.manifest.collections = vec!["tags".to_string()];
+                s
+            };
+            let (new, old) = (narrow(new), narrow(old));
+            let tags = client::collection_named("tags").unwrap().1;
+            let report = compare_in(&old, &new, &[], Some(&[tags])).unwrap();
+            assert_eq!(
+                render(&report).lines().skip(2).collect::<Vec<_>>(),
+                [
+                    "? snippets: not exported to old (it was limited with --collection to no \
+                     rulebase, and when it was written an export read only the rules of a \
+                     snippet), not compared",
+                    "no differences in what was compared; 1 marked `?` not compared",
+                ]
+            );
         }
     }
 }

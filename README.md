@@ -32,11 +32,13 @@ scmuggler import --tenant lab --from ./snapshots/prod --apply  # print the plan,
 
 ## Status
 
-scmuggler is at version 0.1.0 and in early development. It handles 156 kinds
-of folder config (see "Collections" below), among them every rulebase of the
-config API, the device settings, the Prisma Access deployment, and the mobile
-agent config; snippets, folders, variables, labels, and devices as config are
-not handled yet. The table says how far each command has been tested.
+scmuggler is at version 0.1.0 and in early development. It handles 157 kinds
+of config (see "Collections" below), among them every rulebase of the config
+API, the device settings, the Prisma Access deployment, the mobile agent
+config, and variables. It reads them for folders and for snippets, and it
+also handles the folder tree, the snippet definitions, and the labels (see
+"Folder and snippet definitions"). Devices are not handled. The table says how
+far each command has been tested.
 
 | Command | Tested against a real tenant | Notes |
 |---|---|---|
@@ -92,8 +94,9 @@ These parts of `import --apply` were not tried against a real tenant:
   the route lists, authentication portals, auto VPN, and the device context
   collections
 
-- the HTTP 409 answers for folder config (an existing name, a delete of a
-  referenced object)
+- the HTTP 409 answers inside a plan (an existing name, a delete of a
+  referenced object). A direct delete of a tag that an address carried was
+  refused with HTTP 409, as the API spec says
 - writes to the network and identity collections (interfaces, zones, IKE and
   IPsec, server profiles, and the like), which were only read
 - writes to the post rulebase of security rules, and a rule that changes
@@ -102,6 +105,11 @@ These parts of `import --apply` were not tried against a real tenant:
 - an unknown outcome in the middle of a plan (an HTTP 5xx or a lost
   connection after a write was sent), which was tested against a fake API only
 - a profile that names DLP data profiles, and a tenant without AI Security
+- a label on a snippet, a folder below one of the Prisma Access folders, and
+  a rule of a snippet in a rulebase other than the security rules
+
+A fifth round on 2026-12-13 covered snippets, folders, labels, and
+variables. A test snippet with a tag, an address, a variable, and two rules, a test label, and a test folder with the label and the snippet attached and with a variable, an address that uses the variable, and security, NAT, and decryption rules were created in one plan of 14 operations. A second plan updated the tag and the folder, moved a rule of the folder above the snippet's marker, and reordered the snippet's rules (4 operations). A third moved a rule to right below the marker, and a fourth detached the snippet and deleted the objects again (12 operations). Every plan applied as printed, and the diffs against the tenant were clean. The folder, the snippet, and the label were then deleted by hand, because `import` never deletes these, and a diff against the snapshot taken before showed no difference.
 
 Try a new kind of change on a test object first.
 
@@ -230,19 +238,20 @@ before children. With `--folder` (repeatable), only the named folders are
 exported. The name must match exactly, including letter case, and child
 folders are not included.
 
-Without `--collection`, 154 collections are exported; the section
+Without `--collection`, 155 collections are exported; the section
 "Collections" lists them. 130 of them are read for every folder, and 24 exist
 in one folder only and are read there. With `--collection` (repeatable), only
 the named ones are read. The name is the file name without `.yaml`, and the
-word `default` stands for all 154. Two collections, `applications` and
+word `default` stands for all 155. Two collections, `applications` and
 `vulnerability-protection-signatures`, are read only when they are named,
 because every folder lists a whole predefined catalog and answers slowly (two
 to four minutes for one folder on the lab tenant); the second example above
 adds the applications. An export with `--collection` that lacks one of the
-110 collections of the standard kind (every row of the first table under
+111 collections of the standard kind (every row of the first table under
 "Collections")
-leaves out the tenant-level AI Security config, and it reads the rules of the
-snippets only for the rulebases among the names (`nat-rules` or
+leaves out the tenant-level config (AI Security, and the folder, snippet,
+and label definitions), and with them the snippets that are attached to no
+folder. It reads each snippet only for the named collections (`nat-rules` or
 `nat-rules-post` for the NAT rules of the snippets, and so on).
 
 A collection that exists in one folder only is asked for that folder alone.
@@ -256,14 +265,12 @@ exists.
 `--jobs N` sets how many list requests are sent at the same time while a
 folder is read, from 1 to 8. The default is 4. The requests of one folder are
 sent ahead on N connections that stay open for that folder, and the progress lines are then
-printed in the usual order. On the lab tenant a full export sends 1,717 list
-requests and takes about 100 seconds with the default. The 110 requests for
-the rules of the snippets (ten rulebases for each of the eleven snippets that
-are attached to a folder of the lab tenant) are
-sent one after the other and take about a third of that time. Before the
-other rulebases were added, the export sent 1,348 requests and took 66
-seconds with the default, 131 seconds with two
-jobs, and more than five minutes when every request opened its own connection.
+printed in the usual order. The listings of each snippet are sent ahead in
+the same way. On the lab tenant a full export sends 3,325 list requests
+and takes about 170 seconds with the default: 15 folders with up to
+131 collections each, and eleven snippets with 121 collections each. Before
+snippets were read for more than their rules it sent 2,086 requests in about
+130 seconds.
 The API's rate limit is not documented; no request was refused for its rate
 in these runs. Lower the number if you see `retrying` lines.
 
@@ -271,11 +278,12 @@ A snapshot never holds a secret. The API returns passwords and keys in a
 hashed or encrypted form, and export writes `<secret not exported>` in their
 place. "Collections" says which fields this covers.
 
-An export of every folder also reads the tenant-level AI Security (Prisma
-AIRS) config, which belongs to no folder: the custom topics and the security
-profiles, written to `tenant/airs/topics.yaml` and
-`tenant/airs/profiles.yaml`. See "AI Security" below. An export limited with
-`--folder` leaves it out.
+An export of every folder also reads the config that belongs to no folder.
+That is the AI Security (Prisma AIRS) config, written to
+`tenant/airs/topics.yaml` and `tenant/airs/profiles.yaml` (see "AI Security"
+below), and the labels, the snippet definitions, and the folder tree, written
+to `tenant/setup/` (see "Folder and snippet definitions"). An export limited
+with `--folder` leaves both out.
 
 A folder's listing includes the objects it inherits from its parent folders,
 so a full export repeats those objects in the files of every folder below
@@ -287,17 +295,32 @@ rulebase. Such an item has `folder` and `name` and at most a few fixed keys
 (`policy_type` in security rules, `snippet_ref` in SD-WAN rules), and its
 `name` is the snippet's name. It is a marker that shows where the snippet's
 rules sit among the folder's rules, and it is no rule itself. Export keeps
-the markers in the rulebase files, where they carry the order. It then reads
-the rules of every snippet that is attached to an exported folder or to a
-folder above it, with or without a marker, once per rulebase, and writes them
-to `snippets/<snippet>/<rulebase>.yaml` (`security-rules.yaml`,
-`decryption-rules.yaml`, `nat-rules.yaml`, and so on), in the order the API
-lists them. A snippet without rules of a kind gets an empty file for it. On the lab tenant these
-snippets are predefined ones such as `office365` and `optional-default`. A
-snippet the API does not list is skipped with a warning and recorded in the
-manifest. Two attached snippets whose names differ only in letter case cannot
-be in one export, because they would share a directory on a file system that
-ignores case.
+the markers in the rulebase files, where they carry the order.
+
+A snippet is exported like a folder. Export reads every collection that a
+snippet can hold, with or without a marker, and writes what the snippet
+itself defines to `snippets/<snippet>/<collection>.yaml` (`tags.yaml`,
+`addresses.yaml`, `security-rules.yaml`, and so on). A snippet holds the
+collections that are not tied to one folder, which are 121 of the 155 that
+an export reads. Its rules are one list per rulebase, in the order the API
+lists them, in the file of the pre rulebase. A collection the snippet has
+nothing of gets an empty file. The objects that every snippet sees, such as
+the predefined services, are not written there. `applications` and
+`vulnerability-protection-signatures` are read for folders only.
+
+These snippets are exported:
+
+- every snippet that is attached to an exported folder or to a folder above it
+- every snippet with a marker in an exported rule listing
+- in an export of every folder with the standard collections, every snippet
+  that is not predefined or read-only, also when it is attached to no folder
+
+A predefined snippet that is attached to no folder is not read. On the lab
+tenant the exported snippets are predefined ones such as `office365` and
+`optional-default`. A snippet the API does not list is skipped with a warning
+and recorded in the manifest. Two snippets whose names differ only in letter
+case cannot be in one export, because they would share a directory on a file
+system that ignores case.
 
 `export` prints a warning with a count when a rulebase holds a rule that
 lacks the field every rule of that kind has and is not a snippet marker,
@@ -437,9 +460,16 @@ objects are not shown as added or deleted:
 - rule order, when a snapshot was written before rule order was kept
 - the rules of every snippet, when a snapshot was written before snippet
   rules were exported
-- the rules of one snippet, when one side holds them and the other side's
-  export skipped that snippet or did not read it, because it is attached to
-  no folder that export covers
+- everything of every snippet, when an older snapshot was made with a
+  `--collection` list without a rulebase and so holds no snippet data
+  (`? snippets`)
+- one snippet, when one side holds it and the other side's export skipped it
+  or did not read it, although its tenant has it
+- the collections of the snippets that a snapshot from an older version does
+  not hold. Such a snapshot holds only the rules of its snippets, and the
+  more than a hundred other collections get one `? snippets` line together
+- the folder, snippet, and label definitions, when one side does not hold
+  them (`? tenant setup`)
 - a collection that exists in one folder only, when `import --map-folder`
   gave that folder another name and either side holds an object of it
 
@@ -458,16 +488,24 @@ A Shared/security-rules/new [position 1 of 3, at the top]
 D Shared/security-rules/old [was position 3 of 3, after deny]
 ```
 
-The rules of a snippet are compared in the same way, order included, per
-rulebase, and their lines start with `snippet <name>/<rulebase>`, for example
-`snippet office365/decryption-rules`. A rulebase that only one side's snippet
-files hold gets one line `? snippet rules/<rulebase>` and is not compared; a
-snapshot written before scmuggler handled the other rulebases holds only the
-security rules of its snippets. With `--folder`, only
-the snippets that are attached to one of the named folders or have a marker
-in one of their rule listings are compared. A snippet that is attached to a
+The objects of a snippet are compared like the objects of a folder, and its
+rules like a rulebase, order included. Their lines start with
+`snippet <name>/<collection>`, for example `snippet office365/decryption-rules`
+or `snippet branch-defaults/tags/guest`. A collection that only one side's
+snippet files hold gets one line (`? snippets/<collection>`, or
+`? snippet rules/<rulebase>` for a rulebase) and is not compared. A snippet
+that one tenant has and the other does not is a real difference when both
+sides hold the snippet definitions: its objects are printed as added or
+deleted, next to the line for its definition. With `--folder`, only the
+snippets that are attached to one of the named folders or have a marker in
+one of their rule listings are compared. A snippet that is attached to a
 folder above and has no marker is left out then, because a manifest does not
 record which folder is above which.
+
+The definitions are compared when no `--folder` is given. Their lines read
+`tenant setup/folders/<name>`, `tenant setup/snippets/<name>`, and
+`tenant setup/labels/<name>`. A folder that only one tenant has therefore
+gives a line for its definition and the lines for its objects.
 
 A rule can have the name of a snippet marker in the same rulebase. `diff`
 tells the two apart when both sides record their snippets. Against a snapshot
@@ -532,6 +570,13 @@ existing one, the plan prints a `?` line for that folder and rulebase and
 leaves the order as it is. When the tenant already matches, the plan is the
 line `nothing to do: the tenant matches the snapshot`.
 
+A folder or a snippet that the snapshot holds and the tenant lacks is
+created first, and the objects in it follow. Their rules are created in the
+snapshot's order and need no move. An object of a snippet has the label
+`snippet <name>/<collection>/<object>`, and its body carries `snippet` where
+a folder object has `folder`. "Folder and snippet definitions" says what
+`import` does with the definitions and what it never does.
+
 A line that starts with `?` names something the plan leaves out and says why.
 A difference that only shows in the copy of an object that a lower folder
 inherits, a rule order that the planned moves do not change, and a rule that
@@ -547,6 +592,13 @@ snapshot or the tenant holds an object of it in a renamed folder, the plan
 prints a `?` line for that collection and plans nothing for it. Mapping
 `Shared` to `Prisma Access`, the name the folder listing shows for it, is no
 rename, and the collections of `Shared` are planned as usual.
+
+The target of a `--map-folder` is the tenant's own folder. `import` never
+creates it and never changes its description, its labels, or the snippets
+attached to it. When its definition differs from the one of the snapshot's
+folder, the plan prints one `?` line and leaves it as it is. A child folder
+of the mapped folder that the tenant lacks is still created, below the
+target, and the plan prints that create.
 
 The body under a `create` or `update` line is the body of the request. Most
 collections carry the folder in that body. For the ones that send it as a
@@ -593,7 +645,9 @@ behave the same.
 The scope of an import comes from the snapshot. A snapshot of every folder
 makes the import read every folder of the tenant. For a snapshot exported
 with `--folder`, the import reads those folders and the folders below them,
-so that a delete of an object a child folder still uses is refused.
+so that a delete of an object a child folder still uses is refused. Such an
+import does not read the snippet definitions, so it writes into no snippet
+and creates no folder.
 
 `--apply` prints the same plan, asks `Apply these N operation(s) to
 tenant:<name> (tsg <id>)? [y/N]`, and sends the operations after a `y` or
@@ -609,9 +663,12 @@ apply ends.
 A snapshot is a directory with `manifest.yaml` and one directory per folder,
 which holds one YAML file per collection (`Shared/addresses.yaml`, and so on).
 The directory `snippets` holds one directory per snippet with one file per
-rulebase (`security-rules.yaml`, `decryption-rules.yaml`, and so on).
-The directory `tenant` holds one directory per tenant-level API with one file
-per collection (`tenant/airs/topics.yaml` and `tenant/airs/profiles.yaml`).
+collection (`tags.yaml`, `security-rules.yaml`, and so on).
+The directory `tenant` holds the config that belongs to no folder, with one
+file per collection: `tenant/airs/topics.yaml` and `tenant/airs/profiles.yaml`
+for AI Security, and `tenant/setup/labels.yaml`, `tenant/setup/snippets.yaml`,
+and `tenant/setup/folders.yaml` for the labels, the snippet definitions, and
+the folder tree.
 The same tenant state always gives the same bytes, so you can commit a
 snapshot to git and read config history with `git diff`. Only `exported_at`
 in the manifest changes between two exports of an unchanged tenant.
@@ -668,13 +725,13 @@ tsg_id: "1234567890"
 | `folders[].listed_as` | The name in the tenant's folder listing, when it differs from `name` |
 | `folders[].unavailable` | Collections the API refused for this folder. They have no file |
 | `ordered_collections` | The collections whose files keep the order of the API, which are the rulebases |
-| `snippet_collections` | The rulebases each snippet directory holds a file of. A manifest without this key holds `security-rules.yaml` only |
+| `snippet_collections` | The collections each snippet directory holds a file of. A manifest without this key holds `security-rules.yaml` only, and one from before snippets were read in full lists the ten rulebases |
 | `skipped_folders` | Folders the API refused every collection for. They have no directory |
 | `filter` | The folder names of an export that used `--folder`. It is absent after an export of every folder |
 | `attached_snippets` | The snippets attached to each folder of the tenant, sorted by name, for every folder that has one, exported or not. `diff` and `import` use it to tell a snippet marker from a rule. A snapshot written before snippet rules were exported has no such key |
-| `snippets` | One entry per snippet whose rules the snapshot holds, with its `name` and its directory under `snippets/` |
-| `skipped_snippets` | Attached snippets whose rules the API refused to list. They have no directory |
-| `tenant` | One entry per tenant-level API the export asked, with its `api` name (`airs`), the `collections` it asked for, and `unavailable` for the ones the API refused. The key is absent after an export with `--folder` and in a snapshot from an older version |
+| `snippets` | One entry per snippet the snapshot holds, with its `name` and its directory under `snippets/` |
+| `skipped_snippets` | Snippets the export wanted and the API refused to list. They have no directory |
+| `tenant` | One entry per tenant-level API the export asked, with its `api` name (`airs` or `setup`), the `collections` it asked for, and `unavailable` for the ones the API refused. The key is absent after an export with `--folder` and in a snapshot from an older version |
 
 A folder name made of letters, digits, `-`, `_`, inner spaces, and inner dots
 is used as the directory name. Any other character is written as `%XX` for
@@ -754,11 +811,14 @@ decimal point and a signed exponent (`1.5e+5`). A mapping key longer than
 Each collection is one file per folder, named after the collection. They are
 exported and imported in this order, so that an object comes after the
 objects it can refer to. The first table holds the collections of the
-standard kind, which are named objects that every folder can hold.
+standard kind, which are named objects that every folder can hold. A snippet
+holds the same collections as a folder, except the ones that exist in one
+folder only (the second table says which) and the two that are read on
+request.
 
 | Area | Collections |
 |---|---|
-| Objects | `addresses`, `address-groups`, `services`, `service-groups`, `tags`, `regions`, `schedules`, `application-filters`, `application-groups`, `external-dynamic-lists`, `url-categories`, `hip-objects`, `hip-profiles`, `dynamic-user-groups`, `syslog-server-profiles`, `http-server-profiles`, `log-forwarding-profiles`, `advanced-device-objects`, `application-tags`, and on request `applications` |
+| Objects | `addresses`, `address-groups`, `services`, `service-groups`, `tags`, `regions`, `schedules`, `application-filters`, `application-groups`, `external-dynamic-lists`, `url-categories`, `hip-objects`, `hip-profiles`, `dynamic-user-groups`, `syslog-server-profiles`, `http-server-profiles`, `log-forwarding-profiles`, `advanced-device-objects`, `application-tags`, `variables`, and on request `applications` |
 | Certificates and identity | `certificates` (never written), `certificate-profiles`, `ocsp-responders`, `scep-profiles`, `tls-service-profiles`, `kerberos-server-profiles`, `ldap-server-profiles`, `radius-server-profiles`, `saml-server-profiles`, `tacacs-server-profiles`, `mfa-servers`, `local-users`, `local-user-groups`, `authentication-profiles`, `authentication-sequences` |
 | Log settings | `config-match-list`, `globalprotect-match-list`, `hipmatch-match-list`, `iptag-match-list`, `system-match-list`, `userid-match-list` |
 | Network | `interface-management-profiles`, `zone-protection-profiles`, `lldp-profiles`, `link-tags`, `ethernet-interfaces`, `aggregate-interfaces`, `layer2-subinterfaces`, `layer3-subinterfaces`, `vlan-interfaces`, `loopback-interfaces`, `tunnel-interfaces`, `dhcp-interfaces`, `zones`, `ike-crypto-profiles`, `ipsec-crypto-profiles`, `ike-gateways`, `ipsec-tunnels`, `gre-tunnels`, `dns-proxies`, `qos-profiles`, `network_packet_broker_profiles`, `bgp-auth-profiles`, `bgp-address-family-profiles`, `route-community-lists`, `route-path-access-lists`, `bgp-route-maps`, `bgp-route-map-redistributions`, `bgp-filtering-profiles`, `bgp-redistribution-profiles`, `ospf-auth-profiles`, `logical-routers`, `virtual-routers`, `sdwan-path-quality-profiles`, `sdwan-saas-quality-profiles`, `sdwan-error-correction-profiles`, `sdwan-traffic-distribution-profiles` |
@@ -854,6 +914,81 @@ API spec. Of the last six rows, the lab tenant holds a value for `api_key`,
 `egress_ip_notification_url`, and the app settings of its agent profile; its
 remote network and service connection use no BGP.
 
+## Folder and snippet definitions
+
+An export of every folder writes three files that describe the tenant
+itself:
+
+```
+tenant/setup/labels.yaml
+tenant/setup/snippets.yaml
+tenant/setup/folders.yaml
+```
+
+`labels.yaml` holds each label with its `name` and `description`.
+`snippets.yaml` holds each snippet with its `name` and, when the tenant has
+them, `description`, `display_name`, `enable_prefix`, `labels`, and `type`
+(`predefined` or `readonly`; a snippet you made has no `type`).
+`folders.yaml` holds each folder with its `name`, `parent`, `type`,
+`display_name`, `description`, `labels`, and `snippets`, which lists the
+snippets attached to it. No other key of a folder or a snippet is written,
+whatever the API answers. The folders are named as
+the tenant's folder listing names them, so the folder that config calls
+`Shared` is `Prisma Access` here. The firewalls that the listing holds next
+to the folders are left out, and no serial number is written.
+
+`import` plans these changes to the definitions:
+
+| Change | What the plan does |
+|---|---|
+| A label the tenant lacks, or one that differs | create or update |
+| A snippet the tenant lacks | create, then the objects and rules in it |
+| A snippet that differs in `description` or `labels` | update |
+| A folder the tenant lacks | create under its parent, parents first, with its labels and snippets, then the objects and rules in it |
+| A folder that differs in `description`, `labels`, or attached snippets | update; this is how a snippet is attached or detached |
+
+It never does these, and prints a `?` line instead:
+
+- delete a folder, a snippet, or a label. A delete of a folder removes
+  everything in it without a question on the API's side, and the API does not
+  mark the labels a tenant comes with, so remove these by hand
+- move or rename a folder
+- change a predefined or read-only snippet, or write an object into one. A
+  snippet whose `type` is anything other than `custom` counts as one
+- attach or detach a predefined snippet, also on a folder the plan creates:
+  the new folder gets the other snippets of the snapshot's list
+- attach or detach a snippet that the tenant's snippet listing does not hold
+- change the root folder, a Prisma Access folder such as `Mobile Users`, or
+  the containers `Prisma Access`, `Mobile Users Container`, and `ngfw-shared`
+- create a folder whose parent is not in the tenant and not in the plan
+- create the folder that a `--map-folder` target names, or change the
+  definition of that folder when the tenant has it
+- detach a snippet while an object that stays in the folder, or in a folder
+  below it, names an object of that snippet. The plan fails and names both
+
+The objects and rules of a snippet you made are written like folder config:
+created, updated, deleted, and moved, in the order of their references, and a
+delete is refused while an object of the snippet or of a folder that sees
+the snippet still names the object. A snippet has one list of rules per
+rulebase, so a rule is created in it the same way whatever rulebase it was
+made for.
+
+A rulebase lists a marker for each attached snippet. When the plan attaches
+or detaches a snippet, the marker comes and goes with it. A rule can be
+moved to right below a marker of its own folder, and a rule that belongs
+above the marker goes to the top. The marker of a snippet that comes with a
+new folder has no id yet, so a rule that the snapshot holds above it is
+created below it, and the plan prints a `?` line; run the import again to
+move it.
+
+A value that starts with `$` is the name of a variable, in any field of any
+object. `import` creates a variable before the objects that use it and
+refuses to delete one that is still used.
+
+Devices are not exported. The device list is an inventory of hardware, and
+config that belongs to one device does not carry over to another tenant.
+Device onboarding and snippet sharing between tenants are not handled either.
+
 ## AI Security
 
 scmuggler exports, compares, and imports two kinds of Prisma AIRS management
@@ -944,13 +1079,21 @@ each:
 
 - anything `diff` would mark as not compared, so missing data never becomes a
   delete or a create
-- a folder that only one side has: scmuggler does not create folders and does
-  not empty a folder the snapshot lacks
-- an object that comes from a snippet, and an object without a name
-- a snippet marker in a rulebase: scmuggler does not attach or detach a
-  snippet, and it never moves a marker
-- a difference in the rules of a snippet, which gets one line per snippet
-  and rulebase
+- a folder that only the tenant has, which is never emptied or deleted, and
+  a folder that only the snapshot has when the plan cannot create it
+- an object without a name
+- a snippet marker in a rulebase. It is never written or moved; it follows
+  the attachment of its snippet
+- a difference in a predefined or read-only snippet, or in any snippet when
+  the import did not read the snippet definitions, which gets one line per
+  snippet and collection
+- a difference that shows only in the copy a folder lists of a snippet's
+  object, while the snippet itself shows none for that object
+- the objects of a snippet that one side has attached to a folder and the
+  tenant will not have attached after the plan, or the reverse, which get
+  one line per folder and snippet
+- the delete of a folder, a snippet, or a label, and a change to a default
+  folder
 - a move in a rulebase the API cannot reorder (NAT, policy-based forwarding,
   DoS protection, SD-WAN, network packet broker)
 - a rule that the snapshot holds without its content, which is the field
@@ -968,9 +1111,10 @@ The reference check follows the members of address groups and service groups,
 the addresses, services, zones, and profiles that the rules of every rulebase
 name (the decryption profile of a decryption rule and the DoS protection
 profile of a DoS protection rule, for example), and `tag` on any object. The
-rules of a snippet count as rules of the folder the snippet is attached to
-and of every folder below it, so a delete of an object that such a rule names
-is refused too.
+objects and rules of a snippet count for the folder the snippet is attached
+to and for every folder below it, so a delete of an object that one of them
+names is refused too. A value that starts with `$` counts as a reference to
+the variable of that name.
 
 When the plan deletes an object and part of the tenant could not be checked
 for references (a folder the API refuses, a snippet the API did not list, or
@@ -996,6 +1140,10 @@ An apply works like this:
 - AI Security changes are the exception: that API has no candidate config,
   so a topic or profile is changed as soon as its operation is applied. The
   plan says so in a `note:` line when it holds such an operation.
+- Whether a change to a folder definition, a snippet definition, or a label
+  is candidate config was never verified. Such a change may already be in
+  effect when it is applied, and it is not known whether it needs a push.
+  The plan, the confirmation question, and the closing report say so.
 
 What an apply does not protect against:
 
@@ -1042,10 +1190,11 @@ rustls. The same token is used for both API hosts.
 
 - `import --apply` ran against one lab tenant on test objects only. The
   "Status" section lists what was not tried.
-- The 156 collections under "Collections" and the two AI Security collections
-  are handled. Not handled yet: snippets, folders, variables, labels, and
-  devices as config, the high availability config of a device, and software
-  upgrade schedules. Of the collections that are handled, 75 hold nothing on
+- The 157 collections under "Collections", the folder, snippet, and label
+  definitions, and the two AI Security collections are handled. Not handled:
+  devices and config that belongs to one device, device onboarding, snippet
+  sharing between tenants, the high availability config of a device, and
+  software upgrade schedules. Of the collections that are handled, 75 hold nothing on
   the lab tenant (47 of those added first, and 28 of the 47 settings,
   deployment, and mobile agent collections added last), so their content was
   checked against the API spec only.
@@ -1096,16 +1245,31 @@ rustls. The same token is used for both API hosts.
   one `?` line for each folder and collection the older one lacks; use
   `--collection` to compare what both have.
 - AI Security: see the limits at the end of the "AI Security" section.
-- Of a snippet, only the rules are exported, and only when the snippet is
-  attached to an exported folder or to a folder above it. A
-  snippet that is attached nowhere is not read.
+- A predefined snippet is exported only when it is attached to an exported
+  folder or to a folder above it. There is no flag that selects snippets;
+  they follow the folders. An export of the whole tenant reads every snippet
+  you made, with 121 list requests for each, so a tenant with many custom
+  snippets takes long to export.
+- In a plan the changes to folder definitions come before the deletes of
+  folder objects. When one plan detaches a snippet from a folder and deletes
+  the objects of that folder that name the snippet's objects, the detach is
+  sent first. What the API answers to that was not seen.
+- An export with `--folder`, or with a `--collection` list that lacks a
+  standard collection, reads no definitions and no unattached snippet, and an
+  import from such a snapshot writes into no snippet.
+- A snapshot from before snippets were read in full holds the rules of its
+  snippets and nothing else of them. `diff` against a newer snapshot prints
+  `?` lines for the rest.
 - A rule that has the name of a snippet marker in its own rulebase is never
   moved by `import`.
-- Where the API puts a new rule relative to a snippet marker of the same
-  folder was not checked, because no test folder has a snippet attached. For
-  a rulebase without a move request the plan prints a `?` line in that case.
+- A rule that the snapshot holds above the marker of a snippet that is
+  attached in the same plan (a new folder, for example) is created below the
+  marker, with a `?` line. A second import moves it.
+- Every value that starts with `$` is taken for the name of a variable. The
+  API does not say which fields accept one.
 - A re-export stops when the API refuses a snippet whose files the snapshot
-  already holds. Export to another directory to drop that snippet.
+  already holds, whichever collection of the snippet it refuses. Export to
+  another directory to drop that snippet.
 - NAT, policy-based forwarding, DoS protection, SD-WAN, and network packet
   broker rules cannot be reordered through the API as far as was found: the
   move request answers HTTP 500 for NAT and policy-based forwarding rules on
@@ -1120,8 +1284,12 @@ rustls. The same token is used for both API hosts.
   difference after an import.
 - SD-WAN and network packet broker rules were read on the lab tenant and
   never written there. Their fields follow the API spec.
-- Objects and rules that come from a snippet are exported, but never written
-  by `import`, and `import` does not attach a snippet to a folder.
+- Objects and rules of a predefined or read-only snippet are exported, but
+  never written by `import`.
+- A snippet that `import` created gets `enable_prefix: false` from the
+  server, which shows as a difference in its definition afterwards.
+- `import` never deletes a folder, a snippet, or a label, and never moves or
+  renames a folder.
 - The reference check of `import` does not follow expressions (dynamic
   address group and dynamic user group filters, the match of a HIP profile),
   several fields inside profiles and network objects, or references from

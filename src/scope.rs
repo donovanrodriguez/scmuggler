@@ -5,7 +5,7 @@
 //!
 //! - a folder: the collections in `client::EXPORT_PATHS`, listed with
 //!   `folder=<name>` and written to `<dir>/<collection>.yaml`
-//! - a snippet: the rules of every rulebase
+//! - a snippet: every collection that is not bound to folders
 //!   (`client::snippet_collections`), listed with `snippet=<name>` and
 //!   written to `snippets/<dir>/<collection>.yaml`
 //! - the tenant: the collections of a `TenantApi`, which belong to no folder
@@ -15,6 +15,11 @@
 //! each one is described here as data and the client, the export, `diff`,
 //! and the import planner work from that description. Adding an API means
 //! adding a `TenantApi` to `TENANT_APIS`.
+//!
+//! `SETUP` describes the labels, the snippet definitions, and the folder
+//! tree of the SCM config API the same way (roadmap item 20). Its entries
+//! also say what an import never does: which objects are locked, which
+//! collections are never deleted from, and which fields an update changes.
 //!
 //! The AI Security (Prisma AIRS) entries follow the management API spec
 //! (`prisma-airs/management/mgmt-service_latest.yaml` in the pan.dev repo)
@@ -65,6 +70,67 @@ pub struct TenantCollection {
     pub update_path: &'static str,
     /// `DELETE <delete_path>/<id>`.
     pub delete_path: &'static str,
+    /// When set, only the items whose field (the first part) holds one of
+    /// the values are config of this collection; the rest of a listing is
+    /// left out. The folders listing also holds the tenant's devices.
+    pub only: Option<(&'static str, &'static [&'static str])>,
+    /// An item is locked when one of these rules holds for it. A locked
+    /// item is exported and compared and never written, and neither is the
+    /// config inside it (a predefined snippet).
+    pub locked: &'static [Lock],
+    /// False when `import` never deletes an object of this collection. The
+    /// client then refuses a delete before anything is sent.
+    pub deletes: bool,
+    /// The fields that `GET <list_path>/<id>` has and the listing leaves
+    /// out (a folder's `description`). When the list is not empty each item
+    /// is read by id as well, and only these keys are taken from the answer.
+    pub detail: &'static [&'static str],
+    /// When set, the only top-level keys a snapshot keeps of an item. A key
+    /// the server adds later, or one that describes a device, then never
+    /// reaches a file.
+    pub keep: Option<&'static [&'static str]>,
+    /// Fields that hold names of objects of other collections of the API,
+    /// as a string or an array of strings: the field and the collection.
+    pub names: &'static [(&'static str, &'static str)],
+    /// A field that names an object of the same collection which must
+    /// exist first (a folder's `parent`).
+    pub parent_key: Option<&'static str>,
+    /// Fields an update may change. `None` means the whole object is
+    /// sent; with a list, a difference in any other field is noted and
+    /// not written (a folder is never moved or renamed).
+    pub updates: Option<&'static [&'static str]>,
+    /// The keys a create or update sends. `None` means every key the
+    /// canonical object has.
+    pub sends: Option<&'static [&'static str]>,
+    /// What one object is called in a note (`folder`, `snippet`).
+    pub noun: &'static str,
+    /// True for the collection whose objects are the config folders. Its
+    /// names follow a `--map-folder` rename.
+    pub is_folders: bool,
+}
+
+/// One rule that locks an item of a collection.
+#[derive(Debug)]
+pub enum Lock {
+    /// The field holds one of the values.
+    In(&'static str, &'static [&'static str]),
+    /// The field is present and holds something other than these values, so
+    /// a value this version does not know locks the item.
+    Other(&'static str, &'static [&'static str]),
+    /// The field is missing, is no string, or is empty.
+    Empty(&'static str),
+}
+
+/// What a write to an API does to the running config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// The API has no candidate config and no push (seen for AIRS).
+    AtOnce,
+    /// The write changes candidate config, which someone pushes later.
+    #[allow(dead_code)]
+    Candidate,
+    /// It was never verified which of the two holds.
+    Unknown,
 }
 
 /// How a list request of an API pages.
@@ -74,6 +140,9 @@ pub enum Paging {
     /// `pagination: {limit, skip, total_items}` and, while more items
     /// remain, `next_offset`.
     OffsetWithTotalItems,
+    /// The list shape of the SCM config API: `limit` and `offset` in the
+    /// query, and an answer of `{data, limit, offset, total}`.
+    OffsetWithTotal,
 }
 
 /// A config API whose objects belong to the tenant and to no folder.
@@ -88,10 +157,39 @@ pub struct TenantApi {
     pub base_url: &'static str,
     pub paging: Paging,
     pub page_size: usize,
+    /// Whether a write is in effect at once or waits for a push.
+    pub effect: Effect,
     /// In dependency order: a collection comes after the ones its objects
     /// refer to.
     pub collections: &'static [TenantCollection],
 }
+
+/// The fields most collections leave at these values.
+const PLAIN: TenantCollection = TenantCollection {
+    name: "",
+    list_path: "",
+    list_key: "",
+    name_key: "name",
+    id_key: "id",
+    revision_key: None,
+    every_revision_listed: false,
+    strip: &[],
+    refs: &[],
+    create_path: "",
+    update_path: "",
+    delete_path: "",
+    only: None,
+    locked: &[],
+    deletes: true,
+    detail: &[],
+    keep: None,
+    names: &[],
+    parent_key: None,
+    updates: None,
+    sends: None,
+    noun: "object",
+    is_folders: false,
+};
 
 const AIRS_TOPIC_REF: IdRef = IdRef {
     path: "policy.ai-security-profiles.model-configuration.model-protection.topic-list.topic",
@@ -111,6 +209,7 @@ pub static AIRS: TenantApi = TenantApi {
     base_url: "https://api.sase.paloaltonetworks.com",
     paging: Paging::OffsetWithTotalItems,
     page_size: 100,
+    effect: Effect::AtOnce,
     collections: &[
         TenantCollection {
             name: "topics",
@@ -134,6 +233,7 @@ pub static AIRS: TenantApi = TenantApi {
             create_path: "/aisec/v1/mgmt/topic",
             update_path: "/aisec/v1/mgmt/topic/uuid",
             delete_path: "/aisec/v1/mgmt/topic",
+            ..PLAIN
         },
         TenantCollection {
             name: "profiles",
@@ -156,12 +256,126 @@ pub static AIRS: TenantApi = TenantApi {
             create_path: "/aisec/v1/mgmt/profile",
             update_path: "/aisec/v1/mgmt/profile/uuid",
             delete_path: "/aisec/v1/mgmt/profile",
+            ..PLAIN
+        },
+    ],
+};
+
+/// Names of the collections of `SETUP` that other modules ask for.
+pub const SETUP_SNIPPETS: &str = "snippets";
+pub const SETUP_FOLDERS: &str = "folders";
+
+const LABELS_PATH: &str = "/config/setup/v1/labels";
+const SNIPPETS_PATH: &str = "/config/setup/v1/snippets";
+const FOLDERS_PATH: &str = "/config/setup/v1/folders";
+
+/// The name of the snippet that holds the predefined objects. The snippets
+/// listing gives it no `type` (seen live), so it is locked by name.
+pub const PREDEFINED_SNIPPET: &str = "predefined-snippet";
+
+/// The container folders every tenant is taken to have next to the root
+/// and the cloud folders. The API does not mark a default folder, so they
+/// are locked by name; the names are from the lab tenant's listing.
+const DEFAULT_CONTAINERS: &[&str] = &["Prisma Access", "Mobile Users Container", "ngfw-shared"];
+
+/// The setup API of the SCM config service (item 20): labels, the snippet
+/// definitions, and the folder tree. A folder names its parent, its labels,
+/// and the snippets attached to it, so the collections are in that order.
+/// See "Item 20 API facts" in CLAUDE.md for what was seen live.
+pub static SETUP: TenantApi = TenantApi {
+    name: "setup",
+    title: "setup (labels, snippets, and folders)",
+    base_url: "https://api.strata.paloaltonetworks.com",
+    paging: Paging::OffsetWithTotal,
+    page_size: 200,
+    // A created folder, snippet, and label were listed at once, as candidate
+    // objects are too, so the listing does not settle it.
+    effect: Effect::Unknown,
+    collections: &[
+        TenantCollection {
+            name: "labels",
+            list_path: LABELS_PATH,
+            list_key: "data",
+            strip: &["id"],
+            create_path: LABELS_PATH,
+            update_path: LABELS_PATH,
+            // The API does not mark the labels a tenant comes with, so a
+            // label the snapshot lacks is left alone.
+            deletes: false,
+            noun: "label",
+            ..PLAIN
+        },
+        TenantCollection {
+            name: SETUP_SNIPPETS,
+            list_path: SNIPPETS_PATH,
+            list_key: "data",
+            // `folders` repeats what the folders say, and the other three
+            // are set by the server.
+            strip: &["id", "last_update", "created_in", "shared_in", "folders"],
+            create_path: SNIPPETS_PATH,
+            update_path: SNIPPETS_PATH,
+            // A custom snippet is listed without a `type` (seen live), and
+            // the spec's value for one is `custom`. Any other value locks.
+            locked: &[
+                Lock::Other("type", &["custom"]),
+                Lock::In("name", &[PREDEFINED_SNIPPET]),
+            ],
+            deletes: false,
+            keep: Some(&[
+                "name",
+                "display_name",
+                "description",
+                "type",
+                "enable_prefix",
+                "labels",
+            ]),
+            names: &[("labels", "labels")],
+            sends: Some(&["name", "description", "labels"]),
+            noun: "snippet",
+            ..PLAIN
+        },
+        TenantCollection {
+            name: SETUP_FOLDERS,
+            list_path: FOLDERS_PATH,
+            list_key: "data",
+            strip: &["id"],
+            create_path: FOLDERS_PATH,
+            update_path: FOLDERS_PATH,
+            only: Some(("type", &["container", "cloud"])),
+            // A cloud folder is part of Prisma Access, the root has no
+            // parent, and three containers come with the tenant; none of
+            // them is ever made or changed by an import.
+            locked: &[
+                Lock::In("type", &["cloud"]),
+                Lock::Empty("parent"),
+                Lock::In("name", DEFAULT_CONTAINERS),
+            ],
+            deletes: false,
+            detail: &["description", "labels", "snippets"],
+            // The answer by id also has `children`, device data, and
+            // timestamps, which are no config of the folder.
+            keep: Some(&[
+                "name",
+                "parent",
+                "type",
+                "display_name",
+                "description",
+                "labels",
+                "snippets",
+            ]),
+            names: &[("labels", "labels"), ("snippets", "snippets")],
+            parent_key: Some("parent"),
+            updates: Some(&["description", "labels", "snippets"]),
+            sends: Some(&["name", "parent", "description", "labels", "snippets"]),
+            noun: "folder",
+            is_folders: true,
+            ..PLAIN
         },
     ],
 };
 
 /// Every tenant API an export reads, in the order it reads them.
-pub static TENANT_APIS: &[&TenantApi] = &[&AIRS];
+pub static TENANT_APIS: &[&TenantApi] = &[&AIRS, &SETUP];
 
 /// The API called `name` in a manifest.
 pub fn api(name: &str) -> Option<&'static TenantApi> {
@@ -231,6 +445,60 @@ fn parts(path: &str) -> Vec<&str> {
 }
 
 impl TenantCollection {
+    /// True when `v` belongs to this collection (see `only`).
+    pub fn holds(&self, v: &Value) -> bool {
+        self.only.is_none_or(|(key, values)| {
+            v.get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|found| values.contains(&found))
+        })
+    }
+
+    /// True when `v` is never written (see `locked`).
+    pub fn is_locked(&self, v: &Value) -> bool {
+        let text = |key: &str| v.get(key).and_then(Value::as_str);
+        self.locked.iter().any(|lock| match lock {
+            Lock::In(key, values) => text(key).is_some_and(|found| values.contains(&found)),
+            Lock::Other(key, values) => {
+                v.get(key).is_some() && !text(key).is_some_and(|found| values.contains(&found))
+            }
+            Lock::Empty(key) => text(key).is_none_or(str::is_empty),
+        })
+    }
+
+    /// `v` with only the keys a write sends (see `sends`).
+    pub fn sent(&self, v: &Value) -> Value {
+        match (self.sends, v.as_object()) {
+            (Some(keys), Some(fields)) => Value::Object(
+                fields
+                    .iter()
+                    .filter(|(k, _)| keys.contains(&k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+            _ => v.clone(),
+        }
+    }
+
+    /// The names `v` holds of objects of other collections (see `names`),
+    /// each with the field and the collection.
+    pub fn named<'v>(&self, v: &'v Value) -> Vec<(&'static str, &'static str, &'v str)> {
+        let mut found = Vec::new();
+        for (field, to) in self.names {
+            match v.get(field) {
+                Some(Value::String(name)) => found.push((*field, *to, name.as_str())),
+                Some(Value::Array(members)) => found.extend(
+                    members
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|name| (*field, *to, name)),
+                ),
+                _ => {}
+            }
+        }
+        found
+    }
+
     /// The object's name, when it has a string one.
     pub fn name_of<'v>(&self, v: &'v Value) -> Option<&'v str> {
         v.get(self.name_key).and_then(Value::as_str)
@@ -333,6 +601,9 @@ impl TenantCollection {
             if let Some(fields) = item.as_object_mut() {
                 for key in self.strip {
                     fields.remove(*key);
+                }
+                if let Some(keep) = self.keep {
+                    fields.retain(|key, _| keep.contains(&key.as_str()));
                 }
             }
             for reference in self.refs {
@@ -460,7 +731,10 @@ mod tests {
             for (j, c) in a.collections.iter().enumerate() {
                 assert!(plain(c.name), "{}", c.name);
                 assert!(a.collections[..j].iter().all(|d| d.name != c.name));
-                for path in [c.list_path, c.create_path, c.update_path, c.delete_path] {
+                let delete = c.deletes.then_some(c.delete_path);
+                assert_eq!(c.deletes, !c.delete_path.is_empty(), "{}", c.name);
+                let paths = [c.list_path, c.create_path, c.update_path];
+                for path in paths.into_iter().chain(delete) {
                     assert!(path.starts_with('/') && !path.ends_with('/'), "{path}");
                 }
             }
@@ -494,7 +768,13 @@ mod tests {
     #[test]
     fn the_tenant_api_hosts_are_exactly_the_known_ones() {
         let hosts: Vec<(&str, &str)> = TENANT_APIS.iter().map(|a| (a.name, a.base_url)).collect();
-        assert_eq!(hosts, [("airs", "https://api.sase.paloaltonetworks.com")]);
+        assert_eq!(
+            hosts,
+            [
+                ("airs", "https://api.sase.paloaltonetworks.com"),
+                ("setup", "https://api.strata.paloaltonetworks.com")
+            ]
+        );
     }
 
     #[test]
@@ -717,5 +997,102 @@ mod tests {
         assert_eq!(e, "the object has no `profile_name`");
         let e = topics().write_body(&json!([1]), &|_, _| None).unwrap_err();
         assert_eq!(e, "the object to write must be a JSON object");
+    }
+
+    fn setup(name: &str) -> &'static TenantCollection {
+        SETUP.collection(name).unwrap()
+    }
+
+    /// The setup API as an import may use it: what is config, what is
+    /// locked, what is never deleted, and what a write sends.
+    #[test]
+    fn the_setup_collections_say_what_is_written_and_what_never_is() {
+        let names: Vec<&str> = SETUP.collections.iter().map(|c| c.name).collect();
+        assert_eq!(names, ["labels", "snippets", "folders"]);
+        assert_eq!(SETUP.paging, Paging::OffsetWithTotal);
+        assert_eq!(
+            (SETUP.effect, AIRS.effect),
+            (Effect::Unknown, Effect::AtOnce)
+        );
+        let deletes: Vec<bool> = SETUP.collections.iter().map(|c| c.deletes).collect();
+        assert_eq!(deletes, [false, false, false]);
+
+        let folders = setup(SETUP_FOLDERS);
+        assert!(folders.is_folders);
+        assert_eq!(folders.detail, ["description", "labels", "snippets"]);
+        assert!(folders.holds(&json!({"name": "a", "type": "container"})));
+        assert!(folders.holds(&json!({"name": "a", "type": "cloud"})));
+        assert!(!folders.holds(&json!({"name": "0001", "type": "on-prem"})));
+        assert!(!folders.holds(&json!({"name": "a"})));
+        for locked in [
+            json!({"name": "All", "parent": "", "type": "container"}),
+            json!({"name": "Root", "type": "container"}),
+            json!({"name": "Root", "parent": null, "type": "container"}),
+            json!({"name": "Mobile Users", "parent": "x", "type": "cloud"}),
+            json!({"name": "Prisma Access", "parent": "All", "type": "container"}),
+            json!({"name": "ngfw-shared", "parent": "All", "type": "container"}),
+            json!({"name": "Mobile Users Container", "parent": "x", "type": "container"}),
+        ] {
+            assert!(folders.is_locked(&locked), "{locked:?}");
+        }
+        assert!(
+            !folders.is_locked(&json!({"name": "Branch", "parent": "All", "type": "container"}))
+        );
+        assert_eq!(
+            folders.updates,
+            Some(&["description", "labels", "snippets"][..])
+        );
+        assert_eq!(folders.parent_key, Some("parent"));
+        let full = json!({"name": "b", "parent": "All", "type": "container", "display_name": "B",
+                          "description": "d", "labels": ["l"], "snippets": ["s"]});
+        assert_eq!(
+            folders.sent(&full),
+            json!({"name": "b", "parent": "All", "description": "d", "labels": ["l"],
+                   "snippets": ["s"]})
+        );
+        assert_eq!(
+            folders.named(&full),
+            [("labels", "labels", "l"), ("snippets", "snippets", "s")]
+        );
+
+        let detailed = json!({"id": "i", "name": "b", "parent": "All", "type": "container",
+                              "description": "d", "children": ["000000000000001"],
+                              "serial_number": "000000000000001", "model": "m",
+                              "devices": ["000000000000001"], "last_update": "t"});
+        assert_eq!(
+            folders.canonicalize(vec![detailed]),
+            [json!({"name": "b", "parent": "All", "type": "container", "description": "d"})],
+            "only the allowlisted keys of a folder reach a snapshot"
+        );
+
+        let snippets = setup(SETUP_SNIPPETS);
+        assert_eq!(
+            snippets.canonicalize(vec![json!({"name": "s", "type": "custom", "owner": "x"})]),
+            [json!({"name": "s", "type": "custom"})]
+        );
+        assert!(snippets.is_locked(&json!({"name": "x", "type": "predefined"})));
+        assert!(snippets.is_locked(&json!({"name": "x", "type": "readonly"})));
+        assert!(snippets.is_locked(&json!({"name": "predefined-snippet"})));
+        assert!(!snippets.is_locked(&json!({"name": "mine", "enable_prefix": false})));
+        assert!(!snippets.is_locked(&json!({"name": "mine", "type": "custom"})));
+        // A type this version does not know locks the snippet.
+        assert!(snippets.is_locked(&json!({"name": "x", "type": "shared"})));
+        assert!(snippets.is_locked(&json!({"name": "x", "type": null})));
+        assert!(snippets.is_locked(&json!({"name": "x", "type": ""})));
+        let listed = json!({"id": "i", "name": "mine", "description": "d", "labels": ["l"],
+                            "enable_prefix": false, "last_update": "t", "created_in": "t",
+                            "shared_in": "local", "folders": [{"id": "f", "name": "All"}]});
+        assert_eq!(
+            snippets.canonicalize(vec![listed.clone()]),
+            [json!({"name": "mine", "description": "d", "labels": ["l"], "enable_prefix": false})]
+        );
+        assert_eq!(
+            snippets.sent(&listed),
+            json!({"name": "mine", "description": "d", "labels": ["l"]})
+        );
+        assert_eq!(
+            setup("labels").sent(&json!({"name": "l", "x": 1})),
+            json!({"name": "l", "x": 1})
+        );
     }
 }
