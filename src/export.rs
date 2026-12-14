@@ -6501,6 +6501,55 @@ mod tests {
             );
         }
 
+        /// A firewall resource (a Cloud NGFW, for example) whose listing
+        /// type is `cloud` or `container` but that carries a device field is
+        /// no config folder: it is asked nothing and its name, which can be
+        /// a serial number, reaches no file.
+        #[test]
+        fn an_entry_with_a_device_field_is_left_out_whatever_its_type() {
+            let out = scratch("folder-definitions-resources");
+            let serial = "000000000000009";
+            let listing = json!({"data": [
+                {"id": UUID_A, "name": "All", "parent": "", "type": "container",
+                 "display_name": "Global", "snippets": ["z", "a"]},
+                {"id": UUID_B, "name": "Branch", "parent": "All", "type": "container"},
+                {"id": UUID_C, "name": serial, "parent": "Branch", "type": "cloud",
+                 "serial_number": serial},
+                {"id": UUID_D, "name": "example-resource", "parent": "Branch",
+                 "type": "container", "device_only": true},
+            ], "total": 4})
+            .to_string();
+            let mut answers = full_answers(&["a", "b"]);
+            answers.extend(snippet_answers());
+            answers.extend(snippet_answers());
+            let (mut client, t) = client_for(&listing, answers);
+            t.respond_setup(200, &page(Vec::new()).1);
+            t.respond_setup(200, &page(Vec::new()).1);
+            let detail = |name: &str| {
+                json!({"id": UUID_A, "name": name, "description": "", "labels": []}).to_string()
+            };
+            t.respond_setup(200, &detail("All"));
+            t.respond_setup(200, &detail("Branch"));
+
+            export(&mut client, "0", &out, &[]).unwrap();
+
+            let manifest = read(&out.join("manifest.yaml"));
+            let folders = read(&out.join("tenant/setup/folders.yaml"));
+            for text in [&manifest, &folders] {
+                assert!(!text.contains(serial), "{text}");
+                assert!(!text.contains("example-resource"), "{text}");
+            }
+            assert!(folders.contains("name: Branch"), "{folders}");
+            assert!(!out.join(serial).exists() && !out.join("example-resource").exists());
+            let asked = t.requests();
+            assert!(
+                !asked
+                    .iter()
+                    .any(|r| r.url.contains(serial) || r.url.contains("example-resource")),
+                "no request names a resource"
+            );
+        }
+
         /// Every collection with a secret field that a snippet can hold:
         /// the snippet's file has the placeholder, as a folder's file does.
         #[test]

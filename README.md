@@ -144,6 +144,12 @@ taken before showed no difference, and a new export held no test object.
 Nothing was pushed, so what such a change does once it is pushed was not
 seen.
 
+A Cloud NGFW for AWS or Azure that Strata Cloud Manager manages sits in an
+SCM folder and is configured through the same API endpoints as an NGFW
+folder, so scmuggler covers it with the collections it already has. This
+was checked against the API spec only: no tenant with a Cloud NGFW was
+available, so it never ran against one.
+
 Try a new kind of change on a test object first.
 
 Everything was verified on one lab tenant on Linux. macOS and Windows were not
@@ -1285,6 +1291,14 @@ rustls. The same token is used for both API hosts.
   the lab tenant (47 of those added first, and 28 of the 47 settings,
   deployment, and mobile agent collections added last), so their content was
   checked against the API spec only.
+- A Cloud NGFW managed by Strata Cloud Manager is covered through the same
+  API as an NGFW folder and was never run against a tenant. Its API spec has
+  66 of the 157 collections; a folder that holds a Cloud NGFW may refuse the
+  others with an answer scmuggler does not know, and then a default export
+  fails, so name the collections to read with `--collection`. A Cloud NGFW
+  managed natively in AWS or Azure (local rulestacks) or by Panorama is not
+  covered. An entry of the folder listing with a serial number, a model, or
+  the device-only flag is never taken for a folder, whatever its type.
 - Of the settings, deployment, and mobile agent collections, nine are never
   written at all, a mobile authentication setting is never created, and an
   agent profile is in practice never updated (see "Settings and other

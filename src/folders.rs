@@ -13,6 +13,30 @@ const CONFIG_TYPES: &[&str] = &["container", "cloud"];
 
 const DEVICE_TYPE: &str = "on-prem";
 
+/// Keys the folder schema of the setup spec gives a device entry only:
+/// `serial_number` and `model` ("only for on-prem type") and `device_only`.
+/// What `type` a firewall resource such as a Cloud NGFW has in the listing
+/// is not known, so any of these keys marks an entry as a device.
+const DEVICE_KEYS: &[&str] = &["serial_number", "model", "device_only"];
+
+/// True for a device entry of the folders listing: type `on-prem`, or any
+/// type with a value in one of `DEVICE_KEYS` other than null, `false`, or an
+/// empty string. Its name can be a serial number, so it is never printed.
+pub fn is_device(item: &Value) -> bool {
+    let marks =
+        |v: &Value| !matches!(v, Value::Null | Value::Bool(false)) && v.as_str() != Some("");
+    item.get("type").and_then(Value::as_str) == Some(DEVICE_TYPE)
+        || DEVICE_KEYS.iter().any(|k| item.get(k).is_some_and(marks))
+}
+
+/// True for an entry of the folders listing that is a config folder: a
+/// `container` or `cloud` entry that is no device. Discovery, the folder
+/// definitions of `scope::SETUP`, and `probe` all ask this.
+pub fn is_config_folder(item: &Value) -> bool {
+    let kind = item.get("type").and_then(Value::as_str);
+    kind.is_some_and(|t| CONFIG_TYPES.contains(&t)) && !is_device(item)
+}
+
 /// The config API's name for the folder the listing calls `Prisma Access`.
 /// A list request accepts either name and returns the same objects, and the
 /// objects defined there carry `folder: Shared` (see "SCM API facts" in
@@ -115,10 +139,11 @@ pub fn discover(items: &[Value]) -> Result<Discovery> {
         let Some(kind) = item.get("type").and_then(Value::as_str) else {
             bail!("folders listing: item {i} has no string `type`");
         };
-        if !CONFIG_TYPES.contains(&kind) {
-            if kind != DEVICE_TYPE {
-                unknown_types.insert(kind.to_string());
-            }
+        if is_device(item) {
+            continue;
+        }
+        if !is_config_folder(item) {
+            unknown_types.insert(kind.to_string());
             continue;
         }
         let name = match item.get("name").and_then(Value::as_str) {
@@ -521,6 +546,55 @@ mod tests {
         let d = discover(&listing).unwrap();
         assert_eq!(names(&d), [("All", 0), ("under-device", 0)]);
         assert_eq!(d.unknown_types, ["example-new-type"]);
+    }
+
+    #[test]
+    fn an_entry_with_a_device_field_is_never_a_config_folder_whatever_its_type() {
+        let device = |kind: &str, field: (&str, Value)| {
+            let mut v = folder("000000000000009", "All", kind);
+            v.as_object_mut().unwrap().insert(field.0.into(), field.1);
+            v
+        };
+        let listing = [
+            folder("All", "", "container"),
+            folder("plain-cloud", "All", "cloud"),
+            device("cloud", ("serial_number", json!("000000000000009"))),
+            device("container", ("device_only", json!(true))),
+            device("example-new-type", ("model", json!("example-model"))),
+            folder("under-resource", "000000000000009", "container"),
+        ];
+        let d = discover(&listing).unwrap();
+        assert_eq!(
+            names(&d),
+            [("All", 0), ("plain-cloud", 1), ("under-resource", 0)]
+        );
+        assert!(d.unknown_types.is_empty(), "{:?}", d.unknown_types);
+
+        for (field, value) in [
+            ("serial_number", json!("000000000000009")),
+            ("model", json!("example-model")),
+            ("device_only", json!(true)),
+            ("device_only", json!("yes")),
+        ] {
+            assert!(!is_config_folder(&device("cloud", (field, value.clone()))));
+            assert!(is_device(&device("cloud", (field, value))));
+        }
+        for (field, value) in [
+            ("serial_number", Value::Null),
+            ("serial_number", json!("")),
+            ("model", Value::Null),
+            ("device_only", json!(false)),
+            ("device_only", Value::Null),
+        ] {
+            assert!(
+                is_config_folder(&device("cloud", (field, value.clone()))),
+                "{field}: {value:?}"
+            );
+        }
+        assert!(is_device(&folder("x", "All", "on-prem")));
+        assert!(!is_config_folder(&folder("x", "All", "on-prem")));
+        assert!(!is_config_folder(&folder("x", "All", "example-new-type")));
+        assert!(!is_config_folder(&json!({"name": "x"})));
     }
 
     fn client_answering(status: u16, body: &str) -> (ScmClient, FakeTransport) {

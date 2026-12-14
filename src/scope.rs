@@ -70,10 +70,10 @@ pub struct TenantCollection {
     pub update_path: &'static str,
     /// `DELETE <delete_path>/<id>`.
     pub delete_path: &'static str,
-    /// When set, only the items whose field (the first part) holds one of
-    /// the values are config of this collection; the rest of a listing is
-    /// left out. The folders listing also holds the tenant's devices.
-    pub only: Option<(&'static str, &'static [&'static str])>,
+    /// When set, only the items for which it is true are config of this
+    /// collection; the rest of a listing is left out. The folders listing
+    /// also holds the tenant's devices (`folders::is_config_folder`).
+    pub only: Option<fn(&Value) -> bool>,
     /// An item is locked when one of these rules holds for it. A locked
     /// item is exported and compared and never written, and neither is the
     /// config inside it (a predefined snippet).
@@ -341,7 +341,7 @@ pub static SETUP: TenantApi = TenantApi {
             strip: &["id"],
             create_path: FOLDERS_PATH,
             update_path: FOLDERS_PATH,
-            only: Some(("type", &["container", "cloud"])),
+            only: Some(crate::folders::is_config_folder),
             // A cloud folder is part of Prisma Access, the root has no
             // parent, and three containers come with the tenant; none of
             // them is ever made or changed by an import.
@@ -447,11 +447,7 @@ fn parts(path: &str) -> Vec<&str> {
 impl TenantCollection {
     /// True when `v` belongs to this collection (see `only`).
     pub fn holds(&self, v: &Value) -> bool {
-        self.only.is_none_or(|(key, values)| {
-            v.get(key)
-                .and_then(Value::as_str)
-                .is_some_and(|found| values.contains(&found))
-        })
+        self.only.is_none_or(|config| config(v))
     }
 
     /// True when `v` is never written (see `locked`).
@@ -1024,6 +1020,18 @@ mod tests {
         assert!(folders.holds(&json!({"name": "a", "type": "cloud"})));
         assert!(!folders.holds(&json!({"name": "0001", "type": "on-prem"})));
         assert!(!folders.holds(&json!({"name": "a"})));
+        for resource in [
+            json!({"name": "000000000000009", "type": "cloud", "serial_number": "000000000000009"}),
+            json!({"name": "r", "type": "container", "device_only": true}),
+            json!({"name": "r", "type": "example-new-type", "model": "example-model"}),
+            json!({"name": "r", "type": "cloud", "model": "example-model"}),
+        ] {
+            assert!(!folders.holds(&resource), "{resource:?}");
+            assert_eq!(
+                folders.holds(&resource),
+                crate::folders::is_config_folder(&resource)
+            );
+        }
         for locked in [
             json!({"name": "All", "parent": "", "type": "container"}),
             json!({"name": "Root", "type": "container"}),

@@ -68,9 +68,6 @@ pub fn probe(client: &mut ScmClient, folder: &str, out: &mut dyn Write) -> Resul
     Ok(())
 }
 
-/// Folder types whose names are folder names rather than device serials.
-const NAMED_FOLDER_TYPES: &[&str] = &["container", "cloud"];
-
 /// Writes one endpoint's report and returns whether the request succeeded.
 fn report(
     out: &mut dyn Write,
@@ -106,12 +103,10 @@ fn report(
         for ((ty, fields), n) in &shapes {
             writeln!(out, "  {n}x {ty}: {fields}")?;
         }
-        let (named, other): (Vec<&Value>, Vec<&Value>) =
-            items.into_iter().flatten().partition(|v| {
-                v.get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| NAMED_FOLDER_TYPES.contains(&t))
-            });
+        let (named, other): (Vec<&Value>, Vec<&Value>) = items
+            .into_iter()
+            .flatten()
+            .partition(|v| folders::is_config_folder(v));
         let names: Vec<&str> = named
             .iter()
             .filter_map(|v| v.get("name").and_then(Value::as_str))
@@ -130,7 +125,7 @@ fn report(
         if !other.is_empty() {
             writeln!(
                 out,
-                "  {} other entries not named (on-prem devices are named by serial number)",
+                "  {} other entries not named (devices and other entries that are no config folder; a device is named by its serial number)",
                 other.len()
             )?;
         }
@@ -392,6 +387,25 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("000000000000001"), "{out}");
+    }
+
+    #[test]
+    fn folder_report_never_names_an_entry_with_a_device_field() {
+        let body = json!({"data": [
+            {"id": "1", "name": "All", "parent": "", "type": "container"},
+            {"id": "2", "name": "000000000000009", "parent": "All", "type": "cloud",
+             "serial_number": "000000000000009"},
+            {"device_only": true, "id": "3", "name": "example-resource", "parent": "",
+             "type": "container"}
+        ]});
+        let mut out = Vec::new();
+        report(&mut out, "folders", FOLDERS_PATH, &[], Ok(body), true).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("  names: All\n"), "{out}");
+        assert!(out.contains("  roots (parent \"\"): All\n"), "{out}");
+        assert!(out.contains("  2 other entries not named"), "{out}");
+        assert!(!out.contains("000000000000009"), "{out}");
+        assert!(!out.contains("example-resource"), "{out}");
     }
 
     #[test]
