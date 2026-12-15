@@ -653,6 +653,17 @@ folder list on stderr shows it with that explanation, and the snapshot
 defines it so an import creates it. Move those firewalls into it in SCM.
 `--verbose` prints one `placed:` line per device group with the count.
 
+A subinterface exists in SCM only in a folder that lists its parent
+interface, and its name is the parent's name and the tag
+(`$ethernet1_1.102` below `$ethernet1_1`). When the rule above leaves a
+subinterface in a parent's folder and moves its ethernet interface down, the
+conversion moves the subinterface to the folders that define the ethernet
+interface, and with it the zones, routers, and other template objects that
+name it. A second `placed:` line names those objects and the folders they
+went to. A subinterface whose parent interface is nowhere in the config is
+not converted. A rule that names a zone which moved down stays where it is
+and its zone is listed under `needed:`.
+
 An ethernet, aggregate, loopback, tunnel, or VLAN interface gets the name
 `$` and its PAN-OS name (`$tunnel.1`), which it keeps as `default_value`,
 because an SCM folder names these interfaces through a variable. A character

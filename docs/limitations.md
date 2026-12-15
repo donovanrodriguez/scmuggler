@@ -13,9 +13,14 @@ mislead.
   `needed:` lines list them). `shared` goes to the root folder `All`, so its
   rules also apply to Prisma Access unless `--shared-folder` names another
   folder. An ethernet or aggregate interface is named `$` and its PAN-OS name
-  (`$ethernet1_1`), as a lab tenant stores its own ethernet interfaces; the
-  names of aggregate interfaces and subinterfaces follow the same rule and
-  were never checked. An import of a converted snapshot only creates, so it
+  (`$ethernet1_1`), as a lab tenant stores its own ethernet interfaces. A
+  layer 3 subinterface is named after its parent and its tag
+  (`$ethernet1_1.102`), which a lab tenant accepted, and is placed in the
+  folders that define its parent interface together with the zones and
+  routers that name it; a rule in the folder above that names such a zone
+  then names a zone its folder does not list. Aggregate interfaces, their
+  subinterfaces, and layer 2 subinterfaces follow the same rules and were
+  never checked. An import of a converted snapshot only creates, so it
   never brings an existing object of the same name in line with Panorama.
 - The 157 collections under [Collections](collections.md), the folder, snippet, and label
   definitions, the two AI Security collections, and the 19 collections under

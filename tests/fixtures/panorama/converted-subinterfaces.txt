@@ -1,0 +1,180 @@
+# DG-EDGE/security-rules
+- action: allow
+  application:
+    - any
+  destination:
+    - any
+  folder: DG-EDGE
+  from:
+    - users
+  name: users-out
+  service:
+    - application-default
+  source:
+    - any
+  to:
+    - any
+# DG-EDGE-firewalls/ethernet-interfaces
+- comment: edge uplink
+  default_value: ethernet1/1
+  folder: DG-EDGE-firewalls
+  layer3: {}
+  name: $ethernet1_1
+# DG-EDGE-firewalls/layer3-subinterfaces
+- comment: users
+  dhcp_client:
+    create_default_route: false
+  folder: DG-EDGE-firewalls
+  name: $ethernet1_1.102
+  parent_interface: $ethernet1_1
+  tag: 102
+# DG-EDGE-firewalls/zones
+- folder: DG-EDGE-firewalls
+  name: users
+  network:
+    layer3:
+      - $ethernet1_1.102
+# DG-EDGE-firewalls/virtual-routers
+- folder: DG-EDGE-firewalls
+  name: VR-HUB
+  routing_table:
+    ip:
+      static_route:
+        - destination: 198.51.100.0/24
+          name: to-users
+          nexthop:
+            next_vr: VR-USERS
+- folder: DG-EDGE-firewalls
+  interface:
+    - $ethernet1_1.102
+  name: VR-USERS
+# DG-EDGE-firewalls/security-rules
+- action: allow
+  application:
+    - any
+  destination:
+    - any
+  folder: DG-EDGE
+  from:
+    - users
+  name: users-out
+  service:
+    - application-default
+  source:
+    - any
+  to:
+    - any
+# DG-EAST/ethernet-interfaces
+- comment: east uplink
+  default_value: ethernet1/1
+  folder: DG-EAST
+  layer3: {}
+  name: $ethernet1_1
+# DG-EAST/layer3-subinterfaces
+- comment: users
+  dhcp_client:
+    create_default_route: false
+  folder: DG-EAST
+  name: $ethernet1_1.102
+  parent_interface: $ethernet1_1
+  tag: 102
+# DG-EAST/zones
+- folder: DG-EAST
+  name: users
+  network:
+    layer3:
+      - $ethernet1_1.102
+# DG-EAST/virtual-routers
+- folder: DG-EAST
+  name: VR-HUB
+  routing_table:
+    ip:
+      static_route:
+        - destination: 198.51.100.0/24
+          name: to-users
+          nexthop:
+            next_vr: VR-USERS
+- folder: DG-EAST
+  interface:
+    - $ethernet1_1.102
+  name: VR-USERS
+# DG-EAST/security-rules
+- action: allow
+  application:
+    - any
+  destination:
+    - any
+  folder: DG-EDGE
+  from:
+    - users
+  name: users-out
+  service:
+    - application-default
+  source:
+    - any
+  to:
+    - any
+# DG-WEST/ethernet-interfaces
+- comment: west uplink
+  default_value: ethernet1/1
+  folder: DG-WEST
+  layer3: {}
+  name: $ethernet1_1
+# DG-WEST/layer3-subinterfaces
+- comment: users
+  dhcp_client:
+    create_default_route: false
+  folder: DG-WEST
+  name: $ethernet1_1.102
+  parent_interface: $ethernet1_1
+  tag: 102
+# DG-WEST/zones
+- folder: DG-WEST
+  name: users
+  network:
+    layer3:
+      - $ethernet1_1.102
+# DG-WEST/virtual-routers
+- folder: DG-WEST
+  name: VR-HUB
+  routing_table:
+    ip:
+      static_route:
+        - destination: 198.51.100.0/24
+          name: to-users
+          nexthop:
+            next_vr: VR-USERS
+- folder: DG-WEST
+  interface:
+    - $ethernet1_1.102
+  name: VR-USERS
+# DG-WEST/security-rules
+- action: allow
+  application:
+    - any
+  destination:
+    - any
+  folder: DG-EDGE
+  from:
+    - users
+  name: users-out
+  service:
+    - application-default
+  source:
+    - any
+  to:
+    - any
+# tenant/setup/folders
+- name: DG-EAST
+  parent: DG-EDGE
+  type: container
+- name: DG-EDGE
+  parent: ngfw-shared
+  type: container
+- description: "scmuggler convert: the template config Panorama pushed to the firewalls assigned directly to device group DG-EDGE, which the folders below cannot see"
+  name: DG-EDGE-firewalls
+  parent: DG-EDGE
+  type: container
+- name: DG-WEST
+  parent: DG-EDGE
+  type: container

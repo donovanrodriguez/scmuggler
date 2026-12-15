@@ -2415,6 +2415,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         }
         own.push(items);
     }
+    place_dependents(&containers, &mut own, &mut report);
     rename_interfaces(&containers, &mut own, &mut report);
     link_profiles(&containers, &mut own, &mut report);
     substitute_predefined_profiles(&containers, &mut own, &mut report);
@@ -3720,6 +3721,333 @@ fn rename_interfaces(
                 list.iter_mut().for_each(|v| rename_at(v, &parts, &renamed));
             }
         }
+    }
+}
+
+/// A field through which an object needs another object of the conversion:
+/// the object `field` names, in one of the collections `of`, must be
+/// defined in the object's folder or in a folder above it.
+struct Requirement {
+    collection: &'static str,
+    field: &'static str,
+    of: &'static [&'static str],
+    /// True when the object cannot exist anywhere without the named one (a
+    /// subinterface and its parent interface, seen live). Such an object is
+    /// not converted when no folder that could hold it defines the named
+    /// one. Any other object stays where it is then, because the name may
+    /// be one the tenant defines.
+    must: bool,
+}
+
+/// The interfaces a subinterface can sit below.
+const PARENT_INTERFACES: &[&str] = &["ethernet-interfaces", "aggregate-interfaces"];
+
+/// Every collection that holds interfaces.
+const INTERFACE_COLLECTIONS: &[&str] = &[
+    "ethernet-interfaces",
+    "aggregate-interfaces",
+    "loopback-interfaces",
+    "tunnel-interfaces",
+    "vlan-interfaces",
+    "layer3-subinterfaces",
+    "layer2-subinterfaces",
+];
+
+/// What an object needs besides the interfaces `INTERFACE_FIELDS` lists.
+/// The lab tenant refused a layer 3 subinterface in a folder that does not
+/// list its parent interface ("Item 29 facts"); the layer 2 row follows the
+/// spec's field of the same name. A router needs the routers its static
+/// routes name (seen live for virtual routers, "Reference loops and
+/// ports"), and an IPsec tunnel its IKE gateway.
+const REQUIREMENTS: &[Requirement] = &[
+    Requirement {
+        collection: "layer3-subinterfaces",
+        field: "parent_interface",
+        of: PARENT_INTERFACES,
+        must: true,
+    },
+    Requirement {
+        collection: "layer2-subinterfaces",
+        field: "parent_interface",
+        of: PARENT_INTERFACES,
+        must: true,
+    },
+    Requirement {
+        collection: "virtual-routers",
+        field: "routing_table.ip.static_route.nexthop.next_vr",
+        of: &["virtual-routers"],
+        must: false,
+    },
+    Requirement {
+        collection: "virtual-routers",
+        field: "routing_table.ipv6.static_route.nexthop.next_vr",
+        of: &["virtual-routers"],
+        must: false,
+    },
+    Requirement {
+        collection: "logical-routers",
+        field: "vrf.routing_table.ip.static_route.nexthop.next_lr",
+        of: &["logical-routers"],
+        must: false,
+    },
+    Requirement {
+        collection: "logical-routers",
+        field: "vrf.routing_table.ipv6.static_route.nexthop.next_lr",
+        of: &["logical-routers"],
+        must: false,
+    },
+    Requirement {
+        collection: "ipsec-tunnels",
+        field: "auto_key.ike_gateway.name",
+        of: &["ike-gateways"],
+        must: false,
+    },
+];
+
+/// The requirements of `collection`: its rows of `REQUIREMENTS`, and one
+/// for each of its `INTERFACE_FIELDS`, which name an interface of any kind.
+fn requirements_of(collection: &str) -> Vec<&'static Requirement> {
+    static FROM_FIELDS: std::sync::OnceLock<Vec<Requirement>> = std::sync::OnceLock::new();
+    let from_fields = FROM_FIELDS.get_or_init(|| {
+        INTERFACE_FIELDS
+            .iter()
+            .filter(|(c, f)| {
+                !REQUIREMENTS
+                    .iter()
+                    .any(|r| r.collection == *c && r.field == *f)
+            })
+            .map(|(collection, field)| Requirement {
+                collection,
+                field,
+                of: INTERFACE_COLLECTIONS,
+                must: false,
+            })
+            .collect()
+    });
+    REQUIREMENTS
+        .iter()
+        .chain(from_fields)
+        .filter(|r| r.collection == collection)
+        .collect()
+}
+
+/// The strings at `parts` below `v`, as `rename_at` finds them.
+fn strings_below<'v>(v: &'v Value, parts: &[&str], found: &mut Vec<&'v str>) {
+    match v {
+        Value::Array(list) => list.iter().for_each(|v| strings_below(v, parts, found)),
+        Value::String(s) if parts.is_empty() => found.push(s),
+        Value::Object(m) => {
+            if let Some((first, rest)) = parts.split_first() {
+                if let Some(child) = m.get(*first) {
+                    strings_below(child, rest, found);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Puts every object that needs another object of the conversion
+/// (`REQUIREMENTS`, `INTERFACE_FIELDS`) into folders that define that
+/// object. The template placement can part the two: it keeps a
+/// subinterface that every folder below gets alike in the folder of the
+/// parent device group, and moves the ethernet interface, which differs,
+/// down. An object whose folder and the folders above it do not define
+/// what it names, while folders below do, goes as copies to the topmost
+/// folders below that define everything it lacks, and leaves its folder;
+/// what names it follows the same way, round after round. A subinterface
+/// that no folder can hold with its parent is not converted. Runs before
+/// the interfaces get their `$` names, so the names here are the PAN-OS
+/// ones and the rename then works in the folder an object ends up in.
+fn place_dependents(
+    containers: &[Container],
+    own: &mut [BTreeMap<&'static str, Vec<Value>>],
+    report: &mut Report,
+) {
+    let n = own.len();
+    let lines: Vec<Vec<usize>> = (0..n).map(|i| lineage(containers, i)).collect();
+    let dependents: Vec<&'static str> = own
+        .iter()
+        .flat_map(|m| m.keys().copied())
+        .filter(|c| !requirements_of(c).is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if dependents.is_empty() {
+        return;
+    }
+    // The named objects each folder defines, by collection and key.
+    let needed: BTreeSet<&'static str> = dependents
+        .iter()
+        .flat_map(|c| requirements_of(c))
+        .flat_map(|r| r.of.iter().copied())
+        .collect();
+    let mut defined: Vec<HashSet<(&'static str, String)>> = own
+        .iter()
+        .map(|m| {
+            m.iter()
+                .filter(|(c, _)| needed.contains(*c))
+                .flat_map(|(c, list)| list.iter().map(move |v| (*c, item_key(v))))
+                .collect()
+        })
+        .collect();
+    let in_line = |defined: &[HashSet<(&'static str, String)>],
+                   at: usize,
+                   of: &[&'static str],
+                   name: &str| {
+        lines[at].iter().any(|&i| {
+            of.iter()
+                .any(|c| defined[i].contains(&(*c, name.to_string())))
+        })
+    };
+    // Per folder: the objects that left it and the folders they went to.
+    let mut moved: Vec<(BTreeSet<String>, BTreeSet<usize>)> =
+        vec![(BTreeSet::new(), BTreeSet::new()); n];
+    let mut settled: HashSet<(usize, &'static str, String)> = HashSet::new();
+    loop {
+        let mut changed = false;
+        for at in 0..n {
+            for &collection in &dependents {
+                let Some(list) = own[at].get(collection) else {
+                    continue;
+                };
+                let rows = requirements_of(collection);
+                let mut leaving: Vec<(usize, Vec<usize>, Option<String>)> = Vec::new();
+                for (index, item) in list.iter().enumerate() {
+                    let key = item_key(item);
+                    if settled.contains(&(at, collection, key.clone())) {
+                        continue;
+                    }
+                    // What the folder's line lacks: (collections, name).
+                    let mut lacking: Vec<(&'static Requirement, &str)> = Vec::new();
+                    for row in &rows {
+                        let parts: Vec<&str> = row.field.split('.').collect();
+                        let mut names = Vec::new();
+                        strings_below(item, &parts, &mut names);
+                        for name in names {
+                            if in_line(&defined, at, row.of, name) {
+                                continue;
+                            }
+                            let below = (0..n).any(|d| {
+                                d != at
+                                    && lines[d].contains(&at)
+                                    && row
+                                        .of
+                                        .iter()
+                                        .any(|c| defined[d].contains(&(*c, name.to_string())))
+                            });
+                            if below || row.must {
+                                lacking.push((row, name));
+                            }
+                        }
+                    }
+                    if lacking.is_empty() {
+                        continue;
+                    }
+                    let fits = |d: usize| {
+                        d != at
+                            && lines[d].contains(&at)
+                            && lacking
+                                .iter()
+                                .all(|(row, name)| in_line(&defined, d, row.of, name))
+                    };
+                    let candidates: Vec<usize> = (0..n).filter(|&d| fits(d)).collect();
+                    let targets: Vec<usize> = candidates
+                        .iter()
+                        .copied()
+                        .filter(|&d| !lines[d].iter().any(|a| *a != d && candidates.contains(a)))
+                        .collect();
+                    let must = lacking.iter().find(|(row, _)| row.must);
+                    match (targets.is_empty(), must) {
+                        (false, _) => leaving.push((index, targets, None)),
+                        (true, Some((row, name))) => {
+                            let line = format!(
+                                "{collection} `{}` of folder `{}`: its `{}` `{}` is an interface \
+                                 that neither this folder, a folder above it, nor a folder below \
+                                 it defines, and the API takes a subinterface only where its \
+                                 parent interface is",
+                                printable(shown_key(&key)),
+                                printable(&containers[at].folder),
+                                row.field,
+                                printable(name)
+                            );
+                            leaving.push((index, Vec::new(), Some(line)));
+                        }
+                        (true, None) => {
+                            let names: Vec<String> = lacking
+                                .iter()
+                                .map(|(_, name)| format!("`{}`", printable(name)))
+                                .collect();
+                            report.not_converted.push(format!(
+                                "{collection} `{}` of folder `{}` names {}, which only folders \
+                                 below it define, and no single folder below defines all of \
+                                 them; it stays in `{}`, where the tenant will refuse it",
+                                printable(shown_key(&key)),
+                                printable(&containers[at].folder),
+                                names.join(", "),
+                                printable(&containers[at].folder)
+                            ));
+                            settled.insert((at, collection, key));
+                        }
+                    }
+                }
+                if leaving.is_empty() {
+                    continue;
+                }
+                changed = true;
+                for (index, targets, dropped) in leaving.into_iter().rev() {
+                    let list = own[at].get_mut(collection).expect("the list was read");
+                    let item = list.remove(index);
+                    let key = item_key(&item);
+                    defined[at].remove(&(collection, key.clone()));
+                    if let Some(line) = dropped {
+                        report.not_converted.push(line);
+                        continue;
+                    }
+                    moved[at]
+                        .0
+                        .insert(format!("{collection} `{}`", printable(shown_key(&key))));
+                    moved[at].1.extend(targets.iter().copied());
+                    for d in targets {
+                        let there = own[d].entry(collection).or_default();
+                        // An object of that key which the folder already
+                        // defines is the folder's own and wins.
+                        if there.iter().any(|v| item_key(v) == key) {
+                            continue;
+                        }
+                        let mut copy = item.clone();
+                        if let Value::Object(m) = &mut copy {
+                            m.insert("folder".into(), containers[d].folder.as_str().into());
+                        }
+                        there.push(copy);
+                        if needed.contains(collection) {
+                            defined[d].insert((collection, key.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (at, (objects, targets)) in moved.iter().enumerate() {
+        if objects.is_empty() {
+            continue;
+        }
+        let names: Vec<&str> = objects.iter().map(String::as_str).collect();
+        let folders: Vec<String> = targets
+            .iter()
+            .map(|&d| format!("`{}`", printable(&containers[d].folder)))
+            .collect();
+        report.placed.push(format!(
+            "{} object(s) of folder `{}` name an interface or another object that only folders \
+             below it define ({}); each goes to the folders below that define what it names ({})",
+            objects.len(),
+            printable(&containers[at].folder),
+            names.join(", "),
+            folders.join(", ")
+        ));
     }
 }
 
@@ -7954,20 +8282,54 @@ mod tests {
     /// `PANORAMA_GOLDEN=write` and review the change of the golden file.
     #[test]
     fn the_fixture_converts_to_the_pinned_snapshot() {
-        const GOLDEN: &str = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/panorama/converted.txt"
-        );
         let c = convert(&fixture(), &defaults()).unwrap();
+        pinned(&c, "converted.txt");
+    }
+
+    /// The AWS-shaped case ("Item 29 facts"): a parent group and two child
+    /// groups whose templates differ in the ethernet interface and share
+    /// its subinterface, the zone, and the routers. The subinterface and
+    /// what names it sit in the three folders that define the ethernet
+    /// interface, and the rule of the parent group stays and is reported.
+    #[test]
+    fn the_subinterface_fixture_converts_to_the_pinned_snapshot() {
+        const FROM: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/panorama/subinterfaces.xml"
+        );
+        let root = xml::parse(&std::fs::read_to_string(FROM).unwrap()).unwrap();
+        let c = convert(&root, &defaults()).unwrap();
+        pinned(&c, "converted-subinterfaces.txt");
+        let text = c.report.render(true);
+        for line in [
+            "needed: security-rules name the zones `users`, which the conversion does not \
+             define in the folder of the rule or above it; the tenant must have them there\n",
+            "placed: 4 object(s) of folder `DG-EDGE` name an interface or another object that \
+             only folders below it define (layer3-subinterfaces `ethernet1/1.102`, \
+             virtual-routers `VR-HUB`, virtual-routers `VR-USERS`, zones `users`); each goes \
+             to the folders below that define what it names (`DG-EDGE-firewalls`, `DG-EAST`, \
+             `DG-WEST`)\n",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in\n{text}");
+        }
+    }
+
+    /// Compares every file of `c` that holds an item with the golden file
+    /// `name`, which `PANORAMA_GOLDEN=write` rewrites.
+    fn pinned(c: &Converted, name: &str) {
+        let golden_path = format!(
+            "{}/tests/fixtures/panorama/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
         let mut text = String::new();
         for (dir, collection, items) in c.files.iter().filter(|(_, _, i)| !i.is_empty()) {
             text.push_str(&format!("# {dir}/{collection}\n"));
             text.push_str(&crate::yaml::emit(&Value::Array(items.clone())));
         }
         if std::env::var_os("PANORAMA_GOLDEN").is_some_and(|v| v == "write") {
-            std::fs::write(GOLDEN, &text).unwrap();
+            std::fs::write(&golden_path, &text).unwrap();
         }
-        let golden = std::fs::read_to_string(GOLDEN).unwrap();
+        let golden = std::fs::read_to_string(&golden_path).unwrap();
         let first = text
             .lines()
             .zip(golden.lines())
@@ -7975,7 +8337,7 @@ mod tests {
             .unwrap_or(text.lines().count().min(golden.lines().count()));
         assert!(
             text == golden,
-            "the conversion differs from {GOLDEN} at line {}: {:?}",
+            "the conversion differs from {golden_path} at line {}: {:?}",
             first + 1,
             text.lines().nth(first)
         );
@@ -9765,6 +10127,288 @@ mod review25 {
         assert!(
             name.ends_with("-firewalls") && is_folder_name(&name),
             "{name}"
+        );
+    }
+}
+
+#[cfg(test)]
+/// Objects that cannot exist without another object of the conversion are
+/// placed with it ("Live apply of the AWS lab config" under "Item 29
+/// facts").
+mod dependents29 {
+    use super::*;
+    use crate::json::json;
+
+    fn opts() -> Options {
+        Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        }
+    }
+
+    fn tmpl(name: &str, devices: &str) -> String {
+        format!(
+            "<entry name='{name}'><config><devices><entry name='localhost.localdomain'>\
+             {devices}</entry></devices></config></entry>"
+        )
+    }
+
+    fn config(groups: &str, templates: &str, parents: &str) -> Element {
+        xml::parse(&format!(
+            "<config><shared/><devices><entry name='localhost.localdomain'>\
+             <device-group>{groups}</device-group><template>{templates}</template>\
+             </entry></devices><readonly><devices>\
+             <entry name='localhost.localdomain'><device-group>{parents}</device-group>\
+             </entry></devices></readonly></config>"
+        ))
+        .unwrap()
+    }
+
+    fn group(name: &str, template: &str) -> String {
+        format!(
+            "<entry name='{name}'><reference-templates><member>{template}</member>\
+             </reference-templates></entry>"
+        )
+    }
+
+    fn items<'c>(c: &'c Converted, dir: &str, collection: &str) -> &'c [Value] {
+        &c.files
+            .iter()
+            .find(|(d, n, _)| d == dir && *n == collection)
+            .unwrap_or_else(|| panic!("no file {dir}/{collection}"))
+            .2
+    }
+
+    /// The names of the items of `collection` that `dir` itself defines.
+    fn own(c: &Converted, dir: &str, collection: &str) -> Vec<String> {
+        items(c, dir, collection)
+            .iter()
+            .filter(|v| v["folder"] == json!(dir))
+            .map(|v| v["name"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// A template whose ethernet interface has `comment`, with a layer 3
+    /// subinterface, a zone that lists it, a router that holds it, and
+    /// whatever `more` adds to the network.
+    fn network(kind: &str, port: &str, comment: &str, more: &str) -> String {
+        let unit = format!("{port}.102");
+        format!(
+            "<network><interface><{kind}><entry name='{port}'><comment>{comment}</comment>\
+             <layer3><units><entry name='{unit}'><tag>102</tag></entry></units></layer3>\
+             </entry></{kind}></interface><virtual-router><entry name='vr'><interface>\
+             <member>{unit}</member></interface></entry>{more}</virtual-router></network>\
+             <vsys><entry name='vsys1'><zone><entry name='inside'><network><layer3>\
+             <member>{unit}</member></layer3></network></entry></zone></entry></vsys>"
+        )
+    }
+
+    /// The shape of the AWS lab config: a parent group and two child
+    /// groups, each with its own template. The ethernet interface differs
+    /// between the templates, and the subinterface, the zone, and the
+    /// router do not.
+    fn aws_shaped(kind: &str, port: &str, more: &str) -> Converted {
+        let templates: String = [("T-P", "parent"), ("T-A", "a"), ("T-B", "b")]
+            .iter()
+            .map(|(t, comment)| tmpl(t, &network(kind, port, comment, more)))
+            .collect();
+        let root = config(
+            &format!(
+                "{}{}{}",
+                group("DG-P", "T-P"),
+                group("DG-A", "T-A"),
+                group("DG-B", "T-B")
+            ),
+            &templates,
+            "<entry name='DG-P'/><entry name='DG-A'><parent-dg>DG-P</parent-dg></entry>\
+             <entry name='DG-B'><parent-dg>DG-P</parent-dg></entry>",
+        );
+        convert(&root, &opts()).unwrap()
+    }
+
+    const BELOW: [&str; 3] = ["DG-P-firewalls", "DG-A", "DG-B"];
+
+    /// Seen live: a layer 3 subinterface is refused in a folder that does
+    /// not list its parent interface, and its name and `parent_interface`
+    /// must use the parent's variable name.
+    #[test]
+    fn a_subinterface_goes_to_the_folders_that_define_its_parent() {
+        let c = aws_shaped("ethernet", "ethernet1/1", "");
+        assert!(own(&c, "DG-P", "layer3-subinterfaces").is_empty());
+        assert!(own(&c, "DG-P", "ethernet-interfaces").is_empty());
+        for dir in BELOW {
+            assert_eq!(
+                own(&c, dir, "ethernet-interfaces"),
+                ["$ethernet1_1"],
+                "{dir}"
+            );
+            assert_eq!(
+                own(&c, dir, "layer3-subinterfaces"),
+                ["$ethernet1_1.102"],
+                "{dir}"
+            );
+            let sub = &items(&c, dir, "layer3-subinterfaces")[0];
+            assert_eq!(sub["parent_interface"], json!("$ethernet1_1"), "{dir}");
+            assert_eq!(sub["tag"], json!(102), "{dir}");
+            assert!(sub.get("default_value").is_none(), "{dir}: {sub:?}");
+        }
+    }
+
+    /// What names the moved subinterface moves with it, under the name the
+    /// subinterface has in the new folder.
+    #[test]
+    fn a_zone_and_a_router_follow_the_interface_they_name() {
+        let c = aws_shaped("ethernet", "ethernet1/1", "");
+        assert!(own(&c, "DG-P", "zones").is_empty());
+        assert!(own(&c, "DG-P", "virtual-routers").is_empty());
+        for dir in BELOW {
+            assert_eq!(own(&c, dir, "zones"), ["inside"], "{dir}");
+            assert_eq!(own(&c, dir, "virtual-routers"), ["vr"], "{dir}");
+            let zone = &items(&c, dir, "zones")[0];
+            assert_eq!(zone["network"]["layer3"], json!(["$ethernet1_1.102"]));
+            let router = &items(&c, dir, "virtual-routers")[0];
+            assert_eq!(router["interface"], json!(["$ethernet1_1.102"]));
+        }
+        // Every folder's counts are the items it holds, and a line says
+        // where the objects went.
+        for ((folder, collection), count) in &c.report.counts {
+            let dir = folder.as_str();
+            let held = c.files.iter().find(|(d, n, _)| d == dir && n == collection);
+            let mine = held.map_or(0, |(_, _, list)| {
+                list.iter().filter(|v| v["folder"] == json!(dir)).count()
+            });
+            assert_eq!(*count, mine, "{folder}/{collection}");
+        }
+        let lines: Vec<&String> = c
+            .report
+            .placed
+            .iter()
+            .filter(|l| l.contains("only folders below it define"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "3 object(s) of folder `DG-P` name an interface or another object that only \
+              folders below it define (layer3-subinterfaces `ethernet1/1.102`, virtual-routers \
+              `vr`, zones `inside`); each goes to the folders below that define what it names \
+              (`DG-P-firewalls`, `DG-A`, `DG-B`)"
+            ]
+        );
+    }
+
+    /// A router that names a moved router through a next hop moves too.
+    #[test]
+    fn a_router_follows_the_router_its_static_route_names() {
+        let hub = "<entry name='hub'><routing-table><ip><static-route><entry name='r'>\
+                   <destination>10.0.0.0/8</destination><nexthop><next-vr>vr</next-vr>\
+                   </nexthop></entry></static-route></ip></routing-table></entry>";
+        let c = aws_shaped("ethernet", "ethernet1/1", hub);
+        assert!(own(&c, "DG-P", "virtual-routers").is_empty());
+        for dir in BELOW {
+            assert_eq!(own(&c, dir, "virtual-routers"), ["hub", "vr"], "{dir}");
+        }
+    }
+
+    /// The same holds below an aggregate interface (spec only).
+    #[test]
+    fn a_subinterface_of_an_aggregate_interface_follows_it() {
+        let c = aws_shaped("aggregate-ethernet", "ae1", "");
+        assert!(own(&c, "DG-P", "layer3-subinterfaces").is_empty());
+        for dir in BELOW {
+            assert_eq!(own(&c, dir, "aggregate-interfaces"), ["$ae1"], "{dir}");
+            let sub = &items(&c, dir, "layer3-subinterfaces")[0];
+            assert_eq!(sub["name"], json!("$ae1.102"), "{dir}");
+            assert_eq!(sub["parent_interface"], json!("$ae1"), "{dir}");
+        }
+    }
+
+    /// A layer 2 subinterface is named and placed the same way (spec
+    /// only; its tag is `vlan_tag`).
+    #[test]
+    fn a_layer_2_subinterface_follows_its_parent() {
+        let net = |comment: &str| {
+            format!(
+                "<network><interface><ethernet><entry name='ethernet1/3'>\
+                 <comment>{comment}</comment><layer2><units><entry name='ethernet1/3.7'>\
+                 <tag>7</tag></entry></units></layer2></entry></ethernet></interface></network>"
+            )
+        };
+        let root = config(
+            &format!("{}{}", group("DG-P", "T-P"), group("DG-A", "T-A")),
+            &format!("{}{}", tmpl("T-P", &net("p")), tmpl("T-A", &net("a"))),
+            "<entry name='DG-P'/><entry name='DG-A'><parent-dg>DG-P</parent-dg></entry>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        assert!(own(&c, "DG-P", "layer2-subinterfaces").is_empty());
+        for dir in ["DG-P-firewalls", "DG-A"] {
+            let sub = &items(&c, dir, "layer2-subinterfaces")[0];
+            assert_eq!(sub["name"], json!("$ethernet1_3.7"), "{dir}");
+            assert_eq!(sub["parent_interface"], json!("$ethernet1_3"), "{dir}");
+            assert_eq!(sub["vlan_tag"], json!("7"), "{dir}");
+        }
+    }
+
+    /// Where every folder gets the same ethernet interface nothing moves.
+    #[test]
+    fn a_subinterface_whose_parent_is_in_its_folder_stays() {
+        let root = config(
+            &format!("{}{}", group("DG-P", "T"), group("DG-A", "T")),
+            &tmpl("T", &network("ethernet", "ethernet1/1", "same", "")),
+            "<entry name='DG-P'/><entry name='DG-A'><parent-dg>DG-P</parent-dg></entry>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        assert_eq!(
+            own(&c, "DG-P", "layer3-subinterfaces"),
+            ["$ethernet1_1.102"]
+        );
+        assert_eq!(own(&c, "DG-P", "zones"), ["inside"]);
+        assert!(own(&c, "DG-A", "layer3-subinterfaces").is_empty());
+        assert!(c.report.placed.is_empty(), "{:?}", c.report.placed);
+    }
+
+    /// A subinterface whose parent no folder defines cannot be created
+    /// anywhere, so it is not converted and a line names it and the parent.
+    #[test]
+    fn a_subinterface_without_a_parent_in_the_conversion_is_not_converted() {
+        // The units of a parent whose own entry holds nothing but them
+        // still give the parent; a layer 3 unit under a hand-written
+        // item list without it does not exist in XML, so the parent is
+        // taken away by a device group that defines an interface of that
+        // name: the test builds the items directly.
+        let containers = [Container {
+            element: None,
+            description: None,
+            from: "device group `DG`".to_string(),
+            folder: "DG".to_string(),
+            below: None,
+            parent: None,
+        }];
+        let mut items: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
+        items.insert(
+            "layer3-subinterfaces",
+            vec![json!({"name": "ethernet1/9.5", "folder": "DG",
+                        "parent_interface": "ethernet1/9", "tag": 5})],
+        );
+        items.insert(
+            "zones",
+            vec![json!({"name": "z", "folder": "DG",
+                        "network": {"layer3": ["ethernet1/9.5"]}})],
+        );
+        let mut own = vec![items];
+        let mut report = Report::default();
+        place_dependents(&containers, &mut own, &mut report);
+        assert!(own[0]["layer3-subinterfaces"].is_empty());
+        // The zone names an interface no folder defines; it stays, as a
+        // zone that names an interface outside the conversion does.
+        assert_eq!(own[0]["zones"].len(), 1);
+        assert_eq!(
+            report.not_converted,
+            [
+                "layer3-subinterfaces `ethernet1/9.5` of folder `DG`: its `parent_interface` \
+              `ethernet1/9` is an interface that neither this folder, a folder above it, nor a \
+              folder below it defines, and the API takes a subinterface only where its parent \
+              interface is"
+            ]
         );
     }
 }

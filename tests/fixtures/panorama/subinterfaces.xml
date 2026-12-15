@@ -1,0 +1,263 @@
+<?xml version="1.0"?>
+<!-- Invented config for the placement of subinterfaces: a parent device
+     group and two child groups, each with its own template. The ethernet
+     interface differs between the templates (its comment); the layer 3
+     subinterface, the zone, and the routers do not. -->
+<config version="11.2.0">
+  <shared/>
+  <devices>
+    <entry name="localhost.localdomain">
+      <device-group>
+        <entry name="DG-EDGE">
+          <reference-templates>
+            <member>TPL-EDGE</member>
+          </reference-templates>
+          <pre-rulebase>
+            <security>
+              <rules>
+                <entry name="users-out">
+                  <from>
+                    <member>users</member>
+                  </from>
+                  <to>
+                    <member>any</member>
+                  </to>
+                  <source>
+                    <member>any</member>
+                  </source>
+                  <destination>
+                    <member>any</member>
+                  </destination>
+                  <application>
+                    <member>any</member>
+                  </application>
+                  <service>
+                    <member>application-default</member>
+                  </service>
+                  <action>allow</action>
+                </entry>
+              </rules>
+            </security>
+          </pre-rulebase>
+        </entry>
+        <entry name="DG-EAST">
+          <reference-templates>
+            <member>TPL-EAST</member>
+          </reference-templates>
+        </entry>
+        <entry name="DG-WEST">
+          <reference-templates>
+            <member>TPL-WEST</member>
+          </reference-templates>
+        </entry>
+      </device-group>
+      <template>
+        <entry name="TPL-EDGE">
+          <config>
+            <devices>
+              <entry name="localhost.localdomain">
+                <network>
+                  <interface>
+                    <ethernet>
+                      <entry name="ethernet1/1">
+                        <comment>edge uplink</comment>
+                        <layer3>
+                          <units>
+                            <entry name="ethernet1/1.102">
+                              <tag>102</tag>
+                              <comment>users</comment>
+                              <dhcp-client>
+                                <create-default-route>no</create-default-route>
+                              </dhcp-client>
+                            </entry>
+                          </units>
+                        </layer3>
+                      </entry>
+                    </ethernet>
+                  </interface>
+                  <virtual-router>
+                    <entry name="VR-USERS">
+                      <interface>
+                        <member>ethernet1/1.102</member>
+                      </interface>
+                    </entry>
+                    <entry name="VR-HUB">
+                      <routing-table>
+                        <ip>
+                          <static-route>
+                            <entry name="to-users">
+                              <destination>198.51.100.0/24</destination>
+                              <nexthop>
+                                <next-vr>VR-USERS</next-vr>
+                              </nexthop>
+                            </entry>
+                          </static-route>
+                        </ip>
+                      </routing-table>
+                    </entry>
+                  </virtual-router>
+                </network>
+                <vsys>
+                  <entry name="vsys1">
+                    <zone>
+                      <entry name="users">
+                        <network>
+                          <layer3>
+                            <member>ethernet1/1.102</member>
+                          </layer3>
+                        </network>
+                      </entry>
+                    </zone>
+                  </entry>
+                </vsys>
+              </entry>
+            </devices>
+          </config>
+        </entry>
+        <entry name="TPL-EAST">
+          <config>
+            <devices>
+              <entry name="localhost.localdomain">
+                <network>
+                  <interface>
+                    <ethernet>
+                      <entry name="ethernet1/1">
+                        <comment>east uplink</comment>
+                        <layer3>
+                          <units>
+                            <entry name="ethernet1/1.102">
+                              <tag>102</tag>
+                              <comment>users</comment>
+                              <dhcp-client>
+                                <create-default-route>no</create-default-route>
+                              </dhcp-client>
+                            </entry>
+                          </units>
+                        </layer3>
+                      </entry>
+                    </ethernet>
+                  </interface>
+                  <virtual-router>
+                    <entry name="VR-USERS">
+                      <interface>
+                        <member>ethernet1/1.102</member>
+                      </interface>
+                    </entry>
+                    <entry name="VR-HUB">
+                      <routing-table>
+                        <ip>
+                          <static-route>
+                            <entry name="to-users">
+                              <destination>198.51.100.0/24</destination>
+                              <nexthop>
+                                <next-vr>VR-USERS</next-vr>
+                              </nexthop>
+                            </entry>
+                          </static-route>
+                        </ip>
+                      </routing-table>
+                    </entry>
+                  </virtual-router>
+                </network>
+                <vsys>
+                  <entry name="vsys1">
+                    <zone>
+                      <entry name="users">
+                        <network>
+                          <layer3>
+                            <member>ethernet1/1.102</member>
+                          </layer3>
+                        </network>
+                      </entry>
+                    </zone>
+                  </entry>
+                </vsys>
+              </entry>
+            </devices>
+          </config>
+        </entry>
+        <entry name="TPL-WEST">
+          <config>
+            <devices>
+              <entry name="localhost.localdomain">
+                <network>
+                  <interface>
+                    <ethernet>
+                      <entry name="ethernet1/1">
+                        <comment>west uplink</comment>
+                        <layer3>
+                          <units>
+                            <entry name="ethernet1/1.102">
+                              <tag>102</tag>
+                              <comment>users</comment>
+                              <dhcp-client>
+                                <create-default-route>no</create-default-route>
+                              </dhcp-client>
+                            </entry>
+                          </units>
+                        </layer3>
+                      </entry>
+                    </ethernet>
+                  </interface>
+                  <virtual-router>
+                    <entry name="VR-USERS">
+                      <interface>
+                        <member>ethernet1/1.102</member>
+                      </interface>
+                    </entry>
+                    <entry name="VR-HUB">
+                      <routing-table>
+                        <ip>
+                          <static-route>
+                            <entry name="to-users">
+                              <destination>198.51.100.0/24</destination>
+                              <nexthop>
+                                <next-vr>VR-USERS</next-vr>
+                              </nexthop>
+                            </entry>
+                          </static-route>
+                        </ip>
+                      </routing-table>
+                    </entry>
+                  </virtual-router>
+                </network>
+                <vsys>
+                  <entry name="vsys1">
+                    <zone>
+                      <entry name="users">
+                        <network>
+                          <layer3>
+                            <member>ethernet1/1.102</member>
+                          </layer3>
+                        </network>
+                      </entry>
+                    </zone>
+                  </entry>
+                </vsys>
+              </entry>
+            </devices>
+          </config>
+        </entry>
+      </template>
+    </entry>
+  </devices>
+  <readonly>
+    <devices>
+      <entry name="localhost.localdomain">
+        <device-group>
+          <entry name="DG-EDGE">
+            <id>21</id>
+          </entry>
+          <entry name="DG-EAST">
+            <id>22</id>
+            <parent-dg>DG-EDGE</parent-dg>
+          </entry>
+          <entry name="DG-WEST">
+            <id>23</id>
+            <parent-dg>DG-EDGE</parent-dg>
+          </entry>
+        </device-group>
+      </entry>
+    </devices>
+  </readonly>
+</config>
