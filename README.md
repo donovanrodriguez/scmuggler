@@ -47,7 +47,7 @@ far each command has been tested.
 | `diff` | Yes, read-only | Snapshot against tenant and tenant against itself |
 | `import` (dry run) | Yes, read-only | Sends list requests only |
 | `import --apply` | Yes, on test objects in one lab tenant, in every area of the config API | Creates, updates, moves, and deletes were applied and removed again. See the list below for what was not tried |
-| `convert` | Needs no tenant | Two Panorama configs were converted, and `diff` and an import dry run of each ran against the lab tenant. Nothing converted has been applied to a tenant |
+| `convert` | Needs no tenant | Two Panorama configs were converted, and `diff` and an import dry run of each ran against the lab tenant before the template conversion was added. Nothing converted has been applied to a tenant |
 
 `import --apply` ran against the lab tenant on 2026-12-06 with objects named
 `scmuggler-test-*`: tags, addresses, an address group, a service, a service
@@ -752,31 +752,91 @@ fit needs `--map-device-group`. A non-empty `--out` is replaced only when its
 manifest says it is a converted snapshot (`converted_from` and the marker
 described below), so an export is never overwritten.
 
-These parts are converted: tags (with their colors), addresses, address
+Everything in the config that has an SCM collection is converted. From
+`shared` and each device group: tags (with their colors), addresses, address
 groups, services, service groups, application groups, application filters,
-schedules, external dynamic lists, custom URL categories, the anti-spyware,
-vulnerability, file blocking, WildFire analysis, URL filtering, and
-decryption profiles, profile groups, log forwarding profiles, the application
-tags of a device group, the security, NAT, decryption, and policy-based
-forwarding rules of the pre and post rulebases in their order, and the
-variables of the template stacks that a device group references. Each
-folder's file also holds copies of what the folders above it define, as a
-tenant's listing does (except in a post rulebase). A secret, such as the
-password of an external dynamic list, becomes `<secret not exported>`, so an
-import never creates that object.
+custom applications, schedules, regions, dynamic user groups, HIP objects and
+profiles, external dynamic lists, custom URL categories, custom spyware and
+vulnerability signatures, data objects, the anti-spyware, vulnerability, file
+blocking, WildFire analysis, antivirus, URL filtering, decryption, DoS
+protection, data filtering, and SD-WAN profiles, profile groups, log
+forwarding profiles, syslog and HTTP server profiles and the log match lists,
+the application tags of a device group, and the security, NAT, decryption,
+policy-based forwarding, application override, QoS, SD-WAN, DoS protection,
+authentication, and network packet broker rules of the pre and post
+rulebases in their order.
 
-Everything else is listed on stderr, one line per part, and left out:
-templates and template stacks (their network, device, and vsys settings),
-antivirus profiles (SCM has one WildFire and antivirus profile type, into
-which the WildFire analysis profiles are converted), the default intrazone
-and interzone rules, reports, device assignments, and Panorama's own
-settings. A field that SCM has no field for is listed with its count, such as
-`target` and `group-tag` of a rule or the DNS policies (`botnet-domains`) of
-an anti-spyware profile. Rules that name zones or interfaces get a line that
-lists them, because templates define them and the tenant must have them. An
-anti-spyware or vulnerability rule with the action `default` keeps an empty
-action, which is how a tenant lists such a rule; the API refuses to create a
-profile with it.
+From the template stacks (and templates) a device group references with
+`reference-templates`, its folder gets the interfaces (ethernet, aggregate,
+layer 2 and layer 3 subinterfaces, VLAN, loopback, and tunnel), zones, DHCP
+servers and relays, interface management, zone protection, LLDP, and QoS
+profiles, DNS proxies, IKE and IPsec crypto profiles, IKE gateways, IPsec
+and GRE tunnels, virtual and logical routers, the routing profiles and
+filters of the advanced routing engine, the server profiles, certificates,
+certificate profiles, TLS service profiles, OCSP responders, SCEP profiles,
+authentication profiles and sequences, local users and groups, the decryption
+settings, the variables, and the device settings (services, general,
+management interface, login banner, update schedule, service routes,
+session, timeouts, TCP, and content inspection), each of which becomes one
+settings object of the folder. A stack's own config wins over its templates,
+and a template listed earlier wins over a later one, field by field. When a
+device group references several stacks, the first one wins an object, and an
+object the others give with other content is listed. A stack that chooses
+another branch of a choice than its template (DHCP instead of a static
+address, layer 3 instead of layer 2, another next hop) replaces the
+template's branch. Objects of one name in two virtual systems, or in a
+virtual system and the template's shared area, are not mixed: the virtual
+system's wins and the conflict is listed. What a folder above already holds
+with the same content is not defined again.
+
+In Panorama a firewall gets only its own stack, while an SCM folder sees
+everything the folders above it define. So an object that a parent device
+group's stack gives stays in the parent's folder only when every device
+group below it that has template config gets the same object. Any other
+object goes to the folders below the parent that have no template config
+of their own (and the parent's own firewalls do not get it). When there is
+no such folder, the conversion adds a folder `<parent folder>-firewalls`
+below the parent's folder for the firewalls assigned directly to that
+device group and puts those objects there, so nothing is dropped; the
+folder list on stderr shows it with that explanation, and the snapshot
+defines it so an import creates it. Move those firewalls into it in SCM.
+`--verbose` prints one `placed:` line per device group with the count.
+
+A loopback, tunnel, or VLAN interface gets the name `$` and its PAN-OS name
+(`$tunnel.1`), which it keeps as `default_value`, because an SCM folder names
+these interfaces through a variable; every zone, router, tunnel, and rule
+that names the interface uses the new name. An antivirus profile becomes a
+WildFire and antivirus profile of its name (its decoder actions have no SCM
+field; when a WildFire analysis profile of the same name exists, the two
+become one profile and the WildFire profile wins a field both set), and a profile group that names only an antivirus profile names that
+one. The DNS policies (`botnet-domains`) of an anti-spyware profile become a
+DNS security profile of its name, which the profile groups that name the
+anti-spyware profile get as their DNS security profile. Each folder's file
+also holds copies of what the folders above it define, as a tenant's
+listing does (except in a post rulebase). A secret, such as a pre-shared key,
+a RADIUS secret, or a password hash, becomes `<secret not exported>`, so an
+import never creates that object, and a private key is left out.
+
+Stderr gets the folders, the count of what each folder got, the zones and
+interfaces that converted rules name and the conversion does not define in
+the rule's folder or above it (`needed:` lines; the tenant must have them),
+and one line that counts what was not converted. `--verbose` lists each of
+those parts and fields with the reason:
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-snapshot --verbose
+```
+
+Most of them have no SCM equivalent: Panorama's own settings, administrators
+and their password hashes, log collectors, plugins, license authorization
+codes, device assignments, reports, the default intrazone and interzone
+rules, the virtual system imports of a template, a template no device group
+references, and fields such as `target` and `group-tag` of a security rule.
+An anti-spyware or vulnerability rule with the action `default` keeps an
+empty action, which is how a tenant lists such a rule; the API refuses to
+create a profile with it. A value that is not in the SCM spec's list of
+values for its field (a banner color SCM lacks, for example) is left out and
+listed.
 
 Some entries are not converted at all, because the SCM version would match
 more traffic or enforce less than the Panorama one, and each is named on
@@ -1389,12 +1449,14 @@ rustls. The same token is used for both API hosts.
 
 - `import --apply` ran against one lab tenant on test objects only. The
   "Status" section lists what was not tried.
-- `convert` handles the objects, security profiles, and rulebases of a
-  Panorama config, not its templates, so converted rules can name zones and
-  interfaces the tenant lacks (the `needed:` lines list them). Nothing it
-  wrote has been applied to a tenant yet. An import of a converted snapshot
-  only creates, so it never brings an existing object of the same name in
-  line with Panorama.
+- `convert` gives a device group's folder the template config of the
+  stacks it references with `reference-templates`; a template no device group
+  references has no folder and is not converted, and a rule in the shared
+  folder can name zones only the device groups' templates define (the
+  `needed:` lines list them). Nothing it wrote has been applied to a tenant
+  yet, and the names SCM gives ethernet and aggregate interfaces in a folder
+  were never checked. An import of a converted snapshot only creates, so it
+  never brings an existing object of the same name in line with Panorama.
 - The 157 collections under "Collections", the folder, snippet, and label
   definitions, and the two AI Security collections are handled. Not handled:
   devices and config that belongs to one device, device onboarding, snippet

@@ -8,15 +8,20 @@
 //! has none. The objects, profiles, and rules of each container are
 //! translated by `MAPPINGS`: one entry per Panorama element, naming the
 //! registry collection it becomes and the shape of its items (see `Field`).
-//! An element without an entry, a field the shape does not name, and an
-//! attribute are left out and counted in the `Report`, never dropped
-//! without a line. Template and template-stack variables become
-//! `variables` of the folders whose device groups reference the stack.
+//! A device group's folder also gets the config of the template stacks (and
+//! templates) its `reference-templates` names, merged as Panorama merges a
+//! stack (`template_root`) and read with the same table: interfaces, zones,
+//! routers, VPN, server profiles, and the device settings, which become one
+//! settings object per collection (`Kind::Single`). Template and
+//! template-stack variables become `variables`. An element without an
+//! entry, a field the shape does not name, and an attribute are left out
+//! and counted in the `Report`, never dropped without a line; `--verbose`
+//! prints those lines.
 //!
 //! The manifest records `converted_from: panorama`. `diff` and `import`
 //! then do not compare what only the tenant holds (`diff::compare_scoped`),
 //! and `import` plans no update of a tenant-level object, so an import
-//! creates and updates the converted objects and never deletes anything.
+//! creates the converted objects and never deletes anything.
 
 use crate::client::{self, Collection};
 use crate::error::{bail, Context, Result};
@@ -26,7 +31,7 @@ use crate::scope;
 use crate::snapshot::{self, FolderEntry, Manifest, TenantEntry};
 use crate::text::printable;
 use crate::xml::{self, Element};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 /// What `converted_from` says in a converted snapshot's manifest.
@@ -53,12 +58,84 @@ const MAX_DEVICE_GROUP_LEVELS: usize = 4;
 pub const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// One Panorama element that becomes a registry collection: its path below
-/// a container (`shared` or a device group entry) and the shape of each of
-/// its `entry` children, written as described at `parse_fields`.
+/// a container (`shared`, a device group entry, or the merged config of a
+/// template stack, see `template_root`) and the shape of what it holds,
+/// written as described at `parse_fields`. A `*` in the path stands for any
+/// named entry.
 struct Mapping {
     path: &'static [&'static str],
     collection: &'static str,
     shape: &'static str,
+    kind: Kind,
+    /// The key that gets the name of the entry the last `*` of the path
+    /// matched (the parent interface of a subinterface).
+    parent: Option<&'static str>,
+    /// Read this child of each entry instead of the entry itself; an entry
+    /// without it gives no item.
+    within: Option<&'static str>,
+    /// The key the entry's name goes to.
+    name_key: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    /// Each named `entry` child is an item.
+    Entries,
+    /// The element's children are fields of the one settings object of the
+    /// collection, at this dotted key path ("" is the top level). Several
+    /// mappings can share a path and split its children.
+    Single(&'static str),
+}
+
+const fn m(
+    path: &'static [&'static str],
+    collection: &'static str,
+    shape: &'static str,
+) -> Mapping {
+    Mapping {
+        path,
+        collection,
+        shape,
+        kind: Kind::Entries,
+        parent: None,
+        within: None,
+        name_key: "name",
+    }
+}
+
+const fn single(
+    path: &'static [&'static str],
+    collection: &'static str,
+    into: &'static str,
+    shape: &'static str,
+) -> Mapping {
+    Mapping {
+        kind: Kind::Single(into),
+        ..m(path, collection, shape)
+    }
+}
+
+impl Mapping {
+    const fn parent(self, key: &'static str) -> Mapping {
+        Mapping {
+            parent: Some(key),
+            ..self
+        }
+    }
+
+    const fn within(self, child: &'static str) -> Mapping {
+        Mapping {
+            within: Some(child),
+            ..self
+        }
+    }
+
+    const fn named(self, key: &'static str) -> Mapping {
+        Mapping {
+            name_key: key,
+            ..self
+        }
+    }
 }
 
 macro_rules! threat_action {
@@ -134,57 +211,57 @@ macro_rules! pbf_rule {
 /// `openapi-specs/scm/config/ngfw/` and the listings in
 /// `tests/fixtures/api/`; "Item 24 facts" in CLAUDE.md has the table.
 const MAPPINGS: &[Mapping] = &[
-    Mapping {
-        path: &["tag"],
-        collection: "tags",
-        shape: "color:@color comments:s",
-    },
-    Mapping {
-        path: &["address"],
-        collection: "addresses",
-        shape: "ip_netmask:s ip_range:s ip_wildcard:s fqdn:s description:s tag:[s]",
-    },
-    Mapping {
-        path: &["address-group"],
-        collection: "address-groups",
-        shape: "static:[s] dynamic:{filter:s} description:s tag:[s]",
-    },
-    Mapping {
-        path: &["service"],
-        collection: "services",
-        shape: "description:s tag:[s] protocol:{tcp:{port:s source_port:s override:@override} \
+    m(
+        &["tag"],
+        "tags",
+        "color:@color comments:s",
+    ),
+    m(
+        &["address"],
+        "addresses",
+        "ip_netmask:s ip_range:s ip_wildcard:s fqdn:s description:s tag:[s]",
+    ),
+    m(
+        &["address-group"],
+        "address-groups",
+        "static:[s] dynamic:{filter:s} description:s tag:[s]",
+    ),
+    m(
+        &["service"],
+        "services",
+        "description:s tag:[s] protocol:{tcp:{port:s source_port:s override:@override} \
                 udp:{port:s source_port:s override:@override}}",
-    },
-    Mapping {
-        path: &["service-group"],
-        collection: "service-groups",
-        shape: "members:[s] tag:[s]",
-    },
-    Mapping {
-        path: &["schedule"],
-        collection: "schedules",
-        shape: "schedule_type:{recurring:{weekly:{sunday:[s] monday:[s] tuesday:[s] \
+    ),
+    m(
+        &["service-group"],
+        "service-groups",
+        "members:[s] tag:[s]",
+    ),
+    m(
+        &["schedule"],
+        "schedules",
+        "schedule_type:{recurring:{weekly:{sunday:[s] monday:[s] tuesday:[s] \
                 wednesday:[s] thursday:[s] friday:[s] saturday:[s]} daily:[s]} \
                 non_recurring:[s]}",
-    },
-    Mapping {
-        path: &["application-filter"],
-        collection: "application-filters",
-        shape: "category:[s] subcategory:[s] technology:[s] evasive:b \
+    ),
+    m(
+        &["application-filter"],
+        "application-filters",
+        "category:[s] subcategory:[s] technology:[s] evasive:b \
                 excessive_bandwidth_use:b used_by_malware:b transfers_files:b \
                 has_known_vulnerabilities:b tunnels_other_apps:b prone_to_misuse:b \
                 pervasive:b is_saas:b new_appid:b risk:[i] saas_certifications:[s] \
                 saas_risk:[s] tagging:{no_tag:b tag:[s]} exclude:[s]",
-    },
-    Mapping {
-        path: &["application-group"],
-        collection: "application-groups",
-        shape: "members:[s]",
-    },
-    Mapping {
-        path: &["external-list"],
-        collection: "external-dynamic-lists",
-        shape: concat!(
+    ),
+    m(
+        &["application-group"],
+        "application-groups",
+        "members:[s]",
+    ),
+    m(
+        &["external-list"],
+        "external-dynamic-lists",
+        concat!(
             "type:{predefined_ip:{exception_list:[s] description:s url:s} \
              predefined_url:{exception_list:[s] description:s url:s} ip:{",
             edl_source!(),
@@ -198,17 +275,17 @@ const MAPPINGS: &[Mapping] = &[
             edl_source!(),
             "}}"
         ),
-    },
-    Mapping {
-        path: &["profiles", "custom-url-category"],
-        collection: "url-categories",
-        shape: "description:s list:[s] type:s",
-    },
-    Mapping {
-        path: &["profiles", "spyware"],
-        collection: "anti-spyware-profiles",
-        shape: concat!(
-            "description:s cloud_inline_analysis:b inline_exception_edl_url:[s] \
+    ),
+    m(
+        &["profiles", "custom-url-category"],
+        "url-categories",
+        "description:s list:[s] type:s",
+    ),
+    m(
+        &["profiles", "spyware"],
+        "anti-spyware-profiles",
+        concat!(
+            "description:s botnet_domains:! cloud_inline_analysis:b inline_exception_edl_url:[s] \
              inline_exception_ip_address:[s] mica_engine_spyware_enabled:[{inline_policy_action:s}] \
              rules:[{action:{",
             threat_action!(),
@@ -217,11 +294,11 @@ const MAPPINGS: &[Mapping] = &[
             threat_action!(),
             "} packet_capture:s exempt_ip:[{}] notes:s}]"
         ),
-    },
-    Mapping {
-        path: &["profiles", "vulnerability"],
-        collection: "vulnerability-protection-profiles",
-        shape: concat!(
+    ),
+    m(
+        &["profiles", "vulnerability"],
+        "vulnerability-protection-profiles",
+        concat!(
             "description:s rules:[{action:{",
             threat_action!(),
             "} packet_capture:s severity:[s] category:s cve:[s] host:s vendor_id:[s] \
@@ -230,33 +307,33 @@ const MAPPINGS: &[Mapping] = &[
             "} packet_capture:s exempt_ip:[{}] time_attribute:{interval:i threshold:i \
              track_by:s} notes:s}]"
         ),
-    },
-    Mapping {
-        path: &["profiles", "file-blocking"],
-        collection: "file-blocking-profiles",
-        shape: "description:s rules:[{action:s application:[s] direction:s file_type:[s]}]",
-    },
-    Mapping {
-        path: &["profiles", "wildfire-analysis"],
-        collection: "wildfire-anti-virus-profiles",
-        shape: "description:s packet_capture:b rules:[{analysis:s application:[s] \
+    ),
+    m(
+        &["profiles", "file-blocking"],
+        "file-blocking-profiles",
+        "description:s rules:[{action:s application:[s] direction:s file_type:[s]}]",
+    ),
+    m(
+        &["profiles", "wildfire-analysis"],
+        "wildfire-anti-virus-profiles",
+        "description:s packet_capture:b rules:[{analysis:s application:[s] \
                 direction:s file_type:[s]}] mlav_exception:[{description:s filename:s}] \
                 threat_exception:[{notes:s}]",
-    },
-    Mapping {
-        path: &["profiles", "url-filtering"],
-        collection: "url-access-profiles",
-        shape: "description:s alert:[s] allow:[s] block:[s] continue:[s] redirect:[s] \
+    ),
+    m(
+        &["profiles", "url-filtering"],
+        "url-access-profiles",
+        "description:s alert:[s] allow:[s] block:[s] continue:[s] redirect:[s] \
                 cloud_inline_cat:b local_inline_cat:b log_container_page_only:b \
                 log_http_hdr_referer:b log_http_hdr_user_agent:b log_http_hdr_xff:b \
                 safe_search_enforcement:b mlav_category_exception:[s] \
                 credential_enforcement:{alert:[s] allow:[s] block:[s] continue:[s] \
                 log_severity:s mode:{disabled:e domain_credentials:e ip_user:e group_mapping:s}}",
-    },
-    Mapping {
-        path: &["profiles", "decryption"],
-        collection: "decryption-profiles",
-        shape: "ssl_forward_proxy:{auto_include_altname:b block_client_cert:b \
+    ),
+    m(
+        &["profiles", "decryption"],
+        "decryption-profiles",
+        "ssl_forward_proxy:{auto_include_altname:b block_client_cert:b \
                 block_expired_certificate:b block_timeout_cert:b \
                 block_tls13_downgrade_no_resource:b block_unknown_cert:b \
                 block_unsupported_cipher:b block_unsupported_version:b \
@@ -269,65 +346,1373 @@ const MAPPINGS: &[Mapping] = &[
                 enc_algo_aes_128_gcm:b enc_algo_aes_256_cbc:b enc_algo_aes_256_gcm:b \
                 enc_algo_chacha20_poly1305:b enc_algo_rc4:b keyxchg_algo_dhe:b \
                 keyxchg_algo_ecdhe:b keyxchg_algo_rsa:b max_version:s min_version:s}",
-    },
-    Mapping {
-        path: &["profile-group"],
-        collection: "profile-groups",
-        shape: "spyware:[s] vulnerability:[s] url_filtering:[s] file_blocking:[s] \
+    ),
+    m(
+        &["profile-group"],
+        "profile-groups",
+        "spyware:[s] vulnerability:[s] url_filtering:[s] file_blocking:[s] \
                 virus_and_wildfire_analysis=wildfire-analysis:[s] data_filtering:[s] \
-                dns_security:[s]",
-    },
-    Mapping {
-        path: &["log-settings", "profiles"],
-        collection: "log-forwarding-profiles",
-        shape: "description:s match_list:[{action_desc:s log_type:s filter:s send_http:[s] \
+                dns_security:[s] virus:[s]",
+    ),
+    m(
+        &["log-settings", "profiles"],
+        "log-forwarding-profiles",
+        "description:s match_list:[{action_desc:s log_type:s filter:s send_http:[s] \
                 send_syslog:[s] send_snmptrap:[s] send_email:[s]}]",
-    },
-    Mapping {
-        path: &["application-tag"],
-        collection: "application-tags",
-        shape: "tags=tag:[s]",
-    },
-    Mapping {
-        path: &["pre-rulebase", "security", "rules"],
-        collection: "security-rules",
-        shape: security_rule!(),
-    },
-    Mapping {
-        path: &["post-rulebase", "security", "rules"],
-        collection: "security-rules-post",
-        shape: security_rule!(),
-    },
-    Mapping {
-        path: &["pre-rulebase", "nat", "rules"],
-        collection: "nat-rules",
-        shape: nat_rule!(),
-    },
-    Mapping {
-        path: &["post-rulebase", "nat", "rules"],
-        collection: "nat-rules-post",
-        shape: nat_rule!(),
-    },
-    Mapping {
-        path: &["pre-rulebase", "decryption", "rules"],
-        collection: "decryption-rules",
-        shape: decryption_rule!(),
-    },
-    Mapping {
-        path: &["post-rulebase", "decryption", "rules"],
-        collection: "decryption-rules-post",
-        shape: decryption_rule!(),
-    },
-    Mapping {
-        path: &["pre-rulebase", "pbf", "rules"],
-        collection: "pbf-rules",
-        shape: pbf_rule!(),
-    },
-    Mapping {
-        path: &["post-rulebase", "pbf", "rules"],
-        collection: "pbf-rules-post",
-        shape: pbf_rule!(),
-    },
+    ),
+    m(
+        &["application-tag"],
+        "application-tags",
+        "tags=tag:[s]",
+    ),
+    m(
+        &["pre-rulebase", "security", "rules"],
+        "security-rules",
+        security_rule!(),
+    ),
+    m(
+        &["post-rulebase", "security", "rules"],
+        "security-rules-post",
+        security_rule!(),
+    ),
+    m(
+        &["pre-rulebase", "nat", "rules"],
+        "nat-rules",
+        nat_rule!(),
+    ),
+    m(
+        &["post-rulebase", "nat", "rules"],
+        "nat-rules-post",
+        nat_rule!(),
+    ),
+    m(
+        &["pre-rulebase", "decryption", "rules"],
+        "decryption-rules",
+        decryption_rule!(),
+    ),
+    m(
+        &["post-rulebase", "decryption", "rules"],
+        "decryption-rules-post",
+        decryption_rule!(),
+    ),
+    m(
+        &["pre-rulebase", "pbf", "rules"],
+        "pbf-rules",
+        pbf_rule!(),
+    ),
+    m(
+        &["post-rulebase", "pbf", "rules"],
+        "pbf-rules-post",
+        pbf_rule!(),
+    ),
+    m(
+        &["network", "interface", "ethernet"],
+        "ethernet-interfaces",
+        "aggregate_group:s tap:{netflow_profile:s} layer2:{units:! netflow_profile:s \
+                vlan_tag:s vlan_object:s lldp:{enable:b}} layer3:{units:! ip:[{}] \
+                dhcp_client:{enable:b create_default_route:b send_hostname:{enable:b \
+                hostname:s} default_route_metric:i} pppoe:{enable:b username:s password:p \
+                authentication:s<CHAP|PAP|auto> static_address:{ip:s} default_route_metric:i \
+                access_concentrator:s service:s passive:{enable:b}} netflow_profile:s \
+                interface_management_profile:s mtu:i arp:[{hw_address:s}] \
+                ddns_config:{ddns_enabled:b ddns_vendor:s ddns_update_interval:i \
+                ddns_cert_profile:s ddns_hostname:s ddns_ip:s ddns_vendor_config:s}} comment:s \
+                link_speed:s<auto|10|100|1000|10000|40000|100000> \
+                link_duplex:s<auto|half|full> link_state:s<auto|up|down> poe:{poe_enabled:b \
+                poe_rsvd_pwr:i}",
+    ),
+    m(
+        &["network", "interface", "aggregate-ethernet"],
+        "aggregate-interfaces",
+        "layer2:{units:! vlan_tag:s vlan_object:s lacp:{enable:b fast_failover:b \
+                mode:s<passive|active> transmission_rate:s<fast|slow> system_priority:i \
+                max_ports:i} netflow_profile:s} layer3:{units:! ip:[{}] dhcp_client:{enable:b \
+                create_default_route:b send_hostname:{enable:b hostname:s} \
+                default_route_metric:i} mtu:i arp:[{hw_address:s}] ddns_config:{ddns_enabled:b \
+                ddns_vendor:s ddns_update_interval:i ddns_cert_profile:s ddns_hostname:s \
+                ddns_ip:s ddns_vendor_config:s} interface_management_profile:s \
+                netflow_profile:s lacp:{enable:b fast_failover:b mode:s<passive|active> \
+                transmission_rate:s<fast|slow> system_priority:i max_ports:i}} comment:s",
+    ),
+    m(
+        &["network", "interface", "ethernet", "*", "layer3", "units"],
+        "layer3-subinterfaces",
+        "ip:[{}] dhcp_client:{enable:b create_default_route:b send_hostname:{enable:b \
+                hostname:s} default_route_metric:i} tag:i comment:s mtu:i \
+                ddns_config:{ddns_enabled:b ddns_vendor:s ddns_update_interval:i \
+                ddns_cert_profile:s ddns_hostname:s ddns_ip:s ddns_vendor_config:s} \
+                arp:[{hw_address:s}] interface_management_profile:s netflow_profile:s",
+    )
+    .parent("parent_interface"),
+    m(
+        &["network", "interface", "ethernet", "*", "layer2", "units"],
+        "layer2-subinterfaces",
+        "comment:s vlan_tag=tag:s vlan_object:s",
+    )
+    .parent("parent_interface"),
+    m(
+        &["network", "interface", "aggregate-ethernet", "*", "layer3", "units"],
+        "layer3-subinterfaces",
+        "ip:[{}] dhcp_client:{enable:b create_default_route:b send_hostname:{enable:b \
+                hostname:s} default_route_metric:i} tag:i comment:s mtu:i \
+                ddns_config:{ddns_enabled:b ddns_vendor:s ddns_update_interval:i \
+                ddns_cert_profile:s ddns_hostname:s ddns_ip:s ddns_vendor_config:s} \
+                arp:[{hw_address:s}] interface_management_profile:s netflow_profile:s",
+    )
+    .parent("parent_interface"),
+    m(
+        &["network", "interface", "aggregate-ethernet", "*", "layer2", "units"],
+        "layer2-subinterfaces",
+        "comment:s vlan_tag=tag:s vlan_object:s",
+    )
+    .parent("parent_interface"),
+    m(
+        &["network", "interface", "vlan", "units"],
+        "vlan-interfaces",
+        "ip:[{}] dhcp_client:{enable:b create_default_route:b send_hostname:{enable:b \
+                hostname:s} default_route_metric:i} comment:s vlan_tag:s vlan_object:s mtu:i \
+                ddns_config:{ddns_enabled:b ddns_vendor:s ddns_update_interval:i \
+                ddns_cert_profile:s ddns_hostname:s ddns_ip:s ddns_vendor_config:s} \
+                arp:[{hw_address:s interface:s}] interface_management_profile:s \
+                netflow_profile:s",
+    ),
+    m(
+        &["network", "interface", "loopback", "units"],
+        "loopback-interfaces",
+        "comment:s mtu:i interface_management_profile:s netflow_profile:s ip:[{}] \
+                ipv6:{address:[{enable_on_interface:b anycast:e prefix:e}] enabled:b \
+                interface_id:s}",
+    ),
+    m(
+        &["network", "interface", "tunnel", "units"],
+        "tunnel-interfaces",
+        "comment:s mtu:i interface_management_profile:s netflow_profile:s ip:[{}] \
+                ipv6:{address:[{enable_on_interface:b anycast:e prefix:e}] enabled:b \
+                interface_id:s}",
+    ),
+    m(
+        &["network", "dhcp", "interface"],
+        "dhcp-interfaces",
+        "server:{probe_ip:b mode:s<auto|enabled|disabled> option:{lease:{unlimited:e \
+                timeout:i} inheritance:{source:s} gateway:s subnet_mask:s dns:{primary:s \
+                secondary:s} wins:{primary:s secondary:s} nis:{primary:s secondary:s} \
+                ntp:{primary:s secondary:s} pop3_server:s smtp_server:s dns_suffix:s \
+                user_defined:[{ip:[s] ascii:[s] hex:[s] code:i inherited:b}]} ip_pool:[s] \
+                reserved:[{mac:s description:s}]} relay:{ip:{enabled:b server:[s]}}",
+    ),
+    m(
+        &["zone"],
+        "zones",
+        "enable_user_identification:b enable_device_identification:b network:{tap:[s] \
+                virtual_wire:[s] layer2:[s] layer3:[s] tunnel:e external:[s] \
+                zone_protection_profile:s enable_packet_buffer_protection:b log_setting:s} \
+                user_acl:{include_list:[s] exclude_list:[s]} device_acl:{include_list:[s] \
+                exclude_list:[s]}",
+    ),
+    m(
+        &["network", "profiles", "interface-management-profile"],
+        "interface-management-profiles",
+        "http:b https:b telnet:b ssh:b ping:b http_ocsp:b response_pages:b \
+                userid_service:b userid_syslog_listener_ssl:b userid_syslog_listener_udp:b \
+                permitted_ip:[{}]",
+    ),
+    m(
+        &["network", "profiles", "zone-protection-profile"],
+        "zone-protection-profiles",
+        "description:s flood:{tcp_syn:{enable:b red:{alarm_rate:i activate_rate:i \
+                maximal_rate:i} syn_cookies:{alarm_rate:i activate_rate:i maximal_rate:i}} \
+                udp:{enable:b red:{alarm_rate:i activate_rate:i maximal_rate:i}} \
+                sctp_init:{enable:b red:{alarm_rate:i activate_rate:i maximal_rate:i}} \
+                icmp:{enable:b red:{alarm_rate:i activate_rate:i maximal_rate:i}} \
+                icmpv6:{enable:b red:{alarm_rate:i activate_rate:i maximal_rate:i}} \
+                other_ip:{enable:b red:{alarm_rate:i activate_rate:i maximal_rate:i}}} \
+                scan:[{action:{allow:e alert:e block:e block_ip:{track_by:s duration:i}} \
+                interval:i threshold:i}] scan_white_list:[{ipv4:s ipv6:s}] \
+                spoofed_ip_discard=discard-ip-spoof:b strict_ip_check:b \
+                fragmented_traffic_discard=discard-ip-frag:b \
+                strict_source_routing_discard=discard-strict-source-routing:b \
+                loose_source_routing_discard=discard-loose-source-routing:b \
+                timestamp_discard=discard-timestamp:b \
+                record_route_discard=discard-record-route:b \
+                security_discard=discard-security:b stream_id_discard=discard-stream-id:b \
+                unknown_option_discard=discard-unknown-option:b \
+                malformed_option_discard=discard-malformed-option:b \
+                mismatched_overlapping_tcp_segment_discard=discard-overlapping-tcp-segment-mismatch:b \
+                tcp_handshake_discard=discard-tcp-split-handshake:b \
+                tcp_syn_with_data_discard=discard-tcp-syn-with-data:b \
+                tcp_synack_with_data_discard=discard-tcp-synack-with-data:b \
+                reject_non_syn_tcp=tcp-reject-non-syn:s asymmetric_path:s \
+                tcp_timestamp_strip=remove-tcp-timestamp:b \
+                tcp_fast_open_and_data_strip=strip-tcp-fast-open-and-data:b \
+                mptcp_option_strip=strip-mptcp-option:s \
+                icmp_ping_zero_id_discard=discard-icmp-ping-zero-id:b \
+                icmp_frag_discard=discard-icmp-frag:b \
+                icmp_large_packet_discard=discard-icmp-large-packet:b \
+                discard_icmp_embedded_error=discard-icmp-error:b suppress_icmp_timeexceeded:b \
+                suppress_icmp_needfrag:b ipv6:{routing_header_0:b routing_header_1:b \
+                routing_header_3:b routing_header_4_252:b routing_header_253:b \
+                routing_header_254:b routing_header_255:b ipv4_compatible_address:b \
+                filter_ext_hdr:{hop_by_hop_hdr:b routing_hdr:b dest_option_hdr:b} \
+                options_invalid_ipv6_discard:b reserved_field_set_discard:b anycast_source:b \
+                needless_fragment_hdr:b icmpv6_too_big_small_mtu_discard:b \
+                ignore_inv_pkt:{dest_unreach:b pkt_too_big:b time_exceeded:b param_problem:b \
+                redirect:b}} non_ip_protocol:{list_type:s<exclude|include> \
+                protocol:[{ether_type:s enable:b}]} l2_sec_group_tag_protection:{tags:[{tag:s \
+                enable:b}]}",
+    ),
+    m(
+        &["network", "profiles", "lldp-profile"],
+        "lldp-profiles",
+        "mode:s snmp_syslog_notification:b option_tlvs:{port_description:b \
+                system_name:b system_description:b system_capabilities:b \
+                management_address:{enabled:b iplist:[{interface:s ipv4:s ipv6:s}]}}",
+    ),
+    m(
+        &["network", "qos", "profile"],
+        "qos-profiles",
+        "aggregate_bandwidth:{egress_max:i egress_guaranteed:i} \
+                class_bandwidth_type:{mbps:{class:[{priority:s<real-time|high|medium|low> \
+                class_bandwidth:{egress_max:i egress_guaranteed:i}}]} \
+                percentage:{class:[{priority:s<real-time|high|medium|low> \
+                class_bandwidth:{egress_max:i egress_guaranteed:i}}]}}",
+    ),
+    m(
+        &["network", "dns-proxy"],
+        "dns-proxies",
+        "enabled:b default:{inheritance:{source:s} primary:s secondary:s} interface:[s] \
+                domain_servers:[{cacheable:b domain_name:[s] primary:s secondary:s}] \
+                static_entries:[{domain:s address:[s]}] tcp_queries:{enabled:b \
+                max_pending_requests:i} udp_queries:{retries:{interval:i attempts:i}} \
+                cache:{enabled:b cache_edns:b max_ttl:{enabled:b time_to_live:i}}",
+    ),
+    m(
+        &["network", "ike", "crypto-profiles", "ike-crypto-profiles"],
+        "ike-crypto-profiles",
+        "hash:[s] encryption:[s] dh_group:[s] lifetime:{seconds:i minutes:i hours:i \
+                days:i} authentication_multiple:i ake:{enabled:b ake_1:[s] ake_2:[s] ake_3:[s] \
+                ake_4:[s] ake_5:[s] ake_6:[s] ake_7:[s]}",
+    ),
+    m(
+        &["network", "ike", "crypto-profiles", "ipsec-crypto-profiles"],
+        "ipsec-crypto-profiles",
+        "esp:{encryption:[s] authentication:[s]} ah:{authentication:[s]} \
+                dh_group:s<no-pfs|group1|group2|group5|group14|group19|group20> \
+                lifetime:{seconds:i minutes:i hours:i days:i} lifesize:{kb:i mb:i gb:i tb:i} \
+                ake:{ake_1:s ake_2:s ake_3:s ake_4:s ake_5:s ake_6:s ake_7:s}",
+    ),
+    m(
+        &["network", "ike", "gateway"],
+        "ike-gateways",
+        "local_address:{interface:s ip:s} authentication:{pre_shared_key:{key:p} \
+                certificate:{allow_id_payload_mismatch:b certificate_profile:s \
+                local_certificate:{local_certificate_name=name:s} \
+                strict_validation_revocation:b use_management_as_source:b}} \
+                peer_id:{type:s<ipaddr|keyid|fqdn|ufqdn> id:s} local_id:{type:s id:s} \
+                protocol:{ikev1:{ike_crypto_profile:s dpd:{enable:b}} \
+                ikev2:{ike_crypto_profile:s dpd:{enable:b} pq_ppk:{enabled:b \
+                negotiation_mode:s<preferred|mandatory> keys:[{key:s enabled:b}]} \
+                pq_kem:{enable:b block_vulnerable_cipher:b}} \
+                version:s<ikev2-preferred|ikev1|ikev2>} \
+                protocol_common:{nat_traversal:{enable:b} passive_mode:b \
+                fragmentation:{enable:b}} peer_address:{ip:s fqdn:s dynamic:e}",
+    ),
+    m(
+        &["network", "tunnel", "ipsec"],
+        "ipsec-tunnels",
+        "tunnel_interface:s auto_key:{ike_gateway:[{}] ipsec_crypto_profile:s \
+                proxy_id:[{local:s remote:s protocol:{number:i tcp:{local_port:i \
+                remote_port:i} udp:{local_port:i remote_port:i}}}] proxy_id_v6:[{local:s \
+                remote:s protocol:{number:i tcp:{local_port:i remote_port:i} udp:{local_port:i \
+                remote_port:i}}}]} anti_replay:b copy_tos:b enable_gre_encapsulation:b \
+                tunnel_monitor:{enable:b destination_ip:s proxy_id:s}",
+    ),
+    m(
+        &["network", "tunnel", "gre"],
+        "gre-tunnels",
+        "disabled:b copy_tos:b erspan:b ttl:i tunnel_interface:s \
+                local_address:{interface:s ip:s floating_ip:s} peer_address:{ip:s \
+                fqdn:{fqdn_name:s}} keep_alive:{enable:b interval:i retry:i hold_timer:i}",
+    ),
+    m(
+        &["network", "virtual-router"],
+        "virtual-routers",
+        "description:s interface:[s] admin_dists:{static:i static_ipv6:i ospf_int:i \
+                ospf_ext:i ospfv3_int:i ospfv3_ext:i ibgp:i ebgp:i rip:i} ecmp:{enable:b \
+                max_path:i symmetric_return:b strict_source_path:b algorithm:{ip_modulo:e \
+                ip_hash:{src_only:b use_port:b hash_seed:i} \
+                weighted_round_robin:{interface:[{weight:i}]} balanced_round_robin:e}} \
+                multicast:{enable:b route_ageout_time:i spt_threshold:[{threshold:s}] \
+                ssm_address_space:[{group_address:s included:b}] \
+                rp:{local_rp:{static_rp:{interface:s address:s override:b group_addresses:[s]} \
+                candidate_rp:{interface:s address:s priority:i advertisement_interval:i \
+                group_addresses:[s]}} external_rp:[{group_addresses:[s] override:b}]} \
+                interface_group:[{description:s interface:[s] \
+                group_permission:{any_source_multicast:[{group_address:s included:b}] \
+                source_specific_multicast:[{group_address:s source_address:s included:b}]} \
+                igmp:{enable:b version:s<v1|v2|v3> mode:s max_query_response_time:i \
+                query_interval:i last_member_query_interval:i immediate_leave:b robustness:s \
+                max_groups:s max_sources:s router_alert_policing:b} pim:{enable:b \
+                assert_interval:i hello_interval:i join_prune_interval:i dr_priority:i \
+                bsr_border:b allowed_neighbors:[{}]}}]} protocol:{bgp:{enable:b router_id:s \
+                local_as:s install_route:b enforce_first_as:b graceful_shutdown:b \
+                ecmp_multi_as:b allow_redist_default_route:b reject_default_route:b \
+                global_bfd:{profile:s} routing_options:{confederation_member_as:s \
+                default_local_preference:i as_format:s<2-byte|4-byte> reflector_cluster_id:s \
+                aggregate:{aggregate_med:b} med:{always_compare_med:b \
+                deterministic_med_comparison:b} graceful_restart:{enable:b stale_route_time:i \
+                max_peer_restart_time:i local_restart_time:i}} dampening_profile:[{enable:b \
+                cutoff:i reuse:i max_hold_time:i decay_half_life_reachable:i \
+                decay_half_life_unreachable:i}] auth_profile:[{secret:p}] \
+                peer_group:[{enable:b aggregated_confed_as_path:b \
+                soft_reset_with_stored_info:b type:{ibgp:{import_nexthop:s<original|use-self> \
+                export_nexthop:s<resolve|use-self> remove_private_as:b} \
+                ebgp_confed:{import_nexthop:s<original|use-self> \
+                export_nexthop:s<resolve|use-self> remove_private_as:b} \
+                ibgp_confed:{import_nexthop:s<original|use-self> \
+                export_nexthop:s<resolve|use-self> remove_private_as:b} \
+                ebgp:{import_nexthop:s<original|use-self> export_nexthop:s<resolve|use-self> \
+                remove_private_as:b}} peer:[{enable:b peer_as:s \
+                peering_type:s<unspecified|bilateral> \
+                reflector_client:s<non-client|client|meshed-client> \
+                address_family_identifier:s subsequent_address_family_identifier:{unicast:b \
+                multicast:b} enable_sender_side_loop_detection:b enable_mp_bgp:b \
+                local_address:{interface:s ip:s} peer_address:{ip:s fqdn:s} max_prefixes:s \
+                max_orf_entries:i connection_options:{keep_alive_interval:i hold_time:i \
+                idle_hold_time:i min_route_adv_interval:i multihop:s open_delay_time:i \
+                incoming_bgp_connection:{remote_port:i allow:b} \
+                outgoing_bgp_connection:{local_port:i allow:b} max_prefixes:s \
+                authentication:s} bfd:{profile:s}}]}] \
+                redist_rules:[{address_family_identifier:s route_table:s enable:b \
+                set_origin:s<igp|egp|incomplete> set_med:i set_local_preference:i \
+                set_as_path_limit:i set_community:[s] set_extended_community:[s] metric:i}] \
+                policy:{import:{rules:[{enable:b used_by:[s] match:{route_table:s \
+                address_prefix:[{exact:b}] nexthop:[s] from_peer:[s] med:i as_path:{regex:s} \
+                community:{regex:s} extended_community:{regex:s}} action:{deny:e \
+                allow:{dampening:s update:{local_preference:i med:i weight:i nexthop:s \
+                origin:s as_path_limit:i as_path:{none:e remove:e prepend:i \
+                remove_and_prepend:i} community:{none:e remove_all:e remove_regex:s append:[s] \
+                overwrite:[s]} extended_community:{none:e remove_all:e remove_regex:s \
+                append:[s] overwrite:[s]}}}}}]} export:{rules:[{enable:b used_by:[s] \
+                match:{route_table:s address_prefix:[{exact:b}] nexthop:[s] from_peer:[s] \
+                med:i as_path:{regex:s} community:{regex:s} extended_community:{regex:s}} \
+                action:{deny:e allow:{update:{local_preference:i med:i weight:i nexthop:s \
+                origin:s as_path_limit:i as_path:{none:e remove:e prepend:i \
+                remove_and_prepend:i} community:{none:e remove_all:e remove_regex:s append:[s] \
+                overwrite:[s]} extended_community:{none:e remove_all:e remove_regex:s \
+                append:[s] overwrite:[s]}}}}}]} conditional_advertisement:{policy:[{enable:b \
+                used_by:[s] non_exist_filters:[{enable:b match:{route_table:s \
+                address_prefix:[{exact:b}] nexthop:[s] from_peer:[s] med:i as_path:{regex:s} \
+                community:{regex:s} extended_community:{regex:s}}}] \
+                advertise_filters:[{enable:b match:{route_table:s address_prefix:[{exact:b}] \
+                nexthop:[s] from_peer:[s] med:i as_path:{regex:s} community:{regex:s} \
+                extended_community:{regex:s}}}]}]} aggregation:{address:[{prefix:s enable:b \
+                summary:b as_set:b aggregate_route_attributes:{local_preference:i med:i \
+                weight:i nexthop:s origin:s as_path_limit:i as_path:{none:e remove:e prepend:i \
+                remove_and_prepend:i} community:{none:e remove_all:e remove_regex:s append:[s] \
+                overwrite:[s]} extended_community:{none:e remove_all:e remove_regex:s \
+                append:[s] overwrite:[s]}} suppress_filters:[{enable:b match:{route_table:s \
+                address_prefix:[{exact:b}] nexthop:[s] from_peer:[s] med:i as_path:{regex:s} \
+                community:{regex:s} extended_community:{regex:s}}}] \
+                advertise_filters:[{enable:b match:{route_table:s address_prefix:[{exact:b}] \
+                nexthop:[s] from_peer:[s] med:i as_path:{regex:s} community:{regex:s} \
+                extended_community:{regex:s}}}]}]}}} ospf:{router_id:s global_bfd:{profile:s} \
+                enable:b rfc1583:b reject_default_route:b allow_redist_default_route:b \
+                timers:{lsa_interval:i spf_calculation_delay:i} auth_profile:[{password:p \
+                md5:[#{key:p preferred:b}]}] area:[{type:{normal:e stub:{accept_summary:b \
+                default_route:{advertise:{metric:i type:s<ext-1|ext-2>}}} \
+                nssa:{accept_summary:b default_route:{advertise:{metric:i \
+                type:s<ext-1|ext-2>}} nssa_ext_range:[{advertise:e suppress:e}]}} \
+                range:[{advertise:e suppress:e}] interface:[{enable:b passive:b priority:i \
+                metric:i authentication:s link_type:{broadcast:e p2p:e \
+                p2mp:{neighbor:[{priority:i}]}} hello_interval:i dead_counts:i \
+                retransmit_interval:i transit_delay:i gr_delay:i bfd:{profile:s} \
+                neighbor:[{}]}] virtual_link:[{neighbor_id:s transit_area_id:s enable:b \
+                hello_interval:i dead_counts:i retransmit_interval:i transit_delay:i \
+                authentication:s bfd:{profile:s}}]}] \
+                export_rules:[{new_path_type:s<ext-1|ext-2> new_tag:s metric:i}] \
+                graceful_restart:{enable:b grace_period:i helper_enable:b \
+                strict_LSA_checking:b max_neighbor_restart_time:i}} ospfv3:{enable:b \
+                reject_default_route:b allow_redist_default_route:b router_id:s \
+                global_bfd:{profile:s} disable_transit_traffic:b timers:{lsa_interval:i \
+                spf_calculation_delay:i} auth_profile:[{spi:s \
+                esp:{authentication:{sha1:{key:p} sha256:{key:p} sha384:{key:p} sha512:{key:p} \
+                md5:{key:p} none:e} \
+                encryption:{algorithm:s<des|3des|aes-128-cbc|aes-192-cbc|aes-256-cbc|null> \
+                key:p}} ah:{sha1:{key:p} sha256:{key:p} sha384:{key:p} sha512:{key:p} \
+                md5:{key:p}}}] area:[{authentication:s type:{normal:e stub:{accept_summary:b \
+                default_route:{advertise:{metric:i type:s<ext-1|ext-2>}}} \
+                nssa:{accept_summary:b default_route:{advertise:{metric:i \
+                type:s<ext-1|ext-2>}} nssa_ext_range:[{advertise:e suppress:e}]}} \
+                range:[{advertise:e suppress:e}] interface:[{enable:b passive:b priority:i \
+                metric:i instance_id:i authentication:s link_type:{broadcast:e p2p:e \
+                p2mp:{neighbor:[{priority:i}]}} hello_interval:i dead_counts:i \
+                retransmit_interval:i transit_delay:i gr_delay:i bfd:{profile:s} \
+                neighbor:[{}]}] virtual_link:[{neighbor_id:s transit_area_id:s enable:b \
+                instance_id:i hello_interval:i dead_counts:i retransmit_interval:i \
+                transit_delay:i authentication:s bfd:{profile:s}}]}] \
+                export_rules:[{new_path_type:s<ext-1|ext-2> new_tag:s metric:i}] \
+                graceful_restart:{enable:b grace_period:i helper_enable:b \
+                strict_LSA_checking:b max_neighbor_restart_time:i}} rip:{enable:b \
+                allow_redist_default_route:b reject_default_route:b global_bfd:{profile:s} \
+                timers:{delete_intervals:i expire_intervals:i interval_seconds:i \
+                update_intervals:i} auth_profile:[{password:p md5:[#{key:p preferred:b}]}] \
+                interface:[{enable:b mode:s<normal|passive|send-only> authentication:s \
+                bfd:{profile:s} default_route:{disable:e advertise:{metric:i}}}] \
+                export_rules:[{metric:i}]} redist_profile:[{priority:i filter:{type:[s] \
+                interface:[s] destination:[s] nexthop:[s] ospf:{area:[s] path_type:[s] \
+                tag:[s]} ospfv3:{area:[s] path_type:[s] tag:[s]} bgp:{community:[s] \
+                extended_community:[s]}} action:{no_redist:e redist:e}}] \
+                redist_profile_ipv6:[{priority:i filter:{type:[s] interface:[s] \
+                destination:[s] nexthop:[s] ospf:{area:[s] path_type:[s] tag:[s]} \
+                ospfv3:{area:[s] path_type:[s] tag:[s]} bgp:{community:[s] \
+                extended_community:[s]}} action:{no_redist:e redist:e}}]} \
+                routing_table:{ip:{static_route:[{destination:s interface:s nexthop:{discard:e \
+                ip_address:s fqdn:s next_vr:s} admin_dist:i metric:i option:{passive:e} \
+                route_table:{unicast:e multicast:e both:e no_install:e} bfd:{profile:s} \
+                path_monitor:{enable:b failure_condition:s hold_time:i \
+                monitor_destinations:[{enable:b source:s source_override:s destination:s \
+                destination_fqdn:s interval:i count:i}]} allow_loopback_src:b}]} \
+                ipv6:{static_route:[{destination:s interface:s nexthop:{discard:e \
+                ipv6_address:s next_vr:s} admin_dist:i metric:i route_table:{unicast:e \
+                no_install:e} bfd:{profile:s} path_monitor:{enable:b \
+                failure_condition:s<any|all> hold_time:i monitor_destinations:[{enable:b \
+                source:s destination:s interval:i count:i}]} allow_loopback_src:b}]}}",
+    ),
+    m(
+        &["network", "logical-router"],
+        "logical-routers",
+        "description:s vrf:[{interface:[s] global_vrid:i zone_name:s sdwan_type:s \
+                failure_condition:s ping_count:i ping_interval:i admin_dists:{static:i \
+                static_ipv6:i ospf_inter:i ospf_intra:i ospf_ext:i ospfv3_inter:i \
+                ospfv3_intra:i ospfv3_ext:i bgp_internal:i bgp_external:i bgp_local:i rip:i} \
+                vr_admin_dists:{static:i static_ipv6:i ospf_int:i ospf_ext:i ospfv3_int:i \
+                ospfv3_ext:i ibgp:i ebgp:i rip:i} rib_filter:{ipv4:{static:{route_map:s} \
+                bgp:{route_map:s} ospf:{route_map:s} rip:{route_map:s}} \
+                ipv6:{static:{route_map:s} bgp:{route_map:s} ospf:{route_map:s} \
+                rip:{route_map:s}}} bgp:{enable:b router_id:s local_as:s \
+                confederation_member_as:s install_route:b enforce_first_as:b \
+                fast_external_failover:b ecmp_multi_as:b default_local_preference:i \
+                graceful_shutdown:b always_advertise_network_route:b reject_default_route:b \
+                allow_redist_default_route:b as_format:s med:{always_compare_med:b \
+                deterministic_med_comparison:b} aggregate:{aggregate_med:b} \
+                graceful_restart:{enable:b stale_route_time:i max_peer_restart_time:i \
+                local_restart_time:i} global_bfd:{profile:s} peer_group:[{enable:b \
+                aggregated_confed_as_path:b soft_reset_with_stored_info:b \
+                type:{ibgp:{import_nexthop:s export_nexthop:s remove_private_as:b} \
+                ebgp:{import_nexthop:s export_nexthop:s remove_private_as:b} \
+                ibgp_confed:{import_nexthop:s export_nexthop:s} ebgp_confed:{import_nexthop:s \
+                export_nexthop:s}} address_family:{ipv4:s ipv6:s} filtering_profile:{ipv4:s \
+                ipv6:s} connection_options:{timers:s multihop:i authentication:s dampening:s \
+                local_as:s mode:s} peer:[{enable:b passive:b peer_as:s peering_type:s \
+                reflector_client:s subsequent_address_family_identifier:{unicast:b \
+                multicast:b} enable_sender_side_loop_detection:b enable_mp_bgp:b \
+                inherit:{yes:e no:{address_family:{ipv4:s ipv6:s} filtering_profile:{ipv4:s \
+                ipv6:s}}} local_address:{interface:s ip:s} peer_address:{ip:s fqdn:s} \
+                max_prefixes:s connection_options:{keep_alive_interval:i hold_time:i \
+                idle_hold_time:i min_route_adv_interval:i multihop:s open_delay_time:i \
+                incoming_bgp_connection:{remote_port:i allow:b} \
+                outgoing_bgp_connection:{local_port:i allow:b} max_prefixes:s timers:s \
+                authentication:s dampening:s local_as:s mode:s} bfd:{profile:s \
+                multihop:{min_received_ttl:i}}}]}] aggregate_routes:[{description:s enable:b \
+                summary_only:b as_set:b same_med:b type:{ipv4:{summary_prefix:s suppress_map:s \
+                attribute_map:s} ipv6:{summary_prefix:s suppress_map:s attribute_map:s}}}] \
+                redistribution_profile:{ipv4:{unicast:s} ipv6:{unicast:s}} \
+                advertise_network:{ipv4:{network:[{unicast:b multicast:b backdoor:b}]} \
+                ipv6:{network:[{unicast:b multicast:b backdoor:b}]}} \
+                policy:{import:{rules:[{enable:b used_by:[s] match:{afi:s safi:s route_table:s \
+                address_prefix:[{exact:b}] nexthop:[s] from_peer:[s] med:i as_path:{regex:s} \
+                community:{regex:s} extended_community:{regex:s}} action:{deny:e \
+                allow:{dampening:s update:{local_preference:i med:i weight:i nexthop:s \
+                origin:s as_path_limit:i as_path:{none:e remove:e prepend:i \
+                remove_and_prepend:i} community:{none:e remove_all:e remove_regex:s append:[s] \
+                overwrite:[s]} extended_community:{none:e remove_all:e remove_regex:s \
+                append:[s] overwrite:[s]}}}}}]} export:{rules:[{enable:b used_by:[s] \
+                match:{afi:s safi:s route_table:s address_prefix:[{exact:b}] nexthop:[s] \
+                from_peer:[s] med:i as_path:{regex:s} community:{regex:s} \
+                extended_community:{regex:s}} action:{deny:e allow:{update:{local_preference:i \
+                med:i nexthop:s origin:s as_path_limit:i as_path:{none:e remove:e prepend:i \
+                remove_and_prepend:i} community:{none:e remove_all:e remove_regex:s append:[s] \
+                overwrite:[s]} extended_community:{none:e remove_all:e remove_regex:s \
+                append:[s] overwrite:[s]}}}}}]} conditional_advertisement:{policy:[{enable:b \
+                used_by:[s] non_exist_filters:[{enable:b match:{afi:s safi:s route_table:s \
+                address_prefix:[{exact:b}] nexthop:[s] from_peer:[s] med:i as_path:{regex:s} \
+                community:{regex:s} extended_community:{regex:s}}}] \
+                advertise_filters:[{enable:b match:{afi:s safi:s route_table:s \
+                address_prefix:[{exact:b}] nexthop:[s] from_peer:[s] med:i as_path:{regex:s} \
+                community:{regex:s} extended_community:{regex:s}}}]}]} \
+                aggregation:{address:[{prefix:s enable:b summary:b as_set:b \
+                aggregate_route_attributes:{local_preference:i med:i weight:i nexthop:s \
+                origin:s as_path_limit:i as_path:{none:e remove:e prepend:i \
+                remove_and_prepend:i} community:{none:e remove_all:e remove_regex:s append:[s] \
+                overwrite:[s]} extended_community:{none:e remove_all:e remove_regex:s \
+                append:[s] overwrite:[s]}} suppress_filters:[{enable:b match:{afi:s safi:s \
+                route_table:s address_prefix:[{exact:b}] nexthop:[s] from_peer:[s] med:i \
+                as_path:{regex:s} community:{regex:s} extended_community:{regex:s}}}] \
+                advertise_filters:[{enable:b match:{afi:s safi:s route_table:s \
+                address_prefix:[{exact:b}] nexthop:[s] from_peer:[s] med:i as_path:{regex:s} \
+                community:{regex:s} extended_community:{regex:s}}}]}]}} \
+                redist_rules:[{address_family_identifier:s route_table:s enable:b set_origin:s \
+                set_med:i set_local_preference:i set_as_path_limit:i set_community:[s] \
+                set_extended_community:[s] metric:i}]} \
+                routing_table:{ip:{static_route:[{destination:s interface:s nexthop:{receive:e \
+                discard:e ip_address:s ipv6_address:s fqdn:s next_lr:s next_vr:s tunnel:s} \
+                admin_dist:i metric:i option:{passive:e} route_table:{unicast:e multicast:e \
+                both:e no_install:e} bfd:{profile:s} path_monitor:{enable:b \
+                failure_condition:s hold_time:i monitor_destinations:[{enable:b source:s \
+                source_override:s destination:s destination_fqdn:s interval:i count:i}]} tag:i \
+                allow_loopback_src:b}]} ipv6:{static_route:[{destination:s interface:s \
+                nexthop:{receive:e discard:e ip_address:s ipv6_address:s fqdn:s next_lr:s \
+                next_vr:s tunnel:s} admin_dist:i metric:i option:{passive:e} \
+                route_table:{unicast:e multicast:e both:e no_install:e} bfd:{profile:s} \
+                path_monitor:{enable:b failure_condition:s hold_time:i \
+                monitor_destinations:[{enable:b source:s source_override:s destination:s \
+                destination_fqdn:s interval:i count:i}]} tag:i allow_loopback_src:b}]}} \
+                ospf:{router_id:s enable:b rfc1583:b reject_default_route:b \
+                allow_redist_default_route:b flood_prevention:{hello:{enable:b max_packet:i} \
+                lsa:{enable:b max_packet:i}} spf_timer:s global_if_timer:s \
+                vr_timers:{spf_calculation_delay:i lsa_interval:i} global_bfd:{profile:s} \
+                auth_profile:[{password:s md5:[#{key:s preferred:b}]}] \
+                redistribution_profile:s area:[{authentication:s \
+                type:{normal:{abr:{import_list:s export_list:s inbound_filter_list:s \
+                outbound_filter_list:s}} stub:{no_summary:b accept_summary:b \
+                default_route_metric:i default_route:{disable:e advertise:{metric:i type:s}} \
+                abr:{import_list:s export_list:s inbound_filter_list:s \
+                outbound_filter_list:s}} nssa:{no_summary:b accept_summary:b \
+                default_information_originate:{metric:i metric_type:s} \
+                nssa_ext_range:[{advertise:e suppress:e}] abr:{import_list:s export_list:s \
+                inbound_filter_list:s outbound_filter_list:s}}} range:[{substitute:s \
+                advertise:b}] vr_range:[{advertise:e suppress:e}] interface:[{enable:b \
+                mtu_ignore:b passive:b priority:i link_type:{broadcast:e p2p:e \
+                p2mp:{neighbor:[{priority:i}]}} metric:i authentication:s bfd:{profile:s} \
+                timing:s vr_timing:{hello_interval:i dead_counts:i retransmit_interval:i \
+                transit_delay:i gr_delay:i}}] virtual_link:[{neighbor_id:s transit_area_id:s \
+                enable:b instance_id:i timing:s vr_timing:{hello_interval:i dead_counts:i \
+                retransmit_interval:i transit_delay:i} authentication:s bfd:{profile:s}}]}] \
+                export_rules:[{new_path_type:s new_tag:s metric:i}] graceful_restart:{enable:b \
+                grace_period:i helper_enable:b strict_LSA_checking:b \
+                max_neighbor_restart_time:i}} ospfv3:{enable:b reject_default_route:b \
+                allow_redist_default_route:b router_id:s global_bfd:{profile:s} \
+                disable_transit_traffic:b vr_timers:{spf_calculation_delay:i lsa_interval:i} \
+                auth_profile:[{spi:s esp:{authentication:{sha1:{key:s} sha256:{key:s} \
+                sha384:{key:s} sha512:{key:s} md5:{key:s} none:e} encryption:{algorithm:s \
+                key:s}} ah:e}] spf_timer:s global_if_timer:s redistribution_profile:s \
+                area:[{}] export_rules:[{new_path_type:s new_tag:s metric:i}] \
+                graceful_restart:{enable:b grace_period:i helper_enable:b \
+                strict_LSA_checking:b max_neighbor_restart_time:i}} ecmp:{enable:b max_path:i \
+                symmetric_return:b strict_source_path:b algorithm:{ip_modulo:e \
+                ip_hash:{src_only:b use_port:b hash_seed:i} \
+                weighted_round_robin:{interface:[{weight:i}]} balanced_round_robin:e}} \
+                multicast:{enable:b enable_v6:b mode:s route_ageout_time:i \
+                static_route:[{destination:s interface:s nexthop:{ip_address:s} preference:i}] \
+                static_route6:[{destination:s interface:s nexthop:{ip_address:s} \
+                preference:i}] pim:{enable:b rpf_lookup_mode:s route_ageout_time:i \
+                if_timer_global:s group_permission:s ssm_address_space:{group_list:s} \
+                spt_threshold:[{threshold:s}] interface:[{description:s dr_priority:i \
+                send_bsm:b if_timer:s neighbor_filter:s}] rp:{local_rp:{static_rp:{interface:s \
+                address:s override:b group_list:s} candidate_rp:{interface:s address:s \
+                priority:i advertisement_interval:i group_list:s}} external_rp:[{group_list:s \
+                override:b}]}} pim6:{enable:b enable_embedded_rp:b rpf_lookup_mode:s \
+                if_timer_global:s group_permission:s route6_ageout_time:i \
+                ssm_address_space:{group_list:s} spt_threshold:[{threshold:s}] \
+                interface:[{description:s dr_priority:i send_bsm:b if_timer:s \
+                neighbor_filter:s}] rp:e} igmp:{enable:b dynamic:{interface:[{version:s \
+                robustness:s group_filter:s max_groups:s max_sources:s query_profile:s \
+                router_alert_policing:b}]} static:[{interface:s group_address:s \
+                source_address:s}]} mld:{enable:b dynamic:{interface:[{version:s robustness:s \
+                group_filter:s max_groups:s max_sources:s query_profile:s \
+                router_alert_policing:b}]} static:[{interface:s group_address:s \
+                source_address:s}]} msdp:{enable:b global_timer:s global_authentication:s \
+                originator_id:{interface:s ip:s} peer:[{enable:b local_address:{interface:s \
+                ip:s} peer_as:s peer_address:{ip:s fqdn:s} authentication:s max_sa:i \
+                inbound_sa_filter:s outbound_sa_filter:s}]} interface_group:[{description:s \
+                interface:[s] group_permission:{any_source_multicast:[{group_address:s \
+                included:b}] source_specific_multicast:[{group_address:s source_address:s \
+                included:b}]} igmp:{enable:b version:s mode:s max_query_response_time:i \
+                query_interval:i last_member_query_interval:i immediate_leave:b robustness:s \
+                max_groups:s max_sources:s router_alert_policing:b} pim:{enable:b \
+                assert_interval:i hello_interval:i join_prune_interval:i dr_priority:i \
+                bsr_border:b allowed_neighbors:[{}]}}] ssm_address_space:[{group_address:s \
+                included:b}] spt_threshold:[{threshold:s}] \
+                rp:{local_rp:{static_rp:{interface:s address:s override:b group_addresses:[s]} \
+                candidate_rp:{interface:s address:s priority:i advertisement_interval:i \
+                group_addresses:[s]}} external_rp:[{group_addresses:[s] override:b}]}} \
+                rip:{enable:b default_information_originate:b global_timer:s auth_profile:s \
+                redistribution_profile:s global_bfd:{profile:s} \
+                global_inbound_distribute_list:{access_list:s} \
+                global_outbound_distribute_list:{access_list:s} interface:[{enable:b mode:s \
+                split_horizon:s authentication:s bfd:{profile:s} \
+                interface_inbound_distribute_list:{access_list:s metric:i} \
+                interface_outbound_distribute_list:{access_list:s metric:i}}]} \
+                destination_ip_group:[{destination_ip:[s] enabled:b failure_condition:s}]}]",
+    ),
+    m(
+        &["network", "routing-profile", "bgp", "auth-profile"],
+        "bgp-auth-profiles",
+        "secret:p",
+    ),
+    m(
+        &["network", "routing-profile", "bgp", "address-family-profile"],
+        "bgp-address-family-profiles",
+        "ipv4:{unicast:{enable:b soft_reconfig_with_stored_info:b \
+                add_path:{tx_all_paths:b tx_bestpath_per_AS:b} as_override:b \
+                route_reflector_client:b default_originate:b default_originate_map:s \
+                allowas_in:{origin:e occurrence:i} maximum_prefix:{num_prefixes:i threshold:i \
+                action:{warning_only:e restart:{interval:i}}} next_hop:{self:e self_force:e} \
+                remove_private_AS:{all:e replace_AS:e} send_community:{all:e both:e extended:e \
+                large:e standard:e} orf:{orf_prefix_list:s<none|both|receive|send>}} \
+                multicast:{enable:b soft_reconfig_with_stored_info:b add_path:{tx_all_paths:b \
+                tx_bestpath_per_AS:b} as_override:b route_reflector_client:b \
+                default_originate:b default_originate_map:s allowas_in:{origin:e occurrence:i} \
+                maximum_prefix:{num_prefixes:i threshold:i action:{warning_only:e \
+                restart:{interval:i}}} next_hop:{self:e self_force:e} remove_private_AS:{all:e \
+                replace_AS:e} send_community:{all:e both:e extended:e large:e standard:e} \
+                orf:{orf_prefix_list:s<none|both|receive|send>}}}",
+    ),
+    m(
+        &["network", "routing-profile", "bgp", "filtering-profile"],
+        "bgp-filtering-profiles",
+        "description:s ipv4:{unicast:{filter_list:{inbound:s outbound:s} \
+                inbound_network_filters:{distribute_list:s prefix_list:s} \
+                outbound_network_filters:{distribute_list:s prefix_list:s} \
+                route_maps:{inbound:s outbound:s} \
+                conditional_advertisement:{exist:{advertise_map:s exist_map:s} \
+                non_exist:{advertise_map:s non_exist_map:s}} unsuppress_map:s} \
+                multicast:{inherit:b filter_list:{inbound:s outbound:s} \
+                inbound_network_filters:{distribute_list:s prefix_list:s} \
+                outbound_network_filters:{distribute_list:s prefix_list:s} \
+                route_maps:{inbound:s outbound:s} \
+                conditional_advertisement:{exist:{advertise_map:s exist_map:s} \
+                non_exist:{advertise_map:s non_exist_map:s}} unsuppress_map:s}}",
+    ),
+    m(
+        &["network", "routing-profile", "bgp", "redistribution-profile"],
+        "bgp-redistribution-profiles",
+        "ipv4:{unicast:{static:{enable:b metric:i route_map:s} ospf:{enable:b metric:i \
+                route_map:s} connected:{enable:b metric:i route_map:s}}}",
+    ),
+    m(
+        &["network", "routing-profile", "ospf", "auth-profile"],
+        "ospf-auth-profiles",
+        "password:p md5:[#{key:p preferred:b}]",
+    ),
+    m(
+        &["network", "routing-profile", "filters", "route-maps", "bgp"],
+        "bgp-route-maps",
+        "description:s route_map:[#{description:s action:s<permit|deny> \
+                match:{as_path_access_list:s interface:s regular_community:s origin:s \
+                large_community:s tag:i extended_community:s local_preference:i metric:i \
+                peer:s<local|none> ipv4:{address:{access_list:s prefix_list:s} \
+                next_hop:{access_list:s prefix_list:s} route_source:{access_list:s \
+                prefix_list:s}}} set:{atomic_aggregate:b local_preference:i tag:i \
+                metric:{action:s<set|add|substract> value:i} weight:i \
+                origin:s<none|egp|igp|incomplete> remove_regular_community:s \
+                remove_large_community:s originator_id:s aggregator:{as:i router_id:s} \
+                ipv4:{source_address:s next_hop:s} aspath_exclude:[i] aspath_prepend:[i] \
+                regular_community:[s] overwrite_regular_community:b large_community:[s] \
+                overwrite_large_community:b}}]",
+    ),
+    m(
+        &["network", "routing-profile", "filters", "route-maps", "redistribution"],
+        "bgp-route-map-redistributions",
+        "bgp:{ospf:{route_map:[#{action:s<permit|deny> description:s \
+                match:{as_path_access_list:s regular_community:s large_community:s \
+                extended_community:s interface:s origin:s metric:i tag:i local_preference:i \
+                peer:s<local|none> ipv4:{address:{access_list:s prefix_list:s} \
+                next_hop:{access_list:s prefix_list:s} route_source:{access_list:s \
+                prefix_list:s}}} set:{metric:{value:i action:s<set|add|subtract>} \
+                metric_type:s<type-1|type-2> tag:i}}]} rib:{route_map:[#{action:s<permit|deny> \
+                description:s match:{as_path_access_list:s regular_community:s \
+                large_community:s extended_community:s interface:s origin:s metric:i tag:i \
+                local_preference:i peer:s<local|none> ipv4:{address:{access_list:s \
+                prefix_list:s} next_hop:{access_list:s prefix_list:s} \
+                route_source:{access_list:s prefix_list:s}}} set:{source_address:s}}]}} \
+                ospf:{bgp:{route_map:[#{action:s<permit|deny> description:s match:{interface:s \
+                metric:i tag:i address:{access_list:s prefix_list:s} next_hop:{access_list:s \
+                prefix_list:s}} set:{atomic_aggregate:b local_preference:i tag:i \
+                metric:{action:s<set|add|substract> value:i} weight:i \
+                origin:s<none|egp|igp|incomplete> originator_id:s aggregator:{as:i \
+                router_id:s} ipv4:{source_address:s next_hop:s} aspath_prepend:[i] \
+                regular_community:[s] large_community:[s]}}]} \
+                rib:{route_map:[#{action:s<permit|deny> description:s match:{interface:s \
+                metric:i tag:i address:{access_list:s prefix_list:s} next_hop:{access_list:s \
+                prefix_list:s}} set:{source_address:s}}]}} \
+                connected_static:{bgp:{route_map:[#{action:s<permit|deny> description:s \
+                match:{interface:s metric:i ipv4:{address:{access_list:s prefix_list:s} \
+                next_hop:{access_list:s prefix_list:s}}} set:{atomic_aggregate:b \
+                local_preference:i tag:i metric:{action:s<set|add|substract> value:i} weight:i \
+                origin:s<none|egp|igp|incomplete> originator_id:s aggregator:{as:i \
+                router_id:s} ipv4:{source_address:s next_hop:s} aspath_prepend:[i] \
+                regular_community:[s] large_community:[s]}}]} \
+                ospf:{route_map:[#{action:s<permit|deny> description:s match:{interface:s \
+                metric:i ipv4:{address:{access_list:s prefix_list:s} next_hop:{access_list:s \
+                prefix_list:s}}} set:{metric:{action:s<set|add|substract> value:i} \
+                metric_type:s<type-1|type-2> tag:i}}]} rib:{route_map:[#{action:s<permit|deny> \
+                description:s match:{interface:s metric:i ipv4:{address:{access_list:s \
+                prefix_list:s} next_hop:{access_list:s prefix_list:s}}} \
+                set:{source_address:s}}]}} description:s",
+    ),
+    m(
+        &["network", "routing-profile", "filters", "access-list"],
+        "route-access-lists",
+        "description:s type:{ipv4:{ipv4_entry:[#{action:s<deny|permit> \
+                source_address:{address:s wildcard:s} destination_address:{address:s \
+                wildcard:s}}]}}",
+    ),
+    m(
+        &["network", "routing-profile", "filters", "prefix-list"],
+        "route-prefix-lists",
+        "description:s type:{ipv4:{ipv4_entry:[#{action:s<deny|permit> \
+                prefix:{network:s<any> entry:{network:s greater_than_or_equal:i \
+                less_than_or_equal:i}}}]}}",
+    ),
+    m(
+        &["network", "routing-profile", "filters", "community-list"],
+        "route-community-lists",
+        "description:s type:{regular:{regular_entry:[#{action:s<deny|permit> \
+                community:[s]}]} large:{large_entry:[#{action:s<deny|permit> lc_regex:[s]}]} \
+                extended:{extended_entry:[#{action:s<deny|permit> lc_regex:[s]}]}}",
+    ),
+    m(
+        &["network", "routing-profile", "filters", "as-path-access-list"],
+        "route-path-access-lists",
+        "description:s aspath_entry:[#{action:s<deny|permit> aspath_regex:s}]",
+    ),
+    m(
+        &["profiles", "sdwan-path-quality"],
+        "sdwan-path-quality-profiles",
+        "metric:{latency:{threshold:i sensitivity:s<low|medium|high>} \
+                pkt_loss:{threshold:i sensitivity:s<low|medium|high>} jitter:{threshold:i \
+                sensitivity:s<low|medium|high>}}",
+    ),
+    m(
+        &["profiles", "sdwan-saas-quality"],
+        "sdwan-saas-quality-profiles",
+        "monitor_mode:{adaptive:e static_ip:{ip_address:[{probe_interval:i}] \
+                fqdn:{fqdn_name:s probe_interval:i}} http_https:{monitored_url:s \
+                probe_interval:i}}",
+    ),
+    m(
+        &["profiles", "sdwan-error-correction"],
+        "sdwan-error-correction-profiles",
+        "activation_threshold:i mode:{forward_error_correction:{ratio:s \
+                recovery_duration:i} packet_duplication:{recovery_duration_pd:i}}",
+    ),
+    m(
+        &["profiles", "sdwan-traffic-distribution"],
+        "sdwan-traffic-distribution-profiles",
+        "traffic_distribution:s<Best Available Path|Top Down Priority|Weighted Session Distribution> \
+                link_tags:[{weight:i}]",
+    ),
+    m(
+        &["log-settings", "syslog"],
+        "syslog-server-profiles",
+        "format:{escaping:{escape_character:s escaped_characters:s} traffic:s threat:s \
+                wildfire:s url:s data:s gtp:s sctp:s tunnel:s auth:s userid:s iptag:s \
+                decryption:s config:s system:s globalprotect:s hip_match:s correlation:s} \
+                server:[{server:s transport:s<UDP|TCP> port:i format:s<BSD|IETF> \
+                facility:s<LOG_USER|LOG_LOCAL0|LOG_LOCAL1|LOG_LOCAL2|LOG_LOCAL3|LOG_LOCAL4|LOG_LOCAL5|LOG_LOCAL6|LOG_LOCAL7>}]",
+    ),
+    m(
+        &["log-settings", "http"],
+        "http-server-profiles",
+        "server:[{address:s protocol:s<HTTP|HTTPS> port:i \
+                tls_version:s<1.0|1.1|1.2|1.3> certificate_profile:s \
+                http_method:s<GET|POST|PUT|DELETE>}] tag_registration:b format:{config:{name:s \
+                url_format:s headers:[{value:s}] params:[{value:s}] payload:s} system:{name:s \
+                url_format:s headers:[{value:s}] params:[{value:s}] payload:s} traffic:{name:s \
+                url_format:s headers:[{value:s}] params:[{value:s}] payload:s} threat:{name:s \
+                url_format:s headers:[{value:s}] params:[{value:s}] payload:s} \
+                wildfire:{name:s url_format:s headers:[{value:s}] params:[{value:s}] \
+                payload:s} url:{name:s url_format:s headers:[{value:s}] params:[{value:s}] \
+                payload:s} data:{name:s url_format:s headers:[{value:s}] params:[{value:s}] \
+                payload:s} gtp:{name:s url_format:s headers:[{value:s}] params:[{value:s}] \
+                payload:s} sctp:{name:s url_format:s headers:[{value:s}] params:[{value:s}] \
+                payload:s} tunnel:{name:s url_format:s headers:[{value:s}] params:[{value:s}] \
+                payload:s} auth:{name:s url_format:s headers:[{value:s}] params:[{value:s}] \
+                payload:s} userid:{name:s url_format:s headers:[{value:s}] params:[{value:s}] \
+                payload:s} iptag:{name:s url_format:s headers:[{value:s}] params:[{value:s}] \
+                payload:s} decryption:{name:s url_format:s headers:[{value:s}] \
+                params:[{value:s}] payload:s} globalprotect:{name:s url_format:s \
+                headers:[{value:s}] params:[{value:s}] payload:s} hip_match:{name:s \
+                url_format:s headers:[{value:s}] params:[{value:s}] payload:s} \
+                correlation:{name:s url_format:s headers:[{value:s}] params:[{value:s}] \
+                payload:s}}",
+    ),
+    m(
+        &["log-settings", "system", "match-list"],
+        "system-match-list",
+        "description:s filter:s send_to_panorama:b send_email:[s] send_http:[s] \
+                send_snmptrap:[s] send_syslog:[s]",
+    ),
+    m(
+        &["log-settings", "config", "match-list"],
+        "config-match-list",
+        "description:s filter:s send_to_panorama:b send_email:[s] send_http:[s] \
+                send_snmptrap:[s] send_syslog:[s]",
+    ),
+    m(
+        &["log-settings", "userid", "match-list"],
+        "userid-match-list",
+        "description:s filter:s quarantine:b send_to_panorama:b send_email:[s] \
+                send_http:[s] send_snmptrap:[s] send_syslog:[s]",
+    ),
+    m(
+        &["log-settings", "hipmatch", "match-list"],
+        "hipmatch-match-list",
+        "description:s filter:s quarantine:b send_to_panorama:b send_email:[s] \
+                send_http:[s] send_snmptrap:[s] send_syslog:[s]",
+    ),
+    m(
+        &["log-settings", "globalprotect", "match-list"],
+        "globalprotect-match-list",
+        "description:s filter:s quarantine:b send_to_panorama:b send_email:[s] \
+                send_http:[s] send_snmptrap:[s] send_syslog:[s]",
+    ),
+    m(
+        &["log-settings", "iptag", "match-list"],
+        "iptag-match-list",
+        "description:s filter:s quarantine:b send_to_panorama:b send_email:[s] \
+                send_http:[s] send_snmptrap:[s] send_syslog:[s]",
+    ),
+    m(
+        &["server-profile", "radius"],
+        "radius-server-profiles",
+        "protocol:{CHAP:e EAP_TTLS_with_PAP:{anon_outer_id:b radius_cert_profile:s} \
+                PAP:e PEAP_MSCHAPv2:{anon_outer_id:b radius_cert_profile:s allow_pwd_change:b} \
+                PEAP_with_GTC:{anon_outer_id:b radius_cert_profile:s}} server:[{ip_address:s \
+                port:i secret:p}] retries:i timeout:i",
+    ),
+    m(
+        &["server-profile", "ldap"],
+        "ldap-server-profiles",
+        "base:s bind_dn:s bind_password:p bind_timelimit:s \
+                ldap_type:s<active-directory|e-directory|sun|other> retry_interval:i \
+                server:[{port:i address:s}] ssl:b verify_server_certificate:b timelimit:i",
+    ),
+    m(
+        &["server-profile", "tacplus"],
+        "tacacs-server-profiles",
+        "protocol:s<CHAP|PAP> server:[{address:s port:i secret:p}] timeout:i \
+                use_single_connection:b",
+    ),
+    m(
+        &["server-profile", "kerberos"],
+        "kerberos-server-profiles",
+        "server:[{host:s port:i}]",
+    ),
+    m(
+        &["server-profile", "saml-idp"],
+        "saml-server-profiles",
+        "certificate:s entity_id:s max_clock_skew:i slo_bindings:s<post|redirect> \
+                sso_bindings:s<post|redirect> slo_url:s sso_url:s validate_idp_certificate:b \
+                want_auth_requests_signed:b",
+    ),
+    m(
+        &["server-profile", "mfa-server-profile"],
+        "mfa-servers",
+        "mfa_cert_profile:s",
+    ),
+    m(
+        &["scep"],
+        "scep-profiles",
+        "scep_challenge:{none:e fixed:p dynamic:{username:s password:p \
+                otp_server_url:s}} \
+                scep_ca_cert:s<Authentication Cookie CA|Forward-Trust-CA|Forward-Trust-CA-ECDSA|Forward-UnTrust-CA|Forward-UnTrust-CA-ECDSA|Global Authentication Cookie CA|GlobalSign-Root-CA|Root CA> \
+                scep_client_cert:s<Authentication Cookie CA|Forward-Trust-CA|Forward-Trust-CA-ECDSA|Forward-UnTrust-CA|Forward-UnTrust-CA-ECDSA|Global Authentication Cookie CA|GlobalSign-Root-CA|Root CA> \
+                ca_identity_name:s subject:s algorithm:{rsa:{rsa_nbits:s<1024|2048|3072>}} \
+                digest:s<sha1|sha256|sha384|sha512> fingerprint:s \
+                certificate_attributes:{rfc822name:s dnsname:s uniform_resource_identifier:s} \
+                use_as_digital_signature:b use_for_key_encipherment:b scep_url:s",
+    ),
+    m(
+        &["certificate-profile"],
+        "certificate-profiles",
+        "username_field:{subject:s<common-name> subject_alt:s<email>} domain:s \
+                ca_certificates=CA:[{default_ocsp_url:s ocsp_verify_cert:s template_name:s}] \
+                crl_receive_timeout:s ocsp_receive_timeout:s cert_status_timeout:s use_crl:b \
+                use_ocsp:b block_unknown_cert:b block_timeout_cert:b \
+                block_unauthenticated_cert:b block_expired_cert:b",
+    ),
+    m(
+        &["certificate"],
+        "certificates",
+        "algorithm:s ca:t common_name:s expiry_epoch:s issuer:s public_key:s subject:s",
+    ),
+    m(
+        &["ocsp-responder"],
+        "ocsp-responders",
+        "host_name:s",
+    ),
+    m(
+        &["ssl-tls-service-profile"],
+        "tls-service-profiles",
+        "certificate:s protocol_settings:{min_version:s<tls1-0|tls1-1|tls1-2|tls1-3> \
+                max_version:s<tls1-0|tls1-1|tls1-2|tls1-3> keyxchg_algo_rsa:b \
+                keyxchg_algo_dhe:b keyxchg_algo_ecdhe:b enc_algo_3des:b enc_algo_rc4:b \
+                enc_algo_aes_128_cbc:b enc_algo_aes_256_cbc:b enc_algo_aes_128_gcm:b \
+                enc_algo_aes_256_gcm:b auth_algo_sha1:b auth_algo_sha256:b auth_algo_sha384:b}",
+    ),
+    m(
+        &["authentication-profile"],
+        "authentication-profiles",
+        "allow_list:[s] lockout:{failed_attempts:i lockout_time:i} \
+                method:{local_database:e saml_idp:{attribute_name_usergroup:s \
+                attribute_name_username:s certificate_profile:s enable_single_logout:b \
+                request_signing_certificate:s server_profile:s} ldap:{login_attribute:s \
+                passwd_exp_days:i server_profile:s} radius:{checkgroup:b server_profile:s} \
+                tacplus:{checkgroup:b server_profile:s} kerberos:{realm:s server_profile:s} \
+                cloud:{profile_name:s}} multi_factor_auth:{factors:[s] mfa_enable:b} \
+                single_sign_on:{kerberos_keytab:p realm:s} user_domain:s \
+                username_modifier:s<%USERINPUT%|%USERINPUT%@%USERDOMAIN%|%USERDOMAIN%\\%USERINPUT%>",
+    ),
+    m(
+        &["authentication-sequence"],
+        "authentication-sequences",
+        "authentication_profiles:[s] use_domain_find_profile:b",
+    ),
+    m(
+        &["local-user-database", "user"],
+        "local-users",
+        "password=phash:p disabled:b",
+    ),
+    m(
+        &["local-user-database", "user-group"],
+        "local-user-groups",
+        "user:[s]",
+    ),
+    single(
+        &["ssl-decrypt"],
+        "ssl-decryption-settings",
+        "ssl_decrypt",
+        "forward_trust_certificate:{rsa:s ecdsa:s} forward_untrust_certificate:{rsa:s \
+                ecdsa:s} ssl_exclude_cert:[{description:s exclude:b}] root_ca_exclude_list:[s] \
+                trusted_root_CA:[s] disabled_ssl_exclude_cert_from_predefined:[s]",
+    ),
+    m(
+        &["profiles", "virus"],
+        "wildfire-anti-virus-profiles",
+        "description:s packet_capture:b mlav_exception:[{description:s filename:s}] \
+                threat_exception:[{notes:s}]",
+    ),
+    m(
+        &["profiles", "spyware"],
+        "dns-security-profiles",
+        "botnet_domains:{dns_security_categories:[{action:s<default|allow|block|sinkhole> \
+                log_level:s<default|none|low|informational|medium|high|critical> \
+                packet_capture:s<disable|single-packet|extended-capture>}] \
+                lists:[{action:{alert:e allow:e block:e sinkhole:e} \
+                packet_capture:s<disable|single-packet|extended-capture>}] \
+                sinkhole:{ipv4_address:s<127.0.0.1|pan-sinkhole-default-ip> \
+                ipv6_address:s<::1>} whitelist:[{description:s}]}",
+    )
+    .within("botnet-domains"),
+    m(
+        &["profiles", "dos-protection"],
+        "dos-protection-profiles",
+        "type:s<aggregate|classified> description:s flood:{tcp_syn:{red:{alarm_rate:i \
+                activate_rate:i maximal_rate:i block:{duration:i}} syn_cookies:{alarm_rate:i \
+                activate_rate:i maximal_rate:i block:{duration:i}} enable:b} udp:{enable:b \
+                red:{alarm_rate:i activate_rate:i maximal_rate:i block:{duration:i}}} \
+                icmp:{enable:b red:{alarm_rate:i activate_rate:i maximal_rate:i \
+                block:{duration:i}}} icmpv6:{enable:b red:{alarm_rate:i activate_rate:i \
+                maximal_rate:i block:{duration:i}}} other_ip:{enable:b red:{alarm_rate:i \
+                activate_rate:i maximal_rate:i block:{duration:i}}}} \
+                resource:{sessions:{enabled:b max_concurrent_limit:i}}",
+    ),
+    m(
+        &["profiles", "data-objects"],
+        "data-objects",
+        "description:s disable_override:s pattern_type:{regex:{pattern:[{regex:s \
+                file_type:[s]}]} file_properties:{pattern:[{file_property:s file_type:s \
+                property_value:s}]} predefined:{pattern:[{file_type:[s]}]}}",
+    ),
+    m(
+        &["profiles", "data-filtering"],
+        "data-filtering-profiles",
+        "description:s disable_override:s rules:[{alert_threshold:i application:[s] \
+                block_threshold:i data_object:s direction:s file_type:[s] log_severity:s}] \
+                data_capture:b",
+    ),
+    m(
+        &["hip-objects"],
+        "hip-objects",
+        "description:s host_info:{criteria:{domain:{contains:s is:s is_not:s} \
+                os:{contains:{Microsoft:s Apple:s Google:s Linux:s Other:s}} \
+                client_version:{contains:s is:s is_not:s} host_name:{contains:s is:s is_not:s} \
+                host_id:{contains:s is:s is_not:s} managed:b serial_number:{contains:s is:s \
+                is_not:s}}} network_info:{criteria:{network:{is:{wifi:{ssid:s} \
+                mobile:{carrier:s} unknown:e} is_not:{wifi:{ssid:s} mobile:{carrier:s} \
+                ethernet:e unknown:e}}}} patch_management:{criteria:{is_installed:b \
+                is_enabled:s<no|yes|not-available> missing_patches:{severity:{greater_equal:i \
+                greater_than:i is:i is_not:i less_equal:i less_than:i} patches:[s] \
+                check:s<has-any|has-none|has-all>}} vendor:[{product:[s]}] exclude_vendor:b} \
+                data_loss_prevention:{criteria:{is_installed:b \
+                is_enabled:s<no|yes|not-available>} vendor:[{product:[s]}] exclude_vendor:b} \
+                firewall:{criteria:{is_installed:b is_enabled:s<no|yes|not-available>} \
+                vendor:[{product:[s]}] exclude_vendor:b} \
+                anti_malware:{criteria:{virdef_version:{within:{days:i versions:i} \
+                not_within:{days:i versions:i}} product_version:{greater_equal:s \
+                greater_than:s is:s is_not:s less_equal:s less_than:s contains:s \
+                within:{versions:i} not_within:{versions:i}} is_installed:b \
+                real_time_protection:s<no|yes|not-available> last_scan_time:{not_available:e \
+                within:{days:i hours:i} not_within:{days:i hours:i}}} vendor:[{product:[s]}] \
+                exclude_vendor:b} disk_backup:{criteria:{is_installed:b \
+                last_backup_time:{not_available:e within:{days:i hours:i} not_within:{days:i \
+                hours:i}}} vendor:[{product:[s]}] exclude_vendor:b} \
+                disk_encryption:{criteria:{is_installed:b \
+                encrypted_locations:[{encryption_state:{is:s<encrypted|unencrypted|partial|unknown> \
+                is_not:s<encrypted|unencrypted|partial|unknown>}}]} vendor:[{product:[s]}] \
+                exclude_vendor:b} custom_checks:{criteria:{process_list:[{running:b}] \
+                registry_key:[{default_value_data:s negate:b registry_value:[{value_data:s \
+                negate:b}]}] plist:[{negate:b key:[{value:s negate:b}]}]}} \
+                mobile_device:{criteria:{jailbroken:b disk_encrypted:b passcode_set:b \
+                last_checkin_time:{within:{days:i} not_within:{days:i}} imei:{contains:s is:s \
+                is_not:s} model:{contains:s is:s is_not:s} phone_number:{contains:s is:s \
+                is_not:s} tag:{contains:s is:s is_not:s} applications:{has_malware:{no:e \
+                yes:{excludes:[{package:s hash:s}]}} has_unmanaged_app:b includes:[{package:s \
+                hash:s}]}}} certificate:{criteria:{certificate_profile:s \
+                certificate_attributes:[{value:s}]}}",
+    ),
+    m(
+        &["hip-profiles"],
+        "hip-profiles",
+        "description:s match:s",
+    ),
+    m(
+        &["dynamic-user-group"],
+        "dynamic-user-groups",
+        "description:s filter:s tag:[s]",
+    ),
+    m(
+        &["region"],
+        "regions",
+        "geo_location:{latitude:n longitude:n} address:[s]",
+    ),
+    m(
+        &["threats", "spyware"],
+        "anti-spyware-signatures",
+        "bugtraq:[s] comment:s cve:[s] default_action:{allow:e alert:e drop:e \
+                reset_client:e reset_server:e reset_both:e \
+                block_ip:{track_by:s<source-and-destination|source> duration:i}} \
+                direction:s<client2server|server2client|both> reference:[s] \
+                severity:s<critical|low|high|medium|informational> \
+                signature:{combination:{and_condition:[{or_condition:[{threat_id:s}]}] \
+                order_free:b time_attribute:{interval:i threshold:i \
+                track_by:s<source-and-destination|source|destination>}} \
+                standard:[{and_condition:[{or_condition:[{operator:{equal_to:{context:s \
+                negate:b qualifier:[{value:s}] value:i} greater_than:{context:s \
+                qualifier:[{value:s}] value:i} less_than:{context:s qualifier:[{value:s}] \
+                value:i} pattern_match:{context:s negate:b pattern:s \
+                qualifier:[{value:s}]}}}]}] comment:s order_free:b \
+                scope:s<protocol-data-unit|session>}]} threatname:s vendor:[s]",
+    )
+    .named("threat_id"),
+    m(
+        &["threats", "vulnerability"],
+        "vulnerability-protection-signatures",
+        "affected_host:{client:b server:b} bugtraq:[s] comment:s cve:[s] \
+                default_action:{allow:e alert:e drop:e reset_client:e reset_server:e \
+                reset_both:e block_ip:{track_by:s<source-and-destination|source> duration:i}} \
+                direction:s<client2server|server2client|both> reference:[s] \
+                severity:s<critical|low|high|medium|informational> \
+                signature:{combination:{and_condition:[{or_condition:[{threat_id:s}]}] \
+                order_free:b time_attribute:{interval:i threshold:i \
+                track_by:s<source-and-destination|source|destination>}} \
+                standard:[{and_condition:[{or_condition:[{operator:{equal_to:{context:s \
+                negate:b qualifier:[{value:s}] value:i} greater_than:{context:s \
+                qualifier:[{value:s}] value:i} less_than:{context:s qualifier:[{value:s}] \
+                value:i} pattern_match:{context:s negate:b pattern:s \
+                qualifier:[{value:s}]}}}]}] comment:s order_free:b \
+                scope:s<protocol-data-unit|session>}]} threatname:s vendor:[s]",
+    )
+    .named("threat_id"),
+    m(
+        &["application"],
+        "applications",
+        "default:{port:[s] ident_by_ip_protocol:s ident_by_icmp_type:{type:s code:s} \
+                ident_by_icmp6_type:{type:s code:s}} category:s subcategory:s technology:s \
+                description:s timeout:i tcp_timeout:i udp_timeout:i tcp_half_closed_timeout:i \
+                tcp_time_wait_timeout:i risk:i evasive_behavior:b consume_big_bandwidth:b \
+                used_by_malware:b able_to_transfer_file:b has_known_vulnerability:b \
+                tunnel_other_application:b tunnel_applications:b prone_to_misuse:b \
+                pervasive_use:b file_type_ident:b virus_ident:b data_ident:b \
+                no_appid_caching:b alg_disable_capability:s parent_app:s signature:[{comment:s \
+                scope:s<protocol-data-unit|session> order_free:b \
+                and_condition:[{or_condition:[{operator:{pattern_match:{context:s pattern:s \
+                qualifier:[{value:s}]} greater_than:{context:s value:i qualifier:[{value:s}]} \
+                less_than:{context:s value:i qualifier:[{value:s}]} equal_to:{context:s \
+                position:s mask:s value:s}}}]}]}]",
+    ),
+    m(
+        &["pre-rulebase", "application-override", "rules"],
+        "app-override-rules",
+        "application:s description:s destination:[s] disabled:b from:[s] group_tag:s \
+                negate_destination:b negate_source:b port:s protocol:s source:[s] tag:[s] \
+                to:[s]",
+    ),
+    m(
+        &["post-rulebase", "application-override", "rules"],
+        "app-override-rules-post",
+        "application:s description:s destination:[s] disabled:b from:[s] group_tag:s \
+                negate_destination:b negate_source:b port:s protocol:s source:[s] tag:[s] \
+                to:[s]",
+    ),
+    m(
+        &["pre-rulebase", "qos", "rules"],
+        "qos-policy-rules",
+        "action:{class:s} description:s disabled:b schedule:s \
+                dscp_tos:{codepoints:[{type:{ef:e af:{codepoint:s} cs:{codepoint:s} \
+                tos:{codepoint:s} custom:{codepoint:{binary_value:s codepoint_name:s}}}}]}",
+    ),
+    m(
+        &["post-rulebase", "qos", "rules"],
+        "qos-policy-rules-post",
+        "action:{class:s} description:s disabled:b schedule:s \
+                dscp_tos:{codepoints:[{type:{ef:e af:{codepoint:s} cs:{codepoint:s} \
+                tos:{codepoint:s} custom:{codepoint:{binary_value:s codepoint_name:s}}}}]}",
+    ),
+    m(
+        &["pre-rulebase", "sdwan", "rules"],
+        "sdwan-rules",
+        "description:s disabled:b tag:[s] from:[s] to:[s] source:[s] negate_source:b \
+                source_user:[s] destination:[s] negate_destination:b application:[s] \
+                service:[s] path_quality_profile:s saas_quality_profile:s \
+                error_correction_profile:s action:{traffic_distribution_profile:s}",
+    ),
+    m(
+        &["post-rulebase", "sdwan", "rules"],
+        "sdwan-rules-post",
+        "description:s disabled:b tag:[s] from:[s] to:[s] source:[s] negate_source:b \
+                source_user:[s] destination:[s] negate_destination:b application:[s] \
+                service:[s] path_quality_profile:s saas_quality_profile:s \
+                error_correction_profile:s action:{traffic_distribution_profile:s}",
+    ),
+    m(
+        &["pre-rulebase", "dos", "rules"],
+        "dos-protection-rules",
+        "description:s disabled:b schedule:s tag:[s] from:{zone:[s] interface:[s]} \
+                to:{zone:[s] interface:[s]} negate_source:b negate_destination:b source:[s] \
+                source_user:[s] destination:[s] service:[s] action:{deny:e allow:e protect:e} \
+                protection:{aggregate:{profile:s} \
+                classified:{classification-criteria:{address:s<source-ip-only|destination-ip-only|src-dest-ip-both>} \
+                profile:s}} log_setting:s",
+    ),
+    m(
+        &["post-rulebase", "dos", "rules"],
+        "dos-protection-rules-post",
+        "description:s disabled:b schedule:s tag:[s] from:{zone:[s] interface:[s]} \
+                to:{zone:[s] interface:[s]} negate_source:b negate_destination:b source:[s] \
+                source_user:[s] destination:[s] service:[s] action:{deny:e allow:e protect:e} \
+                protection:{aggregate:{profile:s} \
+                classified:{classification-criteria:{address:s<source-ip-only|destination-ip-only|src-dest-ip-both>} \
+                profile:s}} log_setting:s",
+    ),
+    m(
+        &["pre-rulebase", "authentication", "rules"],
+        "authentication-rules",
+        "authentication_enforcement:s category:[s] description:s destination:[s] \
+                destination_hip:[s] disabled:b from:[s] group_tag:s hip_profiles:[s] \
+                log_authentication_timeout:b log_setting:s negate_destination:b \
+                negate_source:b service:[s] source:[s] source_hip:[s] source_user:[s] tag:[s] \
+                timeout:i to:[s]",
+    ),
+    m(
+        &["post-rulebase", "authentication", "rules"],
+        "authentication-rules-post",
+        "authentication_enforcement:s category:[s] description:s destination:[s] \
+                destination_hip:[s] disabled:b from:[s] group_tag:s hip_profiles:[s] \
+                log_authentication_timeout:b log_setting:s negate_destination:b \
+                negate_source:b service:[s] source:[s] source_hip:[s] source_user:[s] tag:[s] \
+                timeout:i to:[s]",
+    ),
+    m(
+        &["pre-rulebase", "network-packet-broker", "rules"],
+        "network_packet_broker_rules",
+        "description:s group_tag:s from:[s] to:[s] source:[s] destination:[s] \
+                application:[s] service:[s] source_user:[s] source_hip:[s] destination_hip:[s] \
+                tag:[s] negate_source:b negate_destination:b disabled:b \
+                action:{packet_broker_profile:s} traffic_type:{non_tls:b tls_encrypted:b \
+                tls_decrypted:b}",
+    ),
+    m(
+        &["post-rulebase", "network-packet-broker", "rules"],
+        "network_packet_broker_rules-post",
+        "description:s group_tag:s from:[s] to:[s] source:[s] destination:[s] \
+                application:[s] service:[s] source_user:[s] source_hip:[s] destination_hip:[s] \
+                tag:[s] negate_source:b negate_destination:b disabled:b \
+                action:{packet_broker_profile:s} traffic_type:{non_tls:b tls_encrypted:b \
+                tls_decrypted:b}",
+    ),
+    single(
+        &["deviceconfig", "system"],
+        "service-settings",
+        "services",
+        "dns_setting:{servers:{primary:s secondary:s} dns_proxy_object:s} \
+                fqdn_refresh_time:i fqdn_stale_entry_timeout:i \
+                ntp_servers:{primary_ntp_server:{ntp_server_address:s \
+                authentication_type:{none:e symmetric_key:{key_id:i \
+                algorithm:{md5:{authentication_key:p} sha1:{authentication_key:p}}} \
+                autokey:e}} secondary_ntp_server:{ntp_server_address:s \
+                authentication_type:{none:e symmetric_key:{key_id:i \
+                algorithm:{md5:{authentication_key:p} sha1:{authentication_key:p}}} \
+                autokey:e}}} update_server:s server_verification:b secure_proxy_server:s \
+                secure_proxy_port:i secure_proxy_user:s secure_proxy_password:p \
+                lcaas_use_proxy:b inline_cloud_proxy:b",
+    ),
+    single(
+        &["deviceconfig", "system"],
+        "general-settings",
+        "general",
+        "domain:s login_banner:s ack_login_banner:b ssl_tls_service_profile:s locale:s \
+                geo_location:{latitude:s longitude:s} timezone:s",
+    ),
+    single(
+        &["deviceconfig", "system"],
+        "management-interface",
+        "management_interface",
+        "speed_duplex:s mtu:i ip_address:s netmask:s default_gateway:s \
+                mgmt_type=type:{static:e dhcp_client:{send_hostname:b send_client_id:b \
+                accept_dhcp_hostname:b accept_dhcp_domain:b}} service:{disable_http:b \
+                disable_https:b disable_telnet:b disable_ssh:b disable_icmp:b disable_snmp:b \
+                disable_userid_service:b disable_userid_syslog_listener_ssl:b \
+                disable_userid_syslog_listener_udp:b disable_http_ocsp:b} \
+                permitted_ip:[{description:s}]",
+    ),
+    single(
+        &["deviceconfig", "system"],
+        "authentication-settings",
+        "authentication",
+        "authentication_profile:s certificate_profile:s accounting_server_profile:s",
+    ),
+    single(
+        &["deviceconfig", "system", "motd-and-banner"],
+        "motd-banner-settings",
+        "motd_and_banner",
+        "motd_enable:b message:s motd_do_not_display_again:b motd_title:s \
+                motd_color:s<color1|color2|color3|color4|color5|color6|color7|color8|color9|color10|color11|color12|color13|color14|color15|color16|color17> \
+                severity:s<warning|question|error|info> banner_header:s \
+                banner_header_color:s<color1|color2|color3|color4|color5|color6|color7|color8|color9|color10|color11|color12|color13|color14|color15|color16|color17> \
+                banner_header_text_color:s<color1|color2|color3|color4|color5|color6|color7|color8|color9|color10|color11|color12|color13|color14|color15|color16|color17> \
+                banner_header_footer_match:b banner_footer:s \
+                banner_footer_color:s<color1|color2|color3|color4|color5|color6|color7|color8|color9|color10|color11|color12|color13|color14|color15|color16|color17> \
+                banner_footer_text_color:s<color1|color2|color3|color4|color5|color6|color7|color8|color9|color10|color11|color12|color13|color14|color15|color16|color17>",
+    ),
+    single(
+        &["deviceconfig", "system", "update-schedule"],
+        "update-schedule",
+        "update_schedule",
+        "threats:{recurring:{none:e every_30_mins:{at:i \
+                action:s<download-only|download-and-install> disable_new_content:b} \
+                hourly:{at:i action:s<download-only|download-and-install> \
+                disable_new_content:b} daily:{at:s \
+                action:s<download-only|download-and-install> disable_new_content:b} \
+                weekly:{day_of_week:s<sunday|monday|tuesday|wednesday|thursday|friday|saturday> \
+                at:s action:s<download-only|download-and-install> disable_new_content:b} \
+                threshold:i new_app_threshold:i sync_to_peer:b}} anti_virus:{recurring:{none:e \
+                hourly:{at:i action:s<download-only|download-and-install>} daily:{at:s \
+                action:s<download-only|download-and-install>} \
+                weekly:{day_of_week:s<sunday|monday|tuesday|wednesday|thursday|friday|saturday> \
+                at:s action:s<download-only|download-and-install>} threshold:i \
+                sync_to_peer:b}} wildfire:{recurring:{none:e real_time:e \
+                every_min:{action:s<download-only|download-and-install> sync_to_peer:b} \
+                every_15_mins:{at:i action:s<download-only|download-and-install> \
+                sync_to_peer:b} every_30_mins:{at:i \
+                action:s<download-only|download-and-install> sync_to_peer:b} every_hour:{at:i \
+                action:s<download-only|download-and-install> sync_to_peer:b}}}",
+    ),
+    single(
+        &["deviceconfig", "system", "route"],
+        "service-route",
+        "route",
+        "service:[{source:{interface:s address:s} source_v6:{interface:s address:s}}] \
+                destination:[{source:{interface:s address:s}}]",
+    ),
+    single(
+        &["deviceconfig", "setting"],
+        "general-settings",
+        "general.setting",
+        "management:{auto_acquire_commit_lock:b enable_certificate_expiration_check:b} \
+                auto_mac_detect:b tunnel_acceleration:b fail_open:b",
+    ),
+    single(
+        &["deviceconfig", "setting", "session"],
+        "session-settings",
+        "session_settings",
+        "icmpv6_rate_limit:{bucket_size:i packet_rate:i} ipv6_firewalling:b erspan:b \
+                dhcp_bcast_session_on:b nat64:{ipv6_min_network_mtu:i} \
+                nat:{dipp_oversub:s<1x|2x|4x|8x>} icmp_unreachable_rate:i \
+                accelerated_aging_enable:b accelerated_aging_threshold:i \
+                accelerated_aging_scaling_factor:i packet_buffer_protection_enable:b \
+                packet_buffer_protection_monitor_only:b packet_buffer_protection_alert:i \
+                packet_buffer_protection_activate:i packet_buffer_protection_block_countdown:i \
+                packet_buffer_protection_block_hold_time:i \
+                packet_buffer_protection_block_duration_time:i \
+                packet_buffer_protection_use_latency:b \
+                packet_buffer_protection_latency_alert:i \
+                packet_buffer_protection_latency_activate:i \
+                packet_buffer_protection_latency_max_tolerate:i \
+                packet_buffer_protection_latency_block_countdown:i \
+                multicast_route_setup_buffering:b max_pending_mcast_pkts_per_session:i",
+    ),
+    single(
+        &["deviceconfig", "setting", "session"],
+        "session-timeouts",
+        "session_timeouts",
+        "timeout_default:i timeout_discard_default:i timeout_discard_tcp:i \
+                timeout_discard_udp:i timeout_icmp:i timeout_scan:i timeout_tcp:i \
+                timeout_tcphandshake:i timeout_tcpinit:i timeout_tcp_half_closed:i \
+                timeout_tcp_time_wait:i timeout_tcp_unverified_rst:i timeout_udp:i \
+                timeout_captive_portal:i",
+    ),
+    single(
+        &["deviceconfig", "setting", "config"],
+        "session-settings",
+        "session_settings.config",
+        "rematch:b",
+    ),
+    single(
+        &["deviceconfig", "setting", "jumbo-frame"],
+        "session-settings",
+        "session_settings.jumbo_frame",
+        "mtu:i",
+    ),
+    single(
+        &["deviceconfig", "setting", "tcp"],
+        "tcp-settings",
+        "tcp",
+        "bypass_exceed_oo_queue:b allow_challenge_ack:b check_timestamp_option:b \
+                asymmetric_path:s<drop|bypass> urgent_data:s<clear|oobinline> drop_zero_flag:b \
+                strip_mptcp_option:b siptcp_cleartext_proxy:s<0|2|3> tcp_retransmit_scan:b",
+    ),
+    single(
+        &["deviceconfig", "setting", "ctd"],
+        "content-id-settings",
+        "content_id",
+        "tcp_bypass_exceed_queue:b udp_bypass_exceed_queue:b x_forwarded_for:s \
+                strip_x_fwd_for:b extended_capture_segment:i allow_http_range:b \
+                allow_forward_decrypted_content:b",
+    ),
+    single(
+        &["deviceconfig", "setting", "application"],
+        "content-id-settings",
+        "content_id.application",
+        "bypass_exceed_queue:b",
+    ),
+    single(
+        &["deviceconfig", "plugins", "vm_series"],
+        "autoscale",
+        "",
+        "azure_advanced_metrics:{enable:b instrumentation_key:p update_interval:i} \
+                aws_cloudwatch:{enabled:b name:s timeout:i} gcp_cloudwatch:{enabled:b \
+                update_interval:i}",
+    ),
+    single(
+        &["captive-portal"],
+        "authentication-portals",
+        "",
+        "authentication_profile:s certificate_profile:s gp_udp_port:i idle_timer:i \
+                tls_service_profile=ssl-tls-service-profile:s timer:i",
+    ),
 ];
 
 /// Elements of a container that are read for the folder itself and are no
@@ -337,10 +1722,26 @@ const FOLDER_ELEMENTS: &[&str] = &["description", "reference-templates"];
 /// Elements that are known and not converted, with the reason the report
 /// gives.
 const NOT_CONVERTED: &[(&[&str], &str)] = &[
+    (&["reports"], "SCM has no reports in folder config"),
     (
-        &["profiles", "virus"],
-        "SCM has one WildFire and antivirus profile type, into which the WildFire \
-         analysis profiles are converted; antivirus decoder actions have no field there",
+        &["report-group"],
+        "SCM has no report groups in folder config",
+    ),
+    (
+        &["email-scheduler"],
+        "SCM has no email schedules in folder config",
+    ),
+    (
+        &["pdf-summary"],
+        "SCM has no PDF summary reports in folder config",
+    ),
+    (
+        &["import"],
+        "it assigns interfaces and routers to a virtual system, and SCM has no virtual systems",
+    ),
+    (
+        &["mgt-config"],
+        "administrators and their password hashes are no SCM folder config",
     ),
     (
         &["pre-rulebase", "default-security-rules"],
@@ -370,16 +1771,29 @@ const LEFT_OUT_REASONS: &[(&str, &str)] = &[
     ),
     (
         "virus",
-        "SCM has no antivirus profile of its own; the WildFire analysis member is kept",
+        "the group also names a WildFire analysis profile, and SCM names one WildFire and \
+         antivirus profile per group",
+    ),
+    (
+        "decoder",
+        "SCM has no antivirus decoder actions; the profile's other fields are converted",
+    ),
+    ("private-key", "a private key never goes into a snapshot"),
+    (
+        "deviceconfig/system/panorama",
+        "SCM manages the firewalls itself",
+    ),
+    (
+        "deviceconfig/system/hostname",
+        "the host name belongs to one firewall",
     ),
     (
         "target",
         "SCM applies a rule to the firewalls of its folder and has no Panorama device target",
     ),
-    ("group-tag", "SCM security and NAT rules have no group tag"),
     (
-        "botnet-domains",
-        "SCM keeps DNS policies in DNS security profiles, which are not converted",
+        "group-tag",
+        "SCM security, NAT, decryption, PBF, QoS, SD-WAN, and DoS rules have no group tag",
     ),
     (
         "match-list/send-to-panorama",
@@ -424,6 +1838,30 @@ const TEMPLATE_REFS: &[(&str, &str, &str)] = &[
         "interfaces",
         "source_translation.dynamic_ip.fallback.interface_address.interface",
     ),
+    ("app-override-rules", "zones", "from"),
+    ("app-override-rules", "zones", "to"),
+    ("app-override-rules-post", "zones", "from"),
+    ("app-override-rules-post", "zones", "to"),
+    ("authentication-rules", "zones", "from"),
+    ("authentication-rules", "zones", "to"),
+    ("authentication-rules-post", "zones", "from"),
+    ("authentication-rules-post", "zones", "to"),
+    ("dos-protection-rules", "zones", "from.zone"),
+    ("dos-protection-rules", "zones", "to.zone"),
+    ("dos-protection-rules-post", "zones", "from.zone"),
+    ("dos-protection-rules-post", "zones", "to.zone"),
+    ("dos-protection-rules", "interfaces", "from.interface"),
+    ("dos-protection-rules", "interfaces", "to.interface"),
+    ("dos-protection-rules-post", "interfaces", "from.interface"),
+    ("dos-protection-rules-post", "interfaces", "to.interface"),
+    ("sdwan-rules", "zones", "from"),
+    ("sdwan-rules", "zones", "to"),
+    ("sdwan-rules-post", "zones", "from"),
+    ("sdwan-rules-post", "zones", "to"),
+    ("network_packet_broker_rules", "zones", "from"),
+    ("network_packet_broker_rules", "zones", "to"),
+    ("network_packet_broker_rules-post", "zones", "from"),
+    ("network_packet_broker_rules-post", "zones", "to"),
     ("pbf-rules", "zones", "from.zone"),
     ("pbf-rules-post", "zones", "from.zone"),
     ("pbf-rules", "interfaces", "from.interface"),
@@ -436,9 +1874,15 @@ const TEMPLATE_REFS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Records the zones and interfaces that `items` of `collection` name.
+/// Records the zones and interfaces that `items` of `collection` name and
+/// that the folder and the folders above it do not define (`defined`).
 /// `any` names no zone, and a value that starts with `$` is a variable.
-fn note_template_names(collection: &'static str, items: &[Value], report: &mut Report) {
+fn note_template_names(
+    collection: &'static str,
+    items: &[Value],
+    defined: &BTreeMap<&'static str, BTreeSet<String>>,
+    report: &mut Report,
+) {
     for (c, kind, path) in TEMPLATE_REFS.iter().filter(|(c, _, _)| *c == collection) {
         for item in items {
             let mut at = item;
@@ -450,10 +1894,10 @@ fn note_template_names(collection: &'static str, items: &[Value], report: &mut R
                 Value::Array(list) => list.iter().filter_map(Value::as_str).collect(),
                 _ => Vec::new(),
             };
-            for name in names
-                .into_iter()
-                .filter(|n| *n != "any" && !n.starts_with('$'))
-            {
+            let known = defined.get(kind);
+            for name in names.into_iter().filter(|n| {
+                *n != "any" && !n.starts_with('$') && !known.is_some_and(|k| k.contains(*n))
+            }) {
                 report
                     .template_names
                     .entry((c, kind))
@@ -537,12 +1981,19 @@ const COLORS: &[(&str, &str)] = &[
 enum Ty {
     /// `s`: the element's text.
     Str,
+    /// `s<a|b>`: the element's text when it is one of these values (the
+    /// enum of the spec). An empty element is left out without a line.
+    Enum(Vec<String>),
     /// `p`: a secret; the snapshot holds `snapshot::SECRET_PLACEHOLDER`.
     Secret,
     /// `b`: `yes` or `no`, as a boolean.
     Bool,
     /// `i`: a non-negative integer.
     Int,
+    /// `n`: a decimal number, kept as written.
+    Number,
+    /// `t`: `yes` or `no`, as the text `true` or `false`.
+    BoolText,
     /// `e`: the element's presence, as an empty object (`<allow/>`).
     Empty,
     /// `[s]`: the text of each `member` child.
@@ -551,13 +2002,15 @@ enum Ty {
     Ints,
     /// `{...}`: an object with these fields.
     Object(Vec<Field>),
-    /// `[{...}]`: each `entry` child as an object with its `name`.
-    Entries(Vec<Field>),
+    /// `[{...}]`: each `entry` child as an object with its `name`; with
+    /// `[#{...}]` the name is an integer (a sequence number).
+    Entries(Vec<Field>, bool),
     /// `@color`: a tag color code (`color13`) as its SCM name (`Lime`).
     Color,
     /// `@override`: a service timeout override; `no` leaves the field out.
     Override,
-    /// `!`: an element `refusal` checks; it is not written and not reported.
+    /// `!`: an element `refusal` checks or another mapping converts; it is
+    /// not written and not reported.
     Checked,
 }
 
@@ -572,8 +2025,9 @@ struct Field {
 
 /// Parses a shape: fields separated by whitespace, each `key:type` or
 /// `key=xml-name:type`. Without `=xml-name` the element name is the key with
-/// `_` written as `-`. Types are `s`, `p`, `b`, `i`, `e`, `[s]`, `[i]`,
-/// `{fields}`, `[{fields}]`, `@color`, `@override`, and `!` (see `Ty`). Panics
+/// `_` written as `-`. Types are `s`, `s<a|b>`, `p`, `b`, `i`, `n`, `t`,
+/// `e`, `[s]`, `[i]`, `{fields}`, `[{fields}]`, `[#{fields}]`, `@color`,
+/// `@override`, and `!` (see `Ty`). Panics
 /// on a malformed shape; a test parses every one of `MAPPINGS`.
 fn parse_fields(shape: &str) -> Vec<Field> {
     let chars: Vec<char> = shape.chars().collect();
@@ -623,18 +2077,32 @@ fn ty_at(chars: &[char], at: &mut usize) -> Ty {
         ("p", Ty::Secret),
         ("b", Ty::Bool),
         ("i", Ty::Int),
+        ("n", Ty::Number),
+        ("t", Ty::BoolText),
         ("e", Ty::Empty),
         ("!", Ty::Checked),
     ];
+    if rest.starts_with("s<") {
+        *at += 2;
+        let start = *at;
+        while chars.get(*at).is_some_and(|c| *c != '>') {
+            *at += 1;
+        }
+        assert!(chars.get(*at) == Some(&'>'), "unclosed `<` in a shape");
+        let values: String = chars[start..*at].iter().collect();
+        *at += 1;
+        return Ty::Enum(values.split('|').map(str::to_string).collect());
+    }
     for (token, ty) in simple {
         if rest.starts_with(token) {
             *at += token.chars().count();
             return ty;
         }
     }
-    let (open, entries) = match () {
-        _ if rest.starts_with("[{") => (2, true),
-        _ if rest.starts_with('{') => (1, false),
+    let (open, entries, numbered) = match () {
+        _ if rest.starts_with("[#{") => (3, true, true),
+        _ if rest.starts_with("[{") => (2, true, false),
+        _ if rest.starts_with('{') => (1, false, false),
         _ => panic!("unknown type in a shape at {}", *at),
     };
     *at += open;
@@ -644,7 +2112,7 @@ fn ty_at(chars: &[char], at: &mut usize) -> Ty {
     if entries {
         assert!(chars.get(*at) == Some(&']'), "`[{{` closed without `]`");
         *at += 1;
-        Ty::Entries(fields)
+        Ty::Entries(fields, numbered)
     } else {
         Ty::Object(fields)
     }
@@ -682,16 +2150,30 @@ pub struct Report {
     pub attributes: BTreeMap<String, usize>,
     /// One line per element, entry, or template area not converted.
     pub not_converted: Vec<String>,
-    /// Names of zones and interfaces that converted rules name, by
-    /// collection and kind. Templates define them, and templates are not
-    /// converted.
+    /// One line per device group whose template objects are converted into
+    /// other folders than its own (`template_items`).
+    pub placed: Vec<String>,
+    /// Names of zones and interfaces that converted rules name and that the
+    /// conversion does not define in the rule's folder or above it, by
+    /// collection and kind.
     pub template_names: BTreeMap<(&'static str, &'static str), BTreeSet<String>>,
 }
 
 impl Report {
-    /// The text `convert` prints to stderr. Every name goes through
-    /// `printable`.
-    pub fn render(&self) -> String {
+    /// The number of lines `render` with `verbose` gives about what was not
+    /// converted.
+    pub fn not_converted_count(&self) -> usize {
+        self.not_converted.len()
+            + self.left_out.len()
+            + self.bad_values.len()
+            + usize::from(!self.attributes.is_empty())
+    }
+
+    /// The text `convert` prints to stderr: the folders, the counts, the
+    /// zones and interfaces the tenant must have, and one line that counts
+    /// what was not converted, or with `verbose` a line for each of those.
+    /// Every name goes through `printable`.
+    pub fn render(&self, verbose: bool) -> String {
         let mut out = String::new();
         out.push_str("folders:\n");
         for (folder, from) in &self.folders {
@@ -716,6 +2198,30 @@ impl Report {
             };
             out.push_str(&format!("  {}: {line}\n", printable(folder)));
         }
+        for ((collection, kind), names) in &self.template_names {
+            let names: Vec<String> = names
+                .iter()
+                .map(|n| format!("`{}`", printable(n)))
+                .collect();
+            out.push_str(&format!(
+                "needed: {collection} name the {kind} {}, which the conversion does not define \
+                 in the folder of the rule or above it; the tenant must have them there\n",
+                names.join(", ")
+            ));
+        }
+        if !verbose {
+            let n = self.not_converted_count();
+            if n > 0 {
+                out.push_str(&format!(
+                    "{n} Panorama parts or fields were not converted, most of them because SCM \
+                     has no equivalent; run with --verbose to list them\n"
+                ));
+            }
+            return out;
+        }
+        for line in &self.placed {
+            out.push_str(&format!("placed: {line}\n"));
+        }
         for line in &self.not_converted {
             out.push_str(&format!("not converted: {line}\n"));
         }
@@ -733,18 +2239,6 @@ impl Report {
             out.push_str(&format!(
                 "left out: {collection}: field `{}` ({n}), whose value has an unexpected form\n",
                 printable(path)
-            ));
-        }
-        for ((collection, kind), names) in &self.template_names {
-            let names: Vec<String> = names
-                .iter()
-                .map(|n| format!("`{}`", printable(n)))
-                .collect();
-            out.push_str(&format!(
-                "needed: {collection} name the {kind} {}, which templates define and convert \
-                 does not convert; the tenant must have them in the folder of each rule or \
-                 above it\n",
-                names.join(", ")
             ));
         }
         if !self.attributes.is_empty() {
@@ -809,30 +2303,80 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         bail!("the config has neither `shared` nor device groups, so this is no Panorama config");
     }
     let mut report = Report::default();
-    let containers = containers(root, opts, &mut report)?;
+    let mut containers = containers(root, opts, &mut report)?;
     let held = held_collections();
     let mut files: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
-    let dirs = folders::dir_names(containers.iter().map(|c| c.folder.as_str()))?;
     let variables = variables(root, &containers, &mut report);
-    let variables = without_inherited(&containers, variables, &mut report);
+    let TemplateItems {
+        items: templates,
+        folders: added,
+    } = template_items(root, &containers, variables, &mut report);
+    // A folder for the own firewalls of a device group goes right after the
+    // group, so parents still come first.
+    for (group, name) in added.into_iter().rev() {
+        let parent = containers[group].folder.clone();
+        let from = format!(
+            "the template config Panorama pushed to the firewalls assigned directly to {}",
+            containers[group].from
+        );
+        let folder = Container {
+            element: None,
+            description: Some(format!(
+                "scmuggler convert: {from}, which the folders below cannot see"
+            )),
+            from,
+            folder: name,
+            parent: Some(parent),
+        };
+        containers.insert(group + 1, folder);
+    }
+    if let Some(parent) = &opts.shared_parent {
+        if containers.iter().any(|c| c.folder == *parent) {
+            bail!(
+                "--shared-parent `{}` is a folder this conversion defines below the shared \
+                 folder, so the folders would form a loop",
+                printable(parent)
+            );
+        }
+    }
+    let dirs = folders::dir_names(containers.iter().map(|c| c.folder.as_str()))?;
     // Each folder's own items, by collection.
     let mut own: Vec<BTreeMap<&'static str, Vec<Value>>> = Vec::new();
     for container in &containers {
-        let mut items: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
+        let mut walker = Walker::new(&container.folder, &container.from);
         if let Some(element) = container.element {
-            walk(element, &[], container, &mut items, &mut report);
+            walker.walk(element, &[], None, false, &mut report);
         }
-        if let Some(found) = variables.get(&container.folder) {
-            items.insert("variables", found.clone());
+        let mut items = walker.finish();
+        for (collection, list) in templates.get(&container.folder).into_iter().flatten() {
+            let mine = items.entry(collection).or_default();
+            let taken: HashSet<String> = mine.iter().map(item_key).collect();
+            for item in list {
+                if taken.contains(&item_key(item)) {
+                    report.not_converted.push(format!(
+                        "{collection} `{}` of folder `{}`: the device group and its template both \
+                         define it; the device group's is kept",
+                        printable(shown_key(&item_key(item))),
+                        printable(&container.folder)
+                    ));
+                    continue;
+                }
+                mine.push(item.clone());
+            }
         }
+        own.push(items);
+    }
+    rename_interfaces(&containers, &mut own);
+    link_profiles(&containers, &mut own, &mut report);
+    for (at, container) in containers.iter().enumerate() {
+        let defined = defined_names(&containers, &own, at);
         for c in &held {
-            let found = items.get(c.name).map(Vec::as_slice).unwrap_or_default();
+            let found = own[at].get(c.name).map(Vec::as_slice).unwrap_or_default();
             report
                 .counts
                 .insert((container.folder.clone(), c.name), found.len());
-            note_template_names(c.name, found, &mut report);
+            note_template_names(c.name, found, &defined, &mut report);
         }
-        own.push(items);
     }
     // As in a tenant's listing, a folder's file also holds the copies of
     // what the folders above it define, the folder nearest the root first
@@ -902,53 +2446,1206 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
     })
 }
 
-/// The variables of each folder without the ones a folder above it already
-/// defines with the same type and value: the folder lists those as copies.
-/// One that a folder above defines differently is kept and reported, because
-/// whether SCM accepts a variable that a folder above defines is unverified.
-/// `containers` is in tree order, so a folder's own list is final before
-/// its children are looked at.
-fn without_inherited(
-    containers: &[Container],
-    mut vars: BTreeMap<String, Vec<Value>>,
-    report: &mut Report,
-) -> BTreeMap<String, Vec<Value>> {
-    for at in 0..containers.len() {
-        let folder = &containers[at].folder;
-        let Some(mine) = vars.get(folder).cloned() else {
-            continue;
-        };
-        let line = lineage(containers, at);
-        let above: Vec<Value> = line[..line.len() - 1]
+/// The key items of one collection merge by: the name, or the threat id,
+/// or "" for a settings object.
+fn item_key(v: &Value) -> String {
+    ["name", "threat_id"]
+        .iter()
+        .find_map(|k| v[*k].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// How report lines name an item: its key, or `settings` for a settings
+/// object.
+fn shown_key(key: &str) -> &str {
+    match key {
+        "" => client::SINGLE_NAME,
+        k => k,
+    }
+}
+
+/// An item without its `folder`, for comparing the copies two folders hold.
+fn without_folder(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Value::Object(m) = &mut v {
+        m.remove("folder");
+    }
+    v
+}
+
+/// The content of an item without its `folder`, as text that compares and
+/// hashes cheaply.
+fn content_of(v: &Value) -> String {
+    json::to_string(&without_folder(v))
+}
+
+/// The `oneOf` choices of the mapped shapes, by the PAN-OS element that
+/// holds them (for a named entry, the list it sits in): each choice is a
+/// list of branches, and each branch the elements it consists of. Derived
+/// from the `oneOf` groups of the spec's request schemas, plus the static
+/// route next hops and the interface modes the spec leaves out.
+const CHOICES: &[(&str, &[&[&str]])] = &[
+    (
+        "action",
+        &[
+            &["allow"],
+            &["alert"],
+            &["drop"],
+            &["reset-client"],
+            &["reset-server"],
+            &["reset-both"],
+            &["block-ip"],
+        ],
+    ),
+    (
+        "action",
+        &[
+            &["default"],
+            &["allow"],
+            &["alert"],
+            &["drop"],
+            &["reset-client"],
+            &["reset-server"],
+            &["reset-both"],
+            &["block-ip"],
+        ],
+    ),
+    ("action", &[&["forward"], &["discard"], &["no-pbf"]]),
+    (
+        "action",
+        &[
+            &["allow"],
+            &["alert"],
+            &["block"],
+            &["duration", "track-by"],
+        ],
+    ),
+    ("action", &[&["warning-only"], &["restart"]]),
+    (
+        "action",
+        &[&["alert"], &["allow"], &["block"], &["sinkhole"]],
+    ),
+    ("action", &[&["deny"], &["allow"], &["protect"]]),
+    (
+        "address",
+        &[&["ip-netmask"], &["ip-range"], &["ip-wildcard"], &["fqdn"]],
+    ),
+    ("address", &[&["address-type"], &["container-type"]]),
+    ("address-group", &[&["static"], &["dynamic"]]),
+    ("address-group", &[&["group-type"], &["container-type"]]),
+    ("affected-host", &[&["client"], &["server"]]),
+    (
+        "aggregate-ethernet",
+        &[
+            &["layer2"],
+            &["layer3"],
+            &["virtual-wire"],
+            &["ha"],
+            &["tap"],
+            &["decrypt-mirror"],
+        ],
+    ),
+    (
+        "algorithm",
+        &[&["rsa-number-of-bits"], &["ecdsa-number-of-bits"]],
+    ),
+    ("allowas-in", &[&["origin"], &["occurrence"]]),
+    ("auth-profile", &[&["password"], &["md5"]]),
+    ("authentication", &[&["pre-shared-key"], &["certificate"]]),
+    (
+        "authentication-type",
+        &[&["none"], &["symmetric-key"], &["autokey"]],
+    ),
+    ("bgp", &[&["ospf"], &["rib"]]),
+    (
+        "certificate-attributes",
+        &[
+            &["rfc822name"],
+            &["dnsname"],
+            &["uniform-resource-identifier"],
+        ],
+    ),
+    ("class-bandwidth-type", &[&["mbps"], &["percentage"]]),
+    ("client-version", &[&["contains"], &["is"], &["is-not"]]),
+    ("connected-static", &[&["bgp"], &["ospf"], &["rib"]]),
+    (
+        "contains",
+        &[
+            &["Microsoft"],
+            &["Apple"],
+            &["Google"],
+            &["Linux"],
+            &["Other"],
+        ],
+    ),
+    (
+        "default",
+        &[
+            &["port"],
+            &["ident-by-ip-protocol"],
+            &["ident-by-icmp-type"],
+            &["ident-by-icmp6-type"],
+        ],
+    ),
+    (
+        "default-action",
+        &[
+            &["allow"],
+            &["alert"],
+            &["drop"],
+            &["reset-client"],
+            &["reset-server"],
+            &["reset-both"],
+            &["block-ip"],
+        ],
+    ),
+    ("dns-setting", &[&["servers"], &["dns-proxy-object"]]),
+    ("domain", &[&["contains"], &["is"], &["is-not"]]),
+    ("encryption-state", &[&["is"], &["is-not"]]),
+    (
+        "ethernet",
+        &[
+            &["aggregate-group"],
+            &["tap"],
+            &["layer2"],
+            &["layer3"],
+            &["virtual-wire"],
+            &["ha"],
+            &["decrypt-mirror"],
+            &["log-card"],
+        ],
+    ),
+    ("fallback", &[&["translated-address"], &["interface"]]),
+    ("fallback", &[&["ip"], &["floating-ip"]]),
+    ("from", &[&["zone"], &["interface"]]),
+    ("has-malware", &[&["no"], &["yes"]]),
+    ("host-id", &[&["contains"], &["is"], &["is-not"]]),
+    ("host-name", &[&["contains"], &["is"], &["is-not"]]),
+    ("imei", &[&["contains"], &["is"], &["is-not"]]),
+    ("interface", &[&["server"], &["relay"]]),
+    ("ipsec-crypto-profiles", &[&["esp"], &["ah"]]),
+    ("is", &[&["wifi"], &["mobile"], &["unknown"]]),
+    (
+        "is-not",
+        &[&["wifi"], &["mobile"], &["ethernet"], &["unknown"]],
+    ),
+    (
+        "last-backup-time",
+        &[&["not-available"], &["within"], &["not-within"]],
+    ),
+    ("last-checkin-time", &[&["within"], &["not-within"]]),
+    (
+        "last-scan-time",
+        &[&["not-available"], &["within"], &["not-within"]],
+    ),
+    ("layer3", &[&["ip"], &["dhcp-client"], &["pppoe"]]),
+    ("layer3", &[&["ip"], &["dhcp-client"]]),
+    ("lease", &[&["unlimited"], &["timeout"]]),
+    ("lifesize", &[&["kb"], &["mb"], &["gb"], &["tb"]]),
+    (
+        "lifetime",
+        &[&["seconds"], &["minutes"], &["hours"], &["days"]],
+    ),
+    (
+        "method",
+        &[
+            &["local-database"],
+            &["saml-idp"],
+            &["ldap"],
+            &["radius"],
+            &["tacplus"],
+            &["kerberos"],
+            &["cloud"],
+        ],
+    ),
+    (
+        "mfa-vendor-type",
+        &[
+            &["okta-adaptive-v1"],
+            &["ping-identity-v1"],
+            &["rsa-securid-access-v1"],
+            &["duo-security-v2"],
+        ],
+    ),
+    ("mgmt-type", &[&["static"], &["dhcp-client"]]),
+    (
+        "mode",
+        &[&["forward-error-correction"], &["packet-duplication"]],
+    ),
+    ("model", &[&["contains"], &["is"], &["is-not"]]),
+    (
+        "monitor-mode",
+        &[&["adaptive"], &["static-ip"], &["http-https"]],
+    ),
+    (
+        "network",
+        &[
+            &["tap"],
+            &["virtual-wire"],
+            &["layer2"],
+            &["layer3"],
+            &["tunnel"],
+            &["external"],
+        ],
+    ),
+    ("network", &[&["is"], &["is-not"]]),
+    ("next-hop", &[&["self"], &["self-force"]]),
+    (
+        "nexthop",
+        &[
+            &["ip-address"],
+            &["ipv6-address"],
+            &["fqdn"],
+            &["next-vr"],
+            &["next-lr"],
+            &["discard"],
+            &["receive"],
+            &["tunnel"],
+        ],
+    ),
+    ("not-within", &[&["days"], &["versions"]]),
+    ("not-within", &[&["days"], &["hours"]]),
+    (
+        "operator",
+        &[
+            &["pattern-match"],
+            &["greater-than"],
+            &["less-than"],
+            &["equal-to"],
+        ],
+    ),
+    ("ospf", &[&["bgp"], &["rib"]]),
+    ("peer-address", &[&["ip"], &["fqdn"], &["dynamic"]]),
+    ("phone-number", &[&["contains"], &["is"], &["is-not"]]),
+    ("prefix", &[&["network"], &["entry"]]),
+    (
+        "product-version",
+        &[
+            &["greater-equal"],
+            &["greater-than"],
+            &["is"],
+            &["is-not"],
+            &["less-equal"],
+            &["less-than"],
+            &["contains"],
+            &["within"],
+            &["not-within"],
+        ],
+    ),
+    ("protection", &[&["aggregate"], &["classified"]]),
+    ("protocol", &[&["tcp"], &["udp"]]),
+    ("protocol", &[&["number"], &["tcp"], &["udp"]]),
+    (
+        "protocol",
+        &[
+            &["CHAP"],
+            &["EAP-TTLS-with-PAP"],
+            &["PAP"],
+            &["PEAP-MSCHAPv2"],
+            &["PEAP-with-GTC"],
+        ],
+    ),
+    ("recurring", &[&["weekly"], &["daily"]]),
+    (
+        "recurring",
+        &[
+            &["five-minute"],
+            &["hourly"],
+            &["daily"],
+            &["weekly"],
+            &["monthly"],
+        ],
+    ),
+    (
+        "recurring",
+        &[
+            &["none"],
+            &["every-30-mins"],
+            &["hourly"],
+            &["daily"],
+            &["weekly"],
+        ],
+    ),
+    (
+        "recurring",
+        &[&["none"], &["hourly"], &["daily"], &["weekly"]],
+    ),
+    (
+        "recurring",
+        &[
+            &["none"],
+            &["real-time"],
+            &["every-min"],
+            &["every-15-mins"],
+            &["every-30-mins"],
+            &["every-hour"],
+        ],
+    ),
+    (
+        "redistribution",
+        &[&["bgp"], &["ospf"], &["connected-static"]],
+    ),
+    ("remove-private-AS", &[&["all"], &["replace-AS"]]),
+    ("scan-white-list", &[&["ipv4"], &["ipv6"]]),
+    ("scep-challenge", &[&["none"], &["fixed"], &["dynamic"]]),
+    ("schedule-type", &[&["recurring"], &["non-recurring"]]),
+    (
+        "send-community",
+        &[
+            &["all"],
+            &["both"],
+            &["extended"],
+            &["large"],
+            &["standard"],
+        ],
+    ),
+    ("serial-number", &[&["contains"], &["is"], &["is-not"]]),
+    ("service", &[&["source"], &["source-v6"]]),
+    (
+        "severity",
+        &[
+            &["greater-equal"],
+            &["greater-than"],
+            &["is"],
+            &["is-not"],
+            &["less-equal"],
+            &["less-than"],
+        ],
+    ),
+    ("signature", &[&["combination"], &["standard"]]),
+    (
+        "source-translation",
+        &[&["translated-address"], &["interface"]],
+    ),
+    ("source-translation", &[&["ip"], &["floating-ip"]]),
+    ("static-ip", &[&["ip-address"], &["fqdn"]]),
+    ("tag", &[&["contains"], &["is"], &["is-not"]]),
+    ("tagging", &[&["no-tag"], &["tag"]]),
+    ("tcp-syn", &[&["red"], &["syn-cookies"]]),
+    (
+        "type",
+        &[
+            &["predefined-ip"],
+            &["predefined-url"],
+            &["ip"],
+            &["domain"],
+            &["url"],
+            &["imsi"],
+            &["imei"],
+        ],
+    ),
+    (
+        "type",
+        &[&["ssl-forward-proxy"], &["ssl-inbound-inspection"]],
+    ),
+    ("type", &[&["regular"], &["large"], &["extended"]]),
+    ("type", &[&["ef"], &["af"], &["cs"], &["tos"], &["custom"]]),
+    ("units", &[&["ip"], &["dhcp-client"]]),
+    ("user-defined", &[&["ip"], &["ascii"], &["hex"]]),
+    ("virdef-version", &[&["within"], &["not-within"]]),
+    ("within", &[&["days"], &["versions"]]),
+    ("within", &[&["days"], &["hours"]]),
+];
+
+/// The (choice, branch) pairs an element named `name` belongs to below an
+/// element of context `ctx`.
+fn choices_of<'c>(ctx: &'c str, name: &'c str) -> impl Iterator<Item = (usize, usize)> + 'c {
+    CHOICES
+        .iter()
+        .enumerate()
+        .filter(move |(_, (c, _))| *c == ctx)
+        .flat_map(move |(i, (_, branches))| {
+            branches
+                .iter()
+                .position(|b| b.contains(&name))
+                .map(|b| (i, b))
+        })
+}
+
+/// The key a merge finds a child by: its element name and `name` attribute.
+fn child_key(e: &Element) -> (String, Option<String>) {
+    (e.name.clone(), e.attr("name").map(str::to_string))
+}
+
+/// True when a merge descends into `e` instead of keeping it whole: it holds
+/// children and is no member list.
+fn is_branch(e: &Element) -> bool {
+    !e.children.is_empty() && e.children.iter().all(|c| c.name != "member")
+}
+
+/// Merges the children of `other` into `base`, whose context (`CHOICES`)
+/// is `ctx`: a child `base` lacks is added, and one both have (same name and
+/// same `name` attribute) is merged when both hold named children, so `base`
+/// wins on every leaf and on every member list. A child of a choice whose
+/// other branch `base` holds is left out, so a choice is never mixed. This
+/// is how a template stack overrides its templates and an earlier template
+/// overrides a later one.
+fn merge_into(base: &mut Element, other: &Element, ctx: &str) {
+    let mut index: HashMap<(String, Option<String>), usize> = base
+        .children
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (child_key(c), i))
+        .collect();
+    let held: Vec<(usize, usize)> = match CHOICES.iter().any(|(c, _)| *c == ctx) {
+        true => base
+            .children
             .iter()
-            .flat_map(|&i| vars.get(&containers[i].folder).cloned().unwrap_or_default())
-            .collect();
-        let mut kept = Vec::new();
-        for v in mine {
-            let same_name = above.iter().rev().find(|a| a["name"] == v["name"]);
-            match same_name {
-                None => kept.push(v),
-                Some(a) if a["type"] == v["type"] && a["value"] == v["value"] => {}
-                Some(a) => {
-                    report.not_converted.push(format!(
-                        "variable `{}` of folder `{}`: the folder `{}` above it defines it with \
-                         another type or value; the value of `{}` is kept, and whether SCM \
-                         accepts a variable that a folder above defines is unverified",
-                        printable(v["name"].as_str().unwrap_or_default()),
-                        printable(folder),
-                        printable(a["folder"].as_str().unwrap_or_default()),
-                        printable(folder)
+            .flat_map(|c| choices_of(ctx, &c.name).collect::<Vec<_>>())
+            .collect(),
+        false => Vec::new(),
+    };
+    for oc in &other.children {
+        let lost = choices_of(ctx, &oc.name)
+            .any(|(choice, branch)| held.iter().any(|(c, b)| *c == choice && *b != branch));
+        if lost {
+            continue;
+        }
+        let key = child_key(oc);
+        match index.get(&key) {
+            Some(&i) => {
+                let inner = match oc.name.as_str() {
+                    "entry" => base.name.clone(),
+                    name => name.to_string(),
+                };
+                let bc = &mut base.children[i];
+                if is_branch(bc) && is_branch(oc) {
+                    merge_into(bc, oc, &inner);
+                }
+            }
+            None => {
+                index.insert(key, base.children.len());
+                base.children.push(oc.clone());
+            }
+        }
+    }
+}
+
+/// Records `scope` as the owner of every named entry in `e` (the first
+/// entry level of each branch), at its path below `path`.
+fn record_owners(e: &Element, path: &str, scope: &str, owners: &mut HashMap<String, String>) {
+    if e.name == "entry" {
+        owners.insert(path.to_string(), scope.to_string());
+        return;
+    }
+    for c in &e.children {
+        let part = match c.name.as_str() {
+            "entry" => c.attr("name").unwrap_or_default(),
+            name => name,
+        };
+        record_owners(c, &join(path, part), scope, owners);
+    }
+}
+
+/// Merges one scope of a template (a virtual system, or the template's
+/// shared area) into `base`. Containers merge, but a named entry is a whole
+/// object: one `base` already has is kept, and one of another content is a
+/// line in `conflicts` that names both scopes.
+fn merge_scopes(
+    base: &mut Element,
+    other: &Element,
+    path: &str,
+    scope: &str,
+    owners: &mut HashMap<String, String>,
+    conflicts: &mut Vec<String>,
+) {
+    let mut index: HashMap<(String, Option<String>), usize> = base
+        .children
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (child_key(c), i))
+        .collect();
+    for oc in &other.children {
+        let part = match oc.name.as_str() {
+            "entry" => oc.attr("name").unwrap_or_default(),
+            name => name,
+        };
+        let at = join(path, part);
+        match index.get(&child_key(oc)) {
+            None => {
+                index.insert(child_key(oc), base.children.len());
+                base.children.push(oc.clone());
+                record_owners(oc, &at, scope, owners);
+            }
+            Some(&i) if oc.name == "entry" => {
+                if base.children[i] != *oc {
+                    let owner = owners.get(&at).map_or("an earlier scope", String::as_str);
+                    conflicts.push(format!(
+                        "`{}` of {scope} differs from the one of {owner}, which is kept",
+                        printable(&at)
                     ));
-                    kept.push(v);
+                }
+            }
+            Some(&i) => {
+                if is_branch(&base.children[i]) && is_branch(oc) {
+                    merge_scopes(&mut base.children[i], oc, &at, scope, owners, conflicts);
                 }
             }
         }
-        match kept.is_empty() {
-            true => vars.remove(folder),
-            false => vars.insert(folder.clone(), kept),
-        };
     }
-    vars
+}
+
+/// One template's config as one element that `MAPPINGS` reads: the
+/// children of every virtual system, of `config/shared`, the other areas of
+/// `config/devices/entry` (`network`, `deviceconfig`), and every other
+/// child of `config`. Objects of one name in two scopes are not mixed: a
+/// virtual system's wins (PAN-OS resolves a name to it), the first virtual
+/// system wins over a later one, and each conflict is returned as a line.
+fn flatten_template(t: &Element) -> (Element, Vec<String>) {
+    let mut out = Element {
+        name: "config".to_string(),
+        ..Element::default()
+    };
+    let mut owners: HashMap<String, String> = HashMap::new();
+    let mut conflicts: Vec<String> = Vec::new();
+    let Some(config) = t.child("config") else {
+        return (out, conflicts);
+    };
+    let wrap = |e: &Element| Element {
+        children: vec![e.clone()],
+        ..Element::default()
+    };
+    let devices = config.children.iter().filter(|p| p.name == "devices");
+    let device_entries: Vec<&Element> = devices
+        .flat_map(|d| d.children.iter().filter(|e| e.name == "entry"))
+        .collect();
+    for device in &device_entries {
+        for vsys in device
+            .children
+            .iter()
+            .filter(|a| a.name == "vsys")
+            .flat_map(|a| a.children.iter().filter(|e| e.name == "entry"))
+        {
+            let scope = format!(
+                "virtual system `{}`",
+                printable(vsys.attr("name").unwrap_or_default())
+            );
+            merge_scopes(&mut out, vsys, "", &scope, &mut owners, &mut conflicts);
+        }
+    }
+    for part in &config.children {
+        match part.name.as_str() {
+            "devices" => {}
+            "shared" => merge_scopes(
+                &mut out,
+                part,
+                "",
+                "the template's shared area",
+                &mut owners,
+                &mut conflicts,
+            ),
+            _ => merge_scopes(
+                &mut out,
+                &wrap(part),
+                "",
+                "the template",
+                &mut owners,
+                &mut conflicts,
+            ),
+        }
+    }
+    for device in &device_entries {
+        for area in device.children.iter().filter(|a| a.name != "vsys") {
+            merge_scopes(
+                &mut out,
+                &wrap(area),
+                "",
+                "the template",
+                &mut owners,
+                &mut conflicts,
+            );
+        }
+    }
+    (out, conflicts)
+}
+
+/// The stacks and templates of a config, each template flattened once.
+struct Templates<'a> {
+    stacks: HashMap<&'a str, &'a Element>,
+    templates: HashMap<&'a str, &'a Element>,
+    flat: HashMap<String, Element>,
+    /// The names of the stacks and templates read.
+    used: BTreeSet<String>,
+}
+
+impl<'a> Templates<'a> {
+    fn of(root: &'a Element) -> Templates<'a> {
+        let index = |list: &str| -> HashMap<&'a str, &'a Element> {
+            let mut out = HashMap::new();
+            for e in root.entries(&["devices", "entry", list]) {
+                if let Some(name) = e.attr("name") {
+                    out.entry(name).or_insert(e);
+                }
+            }
+            out
+        };
+        Templates {
+            stacks: index("template-stack"),
+            templates: index("template"),
+            flat: HashMap::new(),
+            used: BTreeSet::new(),
+        }
+    }
+
+    /// The flattened config of a stack's own config (`stack` true) or of a
+    /// template, flattened on first use, with its scope conflicts reported.
+    fn flat(&mut self, name: &str, stack: bool, report: &mut Report) -> Option<&Element> {
+        let key = format!("{}{name}", if stack { "s:" } else { "t:" });
+        if !self.flat.contains_key(&key) {
+            let source = match stack {
+                true => self.stacks.get(name)?,
+                false => self.templates.get(name)?,
+            };
+            let (element, conflicts) = flatten_template(source);
+            let kind = if stack { "template stack" } else { "template" };
+            for line in conflicts {
+                report
+                    .not_converted
+                    .push(format!("{kind} `{}`: {line}", printable(name)));
+            }
+            self.used.insert(name.to_string());
+            self.flat.insert(key.clone(), element);
+        }
+        self.flat.get(&key)
+    }
+
+    /// The merged config a device group gets through one reference: a
+    /// template stack's own config, then its templates in stack order, or
+    /// one template, with a label for report lines.
+    fn root(&mut self, reference: &str, report: &mut Report) -> Option<(Element, String)> {
+        if let Some(stack) = self.stacks.get(reference).copied() {
+            let mut merged = self.flat(reference, true, report)?.clone();
+            for t in stack
+                .child("templates")
+                .map(Element::members)
+                .unwrap_or_default()
+            {
+                if let Some(template) = self.flat(t, false, report) {
+                    merge_into(&mut merged, template, "config");
+                }
+            }
+            return Some((merged, format!("template stack `{}`", printable(reference))));
+        }
+        let template = self.flat(reference, false, report)?.clone();
+        Some((template, format!("template `{}`", printable(reference))))
+    }
+}
+
+/// The items each device group folder gets from its templates, and its
+/// variables (`vars`).
+///
+/// A folder gets the config of the template stacks (and templates) its
+/// `reference-templates` names, each reference converted once, the first
+/// reference winning an object; another one with other content is a line.
+/// In Panorama a firewall gets only its own stack, while in SCM a folder
+/// lists everything the folders above it define, so the config is placed so
+/// that no folder sees template config of a folder above it while it holds
+/// template config of its own: an object of a folder stays there only when
+/// every folder below it that holds template config holds the same object
+/// with the same content. Every other object goes, as copies, to the
+/// topmost folders below it that neither hold template config nor have a
+/// folder below them that does, and one line counts them for the folder
+/// (whose own firewalls do not get them). Then an object a folder above
+/// already holds with the same content is dropped, because the folder lists
+/// it as a copy. A stack or template no device group references is
+/// reported.
+fn template_items(
+    root: &Element,
+    containers: &[Container],
+    mut vars: BTreeMap<String, Vec<Value>>,
+    report: &mut Report,
+) -> TemplateItems {
+    let mut templates = Templates::of(root);
+    let mut cache: HashMap<String, Option<BTreeMap<&'static str, Vec<Value>>>> = HashMap::new();
+    let n = containers.len();
+    let mut orig: Vec<BTreeMap<&'static str, Vec<Value>>> = vec![BTreeMap::new(); n];
+    for (at, c) in containers.iter().enumerate() {
+        let Some(element) = c.element.filter(|_| c.parent.is_some()) else {
+            continue;
+        };
+        let refs = element.child("reference-templates").map(Element::members);
+        let mut combined: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
+        let mut first: HashMap<(&'static str, String), (String, String)> = HashMap::new();
+        for reference in refs.unwrap_or_default() {
+            if !cache.contains_key(reference) {
+                let converted = templates.root(reference, report).map(|(merged, label)| {
+                    let mut walker = Walker::new("", &label);
+                    walker.walk(&merged, &[], None, false, report);
+                    walker.finish()
+                });
+                cache.insert(reference.to_string(), converted);
+            }
+            let Some(items) = cache[reference].as_ref() else {
+                report.not_converted.push(format!(
+                    "{} references `{}`, which is no template or template stack of this config",
+                    printable(&c.from),
+                    printable(reference)
+                ));
+                continue;
+            };
+            for (collection, list) in items {
+                let mine = combined.entry(collection).or_default();
+                for item in list {
+                    let key = item_key(item);
+                    let content = content_of(item);
+                    match first.get(&(*collection, key.clone())) {
+                        None => {
+                            first.insert((collection, key), (reference.to_string(), content));
+                            mine.push(item.clone());
+                        }
+                        Some((_, kept)) if *kept == content => {}
+                        Some((from, _)) => report.not_converted.push(format!(
+                            "{collection} `{}` of folder `{}`: the template stacks of {} give it \
+                             different content; the one from `{}` is kept",
+                            printable(shown_key(&key)),
+                            printable(&c.folder),
+                            printable(&c.from),
+                            printable(from)
+                        )),
+                    }
+                }
+            }
+        }
+        if let Some(found) = vars.remove(&c.folder) {
+            combined.insert("variables", found);
+        }
+        for list in combined.values_mut() {
+            for item in list.iter_mut() {
+                if let Value::Object(m) = item {
+                    m.insert("folder".into(), c.folder.as_str().into());
+                }
+            }
+        }
+        orig[at] = combined;
+    }
+    let lines: Vec<Vec<usize>> = (0..n).map(|i| lineage(containers, i)).collect();
+    let holds: Vec<bool> = orig
+        .iter()
+        .map(|m| m.values().any(|l| !l.is_empty()))
+        .collect();
+    let below = |d: usize, f: usize| d != f && lines[d].contains(&f);
+    let content: Vec<HashMap<(&'static str, String), String>> = orig
+        .iter()
+        .map(|m| {
+            m.iter()
+                .flat_map(|(c, list)| list.iter().map(move |v| ((*c, item_key(v)), content_of(v))))
+                .collect()
+        })
+        .collect();
+    let mut placed: Vec<BTreeMap<&'static str, Vec<Value>>> = vec![BTreeMap::new(); n];
+    let mut taken: BTreeSet<String> = containers.iter().map(|c| c.folder.clone()).collect();
+    let mut extra: Vec<(usize, String, ByCollection)> = Vec::new();
+    for f in (0..n).filter(|&f| holds[f]) {
+        let holders: Vec<usize> = (0..n).filter(|&d| holds[d] && below(d, f)).collect();
+        let free = |e: usize| {
+            !holds[e]
+                && below(e, f)
+                && !lines[e].iter().any(|&a| a != e && holds[a] && below(a, f))
+                && !(0..n).any(|d| holds[d] && below(d, e))
+        };
+        let candidates: Vec<usize> = (0..n).filter(|&e| free(e)).collect();
+        let targets: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&e| !lines[e].iter().any(|a| *a != e && candidates.contains(a)))
+            .collect();
+        let mut moved = 0;
+        let mut own_firewalls: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
+        for (collection, list) in &orig[f] {
+            for item in list {
+                let key = (*collection, item_key(item));
+                let stays = holders
+                    .iter()
+                    .all(|&d| content[d].get(&key) == content[f].get(&key));
+                if stays {
+                    placed[f].entry(collection).or_default().push(item.clone());
+                    continue;
+                }
+                moved += 1;
+                if targets.is_empty() {
+                    own_firewalls
+                        .entry(collection)
+                        .or_default()
+                        .push(item.clone());
+                }
+                for &e in &targets {
+                    let mut copy = item.clone();
+                    if let Value::Object(m) = &mut copy {
+                        m.insert("folder".into(), containers[e].folder.as_str().into());
+                    }
+                    placed[e].entry(collection).or_default().push(copy);
+                }
+            }
+        }
+        if moved == 0 {
+            continue;
+        }
+        let whereto = match targets.is_empty() {
+            true => {
+                let name = firewalls_folder(&containers[f].folder, &taken);
+                taken.insert(name.clone());
+                for list in own_firewalls.values_mut() {
+                    for item in list.iter_mut() {
+                        if let Value::Object(m) = item {
+                            m.insert("folder".into(), name.as_str().into());
+                        }
+                    }
+                }
+                let line = format!(
+                    "they go to the new folder `{}` below it, for the device group's own \
+                     firewalls, because no folder below it is free of template config",
+                    printable(&name)
+                );
+                extra.push((f, name, own_firewalls));
+                line
+            }
+            false => {
+                let names: Vec<String> = targets
+                    .iter()
+                    .map(|&e| format!("`{}`", printable(&containers[e].folder)))
+                    .collect();
+                format!(
+                    "the folders below it that get no template config of their own get them \
+                     instead ({}), and the device group's own firewalls get them from no folder",
+                    names.join(", ")
+                )
+            }
+        };
+        report.placed.push(format!(
+            "{moved} template object(s) of folder `{}` are not placed in it, because device \
+             groups below it get other template config and a firewall gets only its own \
+             stack; {whereto}",
+            printable(&containers[f].folder)
+        ));
+    }
+    let mut out: BTreeMap<String, BTreeMap<&'static str, Vec<Value>>> = BTreeMap::new();
+    for at in 0..n {
+        let above: HashSet<(&'static str, String)> = lines[at][..lines[at].len() - 1]
+            .iter()
+            .flat_map(|&i| {
+                placed[i]
+                    .iter()
+                    .flat_map(|(c, list)| list.iter().map(move |v| (*c, content_of(v))))
+            })
+            .collect();
+        let mut mine = std::mem::take(&mut placed[at]);
+        for (collection, list) in mine.iter_mut() {
+            list.retain(|v| !above.contains(&(*collection, content_of(v))));
+        }
+        mine.retain(|_, list| !list.is_empty());
+        if !mine.is_empty() {
+            out.insert(containers[at].folder.clone(), mine);
+        }
+        placed[at] = out.get(&containers[at].folder).cloned().unwrap_or_default();
+    }
+    let mut folders: Vec<(usize, String)> = Vec::new();
+    for (f, name, mut mine) in extra {
+        let above: HashSet<(&'static str, String)> = lines[f]
+            .iter()
+            .flat_map(|&i| {
+                placed[i]
+                    .iter()
+                    .flat_map(|(c, list)| list.iter().map(move |v| (*c, content_of(v))))
+            })
+            .collect();
+        for (collection, list) in mine.iter_mut() {
+            list.retain(|v| !above.contains(&(*collection, content_of(v))));
+        }
+        mine.retain(|_, list| !list.is_empty());
+        out.insert(name.clone(), mine);
+        folders.push((f, name));
+    }
+    for (kind, list) in [
+        ("template stack", "template-stack"),
+        ("template", "template"),
+    ] {
+        for t in root.entries(&["devices", "entry", list]) {
+            let name = t.attr("name").unwrap_or_default();
+            let held = t.child("config").map_or(0, entries_below);
+            if held > 0 && !templates.used.contains(name) {
+                report.not_converted.push(format!(
+                    "{kind} `{}`: {held} entries, because no device group references it, so its \
+                     config has no folder",
+                    printable(name)
+                ));
+            }
+        }
+    }
+    TemplateItems {
+        items: out,
+        folders,
+    }
+}
+
+/// Items by collection.
+type ByCollection = BTreeMap<&'static str, Vec<Value>>;
+
+/// What `template_items` gives: the template items of each folder, and the
+/// folders it adds for the own firewalls of a device group (the index of
+/// the group's container and the new folder's name).
+struct TemplateItems {
+    items: BTreeMap<String, BTreeMap<&'static str, Vec<Value>>>,
+    folders: Vec<(usize, String)>,
+}
+
+/// The name of the folder for the own firewalls of the device group whose
+/// folder is `group`: `<group>-firewalls`, the group's name shortened so the
+/// whole fits the 64 characters of a folder name, and `-firewalls-2`,
+/// `-firewalls-3`, and so on when the name (in any letter case) is taken.
+fn firewalls_folder(group: &str, taken: &BTreeSet<String>) -> String {
+    let taken: BTreeSet<String> = taken.iter().map(|t| t.to_lowercase()).collect();
+    for n in 1.. {
+        let suffix = match n {
+            1 => "-firewalls".to_string(),
+            n => format!("-firewalls-{n}"),
+        };
+        let keep = MAX_FOLDER_NAME.saturating_sub(suffix.chars().count());
+        let base: String = group.chars().take(keep).collect();
+        let name = format!("{}{suffix}", base.trim_end());
+        if is_folder_name(&name) && !taken.contains(&name.to_lowercase()) {
+            return name;
+        }
+    }
+    unreachable!("some number gives a free name")
+}
+
+/// The collections whose items are interfaces that an SCM folder names
+/// through a variable: the name is `$` and the PAN-OS name, which the item
+/// keeps as its `default_value` (the spec's patterns for `default_value`
+/// and, for loopbacks, for `name`; "Item 22 API facts" saw a tunnel
+/// interface stored this way).
+const VARIABLE_INTERFACES: &[&str] = &[
+    "loopback-interfaces",
+    "tunnel-interfaces",
+    "vlan-interfaces",
+];
+
+/// The fields of the template collections whose values name an interface,
+/// written like a registry `refs` path (object keys joined with `.`, an
+/// array adds no part). A collection whose top-level `name` is an interface
+/// lists `name`. The rule collections name interfaces through their
+/// registry `refs`.
+const INTERFACE_FIELDS: &[(&str, &str)] = &[
+    ("zones", "network.layer3"),
+    ("zones", "network.layer2"),
+    ("zones", "network.virtual_wire"),
+    ("zones", "network.tap"),
+    ("zones", "network.external"),
+    ("dhcp-interfaces", "name"),
+    ("dns-proxies", "interface"),
+    ("ipsec-tunnels", "tunnel_interface"),
+    ("gre-tunnels", "tunnel_interface"),
+    ("gre-tunnels", "local_address.interface"),
+    ("ike-gateways", "local_address.interface"),
+    (
+        "lldp-profiles",
+        "option_tlvs.management_address.iplist.interface",
+    ),
+    ("virtual-routers", "interface"),
+    ("virtual-routers", "routing_table.ip.static_route.interface"),
+    (
+        "virtual-routers",
+        "routing_table.ipv6.static_route.interface",
+    ),
+    ("virtual-routers", "protocol.ospf.area.interface.name"),
+    ("virtual-routers", "protocol.ospfv3.area.interface.name"),
+    ("virtual-routers", "protocol.rip.interface.name"),
+    (
+        "virtual-routers",
+        "protocol.bgp.peer_group.peer.local_address.interface",
+    ),
+    (
+        "virtual-routers",
+        "ecmp.algorithm.weighted_round_robin.interface.name",
+    ),
+    ("virtual-routers", "multicast.interface_group.interface"),
+    ("logical-routers", "vrf.interface"),
+    (
+        "logical-routers",
+        "vrf.routing_table.ip.static_route.interface",
+    ),
+    (
+        "logical-routers",
+        "vrf.routing_table.ipv6.static_route.interface",
+    ),
+    ("logical-routers", "vrf.ospf.area.interface.name"),
+    ("logical-routers", "vrf.ospfv3.area.interface.name"),
+    ("logical-routers", "vrf.rip.interface.name"),
+    (
+        "logical-routers",
+        "vrf.bgp.peer_group.peer.local_address.interface",
+    ),
+    (
+        "logical-routers",
+        "vrf.ecmp.algorithm.weighted_round_robin.interface.name",
+    ),
+    ("logical-routers", "vrf.multicast.static_route.interface"),
+    ("service-route", "route.service.source.interface"),
+    ("service-route", "route.service.source_v6.interface"),
+    ("service-route", "route.destination.source.interface"),
+];
+
+/// Rewrites the strings at `parts` below `v` that `renamed` names.
+fn rename_at(v: &mut Value, parts: &[&str], renamed: &HashMap<String, String>) {
+    match v {
+        Value::Array(list) => list.iter_mut().for_each(|v| rename_at(v, parts, renamed)),
+        Value::String(s) if parts.is_empty() => {
+            if let Some(new) = renamed.get(s.as_str()) {
+                *s = new.clone();
+            }
+        }
+        Value::Object(m) => {
+            if let Some((first, rest)) = parts.split_first() {
+                if let Some(child) = m.get_mut(*first) {
+                    rename_at(child, rest, renamed);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Gives the interfaces of `VARIABLE_INTERFACES` their `$` names and makes
+/// the values that name one of them use the new name: the fields of
+/// `INTERFACE_FIELDS` and the registry references to an interface
+/// collection, in the folder that defines the interface and the folders
+/// below it.
+fn rename_interfaces(containers: &[Container], own: &mut [BTreeMap<&'static str, Vec<Value>>]) {
+    let mut defined: Vec<Vec<String>> = vec![Vec::new(); own.len()];
+    for (at, items) in own.iter_mut().enumerate() {
+        for collection in VARIABLE_INTERFACES {
+            for item in items.get_mut(collection).into_iter().flatten() {
+                let Value::Object(m) = item else { continue };
+                let Some(name) = m.get("name").and_then(Value::as_str).map(str::to_string) else {
+                    continue;
+                };
+                if name.starts_with('$') {
+                    continue;
+                }
+                m.entry("default_value".to_string())
+                    .or_insert_with(|| name.as_str().into());
+                m.insert("name".into(), format!("${name}").as_str().into());
+                defined[at].push(name);
+            }
+        }
+    }
+    for (at, items) in own.iter_mut().enumerate() {
+        let renamed: HashMap<String, String> = lineage(containers, at)
+            .into_iter()
+            .flat_map(|i| defined[i].iter())
+            .map(|n| (n.clone(), format!("${n}")))
+            .collect();
+        if renamed.is_empty() {
+            continue;
+        }
+        for (collection, list) in items.iter_mut() {
+            let mut paths: Vec<&str> = INTERFACE_FIELDS
+                .iter()
+                .filter(|(c, _)| c == collection)
+                .map(|(_, p)| *p)
+                .collect();
+            if let Some((_, c)) = client::collection_named(collection) {
+                paths.extend(
+                    c.refs
+                        .iter()
+                        .filter(|r| r.to.iter().any(|t| t.ends_with("interfaces")))
+                        .map(|r| r.field),
+                );
+            }
+            for path in paths {
+                let parts: Vec<&str> = path.split('.').collect();
+                list.iter_mut().for_each(|v| rename_at(v, &parts, &renamed));
+            }
+        }
+    }
+}
+
+/// Links profiles the way an SCM profile group names them. A group's
+/// antivirus member takes the place of its WildFire member when it has
+/// none (the antivirus profile is converted into a WildFire and antivirus
+/// profile of its name); with both, the WildFire member is kept and the
+/// antivirus member left out. A group without a DNS security member gets
+/// the DNS security profile converted from its anti-spyware profile, when
+/// the folder or one above it holds one of that name; a group whose
+/// anti-spyware profile gives none (a predefined profile, or one without
+/// DNS policies) gets a line.
+fn link_profiles(
+    containers: &[Container],
+    own: &mut [BTreeMap<&'static str, Vec<Value>>],
+    report: &mut Report,
+) {
+    for at in 0..containers.len() {
+        let line = lineage(containers, at);
+        let dns: BTreeSet<String> = line
+            .iter()
+            .flat_map(|&i| own[i].get("dns-security-profiles").into_iter().flatten())
+            .map(item_key)
+            .collect();
+        for group in own[at].get_mut("profile-groups").into_iter().flatten() {
+            let Value::Object(m) = group else { continue };
+            if let Some(virus) = m.remove("virus") {
+                if m.contains_key("virus_and_wildfire_analysis") {
+                    *report
+                        .left_out
+                        .entry(("profile-groups", "virus".to_string()))
+                        .or_default() += 1;
+                } else {
+                    m.insert("virus_and_wildfire_analysis".into(), virus);
+                }
+            }
+            if m.contains_key("dns_security") {
+                continue;
+            }
+            let spyware = m
+                .get("spyware")
+                .and_then(|s| s[0].as_str())
+                .map(str::to_string);
+            let Some(name) = spyware else { continue };
+            if dns.contains(&name) {
+                m.insert(
+                    "dns_security".into(),
+                    Value::Array(vec![name.as_str().into()]),
+                );
+                continue;
+            }
+            report.not_converted.push(format!(
+                "profile-groups `{}` of folder `{}`: its anti-spyware profile `{}` gives no \
+                 converted DNS security profile (it is predefined or has no DNS policies), so \
+                 the group names none",
+                printable(m.get("name").and_then(Value::as_str).unwrap_or_default()),
+                printable(&containers[at].folder),
+                printable(&name)
+            ));
+        }
+    }
+}
+
+/// The zones and the interfaces (names and `default_value`s) the folder at
+/// `at` and the folders above it define.
+fn defined_names(
+    containers: &[Container],
+    own: &[BTreeMap<&'static str, Vec<Value>>],
+    at: usize,
+) -> BTreeMap<&'static str, BTreeSet<String>> {
+    let mut out: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    for i in lineage(containers, at) {
+        for (collection, items) in &own[i] {
+            let kind = match *collection {
+                "zones" => "zones",
+                c if c.ends_with("interfaces") => "interfaces",
+                _ => continue,
+            };
+            for item in items {
+                for key in ["name", "default_value"] {
+                    if let Some(n) = item[key].as_str() {
+                        out.entry(kind).or_default().insert(n.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The indexes of the container at `at` and of the converted folders above
@@ -1141,47 +3838,226 @@ fn containers<'a>(
     Ok(out)
 }
 
-/// Walks a container's elements: an element that starts the path of a
-/// mapping is followed, a mapped element is converted, and every other
-/// element is reported.
-fn walk(
-    element: &Element,
-    path: &[&str],
-    container: &Container,
-    items: &mut BTreeMap<&'static str, Vec<Value>>,
-    report: &mut Report,
-) {
-    for child in &element.children {
-        let mut at: Vec<&str> = path.to_vec();
-        at.push(child.name.as_str());
-        count_attributes(child, report);
-        if let Some(m) = MAPPINGS.iter().find(|m| m.path == at.as_slice()) {
-            let converted = convert_entries(child, m, &container.folder, report);
-            items.entry(m.collection).or_default().extend(converted);
-            continue;
+/// Converts the elements below one container (or one template root) into
+/// items by collection. `folder` is what each item's `folder` says, and
+/// `from` names the container in report lines.
+struct Walker<'a> {
+    folder: &'a str,
+    from: &'a str,
+    /// Items by collection, each with the index in `MAPPINGS` of the
+    /// mapping that gave it.
+    items: BTreeMap<&'static str, Vec<(usize, Value)>>,
+    singles: BTreeMap<&'static str, json::Map>,
+}
+
+impl<'a> Walker<'a> {
+    fn new(folder: &'a str, from: &'a str) -> Walker<'a> {
+        Walker {
+            folder,
+            from,
+            items: BTreeMap::new(),
+            singles: BTreeMap::new(),
+        }
+    }
+
+    /// The items, with the settings objects of `Kind::Single` mappings.
+    /// Items of one collection and key are merged (`merge_items`).
+    fn finish(mut self) -> BTreeMap<&'static str, Vec<Value>> {
+        for (collection, mut object) in std::mem::take(&mut self.singles) {
+            object.insert("folder".into(), self.folder.into());
+            let list = self.items.entry(collection).or_default();
+            list.push((usize::MAX, Value::Object(object)));
+        }
+        let items = std::mem::take(&mut self.items);
+        items
+            .into_iter()
+            .map(|(collection, list)| (collection, merge_items(list)))
+            .collect()
+    }
+
+    /// Walks the children of `element`, which sits at `path`. `parent` is
+    /// the name of the entry the last `*` of the path matched. In a `quiet`
+    /// walk (below an entry another mapping converted) an element that no
+    /// mapping names is skipped instead of reported.
+    fn walk(
+        &mut self,
+        element: &Element,
+        path: &[&str],
+        parent: Option<&str>,
+        quiet: bool,
+        report: &mut Report,
+    ) {
+        for child in &element.children {
+            let mut at: Vec<&str> = path.to_vec();
+            at.push(child.name.as_str());
+            self.visit(child, &at, parent, quiet, report);
+        }
+    }
+
+    fn visit(
+        &mut self,
+        child: &Element,
+        at: &[&str],
+        parent: Option<&str>,
+        quiet: bool,
+        report: &mut Report,
+    ) {
+        if !quiet {
+            count_attributes(child, report);
+        }
+        let group: Vec<(usize, &Mapping)> = MAPPINGS
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.path == at)
+            .collect();
+        if let Some((_, first)) = group.first() {
+            match first.kind {
+                Kind::Entries => {
+                    for (i, m) in &group {
+                        let converted = convert_entries(child, m, self.folder, parent, report);
+                        let list = self.items.entry(m.collection).or_default();
+                        list.extend(converted.into_iter().map(|v| (*i, v)));
+                    }
+                    let mut below: Vec<&str> = at.to_vec();
+                    below.push("*");
+                    if MAPPINGS.iter().any(|m| m.path.starts_with(&below)) {
+                        for entry in child.children.iter().filter(|e| e.name == "entry") {
+                            let name = entry.attr("name");
+                            self.walk(entry, &below, name, true, report);
+                        }
+                    }
+                }
+                Kind::Single(_) => {
+                    let group: Vec<&Mapping> = group.iter().map(|(_, m)| *m).collect();
+                    self.single(child, at, &group, parent, report)
+                }
+            }
+            return;
         }
         if at.len() == 1 && FOLDER_ELEMENTS.contains(&at[0]) {
-            continue;
+            return;
         }
-        if MAPPINGS.iter().any(|m| m.path.starts_with(&at)) {
-            walk(child, &at, container, items, report);
-            continue;
+        if MAPPINGS.iter().any(|m| m.path.starts_with(at)) {
+            self.walk(child, at, parent, quiet, report);
+            return;
+        }
+        if quiet {
+            return;
         }
         // An empty element holds nothing that could be lost.
         let held = match (child.children.len(), child.text.trim().is_empty()) {
-            (0, true) => continue,
+            (0, true) => return,
             (0, false) => "a value".to_string(),
             (n, _) => format!("{n} item(s)"),
         };
-        let why = match NOT_CONVERTED.iter().find(|(p, _)| *p == at.as_slice()) {
+        let why = match NOT_CONVERTED.iter().find(|(p, _)| *p == at) {
             Some((_, why)) => format!("because {why}"),
             None => "scmuggler has no conversion for this element".to_string(),
         };
         report.not_converted.push(format!(
             "{} {}: {held}, {why}",
-            printable(&container.from),
+            printable(self.from),
             printable(&at.join("/"))
         ));
+    }
+
+    /// The children of `e` become fields of the settings objects of the
+    /// mappings in `group`; a child that another mapping's path goes through
+    /// is visited instead, and one no shape names is left out.
+    fn single(
+        &mut self,
+        e: &Element,
+        at: &[&str],
+        group: &[&Mapping],
+        parent: Option<&str>,
+        report: &mut Report,
+    ) {
+        let parsed: Vec<(&Mapping, Vec<Field>)> =
+            group.iter().map(|m| (*m, parse_fields(m.shape))).collect();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for child in &e.children {
+            let mut sub: Vec<&str> = at.to_vec();
+            sub.push(child.name.as_str());
+            if MAPPINGS.iter().any(|m| m.path.starts_with(&sub)) {
+                self.visit(child, &sub, parent, true, report);
+                continue;
+            }
+            count_attributes(child, report);
+            let path = sub.join("/");
+            let found = parsed.iter().find_map(|(m, fields)| {
+                let field = fields.iter().find(|f| f.xml == child.name)?;
+                Some((*m, field))
+            });
+            let mut ctx = Ctx {
+                collection: group[0].collection,
+                report,
+            };
+            let Some((m, field)) = found else {
+                ctx.left_out(path);
+                continue;
+            };
+            ctx.collection = m.collection;
+            if !seen.insert(&child.name) {
+                ctx.bad(path);
+                continue;
+            }
+            let Some(v) = ctx.value(child, &field.ty, &path) else {
+                continue;
+            };
+            let Kind::Single(into) = m.kind else {
+                continue;
+            };
+            let mut object = self.singles.entry(m.collection).or_default();
+            for part in into.split('.').filter(|p| !p.is_empty()) {
+                let slot = object
+                    .entry(part.to_string())
+                    .or_insert_with(|| Value::Object(json::Map::new()));
+                let Value::Object(inner) = slot else {
+                    unreachable!("a settings path holds only objects")
+                };
+                object = inner;
+            }
+            object.entry(field.key.clone()).or_insert(v);
+        }
+    }
+}
+
+/// Merges the items of one collection that share a key (`item_key`: the
+/// name, the threat id, or none for a settings object) into one, in the
+/// order of their mappings in `MAPPINGS` and then of the document, the
+/// earlier value winning a field both set. A WildFire analysis profile's
+/// mapping comes before the antivirus profile's, so the WildFire profile
+/// wins a field both profiles set.
+fn merge_items(mut list: Vec<(usize, Value)>) -> Vec<Value> {
+    list.sort_by_key(|(i, _)| *i);
+    let mut out: Vec<Value> = Vec::with_capacity(list.len());
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (_, item) in list {
+        match index.entry(item_key(&item)) {
+            std::collections::hash_map::Entry::Occupied(at) => {
+                deep_merge(&mut out[*at.get()], &item)
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(out.len());
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+/// Adds what `other` has and `base` lacks, at every depth of nested objects.
+fn deep_merge(base: &mut Value, other: &Value) {
+    let (Value::Object(base), Value::Object(other)) = (base, other) else {
+        return;
+    };
+    for (k, v) in other {
+        match base.get_mut(k) {
+            Some(b) => deep_merge(b, v),
+            None => {
+                base.insert(k.clone(), v.clone());
+            }
+        }
     }
 }
 
@@ -1193,45 +4069,80 @@ fn count_attributes(e: &Element, report: &mut Report) {
     }
 }
 
-/// The items of one mapped element: one per `entry` with a name.
-fn convert_entries(list: &Element, m: &Mapping, folder: &str, report: &mut Report) -> Vec<Value> {
+/// The items of one mapped element: one per `entry` with a name (with
+/// `within`, one per entry that has that child).
+fn convert_entries(
+    list: &Element,
+    m: &Mapping,
+    folder: &str,
+    parent: Option<&str>,
+    report: &mut Report,
+) -> Vec<Value> {
     let fields = parse_fields(m.shape);
     let mut out: Vec<Value> = Vec::new();
     let mut names: BTreeSet<String> = BTreeSet::new();
+    let primary = m.within.is_none();
     for entry in &list.children {
-        count_attributes(entry, report);
+        if primary {
+            count_attributes(entry, report);
+        }
         let name = entry.attr("name").filter(|n| !n.is_empty());
         let Some(name) = name.filter(|_| entry.name == "entry") else {
-            *report
-                .left_out
-                .entry((m.collection, format!("{} (not a named entry)", entry.name)))
-                .or_default() += 1;
+            if primary {
+                *report
+                    .left_out
+                    .entry((m.collection, format!("{} (not a named entry)", entry.name)))
+                    .or_default() += 1;
+            }
             continue;
         };
-        if let Some(why) = refusal(m.collection, entry) {
-            report.not_converted.push(format!(
-                "{} `{}` in folder `{}`: {why}",
-                m.collection,
-                printable(name),
-                printable(folder)
-            ));
-            continue;
+        // With `within`, the item is read from an element that holds only
+        // that child, so the entry's other children are not left out twice.
+        let only;
+        let source = match m.within {
+            Some(child) => match entry.child(child) {
+                Some(c) => {
+                    only = Element {
+                        children: vec![c.clone()],
+                        ..Element::default()
+                    };
+                    &only
+                }
+                None => continue,
+            },
+            None => entry,
+        };
+        if primary {
+            if let Some(why) = refusal(m.collection, entry) {
+                report.not_converted.push(format!(
+                    "{} `{}` in folder `{}`: {why}",
+                    m.collection,
+                    printable(name),
+                    printable(folder)
+                ));
+                continue;
+            }
         }
         if !names.insert(name.to_string()) {
-            report.not_converted.push(format!(
-                "{} `{}` in folder `{}`: a second entry of this name",
-                m.collection,
-                printable(name),
-                printable(folder)
-            ));
+            if primary {
+                report.not_converted.push(format!(
+                    "{} `{}` in folder `{}`: a second entry of this name",
+                    m.collection,
+                    printable(name),
+                    printable(folder)
+                ));
+            }
             continue;
         }
         let mut ctx = Ctx {
             collection: m.collection,
             report,
         };
-        let mut object = ctx.object(entry, &fields, "");
-        object.insert("name".into(), name.into());
+        let mut object = ctx.object(source, &fields, "");
+        object.insert(m.name_key.into(), name.into());
+        if let (Some(key), Some(p)) = (m.parent, parent) {
+            object.insert(key.into(), p.into());
+        }
         object.insert("folder".into(), folder.into());
         out.push(Value::Object(object));
     }
@@ -1338,6 +4249,11 @@ impl Ctx<'_> {
         let v = match ty {
             Ty::Checked => return None,
             Ty::Str if plain => Some(Value::from(text)),
+            Ty::Enum(_) if plain && text.trim().is_empty() => return None,
+            Ty::Enum(values) if plain => values
+                .iter()
+                .find(|v| *v == text.trim())
+                .map(|v| Value::from(v.as_str())),
             Ty::Secret if plain => Some(Value::from(snapshot::SECRET_PLACEHOLDER)),
             Ty::Bool if plain => match text.trim() {
                 "yes" => Some(Value::Bool(true)),
@@ -1345,6 +4261,15 @@ impl Ctx<'_> {
                 _ => None,
             },
             Ty::Int if plain => integer(text),
+            Ty::Number if plain => match json::parse(text.trim()) {
+                Ok(v @ Value::Number(_)) => Some(v),
+                _ => None,
+            },
+            Ty::BoolText if plain => match text.trim() {
+                "yes" => Some(Value::from("true")),
+                "no" => Some(Value::from("false")),
+                _ => None,
+            },
             Ty::Color if plain => COLORS
                 .iter()
                 .find(|(code, _)| *code == text.trim())
@@ -1378,14 +4303,20 @@ impl Ctx<'_> {
                 Some(Value::Array(list))
             }
             Ty::Object(fields) => Some(Value::Object(self.object(e, fields, path))),
-            Ty::Entries(fields) => {
+            Ty::Entries(fields, numbered) => {
                 let mut list = Vec::new();
                 for entry in &e.children {
                     count_attributes(entry, self.report);
-                    match entry.attr("name").filter(|_| entry.name == "entry") {
+                    let name = entry.attr("name").filter(|_| entry.name == "entry");
+                    let name = match (name, numbered) {
+                        (Some(n), true) => integer(n),
+                        (Some(n), false) => Some(Value::from(n)),
+                        (None, _) => None,
+                    };
+                    match name {
                         Some(name) => {
                             let mut o = self.object(entry, fields, path);
-                            o.insert("name".into(), name.into());
+                            o.insert("name".into(), name);
                             list.push(Value::Object(o));
                         }
                         None => self.bad(join(path, &entry.name)),
@@ -1605,47 +4536,10 @@ const ROOT_PARTS: &[(&str, Option<&str>)] = &[
     ("panorama", Some("Panorama's own settings")),
 ];
 
-/// One line for each part of the config outside `shared` and the device
-/// groups that holds something: every child of each template's and template
-/// stack's `config` (phase 2; the areas of `config/devices/entry` in one
-/// line with their entry counts), every other child of `devices/entry`, and
-/// every other child of the root. Names go through `printable`.
+/// One line for each part of the config outside `shared`, the device
+/// groups, and the templates that holds something: every other child of
+/// `devices/entry` and of the root. Names go through `printable`.
 fn not_converted_outside(root: &Element, report: &mut Report) {
-    for (kind, list) in [
-        ("template", "template"),
-        ("template stack", "template-stack"),
-    ] {
-        for t in root.entries(&["devices", "entry", list]) {
-            let name = printable(t.attr("name").unwrap_or_default());
-            let Some(config) = t.child("config") else {
-                continue;
-            };
-            for part in config.children.iter().filter(|p| !p.children.is_empty()) {
-                if part.name == "devices" {
-                    let areas: Vec<String> = part
-                        .children
-                        .iter()
-                        .filter(|e| e.name == "entry")
-                        .flat_map(|e| &e.children)
-                        .filter(|area| !area.children.is_empty())
-                        .map(|area| format!("{} ({})", printable(&area.name), held(area)))
-                        .collect();
-                    if !areas.is_empty() {
-                        report.not_converted.push(format!(
-                            "{kind} `{name}`: {} (template conversion is not done yet)",
-                            areas.join(", ")
-                        ));
-                    }
-                    continue;
-                }
-                report.not_converted.push(format!(
-                    "{kind} `{name}`: config/{} ({}) (template conversion is not done yet)",
-                    printable(&part.name),
-                    held(part)
-                ));
-            }
-        }
-    }
     let device = root.at(&["devices", "entry"]);
     let parts = [
         (device, "devices/entry/", DEVICE_PARTS),
@@ -1671,7 +4565,7 @@ fn not_converted_outside(root: &Element, report: &mut Report) {
 }
 
 /// The `convert` command.
-pub fn run(from: &str, out: &str, opts: &Options) -> Result<()> {
+pub fn run(from: &str, out: &str, opts: &Options, verbose: bool) -> Result<()> {
     let bytes = read_capped(Path::new(from), MAX_FILE_BYTES)?;
     let root = xml::parse_bytes(&bytes).with_context(|| format!("parse {}", printable(from)))?;
     let converted = convert(&root, opts)?;
@@ -1683,7 +4577,7 @@ pub fn run(from: &str, out: &str, opts: &Options) -> Result<()> {
         printable(version.unwrap_or("unknown")),
         printable(out)
     );
-    eprint!("{}", converted.report.render());
+    eprint!("{}", converted.report.render(verbose));
     Ok(())
 }
 
@@ -1774,6 +4668,10 @@ mod tests {
         found.unwrap_or_else(|| panic!("no item {name}"))
     }
 
+    /// The collections a conversion fills that `import` never writes; it
+    /// gives each difference a `?` note.
+    const NEVER_WRITTEN: &[&str] = &["certificates", "ssl-decryption-settings", "autoscale"];
+
     #[test]
     fn every_mapping_has_a_shape_that_parses_and_a_folder_collection() {
         for m in MAPPINGS {
@@ -1781,14 +4679,493 @@ mod tests {
             let (_, c) = client::collection_named(m.collection)
                 .unwrap_or_else(|| panic!("{} is no registry collection", m.collection));
             assert!(c.bound_to.is_empty(), "{} is bound to folders", c.name);
-            assert!(
+            assert_eq!(
                 c.writes == client::Writes::Allowed,
-                "{} is never written",
+                !NEVER_WRITTEN.contains(&c.name),
+                "{}",
                 c.name
             );
+            let single = c.identity == client::Identity::Single;
+            assert_eq!(matches!(m.kind, Kind::Single(_)), single, "{}", c.name);
+            if m.path.contains(&"*") {
+                assert!(m.parent.is_some(), "{} has a `*` and no parent key", c.name);
+            }
         }
-        let paths: BTreeSet<_> = MAPPINGS.iter().map(|m| m.path).collect();
-        assert_eq!(paths.len(), MAPPINGS.len(), "two mappings share a path");
+        let keys: BTreeSet<_> = MAPPINGS
+            .iter()
+            .map(|m| (m.path, m.collection, m.within))
+            .collect();
+        assert_eq!(
+            keys.len(),
+            MAPPINGS.len(),
+            "two mappings share a path and a collection"
+        );
+        // The entry mappings of one path differ in `within`, and the
+        // settings mappings of one path never name one element twice.
+        for (i, a) in MAPPINGS.iter().enumerate() {
+            for b in MAPPINGS.iter().skip(i + 1).filter(|b| b.path == a.path) {
+                assert_eq!(
+                    a.kind == Kind::Entries,
+                    b.kind == Kind::Entries,
+                    "{:?}",
+                    a.path
+                );
+                if a.kind == Kind::Entries {
+                    assert_ne!(a.within, b.within, "{:?}", a.path);
+                    continue;
+                }
+                let xml = |m: &Mapping| -> BTreeSet<String> {
+                    parse_fields(m.shape).into_iter().map(|f| f.xml).collect()
+                };
+                let shared: Vec<String> = xml(a).intersection(&xml(b)).cloned().collect();
+                assert!(shared.is_empty(), "{:?}: {shared:?}", a.path);
+            }
+        }
+    }
+
+    #[test]
+    fn a_shape_reads_an_enum_a_number_and_a_yes_no_text() {
+        let fields = parse_fields("a:s<x|y z> b:n c:t");
+        assert_eq!(
+            fields[0].ty,
+            Ty::Enum(vec!["x".to_string(), "y z".to_string()])
+        );
+        assert_eq!(fields[1].ty, Ty::Number);
+        assert_eq!(fields[2].ty, Ty::BoolText);
+        let m = m(&["tag"], "tags", "a:s<x|y z> b:n c:t d:s<x>");
+        let list = xml::parse(
+            "<tag><entry name='T'><a>y z</a><b>-1.5</b><c>yes</c><d></d></entry>\
+             <entry name='U'><a>w</a><b>1e</b><c>maybe</c></entry></tag>",
+        )
+        .unwrap();
+        let mut report = Report::default();
+        let items = convert_entries(&list, &m, "f", None, &mut report);
+        assert_eq!(
+            items[0],
+            json!({"a": "y z", "b": (json::parse("-1.5").unwrap()), "c": "true",
+                   "folder": "f", "name": "T"})
+        );
+        assert_eq!(items[1], json!({"folder": "f", "name": "U"}));
+        let bad: Vec<&str> = report.bad_values.keys().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(
+            bad,
+            ["a", "b", "c"],
+            "an empty enum element is no bad value"
+        );
+    }
+
+    /// A device group's folder gets the network config of the template
+    /// stack it references: the stack's own config first, then its
+    /// templates in order, each leaf from the first that sets it.
+    #[test]
+    fn interfaces_and_zones_come_from_the_template_stack_of_the_device_group() {
+        let c = converted();
+        let f =
+            |collection: &str, name: &str| named(file(&c, "DG-BRANCH", collection), name).clone();
+        // TPL-BASE comes before TPL-NET, so its comment wins, and the link
+        // speed only TPL-NET sets is kept.
+        assert_eq!(
+            f("ethernet-interfaces", "ethernet1/1"),
+            json!({"comment": "untrust", "folder": "DG-BRANCH", "link_speed": "1000",
+                   "name": "ethernet1/1",
+                   "layer3": {"interface_management_profile": "MGMT-PING",
+                              "ip": [{"name": "198.51.100.2/24"}]}})
+        );
+        assert_eq!(f("ethernet-interfaces", "ethernet1/5")["tap"], json!({}));
+        assert_eq!(
+            f("ethernet-interfaces", "ethernet1/4")["aggregate_group"],
+            json!("ae1")
+        );
+        assert_eq!(
+            f("layer3-subinterfaces", "ethernet1/2.10"),
+            json!({"comment": "users", "folder": "DG-BRANCH", "ip": [{"name": "192.0.2.1/26"}],
+                   "name": "ethernet1/2.10", "parent_interface": "ethernet1/2", "tag": 10})
+        );
+        assert_eq!(
+            f("layer3-subinterfaces", "ae1.5"),
+            json!({"folder": "DG-BRANCH", "name": "ae1.5", "parent_interface": "ae1", "tag": 5})
+        );
+        assert_eq!(
+            f("layer2-subinterfaces", "ethernet1/3.20"),
+            json!({"folder": "DG-BRANCH", "name": "ethernet1/3.20",
+                   "parent_interface": "ethernet1/3", "vlan_tag": "20"})
+        );
+        assert_eq!(
+            f("aggregate-interfaces", "ae1")["layer3"],
+            json!({"ip": [{"name": "203.0.113.1/30"}], "lacp": {"enable": true, "mode": "active"}})
+        );
+        assert_eq!(
+            f("zones", "TRUST"),
+            json!({"enable_user_identification": true, "folder": "DG-BRANCH", "name": "TRUST",
+                   "network": {"layer3": ["ethernet1/2.10", "$vlan.30"],
+                               "zone_protection_profile": "ZP-DEFAULT"}})
+        );
+        // DG-STORE references stacks that give the same config below
+        // DG-BRANCH, so it lists only copies.
+        for collection in ["zones", "ethernet-interfaces", "general-settings"] {
+            assert_eq!(c.report.counts[&("DG-STORE".to_string(), collection)], 0);
+        }
+        assert!(!file(&c, "DG-STORE", "zones").is_empty());
+    }
+
+    /// Loopback, tunnel, and VLAN interfaces are named `$` and their PAN-OS
+    /// name, which they keep as `default_value`, and every value that names
+    /// one follows; a comment does not.
+    #[test]
+    fn variable_interfaces_get_dollar_names_and_their_references_follow() {
+        let c = converted();
+        let f =
+            |collection: &str, name: &str| named(file(&c, "DG-BRANCH", collection), name).clone();
+        assert_eq!(
+            f("tunnel-interfaces", "$tunnel.1"),
+            json!({"comment": "to hub", "default_value": "tunnel.1", "folder": "DG-BRANCH",
+                   "name": "$tunnel.1"})
+        );
+        assert_eq!(
+            f("loopback-interfaces", "$loopback.1")["default_value"],
+            json!("loopback.1")
+        );
+        assert_eq!(
+            f("vlan-interfaces", "$vlan.30")["default_value"],
+            json!("vlan.30")
+        );
+        assert_eq!(f("zones", "VPN")["network"]["layer3"], json!(["$tunnel.1"]));
+        assert_eq!(
+            f("ipsec-tunnels", "IPSEC-HUB")["tunnel_interface"],
+            json!("$tunnel.1")
+        );
+        assert_eq!(
+            f("gre-tunnels", "GRE-1")["tunnel_interface"],
+            json!("$tunnel.1")
+        );
+        assert_eq!(
+            f("virtual-routers", "default")["interface"],
+            json!(["ethernet1/1", "$tunnel.1"])
+        );
+        let vrf = &f("logical-routers", "lr-1")["vrf"][0];
+        assert_eq!(vrf["interface"], json!(["$loopback.1"]));
+        assert_eq!(
+            vrf["routing_table"]["ip"]["static_route"][0]["interface"],
+            json!("$tunnel.1")
+        );
+    }
+
+    /// The template's device settings become one settings object per
+    /// collection and folder; the stack's own timezone wins over the one of
+    /// its template, and the settings of one PAN-OS element are split by
+    /// collection.
+    #[test]
+    fn device_settings_become_one_settings_object_per_folder() {
+        let c = converted();
+        let one = |collection: &str| {
+            let items = file(&c, "DG-BRANCH", collection);
+            assert_eq!(items.len(), 1, "{collection}: {items:?}");
+            items[0].clone()
+        };
+        assert_eq!(
+            one("general-settings"),
+            json!({"folder": "DG-BRANCH",
+                   "general": {"domain": "example.com", "login_banner": "authorized use only",
+                               "setting": {"management": {"auto_acquire_commit_lock": true}},
+                               "timezone": "America/New_York"}})
+        );
+        assert_eq!(
+            one("service-settings")["services"],
+            json!({"dns_setting": {"servers": {"primary": "192.0.2.53",
+                                               "secondary": "198.51.100.53"}},
+                   "ntp_servers": {"primary_ntp_server": {
+                       "authentication_type": {"symmetric_key": {"algorithm": {"sha1": {
+                           "authentication_key": (snapshot::SECRET_PLACEHOLDER)}},
+                           "key_id": 1}},
+                       "ntp_server_address": "192.0.2.123"}}})
+        );
+        assert_eq!(
+            one("session-settings")["session_settings"],
+            json!({"config": {"rematch": true}, "packet_buffer_protection_enable": true})
+        );
+        assert_eq!(
+            one("session-timeouts")["session_timeouts"],
+            json!({"timeout_tcp": 1800})
+        );
+        assert_eq!(one("tcp-settings")["tcp"], json!({"urgent_data": "clear"}));
+        assert_eq!(
+            one("content-id-settings")["content_id"],
+            json!({"strip_x_fwd_for": true})
+        );
+        assert_eq!(
+            one("update-schedule")["update_schedule"],
+            json!({"threats": {"recurring": {"daily": {"action": "download-and-install",
+                                                        "at": "02:00"}}}})
+        );
+        assert_eq!(
+            one("management-interface")["management_interface"],
+            json!({"permitted_ip": [{"name": "192.0.2.0/24"}]})
+        );
+        assert_eq!(
+            one("authentication-portals"),
+            json!({"authentication_profile": "AUTH-RADIUS", "folder": "DG-BRANCH",
+                   "idle_timer": 15, "timer": 60, "tls_service_profile": "TLS-MGMT"})
+        );
+        assert_eq!(
+            one("motd-banner-settings")["motd_and_banner"],
+            json!({"message": "maintenance window on sundays", "motd_enable": true})
+        );
+    }
+
+    /// The template's shared objects: server profiles, certificates, and
+    /// identity objects, each secret as the placeholder and a private key
+    /// left out.
+    #[test]
+    fn template_objects_convert_with_their_secrets_hidden() {
+        let c = converted();
+        let f =
+            |collection: &str, name: &str| named(file(&c, "DG-BRANCH", collection), name).clone();
+        let hidden = json!(snapshot::SECRET_PLACEHOLDER);
+        assert_eq!(
+            f("radius-server-profiles", "RADIUS-1")["server"][0]["secret"],
+            hidden
+        );
+        assert_eq!(
+            f("radius-server-profiles", "RADIUS-1")["protocol"],
+            json!({"PAP": {}})
+        );
+        assert_eq!(f("ldap-server-profiles", "LDAP-1")["bind_password"], hidden);
+        assert_eq!(f("local-users", "localadmin")["password"], hidden);
+        assert_eq!(f("bgp-auth-profiles", "BGP-AUTH")["secret"], hidden);
+        assert_eq!(
+            f("ike-gateways", "GW-HUB")["authentication"],
+            json!({"pre_shared_key": {"key": (snapshot::SECRET_PLACEHOLDER)}})
+        );
+        assert_eq!(
+            f("certificates", "CA-ROOT"),
+            json!({"algorithm": "RSA", "ca": "true", "common_name": "Example Root CA",
+                   "expiry_epoch": "1893456000", "folder": "DG-BRANCH",
+                   "issuer": "/CN=Example Root CA", "name": "CA-ROOT",
+                   "public_key": "-----BEGIN CERTIFICATE-----inventedcertificate-----END CERTIFICATE-----",
+                   "subject": "/CN=Example Root CA"})
+        );
+        assert_eq!(
+            f("certificate-profiles", "CERT-PROF"),
+            json!({"ca_certificates": [{"default_ocsp_url": "http://ocsp.example.com",
+                                        "name": "CA-ROOT"}],
+                   "folder": "DG-BRANCH", "name": "CERT-PROF", "use_ocsp": true,
+                   "username_field": {"subject": "common-name"}})
+        );
+        assert_eq!(
+            f("authentication-profiles", "AUTH-RADIUS")["method"],
+            json!({"radius": {"server_profile": "RADIUS-1"}})
+        );
+        assert_eq!(
+            f("authentication-sequences", "AUTH-SEQ")["authentication_profiles"],
+            json!(["AUTH-RADIUS"])
+        );
+        assert_eq!(
+            f("local-user-groups", "local-group")["user"],
+            json!(["localadmin"])
+        );
+        assert_eq!(
+            file(&c, "DG-BRANCH", "ssl-decryption-settings"),
+            [json!({"folder": "DG-BRANCH", "ssl_decrypt": {
+                "forward_trust_certificate": {"rsa": "CA-ROOT"},
+                "ssl_exclude_cert": [{"description": "pinned", "exclude": true,
+                                      "name": "*.example.com"}]}})]
+        );
+        assert_eq!(
+            f("config-match-list", "CFG-ALL")["send_syslog"],
+            json!(["TPL-SYSLOG"])
+        );
+        assert_eq!(
+            f("syslog-server-profiles", "TPL-SYSLOG")["server"],
+            json!([{"facility": "LOG_USER", "format": "BSD", "name": "s1", "port": 514,
+                    "server": "192.0.2.80", "transport": "UDP"}])
+        );
+        assert_eq!(
+            f("tls-service-profiles", "TLS-MGMT")["protocol_settings"],
+            json!({"min_version": "tls1-2"})
+        );
+    }
+
+    /// Crypto, VPN, routing, and the other network profiles of the template.
+    #[test]
+    fn crypto_vpn_routing_and_network_profiles_convert() {
+        let c = converted();
+        let f =
+            |collection: &str, name: &str| named(file(&c, "DG-BRANCH", collection), name).clone();
+        assert_eq!(
+            f("ike-crypto-profiles", "IKE-AES"),
+            json!({"dh_group": ["group14"], "encryption": ["aes-256-cbc"], "folder": "DG-BRANCH",
+                   "hash": ["sha256"], "lifetime": {"hours": 8}, "name": "IKE-AES"})
+        );
+        assert_eq!(
+            f("ipsec-crypto-profiles", "IPSEC-AES"),
+            json!({"dh_group": "group14", "esp": {"authentication": ["sha256"],
+                                                  "encryption": ["aes-256-gcm"]},
+                   "folder": "DG-BRANCH", "lifetime": {"hours": 1}, "name": "IPSEC-AES"})
+        );
+        assert_eq!(
+            f("ipsec-tunnels", "IPSEC-HUB")["auto_key"],
+            json!({"ike_gateway": [{"name": "GW-HUB"}], "ipsec_crypto_profile": "IPSEC-AES",
+                   "proxy_id": [{"local": "192.0.2.0/26", "name": "p1",
+                                 "remote": "198.51.100.0/24"}]})
+        );
+        assert_eq!(
+            f("gre-tunnels", "GRE-1")["peer_address"],
+            json!({"ip": "203.0.113.10"})
+        );
+        assert_eq!(
+            f("virtual-routers", "default")["routing_table"],
+            json!({"ip": {"static_route": [{"destination": "0.0.0.0/0",
+                "interface": "ethernet1/1", "metric": 10, "name": "default-route",
+                "nexthop": {"ip_address": "198.51.100.1"}}]}})
+        );
+        assert_eq!(
+            f("route-prefix-lists", "PL-DEFAULT")["type"],
+            json!({"ipv4": {"ipv4_entry": [{"action": "permit", "name": 10,
+                "prefix": {"entry": {"less_than_or_equal": 32, "network": "0.0.0.0/0"}}}]}})
+        );
+        assert_eq!(
+            f("zone-protection-profiles", "ZP-DEFAULT"),
+            json!({"flood": {"udp": {"enable": true, "red": {"activate_rate": 10000,
+                       "alarm_rate": 10000, "maximal_rate": 40000}}},
+                   "folder": "DG-BRANCH", "mptcp_option_strip": "global", "name": "ZP-DEFAULT",
+                   "scan": [{"action": {"alert": {}}, "interval": 2, "name": "8001",
+                             "threshold": 100}],
+                   "spoofed_ip_discard": true, "tcp_timestamp_strip": true})
+        );
+        assert_eq!(
+            f("interface-management-profiles", "MGMT-PING"),
+            json!({"folder": "DG-BRANCH", "https": false, "name": "MGMT-PING",
+                   "permitted_ip": [{"name": "192.0.2.0/24"}], "ping": true})
+        );
+        assert_eq!(
+            f("dns-proxies", "DNS-PROXY"),
+            json!({"default": {"primary": "192.0.2.53"}, "enabled": true, "folder": "DG-BRANCH",
+                   "interface": ["ethernet1/2.10"], "name": "DNS-PROXY"})
+        );
+        assert_eq!(
+            f("qos-profiles", "QOS-1")["aggregate_bandwidth"],
+            json!({"egress_max": 100})
+        );
+        assert_eq!(
+            f("dhcp-interfaces", "ethernet1/2.10")["server"],
+            json!({"ip_pool": ["192.0.2.10-192.0.2.50"], "mode": "enabled",
+                   "option": {"gateway": "192.0.2.1", "lease": {"timeout": 720}}})
+        );
+    }
+
+    /// What phase 1 left out and SCM has a place for: antivirus profiles,
+    /// the DNS policy of anti-spyware profiles, the other rulebases, and
+    /// the objects phase 1 did not map.
+    #[test]
+    fn the_left_outs_of_phase_one_that_have_a_place_convert() {
+        let c = converted();
+        let shared = "ngfw-shared";
+        let f = |dir: &str, collection: &str, name: &str| {
+            named(file(&c, dir, collection), name).clone()
+        };
+        assert_eq!(
+            f(shared, "wildfire-anti-virus-profiles", "Mail-AV"),
+            json!({"description": "mail wildfire", "folder": shared,
+                   "mlav_exception": [{"description": "false positive",
+                                       "filename": "invented.exe", "name": "mlav-1"}],
+                   "name": "Mail-AV", "packet_capture": true,
+                   "rules": [{"analysis": "public-cloud", "application": ["smtp"],
+                              "direction": "both", "name": "mail"}]})
+        );
+        assert_eq!(
+            f(shared, "profile-groups", "AV-Only"),
+            json!({"folder": shared, "name": "AV-Only", "virus_and_wildfire_analysis": ["Mail-AV"]})
+        );
+        assert_eq!(
+            f(shared, "dns-security-profiles", "Outbound-AS")["folder"],
+            json!(shared)
+        );
+        assert!(f(shared, "anti-spyware-profiles", "Outbound-AS")
+            .get("botnet_domains")
+            .is_none());
+        assert_eq!(
+            f(shared, "dos-protection-profiles", "DOS-CLASSIFIED"),
+            json!({"description": "per source", "folder": shared, "name": "DOS-CLASSIFIED",
+                   "type": "classified",
+                   "flood": {"tcp_syn": {"enable": true, "syn_cookies": {"activate_rate": 10000,
+                       "alarm_rate": 10000, "block": {"duration": 300}, "maximal_rate": 40000}}},
+                   "resource": {"sessions": {"enabled": true, "max_concurrent_limit": 32768}}})
+        );
+        assert_eq!(
+            f(shared, "data-filtering-profiles", "DF-1")["rules"][0]["data_object"],
+            json!("DO-CARDS")
+        );
+        assert_eq!(
+            f(shared, "data-objects", "DO-CARDS")["pattern_type"],
+            json!({"predefined": {"pattern": [{"file_type": ["any"],
+                                               "name": "credit-card-numbers"}]}})
+        );
+        assert_eq!(
+            f(shared, "hip-profiles", "HIP-MANAGED")["match"],
+            json!("\"HIP-ENCRYPTED\"")
+        );
+        assert_eq!(
+            f(shared, "hip-objects", "HIP-ENCRYPTED")["disk_encryption"],
+            json!({"criteria": {"is_installed": true}})
+        );
+        assert_eq!(
+            f(shared, "dynamic-user-groups", "DUG-RISKY")["filter"],
+            json!("'risky'")
+        );
+        assert_eq!(
+            f(shared, "regions", "HQ")["geo_location"],
+            json!({"latitude": (json::parse("37.42").unwrap()),
+                   "longitude": (json::parse("-122.08").unwrap())})
+        );
+        let spyware = file(&c, shared, "anti-spyware-signatures");
+        assert_eq!(spyware[0]["threat_id"], json!("15001"));
+        assert!(spyware[0].get("name").is_none());
+        assert_eq!(spyware[0]["default_action"], json!({"drop": {}}));
+        let vulnerability = file(&c, shared, "vulnerability-protection-signatures");
+        assert_eq!(vulnerability[0]["affected_host"], json!({"server": true}));
+        assert_eq!(
+            f(shared, "applications", "invented-app")["default"],
+            json!({"port": ["tcp/7777"]})
+        );
+        assert_eq!(f(shared, "applications", "invented-app")["risk"], json!(2));
+        assert_eq!(
+            f(shared, "sdwan-traffic-distribution-profiles", "TD-BEST")["link_tags"],
+            json!([{"name": "broadband", "weight": 100}])
+        );
+        let branch = "DG-BRANCH";
+        assert_eq!(
+            f(branch, "app-override-rules", "AO-DB"),
+            json!({"application": "invented-app", "destination": ["H-192.0.2.10"],
+                   "folder": branch, "from": ["TRUST"], "group_tag": "WEB", "name": "AO-DB",
+                   "port": "7777", "protocol": "tcp", "source": ["any"], "to": ["VPN"]})
+        );
+        assert_eq!(
+            f(branch, "app-override-rules-post", "AO-LATE")["protocol"],
+            json!("udp")
+        );
+        assert_eq!(
+            f(branch, "qos-policy-rules", "QOS-VOICE")["action"],
+            json!({"class": "2"})
+        );
+        assert_eq!(
+            f(branch, "sdwan-rules", "SDWAN-VOICE")["action"],
+            json!({"traffic_distribution_profile": "TD-BEST"})
+        );
+        let dos = f(branch, "dos-protection-rules", "DOS-PROTECT");
+        assert_eq!(dos["from"], json!({"zone": ["UNTRUST"]}));
+        assert_eq!(dos["action"], json!({"protect": {}}));
+        assert_eq!(
+            dos["protection"],
+            json!({"classified": {"classification-criteria": {"address": "source-ip-only"},
+                                  "profile": "DOS-CLASSIFIED"}})
+        );
+        let auth = f(branch, "authentication-rules", "AUTH-WEB");
+        assert_eq!(auth["group_tag"], json!("WEB"));
+        assert_eq!(auth["timeout"], json!(60));
+        assert_eq!(
+            f(branch, "network_packet_broker_rules", "NPB-TLS")["traffic_type"],
+            json!({"tls_decrypted": true})
+        );
     }
 
     #[test]
@@ -1811,7 +5188,7 @@ mod tests {
         assert_eq!(fields[0].ty, Ty::Str);
         assert_eq!(fields[1].ty, Ty::Strings);
         assert!(matches!(&fields[2].ty, Ty::Object(inner) if inner[0].ty == Ty::Bool));
-        assert!(matches!(&fields[3].ty, Ty::Entries(inner) if inner[0].ty == Ty::Int));
+        assert!(matches!(&fields[3].ty, Ty::Entries(inner, false) if inner[0].ty == Ty::Int));
         assert_eq!(fields[4].ty, Ty::Color);
     }
 
@@ -1911,8 +5288,8 @@ mod tests {
         );
         assert_eq!(
             named(file(&c, shared, "profile-groups"), "Outbound"),
-            &json!({"file_blocking": ["Outbound-FB"], "folder": "ngfw-shared",
-                    "name": "Outbound", "spyware": ["Outbound-AS"],
+            &json!({"dns_security": ["Outbound-AS"], "file_blocking": ["Outbound-FB"],
+                    "folder": "ngfw-shared", "name": "Outbound", "spyware": ["Outbound-AS"],
                     "url_filtering": ["Outbound-URL"],
                     "virus_and_wildfire_analysis": ["Outbound-WF"],
                     "vulnerability": ["Outbound-VP"]})
@@ -2043,9 +5420,8 @@ mod tests {
                        "value": "192.0.2.1"}),
             ]
         );
-        // `$GW` of DG-STORE comes from two stacks with two values, and its
-        // `$DNS` is the one DG-BRANCH above it defines, so the file holds
-        // only the copies of DG-BRANCH's variables.
+        // The two stacks of DG-STORE give the variables DG-BRANCH above it
+        // defines, so the file holds only the copies of DG-BRANCH's.
         let own = file(&c, "DG-STORE", "variables")
             .iter()
             .filter(|v| v["folder"] == json!("DG-STORE"))
@@ -2053,13 +5429,6 @@ mod tests {
         assert_eq!(own, 0);
         let lines = &c.report.not_converted;
         let has = |text: &str| lines.iter().any(|l| l.contains(text));
-        assert!(
-            has(
-                "variable `$GW` of folder `DG-STORE`: the template stacks of device group \
-                     DG-STORE give it different values"
-            ),
-            "{lines:#?}"
-        );
         assert!(has(
             "variable `$WAN-IF` of folder `DG-BRANCH`: its type `interface` is no SCM \
                      variable type"
@@ -2071,48 +5440,96 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_converted_is_reported() {
+    fn what_is_not_converted_is_listed_with_verbose() {
         let c = converted();
-        let text = c.report.render();
+        let text = c.report.render(true);
         for line in [
             "  ngfw-shared (from shared)\n",
-            "  DG-BRANCH: addresses 1, application-tags 1, decryption-rules 2, nat-rules 5, \
-             pbf-rules 2, security-rules 2, variables 2\n",
             "  DG-STORE: decryption-rules-post 1, nat-rules-post 1, pbf-rules-post 1, \
              security-rules 1, tags 1\n",
             "left out: security-rules: field `saas-user-list` (1), because",
             "left out: nat-rules: field `group-tag` (1), because",
-            "not converted: shared log-settings/syslog: 1 item(s), scmuggler has no conversion \
-             for this element\n",
-            "not converted: shared profiles/virus: 1 item(s), because SCM has one WildFire",
             "not converted: shared post-rulebase/default-security-rules: 1 item(s), because",
             "not converted: device group DG-BRANCH devices: 1 item(s), because device \
              assignments are not config of a folder\n",
-            "not converted: device group DG-BRANCH reports: 1 item(s), scmuggler has no",
-            "not converted: template `TPL-BASE`: network (2 entries), deviceconfig (settings), \
-             vsys (1 entries) (template conversion is not done yet)\n",
+            "not converted: device group DG-BRANCH reports: 1 item(s), because SCM has no reports",
+            "not converted: template stack `STK-BRANCH` import: 1 item(s), because it assigns \
+             interfaces and routers to a virtual system, and SCM has no virtual systems\n",
+            "not converted: template stack `STK-BRANCH` mgt-config: 1 item(s), because \
+             administrators and their password hashes are no SCM folder config\n",
+            "not converted: template stack `STK-BRANCH` network/lldp: 1 item(s), scmuggler has \
+             no conversion for this element\n",
+            "not converted: template `TPL-UNUSED`: 2 entries, because no device group references \
+             it, so its config has no folder\n",
             "not converted: mgt-config (Panorama administrators and their password hashes)\n",
-            "left out: anti-spyware-profiles: field `botnet-domains` (1), because",
             "left out: anti-spyware-profiles: field `rules/action/default` (1), because the API \
              refuses",
+            "left out: certificates: field `private-key` (2), because a private key never goes \
+             into a snapshot\n",
             "left out: decryption-profiles: field `ssh-proxy` (2), because SCM has no field",
-            "left out: profile-groups: field `virus` (1), because",
+            "left out: profile-groups: field `virus` (1), because the group also names a WildFire",
+            "left out: wildfire-anti-virus-profiles: field `decoder` (2), because SCM has no \
+             antivirus decoder actions",
+            "left out: service-settings: field `deviceconfig/system/hostname` (2), because the \
+             host name belongs to one firewall\n",
+            "left out: general-settings: field `deviceconfig/setting/management/idle-timeout` (2), \
+             because SCM has no field for it\n",
             "left out: security-rules: field `group-tag` (1), because",
             "left out: security-rules: field `target` (1), because",
             "left out: nat-rules: field `target` (1), because",
             "left out: tags: field `color` (1), whose value has an unexpected form\n",
+            "left out: motd-banner-settings: field \
+             `deviceconfig/system/motd-and-banner/banner-header-text-color` (2), whose value has \
+             an unexpected form\n",
             "left out: the XML attributes `uuid` (2)\n",
-            "needed: security-rules name the zones `TRUST`, `UNTRUST`, which templates define \
-             and convert does not convert; the tenant must have them in the folder of each rule \
-             or above it\n",
-            "needed: nat-rules name the interfaces `ethernet1/1`, which templates define",
-            "needed: pbf-rules name the interfaces `ethernet1/2`, which",
-            "needed: pbf-rules name the zones `TRUST`, which",
+            "needed: security-rules name the zones `UNTRUST`, which the conversion does not \
+             define in the folder of the rule or above it; the tenant must have them there\n",
+            "needed: nat-rules name the zones `UNTRUST`, which",
         ] {
             assert!(text.contains(line), "missing {line:?} in\n{text}");
         }
+        // The template defines `TRUST` and the interfaces the rules name.
+        assert!(!text.contains("`TRUST`"), "{text}");
+        assert!(!text.contains("name the interfaces"), "{text}");
+        assert!(!text.contains("run with --verbose"), "{text}");
         // No device name reaches the report.
         assert!(!text.contains("device-placeholder-1"), "{text}");
+    }
+
+    /// Without `--verbose` the report has the folders, the counts, and the
+    /// `needed:` lines, and one line that counts what was not converted.
+    #[test]
+    fn what_is_not_converted_is_counted_in_one_line() {
+        let c = converted();
+        let text = c.report.render(false);
+        let n = c.report.not_converted_count();
+        assert!(n > 10, "{n}");
+        assert!(
+            text.ends_with(&format!(
+                "{n} Panorama parts or fields were not converted, most of them because SCM has \
+                 no equivalent; run with --verbose to list them\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("  DG-STORE: decryption-rules-post 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("needed: security-rules name the zones `UNTRUST`"),
+            "{text}"
+        );
+        for hidden in ["not converted:", "left out:"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        let verbose = c.report.render(true);
+        let listed = verbose
+            .lines()
+            .filter(|l| l.starts_with("not converted:") || l.starts_with("left out:"))
+            .count();
+        assert_eq!(listed, n);
+        let empty = Report::default().render(false);
+        assert!(!empty.contains("--verbose"), "{empty}");
     }
 
     #[test]
@@ -2122,7 +5539,7 @@ mod tests {
             not_converted: Vec::new(),
             ..Report::default()
         };
-        assert!(!report.render().contains('\u{1b}'));
+        assert!(!report.render(true).contains('\u{1b}'));
     }
 
     #[test]
@@ -2172,6 +5589,30 @@ mod tests {
         let reordered = convert(&root, &options()).unwrap();
         assert_eq!(first.files, reordered.files);
         assert_eq!(first.report, reordered.report);
+        // The order of the named entries inside the templates does not
+        // matter either.
+        fn reverse_entries(e: &mut Element) {
+            if !e.children.is_empty() && e.children.iter().all(|c| c.name == "entry") {
+                e.children.reverse();
+            }
+            e.children.iter_mut().for_each(reverse_entries);
+        }
+        let mut root = fixture();
+        let device = root
+            .children
+            .iter_mut()
+            .find(|c| c.name == "devices")
+            .unwrap();
+        for part in device.children[0]
+            .children
+            .iter_mut()
+            .filter(|c| c.name == "template")
+            .flat_map(|t| t.children.iter_mut())
+        {
+            part.children.iter_mut().for_each(reverse_entries);
+        }
+        let reordered = convert(&root, &options()).unwrap();
+        assert_eq!(first.files, reordered.files);
     }
 
     #[test]
@@ -2463,7 +5904,7 @@ mod tests {
             )
             .unwrap();
             assert!(file(&c, "ngfw-shared", "security-rules").is_empty());
-            let text = c.report.render();
+            let text = c.report.render(true);
             assert!(
                 text.contains(&format!(
                     "not converted: security-rules `r1` in folder `ngfw-shared`: its rule type is \
@@ -2476,9 +5917,9 @@ mod tests {
         let c = convert(&one_rule("<rule-type>universal</rule-type>"), &options()).unwrap();
         assert_eq!(file(&c, "ngfw-shared", "security-rules").len(), 1);
         assert!(
-            !c.report.render().contains("rule-type"),
+            !c.report.render(true).contains("rule-type"),
             "{}",
-            c.report.render()
+            c.report.render(true)
         );
     }
 
@@ -2495,7 +5936,7 @@ mod tests {
         )
         .unwrap();
         assert!(file(&c, "ngfw-shared", "security-rules").is_empty());
-        let text = c.report.render();
+        let text = c.report.render(true);
         assert!(
             text.contains(
                 "not converted: security-rules `r1` in folder `ngfw-shared`: it names single \
@@ -2550,21 +5991,36 @@ mod tests {
 </config>"#;
 
     #[test]
-    fn every_part_of_a_template_and_of_the_panorama_device_is_reported() {
+    fn every_part_of_a_template_and_of_the_panorama_device_is_converted_or_reported() {
         let c = convert(&xml::parse(REVIEW_DOC).unwrap(), &options()).unwrap();
-        let text = c.report.render();
+        assert_eq!(
+            file(&c, "DG", "syslog-server-profiles"),
+            [json!({"folder": "DG", "name": "SYSLOG-1"})]
+        );
+        assert_eq!(
+            file(&c, "DG", "certificates"),
+            [json!({"folder": "DG", "name": "CERT-1"})]
+        );
+        // CHILD lists the copies of what DG above it gets from the same stack.
+        assert_eq!(c.report.counts[&("CHILD".to_string(), "certificates")], 0);
+        let text = c.report.render(true);
         for line in [
-            "not converted: template `T`: vsys (1 entries) (template conversion is not done yet)\n",
-            "not converted: template `T`: config/shared (2 entries) (template conversion is not \
-             done yet)\n",
-            "not converted: template `T`: config/mgt-config (1 entries) (template conversion is \
-             not done yet)\n",
+            "not converted: template stack `STK` mgt-config: 1 item(s), because administrators \
+             and their password hashes are no SCM folder config\n",
+            "left out: certificates: field `private-key` (1), because a private key never goes \
+             into a snapshot\n",
             "not converted: devices/entry/wildfire-appliance (1 entries); scmuggler has no \
              conversion for it\n",
         ] {
             assert!(text.contains(line), "missing {line:?} in\n{text}");
         }
         assert!(!text.contains("-AQ==") && !text.contains("xyz"), "{text}");
+        let all: String = c
+            .files
+            .iter()
+            .map(|(_, _, i)| crate::yaml::emit(&Value::Array(i.clone())))
+            .collect();
+        assert!(!all.contains("-AQ==") && !all.contains("xyz"), "{all}");
     }
 
     /// A child device group that references the stack of its parent gets
@@ -2594,13 +6050,25 @@ mod tests {
             .filter(|v| v["folder"] == json!("CHILD"))
             .collect();
         assert_eq!(own.len(), 1);
+        assert_eq!(own[0]["value"], json!("10.9.9.9"));
+        // DG's own `$gw` would reach CHILD, which holds template config of
+        // its own, so it is not placed in DG (item 25 review, A1).
+        assert!(file(&c, "DG", "variables").is_empty());
+        // No folder below DG is free of template config, so DG's own
+        // firewalls get a folder of their own that holds it.
+        assert_eq!(
+            file(&c, "DG-firewalls", "variables"),
+            [
+                json!({"folder": "DG-firewalls", "name": "$gw", "type": "ip-netmask",
+                    "value": "10.1.1.1"})
+            ]
+        );
         assert!(
-            c.report.render().contains(
-                "not converted: variable `$gw` of folder `CHILD`: the folder `DG` above it defines \
-                 it with another type or value; the value of `CHILD` is kept"
-            ),
+            c.report
+                .render(true)
+                .contains("placed: 3 template object(s) of folder `DG` are not placed in it"),
             "{}",
-            c.report.render()
+            c.report.render(true)
         );
     }
 
@@ -2650,9 +6118,9 @@ mod tests {
         assert_eq!(rule["log_success"], json!(true));
         assert_eq!(rule["log_fail"], json!(false));
         assert!(
-            !c.report.render().contains("tls-handshakes"),
+            !c.report.render(true).contains("tls-handshakes"),
             "{}",
-            c.report.render()
+            c.report.render(true)
         );
     }
 
@@ -2683,7 +6151,7 @@ mod tests {
                    ethernet1/7</interface></interface-address></fallback></dynamic-ip>\
                    </source-translation></entry></rules></nat></pre-rulebase></shared></config>";
         let c = convert(&xml::parse(doc).unwrap(), &options()).unwrap();
-        let text = c.report.render();
+        let text = c.report.render(true);
         assert!(
             text.contains("needed: nat-rules name the interfaces `ethernet1/7`"),
             "{text}"
@@ -2737,7 +6205,7 @@ mod tests {
         let lists = file(&c, "ngfw-shared", "external-dynamic-lists");
         let names: Vec<&str> = lists.iter().map(|l| l["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["F"]);
-        let text = c.report.render();
+        let text = c.report.render(true);
         assert!(
             text.contains(
                 "not converted: external-dynamic-lists `E` in folder `ngfw-shared`: its URL holds \
@@ -2980,8 +6448,14 @@ mod tests {
                      "name": "$GW", "type": "ip-netmask", "value": "192.0.2.254"})
             ]
         );
-        let branch = named(file(&c, "DG-BRANCH", "variables"), "$GW");
-        assert!(branch.get("description").is_none(), "{branch:?}");
+        // DG-BRANCH's `$GW` differs from DG-STORE's below it, so it is not
+        // placed in DG-BRANCH (item 25 review, A1); `$DNS` is the same in
+        // both and stays.
+        let branch: Vec<&str> = file(&c, "DG-BRANCH", "variables")
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(branch, ["$DNS"]);
     }
 
     /// GAP 5. Device groups whose tree order differs from their name order,
@@ -3236,17 +6710,13 @@ mod tests {
     /// Passes against the current code.
     #[test]
     fn a_field_typed_as_a_secret_is_the_placeholder_whatever_the_registry_says() {
-        let m = Mapping {
-            path: &["tag"],
-            collection: "tags",
-            shape: "comments:p",
-        };
+        let m = m(&["tag"], "tags", "comments:p");
         let list = xml::parse(
             "<tag><entry name=\"T\"><comments>-AQ==inventedencrypted</comments></entry></tag>",
         )
         .unwrap();
         let mut report = Report::default();
-        let items = convert_entries(&list, &m, "ngfw-shared", &mut report);
+        let items = convert_entries(&list, &m, "ngfw-shared", None, &mut report);
         assert_eq!(items[0]["comments"], json!(snapshot::SECRET_PLACEHOLDER));
     }
 
@@ -3261,7 +6731,7 @@ mod tests {
                    <to-interface>$IF</to-interface><service>any</service>\
                    </entry></rules></nat></pre-rulebase></shared></config>";
         let c = convert(&xml::parse(doc).unwrap(), &options()).unwrap();
-        let text = c.report.render();
+        let text = c.report.render(true);
         assert!(
             text.contains("needed: nat-rules name the zones `Z`, which"),
             "{text}"
@@ -3897,18 +7367,1168 @@ mod tests {
             .filter(|l| l.starts_with("A ") || l.starts_with("D ") || l.starts_with("M "))
             .collect();
         // The converted side is the left one: `D` is an object the import
-        // did not create (only the list with a secret, which an import
-        // never sends), and `A` an object only the tenant holds, which a
-        // comparison with a conversion does not show.
-        let missing = changes.iter().filter(|l| l.starts_with("D "));
-        assert!(missing.clone().count() > 0, "{diffed}");
-        assert!(
-            missing
-                .into_iter()
-                .all(|l| l.contains("/external-dynamic-lists/EDL-BLOCK")),
-            "{diffed}"
-        );
+        // did not create (one with a secret, which an import never sends,
+        // or one of a collection it never writes), and `A` an object only
+        // the tenant holds, which a comparison with a conversion does not
+        // show.
+        let c = convert(&fixture(), &opts).unwrap();
+        let missing: Vec<&&str> = changes.iter().filter(|l| l.starts_with("D ")).collect();
+        assert!(missing
+            .iter()
+            .any(|l| l.contains("/external-dynamic-lists/EDL-BLOCK")));
+        for line in missing {
+            let mut parts = line[2..].split(" (folder ").next().unwrap().splitn(3, '/');
+            let (folder, collection, name) = (
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+            );
+            let (_, registry) = client::collection_named(collection).unwrap();
+            let home = c.files.iter().find(|(_, n, items)| {
+                *n == collection
+                    && items
+                        .iter()
+                        .any(|v| item_key(v) == name || name == "settings")
+            });
+            let item = home
+                .and_then(|(_, _, items)| {
+                    items.iter().find(|v| {
+                        item_key(v) == name || (name == "settings" && item_key(v).is_empty())
+                    })
+                })
+                .unwrap_or_else(|| panic!("{folder}/{collection}/{name}"));
+            assert!(
+                registry.writes != client::Writes::Allowed
+                    || snapshot::has_secret_field(item, registry.secrets),
+                "{line}\n{diffed}"
+            );
+        }
         assert!(out.contains("EDL-BLOCK"), "{out}");
         assert!(changes.iter().all(|l| !l.starts_with("A ")), "{diffed}");
+    }
+
+    /// Test review of item 25: the whole conversion of the fixture is
+    /// pinned, so a mapping that goes, a shape that loses a field the
+    /// fixture holds, or a merge rule that changes an item fails here. 36
+    /// mappings and 187 shape fields that the fixture converts were read by
+    /// no other test. To accept an intended change, run this test with
+    /// `PANORAMA_GOLDEN=write` and review the change of the golden file.
+    #[test]
+    fn the_fixture_converts_to_the_pinned_snapshot() {
+        const GOLDEN: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/panorama/converted.txt"
+        );
+        let c = converted();
+        let mut text = String::new();
+        for (dir, collection, items) in c.files.iter().filter(|(_, _, i)| !i.is_empty()) {
+            text.push_str(&format!("# {dir}/{collection}\n"));
+            text.push_str(&crate::yaml::emit(&Value::Array(items.clone())));
+        }
+        if std::env::var_os("PANORAMA_GOLDEN").is_some_and(|v| v == "write") {
+            std::fs::write(GOLDEN, &text).unwrap();
+        }
+        let golden = std::fs::read_to_string(GOLDEN).unwrap();
+        let first = text
+            .lines()
+            .zip(golden.lines())
+            .position(|(a, b)| a != b)
+            .unwrap_or(text.lines().count().min(golden.lines().count()));
+        assert!(
+            text == golden,
+            "the conversion differs from {GOLDEN} at line {}: {:?}",
+            first + 1,
+            text.lines().nth(first)
+        );
+    }
+
+    /// A config with one device group `DG` that references the template
+    /// stacks and templates named in `refs`.
+    fn templated(refs: &[&str], dg: &str, templates: &str, stacks: &str) -> Element {
+        let refs: String = refs
+            .iter()
+            .map(|r| format!("<member>{r}</member>"))
+            .collect();
+        let doc = format!(
+            "<config><shared/><devices><entry name=\"localhost.localdomain\">\
+             <device-group><entry name=\"DG\"><reference-templates>{refs}\
+             </reference-templates>{dg}</entry></device-group>\
+             <template>{templates}</template><template-stack>{stacks}</template-stack>\
+             </entry></devices></config>"
+        );
+        xml::parse(&doc).unwrap()
+    }
+
+    /// A template entry whose first virtual system holds `vsys`.
+    fn vsys_template(name: &str, vsys: &str) -> String {
+        format!(
+            "<entry name=\"{name}\"><config><devices><entry name=\"localhost.localdomain\">\
+             <vsys><entry name=\"vsys1\">{vsys}</entry></vsys></entry></devices></config>\
+             </entry>"
+        )
+    }
+
+    /// A member list comes whole from the first template that has it,
+    /// while a leaf only a later template sets is still added. (Dropping the
+    /// `member` check of `merge_into` gives the same result, because every
+    /// `member` of a later list matches the first one of the earlier list.)
+    #[test]
+    fn a_member_list_comes_whole_from_the_first_template_of_the_stack() {
+        let first = vsys_template(
+            "T1",
+            "<zone><entry name=\"Z\"><network><layer3><member>ethernet1/1</member>\
+             </layer3></network></entry></zone>",
+        );
+        let second = vsys_template(
+            "T2",
+            "<zone><entry name=\"Z\"><network><layer3><member>ethernet1/2</member>\
+             </layer3></network><enable-user-identification>yes</enable-user-identification>\
+             </entry></zone>",
+        );
+        let stack = "<entry name=\"STK\"><templates><member>T1</member><member>T2</member>\
+                     </templates></entry>";
+        let root = templated(&["STK"], "", &format!("{first}{second}"), stack);
+        let c = convert(&root, &options()).unwrap();
+        assert_eq!(
+            named(file(&c, "DG", "zones"), "Z"),
+            &json!({"enable_user_identification": true, "folder": "DG", "name": "Z",
+                    "network": {"layer3": ["ethernet1/1"]}})
+        );
+    }
+
+    /// Kills the loss of the report line for a reference that names no
+    /// template or stack.
+    #[test]
+    fn a_reference_to_no_template_is_reported() {
+        let root = templated(&["NO-SUCH"], "", "", "");
+        let c = convert(&root, &options()).unwrap();
+        assert!(
+            c.report.not_converted.contains(
+                &"device group DG references `NO-SUCH`, which is no template or template stack \
+                  of this config"
+                    .to_string()
+            ),
+            "{:#?}",
+            c.report.not_converted
+        );
+    }
+
+    /// Kills the template winning over the device group: an object both
+    /// define keeps the device group's content, and the conflict is reported.
+    #[test]
+    fn the_device_group_wins_an_object_its_template_also_defines() {
+        let syslog = |server: &str| {
+            format!(
+                "<log-settings><syslog><entry name=\"S\"><server><entry name=\"s1\">\
+                 <server>{server}</server></entry></server></entry></syslog></log-settings>"
+            )
+        };
+        let template = format!(
+            "<entry name=\"T\"><config><shared>{}</shared></config></entry>",
+            syslog("192.0.2.2")
+        );
+        let root = templated(&["T"], &syslog("192.0.2.1"), &template, "");
+        let c = convert(&root, &options()).unwrap();
+        let items = file(&c, "DG", "syslog-server-profiles");
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            items[0]["server"],
+            json!([{"name": "s1", "server": "192.0.2.1"}])
+        );
+        assert!(c.report.not_converted.iter().any(|l| l.starts_with(
+            "syslog-server-profiles `S` of folder `DG`: the device group and its template both \
+             define it"
+        )));
+    }
+
+    /// Kills renaming in a comment or a description and renaming an item's
+    /// own name: only values that name an interface follow `$tunnel.1`.
+    #[test]
+    fn the_interface_rename_skips_comments_descriptions_and_item_names() {
+        let template = vsys_template(
+            "T",
+            "<zone><entry name=\"tunnel.1\"><network><layer3><member>tunnel.1</member>\
+             </layer3></network></entry></zone>",
+        )
+        .replace(
+            "<vsys>",
+            "<network><interface><tunnel><units><entry name=\"tunnel.1\">\
+             <comment>tunnel.1</comment></entry></units></tunnel></interface>\
+             <profiles><zone-protection-profile><entry name=\"ZP\">\
+             <description>tunnel.1</description></entry></zone-protection-profile>\
+             </profiles></network><vsys>",
+        );
+        let root = templated(&["T"], "", &template, "");
+        let c = convert(&root, &options()).unwrap();
+        assert_eq!(
+            named(file(&c, "DG", "tunnel-interfaces"), "$tunnel.1")["comment"],
+            json!("tunnel.1")
+        );
+        assert_eq!(
+            named(file(&c, "DG", "zones"), "tunnel.1")["network"]["layer3"],
+            json!(["$tunnel.1"])
+        );
+        assert_eq!(
+            named(file(&c, "DG", "zone-protection-profiles"), "ZP")["description"],
+            json!("tunnel.1")
+        );
+    }
+
+    /// Kills three mutants of `link_profiles`: a group gets the DNS
+    /// security profile of its anti-spyware profile only when one of that
+    /// name exists in its folder or above, also from the shared folder, and
+    /// a DNS security member it already has stays.
+    #[test]
+    fn a_profile_group_gets_a_dns_security_profile_only_when_one_exists() {
+        let doc = "<config><shared><profiles><spyware>\
+                   <entry name=\"AS-DNS\"><botnet-domains><lists><entry name=\"l\"><action>\
+                   <sinkhole/></action></entry></lists></botnet-domains></entry>\
+                   <entry name=\"AS-PLAIN\"><description>no dns</description></entry>\
+                   </spyware></profiles><profile-group>\
+                   <entry name=\"G-LINKED\"><spyware><member>AS-DNS</member></spyware></entry>\
+                   <entry name=\"G-PLAIN\"><spyware><member>AS-PLAIN</member></spyware></entry>\
+                   <entry name=\"G-OWN\"><spyware><member>AS-DNS</member></spyware>\
+                   <dns-security><member>DNS-X</member></dns-security></entry>\
+                   </profile-group></shared><devices><entry name=\"localhost.localdomain\">\
+                   <device-group><entry name=\"DG\"><profile-group><entry name=\"G-BELOW\">\
+                   <spyware><member>AS-DNS</member></spyware></entry></profile-group>\
+                   </entry></device-group></entry></devices></config>";
+        let c = convert(&xml::parse(doc).unwrap(), &options()).unwrap();
+        let shared = file(&c, "ngfw-shared", "profile-groups");
+        assert_eq!(named(shared, "G-LINKED")["dns_security"], json!(["AS-DNS"]));
+        assert!(named(shared, "G-PLAIN").get("dns_security").is_none());
+        assert_eq!(named(shared, "G-OWN")["dns_security"], json!(["DNS-X"]));
+        assert_eq!(
+            named(file(&c, "DG", "profile-groups"), "G-BELOW")["dns_security"],
+            json!(["AS-DNS"])
+        );
+    }
+
+    /// Kills the loss of the antivirus merge (`add_item`): an antivirus and
+    /// a WildFire analysis profile of one name become one WildFire and
+    /// antivirus profile with the fields of both, the element that comes
+    /// first in the XML winning a field both set.
+    #[test]
+    fn an_antivirus_and_a_wildfire_profile_of_one_name_become_one_profile() {
+        let doc = "<config><shared><profiles>\
+                   <virus><entry name=\"AV\"><description>from antivirus</description>\
+                   <packet-capture>yes</packet-capture></entry></virus>\
+                   <wildfire-analysis><entry name=\"AV\"><description>from wildfire\
+                   </description><rules><entry name=\"r1\"><analysis>public-cloud</analysis>\
+                   <direction>both</direction></entry></rules></entry></wildfire-analysis>\
+                   </profiles></shared></config>";
+        // The WildFire analysis profile wins a field both set, whatever
+        // the order of the two elements.
+        let swapped = doc
+            .replace("<virus>", "<x-virus>")
+            .replace("</virus>", "</x-virus>");
+        let (head, tail) = swapped.split_once("<wildfire-analysis>").unwrap();
+        let (wf, rest) = tail.split_once("</wildfire-analysis>").unwrap();
+        let swapped = format!("{head}{rest}")
+            .replace(
+                "<profiles>",
+                &format!("<profiles><wildfire-analysis>{wf}</wildfire-analysis>"),
+            )
+            .replace("<x-virus>", "<virus>")
+            .replace("</x-virus>", "</virus>");
+        let c = convert(&xml::parse(doc).unwrap(), &options()).unwrap();
+        let again = convert(&xml::parse(&swapped).unwrap(), &options()).unwrap();
+        assert_eq!(c.files, again.files);
+        assert_eq!(
+            file(&c, "ngfw-shared", "wildfire-anti-virus-profiles"),
+            [
+                json!({"description": "from wildfire", "folder": "ngfw-shared", "name": "AV",
+                    "packet_capture": true,
+                    "rules": [{"analysis": "public-cloud", "direction": "both",
+                               "name": "r1"}]})
+            ]
+        );
+    }
+
+    /// Kills the loss of the duplicate check of a settings element: a
+    /// second `timezone` is a value of an unexpected form, and the first
+    /// one is kept.
+    #[test]
+    fn a_settings_element_given_twice_is_counted_and_the_first_kept() {
+        let template = "<entry name=\"T\"><config><devices>\
+                        <entry name=\"localhost.localdomain\"><deviceconfig><system>\
+                        <timezone>UTC</timezone><timezone>Europe/Berlin</timezone>\
+                        </system></deviceconfig></entry></devices></config></entry>";
+        let c = convert(&templated(&["T"], "", template, ""), &options()).unwrap();
+        assert_eq!(
+            file(&c, "DG", "general-settings")[0]["general"]["timezone"],
+            json!("UTC")
+        );
+        assert_eq!(
+            c.report.bad_values.get(&(
+                "general-settings",
+                "deviceconfig/system/timezone".to_string()
+            )),
+            Some(&1)
+        );
+    }
+
+    /// Kills a settings object without its `folder`: one the shared folder
+    /// defines itself (not through a template) names that folder.
+    #[test]
+    fn a_settings_object_of_the_shared_folder_names_its_folder() {
+        let doc = "<config><shared><ssl-decrypt><root-ca-exclude-list><member>CA-X</member>\
+                   </root-ca-exclude-list></ssl-decrypt></shared></config>";
+        let c = convert(&xml::parse(doc).unwrap(), &options()).unwrap();
+        assert_eq!(
+            file(&c, "ngfw-shared", "ssl-decryption-settings"),
+            [json!({"folder": "ngfw-shared",
+                    "ssl_decrypt": {"root_ca_exclude_list": ["CA-X"]}})]
+        );
+    }
+
+    /// Kills the removal of each `TEMPLATE_REFS` entry item 25 added: a
+    /// zone or an interface that a rule of one of the new rulebases names
+    /// and that no template defines gets a `needed:` line.
+    #[test]
+    fn every_new_rulebase_lists_the_zones_and_interfaces_it_needs() {
+        let plain = "<from><member>ZF</member></from><to><member>ZT</member></to>";
+        let mut rules = String::new();
+        for (base, element) in [
+            ("pre-rulebase", "application-override"),
+            ("post-rulebase", "application-override"),
+            ("pre-rulebase", "authentication"),
+            ("post-rulebase", "authentication"),
+            ("pre-rulebase", "sdwan"),
+            ("post-rulebase", "sdwan"),
+            ("pre-rulebase", "network-packet-broker"),
+            ("post-rulebase", "network-packet-broker"),
+        ] {
+            rules.push_str(&format!(
+                "<{base}><{element}><rules><entry name=\"R\">{plain}</entry></rules>\
+                 </{element}></{base}>"
+            ));
+        }
+        for base in ["pre-rulebase", "post-rulebase"] {
+            rules.push_str(&format!(
+                "<{base}><dos><rules>\
+                 <entry name=\"BY-ZONE\"><from><zone><member>ZF</member></zone></from>\
+                 <to><zone><member>ZT</member></zone></to></entry>\
+                 <entry name=\"BY-IF\"><from><interface><member>ethernet1/8</member>\
+                 </interface></from><to><interface><member>ethernet1/9</member></interface>\
+                 </to></entry></rules></dos></{base}>"
+            ));
+        }
+        let doc = format!("<config><shared>{rules}</shared></config>");
+        let c = convert(&xml::parse(&doc).unwrap(), &options()).unwrap();
+        let names = |collection: &str, kind: &str| -> Vec<String> {
+            let found = c
+                .report
+                .template_names
+                .iter()
+                .find(|((c, k), _)| *c == collection && *k == kind);
+            found
+                .map(|(_, n)| n.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        for collection in [
+            "app-override-rules",
+            "app-override-rules-post",
+            "authentication-rules",
+            "authentication-rules-post",
+            "sdwan-rules",
+            "sdwan-rules-post",
+            "network_packet_broker_rules",
+            "network_packet_broker_rules-post",
+            "dos-protection-rules",
+            "dos-protection-rules-post",
+        ] {
+            assert_eq!(names(collection, "zones"), ["ZF", "ZT"], "{collection}");
+        }
+        for collection in ["dos-protection-rules", "dos-protection-rules-post"] {
+            assert_eq!(
+                names(collection, "interfaces"),
+                ["ethernet1/8", "ethernet1/9"],
+                "{collection}"
+            );
+        }
+    }
+
+    /// Kills reporting in a quiet walk: below an entry that another mapping
+    /// converts (an ethernet interface, for its subinterfaces), the fields
+    /// the entry's own shape reads are not reported again.
+    #[test]
+    fn fields_below_a_converted_entry_are_not_reported_as_not_converted() {
+        let c = converted();
+        let below: Vec<&String> = c
+            .report
+            .not_converted
+            .iter()
+            .filter(|l| l.contains("/*/"))
+            .collect();
+        assert!(below.is_empty(), "{below:#?}");
+    }
+
+    /// The config of `every_mapping_the_fixture_lacks_converts`: one entry
+    /// for each of the 29 mappings the fixture holds nothing for, with
+    /// invented values.
+    const LACKED: &str = "<config><shared/><devices><entry name=\"localhost.localdomain\">\
+        <device-group><entry name=\"DG\"><reference-templates><member>T</member>\
+        </reference-templates><profiles>\
+        <sdwan-saas-quality><entry name=\"SAAS\"><monitor-mode><adaptive/></monitor-mode>\
+        </entry></sdwan-saas-quality><sdwan-error-correction><entry name=\"FEC\">\
+        <activation-threshold>2</activation-threshold></entry></sdwan-error-correction>\
+        </profiles><post-rulebase><qos><rules><entry name=\"QP\"><action><class>4</class>\
+        </action></entry></rules></qos></post-rulebase></entry></device-group>\
+        <template><entry name=\"T\"><config><shared><log-settings>\
+        <userid><match-list><entry name=\"M-UID\"><filter>All Logs</filter></entry>\
+        </match-list></userid><hipmatch><match-list><entry name=\"M-HIP\">\
+        <filter>All Logs</filter></entry></match-list></hipmatch><globalprotect><match-list>\
+        <entry name=\"M-GP\"><filter>All Logs</filter></entry></match-list></globalprotect>\
+        <iptag><match-list><entry name=\"M-IPT\"><filter>All Logs</filter></entry>\
+        </match-list></iptag></log-settings><server-profile>\
+        <tacplus><entry name=\"TAC\"><protocol>PAP</protocol><timeout>5</timeout></entry>\
+        </tacplus><kerberos><entry name=\"KRB\"><server><entry name=\"k1\">\
+        <host>kdc.example.com</host><port>88</port></entry></server></entry></kerberos>\
+        <saml-idp><entry name=\"SAML\"><entity-id>https://idp.example.com</entity-id>\
+        <max-clock-skew>60</max-clock-skew></entry></saml-idp><mfa-server-profile>\
+        <entry name=\"MFA\"><mfa-cert-profile>CP</mfa-cert-profile></entry>\
+        </mfa-server-profile></server-profile><scep><entry name=\"SCEP\"><scep-challenge>\
+        <none/></scep-challenge></entry></scep><ocsp-responder><entry name=\"OCSP\">\
+        <host-name>ocsp.example.com</host-name></entry></ocsp-responder></shared>\
+        <devices><entry name=\"localhost.localdomain\"><network><interface>\
+        <aggregate-ethernet><entry name=\"ae2\"><layer2><units><entry name=\"ae2.7\">\
+        <tag>7</tag></entry></units></layer2></entry></aggregate-ethernet></interface>\
+        <profiles><lldp-profile><entry name=\"LLDP\"><mode>transmit-receive</mode></entry>\
+        </lldp-profile></profiles><routing-profile><bgp><address-family-profile>\
+        <entry name=\"AF\"><ipv4><unicast><enable>yes</enable></unicast></ipv4></entry>\
+        </address-family-profile><filtering-profile><entry name=\"FP\">\
+        <description>filter</description></entry></filtering-profile>\
+        <redistribution-profile><entry name=\"RP\"><ipv4><unicast><static>\
+        <enable>yes</enable></static></unicast></ipv4></entry></redistribution-profile>\
+        </bgp><ospf><auth-profile><entry name=\"OSPF-AUTH\">\
+        <password>-AQ==inventedencryptedvalue</password></entry></auth-profile></ospf>\
+        <filters><route-maps><bgp><entry name=\"RM\"><description>map</description></entry>\
+        </bgp><redistribution><entry name=\"RMR\"><bgp><ospf><route-map><entry name=\"10\">\
+        <action>permit</action></entry></route-map></ospf></bgp></entry></redistribution>\
+        </route-maps><access-list><entry name=\"AL\"><description>acl</description></entry>\
+        </access-list><community-list><entry name=\"CL\"><description>comm</description>\
+        </entry></community-list><as-path-access-list><entry name=\"ASP\"><aspath-entry>\
+        <entry name=\"5\"><action>deny</action><aspath-regex>^65000_</aspath-regex></entry>\
+        </aspath-entry></entry></as-path-access-list></filters></routing-profile></network>\
+        <deviceconfig><system><authentication-profile>AUTH</authentication-profile><route>\
+        <service><entry name=\"dns\"><source><interface>ethernet1/1</interface></source>\
+        </entry></service></route></system><setting><jumbo-frame><mtu>9192</mtu>\
+        </jumbo-frame><application><bypass-exceed-queue>yes</bypass-exceed-queue>\
+        </application></setting><plugins><vm_series><azure-advanced-metrics>\
+        <enable>yes</enable><instrumentation-key>-AQ==inventedencryptedvalue\
+        </instrumentation-key></azure-advanced-metrics></vm_series></plugins></deviceconfig>\
+        </entry></devices></config></entry></template></entry></devices></config>";
+
+    /// Test review of item 25: 29 mappings had no element in the fixture,
+    /// so removing any of them failed no test. Each converts here, with
+    /// nothing reported.
+    #[test]
+    fn every_mapping_the_fixture_lacks_converts() {
+        let c = convert(&xml::parse(LACKED).unwrap(), &options()).unwrap();
+        let hidden = snapshot::SECRET_PLACEHOLDER;
+        for (collection, item) in [
+            (
+                "globalprotect-match-list",
+                json!({"filter": "All Logs", "name": "M-GP"}),
+            ),
+            (
+                "hipmatch-match-list",
+                json!({"filter": "All Logs", "name": "M-HIP"}),
+            ),
+            (
+                "iptag-match-list",
+                json!({"filter": "All Logs", "name": "M-IPT"}),
+            ),
+            (
+                "userid-match-list",
+                json!({"filter": "All Logs", "name": "M-UID"}),
+            ),
+            (
+                "ocsp-responders",
+                json!({"host_name": "ocsp.example.com", "name": "OCSP"}),
+            ),
+            (
+                "scep-profiles",
+                json!({"name": "SCEP", "scep_challenge": {"none": {}}}),
+            ),
+            (
+                "kerberos-server-profiles",
+                json!({"name": "KRB", "server": [{"host": "kdc.example.com", "name": "k1",
+                                                  "port": 88}]}),
+            ),
+            (
+                "saml-server-profiles",
+                json!({"entity_id": "https://idp.example.com", "max_clock_skew": 60,
+                       "name": "SAML"}),
+            ),
+            (
+                "tacacs-server-profiles",
+                json!({"name": "TAC", "protocol": "PAP", "timeout": 5}),
+            ),
+            (
+                "mfa-servers",
+                json!({"mfa_cert_profile": "CP", "name": "MFA"}),
+            ),
+            (
+                "lldp-profiles",
+                json!({"mode": "transmit-receive", "name": "LLDP"}),
+            ),
+            (
+                "layer2-subinterfaces",
+                json!({"name": "ae2.7", "parent_interface": "ae2", "vlan_tag": "7"}),
+            ),
+            (
+                "bgp-address-family-profiles",
+                json!({"ipv4": {"unicast": {"enable": true}}, "name": "AF"}),
+            ),
+            (
+                "bgp-filtering-profiles",
+                json!({"description": "filter", "name": "FP"}),
+            ),
+            (
+                "bgp-redistribution-profiles",
+                json!({"ipv4": {"unicast": {"static": {"enable": true}}}, "name": "RP"}),
+            ),
+            (
+                "ospf-auth-profiles",
+                json!({"name": "OSPF-AUTH", "password": hidden}),
+            ),
+            (
+                "bgp-route-maps",
+                json!({"description": "map", "name": "RM"}),
+            ),
+            (
+                "bgp-route-map-redistributions",
+                json!({"bgp": {"ospf": {"route_map": [{"action": "permit", "name": 10}]}},
+                       "name": "RMR"}),
+            ),
+            (
+                "route-access-lists",
+                json!({"description": "acl", "name": "AL"}),
+            ),
+            (
+                "route-community-lists",
+                json!({"description": "comm", "name": "CL"}),
+            ),
+            (
+                "route-path-access-lists",
+                json!({"aspath_entry": [{"action": "deny", "aspath_regex": "^65000_",
+                                         "name": 5}], "name": "ASP"}),
+            ),
+            (
+                "sdwan-saas-quality-profiles",
+                json!({"monitor_mode": {"adaptive": {}}, "name": "SAAS"}),
+            ),
+            (
+                "sdwan-error-correction-profiles",
+                json!({"activation_threshold": 2, "name": "FEC"}),
+            ),
+            (
+                "qos-policy-rules-post",
+                json!({"action": {"class": "4"}, "name": "QP"}),
+            ),
+            (
+                "authentication-settings",
+                json!({"authentication": {"authentication_profile": "AUTH"}}),
+            ),
+            (
+                "autoscale",
+                json!({"azure_advanced_metrics": {"enable": true, "instrumentation_key": hidden}}),
+            ),
+            (
+                "content-id-settings",
+                json!({"content_id": {"application": {"bypass_exceed_queue": true}}}),
+            ),
+            (
+                "service-route",
+                json!({"route": {"service": [{"name": "dns",
+                                              "source": {"interface": "ethernet1/1"}}]}}),
+            ),
+            (
+                "session-settings",
+                json!({"session_settings": {"jumbo_frame": {"mtu": 9192}}}),
+            ),
+        ] {
+            let mut want = item;
+            if let Value::Object(m) = &mut want {
+                m.insert("folder".into(), "DG".into());
+            }
+            assert_eq!(file(&c, "DG", collection), [want], "{collection}");
+        }
+        assert!(
+            c.report.not_converted.is_empty(),
+            "{:#?}",
+            c.report.not_converted
+        );
+        assert!(c.report.left_out.is_empty(), "{:#?}", c.report.left_out);
+        assert!(c.report.bad_values.is_empty(), "{:#?}", c.report.bad_values);
+    }
+
+    // Security review of item 25.
+
+    fn paths(fields: &[Field], prefix: &str, out: &mut Vec<(String, String, bool)>) {
+        for f in fields {
+            let p = if prefix.is_empty() {
+                f.key.clone()
+            } else {
+                format!("{prefix}.{}", f.key)
+            };
+            match &f.ty {
+                Ty::Object(sub) | Ty::Entries(sub, _) => paths(sub, &p, out),
+                Ty::Secret => out.push((p, f.key.clone(), true)),
+                _ => out.push((p, f.key.clone(), false)),
+            }
+        }
+    }
+
+    fn value_at(path: &str) -> Value {
+        let mut v = Value::from("x");
+        for part in path.split('.').rev() {
+            let mut m = json::Map::new();
+            m.insert(part.to_string(), v);
+            v = Value::Object(m);
+        }
+        v
+    }
+
+    #[test]
+    fn every_secret_like_field_is_a_registry_secret() {
+        let re = |k: &str| {
+            let k = k.to_ascii_lowercase();
+            [
+                "secret",
+                "password",
+                "passwd",
+                "passphrase",
+                "psk",
+                "token",
+                "keytab",
+            ]
+            .iter()
+            .any(|w| k.contains(w))
+                || k == "key"
+                || k.ends_with("_key")
+                || k == "fixed"
+        };
+        let mut problems = Vec::new();
+        for m in MAPPINGS {
+            let (_, c) = client::collection_named(m.collection).unwrap();
+            let mut out = Vec::new();
+            let prefix = match m.kind {
+                Kind::Single(into) => into.to_string(),
+                Kind::Entries => String::new(),
+            };
+            paths(&parse_fields(m.shape), &prefix, &mut out);
+            for (p, key, secret) in out {
+                let covered = snapshot::has_secret_field(&value_at(&p), c.secrets);
+                // A certificate's public key and an LDAP password's expiry
+                // days are no secrets.
+                let allowed = matches!(
+                    (m.collection, p.as_str()),
+                    ("certificates", "public_key")
+                        | ("authentication-profiles", "method.ldap.passwd_exp_days")
+                );
+                if (secret || re(&key)) && !covered && !allowed {
+                    problems.push(format!("{} {p} p={secret}", m.collection));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod review25 {
+    use super::*;
+    use crate::json::json;
+
+    fn opts() -> Options {
+        Options {
+            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            ..Options::default()
+        }
+    }
+
+    fn tmpl(name: &str, devices: &str, extra: &str) -> String {
+        format!(
+            "<entry name='{name}'><config>{extra}<devices><entry name='localhost.localdomain'>\
+             {devices}</entry></devices></config></entry>"
+        )
+    }
+
+    fn config(groups: &str, templates: &str, stacks: &str, parents: &str) -> Element {
+        xml::parse(&format!(
+            "<config><shared/><devices><entry name='localhost.localdomain'>\
+             <device-group>{groups}</device-group><template>{templates}</template>\
+             <template-stack>{stacks}</template-stack></entry></devices><readonly><devices>\
+             <entry name='localhost.localdomain'><device-group>{parents}</device-group>\
+             </entry></devices></readonly></config>"
+        ))
+        .unwrap()
+    }
+
+    fn items<'c>(c: &'c Converted, dir: &str, collection: &str) -> &'c [Value] {
+        &c.files
+            .iter()
+            .find(|(d, n, _)| d == dir && *n == collection)
+            .unwrap()
+            .2
+    }
+
+    fn vr(name: &str, ifaces: &[&str]) -> String {
+        let m: String = ifaces
+            .iter()
+            .map(|i| format!("<member>{i}</member>"))
+            .collect();
+        format!("<entry name='{name}'><interface>{m}</interface></entry>")
+    }
+
+    /// A child device group's firewalls get only their own stack in
+    /// Panorama, but the folder of the parent group passes its template's
+    /// routers and zones down to the child folder.
+    #[test]
+    fn review_template_config_of_a_parent_group_does_not_reach_a_child_folder() {
+        let net = |v: &str| {
+            format!(
+                "<network><interface><ethernet><entry name='ethernet1/1'><layer3>\
+                 <dhcp-client/></layer3></entry></ethernet></interface>\
+                 <virtual-router>{v}</virtual-router></network>"
+            )
+        };
+        let root = config(
+            "<entry name='DG-A'><reference-templates><member>T-A</member>\
+             </reference-templates></entry><entry name='DG-B'><reference-templates>\
+             <member>T-B</member></reference-templates></entry>",
+            &format!(
+                "{}{}",
+                tmpl("T-A", &net(&vr("vr-a", &["ethernet1/1"])), ""),
+                tmpl("T-B", &net(&vr("vr-b", &["ethernet1/1"])), "")
+            ),
+            "",
+            "<entry name='DG-A'/><entry name='DG-B'><parent-dg>DG-A</parent-dg></entry>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let routers = items(&c, "DG-B", "virtual-routers");
+        let holding: Vec<&Value> = routers
+            .iter()
+            .filter(|r| {
+                r["interface"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("ethernet1/1"))
+            })
+            .collect();
+        assert_eq!(
+            holding.len(),
+            1,
+            "ethernet1/1 in several routers: {holding:?}"
+        );
+    }
+
+    /// A stack that overrides an interface's address choice must replace
+    /// the template's choice, not add to it.
+    #[test]
+    fn review_a_stack_override_of_a_choice_replaces_the_template_choice() {
+        let eth = |l3: &str| {
+            format!(
+                "<network><interface><ethernet><entry name='ethernet1/1'><layer3>{l3}</layer3>\
+                 </entry></ethernet></interface></network>"
+            )
+        };
+        let root = config(
+            "<entry name='DG-A'><reference-templates><member>S</member>\
+             </reference-templates></entry>",
+            &tmpl("T", &eth("<ip><entry name='192.0.2.1/24'/></ip>"), ""),
+            &format!(
+                "<entry name='S'><templates><member>T</member></templates><config><devices>\
+                 <entry name='localhost.localdomain'>{}</entry></devices></config></entry>",
+                eth("<dhcp-client/>")
+            ),
+            "<entry name='DG-A'/>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let eth = &items(&c, "DG-A", "ethernet-interfaces")[0]["layer3"];
+        assert!(
+            eth.get("ip").is_none() || eth.get("dhcp_client").is_none(),
+            "both choices: {eth:?}"
+        );
+    }
+
+    /// Two virtual systems with a zone of one name: one is dropped (or the
+    /// two mixed) without a line.
+    #[test]
+    fn review_two_vsys_with_one_zone_name_are_reported() {
+        let zone = |i: &str| {
+            format!(
+                "<zone><entry name='Z'><network><layer3><member>{i}</member></layer3>\
+                 </network></entry></zone>"
+            )
+        };
+        let root = config(
+            "<entry name='DG-A'><reference-templates><member>T</member>\
+             </reference-templates></entry>",
+            &tmpl(
+                "T",
+                &format!(
+                    "<vsys><entry name='vsys1'>{}</entry><entry name='vsys2'>{}</entry></vsys>",
+                    zone("ethernet1/1"),
+                    zone("ethernet1/2")
+                ),
+                "",
+            ),
+            "",
+            "<entry name='DG-A'/>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let z = items(&c, "DG-A", "zones");
+        let lines = c.report.render(true);
+        assert!(
+            z.len() == 2 || lines.contains("vsys2"),
+            "zones {z:?}, report:\n{lines}"
+        );
+    }
+
+    /// A RADIUS profile of one name in a template's shared area and in its
+    /// virtual system is mixed field by field without a line.
+    #[test]
+    fn review_shared_and_vsys_objects_of_one_name_are_not_mixed() {
+        let radius = |t: &str, extra: &str| {
+            format!(
+                "<server-profile><radius><entry name='R'><timeout>{t}</timeout>{extra}\
+                 </entry></radius></server-profile>"
+            )
+        };
+        let root = config(
+            "<entry name='DG-A'><reference-templates><member>T</member>\
+             </reference-templates></entry>",
+            &tmpl(
+                "T",
+                &format!(
+                    "<vsys><entry name='vsys1'>{}</entry></vsys>",
+                    radius("9", "<retries>4</retries>")
+                ),
+                &format!("<shared>{}</shared>", radius("3", "")),
+            ),
+            "",
+            "<entry name='DG-A'/>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let r = &items(&c, "DG-A", "radius-server-profiles")[0];
+        let lines = c.report.render(true);
+        let mixed = r["timeout"] == json!(3) && r["retries"] == json!(4);
+        assert!(!mixed || lines.contains("vsys1"), "{r:?}\n{lines}");
+    }
+
+    /// A DHCP server on a VLAN interface is named by that interface, and
+    /// the top-level `name` is never renamed, so it names `vlan.30` while
+    /// the interface is `$vlan.30`.
+    #[test]
+    fn review_a_dhcp_server_follows_the_dollar_name_of_its_interface() {
+        let root = config(
+            "<entry name='DG-A'><reference-templates><member>T</member>\
+             </reference-templates></entry>",
+            &tmpl(
+                "T",
+                "<network><interface><vlan><units><entry name='vlan.30'/></units></vlan>\
+                 </interface><dhcp><interface><entry name='vlan.30'><server><mode>enabled\
+                 </mode></server></entry></interface></dhcp></network>",
+                "",
+            ),
+            "",
+            "<entry name='DG-A'/>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let vlan = &items(&c, "DG-A", "vlan-interfaces")[0];
+        let dhcp = &items(&c, "DG-A", "dhcp-interfaces")[0];
+        assert_eq!(dhcp["name"], vlan["name"], "{dhcp:?} {vlan:?}");
+    }
+
+    /// Item 25 review, A6: the rename of an interface reaches only the
+    /// interface fields of the folders that see the interface, so a sibling
+    /// folder's rule and an address whose value happens to be the name keep
+    /// the PAN-OS name.
+    #[test]
+    fn review_the_interface_rename_stays_in_interface_fields_of_the_folders_that_see_it() {
+        let root = config(
+            "<entry name='DG-A'><reference-templates><member>T</member>\
+             </reference-templates><address><entry name='odd'><fqdn>tunnel.1</fqdn></entry>\
+             </address></entry><entry name='DG-B'><pre-rulebase><nat><rules>\
+             <entry name='n'><to-interface>tunnel.1</to-interface><service>any</service>\
+             </entry></rules></nat></pre-rulebase></entry>",
+            &tmpl(
+                "T",
+                "<network><interface><tunnel><units><entry name='tunnel.1'/></units></tunnel>\
+                 </interface><tunnel><gre><entry name='g'><tunnel-interface>tunnel.1\
+                 </tunnel-interface></entry></gre></tunnel></network>",
+                "",
+            ),
+            "",
+            "<entry name='DG-A'/><entry name='DG-B'/>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        assert_eq!(
+            items(&c, "DG-A", "gre-tunnels")[0]["tunnel_interface"],
+            json!("$tunnel.1")
+        );
+        assert_eq!(items(&c, "DG-A", "addresses")[0]["fqdn"], json!("tunnel.1"));
+        assert_eq!(
+            items(&c, "DG-B", "nat-rules")[0]["to_interface"],
+            json!("tunnel.1")
+        );
+    }
+
+    /// Item 25 review, A6: a profile group whose anti-spyware profile gives
+    /// no DNS security profile (a predefined one) gets a line.
+    #[test]
+    fn review_a_group_with_a_predefined_spyware_profile_gets_a_line() {
+        let root = xml::parse(
+            "<config><shared><profile-group><entry name='G'><spyware><member>strict\
+             </member></spyware></entry></profile-group></shared></config>",
+        )
+        .unwrap();
+        let c = convert(&root, &opts()).unwrap();
+        assert!(items(&c, "ngfw-shared", "profile-groups")[0]
+            .get("dns_security")
+            .is_none());
+        let lines = c.report.render(true);
+        assert!(
+            lines.contains(
+                "profile-groups `G` of folder `ngfw-shared`: its anti-spyware profile `strict` \
+                 gives no converted DNS security profile"
+            ),
+            "{lines}"
+        );
+    }
+
+    /// Item 25 review, A1: what a parent group's template gives and a child
+    /// group's does not is placed in the folder below the parent that holds
+    /// no template config, not in the parent's folder; what both give the
+    /// same stays in the parent.
+    #[test]
+    fn review_a_parent_groups_template_config_moves_to_a_child_folder_without_a_stack() {
+        let net = |v: &str| {
+            format!(
+                "<network><interface><loopback><units><entry name='loopback.1'/></units>\
+                 </loopback></interface><virtual-router>{v}</virtual-router></network>"
+            )
+        };
+        let root = config(
+            "<entry name='DG-A'><reference-templates><member>T-A</member>\
+             </reference-templates></entry><entry name='DG-B'><reference-templates>\
+             <member>T-B</member></reference-templates></entry><entry name='DG-C'/>",
+            &format!(
+                "{}{}",
+                tmpl("T-A", &net(&vr("vr-a", &["ethernet1/1"])), ""),
+                tmpl("T-B", &net(&vr("vr-b", &["ethernet1/1"])), "")
+            ),
+            "",
+            "<entry name='DG-A'/><entry name='DG-B'><parent-dg>DG-A</parent-dg></entry>\
+             <entry name='DG-C'><parent-dg>DG-A</parent-dg></entry>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let names = |dir: &str| -> Vec<(String, String)> {
+            items(&c, dir, "virtual-routers")
+                .iter()
+                .map(|r| {
+                    (
+                        r["name"].as_str().unwrap().into(),
+                        r["folder"].as_str().unwrap().into(),
+                    )
+                })
+                .collect()
+        };
+        assert!(names("DG-A").is_empty(), "{:?}", names("DG-A"));
+        assert_eq!(names("DG-B"), [("vr-b".to_string(), "DG-B".to_string())]);
+        assert_eq!(names("DG-C"), [("vr-a".to_string(), "DG-C".to_string())]);
+        // The loopback both templates give stays in DG-A.
+        assert_eq!(items(&c, "DG-A", "loopback-interfaces").len(), 1);
+        assert_eq!(
+            c.report.counts[&("DG-B".to_string(), "loopback-interfaces")],
+            0
+        );
+        let lines = c.report.render(true);
+        assert!(
+            lines.contains(
+                "1 template object(s) of folder `DG-A` are not placed in it, because device \
+                 groups below it get other template config and a firewall gets only its own \
+                 stack; the folders below it that get no template config of their own get them \
+                 instead (`DG-C`)"
+            ),
+            "{lines}"
+        );
+    }
+
+    /// Item 25 review, A2: the interface mode and a static route's next hop
+    /// are choices too.
+    #[test]
+    fn review_a_stack_override_replaces_the_mode_and_the_next_hop() {
+        let net = |mode: &str, hop: &str| {
+            format!(
+                "<network><interface><ethernet><entry name='ethernet1/1'>{mode}</entry>\
+                 </ethernet></interface><virtual-router><entry name='vr'><routing-table><ip>\
+                 <static-route><entry name='r'><nexthop>{hop}</nexthop></entry></static-route>\
+                 </ip></routing-table></entry></virtual-router></network>"
+            )
+        };
+        let root = config(
+            "<entry name='DG-A'><reference-templates><member>S</member>\
+             </reference-templates></entry>",
+            &tmpl(
+                "T",
+                &net("<layer2/>", "<ip-address>192.0.2.1</ip-address>"),
+                "",
+            ),
+            &format!(
+                "<entry name='S'><templates><member>T</member></templates><config><devices>\
+                 <entry name='localhost.localdomain'>{}</entry></devices></config></entry>",
+                net("<layer3><dhcp-client/></layer3>", "<discard/>")
+            ),
+            "<entry name='DG-A'/>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let eth = &items(&c, "DG-A", "ethernet-interfaces")[0];
+        assert!(eth.get("layer2").is_none(), "{eth:?}");
+        assert_eq!(eth["layer3"], json!({"dhcp_client": {}}));
+        let route =
+            &items(&c, "DG-A", "virtual-routers")[0]["routing_table"]["ip"]["static_route"][0];
+        assert_eq!(route["nexthop"], json!({"discard": {}}), "{route:?}");
+    }
+
+    /// Item 25 review, A1: when no folder below a group is free of template
+    /// config, the template objects that cannot stay in the group's folder
+    /// go to a new folder below it for the group's own firewalls.
+    #[test]
+    fn review_a_groups_own_firewalls_get_a_folder_for_the_template_config_that_cannot_stay() {
+        let net = |v: &str| {
+            format!(
+                "<network><interface><loopback><units><entry name='loopback.1'/></units>\
+                 </loopback></interface><virtual-router>{v}</virtual-router></network>"
+            )
+        };
+        let root = config(
+            "<entry name='DG-A'><reference-templates><member>T-A</member>\
+             </reference-templates></entry><entry name='DG-B'><reference-templates>\
+             <member>T-B</member></reference-templates></entry>",
+            &format!(
+                "{}{}",
+                tmpl("T-A", &net(&vr("vr-a", &["ethernet1/1"])), ""),
+                tmpl("T-B", &net(&vr("vr-b", &["ethernet1/1"])), "")
+            ),
+            "",
+            "<entry name='DG-A'/><entry name='DG-B'><parent-dg>DG-A</parent-dg></entry>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let routers: Vec<&str> = items(&c, "DG-A-firewalls", "virtual-routers")
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(routers, ["vr-a"]);
+        assert!(items(&c, "DG-A", "virtual-routers").is_empty());
+        let defs = items(&c, "tenant/setup", "folders");
+        let def = defs
+            .iter()
+            .find(|d| d["name"] == json!("DG-A-firewalls"))
+            .unwrap();
+        assert_eq!(def["parent"], json!("DG-A"));
+        assert!(
+            def["description"]
+                .as_str()
+                .unwrap()
+                .contains("firewalls assigned directly to device group DG-A"),
+            "{def:?}"
+        );
+        let text = c.report.render(false);
+        assert!(
+            text.contains(
+                "  DG-A-firewalls (from the template config Panorama pushed to the \
+                           firewalls assigned directly to device group DG-A)\n"
+            ),
+            "{text}"
+        );
+        let verbose = c.report.render(true);
+        assert!(!verbose.contains("not converted, and"), "{verbose}");
+        assert!(
+            verbose.contains("they go to the new folder `DG-A-firewalls` below it"),
+            "{verbose}"
+        );
+    }
+
+    /// The name of such a folder fits the SCM limits and never takes the
+    /// name of a converted folder.
+    #[test]
+    fn review_a_firewalls_folder_name_is_shortened_and_numbered() {
+        let taken: BTreeSet<String> = ["G-firewalls".to_string()].into();
+        assert_eq!(firewalls_folder("G", &taken), "G-firewalls-2");
+        let long = "x".repeat(64);
+        let name = firewalls_folder(&long, &BTreeSet::new());
+        assert_eq!(name.chars().count(), 64);
+        assert!(
+            name.ends_with("-firewalls") && is_folder_name(&name),
+            "{name}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scale25 {
+    use super::*;
+
+    /// A generated config of the size the security review measured: 20,000
+    /// addresses in `shared`, and 50 device groups whose 50 stacks list the
+    /// same 10 templates of 200 addresses each. Each step keys its lookups
+    /// once, so the conversion stays well below the bound even in a debug
+    /// build on a slow machine (item 25 review, B1).
+    #[test]
+    fn a_large_config_converts_in_a_few_seconds() {
+        let mut doc = String::from("<config><shared><address>");
+        for i in 0..20_000 {
+            doc.push_str(&format!(
+                "<entry name='a{i}'><ip-netmask>10.{}.{}.{}</ip-netmask></entry>",
+                i / 65_536 % 256,
+                i / 256 % 256,
+                i % 256
+            ));
+        }
+        doc.push_str("</address></shared><devices><entry name='p'><device-group>");
+        for g in 0..50 {
+            doc.push_str(&format!(
+                "<entry name='DG{g}'><reference-templates><member>S{g}</member>\
+                 </reference-templates></entry>"
+            ));
+        }
+        doc.push_str("</device-group><template>");
+        for t in 0..10 {
+            doc.push_str(&format!("<entry name='T{t}'><config><shared><address>"));
+            for i in 0..200 {
+                doc.push_str(&format!(
+                    "<entry name='t{t}a{i}'><fqdn>h{i}.example.com</fqdn></entry>"
+                ));
+            }
+            doc.push_str("</address></shared></config></entry>");
+        }
+        doc.push_str("</template><template-stack>");
+        for s in 0..50 {
+            doc.push_str(&format!("<entry name='S{s}'><templates>"));
+            for t in 0..10 {
+                doc.push_str(&format!("<member>T{t}</member>"));
+            }
+            doc.push_str("</templates></entry>");
+        }
+        doc.push_str("</template-stack></entry></devices></config>");
+        let root = xml::parse(&doc).unwrap();
+        let opts = Options {
+            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            ..Options::default()
+        };
+        let start = std::time::Instant::now();
+        let c = convert(&root, &opts).unwrap();
+        let took = start.elapsed();
+        assert_eq!(
+            c.report.counts[&("ngfw-shared".to_string(), "addresses")],
+            20_000
+        );
+        assert_eq!(c.report.counts[&("DG7".to_string(), "addresses")], 2_000);
+        assert!(took.as_secs() < 20, "took {took:?}");
     }
 }

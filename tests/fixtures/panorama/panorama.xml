@@ -200,6 +200,38 @@
           <server/>
         </entry>
       </syslog>
+      <http>
+        <entry name="HTTP-HOOK">
+          <server>
+            <entry name="h1">
+              <address>hooks.example.com</address>
+              <protocol>HTTPS</protocol>
+              <port>443</port>
+              <http-method>POST</http-method>
+              <username>hook-user</username>
+              <password>-AQ==inventedencryptedvalue</password>
+            </entry>
+          </server>
+          <format>
+            <system>
+              <name>system-format</name>
+              <url-format>/hook</url-format>
+              <payload>$opaque</payload>
+            </system>
+          </format>
+        </entry>
+      </http>
+      <system>
+        <match-list>
+          <entry name="SYS-CRITICAL">
+            <filter>(severity geq critical)</filter>
+            <send-http>
+              <member>HTTP-HOOK</member>
+            </send-http>
+            <send-to-panorama>yes</send-to-panorama>
+          </entry>
+        </match-list>
+      </system>
     </log-settings>
     <profiles>
       <custom-url-category>
@@ -367,6 +399,18 @@
         </entry>
       </file-blocking>
       <wildfire-analysis>
+        <entry name="Mail-AV">
+          <description>mail wildfire</description>
+          <rules>
+            <entry name="mail">
+              <analysis>public-cloud</analysis>
+              <application>
+                <member>smtp</member>
+              </application>
+              <direction>both</direction>
+            </entry>
+          </rules>
+        </entry>
         <entry name="Outbound-WF">
           <rules>
             <entry name="All">
@@ -390,7 +434,107 @@
             </entry>
           </decoder>
         </entry>
+        <entry name="Mail-AV">
+          <description>mail antivirus</description>
+          <packet-capture>yes</packet-capture>
+          <mlav-exception>
+            <entry name="mlav-1">
+              <filename>invented.exe</filename>
+              <description>false positive</description>
+            </entry>
+          </mlav-exception>
+          <decoder>
+            <entry name="smtp">
+              <action>alert</action>
+            </entry>
+          </decoder>
+        </entry>
       </virus>
+      <dos-protection>
+        <entry name="DOS-CLASSIFIED">
+          <type>classified</type>
+          <description>per source</description>
+          <flood>
+            <tcp-syn>
+              <enable>yes</enable>
+              <syn-cookies>
+                <alarm-rate>10000</alarm-rate>
+                <activate-rate>10000</activate-rate>
+                <maximal-rate>40000</maximal-rate>
+                <block>
+                  <duration>300</duration>
+                </block>
+              </syn-cookies>
+            </tcp-syn>
+          </flood>
+          <resource>
+            <sessions>
+              <enabled>yes</enabled>
+              <max-concurrent-limit>32768</max-concurrent-limit>
+            </sessions>
+          </resource>
+        </entry>
+      </dos-protection>
+      <data-objects>
+        <entry name="DO-CARDS">
+          <description>card numbers</description>
+          <pattern-type>
+            <predefined>
+              <pattern>
+                <entry name="credit-card-numbers">
+                  <file-type>
+                    <member>any</member>
+                  </file-type>
+                </entry>
+              </pattern>
+            </predefined>
+          </pattern-type>
+        </entry>
+      </data-objects>
+      <data-filtering>
+        <entry name="DF-1">
+          <data-capture>yes</data-capture>
+          <rules>
+            <entry name="r1">
+              <data-object>DO-CARDS</data-object>
+              <application>
+                <member>any</member>
+              </application>
+              <file-type>
+                <member>any</member>
+              </file-type>
+              <direction>both</direction>
+              <alert-threshold>1</alert-threshold>
+              <block-threshold>5</block-threshold>
+              <log-severity>high</log-severity>
+            </entry>
+          </rules>
+        </entry>
+      </data-filtering>
+      <sdwan-path-quality>
+        <entry name="PQ-VOICE">
+          <metric>
+            <latency>
+              <threshold>150</threshold>
+              <sensitivity>high</sensitivity>
+            </latency>
+            <pkt-loss>
+              <threshold>1</threshold>
+              <sensitivity>high</sensitivity>
+            </pkt-loss>
+          </metric>
+        </entry>
+      </sdwan-path-quality>
+      <sdwan-traffic-distribution>
+        <entry name="TD-BEST">
+          <traffic-distribution>Best Available Path</traffic-distribution>
+          <link-tags>
+            <entry name="broadband">
+              <weight>100</weight>
+            </entry>
+          </link-tags>
+        </entry>
+      </sdwan-traffic-distribution>
       <url-filtering>
         <entry name="Outbound-URL">
           <block>
@@ -472,6 +616,100 @@
         </entry>
       </decryption>
     </profiles>
+    <hip-objects>
+      <entry name="HIP-ENCRYPTED">
+        <description>disk encryption on</description>
+        <disk-encryption>
+          <criteria>
+            <is-installed>yes</is-installed>
+          </criteria>
+        </disk-encryption>
+      </entry>
+    </hip-objects>
+    <hip-profiles>
+      <entry name="HIP-MANAGED">
+        <match>"HIP-ENCRYPTED"</match>
+      </entry>
+    </hip-profiles>
+    <dynamic-user-group>
+      <entry name="DUG-RISKY">
+        <filter>'risky'</filter>
+        <description>flagged users</description>
+      </entry>
+    </dynamic-user-group>
+    <region>
+      <entry name="HQ">
+        <geo-location>
+          <latitude>37.42</latitude>
+          <longitude>-122.08</longitude>
+        </geo-location>
+        <address>
+          <member>192.0.2.0/24</member>
+        </address>
+      </entry>
+    </region>
+    <threats>
+      <spyware>
+        <entry name="15001">
+          <threatname>invented-beacon</threatname>
+          <severity>high</severity>
+          <direction>client2server</direction>
+          <default-action>
+            <drop/>
+          </default-action>
+          <signature>
+            <standard>
+              <entry name="s1">
+                <and-condition>
+                  <entry name="a1">
+                    <or-condition>
+                      <entry name="o1">
+                        <operator>
+                          <pattern-match>
+                            <context>http-req-headers</context>
+                            <pattern>invented-agent</pattern>
+                          </pattern-match>
+                        </operator>
+                      </entry>
+                    </or-condition>
+                  </entry>
+                </and-condition>
+                <order-free>no</order-free>
+                <scope>protocol-data-unit</scope>
+              </entry>
+            </standard>
+          </signature>
+        </entry>
+      </spyware>
+      <vulnerability>
+        <entry name="41001">
+          <threatname>invented-overflow</threatname>
+          <severity>critical</severity>
+          <direction>client2server</direction>
+          <affected-host>
+            <server>yes</server>
+          </affected-host>
+          <cve>
+            <member>CVE-0000-0001</member>
+          </cve>
+        </entry>
+      </vulnerability>
+    </threats>
+    <application>
+      <entry name="invented-app">
+        <category>business-systems</category>
+        <subcategory>database</subcategory>
+        <technology>client-server</technology>
+        <risk>2</risk>
+        <description>an invented application</description>
+        <default>
+          <port>
+            <member>tcp/7777</member>
+          </port>
+        </default>
+        <evasive-behavior>no</evasive-behavior>
+      </entry>
+    </application>
     <profile-group>
       <entry name="Outbound">
         <virus>
@@ -492,6 +730,11 @@
         <wildfire-analysis>
           <member>Outbound-WF</member>
         </wildfire-analysis>
+      </entry>
+      <entry name="AV-Only">
+        <virus>
+          <member>Mail-AV</member>
+        </virus>
       </entry>
       <entry name="Data-And-DNS">
         <data-filtering>
@@ -932,7 +1175,159 @@
                 </entry>
               </rules>
             </pbf>
+            <application-override>
+              <rules>
+                <entry name="AO-DB">
+                  <from>
+                    <member>TRUST</member>
+                  </from>
+                  <to>
+                    <member>VPN</member>
+                  </to>
+                  <source>
+                    <member>any</member>
+                  </source>
+                  <destination>
+                    <member>H-192.0.2.10</member>
+                  </destination>
+                  <protocol>tcp</protocol>
+                  <port>7777</port>
+                  <application>invented-app</application>
+                  <group-tag>WEB</group-tag>
+                </entry>
+              </rules>
+            </application-override>
+            <qos>
+              <rules>
+                <entry name="QOS-VOICE">
+                  <action>
+                    <class>2</class>
+                  </action>
+                  <from>
+                    <member>TRUST</member>
+                  </from>
+                  <description>voice first</description>
+                </entry>
+              </rules>
+            </qos>
+            <sdwan>
+              <rules>
+                <entry name="SDWAN-VOICE">
+                  <from>
+                    <member>TRUST</member>
+                  </from>
+                  <to>
+                    <member>VPN</member>
+                  </to>
+                  <source>
+                    <member>any</member>
+                  </source>
+                  <destination>
+                    <member>any</member>
+                  </destination>
+                  <application>
+                    <member>any</member>
+                  </application>
+                  <service>
+                    <member>any</member>
+                  </service>
+                  <path-quality-profile>PQ-VOICE</path-quality-profile>
+                  <action>
+                    <traffic-distribution-profile>TD-BEST</traffic-distribution-profile>
+                  </action>
+                </entry>
+              </rules>
+            </sdwan>
+            <dos>
+              <rules>
+                <entry name="DOS-PROTECT">
+                  <from>
+                    <zone>
+                      <member>UNTRUST</member>
+                    </zone>
+                  </from>
+                  <to>
+                    <zone>
+                      <member>TRUST</member>
+                    </zone>
+                  </to>
+                  <source>
+                    <member>any</member>
+                  </source>
+                  <destination>
+                    <member>any</member>
+                  </destination>
+                  <service>
+                    <member>any</member>
+                  </service>
+                  <action>
+                    <protect/>
+                  </action>
+                  <protection>
+                    <classified>
+                      <profile>DOS-CLASSIFIED</profile>
+                      <classification-criteria>
+                        <address>source-ip-only</address>
+                      </classification-criteria>
+                    </classified>
+                  </protection>
+                </entry>
+              </rules>
+            </dos>
+            <authentication>
+              <rules>
+                <entry name="AUTH-WEB">
+                  <from>
+                    <member>TRUST</member>
+                  </from>
+                  <to>
+                    <member>any</member>
+                  </to>
+                  <source>
+                    <member>any</member>
+                  </source>
+                  <destination>
+                    <member>any</member>
+                  </destination>
+                  <service>
+                    <member>service-http</member>
+                  </service>
+                  <authentication-enforcement>default-web-form</authentication-enforcement>
+                  <timeout>60</timeout>
+                  <group-tag>WEB</group-tag>
+                </entry>
+              </rules>
+            </authentication>
+            <network-packet-broker>
+              <rules>
+                <entry name="NPB-TLS">
+                  <from>
+                    <member>TRUST</member>
+                  </from>
+                  <to>
+                    <member>VPN</member>
+                  </to>
+                  <action>
+                    <packet-broker-profile>NPB-1</packet-broker-profile>
+                  </action>
+                  <traffic-type>
+                    <tls-decrypted>yes</tls-decrypted>
+                  </traffic-type>
+                </entry>
+              </rules>
+            </network-packet-broker>
           </pre-rulebase>
+          <post-rulebase>
+            <application-override>
+              <rules>
+                <entry name="AO-LATE">
+                  <protocol>udp</protocol>
+                  <port>7778</port>
+                  <application>invented-app</application>
+                </entry>
+              </rules>
+            </application-override>
+          </post-rulebase>
           <application-tag>
             <entry name="web-browsing">
               <tag>
@@ -1072,26 +1467,602 @@
       <template>
         <entry name="TPL-BASE">
           <config>
+            <shared>
+              <log-settings>
+                <syslog>
+                  <entry name="TPL-SYSLOG">
+                    <server>
+                      <entry name="s1">
+                        <server>192.0.2.80</server>
+                        <transport>UDP</transport>
+                        <port>514</port>
+                        <format>BSD</format>
+                        <facility>LOG_USER</facility>
+                      </entry>
+                    </server>
+                  </entry>
+                </syslog>
+                <config>
+                  <match-list>
+                    <entry name="CFG-ALL">
+                      <filter>All Logs</filter>
+                      <send-syslog>
+                        <member>TPL-SYSLOG</member>
+                      </send-syslog>
+                    </entry>
+                  </match-list>
+                </config>
+              </log-settings>
+              <server-profile>
+                <radius>
+                  <entry name="RADIUS-1">
+                    <server>
+                      <entry name="r1">
+                        <ip-address>192.0.2.30</ip-address>
+                        <port>1812</port>
+                        <secret>-AQ==inventedencryptedvalue</secret>
+                      </entry>
+                    </server>
+                    <protocol>
+                      <PAP/>
+                    </protocol>
+                    <timeout>5</timeout>
+                    <retries>3</retries>
+                  </entry>
+                </radius>
+                <ldap>
+                  <entry name="LDAP-1">
+                    <server>
+                      <entry name="dc1">
+                        <address>dc1.example.com</address>
+                        <port>636</port>
+                      </entry>
+                    </server>
+                    <base>DC=example,DC=com</base>
+                    <bind-dn>svc-fw@example.com</bind-dn>
+                    <bind-password>-AQ==inventedencryptedvalue</bind-password>
+                    <ssl>yes</ssl>
+                    <ldap-type>active-directory</ldap-type>
+                  </entry>
+                </ldap>
+              </server-profile>
+              <certificate>
+                <entry name="CA-ROOT">
+                  <common-name>Example Root CA</common-name>
+                  <algorithm>RSA</algorithm>
+                  <ca>yes</ca>
+                  <issuer>/CN=Example Root CA</issuer>
+                  <subject>/CN=Example Root CA</subject>
+                  <expiry-epoch>1893456000</expiry-epoch>
+                  <public-key>-----BEGIN CERTIFICATE-----inventedcertificate-----END CERTIFICATE-----</public-key>
+                  <private-key>-AQ==inventedencryptedvalue</private-key>
+                </entry>
+              </certificate>
+              <certificate-profile>
+                <entry name="CERT-PROF">
+                  <CA>
+                    <entry name="CA-ROOT">
+                      <default-ocsp-url>http://ocsp.example.com</default-ocsp-url>
+                    </entry>
+                  </CA>
+                  <use-ocsp>yes</use-ocsp>
+                  <username-field>
+                    <subject>common-name</subject>
+                  </username-field>
+                </entry>
+              </certificate-profile>
+              <ssl-tls-service-profile>
+                <entry name="TLS-MGMT">
+                  <certificate>CA-ROOT</certificate>
+                  <protocol-settings>
+                    <min-version>tls1-2</min-version>
+                    <max-version>max</max-version>
+                  </protocol-settings>
+                </entry>
+              </ssl-tls-service-profile>
+              <authentication-profile>
+                <entry name="AUTH-RADIUS">
+                  <method>
+                    <radius>
+                      <server-profile>RADIUS-1</server-profile>
+                    </radius>
+                  </method>
+                  <lockout>
+                    <failed-attempts>5</failed-attempts>
+                    <lockout-time>10</lockout-time>
+                  </lockout>
+                  <allow-list>
+                    <member>all</member>
+                  </allow-list>
+                </entry>
+              </authentication-profile>
+              <authentication-sequence>
+                <entry name="AUTH-SEQ">
+                  <authentication-profiles>
+                    <member>AUTH-RADIUS</member>
+                  </authentication-profiles>
+                </entry>
+              </authentication-sequence>
+              <local-user-database>
+                <user>
+                  <entry name="localadmin">
+                    <phash>$5$inventedsalt$inventedhashvalue0000000000000000000000000</phash>
+                  </entry>
+                </user>
+                <user-group>
+                  <entry name="local-group">
+                    <user>
+                      <member>localadmin</member>
+                    </user>
+                  </entry>
+                </user-group>
+              </local-user-database>
+              <ssl-decrypt>
+                <forward-trust-certificate>
+                  <rsa>CA-ROOT</rsa>
+                </forward-trust-certificate>
+                <ssl-exclude-cert>
+                  <entry name="*.example.com">
+                    <description>pinned</description>
+                    <exclude>yes</exclude>
+                  </entry>
+                </ssl-exclude-cert>
+              </ssl-decrypt>
+            </shared>
             <devices>
               <entry name="localhost.localdomain">
                 <network>
                   <interface>
                     <ethernet>
-                      <entry name="ethernet1/1"/>
-                      <entry name="ethernet1/2"/>
+                      <entry name="ethernet1/1">
+                        <layer3>
+                          <ip>
+                            <entry name="198.51.100.2/24"/>
+                          </ip>
+                          <interface-management-profile>MGMT-PING</interface-management-profile>
+                          <ndp-proxy>
+                            <enabled>no</enabled>
+                          </ndp-proxy>
+                        </layer3>
+                        <comment>untrust</comment>
+                      </entry>
+                      <entry name="ethernet1/2">
+                        <layer3>
+                          <dhcp-client>
+                            <create-default-route>no</create-default-route>
+                          </dhcp-client>
+                          <units>
+                            <entry name="ethernet1/2.10">
+                              <tag>10</tag>
+                              <ip>
+                                <entry name="192.0.2.1/26"/>
+                              </ip>
+                              <comment>users</comment>
+                            </entry>
+                          </units>
+                        </layer3>
+                      </entry>
+                      <entry name="ethernet1/3">
+                        <layer2>
+                          <units>
+                            <entry name="ethernet1/3.20">
+                              <tag>20</tag>
+                            </entry>
+                          </units>
+                        </layer2>
+                      </entry>
+                      <entry name="ethernet1/4">
+                        <aggregate-group>ae1</aggregate-group>
+                      </entry>
                     </ethernet>
+                    <aggregate-ethernet>
+                      <entry name="ae1">
+                        <layer3>
+                          <ip>
+                            <entry name="203.0.113.1/30"/>
+                          </ip>
+                          <lacp>
+                            <enable>yes</enable>
+                            <mode>active</mode>
+                          </lacp>
+                          <units>
+                            <entry name="ae1.5">
+                              <tag>5</tag>
+                            </entry>
+                          </units>
+                        </layer3>
+                      </entry>
+                    </aggregate-ethernet>
+                    <loopback>
+                      <units>
+                        <entry name="loopback.1">
+                          <ip>
+                            <entry name="192.0.2.250"/>
+                          </ip>
+                        </entry>
+                      </units>
+                    </loopback>
+                    <tunnel>
+                      <units>
+                        <entry name="tunnel.1">
+                          <comment>to hub</comment>
+                        </entry>
+                      </units>
+                    </tunnel>
+                    <vlan>
+                      <units>
+                        <entry name="vlan.30">
+                          <ip>
+                            <entry name="192.0.2.129/26"/>
+                          </ip>
+                        </entry>
+                      </units>
+                    </vlan>
                   </interface>
+                  <profiles>
+                    <interface-management-profile>
+                      <entry name="MGMT-PING">
+                        <ping>yes</ping>
+                        <https>no</https>
+                        <permitted-ip>
+                          <entry name="192.0.2.0/24"/>
+                        </permitted-ip>
+                      </entry>
+                    </interface-management-profile>
+                    <zone-protection-profile>
+                      <entry name="ZP-DEFAULT">
+                        <flood>
+                          <udp>
+                            <enable>yes</enable>
+                            <red>
+                              <alarm-rate>10000</alarm-rate>
+                              <activate-rate>10000</activate-rate>
+                              <maximal-rate>40000</maximal-rate>
+                            </red>
+                          </udp>
+                        </flood>
+                        <scan>
+                          <entry name="8001">
+                            <action>
+                              <alert/>
+                            </action>
+                            <interval>2</interval>
+                            <threshold>100</threshold>
+                          </entry>
+                        </scan>
+                        <discard-ip-spoof>yes</discard-ip-spoof>
+                        <remove-tcp-timestamp>yes</remove-tcp-timestamp>
+                        <strip-mptcp-option>global</strip-mptcp-option>
+                      </entry>
+                    </zone-protection-profile>
+                  </profiles>
+                  <ike>
+                    <crypto-profiles>
+                      <ike-crypto-profiles>
+                        <entry name="IKE-AES">
+                          <hash>
+                            <member>sha256</member>
+                          </hash>
+                          <dh-group>
+                            <member>group14</member>
+                          </dh-group>
+                          <encryption>
+                            <member>aes-256-cbc</member>
+                          </encryption>
+                          <lifetime>
+                            <hours>8</hours>
+                          </lifetime>
+                        </entry>
+                      </ike-crypto-profiles>
+                      <ipsec-crypto-profiles>
+                        <entry name="IPSEC-AES">
+                          <esp>
+                            <authentication>
+                              <member>sha256</member>
+                            </authentication>
+                            <encryption>
+                              <member>aes-256-gcm</member>
+                            </encryption>
+                          </esp>
+                          <dh-group>group14</dh-group>
+                          <lifetime>
+                            <hours>1</hours>
+                          </lifetime>
+                        </entry>
+                      </ipsec-crypto-profiles>
+                    </crypto-profiles>
+                    <gateway>
+                      <entry name="GW-HUB">
+                        <authentication>
+                          <pre-shared-key>
+                            <key>-AQ==inventedencryptedvalue</key>
+                          </pre-shared-key>
+                        </authentication>
+                        <protocol>
+                          <ikev2>
+                            <ike-crypto-profile>IKE-AES</ike-crypto-profile>
+                            <dpd>
+                              <enable>yes</enable>
+                            </dpd>
+                          </ikev2>
+                          <version>ikev2</version>
+                        </protocol>
+                        <local-address>
+                          <interface>ethernet1/1</interface>
+                        </local-address>
+                        <peer-address>
+                          <ip>203.0.113.9</ip>
+                        </peer-address>
+                      </entry>
+                    </gateway>
+                  </ike>
+                  <tunnel>
+                    <ipsec>
+                      <entry name="IPSEC-HUB">
+                        <auto-key>
+                          <ike-gateway>
+                            <entry name="GW-HUB"/>
+                          </ike-gateway>
+                          <ipsec-crypto-profile>IPSEC-AES</ipsec-crypto-profile>
+                          <proxy-id>
+                            <entry name="p1">
+                              <local>192.0.2.0/26</local>
+                              <remote>198.51.100.0/24</remote>
+                            </entry>
+                          </proxy-id>
+                        </auto-key>
+                        <tunnel-interface>tunnel.1</tunnel-interface>
+                        <anti-replay>yes</anti-replay>
+                      </entry>
+                    </ipsec>
+                    <gre>
+                      <entry name="GRE-1">
+                        <tunnel-interface>tunnel.1</tunnel-interface>
+                        <local-address>
+                          <interface>ethernet1/1</interface>
+                        </local-address>
+                        <peer-address>
+                          <ip>203.0.113.10</ip>
+                        </peer-address>
+                        <ttl>64</ttl>
+                      </entry>
+                    </gre>
+                  </tunnel>
+                  <virtual-router>
+                    <entry name="default">
+                      <interface>
+                        <member>ethernet1/1</member>
+                        <member>tunnel.1</member>
+                      </interface>
+                      <routing-table>
+                        <ip>
+                          <static-route>
+                            <entry name="default-route">
+                              <destination>0.0.0.0/0</destination>
+                              <interface>ethernet1/1</interface>
+                              <nexthop>
+                                <ip-address>198.51.100.1</ip-address>
+                              </nexthop>
+                              <metric>10</metric>
+                            </entry>
+                          </static-route>
+                        </ip>
+                      </routing-table>
+                    </entry>
+                  </virtual-router>
+                  <logical-router>
+                    <entry name="lr-1">
+                      <vrf>
+                        <entry name="default">
+                          <interface>
+                            <member>loopback.1</member>
+                          </interface>
+                          <routing-table>
+                            <ip>
+                              <static-route>
+                                <entry name="to-hub">
+                                  <destination>198.51.100.0/24</destination>
+                                  <interface>tunnel.1</interface>
+                                </entry>
+                              </static-route>
+                            </ip>
+                          </routing-table>
+                          <ecmp>
+                            <enable>yes</enable>
+                            <max-path>2</max-path>
+                          </ecmp>
+                        </entry>
+                      </vrf>
+                    </entry>
+                  </logical-router>
+                  <routing-profile>
+                    <bgp>
+                      <auth-profile>
+                        <entry name="BGP-AUTH">
+                          <secret>-AQ==inventedencryptedvalue</secret>
+                        </entry>
+                      </auth-profile>
+                    </bgp>
+                    <filters>
+                      <prefix-list>
+                        <entry name="PL-DEFAULT">
+                          <type>
+                            <ipv4>
+                              <ipv4-entry>
+                                <entry name="10">
+                                  <action>permit</action>
+                                  <prefix>
+                                    <entry>
+                                      <network>0.0.0.0/0</network>
+                                      <less-than-or-equal>32</less-than-or-equal>
+                                    </entry>
+                                  </prefix>
+                                </entry>
+                              </ipv4-entry>
+                            </ipv4>
+                          </type>
+                        </entry>
+                      </prefix-list>
+                    </filters>
+                  </routing-profile>
+                  <dns-proxy>
+                    <entry name="DNS-PROXY">
+                      <enabled>yes</enabled>
+                      <default>
+                        <primary>192.0.2.53</primary>
+                      </default>
+                      <interface>
+                        <member>ethernet1/2.10</member>
+                      </interface>
+                    </entry>
+                  </dns-proxy>
+                  <qos>
+                    <profile>
+                      <entry name="QOS-1">
+                        <aggregate-bandwidth>
+                          <egress-max>100</egress-max>
+                        </aggregate-bandwidth>
+                      </entry>
+                    </profile>
+                  </qos>
+                  <dhcp>
+                    <interface>
+                      <entry name="ethernet1/2.10">
+                        <server>
+                          <mode>enabled</mode>
+                          <ip-pool>
+                            <member>192.0.2.10-192.0.2.50</member>
+                          </ip-pool>
+                          <option>
+                            <gateway>192.0.2.1</gateway>
+                            <lease>
+                              <timeout>720</timeout>
+                            </lease>
+                          </option>
+                        </server>
+                      </entry>
+                    </interface>
+                  </dhcp>
+                  <lldp>
+                    <enable>yes</enable>
+                  </lldp>
                 </network>
                 <deviceconfig>
                   <system>
                     <timezone>UTC</timezone>
+                    <domain>example.com</domain>
+                    <hostname>fw-template</hostname>
+                    <login-banner>authorized use only</login-banner>
+                    <dns-setting>
+                      <servers>
+                        <primary>192.0.2.53</primary>
+                        <secondary>198.51.100.53</secondary>
+                      </servers>
+                    </dns-setting>
+                    <ntp-servers>
+                      <primary-ntp-server>
+                        <ntp-server-address>192.0.2.123</ntp-server-address>
+                        <authentication-type>
+                          <symmetric-key>
+                            <key-id>1</key-id>
+                            <algorithm>
+                              <sha1>
+                                <authentication-key>-AQ==inventedencryptedvalue</authentication-key>
+                              </sha1>
+                            </algorithm>
+                          </symmetric-key>
+                        </authentication-type>
+                      </primary-ntp-server>
+                    </ntp-servers>
+                    <motd-and-banner>
+                      <motd-enable>yes</motd-enable>
+                      <message>maintenance window on sundays</message>
+                      <banner-header-text-color>color18</banner-header-text-color>
+                    </motd-and-banner>
+                    <update-schedule>
+                      <threats>
+                        <recurring>
+                          <daily>
+                            <at>02:00</at>
+                            <action>download-and-install</action>
+                          </daily>
+                        </recurring>
+                      </threats>
+                    </update-schedule>
+                    <permitted-ip>
+                      <entry name="192.0.2.0/24"/>
+                    </permitted-ip>
+                    <panorama>
+                      <local-panorama>
+                        <panorama-server>192.0.2.200</panorama-server>
+                      </local-panorama>
+                    </panorama>
                   </system>
+                  <setting>
+                    <session>
+                      <timeout-tcp>1800</timeout-tcp>
+                      <packet-buffer-protection-enable>yes</packet-buffer-protection-enable>
+                    </session>
+                    <tcp>
+                      <urgent-data>clear</urgent-data>
+                    </tcp>
+                    <config>
+                      <rematch>yes</rematch>
+                    </config>
+                    <ctd>
+                      <strip-x-fwd-for>yes</strip-x-fwd-for>
+                    </ctd>
+                    <management>
+                      <auto-acquire-commit-lock>yes</auto-acquire-commit-lock>
+                      <idle-timeout>30</idle-timeout>
+                    </management>
+                  </setting>
                 </deviceconfig>
                 <vsys>
-                  <entry name="vsys1"/>
+                  <entry name="vsys1">
+                    <zone>
+                      <entry name="TRUST">
+                        <network>
+                          <layer3>
+                            <member>ethernet1/2.10</member>
+                            <member>vlan.30</member>
+                          </layer3>
+                          <zone-protection-profile>ZP-DEFAULT</zone-protection-profile>
+                        </network>
+                        <enable-user-identification>yes</enable-user-identification>
+                      </entry>
+                      <entry name="VPN">
+                        <network>
+                          <layer3>
+                            <member>tunnel.1</member>
+                          </layer3>
+                        </network>
+                      </entry>
+                    </zone>
+                    <captive-portal>
+                      <authentication-profile>AUTH-RADIUS</authentication-profile>
+                      <ssl-tls-service-profile>TLS-MGMT</ssl-tls-service-profile>
+                      <idle-timer>15</idle-timer>
+                      <timer>60</timer>
+                    </captive-portal>
+                    <import>
+                      <network>
+                        <interface>
+                          <member>ethernet1/1</member>
+                        </interface>
+                      </network>
+                    </import>
+                  </entry>
                 </vsys>
               </entry>
             </devices>
+            <mgt-config>
+              <users>
+                <entry name="tpl-admin">
+                  <phash>$5$inventedsalt$inventedhashvalue0000000000000000000000000</phash>
+                </entry>
+              </users>
+            </mgt-config>
           </config>
           <variable>
             <entry name="$GW">
@@ -1112,7 +2083,41 @@
             </entry>
           </variable>
         </entry>
+        <entry name="TPL-NET">
+          <config>
+            <devices>
+              <entry name="localhost.localdomain">
+                <network>
+                  <interface>
+                    <ethernet>
+                      <entry name="ethernet1/1">
+                        <comment>overridden by TPL-BASE</comment>
+                        <link-speed>1000</link-speed>
+                      </entry>
+                      <entry name="ethernet1/5">
+                        <tap/>
+                      </entry>
+                    </ethernet>
+                  </interface>
+                </network>
+              </entry>
+            </devices>
+          </config>
+        </entry>
         <entry name="TPL-UNUSED">
+          <config>
+            <devices>
+              <entry name="localhost.localdomain">
+                <network>
+                  <dns-proxy>
+                    <entry name="UNUSED-PROXY">
+                      <enabled>yes</enabled>
+                    </entry>
+                  </dns-proxy>
+                </network>
+              </entry>
+            </devices>
+          </config>
           <variable>
             <entry name="$LONELY">
               <type>
@@ -1126,7 +2131,19 @@
         <entry name="STK-BRANCH">
           <templates>
             <member>TPL-BASE</member>
+            <member>TPL-NET</member>
           </templates>
+          <config>
+            <devices>
+              <entry name="localhost.localdomain">
+                <deviceconfig>
+                  <system>
+                    <timezone>America/New_York</timezone>
+                  </system>
+                </deviceconfig>
+              </entry>
+            </devices>
+          </config>
           <variable>
             <entry name="$GW">
               <type>
@@ -1138,7 +2155,26 @@
         <entry name="STK-STORE">
           <templates>
             <member>TPL-BASE</member>
+            <member>TPL-NET</member>
           </templates>
+          <config>
+            <devices>
+              <entry name="localhost.localdomain">
+                <deviceconfig>
+                  <system>
+                    <timezone>America/New_York</timezone>
+                  </system>
+                </deviceconfig>
+              </entry>
+            </devices>
+          </config>
+          <variable>
+            <entry name="$GW">
+              <type>
+                <ip-netmask>192.0.2.1</ip-netmask>
+              </type>
+            </entry>
+          </variable>
         </entry>
       </template-stack>
     </entry>

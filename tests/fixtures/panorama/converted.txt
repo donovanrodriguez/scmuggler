@@ -1,0 +1,3132 @@
+# ngfw-shared/addresses
+- folder: ngfw-shared
+  fqdn: www.example.com
+  name: FQDN-EXAMPLE
+- description: web server
+  folder: ngfw-shared
+  ip_netmask: "192.0.2.10"
+  name: H-192.0.2.10
+  tag:
+    - WEB
+- folder: ngfw-shared
+  ip_range: "198.51.100.1-198.51.100.20"
+  name: RANGE-DOC
+- folder: ngfw-shared
+  ip_wildcard: 10.0.0.0/0.0.255.0
+  name: WILDCARD-DOC
+# ngfw-shared/address-groups
+- dynamic:
+    filter: "'WEB'"
+  folder: ngfw-shared
+  name: G-DYNAMIC
+  tag:
+    - WEB
+- folder: ngfw-shared
+  name: G-STATIC
+  static:
+    - H-192.0.2.10
+    - FQDN-EXAMPLE
+# ngfw-shared/services
+- folder: ngfw-shared
+  name: TCP-8443
+  protocol:
+    tcp:
+      port: "8443"
+  tag:
+    - WEB
+- description: alternate ssh
+  folder: ngfw-shared
+  name: TCP-SSH-ALT
+  protocol:
+    tcp:
+      override:
+        halfclose_timeout: 30
+        timeout: 600
+        timewait_timeout: 10
+      port: "2222"
+      source_port: "1024-65535"
+- folder: ngfw-shared
+  name: UDP-5000
+  protocol:
+    udp:
+      override:
+        timeout: 60
+      port: "5000"
+# ngfw-shared/service-groups
+- folder: ngfw-shared
+  members:
+    - TCP-SSH-ALT
+  name: SG-TAGGED
+  tag:
+    - WEB
+- folder: ngfw-shared
+  members:
+    - TCP-8443
+    - UDP-5000
+  name: SG-WEB
+# ngfw-shared/tags
+- color: Red
+  comments: blocked traffic
+  folder: ngfw-shared
+  name: BLOCK
+- folder: ngfw-shared
+  name: ODD
+- color: Lime
+  folder: ngfw-shared
+  name: WEB
+# ngfw-shared/regions
+- address:
+    - 192.0.2.0/24
+  folder: ngfw-shared
+  geo_location:
+    latitude: 37.42
+    longitude: -122.08
+  name: HQ
+# ngfw-shared/schedules
+- folder: ngfw-shared
+  name: NIGHTLY
+  schedule_type:
+    recurring:
+      daily:
+        - "01:00-03:00"
+- folder: ngfw-shared
+  name: ONCE
+  schedule_type:
+    non_recurring:
+      - 2026/01/01@00:00-2026/01/02@00:00
+- folder: ngfw-shared
+  name: WORK-HOURS
+  schedule_type:
+    recurring:
+      weekly:
+        monday:
+          - "08:00-17:00"
+# ngfw-shared/application-filters
+- category:
+    - networking
+  evasive: true
+  folder: ngfw-shared
+  name: AF-RISKY
+  risk:
+    - 4
+    - 5
+# ngfw-shared/application-groups
+- folder: ngfw-shared
+  members:
+    - web-browsing
+    - ssl
+  name: AG-WEB
+# ngfw-shared/external-dynamic-lists
+- folder: ngfw-shared
+  name: EDL-BLOCK
+  type:
+    ip:
+      auth:
+        password: <secret not exported>
+        username: edl-user
+      recurring:
+        five_minute: {}
+      url: https://lists.example.com/block.txt
+# ngfw-shared/url-categories
+- folder: ngfw-shared
+  list:
+    - www.example.com
+  name: Allow
+  type: URL List
+# ngfw-shared/hip-objects
+- description: disk encryption on
+  disk_encryption:
+    criteria:
+      is_installed: true
+  folder: ngfw-shared
+  name: HIP-ENCRYPTED
+# ngfw-shared/hip-profiles
+- folder: ngfw-shared
+  match: "\"HIP-ENCRYPTED\""
+  name: HIP-MANAGED
+# ngfw-shared/dynamic-user-groups
+- description: flagged users
+  filter: "'risky'"
+  folder: ngfw-shared
+  name: DUG-RISKY
+# ngfw-shared/syslog-server-profiles
+- folder: ngfw-shared
+  name: SYSLOG-1
+  server: []
+# ngfw-shared/http-server-profiles
+- folder: ngfw-shared
+  format:
+    system:
+      name: system-format
+      payload: $opaque
+      url_format: <secret not exported>
+  name: HTTP-HOOK
+  server:
+    - address: hooks.example.com
+      http_method: POST
+      name: h1
+      port: 443
+      protocol: HTTPS
+# ngfw-shared/log-forwarding-profiles
+- folder: ngfw-shared
+  match_list:
+    - filter: All Logs
+      log_type: traffic
+      name: traffic
+  name: default
+# ngfw-shared/system-match-list
+- filter: (severity geq critical)
+  folder: ngfw-shared
+  name: SYS-CRITICAL
+  send_http:
+    - HTTP-HOOK
+  send_to_panorama: true
+# ngfw-shared/sdwan-path-quality-profiles
+- folder: ngfw-shared
+  metric:
+    latency:
+      sensitivity: high
+      threshold: 150
+    pkt_loss:
+      sensitivity: high
+      threshold: 1
+  name: PQ-VOICE
+# ngfw-shared/sdwan-traffic-distribution-profiles
+- folder: ngfw-shared
+  link_tags:
+    - name: broadband
+      weight: 100
+  name: TD-BEST
+  traffic_distribution: Best Available Path
+# ngfw-shared/anti-spyware-profiles
+- folder: ngfw-shared
+  name: Alert-Only-AS
+  rules:
+    - action:
+        alert: {}
+      category: any
+      name: Alert-All
+      packet_capture: disable
+      severity:
+        - any
+      threat_name: any
+- cloud_inline_analysis: true
+  folder: ngfw-shared
+  mica_engine_spyware_enabled:
+    - inline_policy_action: alert
+      name: HTTP Command and Control detector
+  name: Outbound-AS
+  rules:
+    - action:
+        reset_both: {}
+      category: any
+      name: Block-Critical
+      packet_capture: single-packet
+      severity:
+        - critical
+        - high
+      threat_name: any
+    - action: {}
+      category: any
+      name: Default-Low
+      packet_capture: disable
+      severity:
+        - low
+      threat_name: any
+  threat_exception:
+    - action:
+        default: {}
+      name: "10001"
+      packet_capture: disable
+# ngfw-shared/vulnerability-protection-profiles
+- folder: ngfw-shared
+  name: Mixed-VP
+  rules:
+    - action:
+        alert: {}
+      category: any
+      cve:
+        - any
+      host: client
+      name: Alert-Medium
+      packet_capture: disable
+      severity:
+        - medium
+      threat_name: any
+      vendor_id:
+        - any
+    - action: {}
+      category: any
+      cve:
+        - any
+      host: any
+      name: Default-Low
+      packet_capture: disable
+      severity:
+        - low
+      threat_name: any
+      vendor_id:
+        - any
+  threat_exception:
+    - action:
+        alert: {}
+      exempt_ip:
+        - name: "192.0.2.50"
+      name: "30001"
+      packet_capture: disable
+- folder: ngfw-shared
+  name: Outbound-VP
+  rules:
+    - action:
+        reset_both: {}
+      category: any
+      cve:
+        - any
+      host: any
+      name: Block-Critical
+      packet_capture: disable
+      severity:
+        - critical
+      threat_name: any
+      vendor_id:
+        - any
+# ngfw-shared/wildfire-anti-virus-profiles
+- description: mail wildfire
+  folder: ngfw-shared
+  mlav_exception:
+    - description: false positive
+      filename: invented.exe
+      name: mlav-1
+  name: Mail-AV
+  packet_capture: true
+  rules:
+    - analysis: public-cloud
+      application:
+        - smtp
+      direction: both
+      name: mail
+- folder: ngfw-shared
+  name: Outbound-AV
+- folder: ngfw-shared
+  name: Outbound-WF
+  rules:
+    - analysis: public-cloud
+      application:
+        - any
+      direction: both
+      file_type:
+        - any
+      name: All
+# ngfw-shared/dns-security-profiles
+- botnet_domains:
+    sinkhole: {}
+  folder: ngfw-shared
+  name: Outbound-AS
+# ngfw-shared/file-blocking-profiles
+- folder: ngfw-shared
+  name: Outbound-FB
+  rules:
+    - action: block
+      application:
+        - any
+      direction: both
+      file_type:
+        - exe
+        - dll
+      name: Block-PE
+# ngfw-shared/url-access-profiles
+- alert:
+    - news
+  cloud_inline_cat: true
+  credential_enforcement:
+    alert:
+      - news
+    log_severity: medium
+    mode:
+      disabled: {}
+  folder: ngfw-shared
+  local_inline_cat: true
+  log_http_hdr_referer: true
+  log_http_hdr_user_agent: true
+  name: Inline-URL
+- alert:
+    - news
+  block:
+    - malware
+  credential_enforcement:
+    block:
+      - malware
+    log_severity: high
+    mode:
+      ip_user: {}
+  folder: ngfw-shared
+  log_http_hdr_xff: true
+  name: Outbound-URL
+# ngfw-shared/data-objects
+- description: card numbers
+  folder: ngfw-shared
+  name: DO-CARDS
+  pattern_type:
+    predefined:
+      pattern:
+        - file_type:
+            - any
+          name: credit-card-numbers
+# ngfw-shared/data-filtering-profiles
+- data_capture: true
+  folder: ngfw-shared
+  name: DF-1
+  rules:
+    - alert_threshold: 1
+      application:
+        - any
+      block_threshold: 5
+      data_object: DO-CARDS
+      direction: both
+      file_type:
+        - any
+      log_severity: high
+      name: r1
+# ngfw-shared/decryption-profiles
+- folder: ngfw-shared
+  name: Decrypt-Default
+  ssl_forward_proxy:
+    block_expired_certificate: true
+  ssl_protocol_settings:
+    enc_algo_rc4: false
+    min_version: tls1-2
+- folder: ngfw-shared
+  name: Decrypt-Full
+  ssl_forward_proxy:
+    block_expired_certificate: true
+    block_timeout_cert: true
+    block_unknown_cert: true
+    block_unsupported_cipher: true
+    block_unsupported_version: true
+    block_untrusted_issuer: true
+  ssl_inbound_proxy:
+    block_unsupported_cipher: false
+    block_unsupported_version: false
+  ssl_no_proxy:
+    block_expired_certificate: true
+    block_untrusted_issuer: true
+  ssl_protocol_settings:
+    auth_algo_sha1: false
+    enc_algo_3des: false
+    keyxchg_algo_rsa: false
+    max_version: max
+    min_version: tls1-2
+# ngfw-shared/dos-protection-profiles
+- description: per source
+  flood:
+    tcp_syn:
+      enable: true
+      syn_cookies:
+        activate_rate: 10000
+        alarm_rate: 10000
+        block:
+          duration: 300
+        maximal_rate: 40000
+  folder: ngfw-shared
+  name: DOS-CLASSIFIED
+  resource:
+    sessions:
+      enabled: true
+      max_concurrent_limit: 32768
+  type: classified
+# ngfw-shared/profile-groups
+- folder: ngfw-shared
+  name: AV-Only
+  virus_and_wildfire_analysis:
+    - Mail-AV
+- data_filtering:
+    - DF-1
+  dns_security:
+    - DNS-1
+  folder: ngfw-shared
+  name: Data-And-DNS
+- dns_security:
+    - Outbound-AS
+  file_blocking:
+    - Outbound-FB
+  folder: ngfw-shared
+  name: Outbound
+  spyware:
+    - Outbound-AS
+  url_filtering:
+    - Outbound-URL
+  virus_and_wildfire_analysis:
+    - Outbound-WF
+  vulnerability:
+    - Outbound-VP
+# ngfw-shared/security-rules
+- action: deny
+  application:
+    - any
+  category:
+    - any
+  destination:
+    - any
+  destination_hip:
+    - any
+  disabled: false
+  folder: ngfw-shared
+  from:
+    - any
+  log_end: true
+  log_start: false
+  name: DENY-BAD
+  service:
+    - any
+  source:
+    - EDL-BLOCK
+  source_hip:
+    - any
+  source_user:
+    - any
+  tag:
+    - BLOCK
+  to:
+    - any
+# ngfw-shared/security-rules-post
+- action: allow
+  application:
+    - any
+  category:
+    - any
+  destination:
+    - any
+  folder: ngfw-shared
+  from:
+    - any
+  log_setting: default
+  name: LOG-ALL
+  service:
+    - application-default
+  source:
+    - any
+  source_user:
+    - any
+  to:
+    - any
+# ngfw-shared/anti-spyware-signatures
+- default_action:
+    drop: {}
+  direction: client2server
+  folder: ngfw-shared
+  severity: high
+  signature:
+    standard:
+      - and_condition:
+          - name: a1
+            or_condition:
+              - name: o1
+                operator:
+                  pattern_match:
+                    context: http-req-headers
+                    pattern: invented-agent
+        name: s1
+        order_free: false
+        scope: protocol-data-unit
+  threat_id: "15001"
+  threatname: invented-beacon
+# ngfw-shared/applications
+- category: business-systems
+  default:
+    port:
+      - tcp/7777
+  description: an invented application
+  evasive_behavior: false
+  folder: ngfw-shared
+  name: invented-app
+  risk: 2
+  subcategory: database
+  technology: client-server
+# ngfw-shared/vulnerability-protection-signatures
+- affected_host:
+    server: true
+  cve:
+    - CVE-0000-0001
+  direction: client2server
+  folder: ngfw-shared
+  severity: critical
+  threat_id: "41001"
+  threatname: invented-overflow
+# DG-BRANCH/addresses
+- folder: ngfw-shared
+  fqdn: www.example.com
+  name: FQDN-EXAMPLE
+- description: web server
+  folder: ngfw-shared
+  ip_netmask: "192.0.2.10"
+  name: H-192.0.2.10
+  tag:
+    - WEB
+- folder: DG-BRANCH
+  ip_netmask: 203.0.113.0/24
+  name: N-BRANCH
+- folder: ngfw-shared
+  ip_range: "198.51.100.1-198.51.100.20"
+  name: RANGE-DOC
+- folder: ngfw-shared
+  ip_wildcard: 10.0.0.0/0.0.255.0
+  name: WILDCARD-DOC
+# DG-BRANCH/address-groups
+- dynamic:
+    filter: "'WEB'"
+  folder: ngfw-shared
+  name: G-DYNAMIC
+  tag:
+    - WEB
+- folder: ngfw-shared
+  name: G-STATIC
+  static:
+    - H-192.0.2.10
+    - FQDN-EXAMPLE
+# DG-BRANCH/services
+- folder: ngfw-shared
+  name: TCP-8443
+  protocol:
+    tcp:
+      port: "8443"
+  tag:
+    - WEB
+- description: alternate ssh
+  folder: ngfw-shared
+  name: TCP-SSH-ALT
+  protocol:
+    tcp:
+      override:
+        halfclose_timeout: 30
+        timeout: 600
+        timewait_timeout: 10
+      port: "2222"
+      source_port: "1024-65535"
+- folder: ngfw-shared
+  name: UDP-5000
+  protocol:
+    udp:
+      override:
+        timeout: 60
+      port: "5000"
+# DG-BRANCH/service-groups
+- folder: ngfw-shared
+  members:
+    - TCP-SSH-ALT
+  name: SG-TAGGED
+  tag:
+    - WEB
+- folder: ngfw-shared
+  members:
+    - TCP-8443
+    - UDP-5000
+  name: SG-WEB
+# DG-BRANCH/tags
+- color: Red
+  comments: blocked traffic
+  folder: ngfw-shared
+  name: BLOCK
+- folder: ngfw-shared
+  name: ODD
+- color: Lime
+  folder: ngfw-shared
+  name: WEB
+# DG-BRANCH/regions
+- address:
+    - 192.0.2.0/24
+  folder: ngfw-shared
+  geo_location:
+    latitude: 37.42
+    longitude: -122.08
+  name: HQ
+# DG-BRANCH/schedules
+- folder: ngfw-shared
+  name: NIGHTLY
+  schedule_type:
+    recurring:
+      daily:
+        - "01:00-03:00"
+- folder: ngfw-shared
+  name: ONCE
+  schedule_type:
+    non_recurring:
+      - 2026/01/01@00:00-2026/01/02@00:00
+- folder: ngfw-shared
+  name: WORK-HOURS
+  schedule_type:
+    recurring:
+      weekly:
+        monday:
+          - "08:00-17:00"
+# DG-BRANCH/certificates
+- algorithm: RSA
+  ca: "true"
+  common_name: Example Root CA
+  expiry_epoch: "1893456000"
+  folder: DG-BRANCH
+  issuer: /CN=Example Root CA
+  name: CA-ROOT
+  public_key: "-----BEGIN CERTIFICATE-----inventedcertificate-----END CERTIFICATE-----"
+  subject: /CN=Example Root CA
+# DG-BRANCH/certificate-profiles
+- ca_certificates:
+    - default_ocsp_url: http://ocsp.example.com
+      name: CA-ROOT
+  folder: DG-BRANCH
+  name: CERT-PROF
+  use_ocsp: true
+  username_field:
+    subject: common-name
+# DG-BRANCH/application-filters
+- category:
+    - networking
+  evasive: true
+  folder: ngfw-shared
+  name: AF-RISKY
+  risk:
+    - 4
+    - 5
+# DG-BRANCH/application-groups
+- folder: ngfw-shared
+  members:
+    - web-browsing
+    - ssl
+  name: AG-WEB
+# DG-BRANCH/external-dynamic-lists
+- folder: ngfw-shared
+  name: EDL-BLOCK
+  type:
+    ip:
+      auth:
+        password: <secret not exported>
+        username: edl-user
+      recurring:
+        five_minute: {}
+      url: https://lists.example.com/block.txt
+# DG-BRANCH/url-categories
+- folder: ngfw-shared
+  list:
+    - www.example.com
+  name: Allow
+  type: URL List
+# DG-BRANCH/hip-objects
+- description: disk encryption on
+  disk_encryption:
+    criteria:
+      is_installed: true
+  folder: ngfw-shared
+  name: HIP-ENCRYPTED
+# DG-BRANCH/hip-profiles
+- folder: ngfw-shared
+  match: "\"HIP-ENCRYPTED\""
+  name: HIP-MANAGED
+# DG-BRANCH/dynamic-user-groups
+- description: flagged users
+  filter: "'risky'"
+  folder: ngfw-shared
+  name: DUG-RISKY
+# DG-BRANCH/syslog-server-profiles
+- folder: ngfw-shared
+  name: SYSLOG-1
+  server: []
+- folder: DG-BRANCH
+  name: TPL-SYSLOG
+  server:
+    - facility: LOG_USER
+      format: BSD
+      name: s1
+      port: 514
+      server: "192.0.2.80"
+      transport: UDP
+# DG-BRANCH/http-server-profiles
+- folder: ngfw-shared
+  format:
+    system:
+      name: system-format
+      payload: $opaque
+      url_format: <secret not exported>
+  name: HTTP-HOOK
+  server:
+    - address: hooks.example.com
+      http_method: POST
+      name: h1
+      port: 443
+      protocol: HTTPS
+# DG-BRANCH/log-forwarding-profiles
+- folder: ngfw-shared
+  match_list:
+    - filter: All Logs
+      log_type: traffic
+      name: traffic
+  name: default
+# DG-BRANCH/config-match-list
+- filter: All Logs
+  folder: DG-BRANCH
+  name: CFG-ALL
+  send_syslog:
+    - TPL-SYSLOG
+# DG-BRANCH/system-match-list
+- filter: (severity geq critical)
+  folder: ngfw-shared
+  name: SYS-CRITICAL
+  send_http:
+    - HTTP-HOOK
+  send_to_panorama: true
+# DG-BRANCH/tls-service-profiles
+- certificate: CA-ROOT
+  folder: DG-BRANCH
+  name: TLS-MGMT
+  protocol_settings:
+    min_version: tls1-2
+# DG-BRANCH/ldap-server-profiles
+- base: DC=example,DC=com
+  bind_dn: svc-fw@example.com
+  bind_password: <secret not exported>
+  folder: DG-BRANCH
+  ldap_type: active-directory
+  name: LDAP-1
+  server:
+    - address: dc1.example.com
+      name: dc1
+      port: 636
+  ssl: true
+# DG-BRANCH/radius-server-profiles
+- folder: DG-BRANCH
+  name: RADIUS-1
+  protocol:
+    PAP: {}
+  retries: 3
+  server:
+    - ip_address: "192.0.2.30"
+      name: r1
+      port: 1812
+      secret: <secret not exported>
+  timeout: 5
+# DG-BRANCH/local-users
+- folder: DG-BRANCH
+  name: localadmin
+  password: <secret not exported>
+# DG-BRANCH/local-user-groups
+- folder: DG-BRANCH
+  name: local-group
+  user:
+    - localadmin
+# DG-BRANCH/authentication-profiles
+- allow_list:
+    - all
+  folder: DG-BRANCH
+  lockout:
+    failed_attempts: 5
+    lockout_time: 10
+  method:
+    radius:
+      server_profile: RADIUS-1
+  name: AUTH-RADIUS
+# DG-BRANCH/authentication-sequences
+- authentication_profiles:
+    - AUTH-RADIUS
+  folder: DG-BRANCH
+  name: AUTH-SEQ
+# DG-BRANCH/interface-management-profiles
+- folder: DG-BRANCH
+  https: false
+  name: MGMT-PING
+  permitted_ip:
+    - name: 192.0.2.0/24
+  ping: true
+# DG-BRANCH/zone-protection-profiles
+- flood:
+    udp:
+      enable: true
+      red:
+        activate_rate: 10000
+        alarm_rate: 10000
+        maximal_rate: 40000
+  folder: DG-BRANCH
+  mptcp_option_strip: global
+  name: ZP-DEFAULT
+  scan:
+    - action:
+        alert: {}
+      interval: 2
+      name: "8001"
+      threshold: 100
+  spoofed_ip_discard: true
+  tcp_timestamp_strip: true
+# DG-BRANCH/ethernet-interfaces
+- comment: untrust
+  folder: DG-BRANCH
+  layer3:
+    interface_management_profile: MGMT-PING
+    ip:
+      - name: 198.51.100.2/24
+  link_speed: "1000"
+  name: ethernet1/1
+- folder: DG-BRANCH
+  layer3:
+    dhcp_client:
+      create_default_route: false
+  name: ethernet1/2
+- folder: DG-BRANCH
+  layer2: {}
+  name: ethernet1/3
+- aggregate_group: ae1
+  folder: DG-BRANCH
+  name: ethernet1/4
+- folder: DG-BRANCH
+  name: ethernet1/5
+  tap: {}
+# DG-BRANCH/aggregate-interfaces
+- folder: DG-BRANCH
+  layer3:
+    ip:
+      - name: 203.0.113.1/30
+    lacp:
+      enable: true
+      mode: active
+  name: ae1
+# DG-BRANCH/layer2-subinterfaces
+- folder: DG-BRANCH
+  name: ethernet1/3.20
+  parent_interface: ethernet1/3
+  vlan_tag: "20"
+# DG-BRANCH/layer3-subinterfaces
+- folder: DG-BRANCH
+  name: ae1.5
+  parent_interface: ae1
+  tag: 5
+- comment: users
+  folder: DG-BRANCH
+  ip:
+    - name: 192.0.2.1/26
+  name: ethernet1/2.10
+  parent_interface: ethernet1/2
+  tag: 10
+# DG-BRANCH/vlan-interfaces
+- default_value: vlan.30
+  folder: DG-BRANCH
+  ip:
+    - name: 192.0.2.129/26
+  name: $vlan.30
+# DG-BRANCH/loopback-interfaces
+- default_value: loopback.1
+  folder: DG-BRANCH
+  ip:
+    - name: "192.0.2.250"
+  name: $loopback.1
+# DG-BRANCH/tunnel-interfaces
+- comment: to hub
+  default_value: tunnel.1
+  folder: DG-BRANCH
+  name: $tunnel.1
+# DG-BRANCH/dhcp-interfaces
+- folder: DG-BRANCH
+  name: ethernet1/2.10
+  server:
+    ip_pool:
+      - "192.0.2.10-192.0.2.50"
+    mode: enabled
+    option:
+      gateway: "192.0.2.1"
+      lease:
+        timeout: 720
+# DG-BRANCH/zones
+- enable_user_identification: true
+  folder: DG-BRANCH
+  name: TRUST
+  network:
+    layer3:
+      - ethernet1/2.10
+      - $vlan.30
+    zone_protection_profile: ZP-DEFAULT
+- folder: DG-BRANCH
+  name: VPN
+  network:
+    layer3:
+      - $tunnel.1
+# DG-BRANCH/ike-crypto-profiles
+- dh_group:
+    - group14
+  encryption:
+    - aes-256-cbc
+  folder: DG-BRANCH
+  hash:
+    - sha256
+  lifetime:
+    hours: 8
+  name: IKE-AES
+# DG-BRANCH/ipsec-crypto-profiles
+- dh_group: group14
+  esp:
+    authentication:
+      - sha256
+    encryption:
+      - aes-256-gcm
+  folder: DG-BRANCH
+  lifetime:
+    hours: 1
+  name: IPSEC-AES
+# DG-BRANCH/ike-gateways
+- authentication:
+    pre_shared_key:
+      key: <secret not exported>
+  folder: DG-BRANCH
+  local_address:
+    interface: ethernet1/1
+  name: GW-HUB
+  peer_address:
+    ip: "203.0.113.9"
+  protocol:
+    ikev2:
+      dpd:
+        enable: true
+      ike_crypto_profile: IKE-AES
+    version: ikev2
+# DG-BRANCH/ipsec-tunnels
+- anti_replay: true
+  auto_key:
+    ike_gateway:
+      - name: GW-HUB
+    ipsec_crypto_profile: IPSEC-AES
+    proxy_id:
+      - local: 192.0.2.0/26
+        name: p1
+        remote: 198.51.100.0/24
+  folder: DG-BRANCH
+  name: IPSEC-HUB
+  tunnel_interface: $tunnel.1
+# DG-BRANCH/gre-tunnels
+- folder: DG-BRANCH
+  local_address:
+    interface: ethernet1/1
+  name: GRE-1
+  peer_address:
+    ip: "203.0.113.10"
+  ttl: 64
+  tunnel_interface: $tunnel.1
+# DG-BRANCH/dns-proxies
+- default:
+    primary: "192.0.2.53"
+  enabled: true
+  folder: DG-BRANCH
+  interface:
+    - ethernet1/2.10
+  name: DNS-PROXY
+# DG-BRANCH/qos-profiles
+- aggregate_bandwidth:
+    egress_max: 100
+  folder: DG-BRANCH
+  name: QOS-1
+# DG-BRANCH/bgp-auth-profiles
+- folder: DG-BRANCH
+  name: BGP-AUTH
+  secret: <secret not exported>
+# DG-BRANCH/logical-routers
+- folder: DG-BRANCH
+  name: lr-1
+  vrf:
+    - ecmp:
+        enable: true
+        max_path: 2
+      interface:
+        - $loopback.1
+      name: default
+      routing_table:
+        ip:
+          static_route:
+            - destination: 198.51.100.0/24
+              interface: $tunnel.1
+              name: to-hub
+# DG-BRANCH/virtual-routers
+- folder: DG-BRANCH
+  interface:
+    - ethernet1/1
+    - $tunnel.1
+  name: default
+  routing_table:
+    ip:
+      static_route:
+        - destination: 0.0.0.0/0
+          interface: ethernet1/1
+          metric: 10
+          name: default-route
+          nexthop:
+            ip_address: "198.51.100.1"
+# DG-BRANCH/sdwan-path-quality-profiles
+- folder: ngfw-shared
+  metric:
+    latency:
+      sensitivity: high
+      threshold: 150
+    pkt_loss:
+      sensitivity: high
+      threshold: 1
+  name: PQ-VOICE
+# DG-BRANCH/sdwan-traffic-distribution-profiles
+- folder: ngfw-shared
+  link_tags:
+    - name: broadband
+      weight: 100
+  name: TD-BEST
+  traffic_distribution: Best Available Path
+# DG-BRANCH/anti-spyware-profiles
+- folder: ngfw-shared
+  name: Alert-Only-AS
+  rules:
+    - action:
+        alert: {}
+      category: any
+      name: Alert-All
+      packet_capture: disable
+      severity:
+        - any
+      threat_name: any
+- cloud_inline_analysis: true
+  folder: ngfw-shared
+  mica_engine_spyware_enabled:
+    - inline_policy_action: alert
+      name: HTTP Command and Control detector
+  name: Outbound-AS
+  rules:
+    - action:
+        reset_both: {}
+      category: any
+      name: Block-Critical
+      packet_capture: single-packet
+      severity:
+        - critical
+        - high
+      threat_name: any
+    - action: {}
+      category: any
+      name: Default-Low
+      packet_capture: disable
+      severity:
+        - low
+      threat_name: any
+  threat_exception:
+    - action:
+        default: {}
+      name: "10001"
+      packet_capture: disable
+# DG-BRANCH/vulnerability-protection-profiles
+- folder: ngfw-shared
+  name: Mixed-VP
+  rules:
+    - action:
+        alert: {}
+      category: any
+      cve:
+        - any
+      host: client
+      name: Alert-Medium
+      packet_capture: disable
+      severity:
+        - medium
+      threat_name: any
+      vendor_id:
+        - any
+    - action: {}
+      category: any
+      cve:
+        - any
+      host: any
+      name: Default-Low
+      packet_capture: disable
+      severity:
+        - low
+      threat_name: any
+      vendor_id:
+        - any
+  threat_exception:
+    - action:
+        alert: {}
+      exempt_ip:
+        - name: "192.0.2.50"
+      name: "30001"
+      packet_capture: disable
+- folder: ngfw-shared
+  name: Outbound-VP
+  rules:
+    - action:
+        reset_both: {}
+      category: any
+      cve:
+        - any
+      host: any
+      name: Block-Critical
+      packet_capture: disable
+      severity:
+        - critical
+      threat_name: any
+      vendor_id:
+        - any
+# DG-BRANCH/wildfire-anti-virus-profiles
+- description: mail wildfire
+  folder: ngfw-shared
+  mlav_exception:
+    - description: false positive
+      filename: invented.exe
+      name: mlav-1
+  name: Mail-AV
+  packet_capture: true
+  rules:
+    - analysis: public-cloud
+      application:
+        - smtp
+      direction: both
+      name: mail
+- folder: ngfw-shared
+  name: Outbound-AV
+- folder: ngfw-shared
+  name: Outbound-WF
+  rules:
+    - analysis: public-cloud
+      application:
+        - any
+      direction: both
+      file_type:
+        - any
+      name: All
+# DG-BRANCH/dns-security-profiles
+- botnet_domains:
+    sinkhole: {}
+  folder: ngfw-shared
+  name: Outbound-AS
+# DG-BRANCH/file-blocking-profiles
+- folder: ngfw-shared
+  name: Outbound-FB
+  rules:
+    - action: block
+      application:
+        - any
+      direction: both
+      file_type:
+        - exe
+        - dll
+      name: Block-PE
+# DG-BRANCH/url-access-profiles
+- alert:
+    - news
+  cloud_inline_cat: true
+  credential_enforcement:
+    alert:
+      - news
+    log_severity: medium
+    mode:
+      disabled: {}
+  folder: ngfw-shared
+  local_inline_cat: true
+  log_http_hdr_referer: true
+  log_http_hdr_user_agent: true
+  name: Inline-URL
+- alert:
+    - news
+  block:
+    - malware
+  credential_enforcement:
+    block:
+      - malware
+    log_severity: high
+    mode:
+      ip_user: {}
+  folder: ngfw-shared
+  log_http_hdr_xff: true
+  name: Outbound-URL
+# DG-BRANCH/data-objects
+- description: card numbers
+  folder: ngfw-shared
+  name: DO-CARDS
+  pattern_type:
+    predefined:
+      pattern:
+        - file_type:
+            - any
+          name: credit-card-numbers
+# DG-BRANCH/data-filtering-profiles
+- data_capture: true
+  folder: ngfw-shared
+  name: DF-1
+  rules:
+    - alert_threshold: 1
+      application:
+        - any
+      block_threshold: 5
+      data_object: DO-CARDS
+      direction: both
+      file_type:
+        - any
+      log_severity: high
+      name: r1
+# DG-BRANCH/decryption-profiles
+- folder: ngfw-shared
+  name: Decrypt-Default
+  ssl_forward_proxy:
+    block_expired_certificate: true
+  ssl_protocol_settings:
+    enc_algo_rc4: false
+    min_version: tls1-2
+- folder: ngfw-shared
+  name: Decrypt-Full
+  ssl_forward_proxy:
+    block_expired_certificate: true
+    block_timeout_cert: true
+    block_unknown_cert: true
+    block_unsupported_cipher: true
+    block_unsupported_version: true
+    block_untrusted_issuer: true
+  ssl_inbound_proxy:
+    block_unsupported_cipher: false
+    block_unsupported_version: false
+  ssl_no_proxy:
+    block_expired_certificate: true
+    block_untrusted_issuer: true
+  ssl_protocol_settings:
+    auth_algo_sha1: false
+    enc_algo_3des: false
+    keyxchg_algo_rsa: false
+    max_version: max
+    min_version: tls1-2
+# DG-BRANCH/dos-protection-profiles
+- description: per source
+  flood:
+    tcp_syn:
+      enable: true
+      syn_cookies:
+        activate_rate: 10000
+        alarm_rate: 10000
+        block:
+          duration: 300
+        maximal_rate: 40000
+  folder: ngfw-shared
+  name: DOS-CLASSIFIED
+  resource:
+    sessions:
+      enabled: true
+      max_concurrent_limit: 32768
+  type: classified
+# DG-BRANCH/profile-groups
+- folder: ngfw-shared
+  name: AV-Only
+  virus_and_wildfire_analysis:
+    - Mail-AV
+- data_filtering:
+    - DF-1
+  dns_security:
+    - DNS-1
+  folder: ngfw-shared
+  name: Data-And-DNS
+- dns_security:
+    - Outbound-AS
+  file_blocking:
+    - Outbound-FB
+  folder: ngfw-shared
+  name: Outbound
+  spyware:
+    - Outbound-AS
+  url_filtering:
+    - Outbound-URL
+  virus_and_wildfire_analysis:
+    - Outbound-WF
+  vulnerability:
+    - Outbound-VP
+# DG-BRANCH/application-tags
+- folder: DG-BRANCH
+  name: web-browsing
+  tags:
+    - WEB
+# DG-BRANCH/variables
+- folder: DG-BRANCH
+  name: $DNS
+  type: fqdn
+  value: dns.example.com
+- folder: DG-BRANCH
+  name: $GW
+  type: ip-netmask
+  value: "192.0.2.1"
+# DG-BRANCH/security-rules
+- action: deny
+  application:
+    - any
+  category:
+    - any
+  destination:
+    - any
+  destination_hip:
+    - any
+  disabled: false
+  folder: ngfw-shared
+  from:
+    - any
+  log_end: true
+  log_start: false
+  name: DENY-BAD
+  service:
+    - any
+  source:
+    - EDL-BLOCK
+  source_hip:
+    - any
+  source_user:
+    - any
+  tag:
+    - BLOCK
+  to:
+    - any
+- action: allow
+  application:
+    - AG-WEB
+  category:
+    - Allow
+  destination:
+    - G-STATIC
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: ALLOW-WEB
+  negate_destination: true
+  profile_setting:
+    group:
+      - Outbound
+  schedule: WORK-HOURS
+  service:
+    - SG-WEB
+  source:
+    - N-BRANCH
+  source_user:
+    - any
+  to:
+    - UNTRUST
+- action: allow
+  application:
+    - dns
+  category:
+    - any
+  description: dns out
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  log_setting: default
+  name: ALLOW-DNS
+  negate_source: true
+  service:
+    - application-default
+  source:
+    - N-BRANCH
+  source_user:
+    - any
+  to:
+    - UNTRUST
+# DG-BRANCH/decryption-rules
+- action: no-decrypt
+  category:
+    - financial-services
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  log_fail: false
+  log_success: true
+  name: NO-DECRYPT-FIN
+  profile: Decrypt-Default
+  service:
+    - any
+  source:
+    - any
+  source_user:
+    - any
+  to:
+    - UNTRUST
+  type:
+    ssl_forward_proxy: {}
+- action: decrypt
+  category:
+    - any
+  destination:
+    - H-192.0.2.10
+  folder: DG-BRANCH
+  from:
+    - UNTRUST
+  name: INBOUND-INSPECT
+  service:
+    - any
+  source:
+    - any
+  source_user:
+    - any
+  to:
+    - TRUST
+  type:
+    ssl_inbound_inspection:
+      certificates:
+        - web-cert
+# DG-BRANCH/authentication-rules
+- authentication_enforcement: default-web-form
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  group_tag: WEB
+  name: AUTH-WEB
+  service:
+    - service-http
+  source:
+    - any
+  timeout: 60
+  to:
+    - any
+# DG-BRANCH/app-override-rules
+- application: invented-app
+  destination:
+    - H-192.0.2.10
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  group_tag: WEB
+  name: AO-DB
+  port: "7777"
+  protocol: tcp
+  source:
+    - any
+  to:
+    - VPN
+# DG-BRANCH/app-override-rules-post
+- application: invented-app
+  folder: DG-BRANCH
+  name: AO-LATE
+  port: "7778"
+  protocol: udp
+# DG-BRANCH/qos-policy-rules
+- action:
+    class: "2"
+  description: voice first
+  folder: DG-BRANCH
+  name: QOS-VOICE
+# DG-BRANCH/nat-rules
+- destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: SNAT-OUT
+  service: any
+  source:
+    - N-BRANCH
+  source_translation:
+    dynamic_ip_and_port:
+      interface_address:
+        interface: ethernet1/1
+  to:
+    - UNTRUST
+  to_interface: ethernet1/1
+- destination:
+    - N-BRANCH
+  destination_translation:
+    translated_address: H-192.0.2.10
+    translated_port: 443
+  folder: DG-BRANCH
+  from:
+    - UNTRUST
+  name: DNAT-WEB
+  service: TCP-8443
+  source:
+    - any
+  to:
+    - UNTRUST
+- description: one to one
+  destination:
+    - any
+  disabled: true
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: STATIC-NAT
+  service: any
+  source:
+    - H-192.0.2.10
+  source_translation:
+    static_ip:
+      bi_directional: "yes"
+      translated_address: H-192.0.2.10
+  tag:
+    - WEB
+  to:
+    - UNTRUST
+- destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: POOL-NAT
+  service: any
+  source:
+    - N-BRANCH
+  source_translation:
+    dynamic_ip:
+      fallback:
+        translated_address:
+          - FQDN-EXAMPLE
+      translated_address:
+        - RANGE-DOC
+  to:
+    - UNTRUST
+- destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: DIPP-ADDR
+  service: any
+  source:
+    - N-BRANCH
+  source_translation:
+    dynamic_ip_and_port:
+      translated_address:
+        - RANGE-DOC
+  to:
+    - UNTRUST
+# DG-BRANCH/pbf-rules
+- action:
+    forward:
+      egress_interface: ethernet1/2
+      nexthop:
+        ip_address: "192.0.2.1"
+  application:
+    - any
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    zone:
+      - TRUST
+  name: PBF-BACKUP
+  service:
+    - any
+  source:
+    - N-BRANCH
+- action:
+    discard: {}
+  application:
+    - any
+  destination:
+    - RANGE-DOC
+  folder: DG-BRANCH
+  from:
+    zone:
+      - TRUST
+  name: PBF-DROP
+  service:
+    - any
+  source:
+    - any
+# DG-BRANCH/dos-protection-rules
+- action:
+    protect: {}
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    zone:
+      - UNTRUST
+  name: DOS-PROTECT
+  protection:
+    classified:
+      classification-criteria:
+        address: source-ip-only
+      profile: DOS-CLASSIFIED
+  service:
+    - any
+  source:
+    - any
+  to:
+    zone:
+      - TRUST
+# DG-BRANCH/sdwan-rules
+- action:
+    traffic_distribution_profile: TD-BEST
+  application:
+    - any
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: SDWAN-VOICE
+  path_quality_profile: PQ-VOICE
+  service:
+    - any
+  source:
+    - any
+  to:
+    - VPN
+# DG-BRANCH/network_packet_broker_rules
+- action:
+    packet_broker_profile: NPB-1
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: NPB-TLS
+  to:
+    - VPN
+  traffic_type:
+    tls_decrypted: true
+# DG-BRANCH/route-prefix-lists
+- folder: DG-BRANCH
+  name: PL-DEFAULT
+  type:
+    ipv4:
+      ipv4_entry:
+        - action: permit
+          name: 10
+          prefix:
+            entry:
+              less_than_or_equal: 32
+              network: 0.0.0.0/0
+# DG-BRANCH/authentication-portals
+- authentication_profile: AUTH-RADIUS
+  folder: DG-BRANCH
+  idle_timer: 15
+  timer: 60
+  tls_service_profile: TLS-MGMT
+# DG-BRANCH/anti-spyware-signatures
+- default_action:
+    drop: {}
+  direction: client2server
+  folder: ngfw-shared
+  severity: high
+  signature:
+    standard:
+      - and_condition:
+          - name: a1
+            or_condition:
+              - name: o1
+                operator:
+                  pattern_match:
+                    context: http-req-headers
+                    pattern: invented-agent
+        name: s1
+        order_free: false
+        scope: protocol-data-unit
+  threat_id: "15001"
+  threatname: invented-beacon
+# DG-BRANCH/ssl-decryption-settings
+- folder: DG-BRANCH
+  ssl_decrypt:
+    forward_trust_certificate:
+      rsa: CA-ROOT
+    ssl_exclude_cert:
+      - description: pinned
+        exclude: true
+        name: "*.example.com"
+# DG-BRANCH/content-id-settings
+- content_id:
+    strip_x_fwd_for: true
+  folder: DG-BRANCH
+# DG-BRANCH/general-settings
+- folder: DG-BRANCH
+  general:
+    domain: example.com
+    login_banner: authorized use only
+    setting:
+      management:
+        auto_acquire_commit_lock: true
+    timezone: America/New_York
+# DG-BRANCH/management-interface
+- folder: DG-BRANCH
+  management_interface:
+    permitted_ip:
+      - name: 192.0.2.0/24
+# DG-BRANCH/motd-banner-settings
+- folder: DG-BRANCH
+  motd_and_banner:
+    message: maintenance window on sundays
+    motd_enable: true
+# DG-BRANCH/service-settings
+- folder: DG-BRANCH
+  services:
+    dns_setting:
+      servers:
+        primary: "192.0.2.53"
+        secondary: "198.51.100.53"
+    ntp_servers:
+      primary_ntp_server:
+        authentication_type:
+          symmetric_key:
+            algorithm:
+              sha1:
+                authentication_key: <secret not exported>
+            key_id: 1
+        ntp_server_address: "192.0.2.123"
+# DG-BRANCH/session-settings
+- folder: DG-BRANCH
+  session_settings:
+    config:
+      rematch: true
+    packet_buffer_protection_enable: true
+# DG-BRANCH/session-timeouts
+- folder: DG-BRANCH
+  session_timeouts:
+    timeout_tcp: 1800
+# DG-BRANCH/tcp-settings
+- folder: DG-BRANCH
+  tcp:
+    urgent_data: clear
+# DG-BRANCH/update-schedule
+- folder: DG-BRANCH
+  update_schedule:
+    threats:
+      recurring:
+        daily:
+          action: download-and-install
+          at: "02:00"
+# DG-BRANCH/applications
+- category: business-systems
+  default:
+    port:
+      - tcp/7777
+  description: an invented application
+  evasive_behavior: false
+  folder: ngfw-shared
+  name: invented-app
+  risk: 2
+  subcategory: database
+  technology: client-server
+# DG-BRANCH/vulnerability-protection-signatures
+- affected_host:
+    server: true
+  cve:
+    - CVE-0000-0001
+  direction: client2server
+  folder: ngfw-shared
+  severity: critical
+  threat_id: "41001"
+  threatname: invented-overflow
+# DG-STORE/addresses
+- folder: ngfw-shared
+  fqdn: www.example.com
+  name: FQDN-EXAMPLE
+- description: web server
+  folder: ngfw-shared
+  ip_netmask: "192.0.2.10"
+  name: H-192.0.2.10
+  tag:
+    - WEB
+- folder: DG-BRANCH
+  ip_netmask: 203.0.113.0/24
+  name: N-BRANCH
+- folder: ngfw-shared
+  ip_range: "198.51.100.1-198.51.100.20"
+  name: RANGE-DOC
+- folder: ngfw-shared
+  ip_wildcard: 10.0.0.0/0.0.255.0
+  name: WILDCARD-DOC
+# DG-STORE/address-groups
+- dynamic:
+    filter: "'WEB'"
+  folder: ngfw-shared
+  name: G-DYNAMIC
+  tag:
+    - WEB
+- folder: ngfw-shared
+  name: G-STATIC
+  static:
+    - H-192.0.2.10
+    - FQDN-EXAMPLE
+# DG-STORE/services
+- folder: ngfw-shared
+  name: TCP-8443
+  protocol:
+    tcp:
+      port: "8443"
+  tag:
+    - WEB
+- description: alternate ssh
+  folder: ngfw-shared
+  name: TCP-SSH-ALT
+  protocol:
+    tcp:
+      override:
+        halfclose_timeout: 30
+        timeout: 600
+        timewait_timeout: 10
+      port: "2222"
+      source_port: "1024-65535"
+- folder: ngfw-shared
+  name: UDP-5000
+  protocol:
+    udp:
+      override:
+        timeout: 60
+      port: "5000"
+# DG-STORE/service-groups
+- folder: ngfw-shared
+  members:
+    - TCP-SSH-ALT
+  name: SG-TAGGED
+  tag:
+    - WEB
+- folder: ngfw-shared
+  members:
+    - TCP-8443
+    - UDP-5000
+  name: SG-WEB
+# DG-STORE/tags
+- color: Red
+  comments: blocked traffic
+  folder: ngfw-shared
+  name: BLOCK
+- folder: ngfw-shared
+  name: ODD
+- color: Azure Blue
+  folder: DG-STORE
+  name: STORE
+- color: Lime
+  folder: ngfw-shared
+  name: WEB
+# DG-STORE/regions
+- address:
+    - 192.0.2.0/24
+  folder: ngfw-shared
+  geo_location:
+    latitude: 37.42
+    longitude: -122.08
+  name: HQ
+# DG-STORE/schedules
+- folder: ngfw-shared
+  name: NIGHTLY
+  schedule_type:
+    recurring:
+      daily:
+        - "01:00-03:00"
+- folder: ngfw-shared
+  name: ONCE
+  schedule_type:
+    non_recurring:
+      - 2026/01/01@00:00-2026/01/02@00:00
+- folder: ngfw-shared
+  name: WORK-HOURS
+  schedule_type:
+    recurring:
+      weekly:
+        monday:
+          - "08:00-17:00"
+# DG-STORE/certificates
+- algorithm: RSA
+  ca: "true"
+  common_name: Example Root CA
+  expiry_epoch: "1893456000"
+  folder: DG-BRANCH
+  issuer: /CN=Example Root CA
+  name: CA-ROOT
+  public_key: "-----BEGIN CERTIFICATE-----inventedcertificate-----END CERTIFICATE-----"
+  subject: /CN=Example Root CA
+# DG-STORE/certificate-profiles
+- ca_certificates:
+    - default_ocsp_url: http://ocsp.example.com
+      name: CA-ROOT
+  folder: DG-BRANCH
+  name: CERT-PROF
+  use_ocsp: true
+  username_field:
+    subject: common-name
+# DG-STORE/application-filters
+- category:
+    - networking
+  evasive: true
+  folder: ngfw-shared
+  name: AF-RISKY
+  risk:
+    - 4
+    - 5
+# DG-STORE/application-groups
+- folder: ngfw-shared
+  members:
+    - web-browsing
+    - ssl
+  name: AG-WEB
+# DG-STORE/external-dynamic-lists
+- folder: ngfw-shared
+  name: EDL-BLOCK
+  type:
+    ip:
+      auth:
+        password: <secret not exported>
+        username: edl-user
+      recurring:
+        five_minute: {}
+      url: https://lists.example.com/block.txt
+# DG-STORE/url-categories
+- folder: ngfw-shared
+  list:
+    - www.example.com
+  name: Allow
+  type: URL List
+# DG-STORE/hip-objects
+- description: disk encryption on
+  disk_encryption:
+    criteria:
+      is_installed: true
+  folder: ngfw-shared
+  name: HIP-ENCRYPTED
+# DG-STORE/hip-profiles
+- folder: ngfw-shared
+  match: "\"HIP-ENCRYPTED\""
+  name: HIP-MANAGED
+# DG-STORE/dynamic-user-groups
+- description: flagged users
+  filter: "'risky'"
+  folder: ngfw-shared
+  name: DUG-RISKY
+# DG-STORE/syslog-server-profiles
+- folder: ngfw-shared
+  name: SYSLOG-1
+  server: []
+- folder: DG-BRANCH
+  name: TPL-SYSLOG
+  server:
+    - facility: LOG_USER
+      format: BSD
+      name: s1
+      port: 514
+      server: "192.0.2.80"
+      transport: UDP
+# DG-STORE/http-server-profiles
+- folder: ngfw-shared
+  format:
+    system:
+      name: system-format
+      payload: $opaque
+      url_format: <secret not exported>
+  name: HTTP-HOOK
+  server:
+    - address: hooks.example.com
+      http_method: POST
+      name: h1
+      port: 443
+      protocol: HTTPS
+# DG-STORE/log-forwarding-profiles
+- folder: ngfw-shared
+  match_list:
+    - filter: All Logs
+      log_type: traffic
+      name: traffic
+  name: default
+# DG-STORE/config-match-list
+- filter: All Logs
+  folder: DG-BRANCH
+  name: CFG-ALL
+  send_syslog:
+    - TPL-SYSLOG
+# DG-STORE/system-match-list
+- filter: (severity geq critical)
+  folder: ngfw-shared
+  name: SYS-CRITICAL
+  send_http:
+    - HTTP-HOOK
+  send_to_panorama: true
+# DG-STORE/tls-service-profiles
+- certificate: CA-ROOT
+  folder: DG-BRANCH
+  name: TLS-MGMT
+  protocol_settings:
+    min_version: tls1-2
+# DG-STORE/ldap-server-profiles
+- base: DC=example,DC=com
+  bind_dn: svc-fw@example.com
+  bind_password: <secret not exported>
+  folder: DG-BRANCH
+  ldap_type: active-directory
+  name: LDAP-1
+  server:
+    - address: dc1.example.com
+      name: dc1
+      port: 636
+  ssl: true
+# DG-STORE/radius-server-profiles
+- folder: DG-BRANCH
+  name: RADIUS-1
+  protocol:
+    PAP: {}
+  retries: 3
+  server:
+    - ip_address: "192.0.2.30"
+      name: r1
+      port: 1812
+      secret: <secret not exported>
+  timeout: 5
+# DG-STORE/local-users
+- folder: DG-BRANCH
+  name: localadmin
+  password: <secret not exported>
+# DG-STORE/local-user-groups
+- folder: DG-BRANCH
+  name: local-group
+  user:
+    - localadmin
+# DG-STORE/authentication-profiles
+- allow_list:
+    - all
+  folder: DG-BRANCH
+  lockout:
+    failed_attempts: 5
+    lockout_time: 10
+  method:
+    radius:
+      server_profile: RADIUS-1
+  name: AUTH-RADIUS
+# DG-STORE/authentication-sequences
+- authentication_profiles:
+    - AUTH-RADIUS
+  folder: DG-BRANCH
+  name: AUTH-SEQ
+# DG-STORE/interface-management-profiles
+- folder: DG-BRANCH
+  https: false
+  name: MGMT-PING
+  permitted_ip:
+    - name: 192.0.2.0/24
+  ping: true
+# DG-STORE/zone-protection-profiles
+- flood:
+    udp:
+      enable: true
+      red:
+        activate_rate: 10000
+        alarm_rate: 10000
+        maximal_rate: 40000
+  folder: DG-BRANCH
+  mptcp_option_strip: global
+  name: ZP-DEFAULT
+  scan:
+    - action:
+        alert: {}
+      interval: 2
+      name: "8001"
+      threshold: 100
+  spoofed_ip_discard: true
+  tcp_timestamp_strip: true
+# DG-STORE/ethernet-interfaces
+- comment: untrust
+  folder: DG-BRANCH
+  layer3:
+    interface_management_profile: MGMT-PING
+    ip:
+      - name: 198.51.100.2/24
+  link_speed: "1000"
+  name: ethernet1/1
+- folder: DG-BRANCH
+  layer3:
+    dhcp_client:
+      create_default_route: false
+  name: ethernet1/2
+- folder: DG-BRANCH
+  layer2: {}
+  name: ethernet1/3
+- aggregate_group: ae1
+  folder: DG-BRANCH
+  name: ethernet1/4
+- folder: DG-BRANCH
+  name: ethernet1/5
+  tap: {}
+# DG-STORE/aggregate-interfaces
+- folder: DG-BRANCH
+  layer3:
+    ip:
+      - name: 203.0.113.1/30
+    lacp:
+      enable: true
+      mode: active
+  name: ae1
+# DG-STORE/layer2-subinterfaces
+- folder: DG-BRANCH
+  name: ethernet1/3.20
+  parent_interface: ethernet1/3
+  vlan_tag: "20"
+# DG-STORE/layer3-subinterfaces
+- folder: DG-BRANCH
+  name: ae1.5
+  parent_interface: ae1
+  tag: 5
+- comment: users
+  folder: DG-BRANCH
+  ip:
+    - name: 192.0.2.1/26
+  name: ethernet1/2.10
+  parent_interface: ethernet1/2
+  tag: 10
+# DG-STORE/vlan-interfaces
+- default_value: vlan.30
+  folder: DG-BRANCH
+  ip:
+    - name: 192.0.2.129/26
+  name: $vlan.30
+# DG-STORE/loopback-interfaces
+- default_value: loopback.1
+  folder: DG-BRANCH
+  ip:
+    - name: "192.0.2.250"
+  name: $loopback.1
+# DG-STORE/tunnel-interfaces
+- comment: to hub
+  default_value: tunnel.1
+  folder: DG-BRANCH
+  name: $tunnel.1
+# DG-STORE/dhcp-interfaces
+- folder: DG-BRANCH
+  name: ethernet1/2.10
+  server:
+    ip_pool:
+      - "192.0.2.10-192.0.2.50"
+    mode: enabled
+    option:
+      gateway: "192.0.2.1"
+      lease:
+        timeout: 720
+# DG-STORE/zones
+- enable_user_identification: true
+  folder: DG-BRANCH
+  name: TRUST
+  network:
+    layer3:
+      - ethernet1/2.10
+      - $vlan.30
+    zone_protection_profile: ZP-DEFAULT
+- folder: DG-BRANCH
+  name: VPN
+  network:
+    layer3:
+      - $tunnel.1
+# DG-STORE/ike-crypto-profiles
+- dh_group:
+    - group14
+  encryption:
+    - aes-256-cbc
+  folder: DG-BRANCH
+  hash:
+    - sha256
+  lifetime:
+    hours: 8
+  name: IKE-AES
+# DG-STORE/ipsec-crypto-profiles
+- dh_group: group14
+  esp:
+    authentication:
+      - sha256
+    encryption:
+      - aes-256-gcm
+  folder: DG-BRANCH
+  lifetime:
+    hours: 1
+  name: IPSEC-AES
+# DG-STORE/ike-gateways
+- authentication:
+    pre_shared_key:
+      key: <secret not exported>
+  folder: DG-BRANCH
+  local_address:
+    interface: ethernet1/1
+  name: GW-HUB
+  peer_address:
+    ip: "203.0.113.9"
+  protocol:
+    ikev2:
+      dpd:
+        enable: true
+      ike_crypto_profile: IKE-AES
+    version: ikev2
+# DG-STORE/ipsec-tunnels
+- anti_replay: true
+  auto_key:
+    ike_gateway:
+      - name: GW-HUB
+    ipsec_crypto_profile: IPSEC-AES
+    proxy_id:
+      - local: 192.0.2.0/26
+        name: p1
+        remote: 198.51.100.0/24
+  folder: DG-BRANCH
+  name: IPSEC-HUB
+  tunnel_interface: $tunnel.1
+# DG-STORE/gre-tunnels
+- folder: DG-BRANCH
+  local_address:
+    interface: ethernet1/1
+  name: GRE-1
+  peer_address:
+    ip: "203.0.113.10"
+  ttl: 64
+  tunnel_interface: $tunnel.1
+# DG-STORE/dns-proxies
+- default:
+    primary: "192.0.2.53"
+  enabled: true
+  folder: DG-BRANCH
+  interface:
+    - ethernet1/2.10
+  name: DNS-PROXY
+# DG-STORE/qos-profiles
+- aggregate_bandwidth:
+    egress_max: 100
+  folder: DG-BRANCH
+  name: QOS-1
+# DG-STORE/bgp-auth-profiles
+- folder: DG-BRANCH
+  name: BGP-AUTH
+  secret: <secret not exported>
+# DG-STORE/logical-routers
+- folder: DG-BRANCH
+  name: lr-1
+  vrf:
+    - ecmp:
+        enable: true
+        max_path: 2
+      interface:
+        - $loopback.1
+      name: default
+      routing_table:
+        ip:
+          static_route:
+            - destination: 198.51.100.0/24
+              interface: $tunnel.1
+              name: to-hub
+# DG-STORE/virtual-routers
+- folder: DG-BRANCH
+  interface:
+    - ethernet1/1
+    - $tunnel.1
+  name: default
+  routing_table:
+    ip:
+      static_route:
+        - destination: 0.0.0.0/0
+          interface: ethernet1/1
+          metric: 10
+          name: default-route
+          nexthop:
+            ip_address: "198.51.100.1"
+# DG-STORE/sdwan-path-quality-profiles
+- folder: ngfw-shared
+  metric:
+    latency:
+      sensitivity: high
+      threshold: 150
+    pkt_loss:
+      sensitivity: high
+      threshold: 1
+  name: PQ-VOICE
+# DG-STORE/sdwan-traffic-distribution-profiles
+- folder: ngfw-shared
+  link_tags:
+    - name: broadband
+      weight: 100
+  name: TD-BEST
+  traffic_distribution: Best Available Path
+# DG-STORE/anti-spyware-profiles
+- folder: ngfw-shared
+  name: Alert-Only-AS
+  rules:
+    - action:
+        alert: {}
+      category: any
+      name: Alert-All
+      packet_capture: disable
+      severity:
+        - any
+      threat_name: any
+- cloud_inline_analysis: true
+  folder: ngfw-shared
+  mica_engine_spyware_enabled:
+    - inline_policy_action: alert
+      name: HTTP Command and Control detector
+  name: Outbound-AS
+  rules:
+    - action:
+        reset_both: {}
+      category: any
+      name: Block-Critical
+      packet_capture: single-packet
+      severity:
+        - critical
+        - high
+      threat_name: any
+    - action: {}
+      category: any
+      name: Default-Low
+      packet_capture: disable
+      severity:
+        - low
+      threat_name: any
+  threat_exception:
+    - action:
+        default: {}
+      name: "10001"
+      packet_capture: disable
+# DG-STORE/vulnerability-protection-profiles
+- folder: ngfw-shared
+  name: Mixed-VP
+  rules:
+    - action:
+        alert: {}
+      category: any
+      cve:
+        - any
+      host: client
+      name: Alert-Medium
+      packet_capture: disable
+      severity:
+        - medium
+      threat_name: any
+      vendor_id:
+        - any
+    - action: {}
+      category: any
+      cve:
+        - any
+      host: any
+      name: Default-Low
+      packet_capture: disable
+      severity:
+        - low
+      threat_name: any
+      vendor_id:
+        - any
+  threat_exception:
+    - action:
+        alert: {}
+      exempt_ip:
+        - name: "192.0.2.50"
+      name: "30001"
+      packet_capture: disable
+- folder: ngfw-shared
+  name: Outbound-VP
+  rules:
+    - action:
+        reset_both: {}
+      category: any
+      cve:
+        - any
+      host: any
+      name: Block-Critical
+      packet_capture: disable
+      severity:
+        - critical
+      threat_name: any
+      vendor_id:
+        - any
+# DG-STORE/wildfire-anti-virus-profiles
+- description: mail wildfire
+  folder: ngfw-shared
+  mlav_exception:
+    - description: false positive
+      filename: invented.exe
+      name: mlav-1
+  name: Mail-AV
+  packet_capture: true
+  rules:
+    - analysis: public-cloud
+      application:
+        - smtp
+      direction: both
+      name: mail
+- folder: ngfw-shared
+  name: Outbound-AV
+- folder: ngfw-shared
+  name: Outbound-WF
+  rules:
+    - analysis: public-cloud
+      application:
+        - any
+      direction: both
+      file_type:
+        - any
+      name: All
+# DG-STORE/dns-security-profiles
+- botnet_domains:
+    sinkhole: {}
+  folder: ngfw-shared
+  name: Outbound-AS
+# DG-STORE/file-blocking-profiles
+- folder: ngfw-shared
+  name: Outbound-FB
+  rules:
+    - action: block
+      application:
+        - any
+      direction: both
+      file_type:
+        - exe
+        - dll
+      name: Block-PE
+# DG-STORE/url-access-profiles
+- alert:
+    - news
+  cloud_inline_cat: true
+  credential_enforcement:
+    alert:
+      - news
+    log_severity: medium
+    mode:
+      disabled: {}
+  folder: ngfw-shared
+  local_inline_cat: true
+  log_http_hdr_referer: true
+  log_http_hdr_user_agent: true
+  name: Inline-URL
+- alert:
+    - news
+  block:
+    - malware
+  credential_enforcement:
+    block:
+      - malware
+    log_severity: high
+    mode:
+      ip_user: {}
+  folder: ngfw-shared
+  log_http_hdr_xff: true
+  name: Outbound-URL
+# DG-STORE/data-objects
+- description: card numbers
+  folder: ngfw-shared
+  name: DO-CARDS
+  pattern_type:
+    predefined:
+      pattern:
+        - file_type:
+            - any
+          name: credit-card-numbers
+# DG-STORE/data-filtering-profiles
+- data_capture: true
+  folder: ngfw-shared
+  name: DF-1
+  rules:
+    - alert_threshold: 1
+      application:
+        - any
+      block_threshold: 5
+      data_object: DO-CARDS
+      direction: both
+      file_type:
+        - any
+      log_severity: high
+      name: r1
+# DG-STORE/decryption-profiles
+- folder: ngfw-shared
+  name: Decrypt-Default
+  ssl_forward_proxy:
+    block_expired_certificate: true
+  ssl_protocol_settings:
+    enc_algo_rc4: false
+    min_version: tls1-2
+- folder: ngfw-shared
+  name: Decrypt-Full
+  ssl_forward_proxy:
+    block_expired_certificate: true
+    block_timeout_cert: true
+    block_unknown_cert: true
+    block_unsupported_cipher: true
+    block_unsupported_version: true
+    block_untrusted_issuer: true
+  ssl_inbound_proxy:
+    block_unsupported_cipher: false
+    block_unsupported_version: false
+  ssl_no_proxy:
+    block_expired_certificate: true
+    block_untrusted_issuer: true
+  ssl_protocol_settings:
+    auth_algo_sha1: false
+    enc_algo_3des: false
+    keyxchg_algo_rsa: false
+    max_version: max
+    min_version: tls1-2
+# DG-STORE/dos-protection-profiles
+- description: per source
+  flood:
+    tcp_syn:
+      enable: true
+      syn_cookies:
+        activate_rate: 10000
+        alarm_rate: 10000
+        block:
+          duration: 300
+        maximal_rate: 40000
+  folder: ngfw-shared
+  name: DOS-CLASSIFIED
+  resource:
+    sessions:
+      enabled: true
+      max_concurrent_limit: 32768
+  type: classified
+# DG-STORE/profile-groups
+- folder: ngfw-shared
+  name: AV-Only
+  virus_and_wildfire_analysis:
+    - Mail-AV
+- data_filtering:
+    - DF-1
+  dns_security:
+    - DNS-1
+  folder: ngfw-shared
+  name: Data-And-DNS
+- dns_security:
+    - Outbound-AS
+  file_blocking:
+    - Outbound-FB
+  folder: ngfw-shared
+  name: Outbound
+  spyware:
+    - Outbound-AS
+  url_filtering:
+    - Outbound-URL
+  virus_and_wildfire_analysis:
+    - Outbound-WF
+  vulnerability:
+    - Outbound-VP
+# DG-STORE/application-tags
+- folder: DG-BRANCH
+  name: web-browsing
+  tags:
+    - WEB
+# DG-STORE/variables
+- folder: DG-BRANCH
+  name: $DNS
+  type: fqdn
+  value: dns.example.com
+- folder: DG-BRANCH
+  name: $GW
+  type: ip-netmask
+  value: "192.0.2.1"
+# DG-STORE/security-rules
+- action: deny
+  application:
+    - any
+  category:
+    - any
+  destination:
+    - any
+  destination_hip:
+    - any
+  disabled: false
+  folder: ngfw-shared
+  from:
+    - any
+  log_end: true
+  log_start: false
+  name: DENY-BAD
+  service:
+    - any
+  source:
+    - EDL-BLOCK
+  source_hip:
+    - any
+  source_user:
+    - any
+  tag:
+    - BLOCK
+  to:
+    - any
+- action: allow
+  application:
+    - AG-WEB
+  category:
+    - Allow
+  destination:
+    - G-STATIC
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: ALLOW-WEB
+  negate_destination: true
+  profile_setting:
+    group:
+      - Outbound
+  schedule: WORK-HOURS
+  service:
+    - SG-WEB
+  source:
+    - N-BRANCH
+  source_user:
+    - any
+  to:
+    - UNTRUST
+- action: allow
+  application:
+    - dns
+  category:
+    - any
+  description: dns out
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  log_setting: default
+  name: ALLOW-DNS
+  negate_source: true
+  service:
+    - application-default
+  source:
+    - N-BRANCH
+  source_user:
+    - any
+  to:
+    - UNTRUST
+- action: allow
+  application:
+    - web-browsing
+  category:
+    - any
+  destination:
+    - any
+  folder: DG-STORE
+  from:
+    - TRUST
+  name: STORE-WEB
+  service:
+    - application-default
+  source:
+    - N-BRANCH
+  source_user:
+    - any
+  tag:
+    - STORE
+  to:
+    - UNTRUST
+# DG-STORE/decryption-rules
+- action: no-decrypt
+  category:
+    - financial-services
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  log_fail: false
+  log_success: true
+  name: NO-DECRYPT-FIN
+  profile: Decrypt-Default
+  service:
+    - any
+  source:
+    - any
+  source_user:
+    - any
+  to:
+    - UNTRUST
+  type:
+    ssl_forward_proxy: {}
+- action: decrypt
+  category:
+    - any
+  destination:
+    - H-192.0.2.10
+  folder: DG-BRANCH
+  from:
+    - UNTRUST
+  name: INBOUND-INSPECT
+  service:
+    - any
+  source:
+    - any
+  source_user:
+    - any
+  to:
+    - TRUST
+  type:
+    ssl_inbound_inspection:
+      certificates:
+        - web-cert
+# DG-STORE/decryption-rules-post
+- action: no-decrypt
+  category:
+    - any
+  destination:
+    - any
+  folder: DG-STORE
+  from:
+    - TRUST
+  name: POST-DECRYPT
+  service:
+    - any
+  source:
+    - any
+  source_user:
+    - any
+  to:
+    - UNTRUST
+# DG-STORE/authentication-rules
+- authentication_enforcement: default-web-form
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  group_tag: WEB
+  name: AUTH-WEB
+  service:
+    - service-http
+  source:
+    - any
+  timeout: 60
+  to:
+    - any
+# DG-STORE/app-override-rules
+- application: invented-app
+  destination:
+    - H-192.0.2.10
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  group_tag: WEB
+  name: AO-DB
+  port: "7777"
+  protocol: tcp
+  source:
+    - any
+  to:
+    - VPN
+# DG-STORE/qos-policy-rules
+- action:
+    class: "2"
+  description: voice first
+  folder: DG-BRANCH
+  name: QOS-VOICE
+# DG-STORE/nat-rules
+- destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: SNAT-OUT
+  service: any
+  source:
+    - N-BRANCH
+  source_translation:
+    dynamic_ip_and_port:
+      interface_address:
+        interface: ethernet1/1
+  to:
+    - UNTRUST
+  to_interface: ethernet1/1
+- destination:
+    - N-BRANCH
+  destination_translation:
+    translated_address: H-192.0.2.10
+    translated_port: 443
+  folder: DG-BRANCH
+  from:
+    - UNTRUST
+  name: DNAT-WEB
+  service: TCP-8443
+  source:
+    - any
+  to:
+    - UNTRUST
+- description: one to one
+  destination:
+    - any
+  disabled: true
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: STATIC-NAT
+  service: any
+  source:
+    - H-192.0.2.10
+  source_translation:
+    static_ip:
+      bi_directional: "yes"
+      translated_address: H-192.0.2.10
+  tag:
+    - WEB
+  to:
+    - UNTRUST
+- destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: POOL-NAT
+  service: any
+  source:
+    - N-BRANCH
+  source_translation:
+    dynamic_ip:
+      fallback:
+        translated_address:
+          - FQDN-EXAMPLE
+      translated_address:
+        - RANGE-DOC
+  to:
+    - UNTRUST
+- destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: DIPP-ADDR
+  service: any
+  source:
+    - N-BRANCH
+  source_translation:
+    dynamic_ip_and_port:
+      translated_address:
+        - RANGE-DOC
+  to:
+    - UNTRUST
+# DG-STORE/nat-rules-post
+- destination:
+    - any
+  folder: DG-STORE
+  from:
+    - TRUST
+  name: POST-NAT
+  service: any
+  source:
+    - any
+  to:
+    - UNTRUST
+# DG-STORE/pbf-rules
+- action:
+    forward:
+      egress_interface: ethernet1/2
+      nexthop:
+        ip_address: "192.0.2.1"
+  application:
+    - any
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    zone:
+      - TRUST
+  name: PBF-BACKUP
+  service:
+    - any
+  source:
+    - N-BRANCH
+- action:
+    discard: {}
+  application:
+    - any
+  destination:
+    - RANGE-DOC
+  folder: DG-BRANCH
+  from:
+    zone:
+      - TRUST
+  name: PBF-DROP
+  service:
+    - any
+  source:
+    - any
+# DG-STORE/pbf-rules-post
+- action:
+    no_pbf: {}
+  application:
+    - any
+  destination:
+    - any
+  folder: DG-STORE
+  from:
+    zone:
+      - TRUST
+  name: POST-PBF
+  service:
+    - any
+  source:
+    - any
+# DG-STORE/dos-protection-rules
+- action:
+    protect: {}
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    zone:
+      - UNTRUST
+  name: DOS-PROTECT
+  protection:
+    classified:
+      classification-criteria:
+        address: source-ip-only
+      profile: DOS-CLASSIFIED
+  service:
+    - any
+  source:
+    - any
+  to:
+    zone:
+      - TRUST
+# DG-STORE/sdwan-rules
+- action:
+    traffic_distribution_profile: TD-BEST
+  application:
+    - any
+  destination:
+    - any
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: SDWAN-VOICE
+  path_quality_profile: PQ-VOICE
+  service:
+    - any
+  source:
+    - any
+  to:
+    - VPN
+# DG-STORE/network_packet_broker_rules
+- action:
+    packet_broker_profile: NPB-1
+  folder: DG-BRANCH
+  from:
+    - TRUST
+  name: NPB-TLS
+  to:
+    - VPN
+  traffic_type:
+    tls_decrypted: true
+# DG-STORE/route-prefix-lists
+- folder: DG-BRANCH
+  name: PL-DEFAULT
+  type:
+    ipv4:
+      ipv4_entry:
+        - action: permit
+          name: 10
+          prefix:
+            entry:
+              less_than_or_equal: 32
+              network: 0.0.0.0/0
+# DG-STORE/authentication-portals
+- authentication_profile: AUTH-RADIUS
+  folder: DG-BRANCH
+  idle_timer: 15
+  timer: 60
+  tls_service_profile: TLS-MGMT
+# DG-STORE/anti-spyware-signatures
+- default_action:
+    drop: {}
+  direction: client2server
+  folder: ngfw-shared
+  severity: high
+  signature:
+    standard:
+      - and_condition:
+          - name: a1
+            or_condition:
+              - name: o1
+                operator:
+                  pattern_match:
+                    context: http-req-headers
+                    pattern: invented-agent
+        name: s1
+        order_free: false
+        scope: protocol-data-unit
+  threat_id: "15001"
+  threatname: invented-beacon
+# DG-STORE/ssl-decryption-settings
+- folder: DG-BRANCH
+  ssl_decrypt:
+    forward_trust_certificate:
+      rsa: CA-ROOT
+    ssl_exclude_cert:
+      - description: pinned
+        exclude: true
+        name: "*.example.com"
+# DG-STORE/content-id-settings
+- content_id:
+    strip_x_fwd_for: true
+  folder: DG-BRANCH
+# DG-STORE/general-settings
+- folder: DG-BRANCH
+  general:
+    domain: example.com
+    login_banner: authorized use only
+    setting:
+      management:
+        auto_acquire_commit_lock: true
+    timezone: America/New_York
+# DG-STORE/management-interface
+- folder: DG-BRANCH
+  management_interface:
+    permitted_ip:
+      - name: 192.0.2.0/24
+# DG-STORE/motd-banner-settings
+- folder: DG-BRANCH
+  motd_and_banner:
+    message: maintenance window on sundays
+    motd_enable: true
+# DG-STORE/service-settings
+- folder: DG-BRANCH
+  services:
+    dns_setting:
+      servers:
+        primary: "192.0.2.53"
+        secondary: "198.51.100.53"
+    ntp_servers:
+      primary_ntp_server:
+        authentication_type:
+          symmetric_key:
+            algorithm:
+              sha1:
+                authentication_key: <secret not exported>
+            key_id: 1
+        ntp_server_address: "192.0.2.123"
+# DG-STORE/session-settings
+- folder: DG-BRANCH
+  session_settings:
+    config:
+      rematch: true
+    packet_buffer_protection_enable: true
+# DG-STORE/session-timeouts
+- folder: DG-BRANCH
+  session_timeouts:
+    timeout_tcp: 1800
+# DG-STORE/tcp-settings
+- folder: DG-BRANCH
+  tcp:
+    urgent_data: clear
+# DG-STORE/update-schedule
+- folder: DG-BRANCH
+  update_schedule:
+    threats:
+      recurring:
+        daily:
+          action: download-and-install
+          at: "02:00"
+# DG-STORE/applications
+- category: business-systems
+  default:
+    port:
+      - tcp/7777
+  description: an invented application
+  evasive_behavior: false
+  folder: ngfw-shared
+  name: invented-app
+  risk: 2
+  subcategory: database
+  technology: client-server
+# DG-STORE/vulnerability-protection-signatures
+- affected_host:
+    server: true
+  cve:
+    - CVE-0000-0001
+  direction: client2server
+  folder: ngfw-shared
+  severity: critical
+  threat_id: "41001"
+  threatname: invented-overflow
+# tenant/setup/folders
+- description: branch firewalls
+  name: DG-BRANCH
+  parent: ngfw-shared
+  type: container
+- name: DG-STORE
+  parent: DG-BRANCH
+  type: container

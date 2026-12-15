@@ -56,11 +56,12 @@ fn a_panorama_config_becomes_a_snapshot_that_diff_reads() {
         "(PAN-OS 11.2.9) into",
         "  Branches (from device group DG-BRANCH)\n",
         "  pano-DG-STORE (from device group DG-STORE)\n",
-        "not converted: mgt-config (Panorama administrators and their password hashes)\n",
-        "left out: security-rules: field `target` (1), because",
+        " Panorama parts or fields were not converted, most of them because SCM has no \
+         equivalent; run with --verbose to list them\n",
     ] {
         assert!(stderr.contains(line), "missing {line:?} in\n{stderr}");
     }
+    assert!(!stderr.contains("not converted:"), "{stderr}");
     let manifest = std::fs::read_to_string(out.join("manifest.yaml")).unwrap();
     assert!(
         manifest.contains("converted_from: panorama\n"),
@@ -70,6 +71,30 @@ fn a_panorama_config_becomes_a_snapshot_that_diff_reads() {
     assert!(out.join("pano-DG-STORE/security-rules.yaml").is_file());
     let rules = std::fs::read_to_string(out.join("Branches/nat-rules.yaml")).unwrap();
     assert!(rules.contains("translated_port: 443\n"), "{rules}");
+
+    // `--verbose` lists what was not converted.
+    let verbose = run(&[
+        "convert",
+        "--from",
+        from.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--device-group-prefix",
+        "pano-",
+        "--map-device-group",
+        "DG-BRANCH=Branches",
+        "--verbose",
+    ]);
+    let stderr = text(&verbose.stderr);
+    assert_eq!(verbose.status.code(), Some(0), "{stderr}");
+    for line in [
+        "not converted: mgt-config (Panorama administrators and their password hashes)\n",
+        "left out: security-rules: field `target` (1), because",
+    ] {
+        assert!(stderr.contains(line), "missing {line:?} in\n{stderr}");
+    }
+    assert!(!stderr.contains("run with --verbose"), "{stderr}");
+    assert!(out.join("Branches/zones.yaml").is_file());
 
     // A second conversion of the same config is the same snapshot.
     let again = base.join("again");

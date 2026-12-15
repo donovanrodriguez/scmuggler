@@ -170,7 +170,9 @@ enum Command {
     /// contacted. `shared` becomes one folder and every device group a folder
     /// below it, following the device-group tree. The snapshot records that it
     /// was converted, so `diff` does not compare what only the tenant holds
-    /// and `import` never deletes. What is not converted is listed on stderr.
+    /// and `import` never deletes. Stderr gets the folders, the counts of
+    /// what was converted, and one line that counts what was not;
+    /// `--verbose` lists each part and field that was not converted.
     Convert {
         /// Panorama config file (XML)
         #[arg(long, value_name = "FILE")]
@@ -195,6 +197,10 @@ enum Command {
         /// that --map-device-group does not name
         #[arg(long, value_name = "TEXT", default_value = "")]
         device_group_prefix: String,
+        /// List every part and field of the config that was not converted,
+        /// with the reason
+        #[arg(long)]
+        verbose: bool,
     },
 }
 
@@ -316,6 +322,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             shared_parent,
             map_device_groups,
             device_group_prefix,
+            verbose,
         } => panorama::run(
             &from,
             &out,
@@ -325,6 +332,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
                 device_groups: panorama::parse_maps(&map_device_groups)?,
                 prefix: device_group_prefix,
             },
+            verbose,
         ),
         Command::Import {
             tenant,
