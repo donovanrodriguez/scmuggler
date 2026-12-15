@@ -5289,12 +5289,27 @@ fn variables(
                 }
             }
         }
+        // A folder holds one value per variable. The first stack's value
+        // stays (the first reference wins every object), because leaving
+        // the variable out makes every object that names it a write the
+        // API refuses (seen live on 2026-12-15 for a logical router whose
+        // next hop named such a variable).
         for name in &conflicts {
-            found.remove(name);
             report.not_converted.push(format!(
                 "variable `{}` of folder `{}`: the template stacks of {} give it different \
-                 values",
+                 values; the folder gets the value of the first stack, and the firewalls of \
+                 the other stacks need their own value for it in SCM",
                 printable(name),
+                printable(&c.folder),
+                printable(&c.from)
+            ));
+        }
+        if !conflicts.is_empty() {
+            report.warnings.push(format!(
+                "{} variable(s) of folder `{}` have different values in the template stacks \
+                 of {}; the folder holds the value of the first stack, so set the value per \
+                 firewall in SCM for the others (--verbose lists them)",
+                conflicts.len(),
                 printable(&c.folder),
                 printable(&c.from)
             ));
@@ -8951,6 +8966,45 @@ mod tests {
                     (text("name"), text("parent"))
                 })
                 .collect()
+        }
+
+        /// Seen live on 2026-12-15: a variable that two stacks of one
+        /// device group define differently was left out, and the router
+        /// that named it was refused. The folder keeps the first stack's
+        /// value, with a line and a warning.
+        #[test]
+        fn a_variable_two_stacks_define_differently_keeps_the_first_value() {
+            let stack = |name: &str, value: &str| {
+                format!(
+                    "<entry name='{name}'><variable><entry name='$GW'><type><ip-netmask>{value}\
+                     </ip-netmask></type></entry></variable></entry>"
+                )
+            };
+            let root = xml::parse(&format!(
+                "<config><shared/><devices><entry name='localhost.localdomain'><template-stack>\
+                 {}{}</template-stack><device-group><entry name='DG-A'><reference-templates>\
+                 <member>S1</member><member>S2</member></reference-templates></entry>\
+                 </device-group></entry></devices></config>",
+                stack("S1", "192.0.2.1"),
+                stack("S2", "192.0.2.2")
+            ))
+            .unwrap();
+            let c = convert(&root, &options()).unwrap();
+            let vars = file(&c, "DG-A", "variables");
+            assert_eq!(vars.len(), 1, "{vars:?}");
+            assert_eq!(vars[0]["name"], "$GW");
+            assert_eq!(vars[0]["value"], "192.0.2.1");
+            let lines = &c.report.not_converted;
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|l| l.contains("variable `$GW`"))
+                    .count(),
+                1,
+                "{lines:?}"
+            );
+            assert_eq!(c.report.warnings.len(), 1, "{:?}", c.report.warnings);
+            assert!(c.report.warnings[0].starts_with("1 variable(s) of folder `DG-A`"));
         }
 
         /// Seen live on 2026-12-15: a profile group that names a PAN-OS
