@@ -1,19 +1,33 @@
 //! Prisma SD-WAN (`sdwan/unified/open_api_unified.json` in the pan.dev
-//! repo): the tenant-scoped policy and profile families as one
-//! `scope::TenantApi`. The lab tenant answered HTTP 400 to the profile
-//! call, so nothing here was seen on a tenant; see "Item 27 API facts" in
-//! CLAUDE.md.
+//! repo): the tenant-scoped policy and profile families and the rules of
+//! the policy sets as one `scope::TenantApi`. The lab tenant answered on
+//! 2026-12-15; see "Live check of Prisma SD-WAN" and "Item 28 facts" in
+//! CLAUDE.md for what was seen and what is from the spec.
 //!
 //! Each family is listed at the newest version the spec has for it. The
 //! keys a snapshot keeps are the properties of the family's create request
 //! without the ones the server sets; a key that holds the id of an object
 //! of another family listed here holds that object's name in a snapshot
 //! (`IdRef::id`), and every other key that holds an id is under `id_keys`,
-//! so such an object is written only into the tenant it came from. The
-//! rules of the policy sets, the site-scoped and element-scoped families,
-//! and the families that hold keys or name people are not read.
+//! so such an object is written only into the tenant it came from.
+//!
+//! The rules of a policy set live below the set
+//! (`/<sets>/{parent}/<rules>`, `TenantCollection::within`). A rule keeps
+//! the keys the live listing has and the name of its set under
+//! `policyset`, which no write sends. A prefix filter id of a rule can
+//! belong to the global or to the local family (`IdRef::or`), an
+//! application is named through `appdefs`, which is read only for its ids
+//! and names (`lookup`), and the ids of devices and directory users are
+//! under `id_keys`. The rule order of a NAT, security, or performance
+//! policy set is a second view of the set's listing (`view_of`), written
+//! after the rules exist.
+//!
+//! The site-scoped and element-scoped families and the families that hold
+//! keys or name people are not read.
 
-use crate::scope::{Effect, IdRef, IdShape, Lock, Paging, TenantApi, TenantCollection, PLAIN};
+use crate::scope::{
+    Effect, IdRef, IdShape, Lock, Paging, TenantApi, TenantCollection, Within, PLAIN,
+};
 
 /// What every family shares: `{count, items}` in one answer, an `id`, and
 /// an `_etag` that an update sends back.
@@ -36,6 +50,7 @@ pub static SDWAN: TenantApi = TenantApi {
     // (`PROFILE_INVALID_TSG_ID`).
     absent_when: &[400, 403, 404],
     unseen: false,
+    asked_once: true,
     region_header: None,
     // The docs say every other call answers 403 until this one was made
     // with the access token.
@@ -433,8 +448,8 @@ pub static SDWAN: TenantApi = TenantApi {
         TenantCollection {
             name: "prioritypolicysets",
             list_path: "/sdwan/v2.0/api/prioritypolicysets",
-            keep: Some(&["default_rule_dscp_mappings", "business_priority_names", "bandwidth_allocation_schemes", "tags", "description", "name", "defaultrule_policyset"]),
-            sends: Some(&["default_rule_dscp_mappings", "business_priority_names", "bandwidth_allocation_schemes", "tags", "description", "name"]),
+            keep: Some(&["template", "default_rule_dscp_mappings", "business_priority_names", "bandwidth_allocation_schemes", "tags", "description", "name", "defaultrule_policyset"]),
+            sends: Some(&["template", "default_rule_dscp_mappings", "business_priority_names", "bandwidth_allocation_schemes", "tags", "description", "name"]),
             locked: &[Lock::Flag("defaultrule_policyset")],
             create_path: "/sdwan/v2.0/api/prioritypolicysets",
             update_path: "/sdwan/v2.0/api/prioritypolicysets",
@@ -690,6 +705,150 @@ pub static SDWAN: TenantApi = TenantApi {
             update_path: "/sdwan/v2.0/api/useridagents",
             delete_path: "/sdwan/v2.0/api/useridagents",
             noun: "useridagents entry",
+            ..SDWAN_OBJECT
+        },
+        // Read only for the ids and names of the application definitions,
+        // which the rules below name by id; see `TenantCollection::lookup`.
+        TenantCollection {
+            name: "appdefs",
+            list_path: "/sdwan/v2.6/api/appdefs",
+            name_key: "display_name",
+            keep: Some(&["display_name"]),
+            lookup: true,
+            creates: false,
+            changes: false,
+            deletes: false,
+            whole_schema: false,
+            reason: "application definitions are read only to name the ones a rule uses",
+            noun: "appdefs entry",
+            ..SDWAN_OBJECT
+        },
+        TenantCollection {
+            name: "networkpolicyrules",
+            list_path: "/sdwan/v2.5/api/networkpolicysets/{parent}/networkpolicyrules",
+            keep: Some(&["policyset", "app_def_ids", "best_path_config", "description", "dest_device_ids", "destination_prefixes_id", "enabled", "name", "network_context_id", "order_number", "paths_allowed", "service_context", "source_prefixes_id", "src_device_ids", "tags", "user_or_group"]),
+            sends: Some(&["app_def_ids", "best_path_config", "description", "dest_device_ids", "destination_prefixes_id", "enabled", "name", "network_context_id", "order_number", "paths_allowed", "service_context", "source_prefixes_id", "src_device_ids", "tags", "user_or_group"]),
+            refs: &[IdRef::id("", "app_def_ids", "appdefs"), IdRef::id("best_path_config", "probe_config_id", "probeconfigs"), IdRef::id("", "destination_prefixes_id", "networkpolicyglobalprefixes").or(&["networkpolicylocalprefixes"]), IdRef::id("", "source_prefixes_id", "networkpolicyglobalprefixes").or(&["networkpolicylocalprefixes"]), IdRef::id("", "network_context_id", "networkcontexts"), IdRef::id("service_context", "active_service_label_id", "servicelabels"), IdRef::id("service_context", "backup_service_label_id", "servicelabels")],
+            id_keys: &["dest_device_ids", "src_device_ids", "user_group_ids", "user_ids"],
+            within: Some(Within { parent: "networkpolicysets", key: "policyset" }),
+            key_also: &["policyset"],
+            names: &[("policyset", "networkpolicysets")],
+            create_path: "/sdwan/v2.5/api/networkpolicysets/{parent}/networkpolicyrules",
+            update_path: "/sdwan/v2.5/api/networkpolicysets/{parent}/networkpolicyrules",
+            delete_path: "/sdwan/v2.5/api/networkpolicysets/{parent}/networkpolicyrules",
+            noun: "networkpolicyrules entry",
+            ..SDWAN_OBJECT
+        },
+        TenantCollection {
+            name: "prioritypolicyrules",
+            list_path: "/sdwan/v2.2/api/prioritypolicysets/{parent}/prioritypolicyrules",
+            keep: Some(&["policyset", "app_def_ids", "description", "dest_device_ids", "destination_prefixes_id", "dscp", "enabled", "name", "network_context_id", "order_number", "priority_number", "source_prefixes_id", "src_device_ids", "tags", "user_or_group"]),
+            sends: Some(&["app_def_ids", "description", "dest_device_ids", "destination_prefixes_id", "dscp", "enabled", "name", "network_context_id", "order_number", "priority_number", "source_prefixes_id", "src_device_ids", "tags", "user_or_group"]),
+            refs: &[IdRef::id("", "app_def_ids", "appdefs"), IdRef::id("", "destination_prefixes_id", "prioritypolicyglobalprefixes").or(&["prioritypolicylocalprefixes"]), IdRef::id("", "source_prefixes_id", "prioritypolicyglobalprefixes").or(&["prioritypolicylocalprefixes"]), IdRef::id("", "network_context_id", "networkcontexts")],
+            id_keys: &["dest_device_ids", "src_device_ids", "user_group_ids", "user_ids"],
+            within: Some(Within { parent: "prioritypolicysets", key: "policyset" }),
+            key_also: &["policyset"],
+            names: &[("policyset", "prioritypolicysets")],
+            create_path: "/sdwan/v2.2/api/prioritypolicysets/{parent}/prioritypolicyrules",
+            update_path: "/sdwan/v2.2/api/prioritypolicysets/{parent}/prioritypolicyrules",
+            delete_path: "/sdwan/v2.2/api/prioritypolicysets/{parent}/prioritypolicyrules",
+            noun: "prioritypolicyrules entry",
+            ..SDWAN_OBJECT
+        },
+        TenantCollection {
+            name: "natpolicyrules",
+            list_path: "/sdwan/v2.0/api/natpolicysets/{parent}/natpolicyrules",
+            keep: Some(&["policyset", "actions", "description", "destination_ports", "destination_prefixes_id", "destination_zone_id", "enabled", "name", "protocol", "source_ports", "source_prefixes_id", "source_zone_id", "tags"]),
+            sends: Some(&["actions", "description", "destination_ports", "destination_prefixes_id", "destination_zone_id", "enabled", "name", "protocol", "source_ports", "source_prefixes_id", "source_zone_id", "tags"]),
+            refs: &[IdRef::id("actions", "nat_pool_id", "natpolicypools"), IdRef::id("", "destination_prefixes_id", "natglobalprefixes").or(&["natlocalprefixes"]), IdRef::id("", "source_prefixes_id", "natglobalprefixes").or(&["natlocalprefixes"]), IdRef::id("", "destination_zone_id", "natzones"), IdRef::id("", "source_zone_id", "natzones")],
+            within: Some(Within { parent: "natpolicysets", key: "policyset" }),
+            key_also: &["policyset"],
+            names: &[("policyset", "natpolicysets")],
+            create_path: "/sdwan/v2.0/api/natpolicysets/{parent}/natpolicyrules",
+            update_path: "/sdwan/v2.0/api/natpolicysets/{parent}/natpolicyrules",
+            delete_path: "/sdwan/v2.0/api/natpolicysets/{parent}/natpolicyrules",
+            noun: "natpolicyrules entry",
+            ..SDWAN_OBJECT
+        },
+        TenantCollection {
+            name: "ngfwsecuritypolicyrules",
+            list_path: "/sdwan/v2.3/api/ngfwsecuritypolicysets/{parent}/ngfwsecuritypolicyrules",
+            keep: Some(&["policyset", "action", "app_def_ids", "description", "dest_device_ids", "destination_prefix_ids", "destination_zone_ids", "enabled", "name", "security_profile_group_id", "services", "source_prefix_ids", "source_zone_ids", "src_device_ids", "tags", "user_or_group"]),
+            sends: Some(&["action", "app_def_ids", "description", "dest_device_ids", "destination_prefix_ids", "destination_zone_ids", "enabled", "name", "security_profile_group_id", "services", "source_prefix_ids", "source_zone_ids", "src_device_ids", "tags", "user_or_group"]),
+            refs: &[IdRef::id("", "app_def_ids", "appdefs"), IdRef::id("", "destination_prefix_ids", "ngfwsecuritypolicyglobalprefixes").or(&["ngfwsecuritypolicylocalprefixes"]), IdRef::id("", "source_prefix_ids", "ngfwsecuritypolicyglobalprefixes").or(&["ngfwsecuritypolicylocalprefixes"]), IdRef::id("", "destination_zone_ids", "securityzones"), IdRef::id("", "source_zone_ids", "securityzones"), IdRef::id("", "security_profile_group_id", "securityprofilegroups")],
+            id_keys: &["dest_device_ids", "src_device_ids", "user_group_ids", "user_ids"],
+            within: Some(Within { parent: "ngfwsecuritypolicysets", key: "policyset" }),
+            key_also: &["policyset"],
+            names: &[("policyset", "ngfwsecuritypolicysets")],
+            create_path: "/sdwan/v2.3/api/ngfwsecuritypolicysets/{parent}/ngfwsecuritypolicyrules",
+            update_path: "/sdwan/v2.3/api/ngfwsecuritypolicysets/{parent}/ngfwsecuritypolicyrules",
+            delete_path: "/sdwan/v2.3/api/ngfwsecuritypolicysets/{parent}/ngfwsecuritypolicyrules",
+            noun: "ngfwsecuritypolicyrules entry",
+            ..SDWAN_OBJECT
+        },
+        TenantCollection {
+            name: "perfmgmtpolicyrules",
+            list_path: "/sdwan/v2.3/api/perfmgmtpolicysets/{parent}/perfmgmtpolicyrules",
+            keep: Some(&["policyset", "actions", "app_filters", "description", "enabled", "name", "network_context_ids", "path_filters", "service_label_ids", "tags", "thresholdprofile_id", "type"]),
+            sends: Some(&["actions", "app_filters", "description", "enabled", "name", "network_context_ids", "path_filters", "service_label_ids", "tags", "thresholdprofile_id", "type"]),
+            refs: &[IdRef::id("app_filters", "application_ids", "appdefs"), IdRef::id("", "network_context_ids", "networkcontexts"), IdRef::id("", "service_label_ids", "servicelabels"), IdRef::id("", "thresholdprofile_id", "perfmgmtthresholdprofiles")],
+            within: Some(Within { parent: "perfmgmtpolicysets", key: "policyset" }),
+            key_also: &["policyset"],
+            names: &[("policyset", "perfmgmtpolicysets")],
+            create_path: "/sdwan/v2.3/api/perfmgmtpolicysets/{parent}/perfmgmtpolicyrules",
+            update_path: "/sdwan/v2.3/api/perfmgmtpolicysets/{parent}/perfmgmtpolicyrules",
+            delete_path: "/sdwan/v2.3/api/perfmgmtpolicysets/{parent}/perfmgmtpolicyrules",
+            noun: "perfmgmtpolicyrules entry",
+            ..SDWAN_OBJECT
+        },
+        TenantCollection {
+            name: "natpolicyset-order",
+            list_path: "/sdwan/v2.0/api/natpolicysets",
+            keep: Some(&["name", "destination_zone_policyrule_order", "source_zone_policyrule_order"]),
+            sends: Some(&["destination_zone_policyrule_order", "source_zone_policyrule_order"]),
+            refs: &[IdRef::id("", "destination_zone_policyrule_order", "natpolicyrules"), IdRef::id("", "source_zone_policyrule_order", "natpolicyrules")],
+            update_path: "/sdwan/v2.0/api/natpolicysets",
+            view_of: Some("natpolicysets"),
+            after_deletes: true,
+            creates: false,
+            deletes: false,
+            whole_schema: false,
+            reason: "the order is a part of the policy set, which is created and deleted as such",
+            noun: "natpolicyset-order entry",
+            ..SDWAN_OBJECT
+        },
+        TenantCollection {
+            name: "ngfwsecuritypolicyset-order",
+            list_path: "/sdwan/v2.0/api/ngfwsecuritypolicysets",
+            keep: Some(&["name", "policyrule_order", "defaultrule_policyset"]),
+            sends: Some(&["policyrule_order"]),
+            locked: &[Lock::Flag("defaultrule_policyset")],
+            refs: &[IdRef::id("", "policyrule_order", "ngfwsecuritypolicyrules")],
+            update_path: "/sdwan/v2.0/api/ngfwsecuritypolicysets",
+            view_of: Some("ngfwsecuritypolicysets"),
+            after_deletes: true,
+            creates: false,
+            deletes: false,
+            whole_schema: false,
+            reason: "the order is a part of the policy set, which is created and deleted as such",
+            noun: "ngfwsecuritypolicyset-order entry",
+            ..SDWAN_OBJECT
+        },
+        TenantCollection {
+            name: "perfmgmtpolicyset-order",
+            list_path: "/sdwan/v2.0/api/perfmgmtpolicysets",
+            keep: Some(&["name", "link_health_policyrule_order", "defaultrule_policyset"]),
+            sends: Some(&["link_health_policyrule_order"]),
+            locked: &[Lock::Flag("defaultrule_policyset")],
+            refs: &[IdRef::id("", "link_health_policyrule_order", "perfmgmtpolicyrules")],
+            update_path: "/sdwan/v2.0/api/perfmgmtpolicysets",
+            view_of: Some("perfmgmtpolicysets"),
+            after_deletes: true,
+            creates: false,
+            deletes: false,
+            whole_schema: false,
+            reason: "the order is a part of the policy set, which is created and deleted as such",
+            noun: "perfmgmtpolicyset-order entry",
             ..SDWAN_OBJECT
         },
     ],

@@ -1,0 +1,70 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "update_order": true,
+      "policy_rules": [
+        {
+          "enabled": true,
+          "destination_zone_id": "00000000-0000-4000-8000-000000001801",
+          "source_zone_id": "00000000-0000-4000-8000-000000001802",
+          "destination_prefixes_id": "00000000-0000-4000-8000-000000001803",
+          "source_prefixes_id": "00000000-0000-4000-8000-000000001804",
+          "actions": [
+            {
+              "protocols": [
+                "example-protocols"
+              ],
+              "port": 1,
+              "nat_pool_id": "00000000-0000-4000-8000-000000001805",
+              "type": "no_nat"
+            }
+          ],
+          "protocol": 1,
+          "destination_ports": [
+            {
+              "from": 1,
+              "to": 1
+            }
+          ],
+          "source_ports": [
+            {
+              "from": 1,
+              "to": 1
+            }
+          ],
+          "tags": [
+            "example-tags"
+          ],
+          "description": "example-description",
+          "name": "example-name",
+          "_etag": 1,
+          "id": "00000000-0000-4000-8000-000000001806"
+        }
+      ],
+      "destination_zone_policyrule_order": [
+        "00000000-0000-4000-8000-0000000020c2"
+      ],
+      "source_zone_policyrule_order": [
+        "00000000-0000-4000-8000-0000000020c2"
+      ],
+      "policy_req_version": "example-policy-req-version",
+      "send_to_element": true,
+      "clone_from": "example-clone-from",
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-natpolicysets",
+      "region": "example-region",
+      "disabled_reason": "example-disabled-reason",
+      "disabled": true,
+      "inactive_reason": "example-inactive-reason",
+      "inactive": true,
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001808",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

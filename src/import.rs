@@ -240,6 +240,10 @@ pub struct TenantAt {
     /// For the delete of one stored revision of an object whose API keeps
     /// every revision: the revision this operation deletes.
     pub revision: Option<u64>,
+    /// For an object that belongs to an object of another collection
+    /// (`TenantCollection::within`): the name of that object, whose id the
+    /// request path holds.
+    pub within: Option<String>,
 }
 
 /// Where a moved rule goes.
@@ -2752,6 +2756,7 @@ fn plan_pass(
         .filter(|i| !brought_forward.contains(i));
     ops.extend(last.map(|i| deletes[i].op.clone()));
     ops.extend(tenant.deletes);
+    ops.extend(tenant.late);
 
     // A failed plan prints no notes, so a problem that an object left in
     // place causes says why it was left.
@@ -2840,6 +2845,9 @@ struct TenantPlan {
     writes: Vec<Op>,
     /// Deletes, each collection before the ones it refers to.
     deletes: Vec<Op>,
+    /// Updates that are sent after every delete of the plan
+    /// (`TenantCollection::after_deletes`).
+    late: Vec<Op>,
     ids: TenantIds,
 }
 
@@ -2869,6 +2877,7 @@ fn plan_tenant(
     let mut plan = TenantPlan {
         writes: Vec::new(),
         deletes: Vec::new(),
+        late: Vec::new(),
         ids: TenantIds::new(),
     };
     for api in scope::TENANT_APIS.iter().copied() {
@@ -2906,14 +2915,18 @@ fn plan_tenant_api(
             printable(name)
         )
     };
-    let at = |c: &'static TenantCollection, name: &str, revision: Option<u64>| Target {
-        collection: c.name,
-        folder: String::new(),
-        name: name.to_string(),
-        tenant: Some(TenantAt {
-            api: api.name,
-            revision,
-        }),
+    let at = |c: &'static TenantCollection, change: &TenantChange, revision: Option<u64>| {
+        let object = change.wanted.or(change.current);
+        Target {
+            collection: c.name,
+            folder: String::new(),
+            name: change.name.to_string(),
+            tenant: Some(TenantAt {
+                api: api.name,
+                revision,
+                within: object.and_then(|v| c.parent_of(v)).map(str::to_string),
+            }),
+        }
     };
     let mut changes: Vec<TenantChange> = Vec::new();
     let mut nameless: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -2970,9 +2983,17 @@ fn plan_tenant_api(
     // What the tenant holds now, by collection: `None` when it listed none.
     let mut held: BTreeMap<&'static str, Option<BTreeSet<String>>> = BTreeMap::new();
     for c in api.collections {
-        let names = live
-            .tenant_listing(api, c)?
-            .map(|items| items.iter().filter_map(|v| c.key_of(v)).collect());
+        let names = match c.lookup {
+            // Such a collection has no file; the pull recorded its names.
+            true => Some(
+                ids.tenant_objects(api.name, c.name)
+                    .map(|(name, _)| name.to_string())
+                    .collect(),
+            ),
+            false => live
+                .tenant_listing(api, c)?
+                .map(|items| items.iter().filter_map(|v| c.key_of(v)).collect()),
+        };
         held.insert(c.name, names);
         for (name, revisions) in ids.tenant_objects(api.name, c.name) {
             if let Some(latest) = revisions.last() {
@@ -3066,8 +3087,84 @@ fn plan_tenant_api(
                 ));
                 continue;
             }
+            // The object of the collection this object belongs to, or is
+            // another view of.
+            let holds = |collection: &str, name: &str, sets: &BTreeMap<_, BTreeSet<String>>| {
+                sets.get(collection).is_some_and(|n| n.contains(name))
+            };
+            let in_tenant = |collection: &str, name: &str| {
+                held.get(collection)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|n| n.contains(name))
+            };
+            // Why the object `name` of `collection`, which this one needs
+            // the id of, cannot be used by a write of this plan.
+            let unusable_holder = |collection: &'static str, name: &str| -> Option<String> {
+                let subject = diff::tenant_subject(api.name, Some(collection));
+                if !holds(collection, name, &after) {
+                    return Some(format!(
+                        "the tenant will not have `{}` of {subject} after this plan",
+                        printable(name)
+                    ));
+                }
+                let answers = api
+                    .collection(collection)
+                    .is_some_and(|holder| holder.create_reply != scope::Reply::Ignored);
+                match in_tenant(collection, name) {
+                    true if !usable_in(api, ids, collection, name) => Some(format!(
+                        "the tenant listed no usable id for `{}` of {subject}",
+                        printable(name)
+                    )),
+                    false if !answers => Some(format!(
+                        "this plan creates `{}` of {subject}, and the answer to that create \
+                         gives no id; run the import again after this plan was applied",
+                        printable(name)
+                    )),
+                    _ => None,
+                }
+            };
+            if let Some(within) = c.within {
+                let Some(parent) = c.parent_of(wanted) else {
+                    notes.push(format!(
+                        "{label}: it has no `{}`, which says what it belongs to; not planned",
+                        within.key
+                    ));
+                    continue;
+                };
+                if locked[within.parent].contains(parent) {
+                    notes.push(format!(
+                        "{label}: it belongs to a predefined or default object of {}, whose \
+                         content scmuggler never {}; not planned",
+                        diff::tenant_subject(api.name, Some(within.parent)),
+                        match change.kind {
+                            Kind::Create => "adds to",
+                            _ => "changes",
+                        }
+                    ));
+                    continue;
+                }
+                if let Some(why) = unusable_holder(within.parent, parent) {
+                    notes.push(format!(
+                        "{label}: it belongs to an object the request must name by its id, and \
+                         {why}; not planned"
+                    ));
+                    continue;
+                }
+            }
+            // An object the tenant's view lacks is written by an update of
+            // the object it is a view of, which this plan may create.
+            let viewed = c.view_of.filter(|_| change.kind == Kind::Create);
+            if let Some(viewed) = viewed {
+                if let Some(why) = unusable_holder(viewed, change.name) {
+                    notes.push(format!(
+                        "{label}: it is written with an update of the object of that name, and \
+                         {why}; not planned"
+                    ));
+                    continue;
+                }
+            }
             let allowed = match change.kind {
-                Kind::Create => c.creates,
+                Kind::Create => c.creates || (viewed.is_some() && c.changes),
                 _ => c.changes,
             };
             if !allowed {
@@ -3169,8 +3266,18 @@ fn plan_tenant_api(
                 ));
                 continue;
             }
-            let update = change.kind == Kind::Update;
+            let update = change.kind == Kind::Update || viewed.is_some();
             let mut body = c.sent_for(update, &c.canonical_one(wanted.clone()));
+            // A view that holds nothing says nothing the new object lacks.
+            let nothing = |v: &Value| match v {
+                Value::Null => true,
+                Value::Array(members) => members.is_empty(),
+                _ => false,
+            };
+            if viewed.is_some() && body.as_object().is_some_and(|f| f.values().all(nothing)) {
+                names.insert(change.name.to_string());
+                continue;
+            }
             // A new object never names a locked one (a predefined snippet
             // is never attached).
             if let (Kind::Create, Some(fields)) = (change.kind, body.as_object_mut()) {
@@ -3195,16 +3302,13 @@ fn plan_tenant_api(
             // A reference that needs the id of an object this plan creates
             // can be filled only when the answer to that create gives the id.
             let unanswered = c.referenced(wanted).into_iter().find(|(reference, name)| {
-                let existing = held
-                    .get(reference.to)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|n| n.contains(*name));
-                let created = after.get(reference.to).is_some_and(|n| n.contains(*name));
-                let target = api.collection(reference.to);
-                reference.to != c.name
-                    && created
-                    && !existing
-                    && target.is_some_and(|t| t.create_reply == scope::Reply::Ignored)
+                reference.targets().any(|to| {
+                    let target = api.collection(to);
+                    to != c.name
+                        && holds(to, name, &after)
+                        && !in_tenant(to, name)
+                        && target.is_some_and(|t| t.create_reply == scope::Reply::Ignored)
+                })
             });
             if let Some((reference, name)) = unanswered {
                 notes.push(format!(
@@ -3216,17 +3320,37 @@ fn plan_tenant_api(
                 ));
                 continue;
             }
+            // A name that two of the collections a reference can point
+            // into hold does not say which object is meant.
+            let twice = c.referenced(wanted).into_iter().find(|(reference, name)| {
+                let homes = reference.targets().filter(|to| holds(to, name, &after));
+                homes.count() > 1
+            });
+            if let Some((reference, name)) = twice {
+                let all: Vec<String> = reference
+                    .targets()
+                    .map(|to| diff::tenant_subject(api.name, Some(to)))
+                    .collect();
+                notes.push(format!(
+                    "{label}: names `{}`, and more than one of {} will hold an object of that \
+                     name after this plan, so the name does not say which is meant; the {verb} \
+                     is not planned",
+                    printable(name),
+                    all.join(", ")
+                ));
+                continue;
+            }
             let missing = c.referenced(wanted).into_iter().find(|(reference, name)| {
                 // An object that names one of its own collection is ordered
                 // by `parent_key`.
                 if reference.to == c.name {
                     return false;
                 }
-                let there = after.get(reference.to).is_some_and(|n| n.contains(*name));
-                let existing = held[reference.to]
-                    .as_ref()
-                    .is_some_and(|n| n.contains(*name));
-                !there || (existing && !usable_in(api, ids, reference.to, name))
+                let home = reference.targets().find(|to| holds(to, name, &after));
+                match home {
+                    None => true,
+                    Some(to) => in_tenant(to, name) && !usable_in(api, ids, to, name),
+                }
             });
             if let Some((reference, name)) = missing {
                 notes.push(format!(
@@ -3414,15 +3538,28 @@ fn plan_tenant_api(
                     c.opens
                 ));
             }
-            match before {
-                None => {
-                    plan.writes.push(Op::Create {
-                        at: at(c, change.name, None),
-                        body: body.clone(),
-                    });
+            let op = match (before, viewed) {
+                (None, None) => {
                     names.insert(change.name.to_string());
+                    Op::Create {
+                        at: at(c, change, None),
+                        body: body.clone(),
+                    }
                 }
-                Some(before) => {
+                // The id is the one of the object this is a view of. When
+                // the plan creates that object, the answer to its create
+                // gives the id, and the operation holds none until then.
+                (None, Some(viewed)) => {
+                    names.insert(change.name.to_string());
+                    let latest = ids.revisions(api.name, viewed, change.name).last();
+                    Op::Update {
+                        at: at(c, change, None),
+                        id: latest.map(|l| l.id.clone()).unwrap_or_default(),
+                        before: Value::Object(json::Map::new()),
+                        body: body.clone(),
+                    }
+                }
+                (Some(before), _) => {
                     let latest = ids.revisions(api.name, c.name, change.name).last();
                     let Some(id) = latest.map(|l| &l.id).filter(|id| c.usable_id(id)) else {
                         problems.push(format!(
@@ -3430,13 +3567,17 @@ fn plan_tenant_api(
                         ));
                         continue;
                     };
-                    plan.writes.push(Op::Update {
-                        at: at(c, change.name, None),
+                    Op::Update {
+                        at: at(c, change, None),
                         id: id.clone(),
                         before,
                         body: body.clone(),
-                    });
+                    }
                 }
+            };
+            match c.after_deletes {
+                true => plan.late.push(op),
+                false => plan.writes.push(op),
             }
             written.push(change);
         }
@@ -3457,6 +3598,11 @@ fn plan_tenant_api(
         mine.sort_by_key(|ch| ch.name);
         for change in mine {
             let label = label(c, change.name);
+            // A view goes with the object it is a view of, which has a
+            // change of its own.
+            if c.view_of.is_some() {
+                continue;
+            }
             if !c.deletes {
                 notes.push(format!(
                     "{label}: in the tenant and not in {}; scmuggler never deletes {}{}, so it \
@@ -3480,6 +3626,27 @@ fn plan_tenant_api(
                 notes.push(unaddressable(&label, c));
                 continue;
             }
+            if let Some(within) = c.within {
+                let parent = change.current.and_then(|v| c.parent_of(v));
+                if parent.is_some_and(|p| locked[within.parent].contains(p)) {
+                    notes.push(format!(
+                        "{label}: in the tenant and not in {}; it belongs to a predefined or \
+                         default object of {}, whose content scmuggler never changes, so it is \
+                         left alone",
+                        snap.shown(),
+                        diff::tenant_subject(api.name, Some(within.parent))
+                    ));
+                    continue;
+                }
+                if !parent.is_some_and(|p| usable_in(api, ids, within.parent, p)) {
+                    problems.push(format!(
+                        "cannot delete {label}: the tenant listed no usable id for the object \
+                         of {} it belongs to",
+                        diff::tenant_subject(api.name, Some(within.parent))
+                    ));
+                    continue;
+                }
+            }
             let own_ids: Vec<&str> = ids
                 .revisions(api.name, c.name, change.name)
                 .iter()
@@ -3494,7 +3661,7 @@ fn plan_tenant_api(
             for referrer in api.collections {
                 let by_name = referrer.names.iter().any(|(_, to)| *to == c.name);
                 let by_id = referrer.id_links.iter().any(|l| l.to.contains(&c.name));
-                if !referrer.refs.iter().any(|r| r.to == c.name) && !by_name && !by_id {
+                if !referrer.refs.iter().any(|r| r.names(c.name)) && !by_name && !by_id {
                     continue;
                 }
                 let links_it = |v: &Value| {
@@ -3511,7 +3678,7 @@ fn plan_tenant_api(
                     let by_ref = referrer
                         .referenced(v)
                         .iter()
-                        .any(|(r, n)| r.to == c.name && *n == change.name);
+                        .any(|(r, n)| r.names(c.name) && *n == change.name);
                     let by_name = referrer
                         .named(v)
                         .iter()
@@ -3609,7 +3776,7 @@ fn plan_tenant_api(
                     false => None,
                 };
                 plan.deletes.push(Op::Delete {
-                    at: at(c, change.name, revision),
+                    at: at(c, change, revision),
                     id: stored.id.clone(),
                 });
             }
@@ -3902,28 +4069,57 @@ fn send_tenant(
             known.insert(key, (id.to_string(), revision));
         }
     };
+    // The id of the object this one needs: the one it belongs to, or the
+    // one it is a view of. A create of this plan may have given it.
+    let id_of = |known: &TenantIds, collection: &str, name: &str| {
+        lookup(known, collection, name)
+            .map(|(id, _)| id)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                ClientError::BadArgument(format!(
+                    "the id of `{}` of {} is not known, and the request needs it",
+                    printable(name),
+                    diff::tenant_subject(api.name, Some(collection))
+                ))
+            })
+    };
+    let parent = match (c.within, &tenant.within) {
+        (None, _) => None,
+        (Some(within), Some(name)) => Some(id_of(known, within.parent, name)?),
+        (Some(within), None) => {
+            return Err(ClientError::BadArgument(format!(
+                "the plan does not say which object of {} this one belongs to",
+                diff::tenant_subject(api.name, Some(within.parent))
+            )))
+        }
+    };
+    let parent = parent.as_deref();
     match op {
         Op::Create { body, .. } => {
             let body = c
                 .write_body(body, &|collection, name| lookup(known, collection, name))
                 .map_err(ClientError::BadArgument)?;
-            if let Some(stored) = client.tenant_create(api, c, &body)? {
+            if let Some(stored) = client.tenant_create_in(api, c, parent, &body)? {
                 record(known, &stored);
             }
             Ok(())
         }
         Op::Update { id, body, .. } => {
+            let id = match (id.is_empty(), c.view_of) {
+                (true, Some(viewed)) => id_of(known, viewed, &at.name)?,
+                _ => id.clone(),
+            };
             let body = c
                 .fill_refs(body.clone(), &|collection, name| {
                     lookup(known, collection, name)
                 })
                 .map_err(ClientError::BadArgument)?;
-            if let Some(stored) = client.tenant_update(api, c, id, &at.name, &body)? {
+            if let Some(stored) = client.tenant_update_in(api, c, parent, &id, &at.name, &body)? {
                 record(known, &stored);
             }
             Ok(())
         }
-        Op::Delete { id, .. } => client.tenant_delete(api, c, id, &at.name),
+        Op::Delete { id, .. } => client.tenant_delete_in(api, c, parent, id, &at.name),
         Op::Move { .. } => Err(ClientError::BadArgument(
             "a tenant-level object cannot be moved".to_string(),
         )),
@@ -12676,6 +12872,7 @@ mod tests {
                 tenant: Some(TenantAt {
                     api: "airs",
                     revision,
+                    within: None,
                 }),
             }
         }
@@ -16074,6 +16271,7 @@ mod tests {
                 tenant: Some(TenantAt {
                     api: "setup",
                     revision: None,
+                    within: None,
                 }),
             };
             let plan = Plan {
@@ -17098,8 +17296,36 @@ mod tests {
                         }
                     }
                 });
-                t.respond_api(a, 200, &body);
+                for _ in 0..asked(api, c, edits) {
+                    t.respond_api(a, 200, &body);
+                }
             }
+        }
+
+        /// How many list requests a pull sends for one collection: one, or
+        /// one for each object its items can belong to
+        /// (`TenantCollection::within`).
+        fn asked(api: &str, collection: &str, edits: &[Edit]) -> usize {
+            let found = scope::api(api).unwrap().collection(collection).unwrap();
+            let Some(within) = found.within else {
+                return 1;
+            };
+            let edit = edits.iter().find(|(name, _)| *name == within.parent);
+            let holder = scope::api(api).unwrap().collection(within.parent).unwrap();
+            let listed = edited(api, within.parent, &|items| {
+                if let Some((_, f)) = edit {
+                    f(items);
+                }
+            });
+            let listed = crate::json::parse(&listed).unwrap();
+            listed[holder.list_key].as_array().map_or(0, Vec::len)
+        }
+
+        /// The list requests a pull sends for `api` when its listings are
+        /// the fixtures with `edits`.
+        pub(super) fn listings(api: &'static str, edits: &[Edit]) -> usize {
+            let all = scope::api(api).unwrap().collections;
+            all.iter().map(|c| asked(api, c.name, edits)).sum()
         }
 
         pub(super) fn lab(api: &'static str, edits: &[Edit]) -> (ScmClient, FakeTransport) {
@@ -17131,7 +17357,15 @@ mod tests {
         /// The requests to `api` after its listings: method, path and
         /// query, body, and the etag header.
         pub(super) fn writes(t: &FakeTransport, api: &'static str) -> Vec<(Method, String, Value)> {
-            let listings = scope::api(api).unwrap().collections.len();
+            writes_after(t, api, listings(api, &[]))
+        }
+
+        /// `writes` for a tenant whose pull sent `listings` list requests.
+        pub(super) fn writes_after(
+            t: &FakeTransport,
+            api: &'static str,
+            listings: usize,
+        ) -> Vec<(Method, String, Value)> {
             let base = scope::api(api).unwrap().base_url;
             t.api_requests(api)[listings..]
                 .iter()
@@ -17949,7 +18183,7 @@ mod tests {
     /// The product APIs of item 27: plans and applies through the fake
     /// transport. No tenant was seen to answer these APIs.
     mod item_27 {
-        use super::item_26::{named, queue, set, writes, Edit};
+        use super::item_26::{listings, named, queue, set, writes, writes_after, Edit};
         use super::*;
 
         fn lab(api: &'static str, edits: &[Edit]) -> (ScmClient, FakeTransport) {
@@ -18668,9 +18902,24 @@ mod tests {
                     Box::new(|items| set(&mut items[0], "description", json!("Changed"))),
                 ),
             ];
+            // The set of this test holds no rules; `item_28` has the rules.
+            let mut snapshot = snapshot;
+            snapshot.push(("natpolicyrules", Box::new(|items| items.clear())));
+            snapshot.push((
+                "natpolicyset-order",
+                Box::new(|items| {
+                    set(
+                        &mut items[0],
+                        "destination_zone_policyrule_order",
+                        json!([]),
+                    );
+                    set(&mut items[0], "source_zone_policyrule_order", json!([]));
+                }),
+            ));
             let snap = exported(&base, "sdwan", &snapshot);
             let tenant: Vec<Edit> = vec![
                 ("natpolicysets", Box::new(|items| items.clear())),
+                ("natpolicyset-order", Box::new(|items| items.clear())),
                 ("natpolicysetstacks", Box::new(|items| items.clear())),
                 (
                     "sites",
@@ -18707,7 +18956,7 @@ mod tests {
                      planned\n",
                 ],
             );
-            let sent = writes(&t, "sdwan");
+            let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
             assert_eq!(sent.len(), 6, "{sent:?}");
             assert_eq!(sent[0].0, Method::Get);
             assert_eq!(sent[1].0, Method::Put);
@@ -18730,6 +18979,46 @@ mod tests {
                 )
             );
             assert_eq!(t.session_requests().len(), 1);
+        }
+
+        /// A predefined connection source of the resolver is exported and
+        /// compared and never written, whichever side holds it.
+        #[test]
+        fn a_predefined_connection_source_is_never_written() {
+            for (case, on_snapshot) in [false, true].into_iter().enumerate() {
+                let base = Scratch::new(&format!("item27-predefined-source-{case}"));
+                let predefined = || -> Vec<Edit> {
+                    vec![(
+                        "connection-sources",
+                        Box::new(|items| set(&mut items[0], "type", json!("Predefined"))),
+                    )]
+                };
+                let changed: Vec<Edit> = vec![(
+                    "connection-sources",
+                    Box::new(move |items| {
+                        set(&mut items[0], "description", json!("Changed"));
+                        if on_snapshot {
+                            set(&mut items[0], "type", json!("Predefined"));
+                        }
+                    }),
+                )];
+                let snap = exported(&base, "adns", &changed);
+                let tenant = match on_snapshot {
+                    true => Vec::new(),
+                    false => predefined(),
+                };
+                let (importer, t) = lab("adns", &tenant);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                has(
+                    &out,
+                    &[
+                        "? tenant adns/connection-sources/example-source: a predefined or default \
+                       connection source, which scmuggler never changes; not planned\n",
+                    ],
+                );
+                assert!(writes(&t, "adns").is_empty(), "{out}");
+            }
         }
 
         /// A write that changes who can reach what gets a note, as a role
@@ -18781,6 +19070,7 @@ mod tests {
                     tenant: Some(TenantAt {
                         api: "compliance",
                         revision: None,
+                        within: None,
                     }),
                 },
                 id: "CCF-1".to_string(),
@@ -18829,6 +19119,708 @@ mod tests {
                 "nothing is known to be applied: {out}"
             );
             assert_eq!(writes(&t, "compliance").len(), 1, "a write is sent once");
+        }
+    }
+
+    /// Item 28: the rules of the Prisma SD-WAN policy sets, through the
+    /// fake transport.
+    mod item_28 {
+        use super::item_26::{listings, named, queue, set, writes_after, Edit};
+        use super::*;
+
+        fn lab(edits: &[Edit]) -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            queue(&t, "sdwan", edits, "tsg-lab");
+            (client, t)
+        }
+
+        fn exported(base: &Scratch, edits: &[Edit]) -> std::path::PathBuf {
+            let dir = base.join("snap");
+            let (mut exporter, _) = lab(edits);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            dir
+        }
+
+        fn has(out: &str, lines: &[&str]) {
+            for line in lines {
+                assert!(out.contains(line), "missing `{line}` in:\n{out}");
+            }
+        }
+
+        fn clear(name: &'static str) -> Edit {
+            (name, Box::new(|items| items.clear()))
+        }
+
+        fn with(name: &'static str, key: &'static str, value: Value) -> Edit {
+            (
+                name,
+                Box::new(move |items| set(&mut items[0], key, value.clone())),
+            )
+        }
+
+        const SET: &str = "00000000-0000-4000-8000-000000001808";
+        const RULE: &str = "00000000-0000-4000-8000-0000000020c2";
+        const SETS: &str = "/sdwan/v2.0/api/natpolicysets";
+        const NAT_RULE: &str =
+            "tenant sdwan/natpolicyrules/example-natpolicyrules (example-natpolicysets)";
+        const NAT_ORDER: &str = "tenant sdwan/natpolicyset-order/example-natpolicysets";
+        const EMPTY: &str = r#"{"count": 0, "items": []}"#;
+
+        fn no_order() -> [Edit; 2] {
+            [
+                with(
+                    "natpolicyset-order",
+                    "destination_zone_policyrule_order",
+                    json!([]),
+                ),
+                with(
+                    "natpolicyset-order",
+                    "source_zone_policyrule_order",
+                    json!([]),
+                ),
+            ]
+        }
+
+        /// The edits of one collection, applied one after the other.
+        fn all(name: &'static str, edits: Vec<Edit>) -> Edit {
+            (
+                name,
+                Box::new(move |items| edits.iter().for_each(|(_, f)| f(items))),
+            )
+        }
+
+        fn sent(t: &FakeTransport, tenant: &[Edit]) -> Vec<(Method, String, Value)> {
+            writes_after(t, "sdwan", listings("sdwan", tenant))
+        }
+
+        fn lines(sent: &[(Method, String, Value)]) -> Vec<String> {
+            sent.iter()
+                .map(|(m, url, _)| format!("{m} {url}"))
+                .collect()
+        }
+
+        /// A snapshot and its own tenant differ in nothing, rules included.
+        #[test]
+        fn a_tenant_matches_its_own_export_with_rules() {
+            let base = Scratch::new("item28-same");
+            let snap = exported(&base, &[]);
+            let (importer, t) = lab(&[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            result.unwrap();
+            has(&out, &["nothing to do: the tenant matches the snapshot\n"]);
+            assert!(sent(&t, &[]).is_empty());
+            let listed = t.api_requests("sdwan");
+            let rules = listed.iter().filter(|r| r.url.ends_with("policyrules"));
+            assert_eq!(rules.count(), 5, "one listing for each set");
+        }
+
+        /// A rule the tenant lacks is created below its set, after the
+        /// set's order was read: the body holds the ids the target tenant
+        /// has for the zone and the prefix filters and no set name, and the
+        /// order of the set is written last, with the id of the new rule.
+        #[test]
+        fn a_rule_is_created_in_its_set_and_the_order_is_written_after_it() {
+            let base = Scratch::new("item28-create");
+            let snap = exported(&base, &[]);
+            let tenant: Vec<Edit> = vec![
+                clear("natpolicyrules"),
+                with("natzones", "id", json!("zone-T")),
+                with("natlocalprefixes", "id", json!("local-T")),
+                all("natpolicyset-order", no_order().into()),
+            ];
+            let (importer, t) = lab(&tenant);
+            let stored = json!({"id": SET, "_etag": 5, "name": "example-natpolicysets",
+                "description": "kept", "destination_zone_policyrule_order": [],
+                "source_zone_policyrule_order": []})
+            .to_string();
+            t.respond_api("sdwan", 200, EMPTY)
+                .respond_api(
+                    "sdwan",
+                    200,
+                    &json!({"count": 1, "items": [{"id": SET, "name": "x"}]}).to_string(),
+                )
+                .respond_api("sdwan", 201, r#"{"id": "rule-T", "_etag": 1}"#)
+                .respond_api("sdwan", 200, &stored)
+                .respond_api("sdwan", 200, &stored);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[
+                    &format!("create {NAT_RULE}\n  +actions:\n  +  - nat_pool_id: example-natpolicypools\n"),
+                    "  +source_zone_id: example-natzones\n",
+                    &format!(
+                        "update {NAT_ORDER}\n  @@ -1,2 +1,4 @@\n  -destination_zone_policyrule_order: \
+                         []\n  -source_zone_policyrule_order: []\n  \
+                         +destination_zone_policyrule_order:\n  +  - example-natpolicyrules \
+                         (example-natpolicysets)\n"
+                    ),
+                    "plan: 1 to create, 1 to update, 0 to move, 0 to delete\n",
+                    "applied all 2 operation(s)",
+                ],
+            );
+            assert!(
+                !out.contains("policyset:"),
+                "the set name is no part of a body: {out}"
+            );
+            let sent = sent(&t, &tenant);
+            let rules = format!("{SETS}/{SET}/natpolicyrules");
+            assert_eq!(
+                lines(&sent),
+                [
+                    format!("GET {rules}"),
+                    format!("GET {SETS}"),
+                    format!("POST {rules}"),
+                    format!("GET {SETS}/{SET}"),
+                    format!("PUT {SETS}/{SET}"),
+                ]
+            );
+            let body = &sent[2].2;
+            assert_eq!(body["source_zone_id"], "zone-T");
+            assert_eq!(body["destination_prefixes_id"], "local-T");
+            assert_eq!(
+                body["source_prefixes_id"],
+                "00000000-0000-4000-8000-000000001102"
+            );
+            assert_eq!(
+                body["actions"][0]["nat_pool_id"],
+                "00000000-0000-4000-8000-0000000010c2"
+            );
+            assert!(body.get("policyset").is_none() && body.get("id").is_none());
+            assert_eq!(
+                sent[4].2,
+                json!({"id": SET, "_etag": 5, "name": "example-natpolicysets",
+                    "description": "kept", "destination_zone_policyrule_order": ["rule-T"],
+                    "source_zone_policyrule_order": ["rule-T"]})
+            );
+        }
+
+        /// A set the tenant lacks is created first, its rule goes to the
+        /// path of the id the create answered with, and the order is
+        /// written into the new set at the end.
+        #[test]
+        fn a_new_set_gets_its_rules_and_then_its_order() {
+            let base = Scratch::new("item28-new-set");
+            let snap = exported(&base, &[]);
+            let tenant: Vec<Edit> = vec![
+                clear("natpolicysets"),
+                clear("natpolicyset-order"),
+                clear("natpolicysetstacks"),
+                with("sites", "nat_policysetstack_id", Value::Null),
+            ];
+            let (importer, t) = lab(&tenant);
+            let stored = r#"{"id": "set-T", "_etag": 1, "name": "example-natpolicysets",
+                "destination_zone_policyrule_order": ["rule-T"],
+                "source_zone_policyrule_order": ["rule-T"]}"#;
+            t.respond_api("sdwan", 200, EMPTY)
+                .respond_api("sdwan", 201, r#"{"id": "set-T", "_etag": 1}"#)
+                .respond_api("sdwan", 200, EMPTY)
+                .respond_api("sdwan", 201, r#"{"id": "stack-T", "_etag": 1}"#)
+                .respond_api("sdwan", 200, EMPTY)
+                .respond_api(
+                    "sdwan",
+                    200,
+                    r#"{"count": 1, "items": [{"id": "set-T", "name": "example-natpolicysets"}]}"#,
+                )
+                .respond_api("sdwan", 201, r#"{"id": "rule-T", "_etag": 1}"#)
+                .respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, stored);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let at = |line: &str| {
+                out.find(line)
+                    .unwrap_or_else(|| panic!("missing `{line}` in:\n{out}"))
+            };
+            let set = at("create tenant sdwan/natpolicysets/example-natpolicysets\n");
+            let rule = at(&format!("create {NAT_RULE}\n"));
+            let order = at(&format!("update {NAT_ORDER}\n"));
+            assert!(set < rule && rule < order, "{out}");
+            has(
+                &out,
+                &[
+                    "plan: 3 to create, 1 to update, 0 to move, 0 to delete",
+                    "applied all 4 operation(s)",
+                ],
+            );
+            let sent = sent(&t, &tenant);
+            assert_eq!(
+                lines(&sent),
+                [
+                    format!("GET {SETS}"),
+                    format!("POST {SETS}"),
+                    "GET /sdwan/v2.0/api/natpolicysetstacks".to_string(),
+                    "POST /sdwan/v2.0/api/natpolicysetstacks".to_string(),
+                    format!("GET {SETS}/set-T/natpolicyrules"),
+                    format!("GET {SETS}"),
+                    format!("POST {SETS}/set-T/natpolicyrules"),
+                    format!("GET {SETS}/set-T"),
+                    format!("PUT {SETS}/set-T"),
+                ]
+            );
+            assert_eq!(
+                sent[8].2["destination_zone_policyrule_order"],
+                json!(["rule-T"])
+            );
+            assert!(sent[1].2.get("destination_zone_policyrule_order").is_none());
+        }
+
+        /// A rule the snapshot lacks is deleted at the path of its set, and
+        /// the order of the set is written after that delete.
+        #[test]
+        fn a_rule_is_deleted_before_the_order_of_its_set_is_written() {
+            let base = Scratch::new("item28-delete-rule");
+            let snapshot: Vec<Edit> = vec![
+                clear("natpolicyrules"),
+                all("natpolicyset-order", no_order().into()),
+            ];
+            let snap = exported(&base, &snapshot);
+            let (importer, t) = lab(&[]);
+            let stored = json!({"id": SET, "_etag": 5, "name": "example-natpolicysets",
+                "destination_zone_policyrule_order": [RULE],
+                "source_zone_policyrule_order": [RULE]})
+            .to_string();
+            t.respond_api("sdwan", 200, "{}")
+                .respond_api("sdwan", 200, &stored)
+                .respond_api("sdwan", 200, &stored);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let delete = out.find(&format!("delete {NAT_RULE}\n")).expect("a delete");
+            let order = out
+                .find(&format!("update {NAT_ORDER}\n"))
+                .expect("an update");
+            assert!(delete < order, "{out}");
+            has(
+                &out,
+                &["plan: 0 to create, 1 to update, 0 to move, 1 to delete\n"],
+            );
+            let sent = sent(&t, &[]);
+            assert_eq!(
+                lines(&sent),
+                [
+                    format!("DELETE {SETS}/{SET}/natpolicyrules/{RULE}"),
+                    format!("GET {SETS}/{SET}"),
+                    format!("PUT {SETS}/{SET}"),
+                ]
+            );
+            assert_eq!(sent[2].2["source_zone_policyrule_order"], json!([]));
+        }
+
+        /// A set the snapshot lacks goes after its rules, and its order
+        /// gets no line of its own.
+        #[test]
+        fn the_rules_of_a_deleted_set_are_deleted_before_the_set() {
+            let base = Scratch::new("item28-delete-set");
+            let snapshot: Vec<Edit> = vec![
+                clear("natpolicysets"),
+                clear("natpolicyset-order"),
+                clear("natpolicysetstacks"),
+                with("sites", "nat_policysetstack_id", Value::Null),
+            ];
+            let snap = exported(&base, &snapshot);
+            let tenant: Vec<Edit> = vec![
+                clear("natpolicysetstacks"),
+                with("sites", "nat_policysetstack_id", Value::Null),
+            ];
+            let (importer, t) = lab(&tenant);
+            t.respond_api("sdwan", 200, "{}")
+                .respond_api("sdwan", 200, "{}");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &["plan: 0 to create, 0 to update, 0 to move, 2 to delete\n"],
+            );
+            assert!(!out.contains("natpolicyset-order"), "{out}");
+            assert_eq!(
+                lines(&sent(&t, &tenant)),
+                [
+                    format!("DELETE {SETS}/{SET}/natpolicyrules/{RULE}"),
+                    format!("DELETE {SETS}/{SET}"),
+                ]
+            );
+        }
+
+        /// A changed rule is read at the path of its set and sent back
+        /// with its `_etag`.
+        #[test]
+        fn a_changed_rule_is_updated_at_the_path_of_its_set() {
+            let base = Scratch::new("item28-update");
+            let snapshot: Vec<Edit> = vec![with("natpolicyrules", "description", json!("Changed"))];
+            let snap = exported(&base, &snapshot);
+            let (importer, t) = lab(&[]);
+            let stored = json!({"id": RULE, "_etag": 8, "name": "example-natpolicyrules",
+                "description": "example-description", "kept_by_the_server": true})
+            .to_string();
+            t.respond_api("sdwan", 200, &stored)
+                .respond_api("sdwan", 200, &stored);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[
+                    &format!("update {NAT_RULE}\n"),
+                    "  -description: example-description\n  +description: Changed\n",
+                    "plan: 0 to create, 1 to update, 0 to move, 0 to delete\n",
+                ],
+            );
+            let sent = sent(&t, &[]);
+            let rule = format!("{SETS}/{SET}/natpolicyrules/{RULE}");
+            assert_eq!(lines(&sent), [format!("GET {rule}"), format!("PUT {rule}")]);
+            assert_eq!(sent[1].2["_etag"], json!(8));
+            assert_eq!(sent[1].2["description"], "Changed");
+            assert_eq!(sent[1].2["kept_by_the_server"], json!(true));
+            assert_eq!(
+                sent[1].2["source_zone_id"],
+                "00000000-0000-4000-8000-000000001082"
+            );
+            assert!(sent[1].2.get("policyset").is_none());
+        }
+
+        /// The rules and the order of a default-rule set are never
+        /// written: a changed rule, a rule only one side holds, and a
+        /// changed order each get a note.
+        #[test]
+        fn the_rules_of_a_default_rule_set_are_never_written() {
+            let locked = || -> Vec<Edit> {
+                vec![
+                    with(
+                        "ngfwsecuritypolicysets",
+                        "defaultrule_policyset",
+                        json!(true),
+                    ),
+                    with(
+                        "ngfwsecuritypolicyset-order",
+                        "defaultrule_policyset",
+                        json!(true),
+                    ),
+                ]
+            };
+            let rule = "tenant sdwan/ngfwsecuritypolicyrules/example-ngfwsecuritypolicyrules \
+                        (example-ngfwsecuritypolicysets)";
+            let sets = "tenant sdwan/ngfwsecuritypolicysets";
+            for (case, change) in ["update", "create", "delete"].into_iter().enumerate() {
+                let base = Scratch::new(&format!("item28-locked-{case}"));
+                let (mut snapshot, mut tenant) = (locked(), locked());
+                match change {
+                    "update" => {
+                        snapshot.push(with("ngfwsecuritypolicyrules", "action", json!("deny")));
+                    }
+                    "create" => {
+                        tenant.push(clear("ngfwsecuritypolicyrules"));
+                        tenant.push(with(
+                            "ngfwsecuritypolicyset-order",
+                            "policyrule_order",
+                            json!([]),
+                        ));
+                    }
+                    _ => {
+                        snapshot.push(clear("ngfwsecuritypolicyrules"));
+                        snapshot.push(with(
+                            "ngfwsecuritypolicyset-order",
+                            "policyrule_order",
+                            json!([]),
+                        ));
+                    }
+                }
+                // Two edits of one collection in the list are one edit.
+                let merged = |edits: Vec<Edit>| -> Vec<Edit> {
+                    let mut names: Vec<&'static str> = edits.iter().map(|(n, _)| *n).collect();
+                    names.dedup();
+                    let mut edits = edits;
+                    let mut out = Vec::new();
+                    for name in names {
+                        let (mine, rest): (Vec<Edit>, Vec<Edit>) =
+                            edits.into_iter().partition(|(n, _)| *n == name);
+                        edits = rest;
+                        if !mine.is_empty() {
+                            out.push(all(name, mine));
+                        }
+                    }
+                    out
+                };
+                let (snapshot, tenant) = (merged(snapshot), merged(tenant));
+                let snap = exported(&base, &snapshot);
+                let (importer, t) = lab(&tenant);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(result.is_ok(), "{change}: {result:?}\n{out}");
+                let note = match change {
+                    "update" => format!(
+                        "? {rule}: it belongs to a predefined or default object of {sets}, \
+                         whose content scmuggler never changes; not planned\n"
+                    ),
+                    "create" => format!(
+                        "? {rule}: it belongs to a predefined or default object of {sets}, \
+                         whose content scmuggler never adds to; not planned\n"
+                    ),
+                    _ => format!(
+                        "? {rule}: in the tenant and not in {}; it belongs to a predefined or \
+                         default object of {sets}, whose content scmuggler never changes, so \
+                         it is left alone\n",
+                        snap.display()
+                    ),
+                };
+                has(&out, &[&note, "nothing to do in what was planned;"]);
+                if change != "update" {
+                    has(
+                        &out,
+                        &["? tenant sdwan/ngfwsecuritypolicyset-order/\
+                           example-ngfwsecuritypolicysets: a predefined or default \
+                           ngfwsecuritypolicyset-order entry, which scmuggler never changes; not \
+                           planned\n"],
+                    );
+                }
+                assert!(sent(&t, &tenant).is_empty(), "{change}");
+            }
+        }
+
+        /// A rule whose set the tenant lacks, and that this plan does not
+        /// create, is noted and not planned, and so is the order of that
+        /// set.
+        #[test]
+        fn a_rule_whose_set_the_tenant_will_not_have_is_not_planned() {
+            let base = Scratch::new("item28-no-set");
+            let snap = exported(&base, &[]);
+            // The snapshot loses the set and keeps its rule.
+            std::fs::write(snap.join("tenant/sdwan/natpolicysets.yaml"), "[]\n").unwrap();
+            let tenant: Vec<Edit> = vec![
+                clear("natpolicysets"),
+                clear("natpolicyset-order"),
+                clear("natpolicysetstacks"),
+                with("sites", "nat_policysetstack_id", Value::Null),
+            ];
+            let (importer, t) = lab(&tenant);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[
+                    &format!(
+                        "? {NAT_RULE}: it belongs to an object the request must name by its \
+                         id, and the tenant will not have `example-natpolicysets` of tenant \
+                         sdwan/natpolicysets after this plan; not planned\n"
+                    ),
+                    &format!(
+                        "? {NAT_ORDER}: it is written with an update of the object of that \
+                         name, and the tenant will not have `example-natpolicysets` of tenant \
+                         sdwan/natpolicysets after this plan; not planned\n"
+                    ),
+                ],
+            );
+            assert!(!out.contains(&format!("create {NAT_RULE}")), "{out}");
+            let sent = sent(&t, &tenant);
+            assert!(
+                sent.iter()
+                    .all(|(_, url, _)| !url.contains("natpolicyrules")),
+                "{sent:?}"
+            );
+        }
+
+        fn without_ids() -> Edit {
+            (
+                "ngfwsecuritypolicyrules",
+                Box::new(|items| {
+                    for key in ["dest_device_ids", "src_device_ids", "user_or_group"] {
+                        set(&mut items[0], key, Value::Null);
+                    }
+                }),
+            )
+        }
+
+        const SECURITY_RULE: &str = "tenant sdwan/ngfwsecuritypolicyrules/\
+                                     example-ngfwsecuritypolicyrules \
+                                     (example-ngfwsecuritypolicysets)";
+
+        /// A rule names its applications by their display names, and a
+        /// write carries the ids the target tenant has for them. An
+        /// application the target lacks keeps the rule from being written.
+        #[test]
+        fn a_rule_gets_the_application_ids_of_the_target_tenant() {
+            let base = Scratch::new("item28-apps");
+            let snap = exported(&base, &[without_ids()]);
+            let text =
+                std::fs::read_to_string(snap.join("tenant/sdwan/ngfwsecuritypolicyrules.yaml"));
+            assert!(text
+                .unwrap()
+                .contains("app_def_ids:\n    - example-appdefs\n"));
+            assert!(!snap.join("tenant/sdwan/appdefs.yaml").exists());
+            let order = || with("ngfwsecuritypolicyset-order", "policyrule_order", json!([]));
+            // The target tenant has another id for the application, also
+            // in the rules it already holds.
+            let tenant: Vec<Edit> = vec![
+                with("appdefs", "id", json!("app-T")),
+                with("networkpolicyrules", "app_def_ids", json!(["app-T"])),
+                with("prioritypolicyrules", "app_def_ids", json!(["app-T"])),
+                with(
+                    "perfmgmtpolicyrules",
+                    "app_filters",
+                    json!({"app_transfer_types": ["example-app-transfer-types"],
+                        "application_ids": ["app-T"]}),
+                ),
+                clear("ngfwsecuritypolicyrules"),
+                order(),
+            ];
+            let (importer, t) = lab(&tenant);
+            let stored = r#"{"id": "s", "_etag": 2, "name": "example-ngfwsecuritypolicysets"}"#;
+            t.respond_api("sdwan", 200, EMPTY)
+                .respond_api("sdwan", 200, EMPTY)
+                .respond_api("sdwan", 201, r#"{"id": "rule-T", "_etag": 1}"#)
+                .respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, stored);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[
+                    "  +app_def_ids:\n  +  - example-appdefs\n",
+                    "plan: 1 to create, 1 to update, 0 to move, 0 to delete\n",
+                ],
+            );
+            let first = sent(&t, &tenant);
+            assert_eq!(first[2].0, Method::Post);
+            assert_eq!(first[2].2["app_def_ids"], json!(["app-T"]));
+
+            let tenant: Vec<Edit> =
+                vec![clear("appdefs"), clear("ngfwsecuritypolicyrules"), order()];
+            let (importer, t) = lab(&tenant);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[&format!(
+                    "? {SECURITY_RULE}: names `example-appdefs` of tenant sdwan/appdefs, which \
+                     the tenant will not have with a usable id after this plan"
+                )],
+            );
+            assert!(sent(&t, &tenant).is_empty());
+        }
+
+        /// A rule that names devices or directory users by id is written
+        /// only into the tenant it was exported from.
+        #[test]
+        fn a_rule_with_device_or_user_ids_stays_in_its_own_tenant() {
+            let base = Scratch::new("item28-ids");
+            let snap = exported(&base, &[]);
+            let tenant: Vec<Edit> = vec![
+                clear("ngfwsecuritypolicyrules"),
+                with("ngfwsecuritypolicyset-order", "policyrule_order", json!([])),
+            ];
+            let (importer, t) = lab(&tenant);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[
+                    &format!(
+                        "? {SECURITY_RULE}: it names other objects by their ids in the tenant"
+                    ),
+                    "(tsg tsg-src), which mean nothing in tsg tsg-lab; not planned",
+                    "? tenant sdwan/ngfwsecuritypolicyset-order/example-ngfwsecuritypolicysets: \
+                     names `example-ngfwsecuritypolicyrules (example-ngfwsecuritypolicysets)` of \
+                     tenant sdwan/ngfwsecuritypolicyrules, which the tenant will not have",
+                ],
+            );
+            assert!(sent(&t, &tenant).is_empty());
+        }
+
+        /// A prefix filter name that the target tenant has as a global and
+        /// as a local filter does not say which one the rule means.
+        #[test]
+        fn a_name_that_two_kinds_of_prefix_filter_share_is_not_resolved() {
+            let base = Scratch::new("item28-twice");
+            let snap = exported(&base, &[]);
+            // Both sides hold a local filter with the name of the global
+            // one, which no export of such a tenant would resolve.
+            let file = snap.join("tenant/sdwan/natlocalprefixes.yaml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains("name: example-natlocalprefixes\n"), "{text}");
+            let renamed = text.replace("example-natlocalprefixes", "example-natglobalprefixes");
+            std::fs::write(&file, renamed).unwrap();
+            let tenant: Vec<Edit> = vec![
+                clear("natpolicyrules"),
+                with(
+                    "natlocalprefixes",
+                    "name",
+                    json!("example-natglobalprefixes"),
+                ),
+                all("natpolicyset-order", no_order().into()),
+            ];
+            let (importer, t) = lab(&tenant);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[&format!(
+                    "? {NAT_RULE}: names `example-natglobalprefixes`, and more than one of \
+                     tenant sdwan/natglobalprefixes, tenant sdwan/natlocalprefixes will hold an \
+                     object of that name after this plan, so the name does not say which is \
+                     meant; the create is not planned\n"
+                )],
+            );
+            let sent = sent(&t, &tenant);
+            assert!(sent.iter().all(|(m, _, _)| *m != Method::Post), "{sent:?}");
+        }
+
+        /// A prefix filter that a rule names cannot be deleted, whichever
+        /// of the two kinds it is.
+        #[test]
+        fn a_prefix_filter_a_rule_names_is_not_deleted() {
+            for kind in ["natglobalprefixes", "natlocalprefixes"] {
+                let base = Scratch::new(&format!("item28-referrer-{kind}"));
+                let snap = exported(&base, &[clear(kind)]);
+                let (importer, t) = lab(&[]);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                let err = format!("{:#}", result.unwrap_err());
+                assert!(
+                    err.contains(&format!(
+                        "cannot delete tenant sdwan/{kind}/example-{kind}: still named by \
+                         {NAT_RULE}"
+                    )),
+                    "{err}\n{out}"
+                );
+                assert!(sent(&t, &[]).is_empty());
+            }
+        }
+
+        /// A snapshot from before the rules were exported holds none: the
+        /// plan says so for each rule collection and deletes nothing.
+        #[test]
+        fn a_snapshot_from_before_the_rules_plans_no_delete_of_a_rule() {
+            let base = Scratch::new("item28-old");
+            let snap = exported(&base, &[]);
+            let manifest = snap.join("manifest.yaml");
+            let mut text = std::fs::read_to_string(&manifest).unwrap();
+            let api = &crate::sdwan::SDWAN;
+            let newer = api
+                .collections
+                .iter()
+                .filter(|c| c.within.is_some() || c.view_of.is_some());
+            for c in newer {
+                let line = format!("      - {}\n", c.name);
+                assert!(text.contains(&line), "{line}");
+                text = text.replace(&line, "");
+                std::fs::remove_file(snap.join(format!("tenant/sdwan/{}.yaml", c.name))).unwrap();
+            }
+            std::fs::write(&manifest, text).unwrap();
+            let (importer, t) = lab(&[]);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            for name in [
+                "natpolicyrules",
+                "ngfwsecuritypolicyset-order",
+                "networkpolicyrules",
+            ] {
+                has(&out, &[&format!("? tenant sdwan/{name}: not exported to ")]);
+            }
+            assert!(
+                !out.contains("delete ") && !out.contains("create "),
+                "{out}"
+            );
+            has(
+                &out,
+                &["nothing to do in what was planned; 8 marked `?` not planned\n"],
+            );
+            assert!(sent(&t, &[]).is_empty());
+            let _ = named;
         }
     }
 }

@@ -179,6 +179,27 @@ pub fn type_name(v: &Value) -> String {
     }
 }
 
+/// The shape of a value without any of its content: the type of a scalar,
+/// the keys of an object each with the shape of its value, and for an array
+/// its length and the shape of its first member (`[3: string]`). `--trace`
+/// writes bodies this way.
+pub fn shape(v: &Value) -> String {
+    match v {
+        Value::Array(members) => match members.first() {
+            Some(first) => format!("[{}: {}]", members.len(), shape(first)),
+            None => "[]".into(),
+        },
+        Value::Object(fields) => {
+            let inner: Vec<String> = fields
+                .iter()
+                .map(|(key, value)| format!("{}: {}", printable(key), shape(value)))
+                .collect();
+            format!("{{{}}}", inner.join(", "))
+        }
+        scalar => type_name(scalar),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

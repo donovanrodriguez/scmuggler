@@ -130,7 +130,7 @@ fn command_line(piece: &str, commands: &[String]) -> Option<Vec<String>> {
 fn short_flags_in(help: &str) -> BTreeSet<String> {
     help.lines()
         .filter_map(|line| line.split_whitespace().next())
-        .map(|word| word.trim_end_matches(','))
+        .map(|word| word.trim_end_matches(',').trim_end_matches("..."))
         .filter(|word| is_short_flag(word))
         .map(str::to_string)
         .collect()
@@ -237,6 +237,9 @@ fn every_flag_the_readme_mentions_exists() {
     );
 }
 
+/// The flags every command takes. The README needs a command line with each.
+const GLOBAL_FLAGS: [&str; 5] = ["--config", "--trace-file", "-v", "-vv", "-vvv"];
+
 #[test]
 fn the_readme_shows_every_command_and_flag() {
     let readme = read("README.md");
@@ -252,7 +255,8 @@ fn the_readme_shows_every_command_and_flag() {
             missing.push(format!("scmuggler {command}"));
         }
         for flag in flags {
-            if flag == "--help" || flag == "--config" {
+            // A global flag needs one example, not one for each command.
+            if flag == "--help" || GLOBAL_FLAGS.contains(&flag.as_str()) {
                 continue;
             }
             if !lines.iter().any(|words| words.contains(&flag)) {
@@ -260,8 +264,17 @@ fn the_readme_shows_every_command_and_flag() {
             }
         }
     }
-    for global in ["--config", "--version", "--help"] {
+    for global in ["--version", "--help"] {
         if !readme.contains(global) {
+            missing.push(global.to_string());
+        }
+    }
+    for global in GLOBAL_FLAGS {
+        let shown = pieces
+            .iter()
+            .filter_map(|p| invocation(p))
+            .any(|words| words.iter().any(|w| w == global));
+        if !shown {
             missing.push(global.to_string());
         }
     }

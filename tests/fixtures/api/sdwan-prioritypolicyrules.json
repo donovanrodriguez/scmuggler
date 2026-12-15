@@ -1,0 +1,42 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "app_def_ids": [
+        "00000000-0000-4000-8000-000000002002"
+      ],
+      "description": "example-description",
+      "dest_device_ids": [
+        "00000000-0000-4000-8000-000000002f03"
+      ],
+      "destination_prefixes_id": "00000000-0000-4000-8000-000000001242",
+      "dscp": {
+        "value": 46
+      },
+      "enabled": true,
+      "name": "example-prioritypolicyrules",
+      "network_context_id": "00000000-0000-4000-8000-000000001002",
+      "order_number": 1024,
+      "priority_number": 1,
+      "source_prefixes_id": "00000000-0000-4000-8000-000000001202",
+      "src_device_ids": [
+        "00000000-0000-4000-8000-000000002f04"
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "user_or_group": {
+        "user_group_ids": [
+          "00000000-0000-4000-8000-000000002f01"
+        ],
+        "user_ids": [
+          "00000000-0000-4000-8000-000000002f02"
+        ]
+      },
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000002082",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

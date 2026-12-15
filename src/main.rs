@@ -24,6 +24,7 @@ mod sim;
 mod snapshot;
 mod text;
 mod toml;
+mod trace;
 mod xml;
 mod yaml;
 
@@ -43,6 +44,18 @@ struct Cli {
     /// Config file to use instead of ~/.config/scmuggler/config.toml
     #[arg(short, long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
+    /// Trace every HTTP request on stderr, one line each behind `trace:`.
+    /// `-v` writes method, URL, status, and whether it was a retry; `-vv`
+    /// adds header names and the shape of each body (key names, types,
+    /// array lengths) without config values; `-vvv` writes the bodies in
+    /// full, without the values under keys that look like secrets. No level
+    /// writes a token
+    #[arg(short = 'v', global = true, action = clap::ArgAction::Count)]
+    trace: u8,
+    /// With -v, write the trace to this file and not to stderr. The file is
+    /// created or emptied, with mode 600
+    #[arg(long, global = true, value_name = "FILE", requires = "trace")]
+    trace_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -215,6 +228,27 @@ const EXIT_DIFF_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // The trace is set up before anything is read or sent, so a trace file
+    // that cannot be made costs no token request.
+    if cli.trace > 0 {
+        let sink = match &cli.trace_file {
+            None => trace::Sink::stderr(cli.trace),
+            Some(path) => match trace::Sink::create(path, cli.trace) {
+                Ok(sink) => sink,
+                Err(e) => {
+                    eprintln!("Error: {e:?}");
+                    return match cli.command {
+                        Command::Diff { .. } => ExitCode::from(EXIT_DIFF_ERROR),
+                        _ => ExitCode::FAILURE,
+                    };
+                }
+            },
+        };
+        trace::install(sink);
+        if cli.trace >= trace::VALUES_LEVEL {
+            eprintln!("{}", trace_values_warning(cli.trace_file.as_deref()));
+        }
+    }
     let config = cli.config.clone();
     let load = move || config::load(config.as_deref());
     if let Command::Diff {
@@ -234,6 +268,18 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// What `-vvv` prints before anything is sent.
+fn trace_values_warning(file: Option<&std::path::Path>) -> String {
+    let place = match file {
+        Some(path) => text::printable(&path.display().to_string()),
+        None => "stderr".to_string(),
+    };
+    format!(
+        "warning: -vvv writes request and response bodies to {place}; that output holds tenant \
+         config, so review it before you share it"
+    )
 }
 
 /// 0 when the sides are the same, 1 when they differ or something was not

@@ -3,7 +3,7 @@
   "items": [
     {
       "policyrule_order": [
-        "example-policyrule-order"
+        "00000000-0000-4000-8000-000000002102"
       ],
       "defaultrule_policyset": false,
       "clone_from": "example-clone-from",

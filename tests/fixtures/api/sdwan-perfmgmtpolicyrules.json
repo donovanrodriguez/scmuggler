@@ -1,0 +1,56 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "actions": [
+        {
+          "action_type": "raise_alarm",
+          "always_on": false,
+          "app_perf": {
+            "bad_health_thresholds": {
+              "clear_below": 1,
+              "raise_above": 1
+            },
+            "monitoring_approach": "moderate"
+          },
+          "circuit_utilization_perf": null,
+          "lqm_perf": null,
+          "probe_perf": null,
+          "sys_perf": null
+        }
+      ],
+      "app_filters": {
+        "app_transfer_types": [
+          "example-app-transfer-types"
+        ],
+        "application_ids": [
+          "00000000-0000-4000-8000-000000002002"
+        ]
+      },
+      "description": "example-description",
+      "enabled": true,
+      "name": "example-perfmgmtpolicyrules",
+      "network_context_ids": [
+        "00000000-0000-4000-8000-000000001002"
+      ],
+      "path_filters": [
+        {
+          "label": "example-label",
+          "path_type": "vpn"
+        }
+      ],
+      "service_label_ids": [
+        "00000000-0000-4000-8000-000000001c42"
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "thresholdprofile_id": "00000000-0000-4000-8000-0000000017c2",
+      "type": "app_circuit_health",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000002142",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

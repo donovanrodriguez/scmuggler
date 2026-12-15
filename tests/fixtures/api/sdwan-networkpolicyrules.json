@@ -1,0 +1,65 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "app_def_ids": [
+        "00000000-0000-4000-8000-000000002002"
+      ],
+      "best_path_config": {
+        "metric": "latency",
+        "metric_type": "probe",
+        "probe_config_id": "00000000-0000-4000-8000-000000001702"
+      },
+      "description": "example-description",
+      "dest_device_ids": [
+        "00000000-0000-4000-8000-000000002f03"
+      ],
+      "destination_prefixes_id": "00000000-0000-4000-8000-0000000011c2",
+      "enabled": true,
+      "name": "example-networkpolicyrules",
+      "network_context_id": "00000000-0000-4000-8000-000000001002",
+      "order_number": 1024,
+      "paths_allowed": {
+        "active_paths": [
+          {
+            "label": "example-label",
+            "path_type": "vpn"
+          }
+        ],
+        "backup_paths": [
+          {
+            "label": "example-label",
+            "path_type": "direct"
+          }
+        ],
+        "l3_failure_paths": null
+      },
+      "service_context": {
+        "active_service_label_id": "00000000-0000-4000-8000-000000001c42",
+        "active_service_label_type": "cg-transit",
+        "backup_service_label_id": null,
+        "backup_service_label_type": null,
+        "type": "allowed-transit"
+      },
+      "source_prefixes_id": "00000000-0000-4000-8000-000000001182",
+      "src_device_ids": [
+        "00000000-0000-4000-8000-000000002f04"
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "user_or_group": {
+        "user_group_ids": [
+          "00000000-0000-4000-8000-000000002f01"
+        ],
+        "user_ids": [
+          "00000000-0000-4000-8000-000000002f02"
+        ]
+      },
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000002042",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

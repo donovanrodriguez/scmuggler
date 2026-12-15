@@ -1,0 +1,44 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "actions": [
+        {
+          "nat_pool_id": "00000000-0000-4000-8000-0000000010c2",
+          "port": 1,
+          "protocols": [
+            "example-protocols"
+          ],
+          "type": "source_nat_dynamic"
+        }
+      ],
+      "description": "example-description",
+      "destination_ports": [
+        {
+          "from": 1,
+          "to": 1
+        }
+      ],
+      "destination_prefixes_id": "00000000-0000-4000-8000-000000001142",
+      "destination_zone_id": "00000000-0000-4000-8000-000000001082",
+      "enabled": true,
+      "name": "example-natpolicyrules",
+      "protocol": 6,
+      "source_ports": [
+        {
+          "from": 1,
+          "to": 1
+        }
+      ],
+      "source_prefixes_id": "00000000-0000-4000-8000-000000001102",
+      "source_zone_id": "00000000-0000-4000-8000-000000001082",
+      "tags": [
+        "example-tags"
+      ],
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-0000000020c2",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

@@ -31,6 +31,7 @@ use crate::json::{self, Value};
 use crate::reqwest_transport::ReqwestTransport;
 use crate::retry::RetryTransport;
 use crate::scope::{self, At, IdShape, Paging, Part, Reply, TenantApi, TenantCollection};
+use crate::trace::Traced;
 use std::fmt;
 
 const BASE_URL: &str = "https://api.strata.paloaltonetworks.com";
@@ -2025,15 +2026,21 @@ impl From<AuthError> for ClientError {
 }
 
 /// The transport the CLI uses: the reqwest client wrapped in the retry layer.
-fn production_transport() -> Result<RetryTransport<ReqwestTransport>, HttpError> {
-    Ok(RetryTransport::new(ReqwestTransport::new()?))
+fn production_transport() -> Result<RetryTransport<Traced<ReqwestTransport>>, HttpError> {
+    Ok(RetryTransport::new(Traced::new(
+        ReqwestTransport::new()?,
+        crate::trace::current(),
+    )))
 }
 
 /// The transport of one worker thread of `ScmClient::prefetch`: a GET-only
 /// reqwest client that keeps its connection open, inside its own retry
 /// layer.
-fn worker_transport() -> Result<RetryTransport<ReqwestTransport>, HttpError> {
-    Ok(RetryTransport::new(ReqwestTransport::for_reads()?))
+fn worker_transport() -> Result<RetryTransport<Traced<ReqwestTransport>>, HttpError> {
+    Ok(RetryTransport::new(Traced::new(
+        ReqwestTransport::for_reads()?,
+        crate::trace::current(),
+    )))
 }
 
 /// Makes one more transport of the kind the client sends through, for a
@@ -2067,6 +2074,13 @@ pub struct ScmClient {
     /// The access token with which the session call of an API was made
     /// (`TenantApi::session_path`), by API name.
     sessions: std::collections::HashMap<&'static str, String>,
+    /// The list path of the listing in progress, for a collection whose
+    /// paths hold the id of a parent object (`TenantCollection::within`).
+    list_parent: Option<String>,
+    /// The keys of a listed object of a `within` collection, by API and
+    /// collection, which `fill_schema` found once (`None` when no object of
+    /// the collection exists in the tenant).
+    schemas: std::collections::HashMap<(&'static str, &'static str), Option<Vec<String>>>,
 }
 
 impl ScmClient {
@@ -2121,6 +2135,8 @@ impl ScmClient {
             tenant_page_size: None,
             region: None,
             sessions: std::collections::HashMap::new(),
+            list_parent: None,
+            schemas: std::collections::HashMap::new(),
         }
     }
 
@@ -2728,11 +2744,73 @@ impl ScmClient {
         api: &TenantApi,
         c: &TenantCollection,
     ) -> Result<Vec<Value>, ClientError> {
+        self.list_tenant_in(api, c, None)
+    }
+
+    /// `list_tenant` for a collection whose objects belong to an object of
+    /// another collection (`TenantCollection::within`): the items of the
+    /// parent with the id `parent`, as the API lists them. A collection
+    /// that has a parent is not listed without one, and the reverse; both
+    /// are refused before anything is sent.
+    pub fn list_tenant_in(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        parent: Option<&str>,
+    ) -> Result<Vec<Value>, ClientError> {
+        let path = placed(api, c, c.list_path, parent)?;
+        self.list_parent = Some(path);
+        let listed = self.list_tenant_at(api, c);
+        self.list_parent = None;
+        listed
+    }
+
+    /// Lists the items of every parent in `parents` (the id and the name
+    /// of each) and gives each item the name of its parent under the key
+    /// `TenantCollection::within` names, which the API does not list.
+    pub fn list_within(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        parents: &[(String, String)],
+    ) -> Result<Vec<Value>, ClientError> {
+        let Some(within) = c.within else {
+            return Err(ClientError::BadArgument(format!(
+                "a {} of tenant {} belongs to no other object",
+                c.noun, api.name
+            )));
+        };
+        let mut all = Vec::new();
+        for (id, name) in parents {
+            let mut items = self.list_tenant_in(api, c, Some(id))?;
+            for item in &mut items {
+                if let Some(fields) = item.as_object_mut() {
+                    fields.insert(within.key.to_string(), Value::from(name.as_str()));
+                }
+            }
+            all.append(&mut items);
+        }
+        Ok(all)
+    }
+
+    /// The path a list request of `c` goes to.
+    fn list_path_of(&self, c: &TenantCollection) -> String {
+        self.list_parent
+            .clone()
+            .unwrap_or_else(|| c.list_path.to_string())
+    }
+
+    fn list_tenant_at(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+    ) -> Result<Vec<Value>, ClientError> {
         let size = self.tenant_page_size.unwrap_or(api.page_size);
         match c.paging.unwrap_or(api.paging) {
             Paging::OffsetWithTotal => {
                 let usual = std::mem::replace(&mut self.page_size, size);
-                let listed = self.list_paged_in(c.list_path, c.query, &|status| api.absent(status));
+                let path = self.list_path_of(c);
+                let listed = self.list_paged_in(&path, c.query, &|status| api.absent(status));
                 self.page_size = usual;
                 listed
             }
@@ -2755,7 +2833,7 @@ impl ScmClient {
         query: &[(&str, &str)],
         first: bool,
     ) -> Result<Value, ClientError> {
-        let path = c.list_path;
+        let path = &self.list_path_of(c);
         let headers = self.headers_of(api, c)?;
         let asked = self.send_with(api.base_url, Method::Get, path, query, None, &headers);
         let resp = match asked {
@@ -3264,76 +3342,131 @@ impl ScmClient {
     /// with only its id, or nothing. Sent once. A collection that is never
     /// created in, and a body with a value at a secret path, are refused
     /// before anything is sent.
+    #[cfg(test)]
     pub fn tenant_create(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
         body: &Value,
     ) -> Result<Option<Value>, ClientError> {
+        self.tenant_create_in(api, c, None, body)
+    }
+
+    /// `tenant_create` for a collection whose objects belong to an object
+    /// of another collection: `parent` is the id of that object, which the
+    /// path holds (`TenantCollection::within`).
+    pub fn tenant_create_in(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        parent: Option<&str>,
+        body: &Value,
+    ) -> Result<Option<Value>, ClientError> {
         if !c.creates || c.create_path.is_empty() {
             return Err(never(api, c, "creates"));
         }
         tenant_body(c, body)?;
+        let path = placed(api, c, c.create_path, parent)?;
         let mut body = body.clone();
         if c.whole_schema {
-            self.fill_schema(api, c, &mut body)?;
+            self.fill_schema(api, c, parent, &mut body)?;
         }
         let sent = wrapped(c, body);
         let headers = self.headers_of(api, c)?;
         let base = api.base_url;
-        let resp = self.send_with(
-            base,
-            Method::Post,
-            c.create_path,
-            &[],
-            Some(&sent),
-            &headers,
-        )?;
-        tenant_reply(c, c.create_reply, Method::Post, c.create_path, &resp)
+        let resp = self.send_with(base, Method::Post, &path, &[], Some(&sent), &headers)?;
+        tenant_reply(c, c.create_reply, Method::Post, &path, &resp)
     }
 
     /// Adds to a create body the keys that a listed object of the
     /// collection has and the body lacks (`TenantCollection::whole_schema`).
     /// A collection that lists nothing, or that the API does not list,
-    /// leaves the body as it is.
+    /// leaves the body as it is. For a collection whose objects belong to
+    /// a parent, the listed object is one of the same parent or, when that
+    /// parent holds none, of the first other parent that holds one; what
+    /// was found is kept for the next create of the collection.
     fn fill_schema(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
+        parent: Option<&str>,
         body: &mut Value,
     ) -> Result<(), ClientError> {
-        let listed = match self.list_tenant(api, c) {
-            Ok(items) => items,
-            Err(
-                ClientError::TenantApiUnavailable { .. }
-                | ClientError::Status { .. }
-                | ClientError::InvalidJson { .. }
-                | ClientError::Pagination { .. },
-            ) => return Ok(()),
-            Err(e) => return Err(e),
+        let keys = match (c.within, self.schemas.get(&(api.name, c.name))) {
+            (Some(_), Some(known)) => known.clone(),
+            (within, _) => {
+                let found = self.sample_keys(api, c, parent)?;
+                if within.is_some() {
+                    self.schemas.insert((api.name, c.name), found.clone());
+                }
+                found
+            }
         };
-        let Some(sample) = listed.iter().find_map(Value::as_object) else {
+        let (Some(keys), Some(fields)) = (keys, body.as_object_mut()) else {
             return Ok(());
         };
-        let Some(fields) = body.as_object_mut() else {
-            return Ok(());
-        };
-        for key in sample.keys() {
-            if key.starts_with('_') || key == c.id_key || fields.contains_key(key) {
+        for key in keys {
+            if key.starts_with('_') || key == c.id_key || fields.contains_key(&key) {
                 continue;
             }
             let flag = c
                 .locked
                 .iter()
-                .any(|lock| matches!(lock, scope::Lock::Flag(k) if k == key));
+                .any(|lock| matches!(lock, scope::Lock::Flag(k) if *k == key));
             let value = if flag {
                 Value::Bool(false)
             } else {
                 Value::Null
             };
-            fields.insert(key.clone(), value);
+            fields.insert(key, value);
         }
         Ok(())
+    }
+
+    /// The keys of one listed object of `c`, or `None` when the API lists
+    /// none or does not list the collection.
+    fn sample_keys(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        parent: Option<&str>,
+    ) -> Result<Option<Vec<String>>, ClientError> {
+        // A listing that fails for a reason other than the connection or
+        // the token says nothing about the schema, so the body stays.
+        let soft = |listed: Result<Vec<Value>, ClientError>| match listed {
+            Ok(items) => Ok(items),
+            Err(
+                ClientError::TenantApiUnavailable { .. }
+                | ClientError::Status { .. }
+                | ClientError::InvalidJson { .. }
+                | ClientError::Pagination { .. },
+            ) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        };
+        let keys = |items: &[Value]| {
+            let sample = items.iter().find_map(Value::as_object)?;
+            Some(sample.keys().cloned().collect::<Vec<String>>())
+        };
+        let own = soft(self.list_tenant_in(api, c, parent))?;
+        if let Some(found) = keys(&own) {
+            return Ok(Some(found));
+        }
+        let holder = c.within.and_then(|w| api.collection(w.parent));
+        let Some(holder) = holder else {
+            return Ok(None);
+        };
+        for other in soft(self.list_tenant(api, holder))? {
+            let id = other.get(holder.id_key).and_then(Value::as_str);
+            let Some(id) = id.filter(|id| Some(*id) != parent && id_segment(holder, id).is_ok())
+            else {
+                continue;
+            };
+            let listed = soft(self.list_tenant_in(api, c, Some(id)))?;
+            if let Some(found) = keys(&listed) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
     }
 
     /// Replaces an object of a tenant-level collection. The request names
@@ -3343,6 +3476,7 @@ impl ScmClient {
     /// `TenantCollection::etag`, the object is read by id first and the PUT
     /// sends the etag that answer carries. Sent once; returns as
     /// `tenant_create` does.
+    #[cfg(test)]
     pub fn tenant_update(
         &mut self,
         api: &TenantApi,
@@ -3351,18 +3485,34 @@ impl ScmClient {
         name: &str,
         body: &Value,
     ) -> Result<Option<Value>, ClientError> {
+        self.tenant_update_in(api, c, None, id, name, body)
+    }
+
+    /// `tenant_update` for an object that belongs to the object with the
+    /// id `parent` (`TenantCollection::within`).
+    pub fn tenant_update_in(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        parent: Option<&str>,
+        id: &str,
+        name: &str,
+        body: &Value,
+    ) -> Result<Option<Value>, ClientError> {
         if !c.changes || c.update_path.is_empty() {
             return Err(never(api, c, "updates"));
         }
         tenant_body(c, body)?;
-        let (path, query, extra) = addressed(c, c.update_at, c.update_path, id, name)?;
+        let update_path = placed(api, c, c.update_path, parent)?;
+        let list_path = placed(api, c, c.list_path, parent)?;
+        let (path, query, extra) = addressed(c, c.update_at, &update_path, id, name)?;
         let mut body = body.clone();
         if let (Some(extra), Some(fields)) = (extra, body.as_object_mut()) {
             fields.extend(extra);
         }
         let mut headers: Vec<(&str, String)> = self.headers_of(api, c)?;
         if let Some(key) = c.body_etag {
-            let read = format!("{}/{}", c.update_path, id_segment(c, id)?);
+            let read = format!("{update_path}/{}", id_segment(c, id)?);
             let resp = self.send_with(api.base_url, Method::Get, &read, &[], None, &headers)?;
             let stored = parse_object(Method::Get, &read, &resp)?;
             let Some(tag) = stored.get(key).filter(|tag| !matches!(tag, Value::Null)) else {
@@ -3392,7 +3542,7 @@ impl ScmClient {
         }
         let sent = wrapped(c, body.clone());
         if let Some(header) = c.etag {
-            let read = format!("{}/{}", c.list_path, id_segment(c, id)?);
+            let read = format!("{list_path}/{}", id_segment(c, id)?);
             let resp = self.send_to(api.base_url, Method::Get, &read, &[], None)?;
             let Some(tag) = resp.header(header).map(str::to_string) else {
                 return Err(ClientError::BadArgument(format!(
@@ -3416,6 +3566,7 @@ impl ScmClient {
     /// answer's body is ignored. Sent once. A collection that is never
     /// deleted from (`TenantCollection::deletes`) is refused before anything
     /// is sent.
+    #[cfg(test)]
     pub fn tenant_delete(
         &mut self,
         api: &TenantApi,
@@ -3423,10 +3574,24 @@ impl ScmClient {
         id: &str,
         name: &str,
     ) -> Result<(), ClientError> {
+        self.tenant_delete_in(api, c, None, id, name)
+    }
+
+    /// `tenant_delete` for an object that belongs to the object with the
+    /// id `parent` (`TenantCollection::within`).
+    pub fn tenant_delete_in(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        parent: Option<&str>,
+        id: &str,
+        name: &str,
+    ) -> Result<(), ClientError> {
         if !c.deletes || c.delete_path.is_empty() {
             return Err(never(api, c, "deletes"));
         }
-        let (path, query, body) = addressed(c, c.delete_at, c.delete_path, id, name)?;
+        let delete_path = placed(api, c, c.delete_path, parent)?;
+        let (path, query, body) = addressed(c, c.delete_at, &delete_path, id, name)?;
         let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let body = body.map(Value::Object);
         let headers = self.headers_of(api, c)?;
@@ -3807,6 +3972,39 @@ fn never(api: &TenantApi, c: &TenantCollection, verb: &str) -> ClientError {
     ))
 }
 
+/// `template` with the id of the parent object where a collection's paths
+/// hold it (`TenantCollection::within`). A collection with a parent is
+/// never addressed without one, a collection without one never with one,
+/// and the id must have the shape of the parent collection's ids, because
+/// it becomes a path segment.
+fn placed(
+    api: &TenantApi,
+    c: &TenantCollection,
+    template: &str,
+    parent: Option<&str>,
+) -> Result<String, ClientError> {
+    match (c.within, parent) {
+        (None, None) if !template.contains(scope::PARENT) => Ok(template.to_string()),
+        (Some(within), Some(id)) => {
+            let Some(holder) = api.collection(within.parent) else {
+                return Err(ClientError::BadArgument(format!(
+                    "tenant {} has no collection `{}`",
+                    api.name, within.parent
+                )));
+            };
+            Ok(template.replace(scope::PARENT, id_segment(holder, id)?))
+        }
+        (Some(within), None) => Err(ClientError::BadArgument(format!(
+            "a {} of tenant {} belongs to an object of `{}`, whose id the request needs",
+            c.noun, api.name, within.parent
+        ))),
+        (None, _) => Err(ClientError::BadArgument(format!(
+            "a {} of tenant {} belongs to no other object",
+            c.noun, api.name
+        ))),
+    }
+}
+
 /// `body`, or an array of it for a collection whose writes send arrays.
 fn wrapped(c: &TenantCollection, body: Value) -> Value {
     match c.wrap {
@@ -3932,12 +4130,16 @@ fn tenant_items(
     c: &TenantCollection,
     offset: usize,
 ) -> Result<Vec<Value>, ClientError> {
+    // The ADNS resolver answers `"data": null` with `"total": 0` for a
+    // listing that holds nothing (seen live on 2026-12-15).
+    let none = body.get("total").and_then(Value::as_u64) == Some(0);
     let found = match c.list_key {
         "" => Some(body.take()),
         key => body.get_mut(key).map(Value::take),
     };
     match found {
         Some(Value::Array(page)) => Ok(page),
+        Some(Value::Null) if none && !c.list_key.is_empty() => Ok(Vec::new()),
         _ => Err(ClientError::InvalidJson {
             method: Method::Get,
             path: c.list_path.to_string(),
@@ -4233,7 +4435,9 @@ mod tests {
         assert_eq!(policy.base_delay, Duration::from_millis(500));
         assert_eq!(policy.max_delay, Duration::from_secs(30));
         assert_eq!(policy.max_retry_after, Duration::from_secs(60));
-        let _: &ReqwestTransport = transport.inner();
+        // The trace sits between the retry layer and the network, so each
+        // attempt is traced; without `--trace` it passes everything on.
+        let _: &ReqwestTransport = transport.inner().inner();
         // It is the transport for every method, which keeps no connection:
         // a write gets as far as the URL check, where the GET-only one
         // would have refused the method first.
@@ -10253,7 +10457,8 @@ mod tests {
                     .iter()
                     .find(|c| fixtures::body(api.name, c.name) == *body)
                     .unwrap();
-                let items = c.list_tenant(api, coll).unwrap();
+                let parent = coll.within.map(|_| "7");
+                let items = c.list_tenant_in(api, coll, parent).unwrap();
                 assert!(!items.is_empty(), "{}/{}", api.name, coll.name);
             }
         }
@@ -10403,7 +10608,7 @@ mod tests {
         /// spec says they mean a missing license.
         #[test]
         fn only_403_and_404_on_the_first_page_mean_the_product_is_absent() {
-            for api in &scope::TENANT_APIS[2..scope::SEEN_APIS] {
+            for api in &scope::TENANT_APIS[2..scope::ITEM_27] {
                 let first = &api.collections[0];
                 for status in [403, 404] {
                     let t = FakeTransport::default();
@@ -10979,6 +11184,7 @@ mod tests {
                 prefix: "/config/setup/v1",
                 absent_when: &[],
                 unseen: false,
+                asked_once: false,
                 region_header: None,
                 session_path: None,
                 paging: Paging::OffsetWithTotal,
@@ -11595,7 +11801,7 @@ mod tests {
         fn the_client_refuses_what_a_collection_never_takes() {
             let t = FakeTransport::default();
             let mut c = with_region(&t, 2);
-            for api in &scope::TENANT_APIS[scope::SEEN_APIS..] {
+            for api in &scope::TENANT_APIS[scope::ITEM_27..] {
                 for coll in api.collections {
                     let body = json!({"name": "x"});
                     if !coll.creates {
@@ -11664,6 +11870,34 @@ mod tests {
             t.respond_api("sdwan", 204, "");
             fresh(&t, 2).tenant_delete(api, zones, "17", "z").unwrap();
             assert_eq!(sent(&t), ["POST access_token", "GET profile", "DELETE 17"]);
+        }
+
+        /// Seen live on 2026-12-15: the resolver lists no subnets as
+        /// `"data": null` with a total of 0. A null with any other total,
+        /// or without one, is still no listing.
+        #[test]
+        fn a_null_item_array_with_a_total_of_zero_is_an_empty_listing() {
+            let api = &scope::ADNS;
+            let subnets = of(api, "connection-source-subnets");
+            let t = FakeTransport::default();
+            t.respond_api(
+                "adns",
+                200,
+                r#"{"data": null, "offset": 0, "total": 0, "limit": 10}"#,
+            );
+            assert!(with_region(&t, 2)
+                .list_tenant(api, subnets)
+                .unwrap()
+                .is_empty());
+            for body in [
+                r#"{"data": null, "offset": 0, "total": 2, "limit": 10}"#,
+                r#"{"data": null}"#,
+            ] {
+                let t = FakeTransport::default();
+                t.respond_api("adns", 200, body);
+                let err = with_region(&t, 2).list_tenant(api, subnets).unwrap_err();
+                assert!(matches!(err, ClientError::InvalidJson { .. }), "{err:?}");
+            }
         }
 
         /// Seen live on 2026-12-15: Prisma SD-WAN refuses a create that
@@ -11838,6 +12072,360 @@ mod tests {
                 .collect();
             let token = all.iter().rposition(|u| u == "access_token").unwrap();
             assert_eq!(all[token + 1], "profile", "{all:?}");
+        }
+    }
+
+    /// Item 28: the rules of the Prisma SD-WAN policy sets, whose paths
+    /// hold the id of the set.
+    mod item_28 {
+        use super::*;
+
+        const API: &TenantApi = &crate::sdwan::SDWAN;
+        const NAT_RULES: &str = "/sdwan/v2.0/api/natpolicysets/17/natpolicyrules";
+
+        fn of(name: &str) -> &'static TenantCollection {
+            API.collection(name).unwrap()
+        }
+
+        fn fresh(t: &FakeTransport) -> ScmClient {
+            t.respond(200, &token_body("tok-1", 900));
+            client(t, 200)
+        }
+
+        /// Method and path of each request to the API.
+        fn sent(t: &FakeTransport) -> Vec<String> {
+            t.api_requests("sdwan")
+                .iter()
+                .map(|r| format!("{} {}", r.method, r.url.replace(API.base_url, "")))
+                .collect()
+        }
+
+        fn listing(items: &[Value]) -> String {
+            json!({"count": (items.len() as u64), "items": (Value::Array(items.to_vec()))})
+                .to_string()
+        }
+
+        /// The rules are listed once per set, at the path of that set, and
+        /// each rule gets the name of its set, which the API does not list.
+        #[test]
+        fn the_rules_of_each_set_are_listed_at_its_path_and_get_its_name() {
+            let t = FakeTransport::default();
+            t.respond_api(
+                "sdwan",
+                200,
+                &listing(&[json!({"id": "r1", "name": "web"})]),
+            )
+            .respond_api("sdwan", 200, &listing(&[]))
+            .respond_api(
+                "sdwan",
+                200,
+                &listing(&[
+                    json!({"id": "r2", "name": "web", "policyset": "from the server"}),
+                    json!({"id": "r3", "name": "dns"}),
+                ]),
+            );
+            let parents = [
+                ("17".to_string(), "Branch".to_string()),
+                ("18".to_string(), "Empty".to_string()),
+                ("19".to_string(), "Hub".to_string()),
+            ];
+            let rules = fresh(&t)
+                .list_within(API, of("natpolicyrules"), &parents)
+                .unwrap();
+            assert_eq!(
+                sent(&t),
+                [
+                    "GET /sdwan/v2.0/api/natpolicysets/17/natpolicyrules",
+                    "GET /sdwan/v2.0/api/natpolicysets/18/natpolicyrules",
+                    "GET /sdwan/v2.0/api/natpolicysets/19/natpolicyrules",
+                ]
+            );
+            assert_eq!(
+                rules,
+                [
+                    json!({"id": "r1", "name": "web", "policyset": "Branch"}),
+                    json!({"id": "r2", "name": "web", "policyset": "Hub"}),
+                    json!({"id": "r3", "name": "dns", "policyset": "Hub"}),
+                ]
+            );
+            assert_eq!(t.session_requests().len(), 1);
+        }
+
+        /// A listing of rules follows the rules of every listing: the
+        /// count must be right, and a refused set is the listing's failure.
+        #[test]
+        fn a_rule_listing_is_whole_or_an_error() {
+            let rules = of("natpolicyrules");
+            let t = FakeTransport::default();
+            t.respond_api(
+                "sdwan",
+                200,
+                r#"{"count": 2, "items": [{"id": "r1", "name": "a"}]}"#,
+            );
+            let err = fresh(&t)
+                .list_tenant_in(API, rules, Some("17"))
+                .unwrap_err();
+            assert!(matches!(err, ClientError::Pagination { .. }), "{err:?}");
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 404, "gone");
+            let err = fresh(&t)
+                .list_tenant_in(API, rules, Some("17"))
+                .unwrap_err();
+            assert!(
+                matches!(&err, ClientError::TenantApiUnavailable { path, status: 404, .. }
+                    if path == NAT_RULES),
+                "{err:?}"
+            );
+            let t = FakeTransport::default();
+            for _ in 0..4 {
+                t.respond_api("sdwan", 500, "broken");
+            }
+            let err = fresh(&t)
+                .list_tenant_in(API, rules, Some("17"))
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::Status { status: 500, .. }),
+                "{err:?}"
+            );
+        }
+
+        /// A request for a rule without the id of its set, with an id that
+        /// is no path segment, or for a set with the id of a parent is
+        /// refused before anything is sent, a token request included.
+        #[test]
+        fn a_request_without_a_usable_parent_id_is_refused_before_anything_is_sent() {
+            let t = FakeTransport::default();
+            let mut c = client(&t, 200);
+            let (rules, sets) = (of("natpolicyrules"), of("natpolicysets"));
+            let body = json!({"name": "web"});
+            let bad = |r: Result<(), ClientError>| {
+                let err = r.unwrap_err();
+                assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+            };
+            for parent in [None, Some("../17"), Some("17/x"), Some(""), Some("a b")] {
+                bad(c.list_tenant_in(API, rules, parent).map(|_| ()));
+                bad(c.tenant_create_in(API, rules, parent, &body).map(|_| ()));
+                bad(c
+                    .tenant_update_in(API, rules, parent, "5", "web", &body)
+                    .map(|_| ()));
+                bad(c.tenant_delete_in(API, rules, parent, "5", "web"));
+            }
+            bad(c.list_tenant(API, rules).map(|_| ()));
+            bad(c.tenant_create(API, rules, &body).map(|_| ()));
+            bad(c.tenant_update(API, rules, "5", "web", &body).map(|_| ()));
+            bad(c.tenant_delete(API, rules, "5", "web"));
+            bad(c.list_tenant_in(API, sets, Some("17")).map(|_| ()));
+            bad(c.tenant_create_in(API, sets, Some("17"), &body).map(|_| ()));
+            bad(c
+                .tenant_update_in(API, sets, Some("17"), "5", "web", &body)
+                .map(|_| ()));
+            bad(c.tenant_delete_in(API, sets, Some("17"), "5", "web"));
+            bad(c.list_within(API, sets, &[]).map(|_| ()));
+            // The rule's own id is checked as well.
+            bad(c
+                .tenant_update_in(API, rules, Some("17"), "../5", "web", &body)
+                .map(|_| ()));
+            bad(c.tenant_delete_in(API, rules, Some("17"), "5/..", "web"));
+            assert!(t.all_requests().is_empty());
+        }
+
+        /// A create goes to the path of the set. The body gets the keys a
+        /// listed rule of that set has and it lacks, and is sent once.
+        #[test]
+        fn a_rule_is_created_below_its_set_with_every_attribute_a_listed_rule_has() {
+            let t = FakeTransport::default();
+            t.respond_api(
+                "sdwan",
+                200,
+                &listing(
+                    &[json!({"id": "r1", "_etag": 2, "_schema": 1, "name": "old",
+                    "enabled": true, "protocol": 6, "tags": null})],
+                ),
+            )
+            .respond_api("sdwan", 201, r#"{"id": "r9", "_etag": 1, "name": "web"}"#);
+            let body = json!({"name": "web", "enabled": false});
+            let stored = fresh(&t)
+                .tenant_create_in(API, of("natpolicyrules"), Some("17"), &body)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored["id"], "r9");
+            assert_eq!(
+                sent(&t),
+                [format!("GET {NAT_RULES}"), format!("POST {NAT_RULES}")]
+            );
+            let post = &t.api_requests("sdwan")[1];
+            assert!(!post.retry_safe);
+            assert_eq!(
+                json::parse_bytes(&post.body).unwrap(),
+                json!({"name": "web", "enabled": false, "protocol": null, "tags": null})
+            );
+        }
+
+        /// A set without rules gives no listed rule, so the attributes come
+        /// from the first other set that has one, and what was found is
+        /// used for the next create without another listing.
+        #[test]
+        fn the_attributes_of_a_rule_come_from_another_set_when_its_own_is_empty() {
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 200, &listing(&[]))
+                .respond_api(
+                    "sdwan",
+                    200,
+                    &listing(&[
+                        json!({"id": "17", "name": "New"}),
+                        json!({"id": "../x", "name": "Bad id"}),
+                        json!({"id": "18", "name": "Empty"}),
+                        json!({"id": "19", "name": "Default"}),
+                        json!({"id": "20", "name": "Never asked"}),
+                    ]),
+                )
+                .respond_api("sdwan", 200, &listing(&[]))
+                .respond_api(
+                    "sdwan",
+                    200,
+                    &listing(&[json!({"id": "r1", "name": "old", "protocol": 6})]),
+                )
+                .respond_api("sdwan", 201, r#"{"id": "r8"}"#)
+                .respond_api("sdwan", 201, r#"{"id": "r9"}"#);
+            let rules = of("natpolicyrules");
+            let mut c = fresh(&t);
+            c.tenant_create_in(API, rules, Some("17"), &json!({"name": "a"}))
+                .unwrap();
+            c.tenant_create_in(API, rules, Some("17"), &json!({"name": "b"}))
+                .unwrap();
+            assert_eq!(
+                sent(&t),
+                [
+                    "GET /sdwan/v2.0/api/natpolicysets/17/natpolicyrules",
+                    "GET /sdwan/v2.0/api/natpolicysets",
+                    "GET /sdwan/v2.0/api/natpolicysets/18/natpolicyrules",
+                    "GET /sdwan/v2.0/api/natpolicysets/19/natpolicyrules",
+                    "POST /sdwan/v2.0/api/natpolicysets/17/natpolicyrules",
+                    "POST /sdwan/v2.0/api/natpolicysets/17/natpolicyrules",
+                ]
+            );
+            for (at, name) in [(4, "a"), (5, "b")] {
+                assert_eq!(
+                    json::parse_bytes(&t.api_requests("sdwan")[at].body).unwrap(),
+                    json!({"name": name, "protocol": null})
+                );
+            }
+        }
+
+        /// A tenant without any rule of the family leaves the body as it
+        /// is, and that answer is kept as well.
+        #[test]
+        fn a_family_without_any_rule_leaves_the_create_body_as_it_is() {
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 200, &listing(&[]))
+                .respond_api(
+                    "sdwan",
+                    200,
+                    &listing(&[json!({"id": "17", "name": "Only"})]),
+                )
+                .respond_api("sdwan", 201, r#"{"id": "r8"}"#)
+                .respond_api("sdwan", 201, r#"{"id": "r9"}"#);
+            let rules = of("natpolicyrules");
+            let mut c = fresh(&t);
+            for name in ["a", "b"] {
+                c.tenant_create_in(API, rules, Some("17"), &json!({"name": name}))
+                    .unwrap();
+            }
+            assert_eq!(sent(&t).len(), 4);
+            assert_eq!(
+                json::parse_bytes(&t.api_requests("sdwan")[3].body).unwrap(),
+                json!({"name": "b"})
+            );
+        }
+
+        /// An update reads the rule at the path of its set and sends it
+        /// back with the `_etag`, and a delete goes to the same path.
+        #[test]
+        fn a_rule_is_updated_and_deleted_at_the_path_of_its_set() {
+            let t = FakeTransport::default();
+            let stored = r#"{"id": "r1", "_etag": 4, "_schema": 2, "name": "web",
+                "enabled": true, "protocol": 6, "kept_by_the_server": 1}"#;
+            t.respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, "{}");
+            let rules = of("natpolicyrules");
+            let mut c = fresh(&t);
+            c.tenant_update_in(
+                API,
+                rules,
+                Some("17"),
+                "r1",
+                "web (Branch)",
+                &json!({"name": "web", "enabled": false}),
+            )
+            .unwrap();
+            c.tenant_delete_in(API, rules, Some("17"), "r1", "web (Branch)")
+                .unwrap();
+            assert_eq!(
+                sent(&t),
+                [
+                    format!("GET {NAT_RULES}/r1"),
+                    format!("PUT {NAT_RULES}/r1"),
+                    format!("DELETE {NAT_RULES}/r1"),
+                ]
+            );
+            let requests = t.api_requests("sdwan");
+            assert_eq!(
+                json::parse_bytes(&requests[1].body).unwrap(),
+                json!({"id": "r1", "_etag": 4, "name": "web", "enabled": false,
+                    "kept_by_the_server": 1})
+            );
+            assert!(requests[2].body.is_empty());
+            assert!(requests[1..].iter().all(|r| !r.retry_safe));
+        }
+
+        /// The rule order of a set is written with the set's own request:
+        /// the stored set with only the order lists replaced.
+        #[test]
+        fn the_rule_order_is_written_into_the_stored_set() {
+            let t = FakeTransport::default();
+            let stored = r#"{"id": "17", "_etag": 9, "name": "Branch", "description": "d",
+                "tags": ["t"], "policyrule_order": ["r1", "r2"], "defaultrule_policyset": false}"#;
+            t.respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, stored);
+            let order = of("ngfwsecuritypolicyset-order");
+            let mut c = fresh(&t);
+            c.tenant_update(
+                API,
+                order,
+                "17",
+                "Branch",
+                &json!({"policyrule_order": ["r2", "r1"]}),
+            )
+            .unwrap();
+            assert_eq!(
+                sent(&t),
+                [
+                    "GET /sdwan/v2.0/api/ngfwsecuritypolicysets/17",
+                    "PUT /sdwan/v2.0/api/ngfwsecuritypolicysets/17",
+                ]
+            );
+            assert_eq!(
+                json::parse_bytes(&t.api_requests("sdwan")[1].body).unwrap(),
+                json!({"id": "17", "_etag": 9, "name": "Branch", "description": "d",
+                    "tags": ["t"], "policyrule_order": ["r2", "r1"],
+                    "defaultrule_policyset": false})
+            );
+            let body = json!({"name": "Branch"});
+            for refused in [
+                c.tenant_create(API, order, &body).map(|_| ()),
+                c.tenant_delete(API, order, "17", "Branch"),
+                c.tenant_create(API, of("appdefs"), &body).map(|_| ()),
+                c.tenant_update(API, of("appdefs"), "17", "x", &body)
+                    .map(|_| ()),
+                c.tenant_delete(API, of("appdefs"), "17", "x"),
+            ] {
+                assert!(
+                    matches!(refused, Err(ClientError::BadArgument(_))),
+                    "{refused:?}"
+                );
+            }
+            assert_eq!(sent(&t).len(), 2);
         }
     }
 }

@@ -5906,4 +5906,151 @@ mod tests {
             assert!(!out.contains("\nA ") && !out.contains("\nD "), "{out}");
         }
     }
+
+    /// Item 28: the rules of the Prisma SD-WAN policy sets.
+    mod item_28 {
+        use super::*;
+        use crate::scope::fixtures;
+
+        /// Queues every product fixture, with the body `change` gives for
+        /// a collection in place of the fixture's.
+        fn queue(t: &FakeTransport, change: &dyn Fn(&str, &str, &str) -> Option<String>) {
+            for (api, c, body) in fixtures::PRODUCTS {
+                match change(api, c, body) {
+                    Some(other) => t.respond_api(api, 200, &other),
+                    None => t.respond_api(api, 200, body),
+                };
+            }
+        }
+
+        fn exported(base: &Path, tenant: &Tenant) -> PathBuf {
+            let snap = base.join("snap");
+            let (exporter, t) = tenant.client(&["Shared"]);
+            fixtures::queue_all(&t);
+            let mut exporter = exporter.with_region(Some("americas".to_string()));
+            export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+            snap
+        }
+
+        /// A changed rule shows under the name of its set and its own, a
+        /// reference shows by name, and a changed rule order shows as a
+        /// change of the set's order.
+        #[test]
+        fn a_changed_rule_and_a_changed_order_show_by_set_and_name() {
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let base = scratch("item28-diff");
+            let snap = exported(&base, &tenant);
+            let side = snap.to_str().unwrap();
+
+            let (client, t) = tenant.client(&["Shared"]);
+            queue(&t, &|_, _, _| None);
+            let client = client.with_region(Some("americas".to_string()));
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(result.unwrap(), "{out}");
+            assert_eq!(lines(&out)[2], "no differences");
+
+            // The tenant's NAT rule now uses the local prefix filter as its
+            // source, the security rule has another action, and the order
+            // of the security set is empty.
+            let (client, t) = tenant.client(&["Shared"]);
+            queue(&t, &|api, c, body| match (api, c) {
+                ("sdwan", "natpolicyrules") => Some(body.replace(
+                    "\"source_prefixes_id\": \"00000000-0000-4000-8000-000000001102\"",
+                    "\"source_prefixes_id\": \"00000000-0000-4000-8000-000000001142\"",
+                )),
+                ("sdwan", "ngfwsecuritypolicyrules") => {
+                    Some(body.replace("\"action\": \"allow\"", "\"action\": \"deny\""))
+                }
+                ("sdwan", "ngfwsecuritypolicyset-order") => {
+                    Some(body.replace("\"00000000-0000-4000-8000-000000002102\"", ""))
+                }
+                _ => None,
+            });
+            let client = client.with_region(Some("americas".to_string()));
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(!result.unwrap(), "{out}");
+            let shown = lines(&out);
+            for line in [
+                "M tenant sdwan/natpolicyrules/example-natpolicyrules (example-natpolicysets)",
+                "M tenant sdwan/ngfwsecuritypolicyrules/example-ngfwsecuritypolicyrules \
+                 (example-ngfwsecuritypolicysets)",
+                "M tenant sdwan/ngfwsecuritypolicyset-order/example-ngfwsecuritypolicysets",
+            ] {
+                assert!(shown.contains(&line), "{line}\n{out}");
+            }
+            assert!(
+                out.contains(
+                    "  -source_prefixes_id: example-natglobalprefixes\n  \
+                     +source_prefixes_id: example-natlocalprefixes\n"
+                ),
+                "{out}"
+            );
+            assert!(out.contains("  -action: allow\n  +action: deny\n"), "{out}");
+            assert!(
+                out.contains(
+                    "  -policyrule_order:\n  -  - example-ngfwsecuritypolicyrules \
+                     (example-ngfwsecuritypolicysets)\n  +policyrule_order: []\n"
+                ),
+                "{out}"
+            );
+            assert_eq!(
+                shown.iter().filter(|l| l.starts_with("M ")).count(),
+                3,
+                "{out}"
+            );
+            assert!(!shown
+                .iter()
+                .any(|l| l.starts_with("A ") || l.starts_with("D ")));
+            assert!(!out.contains("sdwan/appdefs"), "{out}");
+        }
+
+        /// A snapshot from before the rules were exported lists none of the
+        /// rule collections: each gets a `?` line, and no rule is an add or
+        /// a delete.
+        #[test]
+        fn a_snapshot_without_rule_files_gets_one_line_per_rule_collection() {
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let base = scratch("item28-diff-old");
+            let snap = exported(&base, &tenant);
+            let manifest = snap.join("manifest.yaml");
+            let mut text = std::fs::read_to_string(&manifest).unwrap();
+            let newer: Vec<&str> = crate::sdwan::SDWAN
+                .collections
+                .iter()
+                .filter(|c| c.within.is_some() || c.view_of.is_some())
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(newer.len(), 8);
+            for name in &newer {
+                let line = format!("      - {name}\n");
+                assert!(text.contains(&line), "{line}");
+                text = text.replace(&line, "");
+                std::fs::remove_file(snap.join(format!("tenant/sdwan/{name}.yaml"))).unwrap();
+            }
+            std::fs::write(&manifest, text).unwrap();
+            let side = snap.to_str().unwrap();
+            for old_first in [true, false] {
+                let (client, t) = tenant.client(&["Shared"]);
+                queue(&t, &|_, _, _| None);
+                let client = client.with_region(Some("americas".to_string()));
+                let sides = match old_first {
+                    true => (side, "tenant:lab"),
+                    false => ("tenant:lab", side),
+                };
+                let (result, out) = run_with(sides.0, sides.1, &[], vec![("lab", client)]);
+                assert!(!result.unwrap(), "{out}");
+                let shown = lines(&out);
+                for name in &newer {
+                    let start = format!("? tenant sdwan/{name}: not exported to ");
+                    assert!(shown.iter().any(|l| l.starts_with(&start)), "{name}\n{out}");
+                }
+                let changes = |l: &&&str| ["A ", "D ", "M "].iter().any(|p| l.starts_with(p));
+                assert_eq!(shown.iter().filter(changes).count(), 0, "{out}");
+                assert_eq!(
+                    *shown.last().unwrap(),
+                    "no differences in what was compared; 8 marked `?` not compared"
+                );
+            }
+        }
+    }
 }

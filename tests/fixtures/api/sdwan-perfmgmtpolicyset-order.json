@@ -1,0 +1,177 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "defaultrule_policyset": false,
+      "link_health_rules": [
+        {
+          "network_context_ids": [
+            "example-network-context-ids"
+          ],
+          "path_filter_update": true,
+          "app_acceleration_update": true,
+          "thresholdprofile": {
+            "flow_metrics_thresholds": {
+              "percentage_flow_utilization": 1
+            },
+            "circuit_utilization_metrics_thresholds": {
+              "percentage_circuit_utilization": 1
+            },
+            "system_health_metrics_thresholds": {
+              "disk_utilization": 1,
+              "memory_utilization": 1,
+              "cpu_utilization": 1
+            },
+            "synthetic_probe_thresholds": {
+              "dns_txn_failure_pct": {
+                "value": 1,
+                "probe_config_id": "00000000-0000-4000-8000-000000001901"
+              },
+              "packet_loss": {
+                "value": 1,
+                "probe_config_id": "00000000-0000-4000-8000-000000001902"
+              },
+              "jitter": {
+                "value": 1,
+                "probe_config_id": "00000000-0000-4000-8000-000000001903"
+              },
+              "latency": {
+                "value": 1,
+                "probe_config_id": "00000000-0000-4000-8000-000000001904"
+              },
+              "init_failure_pct": {
+                "value": 1,
+                "probe_config_id": "00000000-0000-4000-8000-000000001905"
+              }
+            },
+            "is_default": true,
+            "hard_limit_app_metrics": {
+              "udp_trt": 1,
+              "max_rtt": 1,
+              "max_init_failure_rate": 1
+            },
+            "soft_limit_app_metrics": {
+              "udp_trt": 1,
+              "max_rtt": 1,
+              "max_init_failure_rate": 1
+            },
+            "lqm_thresholds": {
+              "min_mos": 1,
+              "max_packet_loss": 1,
+              "max_jitter": 1,
+              "max_latency": 1
+            },
+            "tags": [
+              "example-tags"
+            ],
+            "description": "example-description",
+            "name": "example-name",
+            "region": "example-region",
+            "disabled_reason": "example-disabled-reason",
+            "disabled": true,
+            "inactive_reason": "example-inactive-reason",
+            "inactive": true,
+            "_etag": 1,
+            "id": "00000000-0000-4000-8000-000000001906"
+          },
+          "default_rule": true,
+          "type": "app_circuit_health",
+          "enabled": true,
+          "actions": [
+            {
+              "always_on": true,
+              "action_type": "raise_alarm",
+              "circuit_utilization_perf": {
+                "monitoring_approach": "aggressive",
+                "bad_health_thresholds": {}
+              },
+              "sys_perf": {
+                "monitoring_approach": "aggressive",
+                "bad_health_thresholds": {}
+              },
+              "probe_perf": {
+                "monitoring_approach": "aggressive",
+                "bad_health_thresholds": {}
+              },
+              "app_perf": {
+                "monitoring_approach": "aggressive",
+                "bad_health_thresholds": {}
+              },
+              "lqm_perf": {
+                "monitoring_approach": "aggressive",
+                "bad_health_thresholds": {}
+              }
+            }
+          ],
+          "thresholdprofile_id": "00000000-0000-4000-8000-000000001907",
+          "service_label_ids": [
+            "example-service-label-ids"
+          ],
+          "path_filters": [
+            {
+              "path_type": "vpn",
+              "label": "example-label"
+            }
+          ],
+          "app_filters": {
+            "app_transfer_types": [
+              "rt-audio"
+            ],
+            "application_ids": [
+              "example-application-ids"
+            ]
+          },
+          "policyset_id": "00000000-0000-4000-8000-000000001908",
+          "tags": [
+            "example-tags"
+          ],
+          "description": "example-description",
+          "name": "example-name",
+          "region": "example-region",
+          "disabled_reason": "example-disabled-reason",
+          "disabled": true,
+          "inactive_reason": "example-inactive-reason",
+          "inactive": true,
+          "_etag": 1,
+          "id": "00000000-0000-4000-8000-000000001909"
+        }
+      ],
+      "link_health_policyrule_order": [
+        "00000000-0000-4000-8000-000000002142"
+      ],
+      "policy_rules": [
+        {
+          "policyset_id": "00000000-0000-4000-8000-00000000190a",
+          "tags": [
+            "example-tags"
+          ],
+          "description": "example-description",
+          "name": "example-name",
+          "region": "example-region",
+          "disabled_reason": "example-disabled-reason",
+          "disabled": true,
+          "inactive_reason": "example-inactive-reason",
+          "inactive": true,
+          "_etag": 1,
+          "id": "00000000-0000-4000-8000-00000000190b"
+        }
+      ],
+      "send_to_element": true,
+      "clone_from": "example-clone-from",
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-perfmgmtpolicysets",
+      "region": "example-region",
+      "disabled_reason": "example-disabled-reason",
+      "disabled": true,
+      "inactive_reason": "example-inactive-reason",
+      "inactive": true,
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-00000000190d",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

@@ -1,0 +1,65 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "action": "allow",
+      "app_def_ids": [
+        "00000000-0000-4000-8000-000000002002"
+      ],
+      "description": "example-description",
+      "dest_device_ids": [
+        "00000000-0000-4000-8000-000000002f03"
+      ],
+      "destination_prefix_ids": [
+        "00000000-0000-4000-8000-0000000012c2"
+      ],
+      "destination_zone_ids": [
+        "00000000-0000-4000-8000-000000001042"
+      ],
+      "enabled": true,
+      "name": "example-ngfwsecuritypolicyrules",
+      "security_profile_group_id": "00000000-0000-4000-8000-000000001a86",
+      "services": [
+        {
+          "destination_ports": [
+            {
+              "from": 1,
+              "to": 1
+            }
+          ],
+          "protocol": 6,
+          "source_ports": [
+            {
+              "from": 1,
+              "to": 1
+            }
+          ]
+        }
+      ],
+      "source_prefix_ids": [
+        "00000000-0000-4000-8000-000000001282"
+      ],
+      "source_zone_ids": [
+        "00000000-0000-4000-8000-000000001042"
+      ],
+      "src_device_ids": [
+        "00000000-0000-4000-8000-000000002f04"
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "user_or_group": {
+        "user_group_ids": [
+          "00000000-0000-4000-8000-000000002f01"
+        ],
+        "user_ids": [
+          "00000000-0000-4000-8000-000000002f02"
+        ]
+      },
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000002102",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

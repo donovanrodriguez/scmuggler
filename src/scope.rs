@@ -44,6 +44,12 @@ pub struct IdRef {
     /// The referring object also repeats the revision of its target here.
     pub revision_key: Option<&'static str>,
     pub form: RefForm,
+    /// More collections the named object can be in, besides `to` (a rule
+    /// names a global or a local prefix filter by one key). The id belongs
+    /// to one of them, and a name must be in exactly one of them: a name
+    /// that two of them hold says nothing, so the id stays in a snapshot and
+    /// a write is never planned.
+    pub or: &'static [&'static str],
 }
 
 /// How a reference holds the object it names.
@@ -75,7 +81,31 @@ impl IdRef {
             id_key: key,
             revision_key: None,
             form: RefForm::Id,
+            or: &[],
         }
+    }
+
+    /// The same reference, whose object may also be in one of `or`.
+    pub const fn or(self, or: &'static [&'static str]) -> Self {
+        IdRef {
+            path: self.path,
+            to: self.to,
+            name_key: self.name_key,
+            id_key: self.id_key,
+            revision_key: self.revision_key,
+            form: self.form,
+            or,
+        }
+    }
+
+    /// The collections the named object can be in, `to` first.
+    pub fn targets(&self) -> impl Iterator<Item = &'static str> + '_ {
+        std::iter::once(self.to).chain(self.or.iter().copied())
+    }
+
+    /// True when the reference can name an object of `collection`.
+    pub fn names(&self, collection: &str) -> bool {
+        self.targets().any(|t| t == collection)
     }
 
     /// True when the snapshot holds names where the listing held ids.
@@ -199,6 +229,25 @@ pub struct IdLink {
     /// The collections whose objects the ids can belong to.
     pub to: &'static [&'static str],
 }
+
+/// Where the objects of a collection live when they belong to an object of
+/// another collection of the same API (the rules of a policy set). The
+/// paths of such a collection hold `PARENT` where the id of that object
+/// goes, and it is listed once per object of `parent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Within {
+    /// The collection whose objects hold the items; it is listed first and
+    /// is keyed by its name alone.
+    pub parent: &'static str,
+    /// The key a snapshot item holds the name of its parent under. The
+    /// listing does not have it: the client adds it. It is part of what
+    /// identifies the item (`key_also`), a name of another collection
+    /// (`names`), and no key a write sends.
+    pub key: &'static str,
+}
+
+/// What stands for the parent's id in the paths of a `Within` collection.
+pub const PARENT: &str = "{parent}";
 
 /// The key `TenantCollection::own_tenant` writes for an object that
 /// belongs to another tenant service group, with that group's id.
@@ -370,6 +419,27 @@ pub struct TenantCollection {
     /// What a write of this collection opens (who can reach an
     /// application): a planned create or update gets a note with it.
     pub opens: &'static str,
+    /// Set for a collection whose objects belong to an object of another
+    /// collection, and whose paths hold that object's id (see `Within`).
+    pub within: Option<Within>,
+    /// True for a collection that is listed only for the ids and names of
+    /// its objects, so that another collection's references to them can be
+    /// names in a snapshot (a catalog of thousands of application
+    /// definitions). It has no snapshot file, is not in the manifest, is
+    /// not compared, and is never written. A name two of its objects share
+    /// stands for neither.
+    pub lookup: bool,
+    /// Set for a second view of the objects of another collection: the
+    /// same listing path and the same ids, with other keys kept (the rule
+    /// order of a policy set, which can be written only after the rules
+    /// exist). An object the snapshot holds and the tenant's view lacks is
+    /// updated by the id of the object of that collection, which the plan
+    /// may create; it is never created or deleted through the view.
+    pub view_of: Option<&'static str>,
+    /// An update of this collection is sent after the deletes of the plan,
+    /// because it lists objects of a collection that comes before it and
+    /// must not leave out one that still exists.
+    pub after_deletes: bool,
 }
 
 /// The method an update is sent with.
@@ -473,6 +543,14 @@ pub struct TenantApi {
     /// 401 and 429 on the first page of a listing counts as not available,
     /// and the warning holds the status.
     pub unseen: bool,
+    /// True when the first collection answers for the whole product: a
+    /// first listing that is not available (a status of `absent`) means
+    /// the tenant does not have the product, and the other collections are
+    /// recorded as unavailable without a request. A later collection that
+    /// is not available is only that collection's own (a feature of the
+    /// product the tenant lacks). Every API that no tenant was seen to
+    /// answer and every API with a session call is asked this way.
+    pub asked_once: bool,
     /// A request header that must carry the tenant's region, which only
     /// the config file knows (`region` of the tenant). Without it the API
     /// is not asked and counts as not available.
@@ -548,6 +626,10 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     keep_in: &[],
     secret_flag_objects: &[],
     opens: "",
+    within: None,
+    lookup: false,
+    view_of: None,
+    after_deletes: false,
 };
 
 /// A collection that is exported and compared and never written.
@@ -568,6 +650,7 @@ const AIRS_TOPIC_REF: IdRef = IdRef {
     id_key: "topic_id",
     revision_key: Some("revision"),
     form: RefForm::Pair,
+    or: &[],
 };
 
 /// AI Security (Prisma AIRS) management config: custom topics and the
@@ -581,6 +664,7 @@ pub static AIRS: TenantApi = TenantApi {
     prefix: "/aisec",
     absent_when: OPTIONAL,
     unseen: false,
+    asked_once: false,
     region_header: None,
     session_path: None,
     paging: Paging::OffsetWithTotalItems,
@@ -666,6 +750,7 @@ pub static SETUP: TenantApi = TenantApi {
     // The setup API is part of every tenant, so a 403 or 404 is a failure.
     absent_when: &[],
     unseen: false,
+    asked_once: false,
     region_header: None,
     session_path: None,
     paging: Paging::OffsetWithTotal,
@@ -901,6 +986,7 @@ pub static DLP: TenantApi = TenantApi {
     prefix: "/v2/api",
     absent_when: OPTIONAL,
     unseen: false,
+    asked_once: false,
     region_header: None,
     session_path: None,
     paging: Paging::SpringPage,
@@ -1170,6 +1256,7 @@ pub static IOT: TenantApi = TenantApi {
     prefix: "/iot/pub/v1",
     absent_when: OPTIONAL,
     unseen: false,
+    asked_once: false,
     region_header: None,
     session_path: None,
     paging: Paging::Single {
@@ -1345,6 +1432,7 @@ pub static LOG_FORWARDING: TenantApi = TenantApi {
     prefix: "/logging-service/logforwarding/v1",
     absent_when: OPTIONAL,
     unseen: false,
+    asked_once: false,
     region_header: None,
     session_path: None,
     paging: Paging::Single {
@@ -1420,6 +1508,7 @@ pub static POSTURE: TenantApi = TenantApi {
     prefix: "/posture/checks/v1",
     absent_when: OPTIONAL,
     unseen: false,
+    asked_once: false,
     region_header: None,
     session_path: None,
     paging: Paging::OffsetWithTotal,
@@ -1476,6 +1565,7 @@ pub static IAM: TenantApi = TenantApi {
     prefix: "/iam/v1",
     absent_when: OPTIONAL,
     unseen: false,
+    asked_once: false,
     region_header: None,
     session_path: None,
     paging: Paging::Single {
@@ -1568,19 +1658,22 @@ const fn adns_override(path: &'static str, to: &'static str) -> IdRef {
         id_key: "id",
         revision_key: None,
         form: RefForm::SendId,
+        or: &[],
     }
 }
 
 /// The Advanced DNS Security resolver (`scm/config/adnsr/adnsr-apis.yaml`).
-/// The lab tenant has no license for it (HTTP 403), so every shape here is
-/// from the spec alone; see "Item 27 API facts" in CLAUDE.md.
+/// The lab tenant answered its listings on 2026-12-15 (read-only); see
+/// "Live check of the ADNS resolver and the compliance frameworks" in
+/// CLAUDE.md. Every write is from the spec alone.
 pub static ADNS: TenantApi = TenantApi {
     name: "adns",
     title: "Advanced DNS Security resolver",
     base_url: "https://api.strata.paloaltonetworks.com",
     prefix: "/adns-resolver/v1",
     absent_when: OPTIONAL,
-    unseen: true,
+    unseen: false,
+    asked_once: true,
     region_header: None,
     session_path: None,
     paging: Paging::Offset { limit: "limit" },
@@ -1707,7 +1800,13 @@ pub static ADNS: TenantApi = TenantApi {
             name: "connection-sources",
             list_path: ADNS_SOURCES,
             strip: &["id"],
-            keep: Some(&["name", "description", "is_dynamic_ip", "profile_id"]),
+            // `type` is set by the server. The one source the lab tenant
+            // has is `Predefined` and names the read-only profile; the spec
+            // gives no other value, so every type but `Custom` locks, and
+            // whether a source someone made is listed as `Custom` was not
+            // seen.
+            keep: Some(&["name", "description", "is_dynamic_ip", "profile_id", "type"]),
+            locked: &[Lock::Other("type", &["Custom"])],
             refs: &[IdRef::id("", "profile_id", "profiles")],
             sends: Some(&["name", "description", "is_dynamic_ip", "profile_id"]),
             update_sends: Some(&["name", "description", "profile_id"]),
@@ -1799,6 +1898,7 @@ pub static SAA: TenantApi = TenantApi {
     prefix: "/secure-agentless-access/v1",
     absent_when: OPTIONAL,
     unseen: true,
+    asked_once: true,
     region_header: None,
     session_path: None,
     paging: Paging::Offset { limit: "limit" },
@@ -1964,7 +2064,8 @@ pub static COMPLIANCE: TenantApi = TenantApi {
     base_url: "https://api.strata.paloaltonetworks.com",
     prefix: "/posture/compliance-frameworks/v1",
     absent_when: OPTIONAL,
-    unseen: true,
+    unseen: false,
+    asked_once: true,
     region_header: Some("X-PANW-Region"),
     session_path: None,
     paging: Paging::Single {
@@ -2017,6 +2118,7 @@ const ZTNA_BY_GROUP: &[IdRef] = &[IdRef {
     id_key: "group",
     revision_key: None,
     form: RefForm::IdsWithCommas,
+    or: &[],
 }];
 
 const ZTNA_GROUP_KEYS: &[&str] = &[
@@ -2089,6 +2191,7 @@ pub static ZTNA: TenantApi = TenantApi {
     prefix: "/sse/connector/v2.0/api",
     absent_when: OPTIONAL,
     unseen: true,
+    asked_once: true,
     region_header: Some("x-panw-region"),
     session_path: None,
     paging: Paging::Offset { limit: "limit" },
@@ -2210,6 +2313,7 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
     prefix: "/aims/mgmt",
     absent_when: OPTIONAL,
     unseen: true,
+    asked_once: true,
     region_header: None,
     session_path: None,
     paging: Paging::Skip,
@@ -2290,6 +2394,7 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
     prefix: "/ai-red-teaming/mgmt-plane",
     absent_when: OPTIONAL,
     unseen: true,
+    asked_once: true,
     region_header: None,
     session_path: None,
     paging: Paging::Skip,
@@ -2401,6 +2506,7 @@ pub static BROWSER: TenantApi = TenantApi {
     prefix: "/seb-api/v1",
     absent_when: OPTIONAL,
     unseen: true,
+    asked_once: true,
     region_header: None,
     session_path: None,
     paging: Paging::Cursor,
@@ -2573,6 +2679,7 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
     prefix: "/ngts",
     absent_when: OPTIONAL,
     unseen: true,
+    asked_once: true,
     region_header: None,
     session_path: None,
     paging: Paging::Single {
@@ -2644,10 +2751,12 @@ pub static TENANT_APIS: &[&TenantApi] = &[
     &crate::sdwan::SDWAN,
 ];
 
-/// How many entries of `TENANT_APIS` were seen to answer on a tenant
-/// (items 16, 20, and 26); the ones after them are from the specs alone.
+/// Where the product APIs of item 27 (and later) start in `TENANT_APIS`.
+/// The entries before it are AIRS, the setup API, and the five product
+/// APIs of item 26. The place of an API says when it was built; whether a
+/// tenant was seen to answer it is `TenantApi::unseen`.
 #[cfg(test)]
-pub const SEEN_APIS: usize = 7;
+pub const ITEM_27: usize = 7;
 
 /// The API called `name` in a manifest.
 pub fn api(name: &str) -> Option<&'static TenantApi> {
@@ -2981,14 +3090,21 @@ impl TenantCollection {
         }
     }
 
-    /// True when `v` holds a value other than `null` under one of the
-    /// `id_keys`, at any depth.
+    /// True when `v` holds an id under one of the `id_keys`, at any depth.
+    /// A `null`, an empty string, and an empty array hold none.
     pub fn holds_ids(&self, v: &Value) -> bool {
+        fn empty(v: &Value) -> bool {
+            match v {
+                Value::Null => true,
+                Value::String(s) => s.is_empty(),
+                Value::Array(members) => members.is_empty(),
+                _ => false,
+            }
+        }
         fn walk(v: &Value, keys: &[&str]) -> bool {
             match v {
                 Value::Object(map) => map.iter().any(|(k, child)| {
-                    (keys.contains(&k.as_str()) && !matches!(child, Value::Null))
-                        || walk(child, keys)
+                    (keys.contains(&k.as_str()) && !empty(child)) || walk(child, keys)
                 }),
                 Value::Array(members) => members.iter().any(|m| walk(m, keys)),
                 _ => false,
@@ -3003,10 +3119,25 @@ impl TenantCollection {
     /// name `name_of` gives for its collection and id. A null or empty id is
     /// removed, and an id `name_of` does not know is an error that gives
     /// the item index.
+    #[cfg(test)]
     pub fn localize(
         &self,
         raw: &mut [Value],
         name_of: &dyn Fn(&str, &str) -> Option<String>,
+    ) -> Result<(), String> {
+        self.localize_with(raw, name_of, &|_, _| false)
+    }
+
+    /// `localize` for a listing whose references can name an object of more
+    /// than one collection (`IdRef::or`). `has_name` answers whether a
+    /// collection holds an object of a name: an id whose name two of the
+    /// reference's collections hold stays as it is, because the name alone
+    /// would not say which object is meant.
+    pub fn localize_with(
+        &self,
+        raw: &mut [Value],
+        name_of: &dyn Fn(&str, &str) -> Option<String>,
+        has_name: &dyn Fn(&str, &str) -> bool,
     ) -> Result<(), String> {
         if let (true, Some(key)) = (self.top_parent, self.parent_key) {
             let names: std::collections::BTreeSet<String> = raw
@@ -3085,7 +3216,21 @@ impl TenantCollection {
             for item in raw.iter_mut() {
                 each_mut(item, &parts(reference.path), &mut |holder| {
                     swap_each(reference.form, holder, reference.id_key, &mut |id| {
-                        let name = name_of(reference.to, id).unwrap_or_else(|| id.to_string());
+                        let found = reference
+                            .targets()
+                            .find_map(|to| Some((to, name_of(to, id)?)));
+                        let name = match found {
+                            Some((to, name)) => {
+                                let twice = reference
+                                    .targets()
+                                    .any(|other| other != to && has_name(other, &name));
+                                match twice {
+                                    true => id.to_string(),
+                                    false => name,
+                                }
+                            }
+                            None => id.to_string(),
+                        };
                         // A comma would split the name when it is read back.
                         match reference.form == RefForm::IdsWithCommas && name.contains(',') {
                             true => Err(format!(
@@ -3100,6 +3245,11 @@ impl TenantCollection {
             }
         }
         Ok(())
+    }
+
+    /// The name of the object `v` belongs to (see `within`).
+    pub fn parent_of<'v>(&self, v: &'v Value) -> Option<&'v str> {
+        v.get(self.within?.key)?.as_str()
     }
 
     /// `v` with only the keys a write sends (see `sends`).
@@ -3396,9 +3546,24 @@ impl TenantCollection {
             if reference.swaps() {
                 each_mut(&mut body, &parts(reference.path), &mut |holder| {
                     swap_each(reference.form, holder, reference.id_key, &mut |name| {
-                        known(reference.to, name)
+                        // Two collections that give one id for the name
+                        // mean one object (a caller that only checks the
+                        // shape of a body answers every question alike).
+                        let mut found: Vec<String> = reference
+                            .targets()
+                            .filter_map(|to| known(to, name))
                             .map(|(id, _)| id)
-                            .ok_or_else(unknown)
+                            .collect();
+                        found.dedup();
+                        match found.as_slice() {
+                            [id] => Ok(id.clone()),
+                            [] => Err(unknown()),
+                            _ => Err(format!(
+                                "a reference under `{}` names an object by a name that more \
+                                 than one of the collections it can be in holds",
+                                reference.path
+                            )),
+                        }
                     })
                 })?;
                 continue;
@@ -3970,24 +4135,36 @@ mod tests {
         super::api(api).unwrap().collection(name).unwrap()
     }
 
-    /// The raw items of a product fixture, as the listing gives them.
+    /// The raw items of a product fixture, as the listing gives them. The
+    /// items of a collection whose objects belong to another one get the
+    /// name of the first fixture object of that one, as the client gives it.
     fn raw(api: &str, name: &str) -> Vec<Value> {
         let c = product(api, name);
         let mut body = json::parse(fixtures::body(api, name)).unwrap();
-        match (&mut body, c.list_key) {
+        let mut items = match (&mut body, c.list_key) {
             (Value::Array(items), _) => std::mem::take(items),
             (other, key) => match other.get_mut(key).map(Value::take) {
                 Some(Value::Array(items)) => items,
                 _ => panic!("{api}/{name}: no item array"),
             },
+        };
+        if let Some(within) = c.within {
+            let holder = product(api, within.parent);
+            let parents = raw(api, within.parent);
+            let parent = holder.name_of(&parents[0]).unwrap().to_string();
+            for item in &mut items {
+                let fields = item.as_object_mut().unwrap();
+                fields.insert(within.key.to_string(), Value::from(parent.as_str()));
+            }
         }
+        items
     }
 
     /// What each collection of the APIs of item 26 lets an import do, and
     /// why when it does not.
     #[test]
     fn the_product_apis_say_what_is_written_and_what_never_is() {
-        let table: Vec<(&str, &str, bool, bool, bool)> = TENANT_APIS[2..SEEN_APIS]
+        let table: Vec<(&str, &str, bool, bool, bool)> = TENANT_APIS[2..ITEM_27]
             .iter()
             .flat_map(|a| {
                 a.collections
@@ -4019,7 +4196,7 @@ mod tests {
                 ("iam", "custom-roles", true, true, false),
             ]
         );
-        for a in &TENANT_APIS[2..SEEN_APIS] {
+        for a in &TENANT_APIS[2..ITEM_27] {
             let effect = match a.name {
                 "iam" => Effect::Access,
                 _ => Effect::Unknown,
@@ -4370,7 +4547,7 @@ mod tests {
             _ => None,
         };
         let covered: Vec<(&str, &str)> = table.iter().map(|(a, c, _, _)| (*a, *c)).collect();
-        let seen: Vec<&str> = TENANT_APIS[..SEEN_APIS].iter().map(|a| a.name).collect();
+        let seen: Vec<&str> = TENANT_APIS[..ITEM_27].iter().map(|a| a.name).collect();
         let all: Vec<(&str, &str)> = fixtures::PRODUCTS
             .iter()
             .filter(|(a, _, _)| seen.contains(a))
@@ -4698,13 +4875,13 @@ mod tests {
 
         /// The names of the fixture objects of an API by collection and id,
         /// as an export knows them from the listings.
-        fn names(api: &'static str) -> impl Fn(&str, &str) -> Option<String> {
+        pub(super) fn names(api: &'static str) -> impl Fn(&str, &str) -> Option<String> {
             let mut known: BTreeMap<(String, String), String> = BTreeMap::new();
             for c in super::super::api(api).unwrap().collections {
                 for item in raw(api, c.name) {
                     let id = item.get(c.id_key).and_then(Value::as_str);
-                    if let (Some(id), Some(name)) = (id, c.name_of(&item)) {
-                        known.insert((c.name.to_string(), id.to_string()), name.to_string());
+                    if let (Some(id), Some(name)) = (id, c.key_of(&item)) {
+                        known.insert((c.name.to_string(), id.to_string()), name);
                     }
                 }
             }
@@ -4712,7 +4889,7 @@ mod tests {
         }
 
         /// The snapshot form of a fixture.
-        fn exported(api: &'static str, name: &str) -> Vec<Value> {
+        pub(super) fn exported(api: &'static str, name: &str) -> Vec<Value> {
             let c = product(api, name);
             let mut items = raw(api, name);
             c.localize(&mut items, &names(api)).unwrap();
@@ -4729,9 +4906,7 @@ mod tests {
             assert_eq!(
                 unseen,
                 [
-                    "adns",
                     "agentless-access",
-                    "compliance",
                     "ztna-connector",
                     "airs-model-security",
                     "airs-red-teaming",
@@ -4746,12 +4921,47 @@ mod tests {
                 }
                 assert!(!api.absent(401) && !api.absent(429), "{}", api.name);
             }
-            for api in &TENANT_APIS[..SEEN_APIS] {
-                assert!(!api.unseen, "{}", api.name);
-                for status in [400, 424, 500, 503] {
+            // An API that was seen to answer fails on what no tenant
+            // without the product was seen to give.
+            let seen: Vec<&str> = TENANT_APIS
+                .iter()
+                .filter(|a| !a.unseen)
+                .map(|a| a.name)
+                .collect();
+            assert_eq!(
+                seen,
+                [
+                    "airs",
+                    "setup",
+                    "dlp",
+                    "iot",
+                    "log-forwarding",
+                    "posture",
+                    "iam",
+                    "adns",
+                    "compliance",
+                    "sdwan"
+                ]
+            );
+            for api in TENANT_APIS.iter().filter(|a| !a.unseen) {
+                for status in [424, 500, 502, 503] {
                     assert!(!api.absent(status), "{} {status}", api.name);
                 }
+                let optional = api.name != "setup";
+                assert_eq!(api.absent(403) && api.absent(404), optional, "{}", api.name);
             }
+            // One request tells that a tenant lacks a product of item 27,
+            // seen or not, and every API with a session call is asked so.
+            for api in TENANT_APIS {
+                let once = api.unseen || api.session_path.is_some();
+                assert!(!once || api.asked_once, "{}", api.name);
+            }
+            let once: Vec<&str> = TENANT_APIS
+                .iter()
+                .filter(|a| a.asked_once && !a.unseen)
+                .map(|a| a.name)
+                .collect();
+            assert_eq!(once, ["adns", "compliance", "sdwan"]);
         }
 
         /// Prisma SD-WAN answered the lab tenant on 2026-12-15, and a
@@ -4774,7 +4984,7 @@ mod tests {
         /// What each collection of the APIs of item 27 lets an import do.
         #[test]
         fn the_apis_of_item_27_say_what_is_written_and_what_never_is() {
-            let table: Vec<(&str, &str, bool, bool, bool)> = TENANT_APIS[SEEN_APIS..]
+            let table: Vec<(&str, &str, bool, bool, bool)> = TENANT_APIS[ITEM_27..]
                 .iter()
                 .flat_map(|a| {
                     a.collections
@@ -4889,9 +5099,18 @@ mod tests {
                     ("sdwan", "serviceendpoints", true, true, true),
                     ("sdwan", "servicebindingmaps", true, true, true),
                     ("sdwan", "useridagents", true, true, true),
+                    ("sdwan", "appdefs", false, false, false),
+                    ("sdwan", "networkpolicyrules", true, true, true),
+                    ("sdwan", "prioritypolicyrules", true, true, true),
+                    ("sdwan", "natpolicyrules", true, true, true),
+                    ("sdwan", "ngfwsecuritypolicyrules", true, true, true),
+                    ("sdwan", "perfmgmtpolicyrules", true, true, true),
+                    ("sdwan", "natpolicyset-order", false, true, false),
+                    ("sdwan", "ngfwsecuritypolicyset-order", false, true, false),
+                    ("sdwan", "perfmgmtpolicyset-order", false, true, false),
                 ]
             );
-            for a in &TENANT_APIS[SEEN_APIS..] {
+            for a in &TENANT_APIS[ITEM_27..] {
                 for c in a.collections {
                     let refuses = !(c.creates && c.changes && c.deletes);
                     assert_eq!(refuses, !c.reason.is_empty(), "{}/{}", a.name, c.name);
@@ -4899,7 +5118,7 @@ mod tests {
                     assert!(!c.every_revision_listed, "{}/{}", a.name, c.name);
                 }
             }
-            let effects: Vec<(&str, Effect, Option<&str>)> = TENANT_APIS[SEEN_APIS..]
+            let effects: Vec<(&str, Effect, Option<&str>)> = TENANT_APIS[ITEM_27..]
                 .iter()
                 .map(|a| (a.name, a.effect, a.region_header))
                 .collect();
@@ -4936,7 +5155,7 @@ mod tests {
                 ("browser", "cloud-storage", "tenantId"),
                 ("browser", "cloud-storage", "clientId"),
             ];
-            for api in &TENANT_APIS[SEEN_APIS..] {
+            for api in &TENANT_APIS[ITEM_27..] {
                 for c in api.collections {
                     let items = exported(api.name, c.name);
                     assert!(!items.is_empty(), "{}/{}", api.name, c.name);
@@ -4983,7 +5202,7 @@ mod tests {
                 sources,
                 [
                     json!({"name": "example-source", "description": "example-description",
-                    "is_dynamic_ip": true, "profile_id": "example-profile"})
+                    "is_dynamic_ip": true, "profile_id": "example-profile", "type": "Custom"})
                 ]
             );
             let c = product("adns", "connection-sources");
@@ -5252,8 +5471,14 @@ mod tests {
             for c in crate::sdwan::SDWAN.collections {
                 for path in [c.list_path, c.create_path, c.update_path, c.delete_path] {
                     let rest = path.strip_prefix("/sdwan/v").unwrap_or(path);
+                    // Only the id of the object a rule belongs to is a
+                    // variable part of a path.
+                    let fixed = |family: &str| match c.within {
+                        Some(_) => family.matches('{').count() == 1 && family.contains(PARENT),
+                        None => !family.contains('{'),
+                    };
                     let versioned = rest.split_once("/api/").is_some_and(|(version, family)| {
-                        version.split('.').all(|n| n.parse::<u8>().is_ok()) && !family.contains('{')
+                        version.split('.').all(|n| n.parse::<u8>().is_ok()) && fixed(family)
                     });
                     assert!(path.is_empty() || versioned, "{path}");
                 }
@@ -5389,7 +5614,7 @@ mod tests {
         /// that is never sent empty, so neither check stands alone.
         #[test]
         fn review_a_request_that_is_never_sent_has_no_path() {
-            for api in &TENANT_APIS[SEEN_APIS..] {
+            for api in &TENANT_APIS[ITEM_27..] {
                 for c in api.collections {
                     let what = format!("{}/{}", api.name, c.name);
                     assert_eq!(c.creates, !c.create_path.is_empty(), "{what}");
@@ -5486,7 +5711,7 @@ mod tests {
         /// copied from the code and not checked against the spec again.
         #[test]
         fn review_the_sdwan_table_states_version_lock_secrets_and_ids_of_each_family() {
-            let expected: [(&str, &str, &str, &str, usize, usize, usize); 55] = [
+            let expected: [(&str, &str, &str, &str, usize, usize, usize); 64] = [
                 ("networkcontexts", "v2.0", "networkcontexts", "", 0, 0, 0),
                 ("securityzones", "v2.2", "securityzones", "", 0, 0, 0),
                 (
@@ -5830,6 +6055,71 @@ mod tests {
                     2,
                 ),
                 ("useridagents", "v2.0", "useridagents", "", 4, 0, 1),
+                ("appdefs", "v2.6", "appdefs", "", 0, 0, 0),
+                (
+                    "networkpolicyrules",
+                    "v2.5",
+                    "networkpolicysets/{parent}/networkpolicyrules",
+                    "",
+                    0,
+                    4,
+                    7,
+                ),
+                (
+                    "prioritypolicyrules",
+                    "v2.2",
+                    "prioritypolicysets/{parent}/prioritypolicyrules",
+                    "",
+                    0,
+                    4,
+                    4,
+                ),
+                (
+                    "natpolicyrules",
+                    "v2.0",
+                    "natpolicysets/{parent}/natpolicyrules",
+                    "",
+                    0,
+                    0,
+                    5,
+                ),
+                (
+                    "ngfwsecuritypolicyrules",
+                    "v2.3",
+                    "ngfwsecuritypolicysets/{parent}/ngfwsecuritypolicyrules",
+                    "",
+                    0,
+                    4,
+                    6,
+                ),
+                (
+                    "perfmgmtpolicyrules",
+                    "v2.3",
+                    "perfmgmtpolicysets/{parent}/perfmgmtpolicyrules",
+                    "",
+                    0,
+                    0,
+                    4,
+                ),
+                ("natpolicyset-order", "v2.0", "natpolicysets", "", 0, 0, 2),
+                (
+                    "ngfwsecuritypolicyset-order",
+                    "v2.0",
+                    "ngfwsecuritypolicysets",
+                    "defaultrule_policyset",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "perfmgmtpolicyset-order",
+                    "v2.0",
+                    "perfmgmtpolicysets",
+                    "defaultrule_policyset",
+                    0,
+                    0,
+                    1,
+                ),
             ];
             let families = crate::sdwan::SDWAN.collections;
             assert_eq!(families.len(), expected.len());
@@ -5878,6 +6168,439 @@ mod tests {
                         "{name}: the flag is not sent"
                     );
                 }
+            }
+        }
+    }
+
+    /// The resolver's connection sources: the one the lab tenant has is
+    /// `Predefined`, and the spec gives no other type.
+    #[test]
+    fn a_connection_source_of_any_type_but_custom_is_locked() {
+        let sources = product("adns", "connection-sources");
+        let source = |kind: Value| {
+            let mut v = json!({"name": "s", "profile_id": "p"});
+            if !matches!(kind, Value::Null) {
+                v.as_object_mut().unwrap().insert("type".to_string(), kind);
+            }
+            v
+        };
+        assert!(sources.is_locked(&source(json!("Predefined"))));
+        assert!(sources.is_locked(&source(json!("predefined"))));
+        assert!(sources.is_locked(&source(json!("a later kind"))));
+        assert!(sources.is_locked(&source(json!(7))));
+        assert!(!sources.is_locked(&source(json!("Custom"))));
+        assert!(
+            !sources.is_locked(&source(Value::Null)),
+            "a hand-made object has none"
+        );
+        assert!(sources.keep.unwrap().contains(&"type"));
+        for sent in [sources.sends, sources.update_sends] {
+            assert!(!sent.unwrap().contains(&"type"), "the server sets it");
+        }
+        // The profile id the lab tenant listed is no UUID.
+        assert!(product("adns", "profiles").usable_id("1"));
+        assert!(sources.usable_id("7"));
+    }
+
+    /// Item 28: collections whose objects belong to objects of another
+    /// collection (the rules of the Prisma SD-WAN policy sets), references
+    /// into more than one collection, collections read only for names, and
+    /// second views of a listing.
+    mod item_28 {
+        use super::item_27::{exported, names};
+        use super::*;
+
+        fn sdwan(name: &str) -> &'static TenantCollection {
+            product("sdwan", name)
+        }
+
+        const RULES: [(&str, &str); 5] = [
+            ("networkpolicyrules", "networkpolicysets"),
+            ("prioritypolicyrules", "prioritypolicysets"),
+            ("natpolicyrules", "natpolicysets"),
+            ("ngfwsecuritypolicyrules", "ngfwsecuritypolicysets"),
+            ("perfmgmtpolicyrules", "perfmgmtpolicysets"),
+        ];
+
+        /// What every collection below a parent must declare, for every
+        /// API: the parent comes first and is keyed by its name alone, the
+        /// parent's name is part of the item's identity and a name of the
+        /// parent collection, a snapshot keeps it, no write sends it, and
+        /// every path holds the parent's id exactly once.
+        #[test]
+        fn a_collection_below_a_parent_declares_its_parent_in_every_place() {
+            let mut found = Vec::new();
+            for api in TENANT_APIS {
+                for (at, c) in api.collections.iter().enumerate() {
+                    let Some(within) = c.within else {
+                        for path in [c.list_path, c.create_path, c.update_path, c.delete_path] {
+                            assert!(!path.contains('{'), "{}/{}: {path}", api.name, c.name);
+                        }
+                        continue;
+                    };
+                    found.push((c.name, within.parent));
+                    let before = &api.collections[..at];
+                    let parent = before
+                        .iter()
+                        .find(|p| p.name == within.parent)
+                        .unwrap_or_else(|| panic!("{}: its parent is not listed first", c.name));
+                    assert!(parent.key_also.is_empty() && parent.within.is_none());
+                    assert!(!parent.lookup && parent.view_of.is_none());
+                    assert_eq!(parent.name_key, "name", "{}", c.name);
+                    assert!(c.key_also.contains(&within.key), "{}", c.name);
+                    assert!(c.names.contains(&(within.key, within.parent)), "{}", c.name);
+                    assert!(
+                        c.keep.is_some_and(|k| k.contains(&within.key)),
+                        "{}",
+                        c.name
+                    );
+                    assert!(
+                        c.sends.is_some_and(|k| !k.contains(&within.key)),
+                        "{}",
+                        c.name
+                    );
+                    for path in [c.list_path, c.create_path, c.update_path, c.delete_path] {
+                        assert_eq!(path.matches(PARENT).count(), 1, "{}: {path}", c.name);
+                        assert_eq!(path.matches('{').count(), 1, "{}: {path}", c.name);
+                    }
+                    assert!(c.detail.is_empty() && c.etag.is_none(), "{}", c.name);
+                }
+            }
+            assert_eq!(found, RULES);
+        }
+
+        /// A rule is identified by the name of its set and its own name,
+        /// so two sets may hold rules of one name, and one set may not.
+        #[test]
+        fn a_rule_is_keyed_by_its_set_and_its_name() {
+            let rules = sdwan("natpolicyrules");
+            let rule = |id: &str, set: &str| json!({"id": id, "name": "web", "policyset": set});
+            assert_eq!(
+                rules.key_of(&rule("1", "Branch")).as_deref(),
+                Some("web (Branch)")
+            );
+            assert_eq!(rules.key_names(), "`name`, and `policyset`");
+            assert_eq!(rules.parent_of(&rule("1", "Branch")), Some("Branch"));
+            assert_eq!(sdwan("natpolicysets").parent_of(&rule("1", "Branch")), None);
+            let two = rules.current(vec![rule("1", "Branch"), rule("2", "Hub")]);
+            assert_eq!(two.unwrap().len(), 2);
+            let twice = rules.current(vec![rule("1", "Branch"), rule("2", "Branch")]);
+            assert_eq!(twice.unwrap_err(), "item 1 has the name of an earlier item");
+            let listed = rules.listed(&rule("17", "Branch")).unwrap();
+            assert_eq!(
+                (listed.name.as_str(), listed.id.as_str()),
+                ("web (Branch)", "17")
+            );
+        }
+
+        /// The snapshot form of each rule fixture: the set by name, every
+        /// reference by name, the application by its display name, and
+        /// only the ids of devices and directory users left, under keys
+        /// that keep the rule in its own tenant.
+        #[test]
+        fn a_rule_names_its_set_and_everything_it_refers_to() {
+            let network = &exported("sdwan", "networkpolicyrules")[0];
+            assert_eq!(network["policyset"], "example-networkpolicysets");
+            assert_eq!(network["app_def_ids"], json!(["example-appdefs"]));
+            assert_eq!(
+                network["source_prefixes_id"],
+                "example-networkpolicyglobalprefixes"
+            );
+            assert_eq!(
+                network["destination_prefixes_id"],
+                "example-networkpolicylocalprefixes"
+            );
+            assert_eq!(network["network_context_id"], "example-networkcontexts");
+            assert_eq!(
+                network["best_path_config"]["probe_config_id"],
+                "example-probeconfigs"
+            );
+            assert_eq!(
+                network["service_context"]["active_service_label_id"],
+                "example-servicelabels"
+            );
+            assert_eq!(
+                network["service_context"]["backup_service_label_id"],
+                Value::Null
+            );
+            assert_eq!(network["order_number"], json!(1024));
+            assert!(network.get("id").is_none() && network.get("_etag").is_none());
+            let c = sdwan("networkpolicyrules");
+            assert!(c.holds_ids(network), "device and user ids stay");
+            let mut plain = network.clone();
+            for key in ["dest_device_ids", "src_device_ids"] {
+                plain
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(key.to_string(), json!([]));
+            }
+            plain.as_object_mut().unwrap().insert(
+                "user_or_group".to_string(),
+                json!({"user_ids": [], "user_group_ids": null}),
+            );
+            assert!(!c.holds_ids(&plain), "an empty list holds no id");
+
+            let priority = &exported("sdwan", "prioritypolicyrules")[0];
+            assert_eq!(
+                priority["source_prefixes_id"],
+                "example-prioritypolicyglobalprefixes"
+            );
+            assert_eq!(
+                priority["destination_prefixes_id"],
+                "example-prioritypolicylocalprefixes"
+            );
+            assert_eq!(priority["priority_number"], json!(1));
+
+            let nat = &exported("sdwan", "natpolicyrules")[0];
+            assert_eq!(nat["policyset"], "example-natpolicysets");
+            assert_eq!(nat["actions"][0]["nat_pool_id"], "example-natpolicypools");
+            assert_eq!(nat["source_zone_id"], "example-natzones");
+            assert_eq!(nat["source_prefixes_id"], "example-natglobalprefixes");
+            assert_eq!(nat["destination_prefixes_id"], "example-natlocalprefixes");
+            assert!(!sdwan("natpolicyrules").holds_ids(nat));
+
+            let security = &exported("sdwan", "ngfwsecuritypolicyrules")[0];
+            assert_eq!(
+                security["source_zone_ids"],
+                json!(["example-securityzones"])
+            );
+            assert_eq!(
+                security["source_prefix_ids"],
+                json!(["example-ngfwsecuritypolicyglobalprefixes"])
+            );
+            assert_eq!(
+                security["destination_prefix_ids"],
+                json!(["example-ngfwsecuritypolicylocalprefixes"])
+            );
+            assert_eq!(
+                security["security_profile_group_id"],
+                "example-securityprofilegroups"
+            );
+
+            let perf = &exported("sdwan", "perfmgmtpolicyrules")[0];
+            assert_eq!(
+                perf["app_filters"]["application_ids"],
+                json!(["example-appdefs"])
+            );
+            assert_eq!(perf["service_label_ids"], json!(["example-servicelabels"]));
+            assert_eq!(
+                perf["thresholdprofile_id"],
+                "example-perfmgmtthresholdprofiles"
+            );
+            assert_eq!(
+                perf["network_context_ids"],
+                json!(["example-networkcontexts"])
+            );
+        }
+
+        /// A write of a rule sends no `policyset`, and puts the target
+        /// tenant's ids back, also for a prefix filter that is a local one.
+        #[test]
+        fn a_rule_write_puts_the_ids_of_the_target_back_and_sends_no_set_name() {
+            let c = sdwan("natpolicyrules");
+            let rule = &exported("sdwan", "natpolicyrules")[0];
+            let known = |to: &str, name: &str| {
+                let id = match (to, name) {
+                    ("natpolicypools", "example-natpolicypools") => "pool-9",
+                    ("natzones", "example-natzones") => "zone-9",
+                    ("natglobalprefixes", "example-natglobalprefixes") => "global-9",
+                    ("natlocalprefixes", "example-natlocalprefixes") => "local-9",
+                    _ => return None,
+                };
+                Some((id.to_string(), None))
+            };
+            let body = c.write_body(&c.sent(rule), &known).unwrap();
+            assert!(body.get("policyset").is_none());
+            assert_eq!(body["actions"][0]["nat_pool_id"], "pool-9");
+            assert_eq!(body["source_zone_id"], "zone-9");
+            assert_eq!(body["source_prefixes_id"], "global-9");
+            assert_eq!(body["destination_prefixes_id"], "local-9");
+            let err = c.write_body(&c.sent(rule), &|_, _| None).unwrap_err();
+            assert!(err.contains("whose id in the tenant is not known"), "{err}");
+            assert!(!err.contains("example"), "{err}");
+            // A name that a global and a local prefix filter both have
+            // does not say which one is meant.
+            let both = |to: &str, name: &str| match to {
+                "natglobalprefixes" | "natlocalprefixes" => Some((format!("{to}-{name}"), None)),
+                other => known(other, name),
+            };
+            let err = c.write_body(&c.sent(rule), &both).unwrap_err();
+            assert!(err.contains("more than one of the collections"), "{err}");
+        }
+
+        /// In a listing, an id whose name two of the collections of a
+        /// reference hold stays an id, and so does an id no listing has.
+        #[test]
+        fn an_id_whose_name_is_in_two_collections_stays_an_id() {
+            let c = sdwan("natpolicyrules");
+            let name_of = |from: &str, id: &str| match (from, id) {
+                ("natglobalprefixes", "g1") => Some("lan".to_string()),
+                ("natlocalprefixes", "l1") => Some("lan".to_string()),
+                ("natlocalprefixes", "l2") => Some("dmz".to_string()),
+                _ => None,
+            };
+            let has_name = |from: &str, name: &str| {
+                matches!(
+                    (from, name),
+                    ("natglobalprefixes", "lan") | ("natlocalprefixes", "lan" | "dmz")
+                )
+            };
+            let mut items = vec![
+                json!({"name": "a", "source_prefixes_id": "g1", "destination_prefixes_id": "l1"}),
+                json!({"name": "b", "source_prefixes_id": "l2", "destination_prefixes_id": "x9"}),
+            ];
+            c.localize_with(&mut items, &name_of, &has_name).unwrap();
+            assert_eq!(items[0]["source_prefixes_id"], "g1");
+            assert_eq!(items[0]["destination_prefixes_id"], "l1");
+            assert_eq!(items[1]["source_prefixes_id"], "dmz");
+            assert_eq!(items[1]["destination_prefixes_id"], "x9");
+            let reference = &c.refs[1];
+            assert_eq!(
+                reference.targets().collect::<Vec<_>>(),
+                ["natglobalprefixes", "natlocalprefixes"]
+            );
+            assert!(reference.names("natlocalprefixes") && !reference.names("natzones"));
+        }
+
+        /// Every collection a reference can point into is listed before
+        /// the collection that holds the reference, also the second one.
+        #[test]
+        fn every_collection_a_reference_can_name_is_listed_first() {
+            for api in TENANT_APIS {
+                for (at, c) in api.collections.iter().enumerate() {
+                    for reference in c.refs {
+                        for to in reference.targets() {
+                            let earlier = api.collections[..at].iter().any(|p| p.name == to);
+                            assert!(
+                                earlier || to == c.name,
+                                "{}/{} refers to {to}, which is not listed first",
+                                api.name,
+                                c.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The application definitions are read for their names alone.
+        #[test]
+        fn a_lookup_collection_is_never_written_and_has_no_file() {
+            let lookups: Vec<(&str, &str)> = TENANT_APIS
+                .iter()
+                .flat_map(|a| a.collections.iter().map(move |c| (a.name, c)))
+                .filter(|(_, c)| c.lookup)
+                .map(|(api, c)| {
+                    assert!(!c.creates && !c.changes && !c.deletes, "{}", c.name);
+                    assert!(c.within.is_none() && c.view_of.is_none(), "{}", c.name);
+                    assert!(c.refs.is_empty() && c.secrets.is_empty(), "{}", c.name);
+                    (api, c.name)
+                })
+                .collect();
+            assert_eq!(lookups, [("sdwan", "appdefs")]);
+            let c = sdwan("appdefs");
+            assert_eq!(
+                (c.list_path, c.name_key),
+                ("/sdwan/v2.6/api/appdefs", "display_name")
+            );
+            assert!(!fixtures::has_file("sdwan", "appdefs"));
+            assert!(fixtures::has_file("sdwan", "natpolicyrules"));
+        }
+
+        /// The rule order of a set is a second view of the sets listing:
+        /// only updated, after the deletes of a plan, and its lists hold
+        /// the rules by their keys.
+        #[test]
+        fn the_rule_order_of_a_set_is_a_view_that_is_only_updated() {
+            let views: Vec<(&str, &str)> = crate::sdwan::SDWAN
+                .collections
+                .iter()
+                .filter_map(|c| Some((c.name, c.view_of?)))
+                .collect();
+            assert_eq!(
+                views,
+                [
+                    ("natpolicyset-order", "natpolicysets"),
+                    ("ngfwsecuritypolicyset-order", "ngfwsecuritypolicysets"),
+                    ("perfmgmtpolicyset-order", "perfmgmtpolicysets"),
+                ]
+            );
+            for (name, of) in views {
+                let (view, viewed) = (sdwan(name), sdwan(of));
+                assert_eq!(view.list_path, viewed.list_path, "{name}");
+                assert_eq!(view.update_path, viewed.update_path, "{name}");
+                assert!(view.create_path.is_empty() && view.delete_path.is_empty());
+                assert!(!view.creates && view.changes && !view.deletes, "{name}");
+                assert!(
+                    view.after_deletes && view.body_etag == Some("_etag"),
+                    "{name}"
+                );
+                assert_eq!(
+                    (view.name_key, view.id_key),
+                    (viewed.name_key, viewed.id_key)
+                );
+                assert!(view.key_also.is_empty() && viewed.key_also.is_empty());
+                // The view sends its lists and nothing the set sends.
+                let sent = view.sends.unwrap();
+                assert!(
+                    sent.iter().all(|k| k.ends_with("policyrule_order")),
+                    "{name}"
+                );
+                assert!(
+                    sent.iter().all(|k| !viewed.sends.unwrap().contains(k)),
+                    "{name}"
+                );
+                assert!(view.refs.iter().all(|r| sent.contains(&r.id_key)), "{name}");
+                // A lock of the set locks its order too.
+                let locks = |c: &TenantCollection| format!("{:?}", c.locked);
+                assert_eq!(locks(view), locks(viewed), "{name}");
+            }
+            assert_eq!(
+                exported("sdwan", "natpolicyset-order"),
+                [json!({"name": "example-natpolicysets",
+                    "destination_zone_policyrule_order":
+                        ["example-natpolicyrules (example-natpolicysets)"],
+                    "source_zone_policyrule_order":
+                        ["example-natpolicyrules (example-natpolicysets)"]})]
+            );
+            assert_eq!(
+                exported("sdwan", "ngfwsecuritypolicyset-order"),
+                [
+                    json!({"name": "example-ngfwsecuritypolicysets", "defaultrule_policyset": false,
+                    "policyrule_order":
+                        ["example-ngfwsecuritypolicyrules (example-ngfwsecuritypolicysets)"]})
+                ]
+            );
+            let order = sdwan("perfmgmtpolicyset-order");
+            let listed = &exported("sdwan", "perfmgmtpolicyset-order")[0];
+            let known = |to: &str, name: &str| {
+                let rule = "example-perfmgmtpolicyrules (example-perfmgmtpolicysets)";
+                ((to, name) == ("perfmgmtpolicyrules", rule)).then(|| ("r-5".to_string(), None))
+            };
+            let body = order
+                .fill_refs(order.sent_for(true, listed), &known)
+                .unwrap();
+            assert_eq!(body, json!({"link_health_policyrule_order": ["r-5"]}));
+            // The names of an API are those an export knows.
+            assert_eq!(
+                names("sdwan")("natpolicyrules", "00000000-0000-4000-8000-0000000020c2"),
+                Some("example-natpolicyrules (example-natpolicysets)".to_string())
+            );
+        }
+
+        /// The priority policy set keeps the keys the live listing has
+        /// besides the ones every set has; none of them holds an id.
+        #[test]
+        fn a_priority_policy_set_keeps_its_template_flag_and_its_mappings() {
+            let set = &exported("sdwan", "prioritypolicysets")[0];
+            for key in [
+                "template",
+                "default_rule_dscp_mappings",
+                "business_priority_names",
+                "bandwidth_allocation_schemes",
+            ] {
+                assert!(set.get(key).is_some(), "{key}");
+                assert!(sdwan("prioritypolicysets").sends.unwrap().contains(&key));
             }
         }
     }
@@ -6094,6 +6817,15 @@ pub mod fixtures {
         fx!("sdwan", "serviceendpoints"),
         fx!("sdwan", "servicebindingmaps"),
         fx!("sdwan", "useridagents"),
+        fx!("sdwan", "appdefs"),
+        fx!("sdwan", "networkpolicyrules"),
+        fx!("sdwan", "prioritypolicyrules"),
+        fx!("sdwan", "natpolicyrules"),
+        fx!("sdwan", "ngfwsecuritypolicyrules"),
+        fx!("sdwan", "perfmgmtpolicyrules"),
+        fx!("sdwan", "natpolicyset-order"),
+        fx!("sdwan", "ngfwsecuritypolicyset-order"),
+        fx!("sdwan", "perfmgmtpolicyset-order"),
     ];
 
     pub fn body(api: &str, collection: &str) -> &'static str {
@@ -6104,7 +6836,16 @@ pub mod fixtures {
             .unwrap_or_else(|| panic!("no fixture for {api}/{collection}"))
     }
 
+    /// True when a snapshot holds a file for the collection (see
+    /// `TenantCollection::lookup`).
+    pub fn has_file(api: &str, collection: &str) -> bool {
+        let c = super::api(api).and_then(|a| a.collection(collection));
+        c.is_some_and(|c| !c.lookup)
+    }
+
     /// Queues the fixture listing of every collection of `api`, in order.
+    /// Each fixture of a collection that other objects hold has one object,
+    /// so a collection whose objects belong to those is listed once.
     pub fn queue(t: &FakeTransport, api: &'static str) {
         for (a, _, body) in PRODUCTS.iter().filter(|(a, _, _)| *a == api) {
             t.respond_api(a, 200, body);

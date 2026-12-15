@@ -43,10 +43,10 @@
         }
       ],
       "destination_zone_policyrule_order": [
-        "example-destination-zone-policyrule-order"
+        "00000000-0000-4000-8000-0000000020c2"
       ],
       "source_zone_policyrule_order": [
-        "example-source-zone-policyrule-order"
+        "00000000-0000-4000-8000-0000000020c2"
       ],
       "policy_req_version": "example-policy-req-version",
       "send_to_element": true,

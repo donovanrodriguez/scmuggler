@@ -9,7 +9,7 @@
       "name": "example-source",
       "profile_id": "00000000-0000-4000-8000-00000000000e",
       "profile_name": "example-profile",
-      "type": "example-type"
+      "type": "Custom"
     }
   ],
   "limit": 200,
