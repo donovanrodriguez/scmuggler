@@ -47,6 +47,7 @@ far each command has been tested.
 | `diff` | Yes, read-only | Snapshot against tenant and tenant against itself |
 | `import` (dry run) | Yes, read-only | Sends list requests only |
 | `import --apply` | Yes, on test objects in one lab tenant, in every area of the config API | Creates, updates, moves, and deletes were applied and removed again. See the list below for what was not tried |
+| `convert` | Needs no tenant | Two Panorama configs were converted, and `diff` and an import dry run of each ran against the lab tenant. Nothing converted has been applied to a tenant |
 
 `import --apply` ran against the lab tenant on 2026-12-06 with objects named
 `scmuggler-test-*`: tags, addresses, an address group, a service, a service
@@ -202,8 +203,8 @@ and the column, and never quotes the file.
 `scmuggler --help` lists the commands, a command's own help (`scmuggler export
 --help`, for example) shows its flags, and `scmuggler --version` prints the
 version. Every command
-except `tenants` and a `diff` of two directories contacts the tenant, and only
-`import --apply` changes anything there.
+except `tenants`, `convert`, and a `diff` of two directories contacts the
+tenant, and only `import --apply` changes anything there.
 
 ### tenants
 
@@ -718,6 +719,104 @@ asking. `--yes` without `--apply` is a usage error.
 The section "Import safety" describes what the plan leaves out and how an
 apply ends.
 
+### convert
+
+Converts a Panorama config into a snapshot directory, so that `diff` and
+`import` can compare it with a tenant and plan its import. It reads the XML
+file Panorama exports (a running or candidate config) and contacts no
+tenant.
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-snapshot
+scmuggler diff ./pano-snapshot tenant:prod
+scmuggler import --tenant prod --from ./pano-snapshot
+```
+
+`shared` becomes one folder, `ngfw-shared` unless `--shared-folder` names
+another. Each device group becomes a folder of its own name below the folder
+of its parent device group, or below the shared folder when it has no
+parent. `--map-device-group` gives one device group another folder name, and
+`--device-group-prefix` puts a text in front of the names of all the others:
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-snapshot --shared-folder "Branch Shared" --shared-parent All
+scmuggler convert --from panorama-running.xml --out ./pano-snapshot --map-device-group DG-EAST=East --device-group-prefix pano-
+```
+
+The snapshot defines every device-group folder in `tenant/setup/folders.yaml`,
+so an import creates the ones the tenant lacks. The shared folder must exist
+in the tenant, unless `--shared-parent` names the folder to create it in.
+A folder name must match `^[a-zA-Z\d\-_\. ]+$` and have at most 64
+characters, the limits of the SCM API; a device group whose name does not
+fit needs `--map-device-group`. A non-empty `--out` is replaced only when its
+manifest says it is a converted snapshot (`converted_from` and the marker
+described below), so an export is never overwritten.
+
+These parts are converted: tags (with their colors), addresses, address
+groups, services, service groups, application groups, application filters,
+schedules, external dynamic lists, custom URL categories, the anti-spyware,
+vulnerability, file blocking, WildFire analysis, URL filtering, and
+decryption profiles, profile groups, log forwarding profiles, the application
+tags of a device group, the security, NAT, decryption, and policy-based
+forwarding rules of the pre and post rulebases in their order, and the
+variables of the template stacks that a device group references. Each
+folder's file also holds copies of what the folders above it define, as a
+tenant's listing does (except in a post rulebase). A secret, such as the
+password of an external dynamic list, becomes `<secret not exported>`, so an
+import never creates that object.
+
+Everything else is listed on stderr, one line per part, and left out:
+templates and template stacks (their network, device, and vsys settings),
+antivirus profiles (SCM has one WildFire and antivirus profile type, into
+which the WildFire analysis profiles are converted), the default intrazone
+and interzone rules, reports, device assignments, and Panorama's own
+settings. A field that SCM has no field for is listed with its count, such as
+`target` and `group-tag` of a rule or the DNS policies (`botnet-domains`) of
+an anti-spyware profile. Rules that name zones or interfaces get a line that
+lists them, because templates define them and the tenant must have them. An
+anti-spyware or vulnerability rule with the action `default` keeps an empty
+action, which is how a tenant lists such a rule; the API refuses to create a
+profile with it.
+
+Some entries are not converted at all, because the SCM version would match
+more traffic or enforce less than the Panorama one, and each is named on
+stderr: a security rule whose rule type is `intrazone` or `interzone` (an
+SCM rule has no rule type, so it would match as a universal rule), a
+security rule that names single security profiles instead of a profile group
+(an SCM rule names only a profile group), and an external dynamic list whose
+URL holds a user name or password. A rule action `drop`, `reset-client`,
+`reset-server`, or `reset-both` converts as it is, because the SCM spec has
+these actions for security rules. A variable that a folder above already
+defines with the same type and value is not defined again; one with another
+value is kept and reported.
+
+`convert` refuses a file larger than 128 MiB, a device-group tree deeper than
+the four levels Panorama allows, and a `--shared-parent` that is no valid
+folder name, the shared folder itself, or one of the converted folders.
+
+The snapshot records `converted_from: panorama` in its manifest, next to a
+`tenant` entry named `Converted_From_Panorama`. A converted snapshot holds
+only what it converted, so `diff` does not compare what only the tenant holds
+and prints one `?` line per folder and collection with a count instead.
+`import` of a converted snapshot only creates: it plans creates of the
+converted objects and folders and moves of the rules it creates. An object
+the tenant already has under a converted name, with other content, gets one
+`?` line and is left as it is, and a rule the tenant already has is never
+moved (its place gets one `?` line when it is out of the converted order).
+It never deletes, never updates a folder definition or any other
+tenant-level object, and never touches AI Security config, labels, or
+snippets. When the tenant already has a device group's folder below another
+parent than the conversion gives it, the plan fails and nothing is sent,
+because the objects there could not see the objects of the folders above.
+
+The manifest needs both `converted_from` and the marker entry; one without
+the other makes the snapshot fail to load. The marker is no valid API name,
+so scmuggler from roadmap item 16 on (the version that added tenant-level
+config) refuses to read a converted snapshot unless it knows the marker, and
+an older scmuggler cannot plan deletes from it. Versions from before item 16
+ignore the `tenant` key and would read it; do not use them with a converted
+snapshot.
+
 ## Snapshot format
 
 A snapshot is a directory with `manifest.yaml` and one directory per folder,
@@ -792,6 +891,7 @@ tsg_id: "1234567890"
 | `snippets` | One entry per snippet the snapshot holds, with its `name` and its directory under `snippets/` |
 | `skipped_snippets` | Snippets the export wanted and the API refused to list. They have no directory |
 | `tenant` | One entry per tenant-level API the export asked, with its `api` name (`airs` or `setup`), the `collections` it asked for, and `unavailable` for the ones the API refused. The key is absent after an export with `--folder` and in a snapshot from an older version |
+| `converted_from` | `panorama` in a snapshot that `convert` wrote, absent after an export. Such a snapshot holds only what it converted (see "convert"), and its `tenant` list also holds the entry `Converted_From_Panorama` with no collections; a manifest with one of the two and not the other does not load |
 
 A folder name made of letters, digits, `-`, `_`, inner spaces, and inner dots
 is used as the directory name. Any other character is written as `%XX` for
@@ -1152,7 +1252,7 @@ These limits apply.
 | `import` (dry run) | A plan was printed, empty or not | The plan could not be computed, or another error | Usage error |
 | `import --apply` | Every operation was applied, or there was nothing to do | Not confirmed, an operation failed, or another error | Usage error |
 | `probe` | Every endpoint answered | An endpoint failed, or another error | Usage error |
-| `tenants`, `check`, `folders`, `export` | Success | Error | Usage error |
+| `tenants`, `check`, `folders`, `export`, `convert` | Success | Error | Usage error |
 
 When the reader of a pipe stops early (`scmuggler diff a b | head -1`), the
 exit status of `diff` is still 0 or 1. `tenants`, `check`, and `folders` do
@@ -1238,6 +1338,12 @@ An apply works like this:
   effect when it is applied, and it is not known whether it needs a push.
   The plan, the confirmation question, and the closing report say so.
 
+An import of a snapshot that `convert` wrote only creates, as described under
+"convert": no delete, no update, and no move of a rule the tenant already
+has. The objects the tenant holds and the converted snapshot lacks get one
+`?` line per folder and collection, and an object it holds under a converted
+name with other content gets one `?` line of its own.
+
 What an apply does not protect against:
 
 - The tenant is read once, before the plan is printed. A change someone else
@@ -1283,6 +1389,12 @@ rustls. The same token is used for both API hosts.
 
 - `import --apply` ran against one lab tenant on test objects only. The
   "Status" section lists what was not tried.
+- `convert` handles the objects, security profiles, and rulebases of a
+  Panorama config, not its templates, so converted rules can name zones and
+  interfaces the tenant lacks (the `needed:` lines list them). Nothing it
+  wrote has been applied to a tenant yet. An import of a converted snapshot
+  only creates, so it never brings an existing object of the same name in
+  line with Panorama.
 - The 157 collections under "Collections", the folder, snippet, and label
   definitions, and the two AI Security collections are handled. Not handled:
   devices and config that belongs to one device, device onboarding, snippet

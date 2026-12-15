@@ -995,6 +995,7 @@ fn check_deletes_of(name: &str, sim: &Sim, variant: &dyn Fn(&Collection, &str) -
         collections: client::select_collections(&names).unwrap(),
         tenant_level: true,
         snippets: None,
+        tenant_with_folders: false,
     };
     let read_for = |purpose: Purpose| {
         export::pull(&mut sim.client(), TSG, &[], &wanted, purpose).expect("the pull works")
@@ -1896,6 +1897,7 @@ fn reorder(
         collections: client::select_collections(&names).unwrap(),
         tenant_level: false,
         snippets: None,
+        tenant_with_folders: false,
     };
     let source = ordered_world(collection, base, wanted);
     let target = ordered_world(collection, base, present);

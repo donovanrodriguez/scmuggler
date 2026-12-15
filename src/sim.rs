@@ -1130,6 +1130,45 @@ impl Sim {
         state.snippets.push(Defined { id, value });
     }
 
+    /// Defines a label, as the labels listing shows one.
+    pub fn add_label(&self, name: &str) {
+        let mut state = self.state.borrow_mut();
+        let id = state.new_id();
+        let mut value = Map::new();
+        value.insert("name".to_string(), Value::from(name));
+        state.labels.push(Defined { id, value });
+    }
+
+    /// Gives a folder a description and puts a label on it.
+    pub fn describe(&self, folder: &str, description: &str, label: &str) {
+        let mut state = self.state.borrow_mut();
+        let f = state
+            .folders
+            .iter_mut()
+            .find(|f| f.name == folder)
+            .expect("the folder exists");
+        f.description = description.to_string();
+        f.labels.push(Value::from(label));
+    }
+
+    /// A folder's description, labels, and attached snippets.
+    pub fn definition(&self, folder: &str) -> (String, Vec<Value>, Vec<String>) {
+        let state = self.state.borrow();
+        let f = state.folders.iter().find(|f| f.name == folder);
+        let f = f.expect("the folder exists");
+        (f.description.clone(), f.labels.clone(), f.snippets.clone())
+    }
+
+    /// The names of the labels.
+    pub fn labels(&self) -> Vec<String> {
+        let state = self.state.borrow();
+        let names = state.labels.iter().filter_map(|l| l.value.get("name"));
+        names
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    }
+
     /// Attaches a snippet to a folder. The markers go below the rules the
     /// folder holds at this moment.
     pub fn attach(&self, folder: &str, snippet: &str) {

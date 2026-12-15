@@ -9,6 +9,7 @@ mod http;
 mod import;
 mod json;
 mod linediff;
+mod panorama;
 #[cfg(test)]
 mod permute;
 mod probe;
@@ -22,6 +23,7 @@ mod sim;
 mod snapshot;
 mod text;
 mod toml;
+mod xml;
 mod yaml;
 
 use clap::{Parser, Subcommand};
@@ -161,6 +163,39 @@ enum Command {
               value_parser = clap::value_parser!(u8).range(1..=client::MAX_JOBS as i64))]
         jobs: u8,
     },
+    /// Convert a Panorama config (XML) into a snapshot directory
+    ///
+    /// Reads a running or candidate config exported from Panorama and writes
+    /// a snapshot that `diff` and `import` read like an export. No tenant is
+    /// contacted. `shared` becomes one folder and every device group a folder
+    /// below it, following the device-group tree. The snapshot records that it
+    /// was converted, so `diff` does not compare what only the tenant holds
+    /// and `import` never deletes. What is not converted is listed on stderr.
+    Convert {
+        /// Panorama config file (XML)
+        #[arg(long, value_name = "FILE")]
+        from: String,
+        /// Output snapshot directory (created if missing). A non-empty
+        /// directory is replaced only when it holds a converted snapshot
+        #[arg(long, value_name = "DIR")]
+        out: String,
+        /// Folder that `shared` becomes
+        #[arg(long, value_name = "NAME", default_value = panorama::DEFAULT_SHARED_FOLDER)]
+        shared_folder: String,
+        /// Also define the shared folder below this folder, so that an import
+        /// creates it when the tenant lacks it. Without it the shared folder
+        /// must exist in the tenant
+        #[arg(long, value_name = "NAME")]
+        shared_parent: Option<String>,
+        /// Put a device group into a folder of another name (repeatable):
+        /// <device group>=<folder>
+        #[arg(long = "map-device-group", value_name = "FROM=TO")]
+        map_device_groups: Vec<String>,
+        /// Put this text in front of the folder name of every device group
+        /// that --map-device-group does not name
+        #[arg(long, value_name = "TEXT", default_value = "")]
+        device_group_prefix: String,
+    },
 }
 
 /// Exit status of `diff` when the two sides differ or could not be compared
@@ -274,6 +309,23 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             jobs,
         } => export::run(&load()?, &tenant, &out, &folders, &collections, jobs.into()),
         Command::Diff { .. } => unreachable!("diff is handled in main"),
+        Command::Convert {
+            from,
+            out,
+            shared_folder,
+            shared_parent,
+            map_device_groups,
+            device_group_prefix,
+        } => panorama::run(
+            &from,
+            &out,
+            &panorama::Options {
+                shared_folder,
+                shared_parent,
+                device_groups: panorama::parse_maps(&map_device_groups)?,
+                prefix: device_group_prefix,
+            },
+        ),
         Command::Import {
             tenant,
             from,

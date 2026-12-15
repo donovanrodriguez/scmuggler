@@ -229,6 +229,45 @@ fn export_into(
     Ok(ids)
 }
 
+/// Writes a snapshot that was built without a tenant (`convert`) to `out`
+/// with the checks and the swap of an export: a non-empty `out` must hold a
+/// snapshot with the same `tsg_id`, the files are written to a staging
+/// directory first, and entries the previous snapshot did not own are kept.
+pub fn write_built(
+    out: &Path,
+    manifest: &Manifest,
+    files: &[(String, &'static str, Vec<Value>)],
+) -> Result<()> {
+    let out = &resolve_out(out)?;
+    let previous = ensure_replaceable(out, &manifest.tsg_id)?;
+    if let Some(p) = &previous {
+        if manifest.converted_from.is_some() && p.converted_from.is_none() {
+            bail!(
+                "{} holds a snapshot that is not a converted snapshot; refusing to replace it, \
+                 so write the conversion to another directory",
+                out.display()
+            );
+        }
+    }
+    let mut staging = Staging::create(out)?;
+    for (dir, collection, items) in files {
+        snapshot::write_collection(&staging.path.join(dir), collection, items)?;
+    }
+    snapshot::write_manifest(&staging.path, manifest)?;
+    let keep = match out.exists() {
+        true => entries_to_keep(out, previous.as_ref(), &staging.path)?,
+        false => Vec::new(),
+    };
+    replace_dir(&staging.path, out, &keep)?;
+    staging.keep = true;
+    Ok(())
+}
+
+/// The current time as `exported_at` writes it.
+pub fn now_rfc3339() -> String {
+    rfc3339_utc(unix_now())
+}
+
 /// Paths under `out` that the snapshot described by `previous` does not own:
 /// everything except the manifest files, the folder directories the manifest
 /// lists, the snippet directories it lists under `snippets/`, and the API
@@ -387,6 +426,11 @@ pub struct Wanted {
     /// its snippets, so an older snapshot costs no request it has no file
     /// to compare with.
     pub snippets: Option<Vec<&'static Collection>>,
+    /// Read the tenant level also when the pull is limited to some folders.
+    /// Set for the tenant side of a snapshot that is limited to its folders
+    /// and still holds tenant-level files (a converted one, see
+    /// `panorama.rs`), so its folder definitions are compared.
+    pub tenant_with_folders: bool,
 }
 
 impl Wanted {
@@ -398,6 +442,7 @@ impl Wanted {
             collections,
             tenant_level,
             snippets: None,
+            tenant_with_folders: false,
         }
     }
 }
@@ -567,7 +612,8 @@ pub fn pull(
     // The setup API says which snippets the tenant has. Its listings are
     // read here and written with the other tenant-level config below.
     let mut listed_ahead: Listings = BTreeMap::new();
-    if only.is_empty() && whole {
+    let read_tenant = whole && (only.is_empty() || wanted.tenant_with_folders);
+    if read_tenant {
         for c in scope::SETUP.collections {
             let raw = match c.list_path == client::FOLDERS_PATH {
                 true => listing.clone(),
@@ -779,7 +825,10 @@ pub fn pull(
             wanted.extend(snippets.attached.get(folder).into_iter().flatten().cloned());
         }
     }
-    if with_snippets {
+    // Only a pull of every folder reads the snippets attached to none: one
+    // limited to some folders (the tenant side of a converted snapshot reads
+    // the tenant level too) reads the snippets of those folders alone.
+    if with_snippets && only.is_empty() {
         if let Some(c) = scope::SETUP.collection(scope::SETUP_SNIPPETS) {
             let listed = listed_ahead.get(&(scope::SETUP.name, c.name));
             let custom = listed
@@ -886,7 +935,7 @@ pub fn pull(
     // Tenant-level config belongs to no folder, so a pull that is limited
     // to some folders leaves it out.
     let mut tenant_warnings: Vec<String> = Vec::new();
-    let tenant = match only.is_empty() && whole {
+    let tenant = match read_tenant {
         true => Some(pull_tenant(
             client,
             verb,
@@ -918,6 +967,7 @@ pub fn pull(
             before_discovery: false,
             snippets: with_snippets.then_some(snippets),
             tenant,
+            converted_from: None,
         },
         files,
         ids,
@@ -3067,6 +3117,7 @@ mod tests {
             before_discovery: false,
             snippets: None,
             tenant: None,
+            converted_from: None,
         };
         assert_eq!(
             folders_left_out(&previous, &strings(&["leaf", "new"])),
@@ -4733,6 +4784,7 @@ mod tests {
                     collections: seven.clone(),
                     tenant_level,
                     snippets: None,
+                    tenant_with_folders: false,
                 };
                 let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
                 assert_eq!(pulled.manifest.tenant.is_some(), tenant_level);
@@ -5062,6 +5114,7 @@ mod tests {
             before_discovery: false,
             snippets: None,
             tenant: None,
+            converted_from: None,
         };
         let pick = |names: &[&str]| -> Vec<&'static Collection> {
             client::select_collections(&strings(names)).unwrap()
@@ -5817,6 +5870,7 @@ mod tests {
                 collections: client::select_collections(&strings(&["nat-rules-post"])).unwrap(),
                 tenant_level: false,
                 snippets: None,
+                tenant_with_folders: false,
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let (mut client, t) = client_for(&listing, all);
@@ -5841,6 +5895,7 @@ mod tests {
                 collections: client::select_collections(&strings(&["security-rules"])).unwrap(),
                 tenant_level: false,
                 snippets: None,
+                tenant_with_folders: false,
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let got = pull(&mut client_for(&listing, all).0, "0", &[], &only, EXPORT).unwrap();
@@ -6270,6 +6325,7 @@ mod tests {
                 collections: vec![networks],
                 tenant_level: false,
                 snippets: None,
+                tenant_with_folders: false,
             };
             let got = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
             assert!(t.shaped_requests().is_empty());

@@ -148,6 +148,7 @@ pub fn run_in(
         tenant_level: named.as_deref().is_none_or(client::covers_default),
         collections: to_read,
         snippets,
+        tenant_with_folders: sides.iter().flatten().any(Snapshot::limited_with_tenant),
     };
     for ((slot, client), arg) in sides.iter_mut().zip(clients).zip([a, b]) {
         if let Some((name, (mut client, tsg_id))) = client {
@@ -242,6 +243,15 @@ impl Snapshot {
     /// The folders of a snapshot that does not cover its whole tenant (an
     /// export limited with `--folder`, or one from before folder
     /// discovery), with the name the snapshot is shown by.
+    /// True for a converted snapshot (`converted_from`) that is limited to
+    /// its folders (`filter`) and holds tenant-level files: a tenant side
+    /// compared with it reads the tenant level too. A manifest that has
+    /// `filter` and `tenant` without `converted_from` does not count.
+    pub fn limited_with_tenant(&self) -> bool {
+        let m = &self.manifest;
+        m.converted_from.is_some() && !m.filter.is_empty() && m.tenant.is_some()
+    }
+
     pub fn limited_to(&self) -> Option<(String, Vec<String>)> {
         let m = &self.manifest;
         let folders = if !m.filter.is_empty() {
@@ -914,7 +924,7 @@ pub enum Which {
 }
 
 /// The kind of place config lives in (see `scope.rs`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
     Folder,
     Snippet,
@@ -1022,6 +1032,10 @@ pub enum Why {
     /// the collection exists only in the folders named here, so it is not
     /// carried to another folder.
     FolderRenamed(Which, &'static [&'static str]),
+    /// The side was converted from another source (`convert`) and holds
+    /// only what it converted, so the objects only the other side holds
+    /// here are not compared: how many there are.
+    OnlyInOther(Which, usize),
 }
 
 /// The folders a bound collection exists in, as text for a `?` line.
@@ -1325,12 +1339,71 @@ pub fn compare_scoped(
     if only.is_empty() && whole {
         compare_tenant(a, b, &mut items, &mut warnings)?;
     }
+    let converted = |m: &Manifest| m.converted_from.is_some();
+    match (converted(man_a), converted(man_b)) {
+        (true, false) => items = only_converted(items, Which::A),
+        (false, true) => items = only_converted(items, Which::B),
+        _ => {}
+    }
     Ok(Report {
         a: (a.shown.clone(), man_a.tsg_id.clone()),
         b: (b.shown.clone(), man_b.tsg_id.clone()),
         items,
         warnings,
     })
+}
+
+fn other_side(w: Which) -> Which {
+    match w {
+        Which::A => Which::B,
+        Which::B => Which::A,
+    }
+}
+
+/// The source a converted snapshot comes from, as a `?` line names it.
+fn converted_source() -> &'static str {
+    "a Panorama config"
+}
+
+/// The items of a comparison with a converted snapshot on side `conv`: an
+/// object only the other side holds is no difference of the converted
+/// config, which describes only what it holds. Such objects are counted per
+/// place and become one `?` line each, so `import` never plans their delete.
+fn only_converted(items: Vec<Item>, conv: Which) -> Vec<Item> {
+    let mut kept = Vec::new();
+    let mut dropped: BTreeMap<(Scope, String, &'static str), usize> = BTreeMap::new();
+    for item in items {
+        let place = match (&item, conv) {
+            (Item::Added { place, .. }, Which::A) | (Item::Deleted { place, .. }, Which::B) => {
+                place.clone()
+            }
+            _ => {
+                kept.push(item);
+                continue;
+            }
+        };
+        *dropped
+            .entry((place.scope, place.folder, place.collection))
+            .or_default() += 1;
+    }
+    for ((scope, folder, collection), n) in dropped {
+        let why = Why::OnlyInOther(conv, n);
+        // A converted snapshot holds no snippet data, so only folder and
+        // tenant places come here; any other place still drops its items.
+        kept.push(match scope {
+            Scope::Tenant => Item::TenantNotCompared {
+                api: folder,
+                collection: Some(collection),
+                why,
+            },
+            _ => Item::NotCompared {
+                folder,
+                collection: Some(collection),
+                why,
+            },
+        });
+    }
+    kept
 }
 
 /// Compares the rules of the snippets in scope (see `snippets_in_scope`),
@@ -2037,6 +2110,14 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
             "{} holds it, and this version of scmuggler does not know that API, not compared",
             shown(s)
         ),
+        Why::OnlyInOther(s, n) => format!(
+            "{n} object(s) that {} holds and {} lacks are not compared, because {} was converted \
+             from {} and holds only what it converted",
+            shown(&other_side(*s)),
+            shown(s),
+            shown(s),
+            converted_source()
+        ),
         Why::FolderRenamed(s, bound) => format!(
             "{} holds this folder under another name (--map-folder), and this collection \
              exists only in {}, not compared",
@@ -2740,6 +2821,7 @@ mod tests {
             before_discovery: false,
             snippets: None,
             tenant: None,
+            converted_from: None,
         };
         Snapshot::pulled(
             shown,
@@ -4450,6 +4532,7 @@ mod tests {
                     collections: Vec::new(),
                 }),
                 tenant: None,
+                converted_from: None,
             };
             let mut files: Vec<(String, &'static str, Vec<Value>)> = EXPORT_PATHS
                 .iter()
@@ -4688,6 +4771,7 @@ mod tests {
                 before_discovery: false,
                 snippets: None,
                 tenant: None,
+                converted_from: None,
             };
             Snapshot::pulled(
                 shown,

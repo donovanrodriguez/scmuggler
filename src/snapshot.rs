@@ -210,6 +210,13 @@ impl TenantEntry {
     }
 }
 
+/// The `api` of the `tenant` entry that every converted manifest holds next
+/// to `converted_from`. It is no plain name, so a reader since item 16 that
+/// does not know it refuses the manifest (`check_tenant`), and an older
+/// scmuggler cannot import a converted snapshot without the guards that
+/// `converted_from` turns on. The entry has no collections.
+pub const CONVERTED_MARKER: &str = "Converted_From_Panorama";
+
 /// Keys a snippet marker can carry in a raw listing. `id` and `position`
 /// are stripped before a snapshot is written. `policy_type` was seen on
 /// security rule markers, `snippet_ref` on SD-WAN ones, and `loc` and
@@ -292,6 +299,12 @@ pub struct Manifest {
     /// with `--folder`: such a snapshot holds no tenant-level data, which
     /// says nothing about the tenant.
     pub tenant: Option<Vec<TenantEntry>>,
+    /// Where the snapshot came from when it was not exported from a tenant
+    /// (`panorama` for `convert`). Such a snapshot holds only what it
+    /// converted, so `diff` does not compare what only the other side holds
+    /// and `import` never deletes and never updates a tenant-level object.
+    /// `None` for an export.
+    pub converted_from: Option<String>,
 }
 
 impl Manifest {
@@ -341,7 +354,17 @@ impl Manifest {
                 m.insert("snippet_collections".into(), strings(&snippets.collections));
             }
         }
-        if let Some(tenant) = &self.tenant {
+        let marker = TenantEntry {
+            api: CONVERTED_MARKER.to_string(),
+            collections: Vec::new(),
+            unavailable: Vec::new(),
+        };
+        let tenant: Option<Vec<TenantEntry>> = match (&self.tenant, &self.converted_from) {
+            (Some(t), Some(_)) => Some(t.iter().cloned().chain([marker]).collect()),
+            (None, Some(_)) => Some(vec![marker]),
+            (t, None) => t.clone(),
+        };
+        if let Some(tenant) = &tenant {
             let entries = tenant.iter().map(|t| {
                 let mut e = json::Map::new();
                 e.insert("api".into(), t.api.as_str().into());
@@ -352,6 +375,9 @@ impl Manifest {
                 Value::Object(e)
             });
             m.insert("tenant".into(), Value::Array(entries.collect()));
+        }
+        if let Some(source) = &self.converted_from {
+            m.insert("converted_from".into(), source.as_str().into());
         }
         Value::Object(m)
     }
@@ -368,9 +394,19 @@ impl Manifest {
             .get("folders")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|e| e.as_str().is_some()));
+        let (tenant, marked) = tenant_from(v)?;
         let m = Manifest {
             snippets: snippets_from(v)?,
-            tenant: tenant_from(v)?,
+            tenant,
+            converted_from: match v.get("converted_from") {
+                None => None,
+                Some(source) => Some(
+                    source
+                        .as_str()
+                        .context("\"converted_from\" is not a string")?
+                        .to_string(),
+                ),
+            },
             before_discovery,
             tsg_id: field("tsg_id")?,
             exported_at: field("exported_at")?,
@@ -407,6 +443,19 @@ impl Manifest {
                 }
             },
         };
+        match (m.converted_from.is_some(), marked) {
+            (true, false) => bail!(
+                "the manifest has `converted_from` and lacks the `tenant` entry \
+                 `{CONVERTED_MARKER}` that every converted snapshot holds; convert the config \
+                 again"
+            ),
+            (false, true) => bail!(
+                "the manifest has the `tenant` entry `{CONVERTED_MARKER}` and lacks \
+                 `converted_from`, so it cannot be told whether it is a converted snapshot; \
+                 convert the config again"
+            ),
+            _ => {}
+        }
         check_folders(&m.folders)?;
         check_snippets(&m)?;
         check_tenant(&m)?;
@@ -460,9 +509,12 @@ impl Manifest {
 
 /// Reads `tenant`: a list of mappings with a string `api`, a list of
 /// strings `collections`, and an optional list of strings `unavailable`.
-fn tenant_from(v: &Value) -> Result<Option<Vec<TenantEntry>>> {
+/// The marker entry of a converted snapshot (`CONVERTED_MARKER`) is taken
+/// out and reported as the second value; a list that held only the marker
+/// reads as no `tenant` key.
+fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, bool)> {
     let Some(list) = v.get("tenant") else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let shape = "a mapping with a string \"api\", a list of strings \"collections\", and, when \
                  present, a list of strings \"unavailable\"";
@@ -483,7 +535,21 @@ fn tenant_from(v: &Value) -> Result<Option<Vec<TenantEntry>>> {
         })();
         found.push(entry.with_context(|| format!("tenant[{i}] is not {shape}"))?);
     }
-    Ok(Some(found))
+    let marked = found.iter().filter(|e| e.api == CONVERTED_MARKER).count();
+    if marked > 1 {
+        bail!("the `tenant` entry `{CONVERTED_MARKER}` appears more than once");
+    }
+    if found.iter().any(|e| {
+        e.api == CONVERTED_MARKER && !(e.collections.is_empty() && e.unavailable.is_empty())
+    }) {
+        bail!("the `tenant` entry `{CONVERTED_MARKER}` lists collections, which it never has");
+    }
+    let had = found.len();
+    found.retain(|e| e.api != CONVERTED_MARKER);
+    match (marked == 1, had == 1) {
+        (true, true) => Ok((None, true)),
+        (marked, _) => Ok((Some(found), marked)),
+    }
 }
 
 /// An API's name becomes a directory name under `tenant/`, so it may hold
@@ -2082,6 +2148,7 @@ mod tests {
             before_discovery: false,
             snippets: None,
             tenant: None,
+            converted_from: None,
         };
         write_manifest(&dir, &m).unwrap();
         let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
@@ -2245,6 +2312,7 @@ mod tests {
             before_discovery: false,
             snippets: None,
             tenant: None,
+            converted_from: None,
         };
         let dir = scratch_dir("manifest");
         write_manifest(&dir, &m).unwrap();
@@ -2980,7 +3048,78 @@ mod tests {
             before_discovery: false,
             snippets: None,
             tenant: None,
+            converted_from: None,
         }
+    }
+
+    #[test]
+    fn the_source_of_a_converted_snapshot_round_trips_and_an_export_names_none() {
+        let mut m = manifest_with_folders(&["Shared"]);
+        let text = yaml::emit(&m.to_value());
+        assert!(!text.contains("converted_from"), "{text}");
+        m.converted_from = Some("panorama".into());
+        let text = yaml::emit(&m.to_value());
+        assert!(text.contains("converted_from: panorama\n"), "{text}");
+        let back = Manifest::from_value(&yaml::parse(&text).unwrap()).unwrap();
+        assert_eq!(back, m);
+        let bad = text.replace("converted_from: panorama", "converted_from: []");
+        let e = Manifest::from_value(&yaml::parse(&bad).unwrap()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("\"converted_from\" is not a string"),
+            "{e:#}"
+        );
+    }
+
+    /// A converted manifest carries the marker entry in `tenant`, which a
+    /// reader without the special case refuses (its `api` is not a plain
+    /// name), so an older scmuggler cannot read the snapshot without the
+    /// guard of `converted_from`. Key and marker must come together.
+    #[test]
+    fn a_converted_manifest_holds_a_marker_that_an_older_reader_refuses() {
+        let mut m = manifest_with_folders(&["Shared"]);
+        m.converted_from = Some("panorama".into());
+        m.tenant = Some(vec![TenantEntry {
+            api: "setup".into(),
+            collections: vec!["folders".into()],
+            unavailable: Vec::new(),
+        }]);
+        let text = yaml::emit(&m.to_value());
+        assert!(
+            text.contains(&format!("  - api: {CONVERTED_MARKER}\n")),
+            "{text}"
+        );
+        let back = Manifest::from_value(&yaml::parse(&text).unwrap()).unwrap();
+        assert_eq!(back, m);
+        // What a reader without the special case does with the marker.
+        let mut old = m.clone();
+        old.converted_from = None;
+        old.tenant.as_mut().unwrap().push(TenantEntry {
+            api: CONVERTED_MARKER.into(),
+            collections: Vec::new(),
+            unavailable: Vec::new(),
+        });
+        let e = check_tenant(&old).unwrap_err();
+        assert!(e.to_string().contains("not a plain name"), "{e}");
+        // The key without the marker, and the marker without the key.
+        let no_marker: String = text
+            .lines()
+            .filter(|l| !l.contains(CONVERTED_MARKER))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let no_marker = no_marker.replace("    collections: []\n", "");
+        let e = Manifest::from_value(&yaml::parse(&no_marker).unwrap()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("has `converted_from` and lacks"),
+            "{e:#}"
+        );
+        let no_key = text.replace("converted_from: panorama\n", "");
+        let e = Manifest::from_value(&yaml::parse(&no_key).unwrap()).unwrap_err();
+        assert!(format!("{e:#}").contains("lacks `converted_from`"), "{e:#}");
+        let full = text.replace(
+            &format!("  - api: {CONVERTED_MARKER}\n    collections: []\n"),
+            &format!("  - api: {CONVERTED_MARKER}\n    collections:\n      - x\n"),
+        );
+        assert!(Manifest::from_value(&yaml::parse(&full).unwrap()).is_err());
     }
 
     #[test]

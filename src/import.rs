@@ -693,12 +693,40 @@ fn plan_pass(
     let whole = collections.is_none_or(client::covers_default);
     // The collections of a snippet that are compared and planned.
     let of_snippets: Vec<&'static Collection> = client::snippet_collections(&in_scope);
-    let report = diff::compare_scoped(live, snap, &[], &in_scope, whole)?;
+    let mut report = diff::compare_scoped(live, snap, &[], &in_scope, whole)?;
+    // A converted snapshot only creates: an object the tenant already holds
+    // with other content is not updated, because a whole-object PUT would
+    // drop every field the converted config does not have. It gets one note
+    // at the folder that defines it (a copy a lower folder lists gets none),
+    // and with no update planned, a rule of the tenant is not moved either.
+    let mut left_as_is: Vec<String> = Vec::new();
+    if snap.manifest().converted_from.is_some() {
+        report.items.retain(|item| {
+            let Item::Modified { place, key, .. } = item else {
+                return true;
+            };
+            if place.scope == diff::Scope::Tenant {
+                return true;
+            }
+            let home = key.object.folder == place.folder && key.object.snippet.is_none();
+            if home {
+                left_as_is.push(format!(
+                    "{}/{}/{}: the tenant has this object with other content than {}; an \
+                     import of a converted snapshot only creates, so it is left as it is",
+                    printable(&place.folder),
+                    place.collection,
+                    printable(key.object.name.as_deref().unwrap_or("(no name)")),
+                    snap.shown()
+                ));
+            }
+            false
+        });
+    }
     let shown = |side: &Which| match side {
         Which::A => live.shown(),
         Which::B => snap.shown(),
     };
-    let mut notes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = left_as_is;
     let mut problems: Vec<String> = Vec::new();
     for side in [live, snap] {
         if side
@@ -2181,6 +2209,9 @@ fn plan_pass(
     // is. The markers of the snippets attached to a folder are in it too:
     // they never move, and a rule can be put right below one.
     let mut arranged: BTreeMap<Place, Vec<(ObjectKey, bool)>> = BTreeMap::new();
+    // The places where a converted import leaves rules of the tenant out of
+    // the snapshot's order; they have their own note.
+    let mut held_places: BTreeSet<(String, &'static str)> = BTreeSet::new();
     // The created rules of each place whose rulebase has no move request,
     // in the order their creates are sent.
     let mut appended: BTreeMap<Place, Vec<ObjectKey>> = BTreeMap::new();
@@ -2322,6 +2353,29 @@ fn plan_pass(
                         .map(|(i, _)| i),
                 )
                 .collect();
+            // A converted snapshot describes only what it converted, so an
+            // import of one moves only the rules it creates; a rule the
+            // tenant had before the plan stays where it is.
+            let mut stays = stays;
+            let mut held_in_place = 0;
+            if snap.manifest().converted_from.is_some() {
+                for (i, key) in desired.iter().enumerate() {
+                    let created = planned.get(&(c.name, key.clone())) == Some(&Kind::Create);
+                    if !created && stays.insert(i) {
+                        held_in_place += 1;
+                    }
+                }
+            }
+            if held_in_place > 0 {
+                held_places.insert((container.clone(), c.name));
+                notes.push(format!(
+                    "{shown}/{}: {held_in_place} rule(s) the tenant already has are not in the \
+                     order of {}; an import of a converted snapshot moves only the rules it \
+                     creates, so they stay where they are",
+                    c.name,
+                    snap.shown()
+                ));
+            }
             arranged.insert(
                 place.clone(),
                 desired
@@ -2483,7 +2537,7 @@ fn plan_pass(
             }
             let left = moved.iter().filter(|t| in_snapshot.contains(t));
             let right = wanted.iter().filter(|t| kept.contains(t));
-            if !left.eq(right) {
+            if !left.eq(right) && !held_places.contains(&place) {
                 notes.push(match (c.movable, c.rulebase().is_some()) {
                     (true, _) => format!(
                         "{}/{collection}: the order of the rules differs in a way the planned \
@@ -3001,6 +3055,42 @@ fn plan_tenant_api(
                         Kind::Create => "creates",
                         _ => "changes",
                     }
+                ));
+                continue;
+            }
+            // A converted snapshot defines what it converted, which says
+            // nothing about the rest of a definition the tenant already has
+            // (the labels and snippets of a folder, for example).
+            if change.kind == Kind::Update && snap.manifest().converted_from.is_some() {
+                // A converted folder whose parent is converted too must sit
+                // below that parent, or its objects cannot see what the
+                // folders above it define, and what it names is missing.
+                let parent = |v: Option<&Value>| {
+                    v.and_then(|v| v.get("parent"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                };
+                let (want, have) = (parent(change.wanted), parent(change.current));
+                let converted_parent = want
+                    .as_deref()
+                    .is_some_and(|p| snap.manifest().folder(p).is_some());
+                if c.is_folders && converted_parent && want != have {
+                    problems.push(format!(
+                        "{label}: the tenant has this folder below `{}`, and {} puts it below \
+                         `{}`; its objects could not see the objects of the folders above it, \
+                         so nothing is planned (give the device group another folder with \
+                         --map-device-group, or move the folder in SCM)",
+                        printable(have.as_deref().unwrap_or_default()),
+                        snap.shown(),
+                        printable(want.as_deref().unwrap_or_default())
+                    ));
+                    continue;
+                }
+                notes.push(format!(
+                    "{label}: differs from {}, which was converted from a Panorama config; an \
+                     import of a converted snapshot only creates tenant-level objects, so it is \
+                     left as it is",
+                    snap.shown()
                 ));
                 continue;
             }
@@ -3950,6 +4040,7 @@ pub fn run_for(
         collections: collections_to_read(&snap.collections(), named.as_deref()),
         tenant_level: named.as_deref().is_none_or(client::covers_default),
         snippets: None,
+        tenant_with_folders: snap.limited_with_tenant(),
     };
     let (mut client, tsg_id) = connect(tenant_name)?;
     let wanted = snap
@@ -4080,6 +4171,7 @@ mod tests {
             before_discovery: false,
             snippets: None,
             tenant: None,
+            converted_from: None,
         }
     }
 
