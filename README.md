@@ -44,6 +44,33 @@ also handles the folder tree, the snippet definitions, and the labels (see
 "Folder and snippet definitions"). Devices are not handled. The table says how
 far each command has been tested.
 
+### Coverage
+
+What scmuggler reads and writes, and how far each part was checked against
+a real tenant (one lab tenant). "Spec only" means built from the published
+API specs and tested without a tenant.
+
+| Area | Export and diff | Import | Checked live |
+|---|---|---|---|
+| Folder config of the SCM config API (objects, security profiles, network, identity, device settings, Prisma Access deployment, mobile agent; 157 collections) | Yes | Yes, except nine collections that are never written | Read and write |
+| Rulebases (security, decryption, authentication, application override, QoS, NAT, PBF, DoS protection, SD-WAN, packet broker) | Yes, with order | Yes; moves where the API has a move request | Read and write, except SD-WAN and packet broker rules |
+| Snippets, variables, labels, folder tree | Yes | Yes; folders, snippets, and labels are never deleted | Read and write |
+| AI Security (Prisma AIRS) topics and profiles | Yes | Yes | Read and write |
+| Enterprise DLP | Yes | In part (uploads are never sent) | Read; a data pattern and a peripheral written |
+| Device Security (IoT) | Yes | Yes, except custom attributes | Read; a group and a site written |
+| Log forwarding profiles | Yes | Yes, except profiles that hold a secret | Read only |
+| Posture checks | Yes | Custom checks | Read and write |
+| IAM custom roles | Yes | Create and update, never delete | Read and write |
+| Prisma SD-WAN: 55 tenant-scoped families and the rules of policy sets with their order | Yes | Yes | Read; zones, contexts, labels, policy sets, and rules written |
+| Advanced DNS Security resolver | Yes | Yes | Read only |
+| Compliance frameworks | Yes | Custom frameworks | Read only |
+| Secure Agentless Access, ZTNA Connector, Prisma Access Browser, TLS Protect Cloud, AIRS model security, AIRS red teaming | Yes | In part | No: spec only |
+| Panorama conversion (`convert`) | Converts a Panorama XML to a snapshot | Creates only | Converted and planned; see the table below |
+
+Not covered: devices and config of a single device, device onboarding,
+pushes, IAM service accounts and access policies, and Prisma SD-WAN config
+below a site or a device.
+
 | Command | Tested against a real tenant | Notes |
 |---|---|---|
 | `tenants`, `check`, `probe`, `folders` | Yes, read-only, one lab tenant | |
