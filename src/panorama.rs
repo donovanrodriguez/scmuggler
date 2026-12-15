@@ -2444,6 +2444,22 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
             files.push((dir.clone(), c.name, snapshot::canonicalize(raw, c)));
         }
     }
+    // A collection that an export reads only on request (the application
+    // and threat catalogs, pages of predefined entries per folder) is held
+    // only when the conversion has an object of it: an import reads every
+    // collection the manifest lists for every folder, which took over an
+    // hour for a snapshot that named `applications` and held none (seen
+    // live on 2026-12-15).
+    let held: Vec<&'static Collection> = held
+        .into_iter()
+        .filter(|c| {
+            !client::ON_REQUEST_PATHS.iter().any(|o| o.name == c.name)
+                || files
+                    .iter()
+                    .any(|(_, name, items)| *name == c.name && !items.is_empty())
+        })
+        .collect();
+    files.retain(|(_, name, _)| held.iter().any(|c| c.name == *name));
     note_placement(&containers, &own, opts, &mut report);
     let definitions = folder_definitions(&containers);
     let setup = scope::SETUP
@@ -8333,6 +8349,32 @@ mod tests {
                     (text("name"), text("parent"))
                 })
                 .collect()
+        }
+
+        /// Seen live on 2026-12-15: an import reads every collection the
+        /// manifest lists for every folder, and the application catalog is
+        /// twelve slow pages per folder. A conversion holds an on-request
+        /// collection only when it converted an object of it.
+        #[test]
+        fn a_catalog_collection_is_held_only_when_it_has_an_object() {
+            let on_request = ["applications", "vulnerability-protection-signatures"];
+            let empty = convert(&chain(&["DG-A"]), &options()).unwrap();
+            for name in on_request {
+                assert!(
+                    !empty.manifest.collections.iter().any(|c| c == name),
+                    "{name}"
+                );
+                assert!(empty.files.iter().all(|(_, c, _)| *c != name), "{name}");
+            }
+            assert!(empty.manifest.collections.iter().any(|c| c == "addresses"));
+            // The fixture has a custom application and a custom signature.
+            let full = converted();
+            for name in on_request {
+                assert!(
+                    full.manifest.collections.iter().any(|c| c == name),
+                    "{name}"
+                );
+            }
         }
 
         /// A chain of device groups, each below the one before it.
