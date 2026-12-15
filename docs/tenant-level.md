@@ -158,11 +158,11 @@ tenant.
 | `tenant/agentless-access` | Secure Agentless Access | `application-profiles`, `applications`, `application-groups`, `application-policies` |
 | `tenant/compliance` | compliance frameworks | `definitions` |
 | `tenant/ztna-connector` | ZTNA Connector | `connector-groups`, `connectors`, `applications`, `subnets`, `wildcards` |
-| `tenant/airs-model-security` | AIRS model security | `security-groups`, `supply-chain-security-groups`, `custom-rules` |
-| `tenant/airs-red-teaming` | AIRS red teaming | `adapters`, `targets`, `custom-prompt-sets` |
+| `tenant/airs-model-security` | AIRS model security | `security-groups`, `supply-chain-security-groups` (with their member groups), `custom-rules`, `rule-instances` (the rules of each security group with their state), `custom-rule-assignments` |
+| `tenant/airs-red-teaming` | AIRS red teaming | `adapters` (with script and variables), `targets`, `custom-prompt-sets`, `custom-prompts` |
 | `tenant/browser` | Prisma Access Browser | `user-groups`, `tags`, `applications`, `application-groups`, `device-groups`, `cloud-storage`, `sign-in-policy`, `security-policy`, `access-and-data-policy`, `customization-policy` |
 | `tenant/tls-protect` | TLS Protect Cloud | `tags`, `issuer-policies`, `tag-values`, `issuing-templates`, `request-approval-rules`, `revocation-approval-rules`, `auto-renewal`, `expiration-notifications`, `updates-config` |
-| `tenant/sdwan` | Prisma SD-WAN | 55 tenant-scoped families, among them the policy sets and policy set stacks, prefixes, zones, contexts, IPFIX, DNS service, path groups, WAN networks, VRF contexts, probes, service labels, endpoints, and binding maps, and `sites`; the rules of the network, priority, NAT, security, and performance policy sets (`networkpolicyrules`, `prioritypolicyrules`, `natpolicyrules`, `ngfwsecuritypolicyrules`, `perfmgmtpolicyrules`); and the rule order of the NAT, security, and performance sets (`natpolicyset-order`, `ngfwsecuritypolicyset-order`, `perfmgmtpolicyset-order`) |
+| `tenant/sdwan` | Prisma SD-WAN | 55 tenant-scoped families, among them the policy sets and policy set stacks, prefixes, zones, contexts, IPFIX, DNS service, path groups, WAN networks, VRF contexts, probes, service labels, endpoints, and binding maps, and `sites`; the rules of the network, priority, NAT, security, and performance policy sets (`networkpolicyrules`, `prioritypolicyrules`, `natpolicyrules`, `ngfwsecuritypolicyrules`, `perfmgmtpolicyrules`); and the rule order of the NAT, security, and performance sets (`natpolicyset-order`, `ngfwsecuritypolicyset-order`, `perfmgmtpolicyset-order`). Read and never written: the legacy and event policies (`securitypolicysets`, `securitypolicyrules`, `securitypolicyset-order`, `policysets`, `policyrules`, `eventcorrelationpolicysets`, `eventcorrelationpolicyrules`), `enterpriseprefixset`, `appdefs-custom` (the application definitions a tenant made), and 21 files of config below a site, each named `site-...` (WAN interfaces, LAN networks, DHCP servers, hub and spoke clusters, zones, the prefixes of the five local prefix kinds, prefix filters, multicast, ADEM, device ID, extensions, path prefix distribution, Prisma Access config, and ciphers) |
 
 What differs from the products above:
 
@@ -200,7 +200,8 @@ What differs from the products above:
 - Exported and compared, and never written: resolver CA certificates, custom
   FQDN lists, subnets, and security policy rules; ZTNA connectors, which are
   deployed virtual machines; red teaming targets, which hold credentials,
-  and adapters; browser applications, cloud storage integrations, and the
+  and adapters; AIRS rule instances and custom rule assignments; browser
+  applications, cloud storage integrations, and the
   rules and sections of the four browser policies; the nine TLS Protect Cloud
   collections; and SD-WAN sites. The plan prints a `?` line with the reason.
 - Of TLS Protect Cloud a snapshot holds config without the ids of accounts,
@@ -235,9 +236,12 @@ What differs from the products above:
   one value. An update of an application that a group lists gets a `?` line,
   because the request holds no group list and may take it out of its groups.
 - A browser policy is exported as the ordered list of its rules and sections
-  without the scope and controls of each rule, and a red teaming adapter
-  without its script. Those are only in the answers by id, which scmuggler
-  does not read yet.
+  with the scope and the settings of each rule, which scmuggler reads from
+  the rule's own answer. User groups, device groups, applications, and
+  application groups are names. The people a scope lists are left out, so a
+  rule that names single users shows only its groups. A rule is compared and
+  never written. A supply chain security group has its member groups from
+  the answer by id, and a red teaming adapter its script and variables.
 - Writes to Prisma Access Browser change its draft, and writes to a
   compliance framework land in a revision that is not released. scmuggler
   never publishes or releases. The plan, the question before an apply, and
@@ -285,7 +289,32 @@ What differs from the products above:
   is not written. The plan prints a `?` line for each.
 - The writes of SD-WAN policy rules and of the rule order follow the spec and
   were never sent to a tenant.
-- Of Prisma SD-WAN everything below a site or a device is not read, and
-  neither are custom application definitions as config.
+- The config below an SD-WAN site is read and compared and never written,
+  like the sites themselves: `import` prints a `?` line for a difference.
+  Each object holds the name of its site. What names a device is left out:
+  the elements of a hub cluster, the interfaces of an element in a zone, the
+  static mappings of a DHCP server (they hold MAC addresses), and the
+  free-form settings of an extension, which can hold a key. An export sends
+  21 list requests for every site, so a tenant with many sites takes
+  longer.
+- Nothing below an SD-WAN element (a device) is read, and neither are the
+  elements, the machines, and the element shells. Config of one device does
+  not carry over to another tenant's hardware, and scmuggler puts no serial
+  number or hardware id into a snapshot.
+- No tenant showed an object of the SD-WAN config below a site, of the
+  legacy policies, of the event correlation policy, or of the enterprise
+  prefix set. Their shape is the spec's. When the tenant answers one of them
+  in a way scmuggler cannot read, that file is left out with a warning and
+  the export goes on. A site that answers HTTP 400 or 404 for one kind of
+  config is taken to hold none of it.
+- A custom SD-WAN application definition is one whose `app_type` is
+  `custom`. Its IP and UDP rules are left out, because the spec does not
+  give their shape, so it is compared and never written.
+- AIRS red teaming prompts are written with their prompt set: a prompt is
+  identified by its text, so a changed text is a delete and a create. The
+  value of every adapter variable is replaced by `<secret not exported>`,
+  because only its `type` says whether it is a secret.
+- The FQDNs of a resolver custom FQDN list come from one page of the answer
+  by id. The file holds `total` next to them, so a longer list shows.
 - Not read at all: CIE cloud dynamic user groups (the spec names no server)
   and the multitenant 5G API (the spec does not define its authentication).

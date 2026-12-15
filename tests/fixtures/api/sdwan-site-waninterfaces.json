@@ -1,0 +1,50 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "app_acceleration_enabled": true,
+      "lqm_config": {
+        "use_prisma_access_service_endpoints": true,
+        "use_hub_sites": true,
+        "inter_packet_gap": 1,
+        "statistic": "example-statistic",
+        "hub_site_ids": [
+          "00000000-0000-4000-8000-000000001ccc"
+        ]
+      },
+      "probe_profile_id": "00000000-0000-4000-8000-000000001742",
+      "l3_reachability": {
+        "probe_config_ids": [
+          "00000000-0000-4000-8000-000000001702"
+        ],
+        "use_element_default": true
+      },
+      "bwc_enabled": true,
+      "use_lqm_for_non_hub_paths": true,
+      "lqm_enabled": true,
+      "use_for_application_reachability_probes": true,
+      "use_for_controller_connections": true,
+      "type": "publicwan",
+      "vpnlink_configuration": {
+        "keep_alive_failure_count": 1,
+        "keep_alive_interval": 1
+      },
+      "cost": 1,
+      "label_id": "00000000-0000-4000-8000-000000001783",
+      "bfd_mode": "aggressive",
+      "bw_config_mode": "auto",
+      "link_bw_up": 1,
+      "link_bw_down": 1,
+      "network_id": "00000000-0000-4000-8000-000000001602",
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-site-waninterfaces",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-00000000300b",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

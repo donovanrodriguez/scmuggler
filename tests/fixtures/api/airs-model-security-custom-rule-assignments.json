@@ -1,0 +1,13 @@
+{
+  "security_groups": [
+    {
+      "name": "example-security-group",
+      "rule_state": "ALLOWING",
+      "source_type": "LOCAL",
+      "uuid": "00000000-0000-4000-8000-000000000202"
+    }
+  ],
+  "pagination": {
+    "total_items": 1
+  }
+}

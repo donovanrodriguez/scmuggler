@@ -1,0 +1,30 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "disabled_flag": true,
+      "action": "example-action",
+      "application_ids": [
+        "00000000-0000-4000-8000-000000002002"
+      ],
+      "destination_filter_ids": [
+        "00000000-0000-4000-8000-000000001302"
+      ],
+      "source_filter_ids": [
+        "00000000-0000-4000-8000-000000001302"
+      ],
+      "destination_zone_ids": [
+        "00000000-0000-4000-8000-000000001042"
+      ],
+      "source_zone_ids": [
+        "00000000-0000-4000-8000-000000001042"
+      ],
+      "description": "example-description",
+      "name": "example-securitypolicyrules",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000003002",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

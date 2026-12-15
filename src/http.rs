@@ -341,7 +341,12 @@ pub mod fake {
             !c.detail.is_empty()
                 && path
                     .strip_prefix(api.base_url)
-                    .and_then(|rest| rest.strip_prefix(c.list_path))
+                    .and_then(|rest| {
+                        rest.strip_prefix(match c.detail_path {
+                            "" => c.list_path,
+                            path => path,
+                        })
+                    })
                     .and_then(|rest| rest.strip_prefix('/'))
                     .is_some_and(|id| !id.is_empty() && !id.contains('/'))
         });

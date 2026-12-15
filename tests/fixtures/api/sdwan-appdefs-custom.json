@@ -1,0 +1,95 @@
+{
+  "count": 2,
+  "items": [
+    {
+      "supported_base_software_version": "example-supported-base-software-version",
+      "p_parent_id": "example-p-parent-id",
+      "supported_engines": "ave",
+      "p_sub_category": "photo-video",
+      "p_category": "business-systems",
+      "network_scan_application": true,
+      "app_unreachability_detection": true,
+      "use_parentapp_network_policy": true,
+      "parent_id": "00000000-0000-4000-8000-000000002002",
+      "is_deprecated": true,
+      "description": "example-description",
+      "tags": [
+        "example-tags"
+      ],
+      "system_app_overridden": true,
+      "overrides_allowed": true,
+      "order_number": 1,
+      "aggregate_flows": true,
+      "session_timeout": 1,
+      "category": "anonymity",
+      "app_type": "custom",
+      "transfer_type": "transactional",
+      "tcp_rules": [
+        "example-tcp-rules"
+      ],
+      "domains": [
+        "example-domains"
+      ],
+      "abbreviation": "example-abbreviation",
+      "display_name": "example-appdefs-custom",
+      "conn_idle_timeout": 1,
+      "ingress_traffic_pct": 1,
+      "path_affinity": "none",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000003009",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000,
+      "ip_rules": [
+        {}
+      ],
+      "udp_rules": [
+        {}
+      ]
+    },
+    {
+      "supported_base_software_version": "example-supported-base-software-version",
+      "p_parent_id": "example-p-parent-id",
+      "supported_engines": "ave",
+      "p_sub_category": "photo-video",
+      "p_category": "business-systems",
+      "network_scan_application": true,
+      "app_unreachability_detection": true,
+      "use_parentapp_network_policy": true,
+      "parent_id": "00000000-0000-4000-8000-000000002002",
+      "is_deprecated": true,
+      "description": "example-description",
+      "tags": [
+        "example-tags"
+      ],
+      "system_app_overridden": true,
+      "overrides_allowed": true,
+      "order_number": 1,
+      "aggregate_flows": true,
+      "session_timeout": 1,
+      "category": "anonymity",
+      "app_type": "system",
+      "transfer_type": "transactional",
+      "tcp_rules": [
+        "example-tcp-rules"
+      ],
+      "domains": [
+        "example-domains"
+      ],
+      "abbreviation": "example-abbreviation",
+      "display_name": "example-system-app",
+      "conn_idle_timeout": 1,
+      "ingress_traffic_pct": 1,
+      "path_affinity": "none",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-00000000300a",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000,
+      "ip_rules": [
+        {}
+      ],
+      "udp_rules": [
+        {}
+      ]
+    }
+  ]
+}

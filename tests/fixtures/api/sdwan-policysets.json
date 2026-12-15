@@ -1,0 +1,41 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "name": "example-policysets",
+      "description": "example-description",
+      "business_priority_names": [
+        {
+          "priority_name": "example-priority-name",
+          "priority_number": 1
+        }
+      ],
+      "bandwidth_allocation_schemes": [
+        {
+          "business_priorities": [
+            {
+              "bandwidth_split_per_type": {
+                "bulk": 1,
+                "transactional": 1,
+                "rt_video": 1,
+                "rt_audio": 1
+              },
+              "bandwidth_allocation": 1,
+              "priority_num": 1
+            }
+          ],
+          "bandwidth_range": {
+            "high": 1,
+            "low": 1
+          }
+        }
+      ],
+      "default_policy": true,
+      "policy_stance": "conservative",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000003004",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

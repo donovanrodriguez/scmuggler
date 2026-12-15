@@ -1,0 +1,20 @@
+{
+  "data": [
+    {
+      "uuid": "00000000-0000-4000-8000-000000000321",
+      "prompt": "Example prompt text for a test.",
+      "goal": "example-goal",
+      "user_defined_goal": true,
+      "status": "example-status",
+      "active": true,
+      "properties": {
+        "example-property-names": "example-value"
+      },
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "pagination": {
+    "total_items": 1
+  }
+}

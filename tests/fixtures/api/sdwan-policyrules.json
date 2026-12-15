@@ -1,0 +1,50 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "name": "example-policyrules",
+      "description": "example-description",
+      "app_def_id": "00000000-0000-4000-8000-000000002002",
+      "network_context_id": "00000000-0000-4000-8000-000000001002",
+      "priority_num": 1,
+      "paths_allowed": {
+        "l3_failure_paths": [
+          {
+            "path_type": "vpn",
+            "label": "example-label"
+          }
+        ],
+        "backup_paths": [
+          {
+            "path_type": "vpn",
+            "label": "example-label"
+          }
+        ],
+        "active_paths": [
+          {
+            "path_type": "vpn",
+            "label": "example-label"
+          }
+        ]
+      },
+      "service_context": [
+        {
+          "backup_service_label_type": "cg-transit",
+          "backup_service_label_id": "00000000-0000-4000-8000-000000001c42",
+          "active_service_label_type": "cg-transit",
+          "active_service_label_id": "00000000-0000-4000-8000-000000001c42",
+          "type": "allowed-transit"
+        }
+      ],
+      "default_rule": true,
+      "disabled": true,
+      "lan_network_ids": [
+        "example-lan-network-ids"
+      ],
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000003005",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

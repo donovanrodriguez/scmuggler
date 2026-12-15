@@ -1001,6 +1001,14 @@ fn is_soft(e: &ClientError) -> bool {
 
 /// The warning for a collection of an unseen API that is left out.
 fn unusable(api: &scope::TenantApi, c: &scope::TenantCollection, why: &str) -> String {
+    if !api.unseen {
+        return format!(
+            "warning: tenant {}/{} is left out of this snapshot: {why}. No tenant was seen to \
+             answer this collection of the {} API, which is built from the spec alone, so \
+             this may be an answer scmuggler does not know",
+            api.name, c.name, api.title
+        );
+    }
     format!(
         "warning: tenant {}/{} is left out of this snapshot: {why}. No tenant was seen to \
          answer the {} API, so this may be an answer scmuggler does not know, a product the \
@@ -1226,9 +1234,9 @@ fn pull_tenant(
                         // A listing of an API no tenant was seen to answer
                         // that scmuggler cannot read is left out, like one
                         // the API did not give.
-                        Err(msg) if api.unseen && !held() => {
+                        Err(msg) if (api.unseen || c.unseen) && !held() => {
                             eprintln!("not usable");
-                            absent = at == 0;
+                            absent = api.unseen && at == 0;
                             warn(warnings, unusable(api, c, &msg));
                             entry.unavailable.push(c.name.to_string());
                             continue;
@@ -1292,9 +1300,9 @@ fn pull_tenant(
                 // listing, or a status after the first page, is no reason to
                 // fail an export of everything else. A transport error, a
                 // 401, and a 429 still are.
-                Err(e) if api.unseen && is_soft(&e) && !held() => {
+                Err(e) if (api.unseen || c.unseen) && is_soft(&e) && !held() => {
                     eprintln!("not usable");
-                    absent = at == 0;
+                    absent = api.unseen && at == 0;
                     warn(warnings, unusable(api, c, &e.to_string()));
                     entry.unavailable.push(c.name.to_string());
                 }
@@ -7386,8 +7394,13 @@ mod tests {
             for gone in ["fields_affected", "recommendation", "impact", "created_at"] {
                 assert!(!text.contains(gone), "{gone}: {text}");
             }
-            let read_by_id: Vec<String> =
-                t.detail_requests().iter().map(|r| r.url.clone()).collect();
+            // Other products read details as well; this is about the checks.
+            let read_by_id: Vec<String> = t
+                .detail_requests()
+                .iter()
+                .map(|r| r.url.clone())
+                .filter(|url| url.contains("/posture/"))
+                .collect();
             assert_eq!(
                 read_by_id,
                 ["https://api.strata.paloaltonetworks.com/posture/checks/v1/all-checks/c-1"],
@@ -7426,7 +7439,7 @@ mod tests {
         use super::*;
         use crate::scope::{fixtures, ITEM_27, TENANT_APIS};
 
-        fn tenant(region: Option<&str>) -> (ScmClient, FakeTransport) {
+        pub(super) fn tenant(region: Option<&str>) -> (ScmClient, FakeTransport) {
             let t = FakeTransport::default();
             t.respond(200, &token_body("tok-1", 900));
             t.respond(200, &folder_listing(&[("Shared", "")]));
@@ -8278,6 +8291,423 @@ mod tests {
 
     /// Item 28: the rules of the Prisma SD-WAN policy sets, which are
     /// listed once per set.
+    /// The rest of item 28: answers by id, and the read-only collections
+    /// below a parent.
+    mod item_28_rest {
+        use super::item_27::tenant;
+        use super::*;
+        use crate::scope::{fixtures, TENANT_APIS};
+
+        fn read(path: &Path) -> String {
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+
+        const RULE_SCOPE: &str = r#""scope": {
+            "users": {"isAny": false,
+                "users": [{"id": "00000000-0000-4000-8000-0000000004f1", "name": "Example Person",
+                    "email": "person@example.com"}],
+                "userGroups": [{"id": "00000000-0000-4000-8000-000000000401",
+                    "name": "example-local-group"}]},
+            "deviceGroups": {"isAny": false, "deviceGroups": [
+                {"id": "00000000-0000-4000-8000-00000000040c", "name": "example-device-group"}]},
+            "publicIps": {"isAny": true, "publicIps": []},
+            "privateIps": {"isAny": false, "privateIps": ["10.0.0.0/8"]},
+            "locations": {"isAny": false, "locations": ["DE"]}}"#;
+
+        /// The answer by id of a rule of one of the browser's policies.
+        fn rule_by_id(more: &str) -> String {
+            format!(
+                r#"{{"id": "00000000-0000-4000-8000-000000000411", "name": "listed-name-wins",
+                "priority": 1, "mode": "active", {RULE_SCOPE}, {more},
+                "metadata": {{"createdBy": "person@example.com",
+                    "lastUpdatedBy": "person@example.com"}}}}"#
+            )
+        }
+
+        /// The answers by id of every collection that takes details, in
+        /// pull order.
+        fn queue_details(t: &FakeTransport) {
+            t.respond_detail(
+                "adns",
+                200,
+                r#"{"item": {"id": "00000000-0000-4000-8000-000000000005",
+                    "name": "example-fqdns", "total_fqdns": 2, "created_at": "2026-01-01T00:00:00Z",
+                    "fqdns": {"data": ["a.example.com", "b.example.com"], "limit": 100,
+                        "offset": 0, "total": 2}}}"#,
+            );
+            t.respond_detail(
+                "airs-model-security",
+                200,
+                r#"{"uuid": "00000000-0000-4000-8000-000000000205", "name": "other",
+                    "state": "ACTIVE", "version": 7, "tsg_id": "0000000000",
+                    "model_security_groups": [{"artifact_sg_uuid":
+                        "00000000-0000-4000-8000-000000000202", "artifact_type": "MODEL",
+                        "enabled_rule_count": 3, "source_type": "LOCAL", "state": "ACTIVE",
+                        "version": 4}],
+                    "skill_security_groups": []}"#,
+            );
+            t.respond_detail(
+                "airs-red-teaming",
+                200,
+                r#"{"uuid": "00000000-0000-4000-8000-000000000301", "name": "example-adapter",
+                    "description": "example-description", "script_b64": "ZXhhbXBsZQ==",
+                    "network_broker_channel_uuid": "00000000-0000-4000-8000-000000000303",
+                    "tsg_id": "0000000000", "status": "DRAFT", "target_count": 1,
+                    "created_by_user_id": "00000000-0000-4000-8000-000000000302",
+                    "variables": [
+                        {"key": "API_BASE", "value": "https://api.example.com", "type": "VAR",
+                         "is_redacted": false},
+                        {"key": "API_KEY", "value": "example-secret-value", "type": "SECRET",
+                         "is_redacted": false}]}"#,
+            );
+            let sign_in = rule_by_id(r#""action": "prompt""#);
+            let security = rule_by_id(
+                r#""controls": {"cast": {"action": "block"},
+                    "allowedOrBlockedExtensions": {"mode": "allow",
+                        "extensions": [{"id": "example-extension-id"}]},
+                    "authenticationFactor": {"method": "identityProvider", "identityProvider":
+                        {"profileSource": "scm", "authProfileId": "example-auth-profile"}}}"#,
+            );
+            let access = rule_by_id(
+                r#""access": {"action": "allow"}, "authenticationState": "any",
+                "applications": {
+                    "saas": {"accessMode": "specific", "specific": {"applicationIds": [
+                        {"id": "00000000-0000-4000-8000-000000000404", "name":
+                         "example-custom-app", "appType": "custom"}], "urls": []}},
+                    "applicationGroups": {"accessMode": "specific", "specific":
+                        {"applicationGroupIds": [{"id": "00000000-0000-4000-8000-00000000040a",
+                         "name": "example-browser-app-group"}]}},
+                    "tenantConditions": {"aws": {"accountIds": ["123456789012"]}}},
+                "controlSet": {"id": "00000000-0000-4000-8000-0000000004c1", "name": "Default"},
+                "dlp": {"profile": {"id": "00000000-0000-4000-8000-0000000004d1",
+                    "name": "example-dlp-profile"}, "detectionConfidence": "high"},
+                "dataControls": {"screenshot": {"action": "block"}},
+                "loginControls": {"formLogin": {"action": "allow"}},
+                "tracking": {"logLevel": "basic"}"#,
+            );
+            let customization = rule_by_id(
+                r#""controls": {"companyLogo": {"companyLogoId": "example-logo-asset"}}"#,
+            );
+            // Each policy fixture lists two rules and a section.
+            for body in [sign_in, security, access, customization] {
+                t.respond_detail("browser", 200, &body)
+                    .respond_detail("browser", 200, "{}");
+            }
+        }
+
+        /// The objects whose listing is a summary are read by id, and a
+        /// snapshot holds what that answer adds: without ids, people, and
+        /// secrets.
+        #[test]
+        fn what_a_listing_leaves_out_comes_from_the_answer_by_id() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            queue_details(&t);
+            let out = scratch("item28-details");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let file = |path: &str| read(&out.join(path));
+
+            // Only a rule of a browser policy is read by id, below `rules`.
+            let asked: Vec<String> = t
+                .detail_requests()
+                .iter()
+                .map(|r| r.url.replace("https://api.sase.paloaltonetworks.com", ""))
+                .filter(|url| url.starts_with("/seb-api/"))
+                .collect();
+            assert_eq!(
+                asked,
+                [
+                    "/seb-api/v1/policy/sign-in/rules/00000000-0000-4000-8000-000000000411",
+                    "/seb-api/v1/policy/sign-in/rules/00000000-0000-4000-8000-000000000413",
+                    "/seb-api/v1/policy/security/rules/00000000-0000-4000-8000-000000000415",
+                    "/seb-api/v1/policy/security/rules/00000000-0000-4000-8000-000000000417",
+                    "/seb-api/v1/policy/access-and-data/rules/00000000-0000-4000-8000-000000000419",
+                    "/seb-api/v1/policy/access-and-data/rules/00000000-0000-4000-8000-00000000041b",
+                    "/seb-api/v1/policy/customization/rules/00000000-0000-4000-8000-00000000041d",
+                    "/seb-api/v1/policy/customization/rules/00000000-0000-4000-8000-00000000041f",
+                ]
+            );
+
+            assert_eq!(
+                file("tenant/adns/custom-fqdns.yaml"),
+                "- description: example-description\n  fqdns:\n    data:\n      - \
+                 a.example.com\n      - b.example.com\n    total: 2\n  name: example-fqdns\n"
+            );
+            let groups = file("tenant/airs-model-security/supply-chain-security-groups.yaml");
+            assert!(
+                groups.contains(
+                    "  model_security_groups:\n    - artifact_sg_uuid: example-security-group\n      \
+                     artifact_type: MODEL\n      source_type: LOCAL\n  name: \
+                     example-supply-chain-group\n  skill_security_groups: []\n"
+                ),
+                "{groups}"
+            );
+            assert_eq!(
+                file("tenant/airs-red-teaming/adapters.yaml"),
+                "- description: example-description\n  name: example-adapter\n  script_b64: \
+                 ZXhhbXBsZQ==\n  variables:\n    - key: API_BASE\n      type: VAR\n      value: \
+                 <secret not exported>\n    - key: API_KEY\n      type: SECRET\n      value: \
+                 <secret not exported>\n"
+            );
+
+            let sign_in = file("tenant/browser/sign-in-policy.yaml");
+            assert!(
+                sign_in.contains(
+                    "- action: prompt\n  description: example-description\n  evaluationOrder: \
+                     1\n  isBaseline: false\n  mode: active\n  name: example-sign-in-rule\n  \
+                     position: 1\n  scope:\n    deviceGroups:\n      deviceGroups:\n        - \
+                     name: example-device-group\n      isAny: false\n    locations:\n      \
+                     isAny: false\n      locations:\n        - DE\n    privateIps:\n      \
+                     isAny: false\n      privateIps:\n        - 10.0.0.0/8\n    publicIps:\n      \
+                     isAny: true\n      publicIps: []\n    users:\n      isAny: false\n      \
+                     userGroups:\n        - name: example-local-group\n  type: Rule\n"
+                ),
+                "{sign_in}"
+            );
+            let access = file("tenant/browser/access-and-data-policy.yaml");
+            for part in [
+                "- access:\n    action: allow\n",
+                "      specific:\n        applicationGroupIds:\n          - name: \
+                 example-browser-app-group\n",
+                "        applicationIds:\n          - appType: custom\n            name: \
+                 example-custom-app\n",
+                "        accountIds:\n          - \"123456789012\"\n",
+                "  controlSet:\n    name: Default\n",
+                "  dlp:\n    detectionConfidence: high\n    profile:\n      name: \
+                 example-dlp-profile\n",
+            ] {
+                assert!(access.contains(part), "missing {part:?} in\n{access}");
+            }
+            let security = file("tenant/browser/security-policy.yaml");
+            assert!(
+                security.contains("authProfileId: example-auth-profile\n")
+                    && security.contains("        - id: example-extension-id\n"),
+                "{security}"
+            );
+            let customization = file("tenant/browser/customization-policy.yaml");
+            assert!(customization.contains("companyLogoId: example-logo-asset\n"));
+            // No person, no listed id, no secret, and nothing of the
+            // answer's own metadata reaches any of these files.
+            for text in [&sign_in, &security, &access, &customization, &groups] {
+                for gone in [
+                    "person@example.com",
+                    "Example Person",
+                    "00000000-0000-4000-8000-",
+                    "listed-name-wins",
+                    "metadata",
+                    "priority",
+                    "enabled_rule_count",
+                    "example-secret-value",
+                ] {
+                    assert!(!text.contains(gone), "{gone} in\n{text}");
+                }
+            }
+            // A rule with ids of things no listing holds is marked.
+            let policy = scope::api("browser")
+                .and_then(|a| a.collection("security-policy"))
+                .unwrap();
+            let rules =
+                snapshot::read_collection(&out.join("tenant/browser"), "security-policy").unwrap();
+            assert!(rules.iter().any(|rule| policy.holds_ids(rule)));
+        }
+
+        /// A custom application definition is the one the spec's create
+        /// request can make (`app_type: custom`); the rest of the catalog
+        /// stays a lookup. Its IP and UDP rules have no shape in the spec
+        /// and are left out.
+        #[test]
+        fn only_custom_application_definitions_are_config() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            let out = scratch("item28-appdefs");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let text = read(&out.join("tenant/sdwan/appdefs-custom.yaml"));
+            assert!(text.starts_with("- abbreviation: "), "{text}");
+            assert!(
+                text.contains("  display_name: example-appdefs-custom\n"),
+                "{text}"
+            );
+            assert!(text.contains("  parent_id: example-appdefs\n"), "{text}");
+            assert_eq!(text.matches("display_name:").count(), 1, "{text}");
+            for gone in ["example-system-app", "ip_rules", "udp_rules", "00000000-"] {
+                assert!(!text.contains(gone), "{gone} in\n{text}");
+            }
+            assert!(!out.join("tenant/sdwan/appdefs.yaml").exists());
+        }
+
+        /// What is below a site: a file for each family, each object with
+        /// the name of its site, no device, and no hardware address.
+        #[test]
+        fn the_config_below_a_site_is_exported_without_devices() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            let out = scratch("item28-sites");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let below: Vec<&str> = crate::sdwan::SDWAN
+                .collections
+                .iter()
+                .filter(|c| c.within.is_some_and(|w| w.parent == "sites"))
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(below.len(), 21);
+            for name in &below {
+                let text = read(&out.join(format!("tenant/sdwan/{name}.yaml")));
+                assert!(text.contains("site: example-sites\n"), "{name}: {text}");
+                for gone in [
+                    "00000000-0000-4000-8000-",
+                    "elements",
+                    "element_id",
+                    "element_interfaces",
+                    "static_mappings",
+                    "mac",
+                    "client_duid",
+                    "source_interface",
+                    "service_link_ids",
+                    "entity_id",
+                    "conf:",
+                    "example-secret-value",
+                    "wn_path",
+                    "  site_id:",
+                ] {
+                    assert!(!text.contains(gone), "{name}: {gone} in\n{text}");
+                }
+            }
+            let asked: Vec<String> = t
+                .api_requests("sdwan")
+                .iter()
+                .map(|r| r.url.replace("https://api.sase.paloaltonetworks.com", ""))
+                .filter(|url| url.contains("/sites/"))
+                .collect();
+            assert_eq!(asked.len(), 21, "{asked:?}");
+            assert!(
+                asked.iter().all(|url| !url.contains("element")),
+                "{asked:?}"
+            );
+            let site = "/sites/00000000-0000-4000-8000-";
+            assert!(asked.iter().all(|url| url.contains(site)), "{asked:?}");
+            assert_eq!(
+                asked[0].split('/').next_back(),
+                Some("waninterfaces"),
+                "{asked:?}"
+            );
+        }
+
+        /// A queue for the SD-WAN listings in which `below_site` answers
+        /// for one family below a site, once per site, and everything else
+        /// is empty. Two sites are listed.
+        fn queue_sdwan(t: &FakeTransport, family: &str, below_site: &[(u16, &str)]) {
+            let empty = r#"{"count": 0, "items": []}"#;
+            let sites = json!({"count": 2, "items": [
+                {"id": "00000000-0000-4000-8000-00000000a001", "name": "a-site", "_etag": 1},
+                {"id": "00000000-0000-4000-8000-00000000a002", "name": "b-site", "_etag": 1},
+            ]})
+            .to_string();
+            for c in crate::sdwan::SDWAN.collections {
+                match (c.name, c.within.map(|w| w.parent)) {
+                    ("sites", _) => t.respond_api("sdwan", 200, &sites),
+                    (name, Some("sites")) if name == family => {
+                        for (status, body) in below_site {
+                            t.respond_api("sdwan", *status, body);
+                        }
+                        t
+                    }
+                    (_, Some("sites")) => t
+                        .respond_api("sdwan", 200, empty)
+                        .respond_api("sdwan", 200, empty),
+                    (_, Some(_)) => t,
+                    (_, None) if c.paging == Some(scope::Paging::Object) => {
+                        t.respond_api("sdwan", 200, "{}")
+                    }
+                    (_, None) => t.respond_api("sdwan", 200, empty),
+                };
+            }
+        }
+
+        fn sdwan_only(t: &FakeTransport) {
+            for api in &TENANT_APIS[2..] {
+                if api.name != "sdwan" {
+                    t.respond_api(api.name, 404, "not found");
+                }
+            }
+        }
+
+        const HUB: &str = r#"{"count": 1, "items": [{"id": "00000000-0000-4000-8000-00000000b001",
+            "name": "hub-a", "_etag": 1, "peer_sites": []}]}"#;
+
+        /// No tenant showed the config below a site. A site that does not
+        /// serve a family (HTTP 400 or 404) is taken to hold none of it,
+        /// and the other sites are still read.
+        #[test]
+        fn a_site_that_does_not_serve_a_family_holds_none_of_it() {
+            let (mut client, t) = tenant(None);
+            sdwan_only(&t);
+            queue_sdwan(
+                &t,
+                "site-hubclusters",
+                &[(200, HUB), (404, "no such thing")],
+            );
+            let out = scratch("item28-site-404");
+            export(&mut client, "0", &out, &[]).unwrap();
+            assert_eq!(
+                read(&out.join("tenant/sdwan/site-hubclusters.yaml")),
+                "- name: hub-a\n  peer_sites: []\n  site: a-site\n"
+            );
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            let entry = manifest.tenant_entry("sdwan").unwrap();
+            assert!(entry.unavailable.is_empty(), "{:?}", entry.unavailable);
+        }
+
+        /// When no site serves the family, or the answer is no listing,
+        /// the family is left out with a warning and the export goes on.
+        #[test]
+        fn a_family_below_a_site_that_cannot_be_read_is_left_out_with_a_warning() {
+            for (answers, why) in [
+                (
+                    vec![(404, "no such thing"), (400, "no such thing")],
+                    "HTTP 404",
+                ),
+                (
+                    vec![(200, r#"{"unexpected": true}"#)],
+                    "tenant sdwan/site-hubclusters",
+                ),
+                (vec![(500, "broken")], "HTTP 500"),
+            ] {
+                let (mut client, t) = tenant(None);
+                sdwan_only(&t);
+                queue_sdwan(&t, "site-hubclusters", &answers);
+                let pulled = pull(
+                    &mut client,
+                    "0",
+                    &[],
+                    &DEFAULT,
+                    Purpose::Export { previous: None },
+                )
+                .unwrap();
+                let entry = pulled.manifest.tenant_entry("sdwan").unwrap();
+                assert_eq!(entry.unavailable, ["site-hubclusters"], "{why}");
+                let held = |name: &str| {
+                    let mut files = pulled.files.iter();
+                    files.any(|(dir, c, _)| dir == "tenant/sdwan" && *c == name)
+                };
+                assert!(
+                    !held("site-hubclusters") && held("site-spokeclusters"),
+                    "{why}"
+                );
+                let warnings = &pulled.tenant_warnings;
+                assert!(
+                    warnings.iter().any(|w| w.contains(why)),
+                    "{why}: {warnings:?}"
+                );
+            }
+            // A lost connection and a rate limit still fail the export.
+            let (mut client, t) = tenant(None);
+            sdwan_only(&t);
+            queue_sdwan(&t, "site-hubclusters", &[(429, "slow down")]);
+            let out = scratch("item28-site-429");
+            assert!(export(&mut client, "0", &out, &[]).is_err());
+        }
+    }
+
     mod item_28 {
         use super::*;
 

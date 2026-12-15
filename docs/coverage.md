@@ -32,6 +32,7 @@ API specs and tested without a tenant.
 | Posture checks | Yes | Custom checks | Read and write |
 | IAM custom roles | Yes | Create and update, never delete | Read and write |
 | Prisma SD-WAN: 55 tenant-scoped families and the rules of policy sets with their order | Yes | Yes | Read; zones, contexts, labels, policy sets, and rules written |
+| Prisma SD-WAN: config below a site (21 kinds), legacy and event policies, the enterprise prefix set, custom application definitions | Yes | No | No: spec only; the legacy policy listings answered empty or HTTP 404 |
 | Advanced DNS Security resolver | Yes | Yes | Read; an EDL, two domains, a profile, and a connection source written |
 | Compliance frameworks | Yes | Custom frameworks | Read; a custom framework created, updated, and deleted |
 | ZTNA Connector, Prisma Access Browser, TLS Protect Cloud, AIRS model security, AIRS red teaming | Yes | In part | No: spec only (the first three were also checked against the vendor's guides) |
@@ -39,8 +40,9 @@ API specs and tested without a tenant.
 | Panorama conversion (`convert`) | Converts a Panorama XML to a snapshot | Creates only | Two Panorama configs converted and applied in full to test folders, then removed; see the table under [Commands](#commands) |
 
 Not covered: devices and config of a single device, device onboarding,
-pushes, IAM service accounts and access policies, and Prisma SD-WAN config
-below a site or a device.
+pushes, IAM service accounts and access policies, Prisma SD-WAN config
+below a device (an element), and the SP interconnect API of the multitenant
+portal.
 
 ## Commands
 

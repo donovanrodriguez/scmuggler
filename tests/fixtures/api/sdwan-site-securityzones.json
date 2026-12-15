@@ -1,0 +1,26 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "networks": [
+        {
+          "network_type": "wan_network",
+          "network_id": "example-network-id"
+        }
+      ],
+      "zone_id": "00000000-0000-4000-8000-000000001042",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000003010",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000,
+      "element_interfaces": [
+        {
+          "interfaces": [
+            "example-interfaces"
+          ],
+          "element_id": "example-element-id"
+        }
+      ]
+    }
+  ]
+}

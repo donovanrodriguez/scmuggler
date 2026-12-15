@@ -1,0 +1,23 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "name": "example-eventcorrelationpolicysets",
+      "description": "example-description",
+      "tags": [
+        "example-tags"
+      ],
+      "active_policyset": true,
+      "severity_priority_mapping": [
+        {
+          "priority": "p1",
+          "severity": "major"
+        }
+      ],
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000003006",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

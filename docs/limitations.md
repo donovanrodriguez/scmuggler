@@ -47,6 +47,18 @@ mislead.
   never writes a browser application group that holds only catalog
   applications, also one you made; and TLS Protect Cloud is export and diff
   only, without approvers, conditions, recipients, and every other id.
+- Of Prisma SD-WAN, the config below a site, the legacy and event policies,
+  the enterprise prefix set, and custom application definitions are read and
+  compared and never written, and their shape was never seen on a tenant.
+  Nothing of a single device (an element) is read. An export asks 21 kinds
+  of config for every site, one request each.
+- A browser policy rule is read with its scope and settings and is never
+  written; the single users of a scope are left out. A browser makes one
+  more request for every rule of its four policies, and the browser's rate
+  limit of 600 requests a minute is not waited out.
+- A red teaming prompt is identified by its text, so two prompts with the
+  same text in one prompt set make that file unreadable, and it is left out
+  with a warning.
 - A Cloud NGFW managed by Strata Cloud Manager is covered through the same
   API as an NGFW folder and was never run against a tenant. Its API spec has
   66 of the 157 collections; a folder that holds a Cloud NGFW may refuse the

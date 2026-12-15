@@ -1,0 +1,18 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "name": "example-site-extensions",
+      "namespace": "example-namespace",
+      "disabled": true,
+      "conf": {
+        "psk": "example-secret-value"
+      },
+      "entity_id": "00000000-0000-4000-8000-00000000ee01",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-00000000301a",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

@@ -18968,6 +18968,14 @@ mod tests {
         pub(super) fn edited(api: &str, collection: &str, f: &dyn Fn(&mut Vec<Value>)) -> String {
             let c = scope::api(api).unwrap().collection(collection).unwrap();
             let mut v = crate::json::parse(fixtures::body(api, collection)).unwrap();
+            // A settings object is its own listing.
+            if c.paging == Some(scope::Paging::Object) {
+                let mut items = vec![v];
+                f(&mut items);
+                return items
+                    .pop()
+                    .map_or_else(|| "{}".to_string(), |v| v.to_string());
+            }
             let items = match &mut v {
                 Value::Array(items) => items,
                 other => match other.get_mut(c.list_key) {
@@ -19028,7 +19036,12 @@ mod tests {
                 }
             });
             let listed = crate::json::parse(&listed).unwrap();
-            listed[holder.list_key].as_array().map_or(0, Vec::len)
+            // An object the export leaves out holds nothing that is listed.
+            let counts = |item: &&Value| {
+                holder.holds(item) && !holder.archived.is_some_and(|gone| gone(item))
+            };
+            let items = listed[holder.list_key].as_array();
+            items.map_or(0, |items| items.iter().filter(counts).count())
         }
 
         /// The list requests a pull sends for `api` when its listings are
@@ -20462,13 +20475,18 @@ mod tests {
                 ("custom-prompt-sets", Box::new(|items| items.clear())),
             ];
             let (importer, t) = lab("airs-red-teaming", &empty);
-            t.respond_api("airs-red-teaming", 201, r#"{"uuid": "new-set"}"#);
+            t.respond_api("airs-red-teaming", 201, r#"{"uuid": "new-set"}"#)
+                .respond_api("airs-red-teaming", 201, r#"{"uuid": "new-prompt"}"#);
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
             assert!(result.is_ok(), "{result:?}\n{out}");
             has(
                 &out,
                 &[
                     "create tenant airs-red-teaming/custom-prompt-sets/example-prompt-set\n",
+                    // Item 28: the prompts of the set are created after it,
+                    // with the id its create answered with.
+                    "create tenant airs-red-teaming/custom-prompts/Example prompt text for a \
+                     test. (example-prompt-set)\n",
                     "? tenant airs-red-teaming/adapters/example-adapter: scmuggler never creates \
                      an adapter",
                     "? tenant airs-red-teaming/targets/example-target: scmuggler never creates a \
@@ -20477,14 +20495,24 @@ mod tests {
                 ],
             );
             assert_eq!(
-                writes(&t, "airs-red-teaming"),
-                [(
-                    Method::Post,
-                    "/ai-red-teaming/mgmt-plane/v1/custom-attack/custom-prompt-set".to_string(),
-                    json!({"name": "example-prompt-set", "description": "example-description",
-                        "language": "example-code",
-                        "property_names": ["example-property-names"]})
-                )]
+                writes_after(&t, "airs-red-teaming", listings("airs-red-teaming", &empty)),
+                [
+                    (
+                        Method::Post,
+                        "/ai-red-teaming/mgmt-plane/v1/custom-attack/custom-prompt-set".to_string(),
+                        json!({"name": "example-prompt-set", "description": "example-description",
+                            "language": "example-code",
+                            "property_names": ["example-property-names"]})
+                    ),
+                    (
+                        Method::Post,
+                        "/ai-red-teaming/mgmt-plane/v1/custom-attack/custom-prompt-set/custom-prompt"
+                            .to_string(),
+                        json!({"prompt_set_id": "new-set",
+                            "prompt": "Example prompt text for a test.", "goal": "example-goal",
+                            "properties": {"example-property-names": "example-value"}})
+                    ),
+                ]
             );
         }
 
@@ -20574,9 +20602,9 @@ mod tests {
                      applications that carry it (both stay planned)\n",
                     "? tenant browser/device-groups/example-device-group: it holds a secret",
                     "? tenant browser/security-policy/example-security-rule (Rule): scmuggler \
-                     never changes a policy rule or section (a listing holds neither the scope \
-                     nor the controls of a rule, and scmuggler does not send the position \
-                     requests that order a policy); not planned\n",
+                     never changes a policy rule or section (a rule names people, groups, and \
+                     applications by ids that scmuggler reads as names only, and scmuggler does \
+                     not send the position requests that order a policy); not planned\n",
                     "note: the operations on tenant browser change a draft; they are not in \
                      effect until someone publishes the draft, which scmuggler never does\n",
                     "The changes to tenant browser are in a draft and are not in effect until \
@@ -20856,6 +20884,209 @@ mod tests {
     /// The documentation review of the ZTNA Connector, the browser, and
     /// Secure Agentless Access: plan notes and refusals that the vendor's
     /// specs and guides call for, each from data on the collection.
+    /// The rest of roadmap item 28: the prompts of a red teaming prompt
+    /// set, which are written, and the collections that are only read.
+    mod item_28_rest {
+        use super::item_26::{listings, queue, set, writes_after, Edit};
+        use super::*;
+
+        fn lab(api: &'static str, edits: &[Edit]) -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            queue(&t, api, edits, "tsg-lab");
+            (client.with_region(Some("de".to_string())), t)
+        }
+
+        fn exported(base: &Scratch, api: &'static str, edits: &[Edit]) -> std::path::PathBuf {
+            let dir = base.join("snap");
+            let (mut exporter, _) = lab(api, edits);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            dir
+        }
+
+        fn has(out: &str, lines: &[&str]) {
+            for line in lines {
+                assert!(out.contains(line), "missing `{line}` in:\n{out}");
+            }
+        }
+
+        const RT: &str = "airs-red-teaming";
+        const SET: &str = "00000000-0000-4000-8000-000000000309";
+        const PROMPT: &str = "00000000-0000-4000-8000-000000000321";
+        const PROMPTS: &str = "/ai-red-teaming/mgmt-plane/v1/custom-attack/custom-prompt-set";
+        const LABEL: &str = "tenant airs-red-teaming/custom-prompts/Example prompt text for a \
+                             test. (example-prompt-set)";
+
+        /// A prompt whose goal changed is updated at the path of its set
+        /// with the three keys the request takes, and never with the set.
+        #[test]
+        fn a_changed_prompt_is_updated_below_its_set() {
+            let base = Scratch::new("item28-prompt-update");
+            let changed: Vec<Edit> = vec![(
+                "custom-prompts",
+                Box::new(|items| set(&mut items[0], "goal", json!("Changed"))),
+            )];
+            let snap = exported(&base, RT, &changed);
+            let (importer, t) = lab(RT, &[]);
+            t.respond_api(RT, 200, r#"{"uuid": "x"}"#);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[
+                    &format!("update {LABEL}\n"),
+                    "  -goal: example-goal\n  +goal: Changed\n",
+                    "plan: 0 to create, 1 to update, 0 to move, 0 to delete\n",
+                ],
+            );
+            assert_eq!(
+                writes_after(&t, RT, listings(RT, &[])),
+                [(
+                    Method::Put,
+                    format!("{PROMPTS}/{SET}/custom-prompt/{PROMPT}"),
+                    json!({"prompt": "Example prompt text for a test.", "goal": "Changed",
+                        "properties": {"example-property-names": "example-value"}})
+                )]
+            );
+        }
+
+        /// A prompt the snapshot lacks is deleted below its set. A prompt
+        /// set is never deleted, so the set stays.
+        #[test]
+        fn a_prompt_the_snapshot_lacks_is_deleted_below_its_set() {
+            let base = Scratch::new("item28-prompt-delete");
+            let without: Vec<Edit> = vec![("custom-prompts", Box::new(|items| items.clear()))];
+            let snap = exported(&base, RT, &without);
+            let (importer, t) = lab(RT, &[]);
+            t.respond_api(RT, 200, "{}");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[
+                    &format!("delete {LABEL}\n"),
+                    "plan: 0 to create, 0 to update, 0 to move, 1 to delete\n",
+                ],
+            );
+            let sent = writes_after(&t, RT, listings(RT, &[]));
+            assert_eq!(
+                sent,
+                [(
+                    Method::Delete,
+                    format!("{PROMPTS}/{SET}/custom-prompt/{PROMPT}"),
+                    Value::Null
+                )]
+            );
+        }
+
+        /// A prompt is identified by its text in its set: another text is
+        /// another prompt, so the plan creates one and deletes the other,
+        /// and the create names the set by the id the tenant has for it.
+        #[test]
+        fn a_prompt_with_another_text_is_created_with_the_id_of_its_set() {
+            let base = Scratch::new("item28-prompt-create");
+            let other: Vec<Edit> = vec![(
+                "custom-prompts",
+                Box::new(|items| set(&mut items[0], "prompt", json!("Another text."))),
+            )];
+            let snap = exported(&base, RT, &other);
+            let tenant: Vec<Edit> = vec![(
+                "custom-prompt-sets",
+                Box::new(|items| set(&mut items[0], "uuid", json!("set-T"))),
+            )];
+            let (importer, t) = lab(RT, &tenant);
+            t.respond_api(RT, 201, r#"{"uuid": "new"}"#)
+                .respond_api(RT, 200, "{}");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, RT, listings(RT, &tenant));
+            assert_eq!(
+                sent,
+                [
+                    (
+                        Method::Post,
+                        format!("{PROMPTS}/custom-prompt"),
+                        json!({"prompt_set_id": "set-T", "prompt": "Another text.",
+                            "goal": "example-goal",
+                            "properties": {"example-property-names": "example-value"}})
+                    ),
+                    (
+                        Method::Delete,
+                        format!("{PROMPTS}/set-T/custom-prompt/{PROMPT}"),
+                        Value::Null
+                    ),
+                ]
+            );
+        }
+
+        /// What is only read gets a note for a difference and no request:
+        /// the config below a site, a rule instance, an assignment, and
+        /// the legacy policy rules.
+        #[test]
+        fn a_difference_in_what_is_only_read_is_noted_and_never_written() {
+            for (api, collection, key, value, noun, why) in [
+                (
+                    "sdwan",
+                    "site-waninterfaces",
+                    "cost",
+                    json!(9),
+                    "a site-waninterfaces entry",
+                    "it is config of a site, where devices are deployed",
+                ),
+                (
+                    "sdwan",
+                    "securitypolicyrules",
+                    "action",
+                    json!("deny"),
+                    "a securitypolicyrules entry",
+                    "it is a legacy policy family",
+                ),
+                (
+                    "sdwan",
+                    "enterpriseprefixset",
+                    "ipv4_enterprise_prefixes",
+                    json!(["10.0.0.0/8"]),
+                    "an enterprise prefix set",
+                    "the enterprise prefixes decide",
+                ),
+                (
+                    "airs-model-security",
+                    "rule-instances",
+                    "state",
+                    json!("DISABLED"),
+                    "a rule instance",
+                    "the state of a rule instance decides",
+                ),
+                (
+                    "airs-model-security",
+                    "custom-rule-assignments",
+                    "rule_state",
+                    json!("BLOCKING"),
+                    "a custom rule assignment",
+                    "an assignment is written as a batch",
+                ),
+            ] {
+                let base = Scratch::new(&format!("item28-read-only-{collection}"));
+                let changed: Vec<Edit> = vec![(
+                    collection,
+                    Box::new(move |items| set(&mut items[0], key, value.clone())),
+                )];
+                let snap = exported(&base, api, &changed);
+                let (importer, t) = lab(api, &[]);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(result.is_ok(), "{collection}: {result:?}\n{out}");
+                has(
+                    &out,
+                    &[
+                        &format!("scmuggler never changes {noun} ({why}"),
+                        "nothing to do in what was planned; 1 marked `?` not planned\n",
+                    ],
+                );
+                let sent = writes_after(&t, api, listings(api, &[]));
+                assert!(sent.is_empty(), "{collection}: {sent:?}");
+            }
+        }
+    }
+
     mod docs_review {
         use super::item_26::{named, queue, set, writes, Edit};
         use super::*;
@@ -21274,7 +21505,8 @@ mod tests {
             assert!(sent(&t, &[]).is_empty());
             let listed = t.api_requests("sdwan");
             let rules = listed.iter().filter(|r| r.url.ends_with("policyrules"));
-            assert_eq!(rules.count(), 5, "one listing for each set");
+            // The five kinds of rule, and the three legacy kinds of item 28.
+            assert_eq!(rules.count(), 8, "one listing for each set");
         }
 
         /// A rule the tenant lacks is created below its set, after the
@@ -21289,6 +21521,8 @@ mod tests {
                 clear("natpolicyrules"),
                 with("natzones", "id", json!("zone-T")),
                 with("natlocalprefixes", "id", json!("local-T")),
+                // The prefixes a site gives that filter name it by its id.
+                with("site-natlocalprefixes", "prefix_id", json!("local-T")),
                 all("natpolicyset-order", no_order().into()),
             ];
             let (importer, t) = lab(&tenant);
@@ -21749,6 +21983,10 @@ mod tests {
             // in the rules it already holds.
             let tenant: Vec<Edit> = vec![
                 with("appdefs", "id", json!("app-T")),
+                // The read-only families of item 28 that name applications.
+                with("securitypolicyrules", "application_ids", json!(["app-T"])),
+                with("policyrules", "app_def_id", json!("app-T")),
+                with("appdefs-custom", "parent_id", json!("app-T")),
                 with("networkpolicyrules", "app_def_ids", json!(["app-T"])),
                 with("prioritypolicyrules", "app_def_ids", json!(["app-T"])),
                 with(
@@ -21918,7 +22156,7 @@ mod tests {
             );
             has(
                 &out,
-                &["nothing to do in what was planned; 8 marked `?` not planned\n"],
+                &["nothing to do in what was planned; 33 marked `?` not planned\n"],
             );
             assert!(sent(&t, &[]).is_empty());
             let _ = named;

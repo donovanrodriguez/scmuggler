@@ -1,0 +1,19 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "spoke_site_ids": [
+        "00000000-0000-4000-8000-000000001ccc"
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-site-prefixdistributionspokelists",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-00000000301d",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

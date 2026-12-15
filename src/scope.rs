@@ -470,6 +470,24 @@ pub struct TenantCollection {
     /// path to the listed key and the name the request has for it. The
     /// snapshot holds the listed name.
     pub send_as: &'static [(&'static str, &'static str)],
+    /// True for a collection that no tenant was seen to answer although its
+    /// API was (the config below a Prisma SD-WAN site, built from the
+    /// spec). A listing of it that fails for a reason other than the
+    /// connection, the token, or the rate limit, or that scmuggler cannot
+    /// read, is left out of the snapshot with a warning and does not fail
+    /// the export of everything else, as for an API with `unseen`.
+    pub unseen: bool,
+    /// The path the answer by id is read from for `detail` (`GET
+    /// <detail_path>/<id>`), when it is not the list path (a rule of a
+    /// browser policy is listed with the policy and read below `rules`).
+    pub detail_path: &'static str,
+    /// When set, only an item whose key holds this value is read by id (a
+    /// browser policy lists rules and sections, and only a rule has an
+    /// answer with a scope).
+    pub detail_when: Option<(&'static str, &'static str)>,
+    /// The key the answer by id holds the object under (`item` for the
+    /// resolver).
+    pub detail_under: Option<&'static str>,
     /// An update of an object that an object of another collection lists
     /// gets a note (see `Membership`).
     pub membership: Option<Membership>,
@@ -711,6 +729,10 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     member_lock: None,
     keep_by: None,
     send_as: &[],
+    unseen: false,
+    detail_path: "",
+    detail_when: None,
+    detail_under: None,
     membership: None,
 };
 
@@ -1817,8 +1839,14 @@ pub static ADNS: TenantApi = TenantApi {
         TenantCollection {
             name: "custom-fqdns",
             list_path: "/adns-resolver/v1/custom-fqdns",
-            strip: &["id"],
-            keep: Some(&["name", "description"]),
+            // The answer by id holds the FQDNs as a page (`{data, limit,
+            // offset, total}`) under `item`. The total stays next to the
+            // FQDNs, so a list longer than the one page that is read
+            // shows as such.
+            strip: &["id", "fqdns.limit", "fqdns.offset"],
+            keep: Some(&["name", "description", "fqdns"]),
+            detail: &["fqdns"],
+            detail_under: Some("item"),
             reason: "a custom FQDN list is created and replaced by uploading its FQDN file \
                      (multipart/form-data), which scmuggler does not send",
             noun: "custom FQDN list",
@@ -2466,9 +2494,41 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
             list_path: AIMS_SUPPLY_CHAIN,
             list_key: "supply_chain_security_groups",
             id_key: "uuid",
-            strip: &["uuid", "tsg_id", "version", "created_at", "updated_at"],
+            // The member groups are only in the answer by id. Their rule
+            // count, state, and version change on their own.
+            strip: &[
+                "uuid",
+                "tsg_id",
+                "version",
+                "created_at",
+                "updated_at",
+                "model_security_groups.enabled_rule_count",
+                "model_security_groups.state",
+                "model_security_groups.version",
+                "skill_security_groups.enabled_rule_count",
+                "skill_security_groups.state",
+                "skill_security_groups.version",
+            ],
             archived: Some(is_tombstone),
-            keep: Some(&["name", "description"]),
+            keep: Some(&[
+                "name",
+                "description",
+                "model_security_groups",
+                "skill_security_groups",
+            ]),
+            detail: &["model_security_groups", "skill_security_groups"],
+            refs: &[
+                IdRef::id(
+                    "model_security_groups",
+                    "artifact_sg_uuid",
+                    "security-groups",
+                ),
+                IdRef::id(
+                    "skill_security_groups",
+                    "artifact_sg_uuid",
+                    "security-groups",
+                ),
+            ],
             sends: Some(&["name", "description"]),
             create_path: AIMS_SUPPLY_CHAIN,
             update_path: AIMS_SUPPLY_CHAIN,
@@ -2501,10 +2561,68 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
             noun: "custom rule",
             ..UNDER_DATA
         },
+        // The rules of a security group, each with its state and field
+        // values. A rule instance names a predefined rule or a custom rule,
+        // and a snapshot holds the name of either; the instance is told
+        // apart by its group and those two names.
+        TenantCollection {
+            name: "rule-instances",
+            list_path: "/aims/mgmt/v1/security-groups/{parent}/rule-instances",
+            list_key: "rule_instances",
+            name_key: "security_group",
+            id_key: "uuid",
+            key_also: &["rule", "custom_rule"],
+            keep: Some(&[
+                "security_group",
+                "rule",
+                "custom_rule",
+                "state",
+                "field_values",
+            ]),
+            flatten: &[("rule", "name"), ("custom_rule", "name")],
+            within: Some(Within {
+                parent: "security-groups",
+                key: "security_group",
+            }),
+            names: &[("security_group", "security-groups")],
+            reason: "the state of a rule instance decides what a scan blocks, and no tenant \
+                     answered this API",
+            noun: "rule instance",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        // The security groups a custom rule is assigned to, with the state
+        // the rule has in each.
+        TenantCollection {
+            name: "custom-rule-assignments",
+            list_path: "/aims/mgmt/v1/custom-rules/{parent}/security-groups",
+            list_key: "security_groups",
+            id_key: "uuid",
+            key_also: &["custom_rule"],
+            keep: Some(&["custom_rule", "name", "rule_state", "source_type"]),
+            within: Some(Within {
+                parent: "custom-rules",
+                key: "custom_rule",
+            }),
+            names: &[("custom_rule", "custom-rules"), ("name", "security-groups")],
+            reason: "an assignment is written as a batch that names each group by its id, \
+                     which scmuggler does not send",
+            noun: "custom rule assignment",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
     ],
 };
 
 const REDTEAM_SETS: &str = "/ai-red-teaming/mgmt-plane/v1/custom-attack/custom-prompt-set";
+const REDTEAM_PROMPTS_LISTED: &str =
+    "/ai-red-teaming/mgmt-plane/v1/custom-attack/custom-prompt-set/{parent}/list-custom-prompts";
+const REDTEAM_PROMPTS: &str =
+    "/ai-red-teaming/mgmt-plane/v1/custom-attack/custom-prompt-set/{parent}/custom-prompt";
 
 /// AIRS red teaming management (`prisma-airs-redteam/management/
 /// mp-openapi.yaml`). The lab tenant answered HTTP 403. A target holds
@@ -2530,10 +2648,16 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             name: "adapters",
             list_path: "/ai-red-teaming/mgmt-plane/v1/adapters",
             id_key: "uuid",
-            strip: &["uuid", "created_at", "updated_at"],
-            keep: Some(&["name"]),
-            reason: "a listing holds only the name of an adapter, and a write needs its \
-                     script, a test prompt, and the values of its secret variables",
+            strip: &["uuid", "created_at", "updated_at", "variables.is_redacted"],
+            // The script and the variables are in the answer by id. A
+            // variable is plain or a secret (`type`), and the value of
+            // every variable is hidden, because nothing but that type says
+            // which one holds a credential.
+            keep: Some(&["name", "description", "script_b64", "variables"]),
+            detail: &["description", "script_b64", "variables"],
+            secrets: &["variables.value"],
+            reason: "a write of an adapter needs a test prompt and the values of its \
+                     variables, which a snapshot hides",
             noun: "adapter",
             creates: false,
             changes: false,
@@ -2584,6 +2708,33 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             noun: "custom prompt set",
             ..UNDER_DATA
         },
+        // The prompts of a custom prompt set. A prompt has no name: its
+        // text identifies it in its set. A create names the set by its id
+        // in the body (`prompt_set_id`), which is the key a snapshot holds
+        // the set's name under; an update and a delete go to a path below
+        // the set.
+        TenantCollection {
+            name: "custom-prompts",
+            list_path: REDTEAM_PROMPTS_LISTED,
+            name_key: "prompt",
+            id_key: "uuid",
+            key_also: &["prompt_set_id"],
+            keep: Some(&["prompt_set_id", "prompt", "goal", "properties"]),
+            sends: Some(&["prompt_set_id", "prompt", "goal", "properties"]),
+            update_sends: Some(&["prompt", "goal", "properties"]),
+            refs: &[IdRef::id("", "prompt_set_id", "custom-prompt-sets")],
+            within: Some(Within {
+                parent: "custom-prompt-sets",
+                key: "prompt_set_id",
+            }),
+            names: &[("prompt_set_id", "custom-prompt-sets")],
+            create_path:
+                "/ai-red-teaming/mgmt-plane/v1/custom-attack/custom-prompt-set/custom-prompt",
+            update_path: REDTEAM_PROMPTS,
+            delete_path: REDTEAM_PROMPTS,
+            noun: "custom prompt",
+            ..UNDER_DATA
+        },
     ],
 };
 
@@ -2592,12 +2743,64 @@ const BROWSER_TAGS: &str = "/seb-api/v1/applications/tags";
 const BROWSER_APP_GROUPS: &str = "/seb-api/v1/application-groups";
 const BROWSER_DEVICE_GROUPS: &str = "/seb-api/v1/device-groups";
 
+/// The keys every browser policy keeps of a listed rule or section.
+macro_rules! browser_policy_keys {
+    ($($more:literal),*) => {
+        &[
+            "name",
+            "type",
+            "section",
+            "description",
+            "mode",
+            "position",
+            "evaluationOrder",
+            "isBaseline",
+            "scope",
+            $($more),*
+        ]
+    };
+}
+
 /// One of the four policies of the browser: the ordered list of its rules
-/// and sections as the listing gives them. The scope and the controls of a
-/// rule are only in the answer by id, which scmuggler does not read.
+/// and sections as the listing gives them, and for each rule the scope and
+/// the settings its answer by id holds (`detail`, set per policy). A scope
+/// names people, user groups, and device groups, and the settings name
+/// applications, application groups, and profiles, each as `{id, name}`:
+/// the people go, and of every other one the name stays. A bare id of an
+/// object no listing holds (an uploaded image, a DLP profile) is under
+/// `id_keys`.
 const BROWSER_POLICY: TenantCollection = TenantCollection {
     key_also: &["type"],
-    strip: &["id", "section.id"],
+    strip: &[
+        "id",
+        "section.id",
+        "scope.users.users",
+        "scope.users.userGroups.id",
+        "scope.deviceGroups.deviceGroups.id",
+        "applications.saas.specific.applicationIds.id",
+        "applications.private.specific.applicationIds.id",
+        "applications.nonWeb.specific.applicationIds.id",
+        "applications.localDesktop.specific.applicationIds.id",
+        "applications.applicationGroups.specific.applicationGroupIds.id",
+        "controlSet.id",
+        "dataControls.dlpProfile.id",
+        "dlp.profile.id",
+    ],
+    id_keys: &[
+        "authProfileId",
+        "dlpProfileId",
+        "scanConfigurationId",
+        "allowedApplicationIds",
+        "backgroundImageId",
+        "browserIconId",
+        "companyLogoId",
+        "contentId",
+        "idpAppsProviderId",
+        "shortcutIconId",
+        "pacFileId",
+        "webAppIconId",
+    ],
+    detail_when: Some(("type", "Rule")),
     locked: &[Lock::Flag("isBaseline")],
     keep: Some(&[
         "name",
@@ -2609,8 +2812,9 @@ const BROWSER_POLICY: TenantCollection = TenantCollection {
         "evaluationOrder",
         "isBaseline",
     ]),
-    reason: "a listing holds neither the scope nor the controls of a rule, and scmuggler \
-             does not send the position requests that order a policy",
+    reason: "a rule names people, groups, and applications by ids that scmuggler reads as \
+             names only, and scmuggler does not send the position requests that order a \
+             policy",
     noun: "policy rule or section",
     creates: false,
     changes: false,
@@ -2804,21 +3008,52 @@ pub static BROWSER: TenantApi = TenantApi {
         TenantCollection {
             name: "sign-in-policy",
             list_path: "/seb-api/v1/policy/sign-in",
+            keep: Some(browser_policy_keys!("action")),
+            detail: &["scope", "action"],
+            detail_path: "/seb-api/v1/policy/sign-in/rules",
             ..BROWSER_POLICY
         },
         TenantCollection {
             name: "security-policy",
             list_path: "/seb-api/v1/policy/security",
+            keep: Some(browser_policy_keys!("controls")),
+            detail: &["scope", "controls"],
+            detail_path: "/seb-api/v1/policy/security/rules",
             ..BROWSER_POLICY
         },
         TenantCollection {
             name: "access-and-data-policy",
             list_path: "/seb-api/v1/policy/access-and-data",
+            keep: Some(browser_policy_keys!(
+                "access",
+                "applications",
+                "authenticationState",
+                "controlSet",
+                "dataControls",
+                "dlp",
+                "loginControls",
+                "tracking"
+            )),
+            detail: &[
+                "scope",
+                "access",
+                "applications",
+                "authenticationState",
+                "controlSet",
+                "dataControls",
+                "dlp",
+                "loginControls",
+                "tracking",
+            ],
+            detail_path: "/seb-api/v1/policy/access-and-data/rules",
             ..BROWSER_POLICY
         },
         TenantCollection {
             name: "customization-policy",
             list_path: "/seb-api/v1/policy/customization",
+            keep: Some(browser_policy_keys!("controls")),
+            detail: &["scope", "controls"],
+            detail_path: "/seb-api/v1/policy/customization/rules",
             ..BROWSER_POLICY
         },
     ],
@@ -4694,7 +4929,20 @@ mod tests {
     fn no_secret_of_any_secret_bearing_tenant_collection_reaches_the_snapshot() {
         let mut checked = Vec::new();
         for a in TENANT_APIS {
-            for c in a.collections.iter().filter(|c| !c.secrets.is_empty()) {
+            // A secret that only the answer by id holds is no part of a
+            // listing fixture; `a_detail_secret_is_hidden` covers those.
+            let in_detail = |c: &&TenantCollection| {
+                let top = |path: &&str| path.split('.').next().unwrap_or_default().to_string();
+                !c.secrets.is_empty()
+                    && c.secrets
+                        .iter()
+                        .all(|s| c.detail.contains(&top(s).as_str()))
+            };
+            for c in a
+                .collections
+                .iter()
+                .filter(|c| !c.secrets.is_empty() && !in_detail(c))
+            {
                 let mut items = raw(a.name, c.name);
                 c.localize(&mut items, &|_, _| None).unwrap();
                 assert!(
@@ -5458,9 +5706,18 @@ mod tests {
                         true
                     ),
                     ("airs-model-security", "custom-rules", true, true, false),
+                    ("airs-model-security", "rule-instances", false, false, false),
+                    (
+                        "airs-model-security",
+                        "custom-rule-assignments",
+                        false,
+                        false,
+                        false
+                    ),
                     ("airs-red-teaming", "adapters", false, false, false),
                     ("airs-red-teaming", "targets", false, false, false),
                     ("airs-red-teaming", "custom-prompt-sets", true, true, false),
+                    ("airs-red-teaming", "custom-prompts", true, true, true),
                     ("browser", "user-groups", true, false, false),
                     ("browser", "tags", true, false, true),
                     ("browser", "applications", false, false, false),
@@ -5562,6 +5819,78 @@ mod tests {
                     ("sdwan", "natpolicyset-order", false, true, false),
                     ("sdwan", "ngfwsecuritypolicyset-order", false, true, false),
                     ("sdwan", "perfmgmtpolicyset-order", false, true, false),
+                    ("sdwan", "securitypolicysets", false, false, false),
+                    ("sdwan", "securitypolicyrules", false, false, false),
+                    ("sdwan", "securitypolicyset-order", false, false, false),
+                    ("sdwan", "policysets", false, false, false),
+                    ("sdwan", "policyrules", false, false, false),
+                    ("sdwan", "eventcorrelationpolicysets", false, false, false),
+                    ("sdwan", "eventcorrelationpolicyrules", false, false, false),
+                    ("sdwan", "enterpriseprefixset", false, false, false),
+                    ("sdwan", "appdefs-custom", false, false, false),
+                    ("sdwan", "site-waninterfaces", false, false, false),
+                    ("sdwan", "site-lannetworks", false, false, false),
+                    ("sdwan", "site-dhcpservers", false, false, false),
+                    ("sdwan", "site-hubclusters", false, false, false),
+                    ("sdwan", "site-spokeclusters", false, false, false),
+                    ("sdwan", "site-securityzones", false, false, false),
+                    ("sdwan", "site-natlocalprefixes", false, false, false),
+                    (
+                        "sdwan",
+                        "site-networkpolicylocalprefixes",
+                        false,
+                        false,
+                        false
+                    ),
+                    (
+                        "sdwan",
+                        "site-prioritypolicylocalprefixes",
+                        false,
+                        false,
+                        false
+                    ),
+                    (
+                        "sdwan",
+                        "site-ngfwsecuritypolicylocalprefixes",
+                        false,
+                        false,
+                        false
+                    ),
+                    ("sdwan", "site-ipfixlocalprefixes", false, false, false),
+                    ("sdwan", "site-prefixfilters", false, false, false),
+                    (
+                        "sdwan",
+                        "site-multicastsourcesiteconfigs",
+                        false,
+                        false,
+                        false
+                    ),
+                    ("sdwan", "site-demsiteconfigs", false, false, false),
+                    ("sdwan", "site-deviceidconfigs", false, false, false),
+                    ("sdwan", "site-extensions", false, false, false),
+                    (
+                        "sdwan",
+                        "site-pathprefixdistributionfilters",
+                        false,
+                        false,
+                        false
+                    ),
+                    (
+                        "sdwan",
+                        "site-pathprefixdistributionfilterassociation",
+                        false,
+                        false,
+                        false
+                    ),
+                    (
+                        "sdwan",
+                        "site-prefixdistributionspokelists",
+                        false,
+                        false,
+                        false
+                    ),
+                    ("sdwan", "site-prismaaccess-configs", false, false, false),
+                    ("sdwan", "site-ciphers", false, false, false),
                 ]
             );
             for a in &TENANT_APIS[ITEM_27..] {
@@ -6165,7 +6494,7 @@ mod tests {
         /// copied from the code and not checked against the spec again.
         #[test]
         fn review_the_sdwan_table_states_version_lock_secrets_and_ids_of_each_family() {
-            let expected: [(&str, &str, &str, &str, usize, usize, usize); 64] = [
+            let expected: [(&str, &str, &str, &str, usize, usize, usize); 94] = [
                 ("networkcontexts", "v2.0", "networkcontexts", "", 0, 0, 0),
                 ("securityzones", "v2.2", "securityzones", "", 0, 0, 0),
                 (
@@ -6573,6 +6902,272 @@ mod tests {
                     0,
                     0,
                     1,
+                ),
+                // Item 28: the legacy and event policy families, the
+                // enterprise prefixes, the custom application definitions,
+                // and the config below a site. All are read and never
+                // written.
+                (
+                    "securitypolicysets",
+                    "v2.0",
+                    "securitypolicysets",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "securitypolicyrules",
+                    "v2.0",
+                    "securitypolicysets/{parent}/securitypolicyrules",
+                    "",
+                    0,
+                    0,
+                    5,
+                ),
+                (
+                    "securitypolicyset-order",
+                    "v2.0",
+                    "securitypolicysets",
+                    "",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "policysets",
+                    "v3.0",
+                    "policysets",
+                    "default_policy",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "policyrules",
+                    "v3.1",
+                    "policysets/{parent}/policyrules",
+                    "default_rule",
+                    0,
+                    1,
+                    4,
+                ),
+                (
+                    "eventcorrelationpolicysets",
+                    "v2.0",
+                    "eventcorrelationpolicysets",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "eventcorrelationpolicyrules",
+                    "v2.1",
+                    "eventcorrelationpolicysets/{parent}/eventcorrelationpolicyrules",
+                    "",
+                    0,
+                    1,
+                    0,
+                ),
+                (
+                    "enterpriseprefixset",
+                    "v2.1",
+                    "enterpriseprefixset",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                ("appdefs-custom", "v2.6", "appdefs", "", 0, 1, 1),
+                (
+                    "site-waninterfaces",
+                    "v2.10",
+                    "sites/{parent}/waninterfaces",
+                    "",
+                    0,
+                    0,
+                    5,
+                ),
+                (
+                    "site-lannetworks",
+                    "v3.3",
+                    "sites/{parent}/lannetworks",
+                    "",
+                    0,
+                    0,
+                    2,
+                ),
+                (
+                    "site-dhcpservers",
+                    "v2.3",
+                    "sites/{parent}/dhcpservers",
+                    "",
+                    0,
+                    0,
+                    2,
+                ),
+                (
+                    "site-hubclusters",
+                    "v4.0",
+                    "sites/{parent}/hubclusters",
+                    "",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "site-spokeclusters",
+                    "v2.0",
+                    "sites/{parent}/spokeclusters",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "site-securityzones",
+                    "v2.1",
+                    "sites/{parent}/sitesecurityzones",
+                    "",
+                    0,
+                    1,
+                    1,
+                ),
+                (
+                    "site-natlocalprefixes",
+                    "v2.0",
+                    "sites/{parent}/natlocalprefixes",
+                    "",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "site-networkpolicylocalprefixes",
+                    "v2.1",
+                    "sites/{parent}/networkpolicylocalprefixes",
+                    "",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "site-prioritypolicylocalprefixes",
+                    "v2.1",
+                    "sites/{parent}/prioritypolicylocalprefixes",
+                    "",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "site-ngfwsecuritypolicylocalprefixes",
+                    "v2.1",
+                    "sites/{parent}/ngfwsecuritypolicylocalprefixes",
+                    "",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "site-ipfixlocalprefixes",
+                    "v2.0",
+                    "sites/{parent}/ipfixlocalprefixes",
+                    "",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "site-prefixfilters",
+                    "v2.0",
+                    "sites/{parent}/prefixfilters",
+                    "",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "site-multicastsourcesiteconfigs",
+                    "v2.0",
+                    "sites/{parent}/multicastsourcesiteconfigs",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "site-demsiteconfigs",
+                    "v2.0",
+                    "sites/{parent}/demsiteconfigs",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "site-deviceidconfigs",
+                    "v2.1",
+                    "sites/{parent}/deviceidconfigs",
+                    "",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "site-extensions",
+                    "v2.0",
+                    "sites/{parent}/extensions",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "site-pathprefixdistributionfilters",
+                    "v2.0",
+                    "sites/{parent}/pathprefixdistributionfilters",
+                    "",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "site-pathprefixdistributionfilterassociation",
+                    "v2.0",
+                    "sites/{parent}/pathprefixdistributionfilterassociation",
+                    "",
+                    0,
+                    0,
+                    2,
+                ),
+                (
+                    "site-prefixdistributionspokelists",
+                    "v2.0",
+                    "sites/{parent}/prefixdistributionspokelists",
+                    "",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "site-prismaaccess-configs",
+                    "v2.0",
+                    "sites/{parent}/prismaaccess_configs",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "site-ciphers",
+                    "v2.1",
+                    "sites/{parent}/siteciphers",
+                    "",
+                    0,
+                    0,
+                    0,
                 ),
             ];
             let families = crate::sdwan::SDWAN.collections;
@@ -7021,6 +7616,7 @@ mod tests {
         #[test]
         fn a_collection_below_a_parent_declares_its_parent_in_every_place() {
             let mut found = Vec::new();
+            let mut read_only = Vec::new();
             for api in TENANT_APIS {
                 for (at, c) in api.collections.iter().enumerate() {
                     let Some(within) = c.within else {
@@ -7029,7 +7625,11 @@ mod tests {
                         }
                         continue;
                     };
-                    found.push((c.name, within.parent));
+                    let written = c.creates || c.changes || c.deletes;
+                    match written {
+                        true => found.push((c.name, within.parent)),
+                        false => read_only.push((api.name, c.name, within.parent)),
+                    }
                     let before = &api.collections[..at];
                     let parent = before
                         .iter()
@@ -7038,27 +7638,109 @@ mod tests {
                     assert!(parent.key_also.is_empty() && parent.within.is_none());
                     assert!(!parent.lookup && parent.view_of.is_none());
                     assert_eq!(parent.name_key, "name", "{}", c.name);
-                    assert!(c.key_also.contains(&within.key), "{}", c.name);
+                    // The parent's name is part of what identifies the
+                    // item: as the name itself (one object per site) or
+                    // next to it.
+                    assert!(
+                        c.key_also.contains(&within.key) || c.name_key == within.key,
+                        "{}",
+                        c.name
+                    );
                     assert!(c.names.contains(&(within.key, within.parent)), "{}", c.name);
                     assert!(
                         c.keep.is_some_and(|k| k.contains(&within.key)),
                         "{}",
                         c.name
                     );
-                    assert!(
-                        c.sends.is_some_and(|k| !k.contains(&within.key)),
-                        "{}",
-                        c.name
-                    );
-                    for path in [c.list_path, c.create_path, c.update_path, c.delete_path] {
+                    assert_eq!(c.list_path.matches(PARENT).count(), 1, "{}", c.name);
+                    assert_eq!(c.list_path.matches('{').count(), 1, "{}", c.name);
+                    assert!(c.detail.is_empty() && c.etag.is_none(), "{}", c.name);
+                    if !written {
+                        let paths = [c.create_path, c.update_path, c.delete_path];
+                        assert!(paths.iter().all(|p| p.is_empty()), "{}", c.name);
+                        assert!(c.sends.is_none() && !c.reason.is_empty(), "{}", c.name);
+                        continue;
+                    }
+                    // A prompt of a red teaming set is created with the id
+                    // of its set in the body and at a path without it: the
+                    // key that holds the set's name is a reference that a
+                    // create sends and an update does not.
+                    let in_body = c.refs.iter().any(|r| r.id_key == within.key);
+                    assert_eq!(in_body, (api.name, c.name) == PARENT_IN_BODY, "{}", c.name);
+                    let sent = c.sends.unwrap_or_default().contains(&within.key);
+                    assert_eq!(sent, in_body, "{}", c.name);
+                    if in_body {
+                        assert_eq!(c.create_path.matches('{').count(), 0, "{}", c.name);
+                        let later = c.update_sends.unwrap_or_default();
+                        assert!(!later.contains(&within.key), "{}", c.name);
+                    }
+                    for path in [c.update_path, c.delete_path]
+                        .into_iter()
+                        .chain((!in_body).then_some(c.create_path))
+                    {
                         assert_eq!(path.matches(PARENT).count(), 1, "{}: {path}", c.name);
                         assert_eq!(path.matches('{').count(), 1, "{}: {path}", c.name);
                     }
-                    assert!(c.detail.is_empty() && c.etag.is_none(), "{}", c.name);
                 }
             }
-            assert_eq!(found, RULES);
+            let mut expected: Vec<(&str, &str)> = RULES.to_vec();
+            expected.insert(0, ("custom-prompts", "custom-prompt-sets"));
+            assert_eq!(found, expected);
+            let below = |api: &str| -> Vec<(&str, &str)> {
+                let of_api = read_only.iter().filter(|(a, _, _)| *a == api);
+                of_api.map(|(_, c, p)| (*c, *p)).collect()
+            };
+            assert_eq!(
+                below("airs-model-security"),
+                [
+                    ("rule-instances", "security-groups"),
+                    ("custom-rule-assignments", "custom-rules"),
+                ]
+            );
+            let sdwan = below("sdwan");
+            assert_eq!(
+                sdwan[..3],
+                [
+                    ("securitypolicyrules", "securitypolicysets"),
+                    ("policyrules", "policysets"),
+                    ("eventcorrelationpolicyrules", "eventcorrelationpolicysets"),
+                ]
+            );
+            // Everything else that is read below a parent is below a site.
+            assert_eq!(sdwan.len(), 3 + 21);
+            for (name, parent) in &sdwan[3..] {
+                assert!(name.starts_with("site-") && *parent == "sites", "{name}");
+            }
+            assert_eq!(read_only.len(), 2 + sdwan.len());
         }
+
+        /// A collection that no tenant showed, in an API that tenants did
+        /// answer, is marked so, is never written, and is one of the
+        /// Prisma SD-WAN families of item 28.
+        #[test]
+        fn a_collection_no_tenant_showed_is_marked_and_never_written() {
+            let unseen: Vec<(&str, &str)> = TENANT_APIS
+                .iter()
+                .flat_map(|a| a.collections.iter().map(move |c| (a, c)))
+                .filter(|(_, c)| c.unseen)
+                .map(|(a, c)| {
+                    assert!(!a.unseen, "{}: the API is unseen as a whole", a.name);
+                    assert!(!c.creates && !c.changes && !c.deletes, "{}", c.name);
+                    assert!(!c.whole_schema && c.sends.is_none(), "{}", c.name);
+                    (a.name, c.name)
+                })
+                .collect();
+            assert_eq!(unseen.len(), 29, "{unseen:?}");
+            assert!(unseen.iter().all(|(api, _)| *api == "sdwan"));
+            let seen = sdwan("appdefs-custom");
+            assert!(!seen.unseen && seen.only.is_some());
+            assert!(seen.holds(&json!({"display_name": "x", "app_type": "custom"})));
+            assert!(!seen.holds(&json!({"display_name": "x", "app_type": "system"})));
+            assert!(!seen.holds(&json!({"display_name": "x"})));
+        }
+
+        /// The one collection whose create names its parent in the body.
+        const PARENT_IN_BODY: (&str, &str) = ("airs-red-teaming", "custom-prompts");
 
         /// A rule is identified by the name of its set and its own name,
         /// so two sets may hold rules of one name, and one set may not.
@@ -7306,6 +7988,9 @@ mod tests {
             let views: Vec<(&str, &str)> = crate::sdwan::SDWAN
                 .collections
                 .iter()
+                // The order of a legacy security policy set is a view too,
+                // and is only read (item 28).
+                .filter(|c| c.changes)
                 .filter_map(|c| Some((c.name, c.view_of?)))
                 .collect();
             assert_eq!(
@@ -7538,9 +8223,12 @@ pub mod fixtures {
         fx!("airs-model-security", "security-groups"),
         fx!("airs-model-security", "supply-chain-security-groups"),
         fx!("airs-model-security", "custom-rules"),
+        fx!("airs-model-security", "rule-instances"),
+        fx!("airs-model-security", "custom-rule-assignments"),
         fx!("airs-red-teaming", "adapters"),
         fx!("airs-red-teaming", "targets"),
         fx!("airs-red-teaming", "custom-prompt-sets"),
+        fx!("airs-red-teaming", "custom-prompts"),
         fx!("browser", "user-groups"),
         fx!("browser", "tags"),
         fx!("browser", "applications"),
@@ -7624,6 +8312,36 @@ pub mod fixtures {
         fx!("sdwan", "natpolicyset-order"),
         fx!("sdwan", "ngfwsecuritypolicyset-order"),
         fx!("sdwan", "perfmgmtpolicyset-order"),
+        fx!("sdwan", "securitypolicysets"),
+        fx!("sdwan", "securitypolicyrules"),
+        fx!("sdwan", "securitypolicyset-order"),
+        fx!("sdwan", "policysets"),
+        fx!("sdwan", "policyrules"),
+        fx!("sdwan", "eventcorrelationpolicysets"),
+        fx!("sdwan", "eventcorrelationpolicyrules"),
+        fx!("sdwan", "enterpriseprefixset"),
+        fx!("sdwan", "appdefs-custom"),
+        fx!("sdwan", "site-waninterfaces"),
+        fx!("sdwan", "site-lannetworks"),
+        fx!("sdwan", "site-dhcpservers"),
+        fx!("sdwan", "site-hubclusters"),
+        fx!("sdwan", "site-spokeclusters"),
+        fx!("sdwan", "site-securityzones"),
+        fx!("sdwan", "site-natlocalprefixes"),
+        fx!("sdwan", "site-networkpolicylocalprefixes"),
+        fx!("sdwan", "site-prioritypolicylocalprefixes"),
+        fx!("sdwan", "site-ngfwsecuritypolicylocalprefixes"),
+        fx!("sdwan", "site-ipfixlocalprefixes"),
+        fx!("sdwan", "site-prefixfilters"),
+        fx!("sdwan", "site-multicastsourcesiteconfigs"),
+        fx!("sdwan", "site-demsiteconfigs"),
+        fx!("sdwan", "site-deviceidconfigs"),
+        fx!("sdwan", "site-extensions"),
+        fx!("sdwan", "site-pathprefixdistributionfilters"),
+        fx!("sdwan", "site-pathprefixdistributionfilterassociation"),
+        fx!("sdwan", "site-prefixdistributionspokelists"),
+        fx!("sdwan", "site-prismaaccess-configs"),
+        fx!("sdwan", "site-ciphers"),
     ];
 
     pub fn body(api: &str, collection: &str) -> &'static str {

@@ -1,0 +1,25 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "remote_networks": [
+        {
+          "edge_location_display": "example-edge-location-display",
+          "edge_location_value": "example-edge-location-value",
+          "service_link_ids": [
+            "example-service-link-ids"
+          ],
+          "remote_network_names": [
+            "example-remote-network-names"
+          ],
+          "spn_name": "example-spn-name"
+        }
+      ],
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-00000000301e",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000,
+      "site_id": "example-site-id"
+    }
+  ]
+}

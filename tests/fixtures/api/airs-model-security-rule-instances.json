@@ -1,0 +1,63 @@
+{
+  "rule_instances": [
+    {
+      "uuid": "00000000-0000-4000-8000-000000000221",
+      "tsg_id": "00000000-0000-4000-8000-000000000201",
+      "security_group_uuid": "00000000-0000-4000-8000-000000000202",
+      "security_rule_uuid": "00000000-0000-4000-8000-000000000222",
+      "custom_rule_uuid": null,
+      "custom_rule": null,
+      "rule": {
+        "uuid": "00000000-0000-4000-8000-000000000222",
+        "name": "example-rule",
+        "description": "example-description",
+        "analysis_type": "static",
+        "artifact_type": "MODEL",
+        "compatible_sources": [
+          "LOCAL"
+        ],
+        "default_state": "BLOCKING",
+        "rule_type": "ARTIFACT",
+        "remediation": {
+          "description": "example-description",
+          "steps": [
+            "example-step"
+          ],
+          "url": "https://docs.example.com/rule"
+        }
+      },
+      "state": "BLOCKING",
+      "field_values": {
+        "example-field": [
+          "example-value"
+        ]
+      },
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "created_by": "00000000-0000-4000-8000-000000000223",
+      "updated_by": "00000000-0000-4000-8000-000000000223"
+    },
+    {
+      "uuid": "00000000-0000-4000-8000-000000000224",
+      "tsg_id": "00000000-0000-4000-8000-000000000201",
+      "security_group_uuid": "00000000-0000-4000-8000-000000000202",
+      "security_rule_uuid": null,
+      "custom_rule_uuid": "00000000-0000-4000-8000-000000000209",
+      "rule": null,
+      "custom_rule": {
+        "uuid": "00000000-0000-4000-8000-000000000209",
+        "name": "example-custom-rule",
+        "description": "example-description"
+      },
+      "state": "ALLOWING",
+      "field_values": {},
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "created_by": null,
+      "updated_by": null
+    }
+  ],
+  "pagination": {
+    "total_items": 2
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "deviceid_profile_id": "00000000-0000-4000-8000-000000001b82",
+      "cfg_device_id_enabled": true,
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000003019",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000,
+      "site_id": "example-site-id"
+    }
+  ]
+}

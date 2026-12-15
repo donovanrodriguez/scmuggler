@@ -6020,7 +6020,7 @@ mod tests {
                 .filter(|c| c.within.is_some() || c.view_of.is_some())
                 .map(|c| c.name)
                 .collect();
-            assert_eq!(newer.len(), 8);
+            assert_eq!(newer.len(), 33);
             for name in &newer {
                 let line = format!("      - {name}\n");
                 assert!(text.contains(&line), "{line}");
@@ -6048,7 +6048,7 @@ mod tests {
                 assert_eq!(shown.iter().filter(changes).count(), 0, "{out}");
                 assert_eq!(
                     *shown.last().unwrap(),
-                    "no differences in what was compared; 8 marked `?` not compared"
+                    "no differences in what was compared; 33 marked `?` not compared"
                 );
             }
         }

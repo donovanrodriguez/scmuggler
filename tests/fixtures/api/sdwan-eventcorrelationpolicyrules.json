@@ -1,0 +1,40 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "dampening_duration": 1,
+      "escalation_rules": {
+        "flap_rule": {
+          "flap_duration": 1,
+          "flap_rate": 1
+        },
+        "standing_rule": {
+          "priority": "p1",
+          "standing_for": 1
+        }
+      },
+      "enabled": true,
+      "priority": "p1",
+      "suppress": "yes",
+      "event_codes": [
+        "DEVICEHW_POWER_LOST"
+      ],
+      "end_time": 1,
+      "start_time": 1,
+      "resource_ids": [
+        "example-resource-ids"
+      ],
+      "sub_resource_type": "spoke",
+      "resource_type": "site",
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-eventcorrelationpolicyrules",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000003007",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

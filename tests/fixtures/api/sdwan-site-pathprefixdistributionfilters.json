@@ -1,0 +1,29 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "path_prefix_filter_list": [
+        {
+          "path_prefix_filters": [
+            {
+              "ipv6_prefix": "example-ipv6-prefix",
+              "ipv4_prefix": "example-ipv4-prefix",
+              "permit": true,
+              "order": 1
+            }
+          ],
+          "vrf_context_id": "00000000-0000-4000-8000-000000001682"
+        }
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-site-pathprefixdistributionfilters",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-00000000301b",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

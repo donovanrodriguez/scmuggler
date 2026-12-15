@@ -1,0 +1,12 @@
+{
+  "ipv4_enterprise_prefixes": [
+    "example-ipv4-enterprise-prefixes"
+  ],
+  "ipv6_enterprise_prefixes": [
+    "example-ipv6-enterprise-prefixes"
+  ],
+  "_etag": 3,
+  "id": "00000000-0000-4000-8000-000000003008",
+  "_created_on_utc": 17000000000000000,
+  "_updated_on_utc": 17000000000000000
+}

@@ -1,0 +1,62 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "vrf_context_id": "00000000-0000-4000-8000-000000001682",
+      "ipv6_config": {
+        "prefixes": [
+          "example-prefixes"
+        ],
+        "default_routers": [
+          "example-default-routers"
+        ]
+      },
+      "network_context_id": "00000000-0000-4000-8000-000000001002",
+      "ipv4_config": {
+        "dhcp_server": {
+          "domain_name_servers": [
+            "example-domain-name-servers"
+          ],
+          "domain_name": "example-domain-name",
+          "lease_expiry_time": 1,
+          "lease_renew_time": 1,
+          "ip_address_pool": [
+            {
+              "end": "example-end",
+              "start": "example-start"
+            }
+          ]
+        },
+        "dhcp_relay": {
+          "source_interface": "example-source-interface",
+          "option_82": {
+            "reforwarding_policy": "replace",
+            "remote_id": "example-remote-id",
+            "circuit_id": "example-circuit-id",
+            "enabled": true
+          },
+          "enabled": true,
+          "server_ips": [
+            "example-server-ips"
+          ]
+        },
+        "prefixes": [
+          "example-prefixes"
+        ],
+        "default_routers": [
+          "example-default-routers"
+        ]
+      },
+      "scope": "global",
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-site-lannetworks",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-00000000300c",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

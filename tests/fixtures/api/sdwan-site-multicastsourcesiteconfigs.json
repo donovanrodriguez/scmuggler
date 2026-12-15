@@ -1,0 +1,17 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "site_configs": [
+        {
+          "source_ipv4_address": "example-source-ipv4-address",
+          "group_ipv4_prefix": "example-group-ipv4-prefix"
+        }
+      ],
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000003017",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

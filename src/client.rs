@@ -2855,8 +2855,29 @@ impl ScmClient {
             )));
         };
         let mut all = Vec::new();
+        // A collection no tenant was seen to answer may not exist below
+        // every object (a hub cluster below a branch site): a parent that
+        // answers 400 or 404 is taken to hold none, unless every parent
+        // answers so, which says the listing itself is not served.
+        let mut refused: Option<ClientError> = None;
+        let mut answered = false;
         for (id, name) in parents {
-            let mut items = self.list_tenant_in(api, c, Some(id))?;
+            let listed = self.list_tenant_in(api, c, Some(id));
+            let mut items = match listed {
+                Err(
+                    e @ (ClientError::Status {
+                        status: 400 | 404, ..
+                    }
+                    | ClientError::TenantApiUnavailable {
+                        status: 400 | 404, ..
+                    }),
+                ) if c.unseen => {
+                    refused.get_or_insert(e);
+                    continue;
+                }
+                other => other?,
+            };
+            answered = true;
             for item in &mut items {
                 if let Some(fields) = item.as_object_mut() {
                     fields.insert(within.key.to_string(), Value::from(name.as_str()));
@@ -2864,7 +2885,10 @@ impl ScmClient {
             }
             all.append(&mut items);
         }
-        Ok(all)
+        match (answered, refused) {
+            (false, Some(e)) => Err(e),
+            _ => Ok(all),
+        }
     }
 
     /// The path a list request of `c` goes to.
@@ -3420,9 +3444,19 @@ impl ScmClient {
                 if c.detail_unlocked && c.is_locked(item) {
                     return None;
                 }
+                // Only the items of one kind have an answer by id.
+                if let Some((key, value)) = c.detail_when {
+                    if item.get(key).and_then(Value::as_str) != Some(value) {
+                        return None;
+                    }
+                }
                 let id = item.get(c.id_key).and_then(Value::as_str)?;
                 let id = id_segment(c, id).ok()?;
-                Some(format!("{}/{id}", c.list_path))
+                let below = match c.detail_path {
+                    "" => c.list_path,
+                    path => path,
+                };
+                Some(format!("{below}/{id}"))
             })
             .collect();
         let urls: Vec<String> = paths
@@ -3434,7 +3468,14 @@ impl ScmClient {
         for (item, path) in items.iter_mut().zip(&paths) {
             let Some(path) = path else { continue };
             let resp = self.send_to(api.base_url, Method::Get, path, &[], None)?;
-            let detail = parse_body(Method::Get, path, &resp)?;
+            let mut detail = parse_body(Method::Get, path, &resp)?;
+            // Some APIs wrap the object of an answer by id.
+            if let Some(under) = c.detail_under {
+                detail = match detail {
+                    Value::Object(mut outer) => outer.remove(under).unwrap_or(Value::Null),
+                    other => other,
+                };
+            }
             let (Some(fields), Value::Object(found)) = (item.as_object_mut(), detail) else {
                 continue;
             };

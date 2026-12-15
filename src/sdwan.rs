@@ -22,8 +22,24 @@
 //! policy set is a second view of the set's listing (`view_of`), written
 //! after the rules exist.
 //!
-//! The site-scoped and element-scoped families and the families that hold
-//! keys or name people are not read.
+//! The config below a site (`/sites/{parent}/<family>`, item 28) is read
+//! and never written, like the sites themselves: WAN interfaces, LAN
+//! networks, DHCP servers, clusters, zones, prefixes, and a few settings.
+//! What names a device is left out of it (the elements of a hub cluster,
+//! the interfaces of an element in a zone, the MAC addresses of a DHCP
+//! server's static mappings), and so is the free-form `conf` of an
+//! extension. Nothing below an element is read, nor the elements, the
+//! machines, and the element shells: config of one device does not carry
+//! over to another tenant's hardware, and no serial number or hardware id
+//! reaches a snapshot.
+//!
+//! The legacy security and network policies, the event correlation
+//! policy, the enterprise prefix set, and the custom application
+//! definitions are read and never written as well (`SDWAN_READ_ONLY`). No
+//! tenant showed an object of any of them, so each is `unseen`: a listing
+//! scmuggler cannot read is left out with a warning.
+//!
+//! The families that hold keys or name people are not read.
 
 use crate::scope::{
     Effect, IdRef, IdShape, Lock, Paging, TenantApi, TenantCollection, Within, PLAIN,
@@ -39,6 +55,46 @@ const SDWAN_OBJECT: TenantCollection = TenantCollection {
     whole_schema: true,
     ..PLAIN
 };
+
+/// A family that is exported and compared and never written, and that no
+/// tenant was seen to answer with an object: its shape is the spec's.
+const SDWAN_READ_ONLY: TenantCollection = TenantCollection {
+    creates: false,
+    changes: false,
+    deletes: false,
+    whole_schema: false,
+    unseen: true,
+    ..SDWAN_OBJECT
+};
+
+/// Why the config below a site is never written.
+const SITE_REASON: &str = "it is config of a site, where devices are deployed, and scmuggler \
+                           does not create, change, or delete a site or what is configured \
+                           below it";
+
+/// Why the legacy policy families are never written.
+const LEGACY_REASON: &str = "it is a legacy policy family that no tenant showed an object of, \
+                             so scmuggler only reads it";
+
+/// Why the event correlation policy is never written.
+const EVENT_REASON: &str = "the spec gives no usable request schema for an event correlation \
+                            policy set, and no tenant answered the listing";
+
+/// Why the enterprise prefix set is never written.
+const PREFIXSET_REASON: &str = "the enterprise prefixes decide what every site routes as \
+                                internal, and no tenant showed the object";
+
+/// Why a custom application definition is never written.
+const APPDEF_REASON: &str = "the spec does not give the shape of the IP and UDP rules of an \
+                             application definition, which a snapshot leaves out, so a write \
+                             would be incomplete";
+
+/// True for an application definition a tenant made itself. The create
+/// request of the spec takes `custom` as the only `app_type`; that the
+/// predefined definitions of a listing carry another value was not seen.
+fn is_custom_appdef(v: &crate::json::Value) -> bool {
+    v.get("app_type").and_then(crate::json::Value::as_str) == Some("custom")
+}
 
 pub static SDWAN: TenantApi = TenantApi {
     name: "sdwan",
@@ -851,6 +907,359 @@ pub static SDWAN: TenantApi = TenantApi {
             reason: "the order is a part of the policy set, which is created and deleted as such",
             noun: "perfmgmtpolicyset-order entry",
             ..SDWAN_OBJECT
+        },
+        TenantCollection {
+            name: "securitypolicysets",
+            list_path: "/sdwan/v2.0/api/securitypolicysets",
+            keep: Some(&["name", "description"]),
+            reason: LEGACY_REASON,
+            noun: "securitypolicysets entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "securitypolicyrules",
+            list_path: "/sdwan/v2.0/api/securitypolicysets/{parent}/securitypolicyrules",
+            keep: Some(&["policyset", "disabled_flag", "action", "application_ids", "destination_filter_ids", "source_filter_ids", "destination_zone_ids", "source_zone_ids", "description", "name"]),
+            refs: &[IdRef::id("", "application_ids", "appdefs"), IdRef::id("", "destination_filter_ids", "globalprefixfilters").or(&["localprefixfilters"]), IdRef::id("", "source_filter_ids", "globalprefixfilters").or(&["localprefixfilters"]), IdRef::id("", "destination_zone_ids", "securityzones"), IdRef::id("", "source_zone_ids", "securityzones")],
+            within: Some(Within { parent: "securitypolicysets", key: "policyset" }),
+            key_also: &["policyset"],
+            names: &[("policyset", "securitypolicysets")],
+            reason: LEGACY_REASON,
+            noun: "securitypolicyrules entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "securitypolicyset-order",
+            list_path: "/sdwan/v2.0/api/securitypolicysets",
+            keep: Some(&["name", "policyrule_order"]),
+            refs: &[IdRef::id("", "policyrule_order", "securitypolicyrules")],
+            view_of: Some("securitypolicysets"),
+            reason: LEGACY_REASON,
+            noun: "securitypolicyset-order entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "policysets",
+            list_path: "/sdwan/v3.0/api/policysets",
+            keep: Some(&["name", "description", "business_priority_names", "bandwidth_allocation_schemes", "default_policy", "policy_stance"]),
+            locked: &[Lock::Flag("default_policy")],
+            reason: LEGACY_REASON,
+            noun: "policysets entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "policyrules",
+            list_path: "/sdwan/v3.1/api/policysets/{parent}/policyrules",
+            keep: Some(&["policyset", "name", "description", "app_def_id", "network_context_id", "priority_num", "paths_allowed", "service_context", "default_rule", "disabled", "lan_network_ids"]),
+            refs: &[IdRef::id("", "app_def_id", "appdefs"), IdRef::id("", "network_context_id", "networkcontexts"), IdRef::id("service_context", "active_service_label_id", "servicelabels"), IdRef::id("service_context", "backup_service_label_id", "servicelabels")],
+            id_keys: &["lan_network_ids"],
+            locked: &[Lock::Flag("default_rule")],
+            within: Some(Within { parent: "policysets", key: "policyset" }),
+            key_also: &["policyset"],
+            names: &[("policyset", "policysets")],
+            reason: LEGACY_REASON,
+            noun: "policyrules entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "eventcorrelationpolicysets",
+            list_path: "/sdwan/v2.0/api/eventcorrelationpolicysets",
+            keep: Some(&["name", "description", "tags", "active_policyset", "severity_priority_mapping"]),
+            reason: EVENT_REASON,
+            noun: "eventcorrelationpolicysets entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "eventcorrelationpolicyrules",
+            list_path: "/sdwan/v2.1/api/eventcorrelationpolicysets/{parent}/eventcorrelationpolicyrules",
+            keep: Some(&["policyset", "dampening_duration", "escalation_rules", "enabled", "priority", "suppress", "event_codes", "end_time", "start_time", "resource_ids", "sub_resource_type", "resource_type", "tags", "description", "name"]),
+            id_keys: &["resource_ids"],
+            within: Some(Within { parent: "eventcorrelationpolicysets", key: "policyset" }),
+            key_also: &["policyset"],
+            names: &[("policyset", "eventcorrelationpolicysets")],
+            reason: EVENT_REASON,
+            noun: "eventcorrelationpolicyrules entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "enterpriseprefixset",
+            list_path: "/sdwan/v2.1/api/enterpriseprefixset",
+            keep: Some(&["name", "ipv4_enterprise_prefixes", "ipv6_enterprise_prefixes"]),
+            paging: Some(Paging::Object),
+            reason: PREFIXSET_REASON,
+            noun: "enterprise prefix set",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "appdefs-custom",
+            list_path: "/sdwan/v2.6/api/appdefs",
+            name_key: "display_name",
+            keep: Some(&["supported_base_software_version", "p_parent_id", "supported_engines", "p_sub_category", "p_category", "network_scan_application", "app_unreachability_detection", "use_parentapp_network_policy", "parent_id", "is_deprecated", "description", "tags", "system_app_overridden", "overrides_allowed", "order_number", "aggregate_flows", "session_timeout", "category", "app_type", "transfer_type", "tcp_rules", "domains", "abbreviation", "display_name", "conn_idle_timeout", "ingress_traffic_pct", "path_affinity"]),
+            refs: &[IdRef::id("", "parent_id", "appdefs")],
+            id_keys: &["p_parent_id"],
+            only: Some(is_custom_appdef),
+            unseen: false,
+            reason: APPDEF_REASON,
+            noun: "appdefs-custom entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-waninterfaces",
+            list_path: "/sdwan/v2.10/api/sites/{parent}/waninterfaces",
+            keep: Some(&["site", "app_acceleration_enabled", "lqm_config", "probe_profile_id", "l3_reachability", "bwc_enabled", "use_lqm_for_non_hub_paths", "lqm_enabled", "use_for_application_reachability_probes", "use_for_controller_connections", "type", "vpnlink_configuration", "cost", "label_id", "bfd_mode", "bw_config_mode", "link_bw_up", "link_bw_down", "network_id", "tags", "description", "name"]),
+            refs: &[IdRef::id("", "network_id", "wannetworks"), IdRef::id("", "label_id", "waninterfacelabels"), IdRef::id("", "probe_profile_id", "probeprofiles"), IdRef::id("l3_reachability", "probe_config_ids", "probeconfigs"), IdRef::id("lqm_config", "hub_site_ids", "sites")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-waninterfaces entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-lannetworks",
+            list_path: "/sdwan/v3.3/api/sites/{parent}/lannetworks",
+            keep: Some(&["site", "vrf_context_id", "ipv6_config", "network_context_id", "ipv4_config", "scope", "tags", "description", "name"]),
+            strip: &["id", "_etag", "ipv4_config.dhcp_relay.source_interface"],
+            refs: &[IdRef::id("", "vrf_context_id", "vrfcontexts"), IdRef::id("", "network_context_id", "networkcontexts")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-lannetworks entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-dhcpservers",
+            list_path: "/sdwan/v2.3/api/sites/{parent}/dhcpservers",
+            name_key: "subnet",
+            keep: Some(&["site", "vrf_context_id", "address_family", "custom_options", "ip_ranges", "max_lease_time", "default_lease_time", "dns_servers", "domain_name", "broadcast_address", "gateway", "subnet", "network_context_id", "description", "tags", "disabled"]),
+            refs: &[IdRef::id("", "vrf_context_id", "vrfcontexts"), IdRef::id("", "network_context_id", "networkcontexts")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-dhcpservers entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-hubclusters",
+            list_path: "/sdwan/v4.0/api/sites/{parent}/hubclusters",
+            keep: Some(&["site", "peer_sites", "site_count_alarm_threshold", "tags", "description", "default_cluster", "name"]),
+            refs: &[IdRef::id("", "peer_sites", "sites")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-hubclusters entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-spokeclusters",
+            list_path: "/sdwan/v2.0/api/sites/{parent}/spokeclusters",
+            keep: Some(&["site", "advertisement_interval", "preempt", "tags", "description", "name"]),
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-spokeclusters entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-securityzones",
+            list_path: "/sdwan/v2.1/api/sites/{parent}/sitesecurityzones",
+            name_key: "zone_id",
+            keep: Some(&["site", "networks", "zone_id"]),
+            refs: &[IdRef::id("", "zone_id", "securityzones")],
+            id_keys: &["network_id"],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-securityzones entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-natlocalprefixes",
+            list_path: "/sdwan/v2.0/api/sites/{parent}/natlocalprefixes",
+            name_key: "prefix_id",
+            keep: Some(&["site", "ipv4_prefixes", "prefix_id", "tags"]),
+            refs: &[IdRef::id("", "prefix_id", "natlocalprefixes")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-natlocalprefixes entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-networkpolicylocalprefixes",
+            list_path: "/sdwan/v2.1/api/sites/{parent}/networkpolicylocalprefixes",
+            name_key: "prefix_id",
+            keep: Some(&["site", "ipv6_prefixes", "ipv4_prefixes", "prefix_id", "tags"]),
+            refs: &[IdRef::id("", "prefix_id", "networkpolicylocalprefixes")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-networkpolicylocalprefixes entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-prioritypolicylocalprefixes",
+            list_path: "/sdwan/v2.1/api/sites/{parent}/prioritypolicylocalprefixes",
+            name_key: "prefix_id",
+            keep: Some(&["site", "ipv6_prefixes", "ipv4_prefixes", "prefix_id", "tags"]),
+            refs: &[IdRef::id("", "prefix_id", "prioritypolicylocalprefixes")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-prioritypolicylocalprefixes entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-ngfwsecuritypolicylocalprefixes",
+            list_path: "/sdwan/v2.1/api/sites/{parent}/ngfwsecuritypolicylocalprefixes",
+            name_key: "prefix_id",
+            keep: Some(&["site", "ipv6_prefixes", "ipv4_prefixes", "prefix_id", "tags"]),
+            refs: &[IdRef::id("", "prefix_id", "ngfwsecuritypolicylocalprefixes")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-ngfwsecuritypolicylocalprefixes entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-ipfixlocalprefixes",
+            list_path: "/sdwan/v2.0/api/sites/{parent}/ipfixlocalprefixes",
+            name_key: "prefix_id",
+            keep: Some(&["site", "ipv4_prefixes", "prefix_id", "tags"]),
+            refs: &[IdRef::id("", "prefix_id", "ipfixlocalprefixes")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-ipfixlocalprefixes entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-prefixfilters",
+            list_path: "/sdwan/v2.0/api/sites/{parent}/prefixfilters",
+            name_key: "prefix_filter_id",
+            keep: Some(&["site", "filters", "prefix_filter_id"]),
+            strip: &["id", "_etag", "filters.elements", "filters.site", "filters.wn_path", "filters.path"],
+            refs: &[IdRef::id("", "prefix_filter_id", "localprefixfilters")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-prefixfilters entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-multicastsourcesiteconfigs",
+            list_path: "/sdwan/v2.0/api/sites/{parent}/multicastsourcesiteconfigs",
+            name_key: "site",
+            keep: Some(&["site", "site_configs"]),
+            within: Some(Within { parent: "sites", key: "site" }),
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-multicastsourcesiteconfigs entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-demsiteconfigs",
+            list_path: "/sdwan/v2.0/api/sites/{parent}/demsiteconfigs",
+            name_key: "site",
+            keep: Some(&["site", "adem_enabled"]),
+            within: Some(Within { parent: "sites", key: "site" }),
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-demsiteconfigs entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-deviceidconfigs",
+            list_path: "/sdwan/v2.1/api/sites/{parent}/deviceidconfigs",
+            name_key: "site",
+            keep: Some(&["site", "deviceid_profile_id", "cfg_device_id_enabled"]),
+            refs: &[IdRef::id("", "deviceid_profile_id", "deviceidprofiles")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-deviceidconfigs entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-extensions",
+            list_path: "/sdwan/v2.0/api/sites/{parent}/extensions",
+            keep: Some(&["site", "name", "namespace", "disabled"]),
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-extensions entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-pathprefixdistributionfilters",
+            list_path: "/sdwan/v2.0/api/sites/{parent}/pathprefixdistributionfilters",
+            keep: Some(&["site", "path_prefix_filter_list", "tags", "description", "name"]),
+            refs: &[IdRef::id("path_prefix_filter_list", "vrf_context_id", "vrfcontexts")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-pathprefixdistributionfilters entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-pathprefixdistributionfilterassociation",
+            list_path: "/sdwan/v2.0/api/sites/{parent}/pathprefixdistributionfilterassociation",
+            keep: Some(&["site", "peer_site_ids", "path_prefix_distribution_filter_id", "tags", "description", "name"]),
+            refs: &[IdRef::id("", "path_prefix_distribution_filter_id", "site-pathprefixdistributionfilters"), IdRef::id("", "peer_site_ids", "sites")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-pathprefixdistributionfilterassociation entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-prefixdistributionspokelists",
+            list_path: "/sdwan/v2.0/api/sites/{parent}/prefixdistributionspokelists",
+            keep: Some(&["site", "spoke_site_ids", "tags", "description", "name"]),
+            refs: &[IdRef::id("", "spoke_site_ids", "sites")],
+            within: Some(Within { parent: "sites", key: "site" }),
+            key_also: &["site"],
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-prefixdistributionspokelists entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-prismaaccess-configs",
+            list_path: "/sdwan/v2.0/api/sites/{parent}/prismaaccess_configs",
+            name_key: "site",
+            keep: Some(&["site", "remote_networks"]),
+            strip: &["id", "_etag", "remote_networks.service_link_ids"],
+            within: Some(Within { parent: "sites", key: "site" }),
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-prismaaccess-configs entry",
+            ..SDWAN_READ_ONLY
+        },
+        TenantCollection {
+            name: "site-ciphers",
+            list_path: "/sdwan/v2.1/api/sites/{parent}/siteciphers",
+            name_key: "site",
+            keep: Some(&["site", "tls13_controller_connection_cipher", "tls13_enabled", "controller_connection_cipher", "vpn_ciphers"]),
+            within: Some(Within { parent: "sites", key: "site" }),
+            names: &[("site", "sites")],
+            reason: SITE_REASON,
+            noun: "site-ciphers entry",
+            ..SDWAN_READ_ONLY
         },
     ],
 };

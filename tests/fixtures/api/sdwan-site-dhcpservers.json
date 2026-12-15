@@ -1,0 +1,49 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "vrf_context_id": "00000000-0000-4000-8000-000000001682",
+      "address_family": "ipv4",
+      "custom_options": [
+        {
+          "vendor_class_identifier": "example-vendor-class-identifier",
+          "option_value": "example-option-value",
+          "option_definition": "example-option-definition"
+        }
+      ],
+      "ip_ranges": [
+        {
+          "end_ip": "example-end-ip",
+          "start_ip": "example-start-ip"
+        }
+      ],
+      "max_lease_time": 1,
+      "default_lease_time": 1,
+      "dns_servers": [
+        "example-dns-servers"
+      ],
+      "domain_name": "example-domain-name",
+      "broadcast_address": "example-broadcast-address",
+      "gateway": "example-gateway",
+      "subnet": "example-subnet",
+      "network_context_id": "00000000-0000-4000-8000-000000001002",
+      "description": "example-description",
+      "tags": [
+        "example-tags"
+      ],
+      "disabled": true,
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-00000000300d",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000,
+      "static_mappings": [
+        {
+          "client_duid": "example-client-duid",
+          "ip_address": "example-ip-address",
+          "mac": "example-mac",
+          "name": "example-name"
+        }
+      ]
+    }
+  ]
+}
