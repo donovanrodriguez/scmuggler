@@ -346,6 +346,12 @@ pub struct TenantCollection {
     /// update, and the body is that object without its other `_` keys,
     /// with the keys a write sends replaced by the snapshot's.
     pub body_etag: Option<&'static str>,
+    /// A create must hold every attribute the API lists for an object of
+    /// the collection (Prisma SD-WAN answers HTTP 400 for a body that
+    /// lacks one, seen live). Before a create the client lists the
+    /// collection and adds the keys of a listed object that the body
+    /// lacks: `false` for a lock flag, `null` for any other.
+    pub whole_schema: bool,
     /// With `detail`: only the items that are not locked are read by id
     /// (a predefined posture check is kept as listed).
     pub detail_unlocked: bool,
@@ -536,6 +542,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     flatten: &[],
     headers: &[],
     body_etag: None,
+    whole_schema: false,
     detail_unlocked: false,
     secret_urls: &[],
     keep_in: &[],
@@ -4714,8 +4721,25 @@ mod tests {
 
         #[test]
         fn an_api_no_tenant_answered_counts_every_first_page_failure_but_401_as_absent() {
-            for api in &TENANT_APIS[SEEN_APIS..] {
-                assert!(api.unseen, "{}", api.name);
+            let unseen: Vec<&str> = TENANT_APIS
+                .iter()
+                .filter(|a| a.unseen)
+                .map(|a| a.name)
+                .collect();
+            assert_eq!(
+                unseen,
+                [
+                    "adns",
+                    "agentless-access",
+                    "compliance",
+                    "ztna-connector",
+                    "airs-model-security",
+                    "airs-red-teaming",
+                    "browser",
+                    "tls-protect",
+                ]
+            );
+            for api in TENANT_APIS.iter().filter(|a| a.unseen) {
                 assert_eq!(api.absent_when, [403, 404], "{}", api.name);
                 for status in [400, 403, 404, 424, 500, 503] {
                     assert!(api.absent(status), "{} {status}", api.name);
@@ -4727,6 +4751,23 @@ mod tests {
                 for status in [400, 424, 500, 503] {
                     assert!(!api.absent(status), "{} {status}", api.name);
                 }
+            }
+        }
+
+        /// Prisma SD-WAN answered the lab tenant on 2026-12-15, and a
+        /// tenant service group without it answered the profile call with
+        /// HTTP 400, so that status means the product is absent and a 5xx
+        /// is a failure again.
+        #[test]
+        fn sdwan_was_seen_and_counts_400_403_and_404_as_absent() {
+            let api = &crate::sdwan::SDWAN;
+            assert!(!api.unseen);
+            assert_eq!(api.absent_when, [400, 403, 404]);
+            for status in [400, 403, 404] {
+                assert!(api.absent(status), "{status}");
+            }
+            for status in [401, 424, 429, 500, 502, 503] {
+                assert!(!api.absent(status), "{status}");
             }
         }
 

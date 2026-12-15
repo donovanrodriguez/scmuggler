@@ -1131,7 +1131,9 @@ fn pull_tenant(
                     | ClientError::TenantApiUnconfigured { .. }),
                 ) => {
                     eprintln!("not available");
-                    absent = api.unseen && at == 0;
+                    // A refused session call refuses every collection, so
+                    // such an API is asked once, like an unseen one.
+                    absent = (api.unseen || api.session_path.is_some()) && at == 0;
                     if let (true, ClientError::TenantApiUnconfigured { .. }) = (held(), &e) {
                         return Err(e).with_context(|| {
                             format!(
@@ -7591,6 +7593,48 @@ mod tests {
                 let err = export(&mut client, "0", &out, &[]).unwrap_err();
                 assert!(format!("{err:#}").contains("connection reset"), "{err:#}");
             }
+        }
+
+        /// Prisma SD-WAN was seen to answer, so a server error on one of
+        /// its listings fails the export, where an unseen API is left out.
+        #[test]
+        fn a_server_error_of_sdwan_fails_the_export() {
+            let (mut client, t) = tenant(None);
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                .respond_api("sdwan", 500, "broken");
+            let out = scratch("item27-sdwan-500");
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            assert!(format!("{err:#}").contains("HTTP 500"), "{err:#}");
+        }
+
+        /// A collection the tenant does not serve (HTTP 404) is recorded
+        /// and the next one is still asked.
+        #[test]
+        fn a_missing_sdwan_family_is_recorded_and_the_next_one_is_read() {
+            let (mut client, t) = tenant(None);
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                .respond_api("sdwan", 404, "")
+                .respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#);
+            let pulled = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
+            let entry = entry(&pulled.manifest, "sdwan");
+            let api = &crate::sdwan::SDWAN;
+            assert!(entry
+                .unavailable
+                .contains(&api.collections[1].name.to_string()));
+            assert!(!entry
+                .unavailable
+                .contains(&api.collections[0].name.to_string()));
+            assert!(!entry
+                .unavailable
+                .contains(&api.collections[2].name.to_string()));
+            assert_eq!(t.api_requests("sdwan").len(), api.collections.len());
         }
 
         /// A snapshot that holds an API which needs the region, exported

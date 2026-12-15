@@ -13,9 +13,7 @@
 //! rules of the policy sets, the site-scoped and element-scoped families,
 //! and the families that hold keys or name people are not read.
 
-use crate::scope::{
-    Effect, IdRef, IdShape, Lock, Paging, TenantApi, TenantCollection, OPTIONAL, PLAIN,
-};
+use crate::scope::{Effect, IdRef, IdShape, Lock, Paging, TenantApi, TenantCollection, PLAIN};
 
 /// What every family shares: `{count, items}` in one answer, an `id`, and
 /// an `_etag` that an update sends back.
@@ -24,6 +22,7 @@ const SDWAN_OBJECT: TenantCollection = TenantCollection {
     id_shape: IdShape::Token,
     strip: &["id", "_etag"],
     body_etag: Some("_etag"),
+    whole_schema: true,
     ..PLAIN
 };
 
@@ -32,8 +31,11 @@ pub static SDWAN: TenantApi = TenantApi {
     title: "Prisma SD-WAN",
     base_url: "https://api.sase.paloaltonetworks.com",
     prefix: "/sdwan",
-    absent_when: OPTIONAL,
-    unseen: true,
+    // Seen live on 2026-12-15: a tenant service group without Prisma
+    // SD-WAN answers the profile call with HTTP 400
+    // (`PROFILE_INVALID_TSG_ID`).
+    absent_when: &[400, 403, 404],
+    unseen: false,
     region_header: None,
     // The docs say every other call answers 403 until this one was made
     // with the access token.

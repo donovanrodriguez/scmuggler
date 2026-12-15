@@ -53,7 +53,7 @@ far each command has been tested.
 | `import --apply` | Yes, on test objects in one lab tenant, in every area of the config API | Creates, updates, moves, and deletes were applied and removed again. See the list below for what was not tried |
 | `convert` | Needs no tenant | Two Panorama configs were converted, and `diff` and an import dry run of each ran against the lab tenant before the template conversion was added. Nothing converted has been applied to a tenant |
 | Other tenant-level products | Yes, in part | Enterprise DLP, Device Security, log forwarding, posture checks, and custom roles are built from the API specs. On 2026-12-15 a data pattern, a peripheral, a Device Security group and site, a posture check, and a custom role were created and removed again in the lab tenant through `import --apply`. Updates, log forwarding, data profiles, endpoint policies, subnets, and segments were never written to a tenant |
-| Products built from the specs alone | No | The ADNS resolver, Secure Agentless Access, compliance frameworks, the ZTNA Connector, AIRS model security and red teaming, Prisma Access Browser, TLS Protect Cloud, and Prisma SD-WAN were never seen to answer. The lab tenant refused one list request to each. Every shape and every write is from the specs and was tested without a tenant |
+| Products built from the specs alone | No | The ADNS resolver, Secure Agentless Access, compliance frameworks, the ZTNA Connector, AIRS model security and red teaming, Prisma Access Browser, and TLS Protect Cloud were never seen to answer. The lab tenant refused one list request to each. Every shape and every write is from the specs and was tested without a tenant. Prisma SD-WAN answered the lab tenant on 2026-12-15: an export read 53 of its 55 families, and a network context, a security zone, a network policy set, and a service label were created, updated, and removed again through `import --apply`. Its other writes were never sent to a tenant |
 
 `import --apply` ran against the lab tenant on 2026-12-06 with objects named
 `scmuggler-test-*`: tags, addresses, an address group, a service, a service
@@ -1467,6 +1467,12 @@ What differs from the products above:
   name), account names in application and EDL settings, and the addresses
   and coordinates of SD-WAN sites and service endpoints. Treat it as you
   treat the tenant.
+- An SD-WAN create lists its family first and adds the attributes a listed
+  object has and the snapshot's object lacks, because the API refuses a body
+  that lacks one. The plan prints the body without them.
+- Right after Prisma SD-WAN is activated the tenant keeps gaining default
+  objects for about half an hour. Export again once `diff` against the
+  tenant is clean.
 - An SD-WAN update reads the object first and sends it back with the
   snapshot's keys laid over it, so what a snapshot does not hold (the rule
   order of a policy set) stays as the tenant has it.

@@ -3274,7 +3274,11 @@ impl ScmClient {
             return Err(never(api, c, "creates"));
         }
         tenant_body(c, body)?;
-        let sent = wrapped(c, body.clone());
+        let mut body = body.clone();
+        if c.whole_schema {
+            self.fill_schema(api, c, &mut body)?;
+        }
+        let sent = wrapped(c, body);
         let headers = self.headers_of(api, c)?;
         let base = api.base_url;
         let resp = self.send_with(
@@ -3286,6 +3290,50 @@ impl ScmClient {
             &headers,
         )?;
         tenant_reply(c, c.create_reply, Method::Post, c.create_path, &resp)
+    }
+
+    /// Adds to a create body the keys that a listed object of the
+    /// collection has and the body lacks (`TenantCollection::whole_schema`).
+    /// A collection that lists nothing, or that the API does not list,
+    /// leaves the body as it is.
+    fn fill_schema(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        body: &mut Value,
+    ) -> Result<(), ClientError> {
+        let listed = match self.list_tenant(api, c) {
+            Ok(items) => items,
+            Err(
+                ClientError::TenantApiUnavailable { .. }
+                | ClientError::Status { .. }
+                | ClientError::InvalidJson { .. }
+                | ClientError::Pagination { .. },
+            ) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let Some(sample) = listed.iter().find_map(Value::as_object) else {
+            return Ok(());
+        };
+        let Some(fields) = body.as_object_mut() else {
+            return Ok(());
+        };
+        for key in sample.keys() {
+            if key.starts_with('_') || key == c.id_key || fields.contains_key(key) {
+                continue;
+            }
+            let flag = c
+                .locked
+                .iter()
+                .any(|lock| matches!(lock, scope::Lock::Flag(k) if k == key));
+            let value = if flag {
+                Value::Bool(false)
+            } else {
+                Value::Null
+            };
+            fields.insert(key.clone(), value);
+        }
+        Ok(())
     }
 
     /// Replaces an object of a tenant-level collection. The request names
@@ -10985,13 +11033,54 @@ mod tests {
                 .collect()
         }
 
+        /// Prisma SD-WAN was seen to answer: a refused profile call with
+        /// HTTP 400 is the product not being there, and a server error on a
+        /// listing is a failure.
+        #[test]
+        fn sdwan_is_absent_on_a_refused_profile_call_and_fails_on_a_server_error() {
+            let api = &crate::sdwan::SDWAN;
+            let first = &api.collections[0];
+            let t = FakeTransport::default();
+            t.respond_session(
+                "sdwan",
+                400,
+                r#"{"_error": [{"code": "PROFILE_INVALID_TSG_ID"}]}"#,
+            );
+            let err = with_region(&t, 2).list_tenant(api, first).unwrap_err();
+            assert!(
+                matches!(&err, ClientError::TenantApiUnavailable { status: 400, path, .. }
+                    if path == "/sdwan/v2.1/api/profile"),
+                "{err:?}"
+            );
+            for status in [403, 404] {
+                let t = FakeTransport::default();
+                t.respond_api("sdwan", status, "");
+                let err = with_region(&t, 2).list_tenant(api, first).unwrap_err();
+                assert!(
+                    matches!(err, ClientError::TenantApiUnavailable { status: s, .. } if s == status),
+                    "{status}: {err:?}"
+                );
+            }
+            for status in [424, 500, 503] {
+                let t = FakeTransport::default();
+                for _ in 0..4 {
+                    t.respond_api("sdwan", status, "broken");
+                }
+                let err = with_region(&t, 2).list_tenant(api, first).unwrap_err();
+                assert!(
+                    matches!(err, ClientError::Status { status: s, .. } if s == status),
+                    "{status}: {err:?}"
+                );
+            }
+        }
+
         /// Nothing says what these APIs answer a tenant without the
         /// product, and the lab tenant got 400, 424, and 503 from three of
         /// them, so every status on a first page but 401 means not
         /// available and the status is kept for the warning.
         #[test]
         fn every_first_page_failure_but_401_means_the_product_is_not_available() {
-            for api in &scope::TENANT_APIS[scope::SEEN_APIS..] {
+            for api in scope::TENANT_APIS.iter().filter(|a| a.unseen) {
                 let first = &api.collections[0];
                 for status in [400, 403, 404, 424, 500, 503] {
                     let t = FakeTransport::default();
@@ -11549,11 +11638,17 @@ mod tests {
                     .collect()
             };
             let t = FakeTransport::default();
-            t.respond_api("sdwan", 201, r#"{"id": "17", "_etag": 1}"#);
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                .respond_api("sdwan", 201, r#"{"id": "17", "_etag": 1}"#);
             fresh(&t, 2).tenant_create(api, zones, &body).unwrap();
             assert_eq!(
                 sent(&t),
-                ["POST access_token", "GET profile", "POST natzones"]
+                [
+                    "POST access_token",
+                    "GET profile",
+                    "GET natzones",
+                    "POST natzones"
+                ]
             );
             let t = FakeTransport::default();
             t.respond_api("sdwan", 200, r#"{"id": "17", "_etag": 4}"#)
@@ -11569,6 +11664,55 @@ mod tests {
             t.respond_api("sdwan", 204, "");
             fresh(&t, 2).tenant_delete(api, zones, "17", "z").unwrap();
             assert_eq!(sent(&t), ["POST access_token", "GET profile", "DELETE 17"]);
+        }
+
+        /// Seen live on 2026-12-15: Prisma SD-WAN refuses a create that
+        /// lacks an attribute it lists for the family (`clone_from` of a
+        /// policy set). The create takes the missing keys from a listed
+        /// object: a lock flag as `false`, any other as `null`, and never
+        /// the id or a `_` key.
+        #[test]
+        fn an_sdwan_create_holds_every_attribute_a_listed_object_has() {
+            let api = &crate::sdwan::SDWAN;
+            let zones = of(api, "natzones");
+            let t = FakeTransport::default();
+            t.respond_api(
+                "sdwan",
+                200,
+                r#"{"count": 1, "items": [{"id": "9", "_etag": 3, "_schema": 1,
+                    "name": "other", "description": "kept apart", "tags": ["a"],
+                    "clone_from": null, "default_for_public_interfaces": true}]}"#,
+            )
+            .respond_api("sdwan", 201, r#"{"id": "17", "_etag": 1}"#);
+            fresh(&t, 2)
+                .tenant_create(api, zones, &json!({"name": "z", "description": "mine"}))
+                .unwrap();
+            let post = t.api_requests("sdwan").pop().unwrap();
+            assert_eq!(post.method, Method::Post);
+            assert_eq!(
+                crate::json::parse_bytes(&post.body).unwrap(),
+                json!({"name": "z", "description": "mine", "tags": null,
+                    "clone_from": null, "default_for_public_interfaces": false})
+            );
+
+            // Nothing listed, or a listing the API refuses: the body goes
+            // as it is.
+            for (status, listing) in [(200, r#"{"count": 0, "items": []}"#), (404, "")] {
+                let t = FakeTransport::default();
+                t.respond_api("sdwan", status, listing).respond_api(
+                    "sdwan",
+                    201,
+                    r#"{"id": "17", "_etag": 1}"#,
+                );
+                fresh(&t, 2)
+                    .tenant_create(api, zones, &json!({"name": "z"}))
+                    .unwrap();
+                let post = t.api_requests("sdwan").pop().unwrap();
+                assert_eq!(
+                    crate::json::parse_bytes(&post.body).unwrap(),
+                    json!({"name": "z"})
+                );
+            }
         }
 
         /// Review of item 27: an `_etag` of `null` is no etag, so the update

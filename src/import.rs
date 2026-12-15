@@ -18684,7 +18684,9 @@ mod tests {
                 r#"{"id": "z-1", "_etag": 7, "name": "example-natzones"}"#,
             )
             .respond_api("sdwan", 200, r#"{"id": "z-1", "_etag": 8}"#)
+            .respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
             .respond_api("sdwan", 201, r#"{"id": "new-set", "_etag": 1}"#)
+            .respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
             .respond_api("sdwan", 201, r#"{"id": "new-stack", "_etag": 1}"#);
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
             assert!(result.is_ok(), "{result:?}\n{out}");
@@ -18706,15 +18708,19 @@ mod tests {
                 ],
             );
             let sent = writes(&t, "sdwan");
-            assert_eq!(sent.len(), 4, "{sent:?}");
+            assert_eq!(sent.len(), 6, "{sent:?}");
             assert_eq!(sent[0].0, Method::Get);
             assert_eq!(sent[1].0, Method::Put);
             assert_eq!(sent[1].2["_etag"], json!(7));
             assert_eq!(sent[1].2["description"], "Changed");
-            assert_eq!(sent[2].1, "/sdwan/v2.0/api/natpolicysets");
-            assert!(sent[2].2.get("_etag").is_none() && sent[2].2.get("id").is_none());
+            // A create lists its family first, for the attributes a body
+            // must hold.
+            assert_eq!(sent[2].0, Method::Get);
+            assert_eq!(sent[3].1, "/sdwan/v2.0/api/natpolicysets");
+            assert!(sent[3].2.get("_etag").is_none() && sent[3].2.get("id").is_none());
+            assert_eq!(sent[4].0, Method::Get);
             assert_eq!(
-                sent[3],
+                sent[5],
                 (
                     Method::Post,
                     "/sdwan/v2.0/api/natpolicysetstacks".to_string(),
