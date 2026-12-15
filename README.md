@@ -22,14 +22,6 @@ also converts a Panorama config into a snapshot. Next to the folder config it
 handles tenant-level config such as the AI Security (Prisma AIRS) profiles
 and custom topics (see [Tenant-level config](docs/tenant-level.md)).
 
-## Status
-
-scmuggler is at version 0.1.0 and in early development. Everything was
-verified on one lab tenant on Linux. macOS and Windows were not tried.
-[Coverage](docs/coverage.md) says what scmuggler reads and writes and how far
-each part was checked against a real tenant. Try a new kind of change on a
-test object first.
-
 ## Build and install
 
 scmuggler is built from source with Cargo. You need:
