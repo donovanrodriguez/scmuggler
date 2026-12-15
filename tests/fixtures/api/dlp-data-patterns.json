@@ -1,0 +1,91 @@
+{
+  "content": [
+    {
+      "audit_metadata": {
+        "created_at": "2026-01-02T03:04:05Z",
+        "created_by": "example-user",
+        "updated_at": "2026-01-02T03:04:05Z",
+        "updated_by": "example-user"
+      },
+      "description": "An example custom pattern",
+      "detection_config": {
+        "supported_confidence_levels": [
+          "high",
+          "low"
+        ],
+        "technique": "regex"
+      },
+      "id": "1001",
+      "is_parent_managed": false,
+      "license_type": "enterprise",
+      "matching_rules": {
+        "delimiter": "",
+        "proximity_distance": 50,
+        "proximity_keywords": [
+          "example-keyword"
+        ],
+        "regexes": [
+          {
+            "regex": "EX-[0-9]{6}",
+            "weight": 1
+          }
+        ]
+      },
+      "name": "example-employee-id",
+      "status": "active",
+      "tags": {
+        "classification": [
+          "example-class"
+        ],
+        "compliance": [],
+        "geography": []
+      },
+      "tenant_id": "0000000000",
+      "type": "custom",
+      "version": 3
+    },
+    {
+      "audit_metadata": {
+        "created_at": "2026-01-01T00:00:00Z",
+        "created_by": "system",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "updated_by": "system"
+      },
+      "description": "An example predefined pattern",
+      "detection_config": {
+        "supported_confidence_levels": [
+          "high"
+        ],
+        "technique": "ml"
+      },
+      "id": "11",
+      "is_parent_managed": false,
+      "license_type": "standard",
+      "name": "example-credit-card",
+      "status": "active",
+      "tenant_id": "0000000000",
+      "type": "predefined",
+      "version": 1
+    }
+  ],
+  "empty": false,
+  "first": true,
+  "last": true,
+  "number": 0,
+  "number_of_elements": 2,
+  "pageable": {
+    "offset": 0,
+    "page_number": 0,
+    "page_size": 50,
+    "paged": true,
+    "unpaged": false
+  },
+  "size": 50,
+  "sort": {
+    "empty": false,
+    "sorted": true,
+    "unsorted": false
+  },
+  "total_elements": 2,
+  "total_pages": 1
+}

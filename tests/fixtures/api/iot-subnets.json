@@ -1,0 +1,10 @@
+{
+  "api": "subnet",
+  "subnets": [
+    {"description": "An example subnet", "integrationInstanceName": "", "monitored": true, "name": "example-subnet", "parent": "192.0.0.0/16", "prefix": "192.0.2.0/24", "segmentId": null, "siteid": "32", "source": "manual", "static": false, "type": "subnet"},
+    {"description": "An example shared block", "integrationInstanceName": "", "monitored": true, "name": "example-block", "parent": null, "prefix": "198.51.100.0/24", "segmentId": "0000000000000000000000c1", "siteid": "", "source": "manual", "static": true, "type": "subnet"},
+    {"description": "An example shared block", "integrationInstanceName": "", "monitored": true, "name": "example-block", "parent": null, "prefix": "198.51.100.0/24", "segmentId": "0000000000000000000000c2", "siteid": "", "source": "manual", "static": true, "type": "subnet"}
+  ],
+  "total": 3,
+  "ver": "v4.0"
+}

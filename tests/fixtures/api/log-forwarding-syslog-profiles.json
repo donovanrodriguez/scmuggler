@@ -1,0 +1,10 @@
+{
+  "profiles": [
+    {
+      "destination": {"displayName": "example-syslog", "facility": "LOG_USER", "notification": "example@example.com", "outputDelimiter": ",", "outputFormat": "CSV", "port": 6514, "profileToken": "example-secret-value", "server": "192.0.2.10"},
+      "logtypes": [{"allColumns": true, "filter": "", "logtype": "firewall.traffic"}],
+      "profileId": "00000000-0000-0000-0000-0000000000e1",
+      "status": "active"
+    }
+  ]
+}

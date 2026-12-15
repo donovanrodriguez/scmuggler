@@ -1,0 +1,19 @@
+{
+  "api": "networkSegment",
+  "method": "GET",
+  "networkSegments": [
+    {
+      "_id": "0000000000000000000000b1",
+      "description": "An example segment",
+      "firewall": [{"applianceid": "000000000000001", "date": "2026-01-02T03:04:05Z"}],
+      "firewallsList": ["000000000000001"],
+      "name": "example-segment",
+      "segmentId": "0000000000000000000000c1",
+      "siteCreation": false,
+      "siteid": "32",
+      "tenantid": "example-tenant"
+    }
+  ],
+  "total": 1,
+  "ver": "v4.0"
+}

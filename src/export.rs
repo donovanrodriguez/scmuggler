@@ -938,6 +938,7 @@ pub fn pull(
     let tenant = match read_tenant {
         true => Some(pull_tenant(
             client,
+            tsg_id,
             verb,
             previous,
             &mut listed_ahead,
@@ -995,8 +996,10 @@ fn bound_note(c: &Collection) -> String {
 /// collection, the refusal ends the export instead, because a passing
 /// authorization failure must not remove exported config. Every listed revision goes into `ids`; the files hold the current
 /// revision of each object in canonical form.
+#[allow(clippy::too_many_arguments)]
 fn pull_tenant(
     client: &mut ScmClient,
+    tsg: &str,
     verb: &str,
     previous: Option<&Manifest>,
     listed_ahead: &mut Listings,
@@ -1021,26 +1024,45 @@ fn pull_tenant(
                 None => client.list_tenant(api, c),
             };
             let listed = listed.and_then(|mut raw| {
-                raw.retain(|item| c.holds(item));
+                let archived = |item: &Value| c.archived.is_some_and(|gone| gone(item));
+                raw.retain(|item| c.holds(item) && !archived(item));
                 if !c.detail.is_empty() {
-                    client.tenant_details(c, &mut raw)?;
+                    client.tenant_details(api, c, &mut raw)?;
                 }
                 Ok(raw)
             });
             match listed {
-                Ok(raw) => {
+                Ok(mut raw) => {
+                    c.own_tenant(&mut raw, tsg);
                     for listed in raw.iter().filter_map(|item| c.listed(item)) {
                         ids.record_tenant(api.name, c.name, listed);
+                    }
+                    let name_of = |from: &str, id: &str| {
+                        ids.tenant_objects(api.name, from)
+                            .find(|(_, revisions)| revisions.iter().any(|l| l.id == id))
+                            .map(|(name, _)| name.to_string())
+                    };
+                    if let Err(msg) = c.localize(&mut raw, &name_of) {
+                        eprintln!("failed");
+                        bail!(
+                            "{}: the listing of tenant {}/{}: {msg}",
+                            what(),
+                            api.name,
+                            c.name
+                        );
                     }
                     let current = match c.current(raw) {
                         Ok(current) => current,
                         Err(msg) => {
                             eprintln!("failed");
                             bail!(
-                                "{}: the listing of {} does not say which object is current: \
-                                 {msg}",
+                                "{}: the listing of tenant {}/{} does not say which object is \
+                                 current: {msg} (scmuggler tells the objects of this collection \
+                                 apart by {}, so two with one value cannot be exported)",
                                 what(),
-                                c.name
+                                api.name,
+                                c.name,
+                                c.key_names()
                             );
                         }
                     };
@@ -4332,11 +4354,11 @@ mod tests {
             let manifest = read(&out.join("manifest.yaml"));
             assert!(
                 manifest.contains(
-                    "tenant:\n  - api: airs\n    collections:\n      - topics\n      - profiles\n"
+                    "tenant:\n  - api: airs\n    collections:\n      - topics\n      - \
+                     profiles\n  - api: setup\n"
                 ),
-                "{manifest}"
+                "the AIRS entry has no unavailable list: {manifest}"
             );
-            assert!(!manifest.contains("unavailable"), "{manifest}");
 
             let revisions: Vec<(Option<u64>, &str)> = ids
                 .revisions("airs", "profiles", "example-profile")
@@ -4431,9 +4453,11 @@ mod tests {
                 .files
                 .iter()
                 .all(|(dir, _, _)| !dir.starts_with("tenant/airs")));
+            // Two for each product API, which the fake transport answers
+            // with HTTP 404 when nothing is queued.
             assert_eq!(
                 pulled.tenant_warnings.len(),
-                2,
+                12,
                 "{:?}",
                 pulled.tenant_warnings
             );
@@ -4521,8 +4545,9 @@ mod tests {
             assert_eq!(
                 text,
                 "export the tenant-level AI Security (Prisma AIRS) config: the listing of \
-                 profiles does not say which object is current: item 2 has the name and the \
-                 revision of an earlier item"
+                 tenant airs/profiles does not say which object is current: item 2 has the name \
+                 and the revision of an earlier item (scmuggler tells the objects of this \
+                 collection apart by `profile_name`, so two with one value cannot be exported)"
             );
             assert!(!text.contains("example-profile"));
             assert!(!out.exists());
@@ -6844,6 +6869,282 @@ mod tests {
             let data = m.snippets.unwrap();
             assert_eq!(data.exported.len(), 1);
             assert!(data.skipped.is_empty());
+        }
+    }
+
+    /// The product APIs of item 26 in an export.
+    mod item_26 {
+        use super::*;
+        use crate::scope::fixtures;
+
+        fn tenant() -> (ScmClient, FakeTransport) {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond(200, &folder_listing(&[("Shared", "")]));
+            for c in EXPORT_PATHS {
+                t.respond(200, &one_rule_or_object(c, "a"));
+            }
+            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            (client, t)
+        }
+
+        fn read(path: &Path) -> String {
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+
+        /// Every listing with its items in reverse order, so two exports
+        /// of one state see two orders.
+        fn reversed(body: &str) -> String {
+            let mut v = crate::json::parse(body).unwrap();
+            if let Value::Array(items) = &mut v {
+                items.reverse();
+            }
+            if let Some(fields) = v.as_object_mut() {
+                for value in fields.values_mut() {
+                    if let Value::Array(items) = value {
+                        items.reverse();
+                    }
+                }
+            }
+            v.to_string()
+        }
+
+        #[test]
+        fn the_product_apis_are_exported_without_secrets_ids_or_serial_numbers() {
+            let (mut client, t) = tenant();
+            fixtures::queue_all(&t);
+            let out = scratch("item26-export");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let mut files = Vec::new();
+            for (api, collection, _) in fixtures::PRODUCTS {
+                let path = out.join(format!("tenant/{api}/{collection}.yaml"));
+                let text = read(&path);
+                for gone in [
+                    "example-secret-value",
+                    "000000000000001",
+                    "0000000000000000000000c1",
+                    "profileId",
+                    "audit_metadata",
+                    "tenant_id",
+                    "siteid",
+                    "customAttributeId",
+                    "aggregated_permissions",
+                    "example-tenant",
+                ] {
+                    assert!(!text.contains(gone), "{gone} in {}: {text}", path.display());
+                }
+                files.push((api, collection, text));
+            }
+            let file = |api: &str, collection: &str| {
+                files
+                    .iter()
+                    .find(|(a, c, _)| **a == api && **c == collection)
+                    .map(|(_, _, text)| text.clone())
+                    .unwrap()
+            };
+            assert_eq!(
+                file("iot", "network-segments"),
+                "- description: An example segment\n  name: example-segment\n  site: example-site\n"
+            );
+            assert_eq!(
+                file("iot", "groups"),
+                "- name: example-country\n  parent: example-region\n- name: example-region\n"
+            );
+            assert_eq!(file("iot", "subnets").matches("prefix:").count(), 2);
+            assert!(file("iot", "subnets").contains("  site: example-site\n"));
+            assert!(file("log-forwarding", "syslog-profiles")
+                .contains("    profileToken: <secret not exported>\n"));
+            assert!(file("posture", "checks").contains("example-predefined-check"));
+            assert!(file("dlp", "data-patterns").contains("example-credit-card"));
+            assert!(file("dlp", "dictionaries").contains("example-two"));
+            let manifest = read(&out.join("manifest.yaml"));
+            assert!(
+                manifest.contains("  - api: iam\n    collections:\n      - custom-roles\n"),
+                "{manifest}"
+            );
+            assert_eq!(
+                manifest.matches("unavailable:").count(),
+                1,
+                "only AIRS: {manifest}"
+            );
+            let first = urls_of(&t);
+            assert_eq!(
+                first,
+                [
+                    "GET https://api.dlp.paloaltonetworks.com/v2/api/data-patterns?page=0&size=50&sort=id%2Casc",
+                    "GET https://api.dlp.paloaltonetworks.com/v2/api/dictionaries?keywords=true&page=0&size=50&sort=id%2Casc",
+                    "GET https://api.dlp.paloaltonetworks.com/v2/api/document-types?page=0&size=50&sort=id%2Casc",
+                    "GET https://api.dlp.paloaltonetworks.com/v2/api/edm-datasets?page=0&size=50&sort=id%2Casc",
+                    "GET https://api.dlp.paloaltonetworks.com/v2/api/data-profiles?page=0&size=50&sort=id%2Casc",
+                    "GET https://api.dlp.paloaltonetworks.com/v2/api/data-filtering-profiles?page=0&size=50&sort=id%2Casc",
+                    "GET https://api.dlp.paloaltonetworks.com/v2/api/peripherals?page=0&size=50&sort=id%2Casc",
+                    "GET https://api.dlp.paloaltonetworks.com/v2/api/endpoint-policies?page=0&size=50&sort=id%2Casc",
+                    "GET https://api.dlp.paloaltonetworks.com/v2/api/ocr",
+                    "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/organization?type=group",
+                    "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/site",
+                    "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/networkSegment?offset=0&pagelength=1000",
+                    "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/subnet?flat=true&offset=0&pagelength=1000",
+                    "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/customAttributes?type=user",
+                    "GET https://api.sase.paloaltonetworks.com/logging-service/logforwarding/v1/syslog-profiles?resultSize=100",
+                    "GET https://api.sase.paloaltonetworks.com/logging-service/logforwarding/v1/https-profiles?resultSize=100",
+                    "GET https://api.sase.paloaltonetworks.com/logging-service/logforwarding/v1/email-profiles?resultSize=100",
+                    "GET https://api.strata.paloaltonetworks.com/posture/checks/v1/all-checks?limit=200&offset=0",
+                    "GET https://api.sase.paloaltonetworks.com/iam/v1/custom_roles",
+                ],
+                "one listing per collection and nothing else"
+            );
+        }
+
+        fn urls_of(t: &FakeTransport) -> Vec<String> {
+            ["dlp", "iot", "log-forwarding", "posture", "iam"]
+                .iter()
+                .flat_map(|api| t.api_requests(api))
+                .map(|r| format!("{} {}", r.method, r.url))
+                .collect()
+        }
+
+        #[test]
+        fn two_listing_orders_give_byte_identical_product_files() {
+            let mut trees = Vec::new();
+            for (i, order) in [false, true].iter().enumerate() {
+                let (mut client, t) = tenant();
+                for (api, _, body) in fixtures::PRODUCTS {
+                    match order {
+                        true => t.respond_api(api, 200, &reversed(body)),
+                        false => t.respond_api(api, 200, body),
+                    };
+                }
+                let out = scratch(&format!("item26-order-{i}"));
+                export(&mut client, "0", &out, &[]).unwrap();
+                let tree: Vec<String> = fixtures::PRODUCTS
+                    .iter()
+                    .map(|(api, c, _)| read(&out.join(format!("tenant/{api}/{c}.yaml"))))
+                    .collect();
+                trees.push(tree);
+            }
+            assert_eq!(trees[0], trees[1]);
+        }
+
+        #[test]
+        fn a_segment_that_names_an_unknown_site_stops_the_export() {
+            let (mut client, t) = tenant();
+            for (api, c, body) in fixtures::PRODUCTS {
+                match (*api, *c) {
+                    ("iot", "sites") => t.respond_api(api, 200, r#"{"list": [], "total": 0}"#),
+                    _ => t.respond_api(api, 200, body),
+                };
+            }
+            let out = scratch("item26-unknown-site");
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(
+                    "the listing of tenant iot/network-segments: item 0 names an object of `sites` by an \
+                     id its listing does not hold"
+                ),
+                "{err:#}"
+            );
+            assert!(!out.join("manifest.yaml").exists());
+        }
+
+        /// A 503 (what the lab tenant answered for TLS Protect Cloud) is no
+        /// missing product: the export fails with the server's status.
+        #[test]
+        fn a_503_on_the_first_page_of_a_product_fails_the_export() {
+            let (mut client, t) = tenant();
+            t.respond_api("dlp", 503, "service unavailable");
+            let out = scratch("item26-503");
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            assert!(format!("{err:#}").contains("HTTP 503"), "{err:#}");
+            assert!(!out.join("manifest.yaml").exists());
+        }
+
+        /// Two sites with one `external_id` cannot be told apart, so the
+        /// export stops and names the API, the collection, and the key.
+        #[test]
+        fn two_objects_with_one_name_stop_the_export_with_the_api_and_the_key() {
+            let (mut client, t) = tenant();
+            for (api, c, body) in fixtures::PRODUCTS {
+                match (*api, *c) {
+                    ("iot", "sites") => t.respond_api(
+                        api,
+                        200,
+                        r#"{"list": [{"external_id": "s", "siteid": "1"},
+                                     {"external_id": "s", "siteid": "2"}], "total": 2}"#,
+                    ),
+                    _ => t.respond_api(api, 200, body),
+                };
+            }
+            let out = scratch("item26-twice");
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                "export the tenant-level Device Security (IoT) config: the listing of tenant \
+                 iot/sites does not say which object is current: item 1 has the name of an \
+                 earlier item (scmuggler tells the objects of this collection apart by \
+                 `external_id`, so two with one value cannot be exported)"
+            );
+        }
+
+        /// A data pattern the server keeps as deleted is left out, also of
+        /// the ids, and a pattern of that name created again is exported.
+        #[test]
+        fn a_deleted_pattern_is_no_object_of_the_snapshot() {
+            let (mut client, t) = tenant();
+            for (api, c, body) in fixtures::PRODUCTS {
+                match (*api, *c) {
+                    ("dlp", "data-patterns") => t.respond_api(
+                        api,
+                        200,
+                        r#"{"content": [
+                            {"id": "1", "name": "p", "type": "custom", "status": "deleted",
+                             "description": "old"},
+                            {"id": "2", "name": "p", "type": "custom", "status": "active",
+                             "description": "new"},
+                            {"id": "3", "name": "q", "type": "predefined",
+                             "status": "deprecated"}],
+                           "number": 0, "size": 50, "total_elements": 3}"#,
+                    ),
+                    _ => t.respond_api(api, 200, body),
+                };
+            }
+            let out = scratch("item26-archived");
+            let ids = export(&mut client, "0", &out, &[]).unwrap();
+            let text = read(&out.join("tenant/dlp/data-patterns.yaml"));
+            assert_eq!(
+                text,
+                "- description: new\n  name: p\n  type: custom\n- name: q\n  type: predefined\n"
+            );
+            let listed: Vec<&str> = ids
+                .revisions("dlp", "data-patterns", "p")
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect();
+            assert_eq!(listed, ["2"]);
+        }
+
+        /// The posture checks of the lab tenant list one name for several
+        /// platforms, equal copies, and locked copies with other content;
+        /// none of it stops the export.
+        #[test]
+        fn posture_checks_with_repeated_names_are_exported() {
+            let (mut client, t) = tenant();
+            for (api, c, body) in fixtures::PRODUCTS {
+                match (*api, *c) {
+                    ("posture", "checks") => t.respond_api(
+                        api,
+                        200,
+                        include_str!("../tests/fixtures/api/posture-checks-duplicates.json"),
+                    ),
+                    _ => t.respond_api(api, 200, body),
+                };
+            }
+            let out = scratch("item26-posture-twice");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let text = read(&out.join("tenant/posture/checks.yaml"));
+            assert_eq!(text.matches("name: example-twice").count(), 2, "{text}");
+            assert_eq!(text.matches("name: example-equal").count(), 1, "{text}");
+            assert_eq!(text.matches("name: example-differ").count(), 2, "{text}");
+            assert!(text.find("first copy").unwrap() < text.find("second copy").unwrap());
         }
     }
 }

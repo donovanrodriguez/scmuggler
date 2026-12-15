@@ -1,0 +1,70 @@
+{
+  "data": [
+    {
+      "action": "alert",
+      "description": "An example check listed for two platforms",
+      "id": "00000000-0000-0000-0000-0000000001a1",
+      "management_type": "cloud",
+      "name": "example-twice",
+      "object_type": "security_rule",
+      "rationale": "Example rationale",
+      "severity": "High",
+      "type": "predefined"
+    },
+    {
+      "action": "alert",
+      "description": "An example check listed for two platforms",
+      "id": "00000000-0000-0000-0000-0000000001a2",
+      "management_type": "panorama",
+      "name": "example-twice",
+      "object_type": "panorama_security_rule",
+      "rationale": "Example rationale",
+      "severity": "High",
+      "type": "predefined"
+    },
+    {
+      "action": "alert",
+      "description": "An example check listed twice with one content",
+      "id": "00000000-0000-0000-0000-0000000001b1",
+      "management_type": "ngfw",
+      "name": "example-equal",
+      "object_type": "address",
+      "severity": "Warning",
+      "type": "predefined"
+    },
+    {
+      "action": "alert",
+      "description": "An example check listed twice with one content",
+      "id": "00000000-0000-0000-0000-0000000001b2",
+      "management_type": "ngfw",
+      "name": "example-equal",
+      "object_type": "address",
+      "severity": "Warning",
+      "type": "predefined"
+    },
+    {
+      "action": "alert",
+      "description": "An example check listed twice with other content, first copy",
+      "id": "00000000-0000-0000-0000-0000000001c1",
+      "management_type": "cloud",
+      "name": "example-differ",
+      "object_type": "address",
+      "severity": "Informational",
+      "type": "predefined"
+    },
+    {
+      "action": "alert",
+      "description": "An example check listed twice with other content, second copy",
+      "id": "00000000-0000-0000-0000-0000000001c2",
+      "impact": "Example impact",
+      "management_type": "cloud",
+      "name": "example-differ",
+      "object_type": "address",
+      "severity": "Informational",
+      "type": "predefined"
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 6
+}

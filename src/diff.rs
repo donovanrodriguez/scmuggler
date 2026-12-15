@@ -795,11 +795,29 @@ impl Snapshot {
         let mut loaded = Loaded::default();
         let mut copies: BTreeMap<String, usize> = BTreeMap::new();
         let mut nameless = 0usize;
+        // Tenant-level keys that more than one locked object holds: such
+        // copies are never written, so they are matched by their content.
+        let mut by_content: BTreeSet<String> = BTreeSet::new();
+        if let Some(c) = place.tenant_collection() {
+            let mut seen: BTreeMap<String, (usize, bool)> = BTreeMap::new();
+            for v in &items {
+                if let Some(key) = c.key_of(v) {
+                    let entry = seen.entry(key).or_insert((0, true));
+                    entry.0 += 1;
+                    entry.1 &= c.is_locked(v);
+                }
+            }
+            by_content = seen
+                .into_iter()
+                .filter(|(_, (n, locked))| *n > 1 && *locked)
+                .map(|(key, _)| key)
+                .collect();
+        }
         for v in items {
             let mut object = match place.tenant_collection() {
-                // A tenant-level object has its own name key and no folder.
+                // A tenant-level object has its own key and no folder.
                 Some(c) => ObjectKey {
-                    name: c.name_of(&v).map(str::to_string),
+                    name: c.key_of(&v),
                     folder: String::new(),
                     snippet: None,
                 },
@@ -811,7 +829,13 @@ impl Snapshot {
             {
                 object.snippet = None;
             }
-            let content = match object.name {
+            let content = match &object.name {
+                Some(key) if by_content.contains(key) => {
+                    let text = v.to_string();
+                    let seen = copies.entry(text.clone()).or_default();
+                    *seen += 1;
+                    Some((text, *seen - 1))
+                }
                 Some(_) => None,
                 None => {
                     nameless += 1;
@@ -5671,6 +5695,125 @@ mod tests {
                     "no differences in what was compared; 1 marked `?` not compared",
                 ]
             );
+        }
+    }
+
+    /// The product APIs of item 26 in a comparison.
+    mod item_26 {
+        use super::*;
+        use crate::scope::fixtures;
+
+        #[test]
+        fn a_snapshot_of_the_product_apis_diffs_clean_and_a_tenant_change_shows() {
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let base = scratch("item26-diff");
+            let snap = base.join("snap");
+            let (mut exporter, t) = tenant.client(&["Shared"]);
+            fixtures::queue_all(&t);
+            export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+
+            let (client, t) = tenant.client(&["Shared"]);
+            fixtures::queue_all(&t);
+            let side = snap.to_str().unwrap();
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(result.unwrap(), "{out}");
+            assert_eq!(lines(&out)[2], "no differences");
+
+            let (client, t) = tenant.client(&["Shared"]);
+            for (api, c, body) in fixtures::PRODUCTS {
+                match (*api, *c) {
+                    ("iot", "sites") => t.respond_api(
+                        api,
+                        200,
+                        &body.replace("\"An example site\"", "\"Another site\""),
+                    ),
+                    ("iam", "custom-roles") => {
+                        t.respond_api(api, 200, r#"{"count": 0, "items": []}"#)
+                    }
+                    _ => t.respond_api(api, 200, body),
+                };
+            }
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(!result.unwrap(), "{out}");
+            let shown = lines(&out);
+            assert!(shown.contains(&"M tenant iot/sites/example-site"), "{out}");
+            assert!(
+                shown.contains(&"D tenant iam/custom-roles/example_viewer"),
+                "{out}"
+            );
+            assert!(out.contains("-description: An example site\n"), "{out}");
+        }
+
+        /// A snapshot from before item 26 holds none of the product APIs, so
+        /// a tenant that has them gets one `?` line each and no add.
+        #[test]
+        fn an_older_snapshot_gets_one_line_per_product_api() {
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let base = scratch("item26-older");
+            let snap = base.join("snap");
+            let (mut exporter, _) = tenant.client(&["Shared"]);
+            export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+            let mut manifest = crate::snapshot::read_manifest(&snap).unwrap();
+            if let Some(entries) = manifest.tenant.as_mut() {
+                entries.retain(|e| e.api == "airs" || e.api == "setup");
+            }
+            crate::snapshot::write_manifest(&snap, &manifest).unwrap();
+
+            let (client, t) = tenant.client(&["Shared"]);
+            fixtures::queue_all(&t);
+            let side = snap.to_str().unwrap();
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(!result.unwrap(), "{out}");
+            for api in ["dlp", "iot", "log-forwarding", "posture", "iam"] {
+                assert!(
+                    out.contains(&format!("? tenant {api}: not exported to")),
+                    "{out}"
+                );
+            }
+            assert!(!out.contains("\nA "), "{out}");
+        }
+
+        /// Locked copies of one posture check with other content are
+        /// compared by their content: the same copies on both sides are no
+        /// difference, and a changed copy is a delete and an add.
+        #[test]
+        fn locked_copies_of_one_key_are_compared_as_a_set() {
+            let dup = include_str!("../tests/fixtures/api/posture-checks-duplicates.json");
+            let queue = |t: &FakeTransport, posture: &str| {
+                for (api, c, body) in fixtures::PRODUCTS {
+                    match (*api, *c) {
+                        ("posture", "checks") => t.respond_api(api, 200, posture),
+                        _ => t.respond_api(api, 200, body),
+                    };
+                }
+            };
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let base = scratch("item26-posture-set");
+            let snap = base.join("snap");
+            let (mut exporter, t) = tenant.client(&["Shared"]);
+            queue(&t, dup);
+            export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+            let side = snap.to_str().unwrap();
+
+            let (client, t) = tenant.client(&["Shared"]);
+            queue(&t, dup);
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(result.unwrap(), "{out}");
+
+            let (client, t) = tenant.client(&["Shared"]);
+            queue(&t, &dup.replace("second copy", "third copy"));
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(!result.unwrap(), "{out}");
+            let shown = lines(&out);
+            assert!(
+                shown.contains(&"D tenant posture/checks/example-differ (cloud, address)"),
+                "{out}"
+            );
+            assert!(
+                shown.contains(&"A tenant posture/checks/example-differ (cloud, address)"),
+                "{out}"
+            );
+            assert!(!out.contains("example-twice"), "{out}");
         }
     }
 }

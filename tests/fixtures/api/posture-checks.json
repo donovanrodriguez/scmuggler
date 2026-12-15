@@ -1,0 +1,32 @@
+{
+  "data": [
+    {
+      "action": "alert",
+      "created_at": "2026-01-02T03:04:05Z",
+      "data": {"condition": "example-condition"},
+      "description": "An example custom check",
+      "id": "00000000-0000-0000-0000-0000000000f1",
+      "management_type": "cloud",
+      "name": "example-custom-check",
+      "object_type": "security_rule",
+      "severity": "Warning",
+      "type": "custom",
+      "updated_at": "2026-01-02T03:04:05Z"
+    },
+    {
+      "created_at": "2026-01-01T00:00:00Z",
+      "description": "An example predefined check",
+      "id": "00000000-0000-0000-0000-0000000000f2",
+      "management_type": "cloud",
+      "name": "example-predefined-check",
+      "object_type": "address",
+      "recommendation": "Example recommendation",
+      "severity": "High",
+      "type": "predefined",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

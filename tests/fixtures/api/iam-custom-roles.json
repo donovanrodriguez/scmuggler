@@ -1,0 +1,15 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "aggregated_permissions": ["example.config.get", "example.config.put"],
+      "description": "An example custom role",
+      "id": "example_viewer:0000000000",
+      "label": "Example Viewer",
+      "name": "example_viewer",
+      "permission_sets": [{"access_types": ["read"], "id": "example.config"}],
+      "permissions": ["example.config.get"],
+      "tsg_id": "0000000000"
+    }
+  ]
+}

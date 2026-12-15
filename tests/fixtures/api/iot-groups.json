@@ -1,0 +1,9 @@
+{
+  "api": "getOrganization",
+  "list": [
+    {"name": "example-region", "parent": "example-tenant", "path": ["example-tenant", "example-region"], "type": "group"},
+    {"name": "example-country", "parent": "example-region", "path": ["example-tenant", "example-region", "example-country"], "type": "group"}
+  ],
+  "total": 2,
+  "ver": "v4.0"
+}

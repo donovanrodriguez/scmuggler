@@ -1,0 +1,16 @@
+{
+  "profiles": [
+    {
+      "destination": {"clientAuth": {"hecToken": "example-secret-value"}, "clientAuthType": "Splunk", "displayName": "example-splunk", "payloadFormat": "ARRAY_JSON", "uri": "https://example.com/services/collector"},
+      "logtypes": [{"allColumns": false, "includedColumns": ["log_time", "vsys"], "logtype": "firewall.threat"}],
+      "profileId": "00000000-0000-0000-0000-0000000000e2",
+      "status": "active"
+    },
+    {
+      "destination": {"clientAuth": {"password": "example-secret-value", "username": "example-user"}, "clientAuthType": "Basic", "displayName": "example-basic", "payloadFormat": "STACKED_JSON", "uri": "https://example.com/logs"},
+      "logtypes": [{"allColumns": true, "logtype": "firewall.traffic"}],
+      "profileId": "00000000-0000-0000-0000-0000000000e3",
+      "status": "pending"
+    }
+  ]
+}

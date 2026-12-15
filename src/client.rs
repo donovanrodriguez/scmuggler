@@ -30,7 +30,7 @@ use crate::http::{self, HttpError, Method, Request, Response, Transport};
 use crate::json::{self, Value};
 use crate::reqwest_transport::ReqwestTransport;
 use crate::retry::RetryTransport;
-use crate::scope::{Paging, TenantApi, TenantCollection};
+use crate::scope::{self, At, IdShape, Paging, Part, Reply, TenantApi, TenantCollection};
 use std::fmt;
 
 const BASE_URL: &str = "https://api.strata.paloaltonetworks.com";
@@ -2324,6 +2324,18 @@ impl ScmClient {
 
     /// Pages through `path` with `limit` and `offset` appended to `base`.
     fn list_paged(&mut self, path: &str, base: &[(&str, &str)]) -> Result<Vec<Value>, ClientError> {
+        self.list_paged_in(path, base, &[])
+    }
+
+    /// `list_paged`, where a status of `absent` on the first page becomes
+    /// `ClientError::TenantApiUnavailable` (a tenant-level product the
+    /// tenant does not have).
+    fn list_paged_in(
+        &mut self,
+        path: &str,
+        base: &[(&str, &str)],
+        absent: &[u16],
+    ) -> Result<Vec<Value>, ClientError> {
         let fail = |msg: String| ClientError::Pagination {
             path: path.to_string(),
             msg,
@@ -2338,7 +2350,18 @@ impl ScmClient {
             let off = offset.to_string();
             let mut query = base.to_vec();
             query.extend([("limit", limit.as_str()), ("offset", off.as_str())]);
-            let mut body = self.get_json(path, &query)?;
+            let mut body = match self.get_json(path, &query) {
+                Err(ClientError::Status { status, body, .. })
+                    if offset == 0 && absent.contains(&status) =>
+                {
+                    return Err(ClientError::TenantApiUnavailable {
+                        path: path.to_string(),
+                        status,
+                        body,
+                    })
+                }
+                other => other?,
+            };
             let total = body.get("total").and_then(Value::as_u64);
             match (first_total, total) {
                 (None, Some(t)) => first_total = Some(t),
@@ -2641,23 +2664,293 @@ impl ScmClient {
     /// `next_offset` other than 0 after the last item are all errors. An
     /// item that is not a JSON object is an error too.
     ///
-    /// HTTP 403 and 404 on the first page become
-    /// `ClientError::TenantApiUnavailable`; on a later page they are an
-    /// ordinary error, because the API answered before.
+    /// A status of `TenantApi::absent_when` on the first page becomes
+    /// `ClientError::TenantApiUnavailable`; on a later page it is an
+    /// ordinary error, because the API answered before. Every other status
+    /// fails the listing.
+    ///
+    /// The other list shapes of `Paging` are read by `list_single`,
+    /// `list_spring`, and `list_offset`, with the same rule: the listing is
+    /// complete or it is an error.
     pub fn list_tenant(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
     ) -> Result<Vec<Value>, ClientError> {
-        if api.paging == Paging::OffsetWithTotal {
-            let usual = std::mem::replace(
-                &mut self.page_size,
-                self.tenant_page_size.unwrap_or(api.page_size),
-            );
-            let listed = self.list_paged(c.list_path, &[]);
-            self.page_size = usual;
-            return listed;
+        let size = self.tenant_page_size.unwrap_or(api.page_size);
+        match c.paging.unwrap_or(api.paging) {
+            Paging::OffsetWithTotal => {
+                let usual = std::mem::replace(&mut self.page_size, size);
+                let listed = self.list_paged_in(c.list_path, c.query, api.absent_when);
+                self.page_size = usual;
+                listed
+            }
+            Paging::OffsetWithTotalItems => self.list_total_items(api, c),
+            Paging::Single { size: param, count } => self.list_single(api, c, param, count),
+            Paging::SpringPage => self.list_spring(api, c),
+            Paging::Offset { limit } => self.list_offset(api, c, limit),
         }
+    }
+
+    /// One GET of a tenant-level listing. A status of `absent_when` on the
+    /// first page means the tenant does not have the product.
+    fn tenant_page(
+        &mut self,
+        api: &TenantApi,
+        path: &str,
+        query: &[(&str, &str)],
+        first: bool,
+    ) -> Result<Value, ClientError> {
+        let resp = match self.send_to(api.base_url, Method::Get, path, query, None) {
+            Err(ClientError::Status { status, body, .. })
+                if first && api.absent_when.contains(&status) =>
+            {
+                return Err(ClientError::TenantApiUnavailable {
+                    path: path.to_string(),
+                    status,
+                    body,
+                })
+            }
+            other => other?,
+        };
+        parse_body(Method::Get, path, &resp)
+    }
+
+    /// `Paging::Single`: one request, whose items are under `list_key` or
+    /// are the answer itself.
+    fn list_single(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        size: Option<&str>,
+        count: Option<&str>,
+    ) -> Result<Vec<Value>, ClientError> {
+        let path = c.list_path;
+        let limit = self.tenant_page_size.unwrap_or(api.page_size);
+        let shown = limit.to_string();
+        let mut query = c.query.to_vec();
+        if let Some(param) = size {
+            query.push((param, shown.as_str()));
+        }
+        let mut body = self.tenant_page(api, path, &query, true)?;
+        let counted = count.and_then(|k| body.get(k)).and_then(Value::as_u64);
+        let items = match &mut body {
+            Value::Array(items) => std::mem::take(items),
+            other => tenant_items(other, c, 0)?,
+        };
+        check_objects(&items, c, 0)?;
+        let fail = |msg: String| ClientError::Pagination {
+            path: path.to_string(),
+            msg,
+        };
+        if let Some(counted) = counted.filter(|n| *n != items.len() as u64) {
+            return Err(fail(format!(
+                "the response holds {} items and says {counted}",
+                items.len()
+            )));
+        }
+        if size.is_some() && items.len() >= limit {
+            return Err(fail(format!(
+                "the response holds {} items, as many as were asked for, so it may be cut off",
+                items.len()
+            )));
+        }
+        Ok(items)
+    }
+
+    /// `Paging::SpringPage`: `page`, `size`, and `sort=<id key>,asc` in the
+    /// query, and paging until `total_elements` items have arrived. Without
+    /// a sort the live DLP API answered pages that overlap. An echoed page
+    /// `number` that differs from the request, a total that changes, an
+    /// empty page before the total is reached, a page identical to the one
+    /// before, an id seen twice, and more items than the total are errors.
+    /// The server may answer with a smaller page than was asked for (the
+    /// DLP API caps `size` at 50) and says so in `size`: that size must stay
+    /// the same, no page may hold more, and a page before the last must
+    /// hold exactly that many.
+    fn list_spring(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+    ) -> Result<Vec<Value>, ClientError> {
+        let path = c.list_path;
+        let fail = |msg: String| ClientError::Pagination {
+            path: path.to_string(),
+            msg,
+        };
+        let size = self.tenant_page_size.unwrap_or(api.page_size).to_string();
+        let sort = format!("{},asc", c.id_key);
+        let mut items: Vec<Value> = Vec::new();
+        let mut prev: Vec<Value> = Vec::new();
+        let mut first_total: Option<u64> = None;
+        let mut first_size: Option<u64> = None;
+        let mut ids = std::collections::HashSet::new();
+        for page_number in 0..self.max_pages {
+            let shown = page_number.to_string();
+            let mut query = c.query.to_vec();
+            query.extend([("page", shown.as_str()), ("size", size.as_str())]);
+            if !c.id_key.is_empty() {
+                query.push(("sort", sort.as_str()));
+            }
+            let mut body = self.tenant_page(api, path, &query, page_number == 0)?;
+            let total = ["total_elements", "totalElements"]
+                .iter()
+                .find_map(|k| body.get(k).and_then(Value::as_u64))
+                .ok_or_else(|| fail("the response has no total_elements".to_string()))?;
+            match first_total {
+                None => first_total = Some(total),
+                Some(first) if first != total => {
+                    return Err(fail(format!(
+                        "total_elements changed from {first} to {total} during the listing; the \
+                         collection changed while it was being read, so retry"
+                    )))
+                }
+                Some(_) => {}
+            }
+            if let Some(n) = body.get("number").and_then(Value::as_u64) {
+                if n != page_number as u64 {
+                    return Err(fail(format!(
+                        "requested page {page_number} but the response says page {n}"
+                    )));
+                }
+            }
+            let page = tenant_items(&mut body, c, items.len())?;
+            check_objects(&page, c, items.len())?;
+            if page.is_empty() {
+                return match (items.len() as u64) < total {
+                    true => Err(fail(format!(
+                        "server returned an empty page after {} of {total} items",
+                        items.len()
+                    ))),
+                    false => Ok(items),
+                };
+            }
+            if page == prev {
+                return Err(fail(format!(
+                    "page {page_number} repeats the previous page; the server may be ignoring \
+                     the page number"
+                )));
+            }
+            check_ids(&page, c, &mut ids).map_err(fail)?;
+            let echoed = body.get("size").and_then(Value::as_u64);
+            if let Some(echoed) = echoed {
+                match first_size {
+                    None => first_size = Some(echoed),
+                    Some(first) if first != echoed => {
+                        return Err(fail(format!(
+                            "the page size changed from {first} to {echoed} during the listing"
+                        )))
+                    }
+                    Some(_) => {}
+                }
+                if page.len() as u64 > echoed {
+                    return Err(fail(format!(
+                        "page {page_number} holds {} items, but the response says size {echoed}",
+                        page.len()
+                    )));
+                }
+            }
+            items.extend_from_slice(&page);
+            let got = items.len() as u64;
+            if got > total {
+                return Err(fail(format!(
+                    "{got} items arrived, but the response says total_elements {total}"
+                )));
+            }
+            if got == total {
+                return Ok(items);
+            }
+            if let Some(echoed) = echoed.filter(|e| (page.len() as u64) < *e) {
+                return Err(fail(format!(
+                    "page {page_number} holds {} items before the end, but the response says \
+                     size {echoed}",
+                    page.len()
+                )));
+            }
+            prev = page;
+        }
+        Err(fail(format!(
+            "stopped after {} pages and {} items without reaching the end",
+            self.max_pages,
+            items.len()
+        )))
+    }
+
+    /// `Paging::Offset`: `offset` and the page size under `limit`, until a
+    /// page holds fewer items than were asked for. A page identical to the
+    /// one before and an id seen twice are errors. When the answer has a
+    /// numeric `total`, it must stay the same on every page and equal the
+    /// number of items at the end; an answer without one is taken as it is.
+    fn list_offset(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        limit: &str,
+    ) -> Result<Vec<Value>, ClientError> {
+        let path = c.list_path;
+        let fail = |msg: String| ClientError::Pagination {
+            path: path.to_string(),
+            msg,
+        };
+        let size = self.tenant_page_size.unwrap_or(api.page_size);
+        let shown = size.to_string();
+        let mut items: Vec<Value> = Vec::new();
+        let mut prev: Vec<Value> = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut first_total: Option<u64> = None;
+        for _ in 0..self.max_pages {
+            let offset = items.len();
+            let off = offset.to_string();
+            let mut query = c.query.to_vec();
+            query.extend([("offset", off.as_str()), (limit, shown.as_str())]);
+            let mut body = self.tenant_page(api, path, &query, offset == 0)?;
+            if let Some(total) = body.get("total").and_then(Value::as_u64) {
+                match first_total {
+                    None => first_total = Some(total),
+                    Some(first) if first != total => {
+                        return Err(fail(format!(
+                            "total changed from {first} to {total} during the listing; the \
+                             collection changed while it was being read, so retry"
+                        )))
+                    }
+                    Some(_) => {}
+                }
+            }
+            let page = tenant_items(&mut body, c, offset)?;
+            check_objects(&page, c, offset)?;
+            if !page.is_empty() && page == prev {
+                return Err(fail(format!(
+                    "page at offset {offset} repeats the previous page; the server may be \
+                     ignoring offset"
+                )));
+            }
+            check_ids(&page, c, &mut ids).map_err(fail)?;
+            let short = page.len() < size;
+            items.extend_from_slice(&page);
+            if short {
+                return match first_total.filter(|t| *t != items.len() as u64) {
+                    Some(total) => Err(fail(format!(
+                        "{} items arrived, but the response says total {total}",
+                        items.len()
+                    ))),
+                    None => Ok(items),
+                };
+            }
+            prev = page;
+        }
+        Err(fail(format!(
+            "stopped after {} pages and {} items without reaching the end",
+            self.max_pages,
+            items.len()
+        )))
+    }
+
+    /// `Paging::OffsetWithTotalItems` (see `list_tenant`).
+    fn list_total_items(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+    ) -> Result<Vec<Value>, ClientError> {
         let path = c.list_path;
         let fail = |msg: String| ClientError::Pagination {
             path: path.to_string(),
@@ -2676,23 +2969,9 @@ impl ScmClient {
         for _ in 0..self.max_pages {
             let offset = items.len();
             let off = offset.to_string();
-            let query = [("offset", off.as_str()), ("limit", limit.as_str())];
-            let resp = match self.send_to(api.base_url, Method::Get, path, &query, None) {
-                // Only the first page can say that the API is not there.
-                Err(ClientError::Status {
-                    status: status @ (403 | 404),
-                    body,
-                    ..
-                }) if offset == 0 => {
-                    return Err(ClientError::TenantApiUnavailable {
-                        path: path.to_string(),
-                        status,
-                        body,
-                    })
-                }
-                other => other?,
-            };
-            let mut body = parse_body(Method::Get, path, &resp)?;
+            let mut query = c.query.to_vec();
+            query.extend([("offset", off.as_str()), ("limit", limit.as_str())]);
+            let mut body = self.tenant_page(api, path, &query, offset == 0)?;
             let pagination = body.get("pagination");
             let total = pagination
                 .and_then(|p| p.get("total_items"))
@@ -2791,6 +3070,7 @@ impl ScmClient {
     /// go through the prefetch workers first.
     pub fn tenant_details(
         &mut self,
+        api: &TenantApi,
         c: &TenantCollection,
         items: &mut [Value],
     ) -> Result<(), ClientError> {
@@ -2804,12 +3084,13 @@ impl ScmClient {
         let urls: Vec<String> = paths
             .iter()
             .flatten()
-            .map(|path| format!("{BASE_URL}{path}"))
+            .map(|path| format!("{}{path}", api.base_url))
             .collect();
         self.prefetch_urls(urls)?;
         for (item, path) in items.iter_mut().zip(&paths) {
             let Some(path) = path else { continue };
-            let detail = self.get_json(path, &[])?;
+            let resp = self.send_to(api.base_url, Method::Get, path, &[], None)?;
+            let detail = parse_body(Method::Get, path, &resp)?;
             let (Some(fields), Value::Object(found)) = (item.as_object_mut(), detail) else {
                 continue;
             };
@@ -2822,54 +3103,97 @@ impl ScmClient {
         Ok(())
     }
 
-    /// Creates an object in a tenant-level collection and returns the
-    /// object the server stored, which carries the new id.
-    /// `POST <create_path>` with `body` as it is; the caller builds it with
-    /// `TenantCollection::write_body`. Sent once.
+    /// Creates an object in a tenant-level collection: `POST <create_path>`
+    /// with `body`, which the caller builds with
+    /// `TenantCollection::write_body`, as an array of the one object when
+    /// the collection is `wrap`. Returns what the answer says of the stored
+    /// object (see `TenantCollection::create_reply`): the object, an object
+    /// with only its id, or nothing. Sent once. A collection that is never
+    /// created in, and a body with a value at a secret path, are refused
+    /// before anything is sent.
     pub fn tenant_create(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
         body: &Value,
-    ) -> Result<Value, ClientError> {
-        tenant_body(body)?;
-        let resp = self.send_to(api.base_url, Method::Post, c.create_path, &[], Some(body))?;
-        parse_object(Method::Post, c.create_path, &resp)
+    ) -> Result<Option<Value>, ClientError> {
+        if !c.creates || c.create_path.is_empty() {
+            return Err(never(api, c, "creates"));
+        }
+        tenant_body(c, body)?;
+        let sent = wrapped(c, body.clone());
+        let resp = self.send_to(api.base_url, Method::Post, c.create_path, &[], Some(&sent))?;
+        tenant_reply(c, c.create_reply, Method::Post, c.create_path, &resp)
     }
 
-    /// Replaces the object `id` of a tenant-level collection and returns
-    /// the stored object: `PUT <update_path>/<id>`. Sent once.
+    /// Replaces an object of a tenant-level collection. The request names
+    /// the object as `TenantCollection::update_at` says: `PUT
+    /// <update_path>/<id>`, `PUT <update_path>/<name>`, or `PUT
+    /// <update_path>` with the id or the name added to the body. With
+    /// `TenantCollection::etag`, the object is read by id first and the PUT
+    /// sends the etag that answer carries. Sent once; returns as
+    /// `tenant_create` does.
     pub fn tenant_update(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
         id: &str,
+        name: &str,
         body: &Value,
-    ) -> Result<Value, ClientError> {
-        let path = item_path(c.update_path, id)?;
-        tenant_body(body)?;
-        let resp = self.send_to(api.base_url, Method::Put, &path, &[], Some(body))?;
-        parse_object(Method::Put, &path, &resp)
+    ) -> Result<Option<Value>, ClientError> {
+        if !c.changes || c.update_path.is_empty() {
+            return Err(never(api, c, "updates"));
+        }
+        tenant_body(c, body)?;
+        let (path, query, extra) = addressed(c, c.update_at, c.update_path, id, name)?;
+        let mut body = body.clone();
+        if let (Some(extra), Some(fields)) = (extra, body.as_object_mut()) {
+            fields.extend(extra);
+        }
+        let sent = wrapped(c, body);
+        let mut headers: Vec<(&str, String)> = Vec::new();
+        if let Some(header) = c.etag {
+            let read = format!("{}/{}", c.list_path, id_segment(c, id)?);
+            let resp = self.send_to(api.base_url, Method::Get, &read, &[], None)?;
+            let Some(tag) = resp.header(header).map(str::to_string) else {
+                return Err(ClientError::BadArgument(format!(
+                    "GET {read} gave no `{header}` header, which the update must send"
+                )));
+            };
+            headers.push((header, tag));
+        }
+        let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp = self.send_with(
+            api.base_url,
+            Method::Put,
+            &path,
+            &query,
+            Some(&sent),
+            &headers,
+        )?;
+        tenant_reply(c, c.update_reply, Method::Put, &path, &resp)
     }
 
-    /// Deletes the object `id` of a tenant-level collection:
-    /// `DELETE <delete_path>/<id>` with no query and no body. The answer's
-    /// body is ignored. Sent once. A collection that is never deleted from
-    /// (`TenantCollection::deletes`) is refused before anything is sent.
+    /// Deletes an object of a tenant-level collection, named as
+    /// `TenantCollection::delete_at` says: `DELETE <delete_path>/<id>`,
+    /// `/<name>`, `?<param>=<name>`, or with a body that names it. The
+    /// answer's body is ignored. Sent once. A collection that is never
+    /// deleted from (`TenantCollection::deletes`) is refused before anything
+    /// is sent.
     pub fn tenant_delete(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
         id: &str,
+        name: &str,
     ) -> Result<(), ClientError> {
         if !c.deletes || c.delete_path.is_empty() {
-            return Err(ClientError::BadArgument(format!(
-                "scmuggler never deletes a {} of tenant {}",
-                c.noun, api.name
-            )));
+            return Err(never(api, c, "deletes"));
         }
-        let path = item_path(c.delete_path, id)?;
-        self.send_to(api.base_url, Method::Delete, &path, &[], None)?;
+        let (path, query, body) = addressed(c, c.delete_at, c.delete_path, id, name)?;
+        let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let body = body.map(Value::Object);
+        self.send_to(api.base_url, Method::Delete, &path, &query, body.as_ref())?;
         Ok(())
     }
 
@@ -2897,6 +3221,19 @@ impl ScmClient {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<Response, ClientError> {
+        self.send_with(base, method, path, query, body, &[])
+    }
+
+    /// `send_to` with more request headers.
+    fn send_with(
+        &mut self,
+        base: &str,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        headers: &[(&str, String)],
+    ) -> Result<Response, ClientError> {
         let url = if query.is_empty() {
             format!("{base}{path}")
         } else {
@@ -2911,7 +3248,10 @@ impl ScmClient {
                 Method::Put => Request::put(&url),
                 Method::Delete => Request::delete(&url),
             };
-            let req = req.header("Authorization", format!("Bearer {token}"));
+            let mut req = req.header("Authorization", format!("Bearer {token}"));
+            for (name, value) in headers {
+                req = req.header(name, value.clone());
+            }
             let req = match body {
                 Some(body) => req.json(body),
                 None => req,
@@ -3180,13 +3520,196 @@ fn parse_stored(
     Ok(stored)
 }
 
-fn tenant_body(body: &Value) -> Result<(), ClientError> {
-    match body.as_object() {
-        Some(_) => Ok(()),
-        None => Err(ClientError::BadArgument(
+/// Refuses a tenant-level write body that is not a JSON object or that
+/// has a value at one of the collection's secret paths.
+fn tenant_body(c: &TenantCollection, body: &Value) -> Result<(), ClientError> {
+    if body.as_object().is_none() {
+        return Err(ClientError::BadArgument(
             "the object to write must be a JSON object".to_string(),
-        )),
+        ));
     }
+    if c.has_secret(body) {
+        return Err(ClientError::BadArgument(format!(
+            "a {} with a value at a secret path is never sent",
+            c.noun
+        )));
+    }
+    Ok(())
+}
+
+/// The refusal of a write a tenant-level collection never takes.
+fn never(api: &TenantApi, c: &TenantCollection, verb: &str) -> ClientError {
+    ClientError::BadArgument(format!(
+        "scmuggler never {verb} a {} of tenant {}",
+        c.noun, api.name
+    ))
+}
+
+/// `body`, or an array of it for a collection whose writes send arrays.
+fn wrapped(c: &TenantCollection, body: Value) -> Value {
+    match c.wrap {
+        true => Value::Array(vec![body]),
+        false => body,
+    }
+}
+
+/// `id` as a path segment or body value, when it has the collection's
+/// id shape.
+fn id_segment<'a>(c: &TenantCollection, id: &'a str) -> Result<&'a str, ClientError> {
+    let good = match c.id_shape {
+        IdShape::Uuid => is_uuid(id),
+        IdShape::Token => scope::is_token(id),
+    };
+    match good {
+        true => Ok(id),
+        false => Err(ClientError::BadArgument(match c.id_shape {
+            IdShape::Uuid => "the object id must be a UUID".to_string(),
+            IdShape::Token => {
+                "the object id must be 1 to 128 letters, digits, `-`, `_`, and `.`".to_string()
+            }
+        })),
+    }
+}
+
+/// Where a tenant-level write goes: the path, the query, and the keys `at`
+/// puts into the body (`At::Body`). An id or a name that cannot be sent is
+/// refused.
+#[allow(clippy::type_complexity)]
+fn addressed(
+    c: &TenantCollection,
+    at: At,
+    path: &str,
+    id: &str,
+    name: &str,
+) -> Result<(String, Vec<(&'static str, String)>, Option<json::Map>), ClientError> {
+    let usable_name = || match is_usable_name(name) {
+        true => Ok(name),
+        false => Err(ClientError::BadArgument(
+            "the object name is empty".to_string(),
+        )),
+    };
+    match at {
+        At::IdInPath => Ok((format!("{path}/{}", id_segment(c, id)?), Vec::new(), None)),
+        At::NameInPath if !scope::is_path_name(name) => Err(ClientError::BadArgument(
+            "a name of `.` or `..` cannot be a path segment".to_string(),
+        )),
+        At::NameInPath => Ok((
+            format!("{path}/{}", http::percent_encode(usable_name()?)),
+            Vec::new(),
+            None,
+        )),
+        At::NameInQuery(param) => Ok((
+            path.to_string(),
+            vec![(param, usable_name()?.to_string())],
+            None,
+        )),
+        At::Body(parts) => {
+            let mut body = json::Map::new();
+            for (key, part) in parts {
+                let value = match part {
+                    Part::Name => Value::from(usable_name()?),
+                    Part::IdList => Value::Array(vec![Value::from(id_segment(c, id)?)]),
+                    Part::NameList => Value::Array(vec![Value::from(usable_name()?)]),
+                };
+                body.insert(key.to_string(), value);
+            }
+            Ok((path.to_string(), Vec::new(), Some(body)))
+        }
+    }
+}
+
+/// What the answer to a tenant-level create or update says of the stored
+/// object (see `scope::Reply`). An answer that `reply` cannot read is
+/// `InvalidJson`, so the report says the write was applied and not read.
+fn tenant_reply(
+    c: &TenantCollection,
+    reply: Reply,
+    method: Method,
+    path: &str,
+    resp: &Response,
+) -> Result<Option<Value>, ClientError> {
+    match reply {
+        Reply::Ignored => Ok(None),
+        Reply::Object => parse_object(method, path, resp).map(Some),
+        Reply::Id => {
+            let text = String::from_utf8_lossy(&resp.body);
+            let text = text.trim();
+            let id = match json::parse(text) {
+                Ok(Value::String(id)) => id,
+                Ok(_) => String::new(),
+                Err(_) => text.to_string(),
+            };
+            if id.is_empty() || !c.usable_id(&id) || c.id_key.is_empty() {
+                return Err(ClientError::InvalidJson {
+                    method,
+                    path: path.to_string(),
+                    msg: "the response is not the id of the new object".to_string(),
+                });
+            }
+            let mut stored = json::Map::new();
+            stored.insert(c.id_key.to_string(), Value::from(id));
+            Ok(Some(Value::Object(stored)))
+        }
+    }
+}
+
+/// The items of one page of a tenant-level listing, under `list_key`.
+fn tenant_items(
+    body: &mut Value,
+    c: &TenantCollection,
+    offset: usize,
+) -> Result<Vec<Value>, ClientError> {
+    let found = match c.list_key {
+        "" => Some(body.take()),
+        key => body.get_mut(key).map(Value::take),
+    };
+    match found {
+        Some(Value::Array(page)) => Ok(page),
+        _ => Err(ClientError::InvalidJson {
+            method: Method::Get,
+            path: c.list_path.to_string(),
+            msg: match c.list_key {
+                "" => "the response is not an array".to_string(),
+                key => format!("response has no \"{key}\" array at offset {offset}"),
+            },
+        }),
+    }
+}
+
+/// Refuses a page with an item that is not a JSON object.
+fn check_objects(page: &[Value], c: &TenantCollection, offset: usize) -> Result<(), ClientError> {
+    match page.iter().position(|v| v.as_object().is_none()) {
+        Some(i) => Err(ClientError::InvalidJson {
+            method: Method::Get,
+            path: c.list_path.to_string(),
+            msg: format!("item {} is not an object", offset + i),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a page that repeats an id an earlier page or item had.
+fn check_ids(
+    page: &[Value],
+    c: &TenantCollection,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<(), String> {
+    if c.id_key.is_empty() {
+        return Ok(());
+    }
+    for id in page
+        .iter()
+        .filter_map(|i| i.get(c.id_key).and_then(Value::as_str))
+    {
+        if !seen.insert(id.to_string()) {
+            return Err(
+                "an item id appeared more than once; the collection changed while it was \
+                 being read, so retry"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Object ids are UUIDs (spec `format: uuid`, and every id seen live). The
@@ -7693,6 +8216,7 @@ mod tests {
             let body = json!({"topic_name": "a", "description": "d", "examples": ["e"]});
             let stored = tenant_client(&t, 2)
                 .tenant_create(&AIRS, topics(), &body)
+                .unwrap()
                 .unwrap();
             assert_eq!(stored["topic_id"], ID);
             let reqs = t.tenant_requests();
@@ -7720,8 +8244,8 @@ mod tests {
             .respond_tenant(200, "\"successfully deleted profileId: x\"");
             let mut c = tenant_client(&t, 2);
             let body = json!({"profile_name": "p", "policy": {}});
-            c.tenant_update(&AIRS, profiles(), ID, &body).unwrap();
-            c.tenant_delete(&AIRS, profiles(), ID).unwrap();
+            c.tenant_update(&AIRS, profiles(), ID, "p", &body).unwrap();
+            c.tenant_delete(&AIRS, profiles(), ID, "p").unwrap();
             let reqs = t.tenant_requests();
             assert_eq!(reqs[0].method, Method::Put);
             assert_eq!(
@@ -7744,11 +8268,11 @@ mod tests {
             let mut c = client(&t, 2);
             let body = json!({"profile_name": "p"});
             for err in [
-                c.tenant_update(&AIRS, profiles(), "x/../y", &body)
+                c.tenant_update(&AIRS, profiles(), "x/../y", "p", &body)
                     .unwrap_err(),
-                c.tenant_delete(&AIRS, profiles(), "").unwrap_err(),
+                c.tenant_delete(&AIRS, profiles(), "", "p").unwrap_err(),
                 c.tenant_create(&AIRS, profiles(), &json!([1])).unwrap_err(),
-                c.tenant_update(&AIRS, profiles(), ID, &json!("p"))
+                c.tenant_update(&AIRS, profiles(), ID, "p", &json!("p"))
                     .unwrap_err(),
             ] {
                 assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
@@ -7764,7 +8288,7 @@ mod tests {
             let body = json!({"topic_name": "a"});
             let e = c.tenant_create(&AIRS, topics(), &body).unwrap_err();
             assert_eq!(e.write_outcome(), WriteOutcome::Unknown);
-            let e = c.tenant_delete(&AIRS, topics(), ID).unwrap_err();
+            let e = c.tenant_delete(&AIRS, topics(), ID, "a").unwrap_err();
             assert_eq!(e.write_outcome(), WriteOutcome::Unknown);
             assert!(e
                 .to_string()
@@ -9211,7 +9735,9 @@ mod tests {
                 json!({"id": "not a uuid", "name": "B", "parent": "A"}),
                 json!({"name": "C", "parent": "A"}),
             ];
-            client(&t, 200).tenant_details(folders, &mut items).unwrap();
+            client(&t, 200)
+                .tenant_details(&scope::SETUP, folders, &mut items)
+                .unwrap();
             assert_eq!(
                 items[0],
                 json!({"id": UUID_A, "name": "A", "parent": "", "description": "d", "labels": []}),
@@ -9240,7 +9766,9 @@ mod tests {
             );
             let mut items =
                 vec![json!({"id": UUID_A, "name": "A", "parent": "P", "type": "container"})];
-            client(&t, 200).tenant_details(folders, &mut items).unwrap();
+            client(&t, 200)
+                .tenant_details(&scope::SETUP, folders, &mut items)
+                .unwrap();
             assert_eq!(
                 items[0],
                 json!({"id": UUID_A, "name": "A", "parent": "P", "type": "container",
@@ -9263,7 +9791,7 @@ mod tests {
                 assert!(!c.deletes && c.delete_path.is_empty(), "{}", c.name);
                 let t = FakeTransport::default();
                 let err = client(&t, 200)
-                    .tenant_delete(&scope::SETUP, c, UUID_A)
+                    .tenant_delete(&scope::SETUP, c, UUID_A, "a")
                     .unwrap_err();
                 assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
                 assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
@@ -9308,7 +9836,7 @@ mod tests {
             let mut c = client(&t, 200);
             let body = json!({"name": "New", "parent": "All"});
             c.tenant_create(&scope::SETUP, folders, &body).unwrap();
-            c.tenant_update(&scope::SETUP, folders, UUID_B, &body)
+            c.tenant_update(&scope::SETUP, folders, UUID_B, "b", &body)
                 .unwrap();
             let err = c.tenant_create(&scope::SETUP, folders, &body).unwrap_err();
             assert_eq!(err.write_outcome(), WriteOutcome::Unknown);
@@ -9327,7 +9855,7 @@ mod tests {
             );
             assert!(t.setup_requests().iter().all(|r| !r.retry_safe));
             assert!(c
-                .tenant_update(&scope::SETUP, folders, "no-uuid", &body)
+                .tenant_update(&scope::SETUP, folders, "no-uuid", "b", &body)
                 .is_err());
         }
 
@@ -9391,7 +9919,8 @@ mod tests {
                 .filter(|f| f["name"] == "example-branch")
                 .cloned()
                 .collect();
-            c.tenant_details(folders, &mut branch).unwrap();
+            c.tenant_details(&scope::SETUP, folders, &mut branch)
+                .unwrap();
             assert_eq!(
                 folders.canonicalize(branch),
                 [
@@ -9400,6 +9929,802 @@ mod tests {
                         "labels": ["example-label"], "snippets": ["example-snippet"]})
                 ]
             );
+        }
+    }
+
+    /// The product APIs of item 26: their list shapes, the statuses that
+    /// mean a tenant does not have the product, and the write requests.
+    mod item_26 {
+        use super::*;
+        use crate::scope::{fixtures, DLP, IAM, IOT, LOG_FORWARDING, POSTURE};
+
+        fn of(api: &'static TenantApi, name: &str) -> &'static TenantCollection {
+            api.collection(name).unwrap()
+        }
+
+        fn product_client(t: &FakeTransport, page_size: usize) -> ScmClient {
+            t.respond(200, &token_body("tok-1", 900));
+            let mut c = client(t, 200);
+            c.tenant_page_size = Some(page_size);
+            c
+        }
+
+        fn urls(t: &FakeTransport, api: &str) -> Vec<String> {
+            t.api_requests(api)
+                .iter()
+                .map(|r| format!("{} {}", r.method, r.url))
+                .collect()
+        }
+
+        fn body_of(r: &Request) -> Value {
+            crate::json::parse_bytes(&r.body).unwrap()
+        }
+
+        fn spring(ids: &[&str], page: usize, total: usize) -> String {
+            let items: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({"id": (*id), "name": (format!("n{id}")), "type": "custom"}))
+                .collect();
+            json!({"content": items, "number": page, "total_elements": total}).to_string()
+        }
+
+        #[test]
+        fn every_fixture_lists_through_its_paging() {
+            let t = FakeTransport::default();
+            fixtures::queue_all(&t);
+            let mut c = product_client(&t, 100);
+            for (name, _, body) in fixtures::PRODUCTS {
+                let api = scope::api(name).unwrap();
+                let coll = api
+                    .collections
+                    .iter()
+                    .find(|c| fixtures::body(api.name, c.name) == *body)
+                    .unwrap();
+                let items = c.list_tenant(api, coll).unwrap();
+                assert!(!items.is_empty(), "{}/{}", api.name, coll.name);
+            }
+        }
+
+        #[test]
+        fn a_spring_page_is_read_page_by_page_until_the_total() {
+            let t = FakeTransport::default();
+            t.respond_api("dlp", 200, &spring(&["1", "2"], 0, 3))
+                .respond_api("dlp", 200, &spring(&["3"], 1, 3));
+            let items = product_client(&t, 2)
+                .list_tenant(&DLP, of(&DLP, "data-patterns"))
+                .unwrap();
+            assert_eq!(items.len(), 3);
+            assert_eq!(
+                urls(&t, "dlp"),
+                [
+                    "GET https://api.dlp.paloaltonetworks.com/v2/api/data-patterns?page=0&size=2&sort=id%2Casc",
+                    "GET https://api.dlp.paloaltonetworks.com/v2/api/data-patterns?page=1&size=2&sort=id%2Casc",
+                ]
+            );
+            let t = FakeTransport::default();
+            t.respond_api("dlp", 200, &spring(&["1"], 0, 1));
+            product_client(&t, 2)
+                .list_tenant(&DLP, of(&DLP, "dictionaries"))
+                .unwrap();
+            assert_eq!(
+                urls(&t, "dlp"),
+                ["GET https://api.dlp.paloaltonetworks.com/v2/api/dictionaries?keywords=true&page=0&size=2&sort=id%2Casc"]
+            );
+        }
+
+        #[test]
+        fn a_spring_listing_that_does_not_add_up_is_an_error() {
+            let cases: [(&[String], &str); 5] = [
+                (
+                    &[spring(&["1", "2"], 0, 3), spring(&["3"], 1, 4)],
+                    "total_elements changed from 3 to 4",
+                ),
+                (
+                    &[spring(&["1", "2"], 0, 3), spring(&[], 1, 3)],
+                    "empty page after 2 of 3 items",
+                ),
+                (
+                    &[spring(&["1", "2"], 0, 3), spring(&["3"], 0, 3)],
+                    "requested page 1 but the response says page 0",
+                ),
+                (
+                    &[spring(&["1", "2"], 0, 3), spring(&["2"], 1, 3)],
+                    "an item id appeared more than once",
+                ),
+                (
+                    &[json!({"content": [], "number": 0}).to_string()],
+                    "the response has no total_elements",
+                ),
+            ];
+            for (pages, expected) in cases {
+                let t = FakeTransport::default();
+                for p in pages {
+                    t.respond_api("dlp", 200, p);
+                }
+                let err = product_client(&t, 2)
+                    .list_tenant(&DLP, of(&DLP, "data-patterns"))
+                    .unwrap_err();
+                assert!(err.to_string().contains(expected), "{err}");
+            }
+        }
+
+        #[test]
+        fn a_single_listing_checks_its_count_and_a_full_answer_may_be_cut_off() {
+            let t = FakeTransport::default();
+            t.respond_api("iam", 200, r#"{"count": 2, "items": [{"name": "a"}]}"#);
+            let err = product_client(&t, 2)
+                .list_tenant(&IAM, of(&IAM, "custom-roles"))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("holds 1 items and says 2"),
+                "{err}"
+            );
+
+            let t = FakeTransport::default();
+            let two = r#"{"profiles": [{"destination": {"displayName": "a"}, "profileId": "x"},
+                {"destination": {"displayName": "b"}, "profileId": "y"}]}"#;
+            t.respond_api("log-forwarding", 200, two);
+            let err = product_client(&t, 2)
+                .list_tenant(&LOG_FORWARDING, of(&LOG_FORWARDING, "syslog-profiles"))
+                .unwrap_err();
+            assert!(err.to_string().contains("so it may be cut off"), "{err}");
+            assert_eq!(
+                urls(&t, "log-forwarding"),
+                ["GET https://api.sase.paloaltonetworks.com/logging-service/logforwarding/v1/syslog-profiles?resultSize=2"]
+            );
+
+            let t = FakeTransport::default();
+            t.respond_api("log-forwarding", 200, "[]")
+                .respond_api("log-forwarding", 200, r#"{"profiles": []}"#)
+                .respond_api("log-forwarding", 200, r#"{"other": []}"#);
+            let mut c = product_client(&t, 2);
+            for name in ["syslog-profiles", "https-profiles"] {
+                let c2 = of(&LOG_FORWARDING, name);
+                assert!(c.list_tenant(&LOG_FORWARDING, c2).unwrap().is_empty());
+            }
+            let err = c
+                .list_tenant(&LOG_FORWARDING, of(&LOG_FORWARDING, "email-profiles"))
+                .unwrap_err();
+            assert!(matches!(err, ClientError::InvalidJson { .. }), "{err:?}");
+        }
+
+        #[test]
+        fn an_offset_listing_pages_until_a_short_page() {
+            let t = FakeTransport::default();
+            let page = |names: &[&str]| {
+                let items: Vec<Value> = names.iter().map(|n| json!({"prefix": (*n)})).collect();
+                json!({"subnets": items, "total": 3}).to_string()
+            };
+            t.respond_api("iot", 200, &page(&["a", "b"]))
+                .respond_api("iot", 200, &page(&["c"]));
+            let items = product_client(&t, 2)
+                .list_tenant(&IOT, of(&IOT, "subnets"))
+                .unwrap();
+            assert_eq!(items.len(), 3);
+            assert_eq!(
+                urls(&t, "iot"),
+                [
+                    "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/subnet?flat=true&offset=0&pagelength=2",
+                    "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/subnet?flat=true&offset=2&pagelength=2",
+                ]
+            );
+            let t = FakeTransport::default();
+            t.respond_api("iot", 200, &page(&["a", "b"])).respond_api(
+                "iot",
+                200,
+                &page(&["a", "b"]),
+            );
+            let err = product_client(&t, 2)
+                .list_tenant(&IOT, of(&IOT, "subnets"))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("repeats the previous page"),
+                "{err}"
+            );
+        }
+
+        /// A product the tenant does not have answers 403 or 404 on the
+        /// first page. Any other status is a failure with the server's
+        /// status, also the 424 ZTNA, the 503 TLS Protect Cloud, and the
+        /// 400 Prisma SD-WAN gave the lab tenant (item 26): nothing in a
+        /// spec says they mean a missing license.
+        #[test]
+        fn only_403_and_404_on_the_first_page_mean_the_product_is_absent() {
+            for api in &scope::TENANT_APIS[2..] {
+                let first = &api.collections[0];
+                for status in [403, 404] {
+                    let t = FakeTransport::default();
+                    t.respond_api(api.name, status, "\"no\"");
+                    let err = product_client(&t, 2).list_tenant(api, first).unwrap_err();
+                    assert!(
+                        matches!(err, ClientError::TenantApiUnavailable { status: s, .. } if s == status),
+                        "{}: {err:?}",
+                        api.name
+                    );
+                }
+                for status in [400, 424, 500, 503] {
+                    let t = FakeTransport::default();
+                    t.respond_api(api.name, status, "\"no\"");
+                    let err = product_client(&t, 2).list_tenant(api, first).unwrap_err();
+                    assert!(
+                        matches!(err, ClientError::Status { status: s, .. } if s == status),
+                        "{}: {err:?}",
+                        api.name
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_403_on_a_later_page_of_posture_checks_is_a_failure() {
+            let t = FakeTransport::default();
+            let page = json!({"data": [{"id": "a", "name": "a"}, {"id": "b", "name": "b"}],
+                              "limit": 2, "offset": 0, "total": 3})
+            .to_string();
+            t.respond_api("posture", 200, &page)
+                .respond_api("posture", 403, "\"no\"");
+            let err = product_client(&t, 2)
+                .list_tenant(&POSTURE, of(&POSTURE, "checks"))
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::Status { status: 403, .. }),
+                "{err:?}"
+            );
+            assert_eq!(
+                urls(&t, "posture")[0],
+                "GET https://api.strata.paloaltonetworks.com/posture/checks/v1/all-checks?limit=2&offset=0"
+            );
+        }
+
+        #[test]
+        fn device_security_writes_send_arrays_and_name_objects_by_name() {
+            let t = FakeTransport::default();
+            for _ in 0..7 {
+                t.respond_api("iot", 200, r#"{"message": "OK"}"#);
+            }
+            let mut c = product_client(&t, 2);
+            let site = json!({"external_id": "s 1", "description": "d", "group": null});
+            assert_eq!(
+                c.tenant_create(&IOT, of(&IOT, "sites"), &site).unwrap(),
+                None
+            );
+            c.tenant_update(&IOT, of(&IOT, "sites"), "", "s 1", &site)
+                .unwrap();
+            c.tenant_delete(&IOT, of(&IOT, "sites"), "", "s 1").unwrap();
+            let group = json!({"parent": "r"});
+            c.tenant_update(&IOT, of(&IOT, "groups"), "", "g", &group)
+                .unwrap();
+            c.tenant_delete(&IOT, of(&IOT, "groups"), "", "g").unwrap();
+            c.tenant_delete(&IOT, of(&IOT, "network-segments"), "seg1", "n")
+                .unwrap();
+            c.tenant_delete(&IOT, of(&IOT, "subnets"), "", "192.0.2.0/24")
+                .unwrap();
+            let sent: Vec<(String, String, Value)> = t
+                .api_requests("iot")
+                .iter()
+                .map(|r| {
+                    let body = match r.body.is_empty() {
+                        true => Value::Null,
+                        false => body_of(r),
+                    };
+                    let url = r.url.replace("https://api.strata.paloaltonetworks.com", "");
+                    (r.method.to_string(), url, body)
+                })
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    (
+                        "POST".to_string(),
+                        "/iot/pub/v1/site".to_string(),
+                        Value::Array(vec![site.clone()])
+                    ),
+                    (
+                        "PUT".to_string(),
+                        "/iot/pub/v1/site".to_string(),
+                        Value::Array(vec![site])
+                    ),
+                    (
+                        "DELETE".to_string(),
+                        "/iot/pub/v1/site?external_id=s%201".to_string(),
+                        Value::Null
+                    ),
+                    (
+                        "PUT".to_string(),
+                        "/iot/pub/v1/organization/group".to_string(),
+                        json!({"group": "g", "parent": "r"})
+                    ),
+                    (
+                        "DELETE".to_string(),
+                        "/iot/pub/v1/organization/group".to_string(),
+                        json!({"group": "g"})
+                    ),
+                    (
+                        "DELETE".to_string(),
+                        "/iot/pub/v1/networkSegment".to_string(),
+                        json!({"segmentIdsList": ["seg1"]})
+                    ),
+                    (
+                        "DELETE".to_string(),
+                        "/iot/pub/v1/subnet".to_string(),
+                        json!({"subnetPrefixList": ["192.0.2.0/24"]})
+                    ),
+                ]
+            );
+            assert!(t.api_requests("iot").iter().all(|r| !r.retry_safe));
+        }
+
+        /// A custom role is updated by its name and never deleted. A name
+        /// of `.` or `..` would collapse the path to another resource, so it
+        /// is refused before anything is sent.
+        #[test]
+        fn a_custom_role_is_updated_by_its_name_and_never_deleted() {
+            let t = FakeTransport::default();
+            t.respond_api("iam", 202, r#"{"name": "r a", "description": "d"}"#);
+            let mut c = product_client(&t, 2);
+            let roles = of(&IAM, "custom-roles");
+            let body = json!({"description": "d"});
+            let stored = c.tenant_update(&IAM, roles, "", "r a", &body).unwrap();
+            assert_eq!(stored, Some(json!({"name": "r a", "description": "d"})));
+            assert_eq!(
+                urls(&t, "iam"),
+                ["PUT https://api.sase.paloaltonetworks.com/iam/v1/custom_roles/r%20a"]
+            );
+            let mut errors = vec![c.tenant_delete(&IAM, roles, "", "r a").unwrap_err()];
+            for name in [".", "..", " .. ", " "] {
+                errors.push(c.tenant_update(&IAM, roles, "", name, &body).unwrap_err());
+            }
+            for err in errors {
+                assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+            }
+            assert_eq!(t.api_requests("iam").len(), 1);
+        }
+
+        const PROFILE: &str = "00000000-0000-0000-0000-0000000000e4";
+
+        #[test]
+        fn a_log_forwarding_update_sends_the_etag_of_the_object_read_by_id() {
+            let t = FakeTransport::default();
+            t.respond_api_with("log-forwarding", 200, &[("ETag", "tag-1")], "{}")
+                .respond_api("log-forwarding", 200, "");
+            let mut c = product_client(&t, 2);
+            let email = of(&LOG_FORWARDING, "email-profiles");
+            let body = json!({"destination": {"displayName": "e"}, "logtypes": []});
+            let stored = c
+                .tenant_update(&LOG_FORWARDING, email, PROFILE, "e", &body)
+                .unwrap();
+            assert_eq!(stored, None);
+            let reqs = t.api_requests("log-forwarding");
+            let base = "https://api.sase.paloaltonetworks.com/logging-service/logforwarding/v1";
+            assert_eq!(reqs[0].method, Method::Get);
+            assert_eq!(reqs[0].url, format!("{base}/email-profiles/{PROFILE}"));
+            assert_eq!(reqs[1].method, Method::Put);
+            assert_eq!(reqs[1].url, format!("{base}/email-profiles/{PROFILE}"));
+            assert_eq!(reqs[1].header_value("etag"), Some("tag-1"));
+            assert_eq!(body_of(&reqs[1]), body);
+            assert!(!reqs[1].retry_safe);
+
+            // Without an etag nothing is written.
+            let t = FakeTransport::default();
+            t.respond_api("log-forwarding", 200, "{}");
+            let err = product_client(&t, 2)
+                .tenant_update(&LOG_FORWARDING, email, PROFILE, "e", &body)
+                .unwrap_err();
+            assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+            assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+            assert_eq!(t.api_requests("log-forwarding").len(), 1);
+        }
+
+        #[test]
+        fn a_log_forwarding_create_answers_the_new_id() {
+            let email = of(&LOG_FORWARDING, "email-profiles");
+            let body = json!({"destination": {"displayName": "e"}, "logtypes": []});
+            for answer in [format!("\"{PROFILE}\""), PROFILE.to_string()] {
+                let t = FakeTransport::default();
+                t.respond_api("log-forwarding", 201, &answer);
+                let stored = product_client(&t, 2)
+                    .tenant_create(&LOG_FORWARDING, email, &body)
+                    .unwrap();
+                assert_eq!(stored, Some(json!({"profileId": PROFILE})));
+            }
+            let t = FakeTransport::default();
+            t.respond_api("log-forwarding", 201, "{\"ok\": true}");
+            let err = product_client(&t, 2)
+                .tenant_create(&LOG_FORWARDING, email, &body)
+                .unwrap_err();
+            assert_eq!(err.write_outcome(), WriteOutcome::Applied);
+        }
+
+        #[test]
+        fn dlp_and_posture_writes_go_to_the_id_path_and_ocr_names_its_service_in_the_body() {
+            let t = FakeTransport::default();
+            t.respond_api("dlp", 200, r#"{"id": "1001", "name": "p"}"#)
+                .respond_api("dlp", 204, "")
+                .respond_api("dlp", 204, "")
+                .respond_api("posture", 200, r#"{"id": "c1", "name": "c"}"#);
+            let mut c = product_client(&t, 2);
+            let patterns = of(&DLP, "data-patterns");
+            c.tenant_update(&DLP, patterns, "1001", "p", &json!({"name": "p"}))
+                .unwrap();
+            c.tenant_delete(&DLP, patterns, "1001", "p").unwrap();
+            let ocr = of(&DLP, "ocr");
+            assert_eq!(
+                c.tenant_update(&DLP, ocr, "", "ngfw", &json!({"ocr_enablement": "ENABLED"}))
+                    .unwrap(),
+                None
+            );
+            c.tenant_update(
+                &POSTURE,
+                of(&POSTURE, "checks"),
+                "c1",
+                "c",
+                &json!({"name": "c"}),
+            )
+            .unwrap();
+            assert_eq!(
+                urls(&t, "dlp"),
+                [
+                    "PUT https://api.dlp.paloaltonetworks.com/v2/api/data-patterns/1001",
+                    "DELETE https://api.dlp.paloaltonetworks.com/v2/api/data-patterns/1001",
+                    "PUT https://api.dlp.paloaltonetworks.com/v2/api/ocr",
+                ]
+            );
+            assert_eq!(
+                body_of(&t.api_requests("dlp")[2]),
+                json!({"ocr_enablement": "ENABLED", "target_service_name": "ngfw"})
+            );
+            assert_eq!(
+                urls(&t, "posture"),
+                ["PUT https://api.strata.paloaltonetworks.com/posture/checks/v1/all-checks/c1"]
+            );
+        }
+
+        #[test]
+        fn a_product_write_is_sent_once_and_a_lost_answer_is_an_unknown_outcome() {
+            let t = FakeTransport::default();
+            t.fail_api("iot", "reset")
+                .respond_api("iot", 502, "\"bad gateway\"");
+            let mut c = product_client(&t, 2);
+            let site = json!({"external_id": "s"});
+            let e = c.tenant_create(&IOT, of(&IOT, "sites"), &site).unwrap_err();
+            assert_eq!(e.write_outcome(), WriteOutcome::Unknown);
+            let e = c
+                .tenant_delete(&IOT, of(&IOT, "sites"), "", "s")
+                .unwrap_err();
+            assert_eq!(e.write_outcome(), WriteOutcome::Unknown);
+            assert_eq!(t.api_requests("iot").len(), 2);
+        }
+
+        /// A write a collection never takes, a body with a value at a secret
+        /// path, and an id of the wrong shape are refused before anything
+        /// is sent, a token request included.
+        #[test]
+        fn writes_a_collection_never_takes_send_nothing() {
+            let t = FakeTransport::default();
+            let mut c = client(&t, 2);
+            let any = json!({"name": "x"});
+            let secret = json!({"destination": {"displayName": "s", "profileToken": "t"}});
+            let errors = [
+                c.tenant_create(&DLP, of(&DLP, "data-filtering-profiles"), &any),
+                c.tenant_create(&DLP, of(&DLP, "dictionaries"), &any),
+                c.tenant_create(&DLP, of(&DLP, "ocr"), &any),
+                c.tenant_update(&IOT, of(&IOT, "network-segments"), "s1", "x", &any),
+                c.tenant_update(&IOT, of(&IOT, "custom-attributes"), "a1", "x", &any),
+                c.tenant_create(
+                    &LOG_FORWARDING,
+                    of(&LOG_FORWARDING, "syslog-profiles"),
+                    &secret,
+                ),
+                c.tenant_update(&DLP, of(&DLP, "peripherals"), "1/2", "x", &any),
+            ]
+            .map(|r| r.map(|_| ()).unwrap_err());
+            let deletes = [
+                c.tenant_delete(&DLP, of(&DLP, "data-profiles"), "1", "x"),
+                c.tenant_delete(&DLP, of(&DLP, "edm-datasets"), "1", "x"),
+                c.tenant_delete(&DLP, of(&DLP, "ocr"), "", "ngfw"),
+                c.tenant_delete(&IOT, of(&IOT, "network-segments"), "", "x"),
+            ]
+            .map(Result::unwrap_err);
+            for err in errors.iter().chain(&deletes) {
+                assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+            }
+            assert_eq!(
+                errors[0].to_string(),
+                "request not sent: scmuggler never creates a data filtering profile of tenant dlp"
+            );
+            assert!(t.all_requests().is_empty());
+        }
+
+        #[test]
+        fn review_an_offset_listing_that_falls_short_of_its_total_is_an_error() {
+            let t = FakeTransport::default();
+            let page = |names: &[&str], total: u64| {
+                let items: Vec<Value> = names.iter().map(|n| json!({"prefix": (*n)})).collect();
+                json!({"subnets": items, "total": total}).to_string()
+            };
+            // A subnet is removed between the two pages, so "c" moves to
+            // offset 1 and is never seen; the second page says total 3.
+            t.respond_api("iot", 200, &page(&["a", "b"], 4))
+                .respond_api("iot", 200, &page(&["d"], 3));
+            let got = product_client(&t, 2).list_tenant(&IOT, of(&IOT, "subnets"));
+            assert!(got.is_err(), "a partial listing was returned: {got:?}");
+        }
+
+        /// A 403 or 404 after the first page of a Spring or offset listing
+        /// is a failure: the API answered before, so the product is there.
+        #[test]
+        fn a_403_on_a_later_spring_or_offset_page_is_a_failure() {
+            let t = FakeTransport::default();
+            t.respond_api("dlp", 200, &spring(&["1", "2"], 0, 3))
+                .respond_api("dlp", 403, "\"no\"");
+            let err = product_client(&t, 2)
+                .list_tenant(&DLP, of(&DLP, "data-patterns"))
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::Status { status: 403, .. }),
+                "{err:?}"
+            );
+            let t = FakeTransport::default();
+            t.respond_api(
+                "iot",
+                200,
+                r#"{"subnets": [{"prefix": "a"}, {"prefix": "b"}]}"#,
+            )
+            .respond_api("iot", 404, "\"no\"");
+            let err = product_client(&t, 2)
+                .list_tenant(&IOT, of(&IOT, "subnets"))
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::Status { status: 404, .. }),
+                "{err:?}"
+            );
+        }
+
+        /// The spec's Spring page says `totalElements`; the live answer
+        /// says `total_elements`. Both are read, and a page that brings
+        /// more items than the total is an error.
+        #[test]
+        fn a_spring_page_with_the_spec_key_is_read_and_too_many_items_fail() {
+            let t = FakeTransport::default();
+            let camel = r#"{"content": [{"id": "1", "name": "a", "type": "custom"}],
+                "number": 0, "totalElements": 1}"#;
+            t.respond_api("dlp", 200, camel);
+            let items = product_client(&t, 2)
+                .list_tenant(&DLP, of(&DLP, "data-patterns"))
+                .unwrap();
+            assert_eq!(items.len(), 1);
+
+            let t = FakeTransport::default();
+            t.respond_api("dlp", 200, &spring(&["1", "2"], 0, 1));
+            let err = product_client(&t, 2)
+                .list_tenant(&DLP, of(&DLP, "data-patterns"))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("2 items arrived, but the response says total_elements 1"),
+                "{err}"
+            );
+        }
+
+        /// Network segments are paged until a short page, also past the
+        /// second one, and a segment id seen on two pages is an error.
+        #[test]
+        fn segment_paging_goes_on_until_a_short_page_and_refuses_a_repeated_id() {
+            let page = |ids: &[&str]| {
+                let items: Vec<Value> = ids
+                    .iter()
+                    .map(|id| json!({"segmentId": (*id), "name": (format!("n{id}"))}))
+                    .collect();
+                json!({"networkSegments": items}).to_string()
+            };
+            let t = FakeTransport::default();
+            t.respond_api("iot", 200, &page(&["1", "2"]))
+                .respond_api("iot", 200, &page(&["3", "4"]))
+                .respond_api("iot", 200, &page(&["5"]));
+            let items = product_client(&t, 2)
+                .list_tenant(&IOT, of(&IOT, "network-segments"))
+                .unwrap();
+            assert_eq!(items.len(), 5);
+            assert_eq!(t.api_requests("iot").len(), 3);
+            assert!(urls(&t, "iot")[2].ends_with("networkSegment?offset=4&pagelength=2"));
+
+            let t = FakeTransport::default();
+            t.respond_api("iot", 200, &page(&["1", "2"]))
+                .respond_api("iot", 200, &page(&["2"]));
+            let err = product_client(&t, 2)
+                .list_tenant(&IOT, of(&IOT, "network-segments"))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("an item id appeared more than once"),
+                "{err}"
+            );
+        }
+
+        /// The `total` of a Device Security listing must equal the number
+        /// of items, and an item that is no object fails any listing.
+        #[test]
+        fn a_device_security_total_that_differs_and_an_item_that_is_no_object_fail() {
+            let t = FakeTransport::default();
+            t.respond_api(
+                "iot",
+                200,
+                r#"{"list": [{"external_id": "s"}], "total": 2}"#,
+            );
+            let err = product_client(&t, 2)
+                .list_tenant(&IOT, of(&IOT, "sites"))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("holds 1 items and says 2"),
+                "{err}"
+            );
+            let cases: [(&TenantApi, &str, &str, &str); 3] = [
+                (&IOT, "sites", "iot", r#"{"list": [1], "total": 1}"#),
+                (
+                    &DLP,
+                    "data-patterns",
+                    "dlp",
+                    r#"{"content": ["x"], "number": 0, "total_elements": 1}"#,
+                ),
+                (&IOT, "subnets", "iot", r#"{"subnets": [null]}"#),
+            ];
+            for (api, name, product, body) in cases {
+                let t = FakeTransport::default();
+                t.respond_api(product, 200, body);
+                let err = product_client(&t, 2)
+                    .list_tenant(api, of(api, name))
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, ClientError::InvalidJson { msg, .. } if msg == "item 0 is not an object"),
+                    "{name}: {err:?}"
+                );
+            }
+        }
+
+        /// A network segment is created with an array of the one segment,
+        /// which names its site by name.
+        #[test]
+        fn a_network_segment_create_sends_an_array() {
+            let t = FakeTransport::default();
+            t.respond_api("iot", 200, r#"{"message": "OK"}"#);
+            let segment = json!({"name": "n", "description": "d", "site": "s"});
+            let stored = product_client(&t, 2)
+                .tenant_create(&IOT, of(&IOT, "network-segments"), &segment)
+                .unwrap();
+            assert_eq!(stored, None);
+            let reqs = t.api_requests("iot");
+            assert_eq!(
+                reqs[0].url,
+                "https://api.strata.paloaltonetworks.com/iot/pub/v1/networkSegment"
+            );
+            assert_eq!(body_of(&reqs[0]), Value::Array(vec![segment]));
+        }
+
+        /// The id a log forwarding create answers becomes a path segment
+        /// later, so one that does not have the collection's id shape is
+        /// not taken: the write was applied and its answer not read.
+        #[test]
+        fn a_create_answer_that_is_no_usable_id_is_not_taken() {
+            let email = of(&LOG_FORWARDING, "email-profiles");
+            let body = json!({"destination": {"displayName": "e"}, "logtypes": []});
+            for answer in ["\"../x\"", "not a uuid", "\"\""] {
+                let t = FakeTransport::default();
+                t.respond_api("log-forwarding", 201, answer);
+                let err = product_client(&t, 2)
+                    .tenant_create(&LOG_FORWARDING, email, &body)
+                    .unwrap_err();
+                assert_eq!(err.write_outcome(), WriteOutcome::Applied, "{answer}");
+            }
+        }
+
+        /// The live DLP API caps `size` at 50 and says so in `size`; the
+        /// listing follows that size, and a size that changes or a short
+        /// page before the end is an error.
+        #[test]
+        fn a_smaller_page_size_the_server_echoes_is_followed() {
+            let page = |ids: &[&str], number: usize, total: usize, size: usize| {
+                let items: Vec<Value> = ids
+                    .iter()
+                    .map(|id| json!({"id": (*id), "name": (format!("n{id}")), "type": "custom"}))
+                    .collect();
+                json!({"content": items, "number": number, "total_elements": total, "size": size})
+                    .to_string()
+            };
+            let t = FakeTransport::default();
+            t.respond_api("dlp", 200, &page(&["1", "2"], 0, 3, 2))
+                .respond_api("dlp", 200, &page(&["3"], 1, 3, 2));
+            let items = product_client(&t, 100)
+                .list_tenant(&DLP, of(&DLP, "data-patterns"))
+                .unwrap();
+            assert_eq!(items.len(), 3);
+            assert!(urls(&t, "dlp")[1].ends_with("?page=1&size=100&sort=id%2Casc"));
+            let cases = [
+                (
+                    [page(&["1", "2"], 0, 5, 2), page(&["3", "4", "5"], 1, 5, 3)],
+                    "the page size changed from 2 to 3",
+                ),
+                (
+                    [page(&["1"], 0, 3, 2), page(&["2", "3"], 1, 3, 2)],
+                    "page 0 holds 1 items before the end, but the response says size 2",
+                ),
+                (
+                    [page(&["1", "2", "3"], 0, 4, 2), page(&["4"], 1, 4, 2)],
+                    "page 0 holds 3 items, but the response says size 2",
+                ),
+            ];
+            for (pages, expected) in cases {
+                let t = FakeTransport::default();
+                for p in &pages {
+                    t.respond_api("dlp", 200, p);
+                }
+                let err = product_client(&t, 100)
+                    .list_tenant(&DLP, of(&DLP, "data-patterns"))
+                    .unwrap_err();
+                assert!(err.to_string().contains(expected), "{err}");
+            }
+        }
+
+        /// The live sites answer has no `total`, which is accepted, and an
+        /// offset listing without `total` pages until a short page.
+        #[test]
+        fn a_listing_without_a_total_is_taken_as_it_is() {
+            let t = FakeTransport::default();
+            t.respond_api(
+                "iot",
+                200,
+                r#"{"api": "site", "ver": "v4.0", "list": [{"external_id": "s", "siteid": "1"}]}"#,
+            )
+            .respond_api("iot", 200, r#"{"subnets": [{"prefix": "a"}]}"#);
+            let mut c = product_client(&t, 2);
+            assert_eq!(c.list_tenant(&IOT, of(&IOT, "sites")).unwrap().len(), 1);
+            assert_eq!(c.list_tenant(&IOT, of(&IOT, "subnets")).unwrap().len(), 1);
+        }
+
+        /// An offset listing whose numeric `total` is not reached at the end
+        /// is an error, also on one page.
+        #[test]
+        fn an_offset_listing_that_ends_below_its_total_is_an_error() {
+            let t = FakeTransport::default();
+            t.respond_api("iot", 200, r#"{"subnets": [{"prefix": "a"}], "total": 2}"#);
+            let err = product_client(&t, 2)
+                .list_tenant(&IOT, of(&IOT, "subnets"))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("1 items arrived, but the response says total 2"),
+                "{err}"
+            );
+        }
+
+        /// The detail of an item is read from the host of its API.
+        #[test]
+        fn the_details_of_a_tenant_listing_are_read_from_its_own_host() {
+            static OTHER: TenantApi = TenantApi {
+                name: "other",
+                title: "other",
+                base_url: "https://other.example.com",
+                prefix: "/config/setup/v1",
+                absent_when: &[],
+                paging: Paging::OffsetWithTotal,
+                page_size: 2,
+                effect: scope::Effect::Unknown,
+                collections: &[],
+            };
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(200, r#"{"description": "d"}"#);
+            let folders = scope::SETUP.collection(scope::SETUP_FOLDERS).unwrap();
+            let id = "00000000-0000-4000-8000-000000000001";
+            let mut items = vec![json!({"id": id, "name": "f"})];
+            client(&t, 2)
+                .tenant_details(&OTHER, folders, &mut items)
+                .unwrap();
+            let last = t.all_requests().pop().unwrap();
+            assert_eq!(
+                last.url,
+                format!("https://other.example.com/config/setup/v1/folders/{id}")
+            );
+            assert_eq!(items[0]["description"], "d");
         }
     }
 }

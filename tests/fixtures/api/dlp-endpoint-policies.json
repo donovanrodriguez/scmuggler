@@ -1,0 +1,61 @@
+{
+  "content": [
+    {
+      "audit_metadata": {
+        "created_at": "2026-01-02T03:04:05Z"
+      },
+      "classifiers": {
+        "data_profile_id": 2001,
+        "file_types": {
+          "any": true
+        }
+      },
+      "description": "An example endpoint policy",
+      "enabled": true,
+      "id": "8001",
+      "name": "example-endpoint-policy",
+      "priority": 1,
+      "response": {
+        "action": "block",
+        "is_end_user_coaching_enabled": false
+      },
+      "scope": {
+        "peripherals": {
+          "usbs": {
+            "any": false,
+            "in": {
+              "groups": [
+                "example-group"
+              ]
+            }
+          }
+        },
+        "users": {
+          "any": true
+        }
+      },
+      "severity": "high",
+      "type": "endpoint_peripheral_control"
+    }
+  ],
+  "empty": false,
+  "first": true,
+  "last": true,
+  "number": 0,
+  "number_of_elements": 1,
+  "pageable": {
+    "offset": 0,
+    "page_number": 0,
+    "page_size": 50,
+    "paged": true,
+    "unpaged": false
+  },
+  "size": 50,
+  "sort": {
+    "empty": false,
+    "sorted": true,
+    "unsorted": false
+  },
+  "total_elements": 1,
+  "total_pages": 1
+}

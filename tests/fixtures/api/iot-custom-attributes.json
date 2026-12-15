@@ -1,0 +1,13 @@
+{
+  "fields": [
+    {
+      "customAttributeId": "0000000000000000000000d1",
+      "customAttributeName": "example-owner",
+      "defaultValue": "example-default",
+      "docType": "user",
+      "fieldName": "example_owner",
+      "ruleOrders": [{"customAttributeValue": "example-value", "filter": {"name": "example-filter"}, "filterId": "0000000000000000000000e1", "ruleId": "0000000000000000000000f1"}]
+    }
+  ],
+  "ver": "v4.0"
+}

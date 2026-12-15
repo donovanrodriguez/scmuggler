@@ -1,0 +1,58 @@
+{
+  "content": [
+    {
+      "audit_metadata": {
+        "created_at": "2026-01-02T03:04:05Z",
+        "created_by": "example-user"
+      },
+      "description": "An example data profile",
+      "detection_rules": [
+        {
+          "expression_tree": {
+            "operator_type": "or",
+            "rule_item": {
+              "confidence_level": "high",
+              "detection_technique": "regex",
+              "id": "1001",
+              "match_type": "include",
+              "name": "example-employee-id",
+              "occurrence_operator_type": "any",
+              "version": 3
+            },
+            "sub_expressions": []
+          },
+          "rule_type": "expression_tree"
+        }
+      ],
+      "id": "2001",
+      "is_granular_data_profile": false,
+      "is_parent_managed": false,
+      "name": "example-profile",
+      "profile_status": "active",
+      "profile_type": "advanced",
+      "tenant_id": "0000000000",
+      "type": "custom",
+      "version": 2
+    }
+  ],
+  "empty": false,
+  "first": true,
+  "last": true,
+  "number": 0,
+  "number_of_elements": 1,
+  "pageable": {
+    "offset": 0,
+    "page_number": 0,
+    "page_size": 50,
+    "paged": true,
+    "unpaged": false
+  },
+  "size": 50,
+  "sort": {
+    "empty": false,
+    "sorted": true,
+    "unsorted": false
+  },
+  "total_elements": 1,
+  "total_pages": 1
+}

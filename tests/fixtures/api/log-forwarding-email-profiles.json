@@ -1,0 +1,8 @@
+[
+  {
+    "destination": {"bcc": ["example-two@example.com"], "displayName": "example-email", "subject": "Example notification", "to": "example@example.com"},
+    "logtypes": [{"allColumns": true, "logtype": "firewall.system"}],
+    "profileId": "00000000-0000-0000-0000-0000000000e4",
+    "status": "active"
+  }
+]

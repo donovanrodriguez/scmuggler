@@ -259,8 +259,10 @@ pub mod fake {
     /// Returns queued responses in order and records every request sent.
     /// Clones share state, so a test can keep one handle and give another away.
     ///
-    /// Requests to a tenant-level API (a host in `scope::TENANT_APIS`) have
-    /// a queue and a request list of their own, so a test of the folder
+    /// Requests to a tenant-level API (the host and path prefix of an entry
+    /// of `scope::TENANT_APIS` other than the setup API, so also Device
+    /// Security and the posture checks on the config API's host) have a
+    /// queue and a request list of their own, so a test of the folder
     /// config does not have to queue answers for them. With nothing queued,
     /// a GET to such a host is answered with HTTP 404, which is what a
     /// tenant without that product is taken to send, and any other request
@@ -285,8 +287,15 @@ pub mod fake {
         setup_requests: Rc<RefCell<Vec<Request>>>,
         snippet_responses: Rc<RefCell<VecDeque<ShapedAnswer>>>,
         snippet_requests: Rc<RefCell<Vec<Request>>>,
+        api_responses: Rc<RefCell<ApiAnswers>>,
+        api_requests: Rc<RefCell<Vec<(&'static str, Request)>>>,
         all_requests: Rc<RefCell<Vec<Request>>>,
     }
+
+    /// The queued answers of each tenant-level API other than AIRS and the
+    /// setup API, by API name.
+    type ApiAnswers =
+        std::collections::BTreeMap<&'static str, VecDeque<Result<Response, HttpError>>>;
 
     /// A queued answer for a shaped collection, and the collection it was
     /// queued for when the test said so.
@@ -294,14 +303,31 @@ pub mod fake {
 
     const CONFIG_API: &str = "https://api.strata.paloaltonetworks.com";
 
-    fn is_tenant_api(url: &str) -> bool {
+    /// The tenant-level API whose host and path prefix a URL is under,
+    /// other than the setup API, which has a queue of its own.
+    fn tenant_api(url: &str) -> Option<&'static str> {
         crate::scope::TENANT_APIS
             .iter()
-            .filter(|a| a.base_url != CONFIG_API)
-            .any(|a| {
-                url.strip_prefix(a.base_url)
-                    .is_some_and(|rest| rest.starts_with('/'))
+            .filter(|a| a.name != crate::scope::SETUP.name)
+            .find(|a| {
+                let path = url.split('?').next().unwrap_or_default();
+                path.strip_prefix(a.base_url)
+                    .and_then(|rest| rest.strip_prefix(a.prefix))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
             })
+            .map(|a| a.name)
+    }
+
+    /// The answer to a request of a tenant-level API with nothing queued.
+    fn not_found(req: &Request) -> Result<Response, HttpError> {
+        match req.method {
+            Method::Get => Ok(Response {
+                status: 404,
+                headers: Vec::new(),
+                body: b"\"not found\"".to_vec(),
+            }),
+            _ => panic!("unexpected request: {:?} {}", req.method, req.url),
+        }
     }
 
     /// True for a request of the setup API (`scope::SETUP`, roadmap item
@@ -497,9 +523,59 @@ pub mod fake {
             self.requests.borrow().clone()
         }
 
-        /// The requests sent to tenant-level APIs.
+        /// The requests sent to the AIRS API.
         pub fn tenant_requests(&self) -> Vec<Request> {
             self.tenant_requests.borrow().clone()
+        }
+
+        /// Queues an answer for the next request to the tenant-level API
+        /// called `api` (one of item 26; AIRS uses `respond_tenant`).
+        pub fn respond_api(&self, api: &'static str, status: u16, body: &str) -> &Self {
+            self.respond_api_with(api, status, &[], body)
+        }
+
+        /// As `respond_api`, with response headers.
+        pub fn respond_api_with(
+            &self,
+            api: &'static str,
+            status: u16,
+            headers: &[(&str, &str)],
+            body: &str,
+        ) -> &Self {
+            assert!(
+                crate::scope::api(api).is_some() && api != "airs" && api != "setup",
+                "no queue for {api}"
+            );
+            self.api_responses
+                .borrow_mut()
+                .entry(api)
+                .or_default()
+                .push_back(Ok(Response {
+                    status,
+                    headers: headers
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                    body: body.as_bytes().to_vec(),
+                }));
+            self
+        }
+
+        /// Queues a network failure for the next request to `api`.
+        pub fn fail_api(&self, api: &'static str, msg: &str) -> &Self {
+            self.api_responses
+                .borrow_mut()
+                .entry(api)
+                .or_default()
+                .push_back(Err(HttpError::Network(msg.to_string())));
+            self
+        }
+
+        /// The requests sent to the tenant-level API called `api`.
+        pub fn api_requests(&self, api: &str) -> Vec<Request> {
+            let requests = self.api_requests.borrow();
+            let mine = requests.iter().filter(|(name, _)| *name == api);
+            mine.map(|(_, req)| req.clone()).collect()
         }
 
         /// Every request in the order it was sent.
@@ -511,17 +587,22 @@ pub mod fake {
     impl Transport for FakeTransport {
         fn send(&self, req: &Request) -> Result<Response, HttpError> {
             self.all_requests.borrow_mut().push(req.clone());
-            if is_tenant_api(&req.url) {
-                self.tenant_requests.borrow_mut().push(req.clone());
-                let queued = self.tenant_responses.borrow_mut().pop_front();
-                return queued.unwrap_or_else(|| match req.method {
-                    Method::Get => Ok(Response {
-                        status: 404,
-                        headers: Vec::new(),
-                        body: b"\"not found\"".to_vec(),
-                    }),
-                    _ => panic!("unexpected request: {:?} {}", req.method, req.url),
-                });
+            match tenant_api(&req.url) {
+                Some("airs") => {
+                    self.tenant_requests.borrow_mut().push(req.clone());
+                    let queued = self.tenant_responses.borrow_mut().pop_front();
+                    return queued.unwrap_or_else(|| not_found(req));
+                }
+                Some(api) => {
+                    self.api_requests.borrow_mut().push((api, req.clone()));
+                    let queued = self
+                        .api_responses
+                        .borrow_mut()
+                        .get_mut(api)
+                        .and_then(VecDeque::pop_front);
+                    return queued.unwrap_or_else(|| not_found(req));
+                }
+                None => {}
             }
             if is_setup(req) {
                 self.setup_requests.borrow_mut().push(req.clone());

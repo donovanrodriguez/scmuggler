@@ -1,0 +1,42 @@
+{
+  "content": [
+    {
+      "audit_metadata": {
+        "created_at": "2026-01-02T03:04:05Z"
+      },
+      "description": "An example USB drive",
+      "groups": [
+        "example-group"
+      ],
+      "id": "7001",
+      "manufacturer_name": "example-maker",
+      "model_name": "example-model",
+      "name": "example-usb",
+      "product_id": "0001",
+      "serial_number": "example-secret-value",
+      "type": "usb",
+      "vendor_id": "0002",
+      "version": 1
+    }
+  ],
+  "empty": false,
+  "first": true,
+  "last": true,
+  "number": 0,
+  "number_of_elements": 1,
+  "pageable": {
+    "offset": 0,
+    "page_number": 0,
+    "page_size": 50,
+    "paged": true,
+    "unpaged": false
+  },
+  "size": 50,
+  "sort": {
+    "empty": false,
+    "sorted": true,
+    "unsorted": false
+  },
+  "total_elements": 1,
+  "total_pages": 1
+}

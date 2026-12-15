@@ -930,6 +930,14 @@ fn hide_below<'a>(
     }
 }
 
+/// Puts `SECRET_PLACEHOLDER` in place of every value at a `secrets` path of
+/// `v` (see `hide_secrets`).
+pub fn hide_secret_values(v: &mut Value, secrets: &[&str]) {
+    if !secrets.is_empty() {
+        hide_secrets(v, &mut Vec::new(), secrets);
+    }
+}
+
 /// For each pattern in `secrets`, whether `v` has a value at a path it
 /// matches. Any value counts, also a `null`, the placeholder, and a text
 /// someone wrote into a snapshot by hand.

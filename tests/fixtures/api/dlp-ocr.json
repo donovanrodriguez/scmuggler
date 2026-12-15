@@ -1,0 +1,4 @@
+[
+  {"audit_metadata": {"updated_at": "2026-01-02T03:04:05Z"}, "ocr_enablement": "DISABLED", "ocr_enablement_banner": false, "service_name": "ngfw"},
+  {"audit_metadata": {"updated_at": "2026-01-02T03:04:05Z"}, "ocr_enablement": "ENABLED", "ocr_enablement_banner": false, "service_name": "prisma-access"}
+]

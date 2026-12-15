@@ -1,0 +1,47 @@
+{
+  "content": [
+    {
+      "audit_metadata": {
+        "created_at": "2026-01-02T03:04:05Z"
+      },
+      "data_profile_id": 2001,
+      "description": "An example data filtering profile",
+      "direction": "BOTH",
+      "file_based": true,
+      "id": "3001",
+      "is_parent_managed": false,
+      "log_severity": "MEDIUM",
+      "name": "example-profile",
+      "non_file_based": false,
+      "rule1": {
+        "action": "block",
+        "response_page": "",
+        "show_rsp_page": "no"
+      },
+      "scan_type": "include",
+      "tenant_id": "0000000000",
+      "type": "custom",
+      "version": 1
+    }
+  ],
+  "empty": false,
+  "first": true,
+  "last": true,
+  "number": 0,
+  "number_of_elements": 1,
+  "pageable": {
+    "offset": 0,
+    "page_number": 0,
+    "page_size": 50,
+    "paged": true,
+    "unpaged": false
+  },
+  "size": 50,
+  "sort": {
+    "empty": false,
+    "sorted": true,
+    "unsorted": false
+  },
+  "total_elements": 1,
+  "total_pages": 1
+}

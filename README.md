@@ -19,7 +19,9 @@ scmuggler smuggles Palo Alto Strata Cloud Manager (SCM) configs across tenant
 borders. It exports a tenant's config to a directory of YAML files, compares two
 snapshots or live tenants, and imports a snapshot into another tenant. Next to
 the folder config it handles the tenant-level AI Security (Prisma AIRS)
-profiles and custom topics.
+profiles and custom topics, and the config of five more products: Enterprise
+DLP, Device Security (IoT), Strata Logging Service log forwarding, custom
+posture checks, and custom roles (see "Other tenant-level products").
 
 ```
 scmuggler folders --tenant prod                                # list the folders
@@ -48,6 +50,7 @@ far each command has been tested.
 | `import` (dry run) | Yes, read-only | Sends list requests only |
 | `import --apply` | Yes, on test objects in one lab tenant, in every area of the config API | Creates, updates, moves, and deletes were applied and removed again. See the list below for what was not tried |
 | `convert` | Needs no tenant | Two Panorama configs were converted, and `diff` and an import dry run of each ran against the lab tenant before the template conversion was added. Nothing converted has been applied to a tenant |
+| Other tenant-level products | One read-only listing per product | Enterprise DLP, Device Security, log forwarding, posture checks, and custom roles are built from the API specs and tested without a tenant. No write to them has been sent to any tenant |
 
 `import --apply` ran against the lab tenant on 2026-12-06 with objects named
 `scmuggler-test-*`: tags, addresses, an address group, a service, a service
@@ -322,8 +325,10 @@ An export of every folder also reads the config that belongs to no folder.
 That is the AI Security (Prisma AIRS) config, written to
 `tenant/airs/topics.yaml` and `tenant/airs/profiles.yaml` (see "AI Security"
 below), and the labels, the snippet definitions, and the folder tree, written
-to `tenant/setup/` (see "Folder and snippet definitions"). An export limited
-with `--folder` leaves both out.
+to `tenant/setup/` (see "Folder and snippet definitions"), and the config of
+the products under "Other tenant-level products", written to
+`tenant/<product>/`. An export limited with `--folder` leaves all of them
+out.
 
 A folder's listing includes the objects it inherits from its parent folders,
 so a full export repeats those objects in the files of every folder below
@@ -887,7 +892,9 @@ The directory `tenant` holds the config that belongs to no folder, with one
 file per collection: `tenant/airs/topics.yaml` and `tenant/airs/profiles.yaml`
 for AI Security, and `tenant/setup/labels.yaml`, `tenant/setup/snippets.yaml`,
 and `tenant/setup/folders.yaml` for the labels, the snippet definitions, and
-the folder tree.
+the folder tree, and one directory per product under "Other tenant-level
+products" (`tenant/dlp`, `tenant/iot`, `tenant/log-forwarding`,
+`tenant/posture`, `tenant/iam`).
 The same tenant state always gives the same bytes, so you can commit a
 snapshot to git and read config history with `git diff`. Only `exported_at`
 in the manifest changes between two exports of an unchanged tenant.
@@ -1304,6 +1311,76 @@ These limits apply.
 - Where the SCM config API manages the "AI Security profile" that a security
   profile group can name was not found, and profile groups are not exported.
 
+## Other tenant-level products
+
+Next to AI Security, an export of every folder reads the config of five more
+products that belong to the tenant and to no folder. Each one has a
+directory of its own:
+
+| Directory | Product | Files |
+|---|---|---|
+| `tenant/dlp` | Enterprise DLP | `data-patterns`, `dictionaries`, `document-types`, `edm-datasets`, `data-profiles`, `data-filtering-profiles`, `peripherals`, `endpoint-policies`, `ocr` |
+| `tenant/iot` | Device Security (IoT) | `groups`, `sites`, `network-segments`, `subnets`, `custom-attributes` |
+| `tenant/log-forwarding` | Strata Logging Service log forwarding | `syslog-profiles`, `https-profiles`, `email-profiles` |
+| `tenant/posture` | posture checks | `checks` |
+| `tenant/iam` | Identity and Access Management | `custom-roles` |
+
+The same service account and token are used. A product the tenant does not
+have, or that the service account has no role for, is taken to answer HTTP
+403 or 404 (the lab tenant answered 403 for several products it lacks); the
+export then prints a warning, records the product as not available, and
+goes on, as for AI Security. Any other answer, such as HTTP 503, stops the
+export with the server's text.
+
+`diff` prints these objects as `tenant <product>/<collection>/<name>`, and a
+snapshot from a version before them gets one `? tenant <product>` line.
+`import` writes them with these rules.
+
+- Predefined objects are exported and compared and never written: the
+  predefined DLP patterns, data profiles, and dictionaries, DLP objects that
+  a parent tenant manages, and the predefined posture checks.
+- DLP dictionaries and document types are created by uploading files, and EDM
+  datasets have no create request, so `import` never writes them. Data
+  profiles are never deleted, data filtering profiles and the OCR settings
+  are only updated, and Device Security network segments are never updated,
+  because a snapshot leaves out their firewalls (listed by serial number).
+  Device Security custom attributes are never written. Each such case gets a
+  `?` line in the plan that says why.
+- A DLP data profile, endpoint policy, or data filtering profile names other
+  DLP objects by their ids. Such an object is written only into the tenant
+  the snapshot was exported from.
+- A Device Security segment or subnet names its site by the site's name, and
+  a site names its group by name. A group that a site still names is not
+  deleted.
+- The tokens and passwords of log forwarding profiles are replaced by
+  `<secret not exported>`, and a profile that holds one is never written.
+- A DLP peripheral with a serial number is never written, and the URI of an
+  HTTPS log forwarding profile is hidden like a token, so an HTTPS profile
+  is never written either.
+- Custom roles are created and updated and never deleted. A role that
+  belongs to another tenant service group (an ancestor) is shown with
+  `inherited_from` and never written. A role that grants `iam` permissions
+  gets a `?` line in the plan that names them, and the plan, the question,
+  and the report say that these operations change who can do what in the
+  tenant.
+- An object that a remaining DLP object names by id (a pattern a data
+  profile uses, for example) is not deleted.
+- Data patterns and data profiles that the server keeps as deleted are left
+  out of a snapshot.
+- A posture check is identified by its name, management type, and object
+  type, shown as `tenant posture/checks/<name> (<management type>, <object
+  type>)`, because the API lists one name for several platforms. Predefined
+  copies that share all three are kept and matched by their content.
+- Service accounts, access policies, SSO users, and tenant service groups
+  are not read: they issue credentials, grant access to people, or change
+  the tenant.
+- A snapshot holds personal data from these products: the keywords of DLP
+  dictionaries, the directory users and groups that DLP endpoint policies
+  name, and the addresses of email log forwarding profiles. Treat it as you
+  treat the tenant.
+- No API spec of these products describes a push. The plan says that it is
+  not known whether a change needs one.
+
 ## Exit codes
 
 | Command | 0 | 1 | 2 |
@@ -1458,7 +1535,8 @@ rustls. The same token is used for both API hosts.
   were never checked. An import of a converted snapshot only creates, so it
   never brings an existing object of the same name in line with Panorama.
 - The 157 collections under "Collections", the folder, snippet, and label
-  definitions, and the two AI Security collections are handled. Not handled:
+  definitions, the two AI Security collections, and the 19 collections under
+  "Other tenant-level products" are handled. Not handled:
   devices and config that belongs to one device, device onboarding, snippet
   sharing between tenants, the high availability config of a device, and
   software upgrade schedules. Of the collections that are handled, 75 hold nothing on

@@ -1,0 +1,9 @@
+{
+  "api": "getSite",
+  "list": [
+    {"description": "An example site", "external_id": "example-site", "group": "example-country", "location": "Example Street 1", "segmentIdsList": ["0000000000000000000000c1"], "siteid": "32", "subnetsList": ["192.0.2.0/24"]},
+    {"description": "", "external_id": "example-lab", "group": null, "location": "", "segmentIdsList": [], "siteid": "33", "subnetsList": []}
+  ],
+  "total": 2,
+  "ver": "v4.0"
+}
