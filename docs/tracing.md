@@ -1,0 +1,82 @@
+# Request tracing
+
+This page describes the `-v`, `-vv`, `-vvv`, and `--trace-file` flags, what
+a trace line holds at each level, what no level writes, and what to check
+before you share a trace.
+
+When a command fails against an API, a trace of its HTTP requests shows what
+was asked and what came back. Every command takes `-v`, which may be given up
+to three times. The trace goes to stderr, one JSON object per line, each
+behind `trace: ` so that it can be told from the progress lines:
+
+```bash
+scmuggler export --tenant lab --out ./snapshot -v
+scmuggler export --tenant lab --out ./snapshot -vv 2> trace.txt
+grep -o 'trace: {.*' trace.txt
+```
+
+A progress line such as `exporting Shared/tags ... 12` is written in two
+steps, and a trace line can land between them, so on stderr a trace line
+does not always start its line. `grep -o` as above finds it anyway, and a
+trace file avoids the mix.
+
+| Flag | What a line holds |
+|---|---|
+| `-v` | A sequence number, the milliseconds since the start and the milliseconds the request took, the method, the URL with its query, the status or the network error, and `retry`, which is true for a request that repeats the one before it after a failure. For a status of 400 or above also `error_text`, the answer's text |
+| `-vv` | The same, and the names of the request headers, the response headers `content-type`, `content-length`, and `retry-after`, whether the answer had an `etag`, and the shape of the request and response bodies: key names, JSON types, and array lengths with the shape of the first member, such as `{data: [15: {id: string, name: string}], total: number}` |
+| `-vvv` | The same, with the bodies in full where `-vv` has their shape |
+
+A line of `-v` and the same request with `-vv`:
+
+```
+trace: {"seq":7,"ms":2140,"took_ms":183,"method":"GET","url":"https://api.strata.paloaltonetworks.com/config/objects/v1/tags?folder=Shared&limit=200&offset=0","status":200,"retry":false}
+trace: {"seq":7,"ms":2140,"took_ms":183,"method":"GET","url":"https://api.strata.paloaltonetworks.com/config/objects/v1/tags?folder=Shared&limit=200&offset=0","status":200,"retry":false,"request_headers":["Authorization"],"response_headers":{"content-type":"application/json"},"etag":false,"response_shape":"{data: [2: {color: string, folder: string, id: string, name: string}], limit: number, offset: number, total: number}"}
+```
+
+A full export sends thousands of requests, so the trace can go to a file with
+`--trace-file`, which needs `-v`. The file is created or emptied before the
+first request, with mode 600, and a symbolic link at that path is refused:
+
+```bash
+scmuggler export --tenant lab --out ./snapshot -vv --trace-file ./trace.jsonl
+scmuggler import --tenant lab --from ./snapshot -vvv --trace-file ./trace.jsonl
+```
+
+A line in the file has no `trace: ` in front. A trace that cannot be written
+ends with one warning, and the command goes on.
+
+What no level writes:
+
+- a token, or the value of an `Authorization` header. Only the names of the
+  request headers are written, with the values of `Content-Type` and of the
+  region header.
+- anything of the token request but its method, host and path, and status.
+
+`convert` and a `diff` of two directories send no request, so `-v` does
+nothing there. The `--verbose` of `convert` is another flag: it lists what
+was not converted.
+
+## Sharing a trace
+
+A trace of `-v` or `-vv` is made to be handed to someone else. It holds no
+config value, but it does hold names:
+
+- URLs carry folder and snippet names in their query, and the server's ids
+  in their path.
+- The body shapes of `-vv` hold key names. In a few places of the API a key
+  is a name the tenant chose.
+- `error_text` is the text of an error answer, cut to 2,000 characters. Every
+  run of eight or more digits, every UUID, and every email address in it is
+  replaced by `<digits>`, `<uuid>`, or `<email>`, because servers put tenant
+  ids into error texts. A name in such a text stays.
+
+Read the file once before you send it. To share a failure, run the failing
+command again with `-vv --trace-file <FILE>` and send that file.
+
+A trace of `-vvv` holds tenant config, and scmuggler prints one warning that
+says so. The value under every key whose name contains `secret`, `password`,
+`passphrase`, `token`, `key`, `psk`, `community`, `credential`, `serial`,
+`pin`, or `authorization`, in any letter case, is replaced by `<hidden>`, at
+any depth. That list is a guess by name: a secret under another key name is
+written out. Use `-vvv` for your own debugging, and review the output line by
+line before it leaves your machine.

@@ -1,0 +1,154 @@
+# Snapshot format
+
+This page describes the directory layout of a snapshot, the keys of
+`manifest.yaml`, the collection files, and the YAML subset scmuggler writes
+and reads.
+
+A snapshot is a directory with `manifest.yaml` and one directory per folder,
+which holds one YAML file per collection (`Shared/addresses.yaml`, and so on).
+The directory `snippets` holds one directory per snippet with one file per
+collection (`tags.yaml`, `security-rules.yaml`, and so on).
+The directory `tenant` holds the config that belongs to no folder, with one
+file per collection: `tenant/airs/topics.yaml` and `tenant/airs/profiles.yaml`
+for AI Security, and `tenant/setup/labels.yaml`, `tenant/setup/snippets.yaml`,
+and `tenant/setup/folders.yaml` for the labels, the snippet definitions, and
+the folder tree, and one directory per product under [Other
+tenant-level products](tenant-level.md#other-tenant-level-products) (`tenant/dlp`, `tenant/iot`, `tenant/log-forwarding`,
+`tenant/posture`, `tenant/iam`).
+The same tenant state always gives the same bytes, so you can commit a
+snapshot to git and read config history with `git diff`. Only `exported_at`
+in the manifest changes between two exports of an unchanged tenant.
+
+## Manifest
+
+```yaml
+attached_snippets:
+  - folder: Shared
+    snippets:
+      - office365
+      - rbi
+collections:
+  - addresses
+  - address-groups
+  - services
+  - service-groups
+  - tags
+  - security-rules
+  - security-rules-post
+exported_at: "2026-12-06T04:01:09Z"
+folders:
+  - dir: All
+    name: All
+  - dir: Shared
+    listed_as: Prisma Access
+    name: Shared
+  - dir: Service Connections
+    name: Service Connections
+    unavailable:
+      - security-rules
+      - security-rules-post
+ordered_collections:
+  - security-rules
+  - security-rules-post
+skipped_folders:
+  - Colo Connect
+snippets:
+  - dir: office365
+    name: office365
+  - dir: rbi
+    name: rbi
+tool_version: "0.1.0"
+tsg_id: "1234567890"
+```
+
+| Key | Meaning |
+|---|---|
+| `tsg_id`, `exported_at`, `tool_version` | The tenant, the time of the export in UTC, and the scmuggler version |
+| `collections` | Every collection the export asked for. A listed collection must have a file in each folder that has it, unless it is `unavailable` there |
+| `folders` | One entry per exported folder, parents first. A folder that has none of the exported collections is listed too and has no directory |
+| `folders[].name` | The folder's name in the tenant's config API |
+| `folders[].dir` | Its directory in the snapshot |
+| `folders[].listed_as` | The name in the tenant's folder listing, when it differs from `name` |
+| `folders[].unavailable` | Collections the API refused for this folder. They have no file |
+| `ordered_collections` | The collections whose files keep the order of the API, which are the rulebases |
+| `snippet_collections` | The collections each snippet directory holds a file of. A manifest without this key holds `security-rules.yaml` only, and one from before snippets were read in full lists the ten rulebases |
+| `skipped_folders` | Folders the API refused every collection for. They have no directory |
+| `filter` | The folder names of an export that used `--folder`. It is absent after an export of every folder |
+| `attached_snippets` | The snippets attached to each folder of the tenant, sorted by name, for every folder that has one, exported or not. `diff` and `import` use it to tell a snippet marker from a rule. A snapshot written before snippet rules were exported has no such key |
+| `snippets` | One entry per snippet the snapshot holds, with its `name` and its directory under `snippets/` |
+| `skipped_snippets` | Snippets the export wanted and the API refused to list. They have no directory |
+| `tenant` | One entry per tenant-level API the export asked, with its `api` name (`airs` or `setup`), the `collections` it asked for, and `unavailable` for the ones the API refused. The key is absent after an export with `--folder` and in a snapshot from an older version |
+| `converted_from` | `panorama` in a snapshot that `convert` wrote, absent after an export. Such a snapshot holds only what it converted (see [`convert`](commands.md#convert)), and its `tenant` list also holds the entry `Converted_From_Panorama` with no collections; a manifest with one of the two and not the other does not load |
+
+A folder name made of letters, digits, `-`, `_`, inner spaces, and inner dots
+is used as the directory name. Any other character is written as `%XX` for
+each of its bytes, so `a/b` becomes `a%2Fb` and `.git` becomes `%2Egit`. Two
+folders whose names differ only in letter case cannot be exported together,
+because they would share a directory on a file system that ignores case.
+Export them separately with `--folder`. A snippet's directory name follows
+the same rules, and a folder that is named `snippets` or `tenant` gets the
+directory `%73nippets` or `%74enant`.
+
+Snapshots written by older versions still load when they are YAML. A manifest
+that lacks `collections`, `ordered_collections`, `attached_snippets`, `tenant`,
+or the mapping form of `folders` makes `diff` print `?` lines for what that
+snapshot cannot answer.
+JSON snapshots from the first versions are not read. Export again in both
+cases.
+
+## Collection files
+
+Each file is a YAML list of objects with sorted keys:
+
+```yaml
+- folder: Shared
+  ip_netmask: 10.0.0.2/32
+  name: db-01
+- folder: Shared
+  ip_netmask: 10.0.0.1/32
+  name: web-01
+```
+
+Export changes the API's answer in these ways and no others:
+
+- `id` is removed from every object, and so is `override_id`, a server id
+  seen on tags. No file holds an id.
+- `position` is removed from rules, because the file already says which
+  rulebase a rule is in.
+- `folder` and `snippet` stay. They say where an object is defined, and
+  `diff` identifies an object by its name, folder, and snippet.
+- In a security rule, the lists that the API spec defines as sets (`source`,
+  `destination`, `from`, `to`, `application`, `service`, `category`,
+  `source_user`, `destination_hip`, `tag`) are sorted. Every other list keeps
+  the order the API returned.
+- Objects are sorted by name. The rule files are the exception (two per
+  rulebase, `<rulebase>.yaml` for the pre rules and `<rulebase>-post.yaml` for
+  the post rules): they keep the order in which the API lists the rules,
+  because a rulebase is evaluated from top to bottom. A folder's listing puts the rules inherited
+  from parent folders first.
+
+Some folders (`Mobile Users` and `Remote Networks` on the lab tenant) answer
+both the pre and the post request with one list of all their rules, for
+security rules and for decryption rules. Export
+recognizes that by comparing the two answers and splits the list by each
+rule's own `position` field. An item in such a list that has no `position` is
+put in the pre file when it comes before the first post rule and in the post
+file after it. On the lab tenant the only such item is a snippet marker. When
+a rule is placed this way, export prints a warning with the count, because
+that placement is inferred. A `position` value other than `pre` or `post`
+fails the export.
+
+## YAML subset
+
+The files use a small YAML subset: block mappings and sequences with a
+two-space indent, and one-line scalars. Any string that YAML could read as
+another type (`yes`, `null`, `007`, `2026-12-04`, `10.0.0.1`, and so on) is
+written in double quotes. scmuggler reads back only this subset, so comments,
+blank lines, and other YAML styles in a hand-edited file are reported as
+errors with a line and column.
+
+Other YAML tools can read the files, with two exceptions. A number written
+with an exponent, such as `1e5` or `1.5e5`, is a float for YAML 1.2 readers.
+YAML 1.1 readers such as PyYAML read it as a string unless it has both a
+decimal point and a signed exponent (`1.5e+5`). A mapping key longer than
+1024 characters is rejected by libyaml-based readers.

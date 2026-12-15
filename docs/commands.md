@@ -1,0 +1,699 @@
+# Commands
+
+This page describes every command of scmuggler with its flags, examples,
+and sample output: `tenants`, `check`, `probe`, `folders`, `export`, `diff`,
+`import`, and `convert`. The exit codes are at the end.
+
+`scmuggler --help` lists the commands, a command's own help (`scmuggler export
+--help`, for example) shows its flags, and `scmuggler --version` prints the
+version. `-v` traces the HTTP requests of any command (see [Request tracing](tracing.md)). Every command
+except `tenants`, `convert`, and a `diff` of two directories contacts the
+tenant, and only `import --apply` changes anything there.
+
+## tenants
+
+Lists the tenant names in the config file. It makes no network request.
+
+```
+$ scmuggler tenants
+lab
+prod
+$ scmuggler --config ./other.toml tenants
+```
+
+## check
+
+Requests an OAuth2 token for a tenant and prints how long it is valid.
+
+```
+$ scmuggler check --tenant prod
+tenant prod (tsg 1234567890): token ok, valid for 899s
+```
+
+## probe
+
+Sends one small read request to the folders endpoint and to each collection
+endpoint. For each one it prints the request, the top-level shape of the
+response with its `limit`, `offset`, and `total` numbers, and the field names
+with their types. A failed endpoint prints an error line with the HTTP status
+instead. It does not print config values. The exceptions are those paging
+numbers, the names of config folders, and the server's text on an error line,
+so read the output before you share it. It exits with 1 when any endpoint failed.
+
+```
+scmuggler probe --tenant prod                    # collections of the folder Shared
+scmuggler probe --tenant prod --folder "Mobile Users"
+```
+
+## folders
+
+Prints the tenant's config folders as a tree, in the order `export` uses.
+These are the names that `--folder` takes.
+
+```
+$ scmuggler folders --tenant prod
+All
+  Shared (listed as Prisma Access)
+    Mobile Users Container
+      Mobile Users
+    Remote Networks
+  ngfw-shared
+```
+
+The folder that the tenant's folder listing calls `Prisma Access` is `Shared`
+in the config API, and scmuggler exports it as `Shared`. `--folder` accepts
+either name for it. Devices in the listing are left out.
+
+## export
+
+Writes a snapshot of the tenant into a directory. Without `--out` the
+directory is `./snapshot`.
+
+```
+scmuggler export --tenant prod --out ./snapshots/prod
+scmuggler export --tenant prod --out ./snapshots/prod-shared --folder Shared --folder "Mobile Users"
+scmuggler export --tenant prod --out ./snapshots/prod-objects --collection addresses --collection tags
+scmuggler export --tenant prod --out ./snapshots/prod --collection default --collection applications
+scmuggler export --tenant prod --out ./snapshots/prod --jobs 2
+```
+
+Without `--folder`, every container and cloud folder is exported, parents
+before children. With `--folder` (repeatable), only the named folders are
+exported. The name must match exactly, including letter case, and child
+folders are not included.
+
+Without `--collection`, 155 collections are exported;
+[Collections](collections.md) lists them. 130 of them are read for every folder, and 24 exist
+in one folder only and are read there. With `--collection` (repeatable), only
+the named ones are read. The name is the file name without `.yaml`, and the
+word `default` stands for all 155. Two collections, `applications` and
+`vulnerability-protection-signatures`, are read only when they are named,
+because every folder lists a whole predefined catalog and answers slowly (two
+to four minutes for one folder on the lab tenant); the second example above
+adds the applications. An export with `--collection` that lacks one of the
+111 collections of the standard kind (every row of the first table under
+[Collections](collections.md))
+leaves out the tenant-level config (AI Security, and the folder, snippet,
+and label definitions), and with them the snippets that are attached to no
+folder. It reads each snippet only for the named collections (`nat-rules` or
+`nat-rules-post` for the NAT rules of the snippets, and so on).
+
+A collection that exists in one folder only is asked for that folder alone.
+An export of such a collection by itself (`--collection remote-networks`)
+therefore asks the other folders nothing. They are listed in the manifest
+like every exported folder, they get no directory and no warning, and they
+are not counted as skipped. When none of the exported folders has any of the
+named collections, the export fails and says in which folder each collection
+exists.
+
+`--jobs N` sets how many list requests are sent at the same time while a
+folder is read, from 1 to 8. The default is 4. The requests of one folder are
+sent ahead on N connections that stay open for that folder, and the progress lines are then
+printed in the usual order. The listings of each snippet are sent ahead in
+the same way. On the lab tenant a full export sends 3,325 list requests
+and takes about 170 seconds with the default: 15 folders with up to
+131 collections each, and eleven snippets with 121 collections each. Before
+snippets were read for more than their rules it sent 2,086 requests in about
+130 seconds.
+The API's rate limit is not documented; no request was refused for its rate
+in these runs. Lower the number if you see `retrying` lines.
+
+A snapshot never holds a secret. The API returns passwords and keys in a
+hashed or encrypted form, and export writes `<secret not exported>` in their
+place. [Collections](collections.md) says which fields this covers.
+
+An export of every folder also reads the config that belongs to no folder.
+That is the AI Security (Prisma AIRS) config, written to
+`tenant/airs/topics.yaml` and `tenant/airs/profiles.yaml` (see [AI Security](tenant-level.md#ai-security)), and the labels, the snippet definitions, and the folder tree, written
+to `tenant/setup/` (see [Folder and snippet definitions](collections.md#folder-and-snippet-definitions)), and the config of
+the products under [Other tenant-level products](tenant-level.md#other-tenant-level-products), written to
+`tenant/<product>/`. An export limited with `--folder` leaves all of them
+out.
+
+A folder's listing includes the objects it inherits from its parent folders,
+so a full export repeats those objects in the files of every folder below
+them.
+
+A rule listing of any rulebase also holds one item for each snippet that is
+attached to the folder or to a folder above it and that has a place in the
+rulebase. Such an item has `folder` and `name` and at most a few fixed keys
+(`policy_type` in security rules, `snippet_ref` in SD-WAN rules), and its
+`name` is the snippet's name. It is a marker that shows where the snippet's
+rules sit among the folder's rules, and it is no rule itself. Export keeps
+the markers in the rulebase files, where they carry the order.
+
+A snippet is exported like a folder. Export reads every collection that a
+snippet can hold, with or without a marker, and writes what the snippet
+itself defines to `snippets/<snippet>/<collection>.yaml` (`tags.yaml`,
+`addresses.yaml`, `security-rules.yaml`, and so on). A snippet holds the
+collections that are not tied to one folder, which are 121 of the 155 that
+an export reads. Its rules are one list per rulebase, in the order the API
+lists them, in the file of the pre rulebase. A collection the snippet has
+nothing of gets an empty file. The objects that every snippet sees, such as
+the predefined services, are not written there. `applications` and
+`vulnerability-protection-signatures` are read for folders only.
+
+These snippets are exported:
+
+- every snippet that is attached to an exported folder or to a folder above it
+- every snippet with a marker in an exported rule listing
+- in an export of every folder with the standard collections, every snippet
+  that is not predefined or read-only, also when it is attached to no folder
+
+A predefined snippet that is attached to no folder is not read. On the lab
+tenant the exported snippets are predefined ones such as `office365` and
+`optional-default`. A snippet the API does not list is skipped with a warning
+and recorded in the manifest. Two snippets whose names differ only in letter
+case cannot be in one export, because they would share a directory on a file
+system that ignores case.
+
+`export` prints a warning with a count when a rulebase holds a rule that
+lacks the field every rule of that kind has and is not a snippet marker,
+because the snapshot then lacks that rule's content. The field is `action`
+for security, decryption, QoS, and SD-WAN rules, `source` for authentication
+rules, `service` for NAT rules, and `protection` for DoS protection rules.
+Application override, policy-based forwarding, and network packet broker
+rules have no such field, and the post security rules are left out because
+web security rules were seen there without an `action`. Earlier versions printed this warning
+for the markers.
+
+The API refuses config requests for some folders the tenant lists. On the lab
+tenant, `Colo Connect` refuses every collection but one, `Service Connections`
+refuses security rules, profile groups, and HTTP header profiles, about half
+of the collections know
+the folder `Shared` only as `Prisma Access` (export asks them with that
+name), and `qos-profiles` exists in two folders only. `export` prints a
+warning with the server's answer, leaves those files out, and records them in
+the manifest. When the snapshot in `--out` has a file for a collection that
+the API refuses now, the export stops and keeps the snapshot, because a
+passing failure looks the same. A folder you name
+with `--folder` that has nothing to export is an error. Any other failure
+stops the export and leaves the previous snapshot as it was.
+
+Exporting into a directory that already holds a snapshot follows these rules:
+
+- The manifest, the folder directories listed in it, and the snippet
+  directories listed in it (`snippets/<dir>`) are replaced, including any
+  file you added inside those directories.
+- Other entries inside `snippets/` are kept, like the other entries at the
+  top. The export stops when such an entry has the name of a snippet
+  directory it would write.
+- Other entries at the top of the directory, such as `.git`, `.gitignore`, or
+  your own notes, are kept.
+- An empty `--out` directory is treated the same way: a file that appears in
+  it while the export runs is kept, and the export stops if that file has a
+  name the snapshot writes.
+- An export of every folder removes the directory of a folder the tenant no
+  longer lists and prints a warning that names it.
+- An export with `--collection` does not narrow a snapshot either. If the
+  snapshot holds a collection you did not name, the export stops before it
+  requests any collection and names it.
+- An export with `--folder` does not narrow a snapshot. If the directory holds
+  folders you did not name, the export stops before it requests any
+  collection and names them. Export to another directory, or name every
+  folder the snapshot should keep.
+- A directory that holds a snapshot of another tenant (a different `tsg_id`
+  in its manifest) is not replaced, and neither is a directory that is not a
+  snapshot.
+- If `--out` is a symbolic link to a snapshot directory, the directory it
+  points at is updated and the link stays.
+- The directory keeps its permissions, so a snapshot directory that only you
+  can read stays that way. While a re-export runs, the staging directory is
+  readable by its owner only.
+- The new snapshot is staged in a directory next to `--out`
+  (`<out>.partial-<pid>`), so the directory that holds `--out` must be
+  writable. If it is not, or if an entry with the staging name is in the way
+  and cannot be removed, the export stops before it asks for a token.
+- Missing parent directories of a new `--out` are created before the tenant
+  is read and removed again when the export fails.
+- An existing snapshot directory that its owner cannot write to (mode 555,
+  for example) is refused before the tenant is read, because the entries it
+  keeps could not be moved into the new snapshot.
+- No signal is handled. An export that is interrupted or killed leaves
+  `<out>.partial-<pid>` behind with tenant config in it, and a later run
+  does not remove it, so delete it by hand. The `.gitignore` of this
+  repository covers `*.partial-*/` and `*.old-*/`.
+
+## diff
+
+Compares two sides. Each side is a snapshot directory or `tenant:<name>`, a
+tenant from the config file.
+
+```
+scmuggler diff ./snapshots/prod ./snapshots/lab
+scmuggler diff ./snapshots/prod tenant:prod
+scmuggler diff tenant:prod tenant:lab --folder Shared --folder All
+scmuggler diff ./snapshots/prod tenant:prod --collection security-rules --collection profile-groups
+scmuggler diff tenant:prod tenant:lab --jobs 2
+```
+
+```
+$ scmuggler diff ./snapshots/a ./snapshots/b
+--- ./snapshots/a (tsg 1111111111)
++++ ./snapshots/b (tsg 2222222222)
+A Shared/addresses/app-01
+M Shared/addresses/web-01
+  @@ -1,2 +1,2 @@
+  -ip_netmask: 10.0.0.1/32
+  +ip_netmask: 10.0.0.10/32
+   name: web-01
+D Shared/addresses/db-01
+```
+
+With `--collection` (repeatable) only the named collections are compared, and
+a tenant side reads no other. The tenant-level AI Security config is then
+left out, unless the names cover the whole default set (`--collection
+default`). A named collection that neither side holds gets a `?` line, and so
+does a named collection that exists in one folder only when that folder is
+not among the compared ones (`--collection bgp-routing --folder Branch`), so
+a comparison of nothing does not read as `no differences`. Without
+`--collection`, a tenant side reads the collections that the snapshot on the
+other side holds and the tenant-level config, so a snapshot from an older
+version is compared for what it has. `--jobs` works as for `export`.
+
+`diff` cannot see a changed secret. Both sides hold `<secret not exported>`
+where a password or key is, so two objects that differ only in a secret
+compare as equal.
+
+`A` is an object only the second side has, `D` one only the first side has,
+and `M` one that differs, followed by a unified diff of its YAML. When the
+sides are the same, the last line is `no differences`.
+
+A tenant side is read from the API with the same requests and the same
+canonical form as an export. It is held in memory and no file is written.
+Without `--folder` it reads every folder of the tenant. The one exception is a
+snapshot on the other side that was exported with `--folder`: then only the
+folders that snapshot holds are read, and a note on stderr says so. The config
+file is read only when a side names a tenant, so two snapshot directories can
+be compared on a machine that has no config. A directory whose name starts
+with `tenant:` can be given as `./tenant:x`.
+
+`--folder` (repeatable) limits the comparison to the named folders, with the
+names as the snapshot manifests or the tenant record them.
+
+`diff` never compares data that one side does not have. Each such case gives
+one line that starts with `?` and names the side without the data, and its
+objects are not shown as added or deleted:
+
+- a collection the API refused for a folder (`unavailable` in the manifest)
+- a folder the API refused entirely (`skipped_folders`)
+- a folder that an export with `--folder` left out
+- a folder missing from a snapshot written before folder discovery, which
+  holds only `Shared`
+- a collection file missing from a snapshot whose manifest has no
+  `collections` list (an older version wrote it)
+- rule order, when a snapshot was written before rule order was kept
+- the rules of every snippet, when a snapshot was written before snippet
+  rules were exported
+- everything of every snippet, when an older snapshot was made with a
+  `--collection` list without a rulebase and so holds no snippet data
+  (`? snippets`)
+- one snippet, when one side holds it and the other side's export skipped it
+  or did not read it, although its tenant has it
+- the collections of the snippets that a snapshot from an older version does
+  not hold. Such a snapshot holds only the rules of its snippets, and the
+  more than a hundred other collections get one `? snippets` line together
+- the folder, snippet, and label definitions, when one side does not hold
+  them (`? tenant setup`)
+- a collection that exists in one folder only, when `import --map-folder`
+  gave that folder another name and either side holds an object of it
+
+When only `?` lines were printed, the last line says that there are no
+differences in what was compared and gives the count of `?` lines. A folder
+that only one of two full exports lists is a real difference: `diff` prints
+`folder <name> is only in <side>` and then its objects.
+
+For the two security rule collections `diff` also compares order. A rule that
+moved is reported as `O <folder>/<collection>: order changed`, followed by a
+unified diff of the rule names from top to bottom. A rule that was only added
+or deleted is not an order change, but its line shows where it sits:
+
+```
+A Shared/security-rules/new [position 1 of 3, at the top]
+D Shared/security-rules/old [was position 3 of 3, after deny]
+```
+
+The objects of a snippet are compared like the objects of a folder, and its
+rules like a rulebase, order included. Their lines start with
+`snippet <name>/<collection>`, for example `snippet office365/decryption-rules`
+or `snippet branch-defaults/tags/guest`. A collection that only one side's
+snippet files hold gets one line (`? snippets/<collection>`, or
+`? snippet rules/<rulebase>` for a rulebase) and is not compared. A snippet
+that one tenant has and the other does not is a real difference when both
+sides hold the snippet definitions: its objects are printed as added or
+deleted, next to the line for its definition. With `--folder`, only the
+snippets that are attached to one of the named folders or have a marker in
+one of their rule listings are compared. A snippet that is attached to a
+folder above and has no marker is left out then, because a manifest does not
+record which folder is above which.
+
+The definitions are compared when no `--folder` is given. Their lines read
+`tenant setup/folders/<name>`, `tenant setup/snippets/<name>`, and
+`tenant setup/labels/<name>`. A folder that only one tenant has therefore
+gives a line for its definition and the lines for its objects.
+
+A rule can have the name of a snippet marker in the same rulebase. `diff`
+tells the two apart when both sides record their snippets. Against a snapshot
+from before snippet rules were exported it fails for that file and says that
+the object is a duplicate.
+
+An object without a `name` is matched by its whole content. A changed one is
+therefore shown as a delete and an add, each followed by the object's content,
+and `diff` prints a warning on stderr with the count of such objects.
+
+`diff` fails, and prints nothing on stdout, when a file cannot be read or
+parsed, when a folder in a manifest has no directory, or when a collection the
+manifest lists has no file. A damaged snapshot is never shown as a list of
+deletes.
+
+## import
+
+Makes a tenant match a snapshot. Without `--apply` it is a dry run: it reads
+the tenant with list requests, prints the plan, and changes nothing.
+
+```
+scmuggler import --tenant lab --from ./snapshots/prod
+scmuggler import --tenant lab --from ./snapshots/prod --map-folder "Prod FW=Lab FW"
+scmuggler import --tenant lab --from ./snapshots/prod --apply
+scmuggler import --tenant lab --from ./snapshots/prod --apply --yes
+scmuggler import --tenant lab --from ./snapshots/prod --collection tags --collection addresses
+scmuggler import --tenant lab --from ./snapshots/prod --jobs 2
+```
+
+```
+$ scmuggler import --tenant lab --from ./snapshots/prod
+import ./snapshots/prod (tsg 1111111111) into tenant:lab (tsg 2222222222)
+update Shared/addresses/db
+  @@ -1,3 +1,3 @@
+   folder: Shared
+  -ip_netmask: 10.0.0.2/32
+  +ip_netmask: 10.0.0.9/32
+   name: db
+create Shared/addresses/web
+  +folder: Shared
+  +ip_netmask: 10.0.0.1/32
+  +name: web
+move   Shared/security-rules/a: after b
+delete Shared/addresses/old
+plan: 1 to create, 1 to update, 1 to move, 1 to delete
+```
+
+The plan lists creates and updates first, ordered so that an object comes
+after the objects it refers to. The moves that put each rulebase in the
+snapshot's order follow, and the deletes come last, each after the deletes of
+the objects that refer to it.
+
+Rules are moved in the security, decryption, authentication, application
+override, and QoS rulebases. The API has no working move request for NAT,
+policy-based forwarding, DoS protection, SD-WAN, and network packet broker
+rules (see [Limitations](limitations.md)), so `import` plans no move there. A new rule in one
+of these rulebases lands below the other rules of its folder, and `import`
+sends the creates of a folder in the snapshot's order. An empty rulebase is
+therefore filled in the right order. When the order still differs afterwards,
+because existing rules are in another order or a new rule belongs above an
+existing one, the plan prints a `?` line for that folder and rulebase and
+leaves the order as it is. When the tenant already matches, the plan is the
+line `nothing to do: the tenant matches the snapshot`.
+
+A folder or a snippet that the snapshot holds and the tenant lacks is
+created first, and the objects in it follow. Their rules are created in the
+snapshot's order and need no move. An object of a snippet has the label
+`snippet <name>/<collection>/<object>`, and its body carries `snippet` where
+a folder object has `folder`. [Folder and snippet definitions](collections.md#folder-and-snippet-definitions) says what
+`import` does with the definitions and what it never does.
+
+A rule that moves from the pre to the post rulebase of its folder, or back, is
+deleted and then created and moved, because the API refuses a rule under a
+name that the other rulebase still holds. The delete is sent right before the
+create, and the plan prints a `?` line for the rule, because the tenant is
+without it between the two requests. If the create fails, the closing report
+says that the rule is missing, and the next run creates it. When the create
+names an object the tenant will not have, so that the tenant may refuse it,
+neither request is planned. With `--collection` naming only one of the two
+rulebases, the rule is left where it is with a `?` line.
+
+An object that is an address on one side and an address group of the same
+name on the other is left alone with a `?` line, in a folder and in a snippet:
+the API refuses the create while the old object exists, and the old object
+cannot be deleted while something names it, so that swap has to be made by
+hand. When the object that stays still names something the plan would delete,
+the plan fails, and the error says which object to delete by hand.
+
+When a plan attaches a snippet to a folder that has rules, the place of the
+snippet's marker among them is not known in advance. The plan then prints a
+`?` line for that rulebase, and a second import arranges the rules.
+
+A line that starts with `?` names something the plan leaves out and says why.
+A difference that only shows in the copy of an object that a lower folder
+inherits, a rule order that the planned moves do not change, and a rule that
+a snapshot from an older scmuggler version holds in both rulebase files each
+get such a line,
+and the last line then counts them.
+
+`--map-folder FROM=TO` (repeatable) imports a folder of the snapshot into a
+tenant folder with another name. Without it, folders are matched by name. A
+collection that exists in one folder only (`agent-profiles` in `Mobile
+Users`, for example) is not carried to a folder with another name. When the
+snapshot or the tenant holds an object of it in a renamed folder, the plan
+prints a `?` line for that collection and plans nothing for it. Mapping
+`Shared` to `Prisma Access`, the name the folder listing shows for it, is no
+rename, and the collections of `Shared` are planned as usual.
+
+The target of a `--map-folder` is the tenant's own folder. `import` never
+creates it and never changes its description, its labels, or the snippets
+attached to it. When its definition differs from the one of the snapshot's
+folder, the plan prints one `?` line and leaves it as it is. A child folder
+of the mapped folder that the tenant lacks is still created, below the
+target, and the plan prints that create.
+
+The body under a `create` or `update` line is the body of the request. Most
+collections carry the folder in that body. For the ones that send it as a
+query parameter or not at all, the body has no `folder` line and the
+operation line ends with `(folder sent in the query)` or `(the request names
+no folder)`.
+
+Two service connections can name each other as backup. No order of their
+creates or deletes satisfies both references, so the plan keeps them in the
+usual order and prints a `?` line that names the pair. The tenant may refuse
+the first request, and then the backup has to be set by hand. A loop of any
+other kind, such as two address groups that contain each other, fails the
+plan.
+
+`--collection NAME` (repeatable) plans operations only for the named
+collections. The tenant is still read for every collection the snapshot
+holds, and for every collection whose objects can name something the plan
+may delete, because the delete check needs them. A snapshot that holds
+`tags` therefore makes the import read every collection of the tenant, also
+when the snapshot itself is small or old, because any object can carry a
+tag. `--jobs N` works as for `export`.
+
+Two kinds of object are never written. An object that holds a secret (a local
+user, a server profile with a bind password or shared secret, an IKE gateway
+with a pre-shared key, and so on) gets a `?` line for a create or an update,
+because the snapshot holds `<secret not exported>` where the secret was and
+scmuggler does not send that text as a value. Create or change such an object
+by hand. A delete of one is planned like any other. The same holds when you
+type a secret into a snapshot file: a value in a secret field is never sent,
+whatever it is, and an update is not planned either when the tenant's object
+has a secret and the snapshot's object lacks the field, because the update
+would remove it. `import` cannot see that a secret differs between the
+snapshot and the tenant. Certificates are never written at all, because a
+certificate comes with a private key that no listing returns.
+
+About half of the collections know the folder `Shared` only under the name
+`Prisma Access`, and return that name in their objects. A snapshot holds
+`Shared` for them like for every other collection, and `import` sends
+`Prisma Access` in the body of a create or update there, which the plan
+shows as `folder: Prisma Access`. This was checked on the lab tenant with a
+log forwarding profile; the other collections of that kind are taken to
+behave the same.
+
+The scope of an import comes from the snapshot. A snapshot of every folder
+makes the import read every folder of the tenant. For a snapshot exported
+with `--folder`, the import reads those folders and the folders below them,
+so that a delete of an object a child folder still uses is refused. Such an
+import does not read the snippet definitions, so it writes into no snippet
+and creates no folder.
+
+`--apply` prints the same plan, asks `Apply these N operation(s) to
+tenant:<name> (tsg <id>)? [y/N]`, and sends the operations after a `y` or
+`yes`. The question is asked only when stdin, stdout, and stderr are all a
+terminal. Anywhere else `--apply` needs `--yes`, which sends the plan without
+asking. `--yes` without `--apply` is a usage error.
+
+[Import safety](import-safety.md) describes what the plan leaves out and how an
+apply ends.
+
+## convert
+
+Converts a Panorama config into a snapshot directory, so that `diff` and
+`import` can compare it with a tenant and plan its import. It reads the XML
+file Panorama exports (a running or candidate config) and contacts no
+tenant.
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-snapshot
+scmuggler diff ./pano-snapshot tenant:prod
+scmuggler import --tenant prod --from ./pano-snapshot
+```
+
+`shared` becomes one folder, `ngfw-shared` unless `--shared-folder` names
+another. Each device group becomes a folder of its own name below the folder
+of its parent device group, or below the shared folder when it has no
+parent. `--map-device-group` gives one device group another folder name, and
+`--device-group-prefix` puts a text in front of the names of all the others:
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-snapshot --shared-folder "Branch Shared" --shared-parent All
+scmuggler convert --from panorama-running.xml --out ./pano-snapshot --map-device-group DG-EAST=East --device-group-prefix pano-
+```
+
+The snapshot defines every device-group folder in `tenant/setup/folders.yaml`,
+so an import creates the ones the tenant lacks. The shared folder must exist
+in the tenant, unless `--shared-parent` names the folder to create it in.
+A folder name must match `^[a-zA-Z\d\-_\. ]+$` and have at most 64
+characters, the limits of the SCM API; a device group whose name does not
+fit needs `--map-device-group`. A non-empty `--out` is replaced only when its
+manifest says it is a converted snapshot (`converted_from` and the marker
+described below), so an export is never overwritten.
+
+Everything in the config that has an SCM collection is converted. From
+`shared` and each device group: tags (with their colors), addresses, address
+groups, services, service groups, application groups, application filters,
+custom applications, schedules, regions, dynamic user groups, HIP objects and
+profiles, external dynamic lists, custom URL categories, custom spyware and
+vulnerability signatures, data objects, the anti-spyware, vulnerability, file
+blocking, WildFire analysis, antivirus, URL filtering, decryption, DoS
+protection, data filtering, and SD-WAN profiles, profile groups, log
+forwarding profiles, syslog and HTTP server profiles and the log match lists,
+the application tags of a device group, and the security, NAT, decryption,
+policy-based forwarding, application override, QoS, SD-WAN, DoS protection,
+authentication, and network packet broker rules of the pre and post
+rulebases in their order.
+
+From the template stacks (and templates) a device group references with
+`reference-templates`, its folder gets the interfaces (ethernet, aggregate,
+layer 2 and layer 3 subinterfaces, VLAN, loopback, and tunnel), zones, DHCP
+servers and relays, interface management, zone protection, LLDP, and QoS
+profiles, DNS proxies, IKE and IPsec crypto profiles, IKE gateways, IPsec
+and GRE tunnels, virtual and logical routers, the routing profiles and
+filters of the advanced routing engine, the server profiles, certificates,
+certificate profiles, TLS service profiles, OCSP responders, SCEP profiles,
+authentication profiles and sequences, local users and groups, the decryption
+settings, the variables, and the device settings (services, general,
+management interface, login banner, update schedule, service routes,
+session, timeouts, TCP, and content inspection), each of which becomes one
+settings object of the folder. A stack's own config wins over its templates,
+and a template listed earlier wins over a later one, field by field. When a
+device group references several stacks, the first one wins an object, and an
+object the others give with other content is listed. A stack that chooses
+another branch of a choice than its template (DHCP instead of a static
+address, layer 3 instead of layer 2, another next hop) replaces the
+template's branch. Objects of one name in two virtual systems, or in a
+virtual system and the template's shared area, are not mixed: the virtual
+system's wins and the conflict is listed. What a folder above already holds
+with the same content is not defined again.
+
+In Panorama a firewall gets only its own stack, while an SCM folder sees
+everything the folders above it define. So an object that a parent device
+group's stack gives stays in the parent's folder only when every device
+group below it that has template config gets the same object. Any other
+object goes to the folders below the parent that have no template config
+of their own (and the parent's own firewalls do not get it). When there is
+no such folder, the conversion adds a folder `<parent folder>-firewalls`
+below the parent's folder for the firewalls assigned directly to that
+device group and puts those objects there, so nothing is dropped; the
+folder list on stderr shows it with that explanation, and the snapshot
+defines it so an import creates it. Move those firewalls into it in SCM.
+`--verbose` prints one `placed:` line per device group with the count.
+
+A loopback, tunnel, or VLAN interface gets the name `$` and its PAN-OS name
+(`$tunnel.1`), which it keeps as `default_value`, because an SCM folder names
+these interfaces through a variable; every zone, router, tunnel, and rule
+that names the interface uses the new name. An antivirus profile becomes a
+WildFire and antivirus profile of its name (its decoder actions have no SCM
+field; when a WildFire analysis profile of the same name exists, the two
+become one profile and the WildFire profile wins a field both set), and a profile group that names only an antivirus profile names that
+one. The DNS policies (`botnet-domains`) of an anti-spyware profile become a
+DNS security profile of its name, which the profile groups that name the
+anti-spyware profile get as their DNS security profile. Each folder's file
+also holds copies of what the folders above it define, as a tenant's
+listing does (except in a post rulebase). A secret, such as a pre-shared key,
+a RADIUS secret, or a password hash, becomes `<secret not exported>`, so an
+import never creates that object, and a private key is left out.
+
+Stderr gets the folders, the count of what each folder got, the zones and
+interfaces that converted rules name and the conversion does not define in
+the rule's folder or above it (`needed:` lines; the tenant must have them),
+and one line that counts what was not converted. `--verbose` lists each of
+those parts and fields with the reason:
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-snapshot --verbose
+```
+
+Most of them have no SCM equivalent: Panorama's own settings, administrators
+and their password hashes, log collectors, plugins, license authorization
+codes, device assignments, reports, the default intrazone and interzone
+rules, the virtual system imports of a template, a template no device group
+references, and fields such as `target` and `group-tag` of a security rule.
+An anti-spyware or vulnerability rule with the action `default` keeps an
+empty action, which is how a tenant lists such a rule; the API refuses to
+create a profile with it. A value that is not in the SCM spec's list of
+values for its field (a banner color SCM lacks, for example) is left out and
+listed.
+
+Some entries are not converted at all, because the SCM version would match
+more traffic or enforce less than the Panorama one, and each is named on
+stderr: a security rule whose rule type is `intrazone` or `interzone` (an
+SCM rule has no rule type, so it would match as a universal rule), a
+security rule that names single security profiles instead of a profile group
+(an SCM rule names only a profile group), and an external dynamic list whose
+URL holds a user name or password. A rule action `drop`, `reset-client`,
+`reset-server`, or `reset-both` converts as it is, because the SCM spec has
+these actions for security rules. A variable that a folder above already
+defines with the same type and value is not defined again; one with another
+value is kept and reported.
+
+`convert` refuses a file larger than 128 MiB, a device-group tree deeper than
+the four levels Panorama allows, and a `--shared-parent` that is no valid
+folder name, the shared folder itself, or one of the converted folders.
+
+The snapshot records `converted_from: panorama` in its manifest, next to a
+`tenant` entry named `Converted_From_Panorama`. A converted snapshot holds
+only what it converted, so `diff` does not compare what only the tenant holds
+and prints one `?` line per folder and collection with a count instead.
+`import` of a converted snapshot only creates: it plans creates of the
+converted objects and folders and moves of the rules it creates. An object
+the tenant already has under a converted name, with other content, gets one
+`?` line and is left as it is, and a rule the tenant already has is never
+moved (its place gets one `?` line when it is out of the converted order).
+It never deletes, never updates a folder definition or any other
+tenant-level object, and never touches AI Security config, labels, or
+snippets. When the tenant already has a device group's folder below another
+parent than the conversion gives it, the plan fails and nothing is sent,
+because the objects there could not see the objects of the folders above.
+
+The manifest needs both `converted_from` and the marker entry; one without
+the other makes the snapshot fail to load. The marker is no valid API name,
+so scmuggler from roadmap item 16 on (the version that added tenant-level
+config) refuses to read a converted snapshot unless it knows the marker, and
+an older scmuggler cannot plan deletes from it. Versions from before item 16
+ignore the `tenant` key and would read it; do not use them with a converted
+snapshot.
+
+## Exit codes
+
+| Command | 0 | 1 | 2 |
+|---|---|---|---|
+| `diff` | No differences | Differences, or a `?` line (something was not compared) | `diff` failed, or a usage error |
+| `import` (dry run) | A plan was printed, empty or not | The plan could not be computed, or another error | Usage error |
+| `import --apply` | Every operation was applied, or there was nothing to do | Not confirmed, an operation failed, or another error | Usage error |
+| `probe` | Every endpoint answered | An endpoint failed, or another error | Usage error |
+| `tenants`, `check`, `folders`, `export`, `convert` | Success | Error | Usage error |
+
+When the reader of a pipe stops early (`scmuggler diff a b | head -1`), the
+exit status of `diff` is still 0 or 1. `tenants`, `check`, and `folders` do
+not handle a closed pipe: the process ends with a Rust panic message on
+stderr and exit status 101 (seen with `scmuggler tenants | true`). Errors go to stderr as `Error: ...`
+with a `Caused by:` list.

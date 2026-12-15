@@ -1,0 +1,177 @@
+# Limitations
+
+This page lists the known limits of scmuggler: what was not tried against
+a tenant, what is never read or written, and where the output can
+mislead.
+
+- `import --apply` ran against one lab tenant on test objects only. [Coverage](coverage.md#live-test-rounds)
+  lists what was not tried.
+- `convert` gives a device group's folder the template config of the
+  stacks it references with `reference-templates`; a template no device group
+  references has no folder and is not converted, and a rule in the shared
+  folder can name zones only the device groups' templates define (the
+  `needed:` lines list them). Nothing it wrote has been applied to a tenant
+  yet, and the names SCM gives ethernet and aggregate interfaces in a folder
+  were never checked. An import of a converted snapshot only creates, so it
+  never brings an existing object of the same name in line with Panorama.
+- The 157 collections under [Collections](collections.md), the folder, snippet, and label
+  definitions, the two AI Security collections, and the 19 collections under
+  [Other tenant-level products](tenant-level.md#other-tenant-level-products) are handled. Not handled:
+  devices and config that belongs to one device, device onboarding, snippet
+  sharing between tenants, the high availability config of a device, and
+  software upgrade schedules. Of the collections that are handled, 75 hold nothing on
+  the lab tenant (47 of those added first, and 28 of the 47 settings,
+  deployment, and mobile agent collections added last), so their content was
+  checked against the API spec only.
+- A Cloud NGFW managed by Strata Cloud Manager is covered through the same
+  API as an NGFW folder and was never run against a tenant. Its API spec has
+  66 of the 157 collections; a folder that holds a Cloud NGFW may refuse the
+  others with an answer scmuggler does not know, and then a default export
+  fails, so name the collections to read with `--collection`. A Cloud NGFW
+  managed natively in AWS or Azure (local rulestacks) or by Panorama is not
+  covered. An entry of the folder listing with a serial number, a model, or
+  the device-only flag is never taken for a folder, whatever its type.
+- Of the settings, deployment, and mobile agent collections, nine are never
+  written at all, a mobile authentication setting is never created, and an
+  agent profile is in practice never updated (see [Settings
+and other shapes](collections.md#settings-and-other-shapes)). A snapshot made before 2026-12-14 holds the id of a remote
+  network inside each site, and `diff` shows such a site as modified until
+  it is exported again.
+- A collection that belongs to one folder is found by the folder's name
+  (`Remote Networks`, `Service Connections`, `Mobile Users`, `Shared`,
+  `All`). `--map-folder` does not move it to a folder with another name; the
+  plan prints a `?` line when such a folder holds an object of it.
+- Two service connections that name each other as backup are planned with a
+  `?` line and in no special order. The lab tenant refused every backup
+  value that was tried, so this was never seen to work.
+- The order of agent profiles, tunnel profiles, mobile authentication
+  settings, and traffic steering rules is kept and compared, and `import`
+  never changes it. That the listing order is the order they are matched in
+  was not checked.
+- Every app setting of an agent profile except `connect-method` and
+  `tunnel-mtu` is exported as `<secret not exported>`, because the API spec
+  does not say which other settings hold a passcode. An agent profile with
+  any other app setting is therefore never created or updated by `import`,
+  and `diff` cannot see a change in such a setting.
+- `probe` asks the collections of the standard kind only.
+- The settings, deployment, and mobile agent collections were read on one
+  lab tenant that has those products. A tenant that answers one of them with
+  an error scmuggler does not know as a refusal makes a default export fail;
+  name the collections to read with `--collection` in that case.
+- An object that holds a secret is exported without it and is never created
+  or updated by `import`. Secret fields are found by a list per collection;
+  a secret in a field that list does not name would be exported. `diff` and
+  `import` cannot see that a secret changed, because both sides hold the
+  placeholder.
+- Of the collections that know `Shared` as `Prisma Access`, a write to that
+  folder was tried with one (log forwarding profiles).
+- A security profile rule whose action the API lists as an empty `action`
+  (the informational and low rules of the predefined `best-practice`
+  anti-spyware and vulnerability profiles) is refused when it is sent back,
+  so a copy of such a profile fails on create. A vulnerability protection
+  profile name may have at most 31 characters. `description` is not stored
+  for application filters and decryption profiles, so it shows as a
+  difference after an import.
+- Predefined applications, regions, and vulnerability signatures are not in a
+  snapshot. A rule that
+  names one keeps the name, which `import` treats as a literal.
+- A snapshot from an older scmuggler version holds fewer collections. `diff`
+  against a tenant reads only those. `diff` against a newer snapshot prints
+  one `?` line for each folder and collection the older one lacks; use
+  `--collection` to compare what both have.
+- AI Security: see the limits at the end of [AI Security](tenant-level.md#ai-security).
+- A predefined snippet is exported only when it is attached to an exported
+  folder or to a folder above it. There is no flag that selects snippets;
+  they follow the folders. An export of the whole tenant reads every snippet
+  you made, with 121 list requests for each, so a tenant with many custom
+  snippets takes long to export.
+- In a plan the changes to folder definitions come before the deletes of
+  folder objects. When one plan detaches a snippet from a folder and deletes
+  the objects of that folder that name the snippet's objects, the detach is
+  sent first. What the API answers to that was not seen.
+- An export with `--folder`, or with a `--collection` list that lacks a
+  standard collection, reads no definitions and no unattached snippet, and an
+  import from such a snapshot writes into no snippet.
+- A snapshot from before snippets were read in full holds the rules of its
+  snippets and nothing else of them. `diff` against a newer snapshot prints
+  `?` lines for the rest.
+- A rule that has the name of a snippet marker in its own rulebase is never
+  moved by `import`.
+- A rule that the snapshot holds above the marker of a snippet that is
+  attached in the same plan (a new folder, for example) is created below the
+  marker, with a `?` line. A second import moves it.
+- Every value that starts with `$` is taken for the name of a variable. The
+  API does not say which fields accept one.
+- A re-export stops when the API refuses a snippet whose files the snapshot
+  already holds, whichever collection of the snippet it refuses. Export to
+  another directory to drop that snippet.
+- NAT, policy-based forwarding, DoS protection, SD-WAN, and network packet
+  broker rules cannot be reordered through the API as far as was found: the
+  move request answers HTTP 500 for NAT and policy-based forwarding rules on
+  the lab tenant and does not exist for the other three. `import` creates the
+  rules of such a rulebase in the snapshot's order and prints a `?` line when
+  the order of existing rules differs. Fix that order in SCM.
+- On the lab tenant the API kept only the name, the class, and the
+  description of a QoS policy rule. Match fields sent with a create were
+  accepted and dropped, so a snapshot does not hold them.
+- An authentication rule that is written without `authentication_enforcement`
+  gets `default-no-captive-portal` from the server, which shows as a
+  difference after an import.
+- SD-WAN and network packet broker rules were read on the lab tenant and
+  never written there. Their fields follow the API spec.
+- Objects and rules of a predefined or read-only snippet are exported, but
+  never written by `import`.
+- A snippet that `import` created gets `enable_prefix: false` from the
+  server, which shows as a difference in its definition afterwards.
+- `import` never deletes a folder, a snippet, or a label, and never moves or
+  renames a folder.
+- The reference check of `import` does not follow expressions (dynamic
+  address group and dynamic user group filters, the match of a HIP profile),
+  several fields inside profiles and network objects, or references from
+  config that is not exported. The API's own refusal to delete a referenced
+  object is the backstop there.
+- The lists that are not sorted (`static` on address groups, `members` on
+  service groups, `tag` on objects) keep the API's order. If two tenants hold
+  the same members in a different order, `diff` reports the object as
+  modified.
+- That the order of a rule listing is the order SCM evaluates and shows was
+  inferred from the listings and not checked in the SCM UI.
+- A folder that the API refuses is recognized by four error answers seen on
+  one tenant. A tenant that words a refusal differently makes a full export
+  fail with the server's text; name the working folders with `--folder`.
+- A snapshot written by hand lacks what the API adds to a rule it stores
+  (`log_end`, `log_setting`, and `policy_type` on a security rule,
+  `authentication_enforcement` on an authentication rule, `source_user` on a
+  policy-based forwarding rule, `send_to_panorama` in a log forwarding
+  profile). It stays different from the tenant after its import, and every
+  import plans the same updates again. A snapshot made by `export` holds
+  these fields.
+- The API answers HTTP 500 to a description that holds the control character
+  U+0001, and `import` then stops with an unknown outcome. Line breaks, tabs,
+  quotes, non-ASCII text, and the words YAML reads as other types were
+  stored and returned unchanged.
+- The API refuses these characters in the name of an address: `#`, `'`, `(`,
+  `,`, `/`, `:`, and a non-ASCII letter. A space, `.`, `_`, and up to 63
+  characters are accepted. Other kinds of object were not tried.
+- An address that became an address group of the same name, or the reverse,
+  is not written (see [`import`](commands.md#import)). The API was asked for a folder; a snippet
+  is treated the same way. Whether services and service groups share
+  their names in the same way was not tried; a plan for such a pair creates
+  the new object first and stops if the API refuses it.
+- A rule that changes its rulebase is deleted right before it is created
+  again, so a create that fails there leaves the tenant without the rule
+  until the next run. The plan and the closing report say so. A rule that
+  changes its rulebase and its folder at once is created first and deleted
+  last, and whether the API accepts that was not tried.
+- `import` has no `--folder` flag. Its scope is the snapshot's.
+- There is no rollback and no resume after a failed apply.
+- scmuggler never pushes config in SCM.
+- Rate limits of the API were not observed, also not with four requests at a
+  time. Apart from the predefined regions, no listing on the lab tenant held
+  more than 200 items, which is one page.
+- Nine product APIs are built from their specs alone and were never checked
+  against a tenant (see [Products built from the specs alone](tenant-level.md#products-built-from-the-specs-alone)). A failure of
+  a list request to one of them, an HTTP 5xx or an unreadable answer
+  included, leaves that part out of a new snapshot with a warning instead
+  of stopping the export. An id that no listing of the product resolves
+  stays in the snapshot as the tenant gave it.

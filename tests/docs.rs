@@ -1,6 +1,8 @@
-//! Keeps README.md and CLAUDE.md in step with the binary: every command and
-//! flag the README shows must exist, every command and flag the binary has
-//! must be in the README, and the docs hold no em dash.
+//! Keeps the user docs (README.md and docs/*.md) and CLAUDE.md in step with
+//! the binary: every command and flag the docs show must exist, every command
+//! and flag the binary has must be in the docs, the docs hold no em dash,
+//! every relative link points at a file and heading that exist, and
+//! README.md stays short.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -8,7 +10,7 @@ use std::process::Command;
 
 const EM_DASH: char = '\u{2014}';
 
-/// Flags of other tools that the README may show.
+/// Flags of other tools that the docs may show.
 const FOREIGN_FLAGS: [&str; 5] = [
     "--release",
     "--path",
@@ -24,6 +26,41 @@ fn root() -> PathBuf {
 fn read(relative: &str) -> String {
     let path = root().join(relative);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// The user docs as paths relative to the repo root: `README.md` and every
+/// Markdown file directly under `docs/`, in name order.
+fn doc_files() -> Vec<String> {
+    let mut files: Vec<String> = std::fs::read_dir(root().join("docs"))
+        .expect("read docs/")
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".md"))
+        .map(|name| format!("docs/{name}"))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 5, "found only {files:?} under docs/");
+    files.insert(0, "README.md".to_string());
+    files
+}
+
+/// Every user doc with its text.
+fn docs() -> Vec<(String, String)> {
+    doc_files()
+        .into_iter()
+        .map(|file| {
+            let text = read(&file);
+            (file, text)
+        })
+        .collect()
+}
+
+/// The code pieces of every user doc, each file read on its own so that a
+/// fence in one file cannot swallow the next.
+fn doc_code_pieces() -> Vec<String> {
+    docs()
+        .iter()
+        .flat_map(|(_, text)| code_pieces(text))
+        .collect()
 }
 
 fn help(args: &[&str]) -> String {
@@ -150,13 +187,17 @@ fn short_flags_of(words: &[String]) -> Vec<String> {
 
 #[test]
 fn the_docs_hold_no_em_dash() {
-    for file in [
-        "README.md",
-        "CLAUDE.md",
-        "config.example.toml",
-        "tests/fixtures/README.md",
-        "tests/fixtures/api/README.md",
-    ] {
+    let mut files = doc_files();
+    files.extend(
+        [
+            "CLAUDE.md",
+            "config.example.toml",
+            "tests/fixtures/README.md",
+            "tests/fixtures/api/README.md",
+        ]
+        .map(str::to_string),
+    );
+    for file in &files {
         let text = read(file);
         let lines: Vec<usize> = text
             .lines()
@@ -169,13 +210,13 @@ fn the_docs_hold_no_em_dash() {
 }
 
 #[test]
-fn every_scmuggler_command_line_in_the_readme_uses_real_commands_and_flags() {
+fn every_scmuggler_command_line_in_the_docs_uses_real_commands_and_flags() {
     let cli = cli();
     let commands = subcommands();
     let global = flags_in(&help(&[]));
     let global_short = short_flags_in(&help(&[]));
     let mut seen = 0;
-    for piece in code_pieces(&read("README.md")) {
+    for piece in doc_code_pieces() {
         let Some(words) = command_line(&piece, &commands) else {
             continue;
         };
@@ -223,27 +264,29 @@ fn every_scmuggler_command_line_in_the_readme_uses_real_commands_and_flags() {
 }
 
 #[test]
-fn every_flag_the_readme_mentions_exists() {
+fn every_flag_the_docs_mention_exists() {
     let mut known: BTreeSet<String> = cli().into_values().flatten().collect();
     known.extend(flags_in(&help(&[])));
     known.extend(FOREIGN_FLAGS.iter().map(|f| f.to_string()));
-    let unknown: Vec<String> = flags_in(&read("README.md"))
-        .into_iter()
-        .filter(|f| !known.contains(f))
-        .collect();
-    assert!(
-        unknown.is_empty(),
-        "README.md names flags that do not exist: {unknown:?}"
-    );
+    for (file, text) in docs() {
+        let unknown: Vec<String> = flags_in(&text)
+            .into_iter()
+            .filter(|f| !known.contains(f))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "{file} names flags that do not exist: {unknown:?}"
+        );
+    }
 }
 
-/// The flags every command takes. The README needs a command line with each.
+/// The flags every command takes. The docs need a command line with each.
 const GLOBAL_FLAGS: [&str; 5] = ["--config", "--trace-file", "-v", "-vv", "-vvv"];
 
 #[test]
-fn the_readme_shows_every_command_and_flag() {
-    let readme = read("README.md");
-    let pieces = code_pieces(&readme);
+fn the_docs_show_every_command_and_flag() {
+    let all: String = docs().into_iter().map(|(_, text)| text).collect();
+    let pieces = doc_code_pieces();
     let mut missing = Vec::new();
     for (command, flags) in cli() {
         let lines: Vec<Vec<String>> = pieces
@@ -265,7 +308,7 @@ fn the_readme_shows_every_command_and_flag() {
         }
     }
     for global in ["--version", "--help"] {
-        if !readme.contains(global) {
+        if !all.contains(global) {
             missing.push(global.to_string());
         }
     }
@@ -280,7 +323,7 @@ fn the_readme_shows_every_command_and_flag() {
     }
     assert!(
         missing.is_empty(),
-        "README.md has no example of: {missing:#?}"
+        "README.md and docs/ have no example of: {missing:#?}"
     );
 }
 
@@ -600,14 +643,130 @@ fn the_registry_table_in_claude_md_matches_the_source() {
     assert_eq!(columns, declared);
 }
 
-/// Every collection has a file name in the README's collection list.
+/// Every collection has a file name in the collection list of the docs.
 #[test]
-fn the_readme_names_every_collection() {
-    let readme = read("README.md");
+fn the_docs_name_every_collection() {
+    let all: String = docs().into_iter().map(|(_, text)| text).collect();
     for (name, _) in registry_in_the_source() {
         assert!(
-            readme.contains(&format!("`{name}`")),
-            "README.md lacks `{name}`"
+            all.contains(&format!("`{name}`")),
+            "README.md and docs/ lack `{name}`"
         );
     }
+}
+
+/// The longest README.md may be. The details belong in `docs/`.
+const README_MAX_LINES: usize = 300;
+
+#[test]
+fn the_readme_stays_short() {
+    let lines = read("README.md").lines().count();
+    assert!(
+        lines < README_MAX_LINES,
+        "README.md has {lines} lines; move details into docs/ to keep it under {README_MAX_LINES}"
+    );
+}
+
+/// A Markdown text without its code: fenced blocks and inline spans removed.
+fn prose_of(markdown: &str) -> String {
+    let mut prose = String::new();
+    let mut fenced = false;
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    prose.split('`').step_by(2).collect()
+}
+
+/// The targets of the Markdown links in a text, code left out.
+fn link_targets(markdown: &str) -> Vec<String> {
+    let prose = prose_of(markdown);
+    let mut found = Vec::new();
+    let mut rest = prose.as_str();
+    while let Some(at) = rest.find("](") {
+        rest = &rest[at + 2..];
+        let Some(end) = rest.find(')') else { break };
+        found.push(rest[..end].to_string());
+        rest = &rest[end..];
+    }
+    found
+}
+
+/// The anchors of the headings of a Markdown text, as GitHub builds them.
+fn anchors_of(markdown: &str) -> BTreeSet<String> {
+    let mut fenced = false;
+    let mut found = BTreeSet::new();
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || !line.starts_with('#') {
+            continue;
+        }
+        let title = line.trim_start_matches('#').trim();
+        let anchor: String = title
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .map(|c| if c == ' ' { '-' } else { c })
+            .collect();
+        found.insert(anchor);
+    }
+    found
+}
+
+/// Every link of the user docs that is no web address points at a file that
+/// exists, and its fragment at a heading of that file.
+#[test]
+fn every_relative_link_in_the_docs_points_at_a_file_and_heading() {
+    let mut broken = Vec::new();
+    let mut seen = 0;
+    for (file, text) in docs() {
+        let dir = root().join(&file).parent().unwrap().to_path_buf();
+        for target in link_targets(&text) {
+            if target.contains("://") || target.starts_with("mailto:") {
+                continue;
+            }
+            seen += 1;
+            let (path, fragment) = match target.split_once('#') {
+                Some((path, fragment)) => (path, Some(fragment)),
+                None => (target.as_str(), None),
+            };
+            let linked = match path.is_empty() {
+                true => root().join(&file),
+                false => dir.join(path),
+            };
+            if !linked.is_file() {
+                broken.push(format!("{file}: {target} (no such file)"));
+                continue;
+            }
+            let Some(fragment) = fragment else { continue };
+            let is_markdown = linked.extension().is_some_and(|e| e == "md");
+            let linked_text = std::fs::read_to_string(&linked).unwrap();
+            if !is_markdown || !anchors_of(&linked_text).contains(fragment) {
+                broken.push(format!("{file}: {target} (no such heading)"));
+            }
+        }
+    }
+    assert!(broken.is_empty(), "broken links: {broken:#?}");
+    assert!(seen >= 30, "found only {seen} relative links");
+}
+
+#[test]
+fn link_targets_skips_code_and_anchors_follow_headings() {
+    let text = "# A Title, with `code`\n\nSee [x](a.md#b) and `[y](no.md)`.\n\n```\n[z](no.md)\n# not a heading\n```\n## export\n[w](https://example.com)\n";
+    assert_eq!(
+        link_targets(text),
+        vec!["a.md#b".to_string(), "https://example.com".to_string()]
+    );
+    let expected: BTreeSet<String> = ["a-title-with-code", "export"]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+    assert_eq!(anchors_of(text), expected);
 }

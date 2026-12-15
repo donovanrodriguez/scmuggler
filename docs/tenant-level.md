@@ -1,0 +1,259 @@
+# Tenant-level config
+
+This page describes the config that belongs to no folder: AI Security
+(Prisma AIRS), the other tenant-level products that the lab tenant
+answered, and the products that are built from their API specs alone.
+
+## AI Security
+
+scmuggler exports, compares, and imports two kinds of Prisma AIRS management
+config: custom topics and AI security profiles. They belong to the tenant and
+to no folder, so they live in their own part of a snapshot:
+
+```text
+tenant/airs/topics.yaml
+tenant/airs/profiles.yaml
+```
+
+```yaml
+- description: Questions about unreleased products
+  examples:
+    - When does the next model ship?
+  topic_name: unreleased-products
+```
+
+The points below describe how scmuggler treats this config.
+
+- No extra setup is needed. The service account and token of the tenant are
+  used. When the API answers HTTP 403 or 404, the export prints a warning,
+  records AI Security as not available in the manifest, and goes on. That is
+  what a tenant without the product is expected to answer; it was not seen
+  on a real tenant. A re-export into a snapshot that already holds AI
+  Security files fails on such an answer and leaves the snapshot as it was,
+  because a passing authorization failure looks the same. Export to another
+  directory if the tenant no longer has the product.
+- A topic or profile is identified by its name. Ids, revision numbers,
+  timestamps, and the names of the users who changed it are not written to
+  the snapshot.
+- The API keeps every revision of a profile. The snapshot holds the latest
+  one. An update through `import` adds a revision, as the API does for every
+  change. A delete removes every revision, the oldest first, and the plan
+  shows one `delete ... (revision N)` line for each.
+- A profile names its custom topics. `import` creates a topic before the
+  profile that names it and deletes it after that profile. The API refuses
+  to delete a topic while any stored revision of a profile names it, so
+  `import` does not plan such a delete and prints a `?` line that says why.
+- `diff` and `import` print these objects as
+  `tenant airs/profiles/<name>` and `tenant airs/topics/<name>`. A snapshot
+  from an older version has no AI Security data, so `diff` prints one line
+  that starts with `? tenant airs` and `import` plans nothing for it.
+- `--folder` on `export` or `diff` leaves AI Security out.
+- AI Security changes take effect when they are applied. There is no
+  candidate config and no push for them. The plan, the confirmation
+  question, and the closing report say so, and the report says that a change
+  whose outcome is unknown may already be in effect.
+- A snapshot from a newer version can hold files of an API this version does
+  not know. `diff` and `import` print a `? tenant <api>` line for them and
+  do not read them.
+
+These limits apply.
+
+- API keys are never read or exported. Customer apps, DLP profiles, and
+  deployment profiles are not exported.
+- A profile that names DLP data profiles carries their ids as the source
+  tenant has them. Importing such a profile into another tenant was not
+  tried.
+- No flag exports or imports only the AI Security config.
+- `probe` does not ask the AI Security endpoints.
+- Where the SCM config API manages the "AI Security profile" that a security
+  profile group can name was not found, and profile groups are not exported.
+
+## Other tenant-level products
+
+Next to AI Security, an export of every folder reads the config of five more
+products that belong to the tenant and to no folder. Each one has a
+directory of its own:
+
+| Directory | Product | Files |
+|---|---|---|
+| `tenant/dlp` | Enterprise DLP | `data-patterns`, `dictionaries`, `document-types`, `edm-datasets`, `data-profiles`, `data-filtering-profiles`, `peripherals`, `endpoint-policies`, `ocr` |
+| `tenant/iot` | Device Security (IoT) | `groups`, `sites`, `network-segments`, `subnets`, `custom-attributes` |
+| `tenant/log-forwarding` | Strata Logging Service log forwarding | `syslog-profiles`, `https-profiles`, `email-profiles` |
+| `tenant/posture` | posture checks | `checks` |
+| `tenant/iam` | Identity and Access Management | `custom-roles` |
+
+The same service account and token are used. A product the tenant does not
+have, or that the service account has no role for, is taken to answer HTTP
+403 or 404 (the lab tenant answered 403 for several products it lacks); the
+export then prints a warning, records the product as not available, and
+goes on, as for AI Security. Any other answer, such as HTTP 503, stops the
+export with the server's text.
+
+`diff` prints these objects as `tenant <product>/<collection>/<name>`, and a
+snapshot from a version before them gets one `? tenant <product>` line.
+`import` writes them with these rules.
+
+- Predefined objects are exported and compared and never written: the
+  predefined DLP patterns, data profiles, and dictionaries, DLP objects that
+  a parent tenant manages, and the predefined posture checks.
+- DLP dictionaries and document types are created by uploading files, and EDM
+  datasets have no create request, so `import` never writes them. Data
+  profiles are never deleted, data filtering profiles and the OCR settings
+  are only updated, and Device Security network segments are never updated,
+  because a snapshot leaves out their firewalls (listed by serial number).
+  Device Security custom attributes are never written. Each such case gets a
+  `?` line in the plan that says why.
+- A DLP data profile, endpoint policy, or data filtering profile names other
+  DLP objects by their ids. Such an object is written only into the tenant
+  the snapshot was exported from.
+- A Device Security segment or subnet names its site by the site's name, and
+  a site names its group by name. A group that a site still names is not
+  deleted.
+- The tokens and passwords of log forwarding profiles are replaced by
+  `<secret not exported>`, and a profile that holds one is never written.
+- A DLP peripheral with a serial number is never written, and the URI of an
+  HTTPS log forwarding profile is hidden like a token, so an HTTPS profile
+  is never written either.
+- Custom roles are created and updated and never deleted. A role that
+  belongs to another tenant service group (an ancestor) is shown with
+  `inherited_from` and never written. A role that grants `iam` permissions
+  gets a `?` line in the plan that names them, and the plan, the question,
+  and the report say that these operations change who can do what in the
+  tenant.
+- An object that a remaining DLP object names by id (a pattern a data
+  profile uses, for example) is not deleted.
+- Data patterns and data profiles that the server keeps as deleted are left
+  out of a snapshot.
+- The listing of posture checks leaves out the `data` of a check (seen on
+  the lab tenant), so each custom check is also read by id. Predefined
+  checks are kept as listed.
+- A posture check is identified by its name, management type, and object
+  type, shown as `tenant posture/checks/<name> (<management type>, <object
+  type>)`, because the API lists one name for several platforms. Predefined
+  copies that share all three are kept and matched by their content.
+- Service accounts, access policies, SSO users, and tenant service groups
+  are not read: they issue credentials, grant access to people, or change
+  the tenant.
+- A snapshot holds personal data from these products: the keywords of DLP
+  dictionaries, the directory users and groups that DLP endpoint policies
+  name, and the addresses of email log forwarding profiles. Treat it as you
+  treat the tenant.
+- No API spec of these products describes a push. The plan says that it is
+  not known whether a change needs one.
+
+## Products built from the specs alone
+
+An export of every folder also asks nine product APIs that were built from
+the OpenAPI specs. The lab tenant refused one list request to each of them
+at first, so their list shapes, keys, and write requests come from the specs
+and were tested only against a fake server. Three of them have answered the
+lab tenant since: Prisma SD-WAN, and, read-only, the ADNS resolver and the
+compliance frameworks. Treat a snapshot of the other six, and an import into
+any of the nine, as unverified until you have checked it against your
+tenant.
+
+| Directory | Product | Files |
+|---|---|---|
+| `tenant/adns` | Advanced DNS Security resolver | `ca-certs`, `edls`, `custom-fqdns`, `internal-domains`, `misconfigured-domains`, `profiles`, `connection-sources`, `connection-source-subnets`, `security-policy-rules` |
+| `tenant/agentless-access` | Secure Agentless Access | `application-profiles`, `applications`, `application-groups`, `application-policies` |
+| `tenant/compliance` | compliance frameworks | `definitions` |
+| `tenant/ztna-connector` | ZTNA Connector | `connector-groups`, `connectors`, `applications`, `subnets`, `wildcards` |
+| `tenant/airs-model-security` | AIRS model security | `security-groups`, `supply-chain-security-groups`, `custom-rules` |
+| `tenant/airs-red-teaming` | AIRS red teaming | `adapters`, `targets`, `custom-prompt-sets` |
+| `tenant/browser` | Prisma Access Browser | `user-groups`, `tags`, `applications`, `application-groups`, `device-groups`, `cloud-storage`, `sign-in-policy`, `security-policy`, `access-and-data-policy`, `customization-policy` |
+| `tenant/tls-protect` | TLS Protect Cloud | `tags`, `issuer-policies` |
+| `tenant/sdwan` | Prisma SD-WAN | 55 tenant-scoped families, among them the policy sets and policy set stacks, prefixes, zones, contexts, IPFIX, DNS service, path groups, WAN networks, VRF contexts, probes, service labels, endpoints, and binding maps, and `sites`; the rules of the network, priority, NAT, security, and performance policy sets (`networkpolicyrules`, `prioritypolicyrules`, `natpolicyrules`, `ngfwsecuritypolicyrules`, `perfmgmtpolicyrules`); and the rule order of the NAT, security, and performance sets (`natpolicyset-order`, `ngfwsecuritypolicyset-order`, `perfmgmtpolicyset-order`) |
+
+What differs from the products above:
+
+- Nothing says what these APIs answer a tenant that does not have the
+  product. The lab tenant got HTTP 403, 404, 400, 424, and 503 from them. So
+  for the six products that never answered, a list request that fails, or
+  whose answer scmuggler cannot read, is recorded as not available with a
+  warning that holds the status or the reason, and the export goes on. A
+  network error, an authentication failure, and HTTP 429 still stop the
+  export. For the ADNS resolver, the compliance frameworks, and Prisma
+  SD-WAN, which were seen to answer, only HTTP 403 and 404 (and HTTP 400 of
+  the SD-WAN profile call) mean that the product or one of its collections
+  is not there; a server error stops the export. Each product costs a tenant
+  without it one request (two for Prisma SD-WAN). A collection that the
+  snapshot in `--out` already holds stops the export when it turns
+  unavailable, as for every other product.
+- A resolver connection source whose `type` is anything but `Custom` is
+  exported and compared and never written. The lab tenant's only source is
+  `Predefined`; what type a source someone made has was not seen.
+- The ZTNA Connector and the compliance frameworks need `region` in the
+  config file (see [Setup](../README.md#setup)).
+- Where a listing names another object by its id, a snapshot holds that
+  object's name, and an import puts the id of the target tenant back. A
+  resolver connection source names its profile this way, an agentless
+  application group its applications, a ZTNA application its connector
+  groups, and an SD-WAN policy set stack its policy sets. An id that no
+  listing resolves stays as it is, and such an object is written only into
+  the tenant it was exported from, or not at all.
+- A listing that says an object has a secret without showing it (a resolver
+  EDL with a password, an agentless application with a password or key) puts
+  `<secret not exported>` into the snapshot, and `import` never writes that
+  object. The serial numbers a browser device group lists are hidden the
+  same way.
+- Exported and compared, and never written: resolver CA certificates, custom
+  FQDN lists, subnets, and security policy rules; ZTNA connectors, which are
+  deployed virtual machines; red teaming targets, which hold credentials,
+  and adapters; browser applications, cloud storage integrations, and the
+  rules and sections of the four browser policies; the two TLS Protect Cloud
+  collections; and SD-WAN sites. The plan prints a `?` line with the reason.
+- A browser policy is exported as the ordered list of its rules and sections
+  without the scope and controls of each rule, and a red teaming adapter
+  without its script. Those are only in the answers by id, which scmuggler
+  does not read yet.
+- Writes to Prisma Access Browser change its draft, and writes to a
+  compliance framework land in a revision that is not released. scmuggler
+  never publishes or releases. The plan, the question before an apply, and
+  the report say so.
+- Predefined and default objects are never written: read-only resolver and
+  agentless profiles, the compliance frameworks of Palo Alto Networks,
+  browser user groups of the identity provider and baseline rules, and the
+  SD-WAN objects a listing marks as default or predefined.
+- A planned create or update of an agentless application policy, or of a
+  ZTNA application, subnet, or wildcard, gets a `?` line that says it
+  changes who or what can be reached. The operation stays in the plan.
+- A URL with a user and password in it (a resolver EDL, an SD-WAN liveness
+  probe) is replaced by `<secret not exported>`.
+- A snapshot of these products holds personal and location data: the
+  directory users an agentless policy names (mail address, domain, account
+  name), account names in application and EDL settings, and the addresses
+  and coordinates of SD-WAN sites and service endpoints. Treat it as you
+  treat the tenant.
+- An SD-WAN create lists its family first and adds the attributes a listed
+  object has and the snapshot's object lacks, because the API refuses a body
+  that lacks one. The plan prints the body without them.
+- Right after Prisma SD-WAN is activated the tenant keeps gaining default
+  objects for about half an hour. Export again once `diff` against the
+  tenant is clean.
+- An SD-WAN update reads the object first and sends it back with the
+  snapshot's keys laid over it, so what a snapshot does not hold stays as
+  the tenant has it.
+- The rules of an SD-WAN policy set are one file per kind of rule. Each rule
+  holds the name of its set under `policyset`, and `diff` and `import` show
+  it as `<rule> (<set>)`, so two sets may hold rules of one name. A rule
+  names its zones, prefix filters, contexts, labels, profiles, and
+  applications by name. The application names come from the catalog of
+  application definitions, which is read for that purpose and is no file of
+  the snapshot. An export sends one more request for each policy set.
+- The rule order of a NAT, security, or performance policy set is a file of
+  its own (`natpolicyset-order` and the like) that lists the rules of each
+  set from top to bottom. An import writes it after every other operation,
+  with one update of the set. Network and priority rules carry their place
+  in `order_number`.
+- Never written: the rules and the rule order of a default-rule policy set.
+  A rule that names devices or directory users by id is written only into
+  the tenant it was exported from. A rule that names something the export
+  could not name (two application definitions or two prefix filters share
+  the name, or the catalog was not served) holds the id in the snapshot and
+  is not written. The plan prints a `?` line for each.
+- The writes of SD-WAN policy rules and of the rule order follow the spec and
+  were never sent to a tenant.
+- Of Prisma SD-WAN everything below a site or a device is not read, and
+  neither are custom application definitions as config.
+- Not read at all: CIE cloud dynamic user groups (the spec names no server)
+  and the multitenant 5G API (the spec does not define its authentication).
