@@ -35,7 +35,10 @@ trace: {"seq":7,"ms":2140,"took_ms":183,"method":"GET","url":"https://api.strata
 
 A full export sends thousands of requests, so the trace can go to a file with
 `--trace-file`, which needs `-v`. The file is created or emptied before the
-first request, with mode 600, and a symbolic link at that path is refused:
+first request, with mode 600. A symbolic link at that path is refused, and
+on Linux, macOS, and the BSDs the file is opened in a way that never follows
+a link, so a link that appears between the check and the open is refused
+too:
 
 ```bash
 scmuggler export --tenant lab --out ./snapshot -vv --trace-file ./trace.jsonl
@@ -68,15 +71,28 @@ config value, but it does hold names:
 - `error_text` is the text of an error answer, cut to 2,000 characters. Every
   run of eight or more digits, every UUID, and every email address in it is
   replaced by `<digits>`, `<uuid>`, or `<email>`, because servers put tenant
-  ids into error texts. A name in such a text stays.
+  ids into error texts. A name in such a text stays. An error answer that is
+  JSON first loses everything `-vvv` hides (below), at every level, because
+  a server can echo the object it refused.
 
 Read the file once before you send it. To share a failure, run the failing
 command again with `-vv --trace-file <FILE>` and send that file.
 
 A trace of `-vvv` holds tenant config, and scmuggler prints one warning that
-says so. The value under every key whose name contains `secret`, `password`,
-`passphrase`, `token`, `key`, `psk`, `community`, `credential`, `serial`,
-`pin`, or `authorization`, in any letter case, is replaced by `<hidden>`, at
-any depth. That list is a guess by name: a secret under another key name is
-written out. Use `-vvv` for your own debugging, and review the output line by
-line before it leaves your machine.
+says so. These values are replaced by `<hidden>`:
+
+- Every value at a place scmuggler knows as a secret, the same places a
+  snapshot holds `<secret not exported>` at. The request URL says which
+  collection a body belongs to. For a URL scmuggler does not know, the
+  secret places of every collection are hidden.
+- The value under every key whose name contains `secret`, `password`,
+  `passphrase`, `token`, `key`, `psk`, `community`, `credential`, `serial`,
+  `pin`, or `authorization`, in any letter case, at any depth.
+- Every URL that holds a user name or password (`https://user:pw@host/`).
+- The name of a firewall in the folders listing, which is its serial number.
+
+Control characters and text direction characters in a body are written as
+`\u{..}`, as everywhere else in scmuggler's output. A secret under a key
+name that is not in the list, in a place scmuggler does not know as a
+secret, is still written out. Use `-vvv` for your own debugging, and review
+the output line by line before it leaves your machine.

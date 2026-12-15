@@ -2709,6 +2709,8 @@ pub static BROWSER: TenantApi = TenantApi {
                 values: &["catalog", "localdesktopcatalog"],
                 keep: &["name", "type", "classification", "tags"],
             }),
+            // A URL can carry user info, as the URL of a resolver EDL can.
+            secret_urls: &["urls", "primaryUrl", "address"],
             // A tag that an application carries cannot be deleted (HTTP 409
             // per the guide).
             names: &[("tags", "tags")],
@@ -3436,7 +3438,31 @@ impl TenantCollection {
                 _ => false,
             }
         }
-        !self.id_keys.is_empty() && walk(v, self.id_keys)
+        (!self.id_keys.is_empty() && walk(v, self.id_keys)) || !self.unresolved_ids(v).is_empty()
+    }
+
+    /// The ids `v` still holds under a reference to more than one
+    /// collection (`IdRef::or`). `localize_with` leaves the listed id in
+    /// place of a name that two of those collections hold, and nothing in
+    /// the snapshot says so but the value itself: an id of the one API
+    /// with such references (Prisma SD-WAN) is a number of many digits,
+    /// which no name of that API was seen to be, so a value of twelve or
+    /// more digits, or a UUID, counts as an id. Such an object is written
+    /// only into the tenant it came from.
+    pub fn unresolved_ids<'v>(&self, v: &'v Value) -> Vec<&'v str> {
+        let looks_listed = |s: &str| {
+            (s.len() >= 12 && s.bytes().all(|b| b.is_ascii_digit())) || crate::client::is_uuid(s)
+        };
+        let mut found = Vec::new();
+        for reference in self.refs.iter().filter(|r| r.swaps() && !r.or.is_empty()) {
+            let mut holders = Vec::new();
+            each(v, &parts(reference.path), &mut holders);
+            for holder in holders {
+                let held = swap_values(reference.form, holder.get(reference.id_key));
+                found.extend(held.into_iter().filter(|s| looks_listed(s)));
+            }
+        }
+        found
     }
 
     /// Turns a raw listing into one that holds names where the server put
@@ -3936,6 +3962,22 @@ impl TenantCollection {
             }
         }
         Ok(body)
+    }
+
+    /// The keys of `send_as` that `body` holds: the path of each and the
+    /// name a request has for it.
+    pub fn renamed_in(&self, body: &Value) -> Vec<(&'static str, &'static str)> {
+        let held = |path: &str| {
+            let path = parts(path);
+            let Some((last, above)) = path.split_last() else {
+                return false;
+            };
+            let mut holders = Vec::new();
+            each(body, above, &mut holders);
+            holders.iter().any(|holder| holder.get(last).is_some())
+        };
+        let renamed = self.send_as.iter().filter(|(path, _)| held(path));
+        renamed.copied().collect()
     }
 
     /// The paths of `update_fixed` at which `a` and `b` differ.
@@ -6684,6 +6726,22 @@ mod tests {
             );
         }
 
+        /// Test review of 2026-12-15: an FQDN that only one side has is a
+        /// difference in the fixed path (the update would add or remove
+        /// it), and two entries without one are none.
+        #[test]
+        fn mutation_review_a_fixed_value_that_only_one_side_has_is_a_difference() {
+            let apps = product("ztna-connector", "applications");
+            let with = json!({"name": "a", "spec": [{"fqdn": "a.example.com", "tcp_port": "443"}]});
+            let without = json!({"name": "a", "spec": [{"tcp_port": "443"}]});
+            assert_eq!(apps.fixed_differences(&with, &without), ["spec.fqdn"]);
+            assert_eq!(apps.fixed_differences(&without, &with), ["spec.fqdn"]);
+            assert!(apps.fixed_differences(&without, &without).is_empty());
+            let no_spec = json!({"name": "a"});
+            assert_eq!(apps.fixed_differences(&with, &no_spec), ["spec.fqdn"]);
+            assert!(apps.fixed_differences(&no_spec, &no_spec).is_empty());
+        }
+
         /// An application of the browser's catalog keeps only what a
         /// tenant sets on it; every other type keeps its config, and a tag
         /// an application carries is a name of the tags collection.
@@ -7767,5 +7825,56 @@ mod sec_review {
             .unwrap_err();
         assert!(err.contains("whose name holds a comma"), "{err}");
         assert!(!err.contains("east"), "{err}");
+    }
+}
+
+/// Tests of the security review of 2026-12-15 (snapshot contents). Each
+/// fails as long as the finding it names stands.
+#[cfg(test)]
+mod sec_review_1215 {
+    use super::*;
+    use crate::json::json;
+
+    fn product(api_name: &str, name: &str) -> &'static TenantCollection {
+        api(api_name).unwrap().collection(name).unwrap()
+    }
+
+    /// A URL with user info is a secret for a resolver EDL and an SD-WAN
+    /// service endpoint (`secret_urls`), and the browser's applications
+    /// keep `urls`, `primaryUrl`, and `address` as they are listed.
+    #[test]
+    fn sec_review_a_browser_application_url_with_user_info_reaches_the_snapshot() {
+        let apps = product("browser", "applications");
+        let out = apps.canonicalize(vec![
+            json!({"id": "i", "name": "intranet", "type": "private",
+            "urls": ["https://svc:hunter2@intranet.example.com/"],
+            "primaryUrl": "https://svc:hunter2@intranet.example.com/"}),
+        ]);
+        let text = out[0].to_string();
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    /// A prefix filter id whose name the global and the local family both
+    /// hold stays in the rule as the source tenant's id (`IdRef::or`), and
+    /// nothing marks the rule as holding an id.
+    #[test]
+    fn sec_review_an_ambiguous_prefix_reference_leaves_an_unmarked_id_in_the_rule() {
+        let rules = product("sdwan", "natpolicyrules");
+        let mut items = vec![json!({"id": "1700000000000000001", "name": "r",
+            "policyset": "set", "source_prefixes_id": "1700000000000000042"})];
+        let name_of = |to: &str, id: &str| {
+            (to == "natglobalprefixes" && id == "1700000000000000042").then(|| "pfx".to_string())
+        };
+        let has_name = |to: &str, name: &str| to == "natlocalprefixes" && name == "pfx";
+        rules
+            .localize_with(&mut items, &name_of, &has_name)
+            .unwrap();
+        let out = rules.canonicalize(items);
+        let kept = out[0].to_string().contains("1700000000000000042");
+        assert!(
+            !kept || rules.holds_ids(&out[0]),
+            "the snapshot holds the id and the rule is not marked: {}",
+            out[0]
+        );
     }
 }

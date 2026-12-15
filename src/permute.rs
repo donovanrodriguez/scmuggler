@@ -2850,6 +2850,117 @@ mod places {
         );
     }
 
+    /// Test review of 2026-12-15: reference loops of other shapes than
+    /// one pair, through the model tenant, which refuses a create that
+    /// names a router it does not hold and the delete of a router that is
+    /// still named. Each shape must import without a refusal, diff clean,
+    /// plan nothing on a second run, and delete without a refusal: a loop
+    /// of three, a pair with a third router that names one of the two and
+    /// sorts between them, a router that names both routers of its loop,
+    /// two loops in one folder, and a pair inside a snippet.
+    #[test]
+    fn mutation_review_reference_loops_of_several_shapes_apply_and_delete_cleanly() {
+        let router = |name: &str, next: &[&str]| {
+            let mut routes = vec![json!({"name": "default", "destination": "0.0.0.0/0",
+                 "nexthop": {"ip_address": "192.0.2.1"}})];
+            for (n, to) in next.iter().enumerate() {
+                routes.push(json!({"name": (format!("across-{n}")),
+                    "destination": (format!("10.{n}.0.0/16")), "nexthop": {"next_vr": (*to)}}));
+            }
+            json!({"name": name, "routing_table": {"ip": {"static_route": routes}}})
+        };
+        type Shape = (
+            &'static str,
+            Home,
+            Vec<(&'static str, Vec<&'static str>)>,
+            usize,
+        );
+        let shapes: Vec<Shape> = vec![
+            (
+                "three",
+                mid(),
+                vec![("a", vec!["b"]), ("b", vec!["c"]), ("c", vec!["a"])],
+                1,
+            ),
+            (
+                "outsider",
+                mid(),
+                vec![("a", vec!["b"]), ("aa", vec!["b"]), ("b", vec!["a"])],
+                1,
+            ),
+            (
+                "hub",
+                mid(),
+                vec![("a", vec!["b", "c"]), ("b", vec!["a"]), ("c", vec!["a"])],
+                1,
+            ),
+            (
+                "two-loops",
+                mid(),
+                vec![
+                    ("a", vec!["b"]),
+                    ("b", vec!["a"]),
+                    ("y", vec!["z", "a"]),
+                    ("z", vec!["y"]),
+                ],
+                2,
+            ),
+            (
+                "snippet",
+                Home::snippet(SNIPPET),
+                vec![("a", vec!["b"]), ("b", vec!["a"])],
+                1,
+            ),
+        ];
+        for (shape, home, routers, updates) in shapes {
+            let source = tiny();
+            let target = tiny();
+            for (name, next) in &routers {
+                put(&source, "virtual-routers", home.clone(), router(name, next));
+                target.know([name.to_string()]);
+            }
+            let dir = Scratch::new(&format!("permute-review-loop-{shape}"));
+            export_to(&source, &dir);
+            let run = import_into(&target, &dir, true);
+            if run.result.is_err() {
+                failed(shape, "the import failed", &run);
+            }
+            let planned = ops(&run);
+            let count = |verb: &str| planned.iter().filter(|l| l.starts_with(verb)).count();
+            assert_eq!(count("create "), routers.len(), "{shape}: {planned:#?}");
+            assert_eq!(count("update "), updates, "{shape}: {planned:#?}");
+            assert_eq!(run.notes().len(), updates, "{shape}: {:#?}", run.notes());
+            check_writes(&target);
+            let text = diff_of(&dir, &target);
+            assert!(
+                text.ends_with("\nno differences\n"),
+                "{shape}: {}",
+                brief(&text)
+            );
+            let again = import_into(&target, &dir, false);
+            assert_eq!(
+                again.summary(),
+                "nothing to do: the tenant matches the snapshot",
+                "{shape}"
+            );
+
+            let empty = Scratch::new(&format!("permute-review-loop-{shape}-empty"));
+            export_to(&tiny(), &empty);
+            let run = import_into(&target, &empty, true);
+            if run.result.is_err() {
+                failed(shape, "the delete failed", &run);
+            }
+            let planned = ops(&run);
+            let count = |verb: &str| planned.iter().filter(|l| l.starts_with(verb)).count();
+            assert_eq!(count("delete "), routers.len(), "{shape}: {planned:#?}");
+            check_writes(&target);
+            assert!(
+                target.objects().iter().all(|o| o.marker),
+                "{shape}: objects are left"
+            );
+        }
+    }
+
     /// A rule that changes its rulebase, in every rulebase and both ways.
     /// The model refuses a create under the name of a rule of the other
     /// rulebase, as the lab tenant did.

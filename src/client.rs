@@ -34,7 +34,7 @@ use crate::scope::{self, At, IdShape, Paging, Part, Reply, TenantApi, TenantColl
 use crate::trace::Traced;
 use std::fmt;
 
-const BASE_URL: &str = "https://api.strata.paloaltonetworks.com";
+pub(crate) const BASE_URL: &str = "https://api.strata.paloaltonetworks.com";
 
 pub const FOLDERS_PATH: &str = "/config/setup/v1/folders";
 
@@ -3505,13 +3505,14 @@ impl ScmClient {
         parent: Option<&str>,
         body: &mut Value,
     ) -> Result<(), ClientError> {
-        let keys = match (c.within, self.schemas.get(&(api.name, c.name))) {
-            (Some(_), Some(known)) => known.clone(),
-            (within, _) => {
+        // One look per collection and run: what a listed object showed, or
+        // that none was listed, is kept for the next create, with or
+        // without a parent.
+        let keys = match self.schemas.get(&(api.name, c.name)) {
+            Some(known) => known.clone(),
+            None => {
                 let found = self.sample_keys(api, c, parent)?;
-                if within.is_some() {
-                    self.schemas.insert((api.name, c.name), found.clone());
-                }
+                self.schemas.insert((api.name, c.name), found.clone());
                 found
             }
         };
@@ -3520,6 +3521,17 @@ impl ScmClient {
         };
         for key in keys {
             if key.starts_with('_') || key == c.id_key || fields.contains_key(&key) {
+                continue;
+            }
+            // The fill runs after the checks of the body, so it never adds
+            // what those checks refuse: a key at a secret path, or one that
+            // holds the id of another object. The other attributes of the
+            // family go along as `null`, because the API refuses a create
+            // that lacks one (seen live for `clone_from`, which the
+            // registry never sends); the plan says so in a note.
+            let mut probe = json::Map::new();
+            probe.insert(key.clone(), Value::Null);
+            if c.id_keys.contains(&key.as_str()) || c.has_secret(&Value::Object(probe)) {
                 continue;
             }
             let flag = c
@@ -12674,6 +12686,68 @@ mod tests {
                 );
             }
             assert_eq!(sent(&t).len(), 2);
+        }
+    }
+
+    /// Tests of the security review of 2026-12-15. Each fails as long as
+    /// the finding it names stands.
+    mod sec_review_1215 {
+        use super::*;
+
+        fn fresh(t: &FakeTransport) -> ScmClient {
+            t.respond(200, &token_body("tok-1", 900));
+            let mut c = client(t, 200);
+            c.tenant_page_size = Some(2);
+            c
+        }
+
+        /// `fill_schema` runs after the secret check of `tenant_create_in`
+        /// and copies every key name of an object the target tenant lists,
+        /// so the request holds a key at a secret path, and keys the
+        /// registry never sends, that the client's own check refuses and
+        /// the printed plan never showed.
+        #[test]
+        fn sec_review_a_filled_create_body_passes_the_checks_the_client_makes_before_the_fill() {
+            let api = &crate::sdwan::SDWAN;
+            let apn = api.collection("apnprofiles").unwrap();
+            let t = FakeTransport::default();
+            t.respond_api(
+                "sdwan",
+                200,
+                r#"{"count": 1, "items": [{"id": "9", "_etag": 3, "name": "other",
+                    "apn": "a", "password": "x", "clear_password": false,
+                    "tenant_id": "1234", "region": "de", "disabled": true}]}"#,
+            )
+            .respond_api("sdwan", 201, r#"{"id": "17", "_etag": 1}"#);
+            let planned = json!({"name": "mine", "apn": "internet"});
+            assert!(!apn.has_secret(&planned));
+            fresh(&t).tenant_create(api, apn, &planned).unwrap();
+            let post = t.api_requests("sdwan").pop().unwrap();
+            assert_eq!(post.method, Method::Post);
+            let sent = crate::json::parse_bytes(&post.body).unwrap();
+            assert!(
+                !apn.has_secret(&sent),
+                "the request holds a key at a secret path, which tenant_body refuses: {sent}"
+            );
+            // Changed after the review, by the coordinator's decision: the
+            // API refuses a create that lacks an attribute of the family
+            // (seen live for `clone_from`, which the registry never sends),
+            // so the other attributes still go along. They go as `null`
+            // (a lock flag as `false`), never under an id key, and the plan
+            // says so in a note
+            // (`import::tests::item_28::a_rule_is_created_in_its_set_and_the_order_is_written_after_it`).
+            let sends = apn.sends.unwrap();
+            for (key, value) in sent.as_object().unwrap() {
+                if sends.contains(&key.as_str()) {
+                    continue;
+                }
+                assert!(
+                    matches!(value, Value::Null | Value::Bool(false)),
+                    "the fill copied a value: {key}: {value}"
+                );
+                assert!(!apn.id_keys.contains(&key.as_str()), "{key}");
+            }
+            assert!(apn.holds_ids(&sent) == apn.holds_ids(&planned), "{sent}");
         }
     }
 }

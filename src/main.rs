@@ -48,7 +48,7 @@ struct Cli {
     /// `-v` writes method, URL, status, and whether it was a retry; `-vv`
     /// adds header names and the shape of each body (key names, types,
     /// array lengths) without config values; `-vvv` writes the bodies in
-    /// full, without the values under keys that look like secrets. No level
+    /// full, without the values scmuggler knows as secrets. No level
     /// writes a token
     #[arg(short = 'v', global = true, action = clap::ArgAction::Count)]
     trace: u8,

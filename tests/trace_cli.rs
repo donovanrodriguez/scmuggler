@@ -248,3 +248,45 @@ fn v_does_not_collide_with_the_verbose_of_convert_or_with_the_version() {
     assert_eq!(version.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&version.stdout).starts_with("scmuggler "));
 }
+
+/// Test review of 2026-12-15. That a real run is traced cannot be observed
+/// without a connection, so the three lines that wire the trace are pinned
+/// here, as `tests/import_cli.rs` pins the terminal checks: `main`
+/// installs the sink it built, and both transports of a tenant client (the
+/// main one and the one of each prefetch worker) take the installed sink.
+#[test]
+fn mutation_review_the_trace_is_installed_and_handed_to_both_transports() {
+    let source = |name: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name);
+        std::fs::read_to_string(path).unwrap()
+    };
+    let squeezed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let main = squeezed(&source("main.rs"));
+    assert!(
+        main.contains("None => trace::Sink::stderr(cli.trace),")
+            && main.contains("Some(path) => match trace::Sink::create(path, cli.trace) {")
+            && main.contains("trace::install(sink);"),
+        "main no longer installs the trace sink"
+    );
+    assert!(
+        main.contains("if cli.trace >= trace::VALUES_LEVEL {"),
+        "main no longer warns from the level that writes bodies"
+    );
+    let client = squeezed(&source("client.rs"));
+    for transport in ["ReqwestTransport::new()?", "ReqwestTransport::for_reads()?"] {
+        let wired =
+            format!("RetryTransport::new(Traced::new( {transport}, crate::trace::current(), ))");
+        assert!(client.contains(&wired), "missing in client.rs: {wired}");
+    }
+    assert_eq!(
+        client.matches("Traced::new(").count(),
+        2,
+        "a transport built elsewhere in client.rs would not be traced"
+    );
+    let trace = squeezed(&source("trace.rs"));
+    assert!(
+        trace.contains("pub fn install(sink: Arc<Sink>) { let _ = CURRENT.set(sink); }")
+            && trace.contains("pub fn current() -> Option<Arc<Sink>> { CURRENT.get().cloned() }"),
+        "install and current no longer share one cell"
+    );
+}

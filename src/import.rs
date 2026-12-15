@@ -440,6 +440,9 @@ pub struct Plan {
     /// both, and `execute` replaces an entry with the answer of a create or
     /// update.
     pub tenant_ids: TenantIds,
+    /// Lines about what a planned request holds besides the body the plan
+    /// prints. Each is printed as a `note:` line; none leaves anything out.
+    pub info: Vec<String>,
 }
 
 /// Id and revision of tenant-level objects by API, collection, and name.
@@ -508,6 +511,11 @@ struct Pending {
     /// carry it. A loop of deletes is broken by sending it without the
     /// entries that form the loop.
     sent: Option<Value>,
+    /// For a create whose value another object of the tenant holds
+    /// (`Collection::unique_in_line`) while this plan deletes that object:
+    /// the folder and name of that object, whose delete is sent right
+    /// before this create, and the note for the case that it cannot be.
+    after_delete: Option<(String, String, String)>,
 }
 
 fn at_of(op: &Op) -> &Target {
@@ -1219,6 +1227,25 @@ fn plan_pass(
             _ => None,
         })
         .collect();
+    // The own objects of a folder that the comparison reports as deleted.
+    let doomed: BTreeSet<(&'static str, &str, &str)> = report
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Deleted { place, key, .. }
+                if place.scope == diff::Scope::Folder
+                    && key.object.folder == place.folder
+                    && key.object.snippet.is_none() =>
+            {
+                Some((
+                    place.collection,
+                    place.folder.as_str(),
+                    key.object.name.as_deref()?,
+                ))
+            }
+            _ => None,
+        })
+        .collect();
     for item in &report.items {
         let (place, key, kind) = match item {
             Item::Added { place, key, .. } => (place, key, Kind::Create),
@@ -1637,6 +1664,7 @@ fn plan_pass(
             })
         };
         let mut sent_old: Option<Value> = None;
+        let mut after_delete: Option<(String, String, String)> = None;
         let (op, value) = match item {
             Item::Added { value, .. } => {
                 if is_stub(c, value) {
@@ -1704,10 +1732,21 @@ fn plan_pass(
                 // A value the API takes once along a folder's line (the
                 // port of an interface): a create is refused while another
                 // object the folder lists holds it (seen live).
+                // A folder this plan creates starts with what the first
+                // folder above it that the tenant has lists.
                 let tenant_listing = match c.unique_in_line.is_empty() {
                     true => Vec::new(),
-                    false => listing_of(live, &folder_key, c.name)?.unwrap_or_default(),
+                    false => {
+                        let mut listed_in = folder_key.clone();
+                        while let Some((_, parent)) =
+                            new_folders.iter().find(|(n, _)| *n == listed_in)
+                        {
+                            listed_in = parent.clone();
+                        }
+                        listing_of(live, &listed_in, c.name)?.unwrap_or_default()
+                    }
                 };
+                let mut swapped: Option<(String, String)> = None;
                 let taken = c.unique_in_line.iter().find_map(|key| {
                     let wanted = value.get(key).and_then(Value::as_str)?;
                     let holder = tenant_listing.iter().find(|v| {
@@ -1721,6 +1760,17 @@ fn plan_pass(
                         (_, Some(Value::String(folder))) => format!("folder {}", printable(folder)),
                         _ => format!("folder {}", printable(&place.folder)),
                     };
+                    // The holder may be an object this plan deletes.
+                    let home = match (holder.get("snippet"), holder.get("folder")) {
+                        (None, Some(Value::String(folder))) => Some(folder.as_str()),
+                        _ => None,
+                    };
+                    let held_as = c.key_of(holder).unwrap_or_default();
+                    if let Some(home) = home {
+                        if doomed.contains(&(c.name, home, held_as.as_str())) {
+                            swapped = Some((home.to_string(), held_as.clone()));
+                        }
+                    }
                     Some(format!(
                         "{label}: the tenant's {}/{} ({place}) holds the `{key}` `{}`, and the \
                          API takes that value once along a folder's line (seen live: `is \
@@ -1728,13 +1778,19 @@ fn plan_pass(
                          until the names are reconciled: use the tenant's name in the snapshot, \
                          or rename the tenant's object",
                         c.name,
-                        printable(&c.key_of(holder).unwrap_or_default()),
+                        printable(&held_as),
                         printable(wanted)
                     ))
                 });
-                if let Some(note) = taken {
-                    note_once(note);
-                    continue;
+                match (taken, swapped) {
+                    (Some(note), Some((home, held_as))) => {
+                        after_delete = Some((home, held_as, note));
+                    }
+                    (Some(note), None) => {
+                        note_once(note);
+                        continue;
+                    }
+                    (None, _) => {}
                 }
                 let body = body(c, value);
                 if let Some(note) = unwritable(&body) {
@@ -1867,6 +1923,7 @@ fn plan_pass(
             op,
             value: value.clone(),
             sent: sent_old,
+            after_delete,
         });
     }
     for (collection, key) in away {
@@ -2976,12 +3033,53 @@ fn plan_pass(
             delete_of.insert((twin.name, at.folder.as_str(), at.name.as_str()), i);
         }
     }
+    // A create whose value an object holds that this plan deletes: that
+    // delete goes right before the create when it waits for no other
+    // delete. Otherwise neither is planned.
+    let mut holder_delete: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut not_swapped: BTreeSet<usize> = BTreeSet::new();
+    let mut kept_holders: BTreeSet<usize> = BTreeSet::new();
+    for (i, write) in writes.iter().enumerate() {
+        let Some((home, held_as, note)) = &write.after_delete else {
+            continue;
+        };
+        let collection = at_of(&write.op).collection;
+        let old = deletes.iter().position(|d| {
+            let at = at_of(&d.op);
+            at.collection == collection && at.folder == *home && at.name == *held_as
+        });
+        match old.filter(|&old| delete_deps[old].is_empty()) {
+            Some(old) => {
+                holder_delete.insert(i, old);
+            }
+            None => {
+                notes.push(note.clone());
+                not_swapped.insert(i);
+                kept_holders.extend(old);
+            }
+        }
+    }
     let mut ops: Vec<Op> = Vec::new();
     let mut brought_forward: BTreeSet<usize> = BTreeSet::new();
     let mut completions: Vec<(BTreeSet<usize>, Op)> = Vec::new();
     ops.extend(tenant.writes);
     for i in write_order {
+        if not_swapped.contains(&i) {
+            continue;
+        }
         let at = at_of(&writes[i].op);
+        if let Some(&old) = holder_delete.get(&i) {
+            notes.push(format!(
+                "{}: {} holds a value this object needs, and the API takes that value once \
+                 along a folder's line, so that object is deleted right before this one is \
+                 created; if the create fails, the tenant is without either until the import \
+                 runs again",
+                target_label(at),
+                target_label(at_of(&deletes[old].op))
+            ));
+            ops.push(deletes[old].op.clone());
+            brought_forward.insert(old);
+        }
         let old = delete_of.get(&(at.collection, at.folder.as_str(), at.name.as_str()));
         if let Some(&old) = old.filter(|_| writes[i].kind == Kind::Create) {
             let from = at_of(&deletes[old].op).collection;
@@ -3066,7 +3164,7 @@ fn plan_pass(
     }
     let last = delete_order
         .into_iter()
-        .filter(|i| !brought_forward.contains(i));
+        .filter(|i| !brought_forward.contains(i) && !kept_holders.contains(i));
     ops.extend(last.map(|i| deletes[i].op.clone()));
     ops.extend(tenant.deletes);
     ops.extend(tenant.late);
@@ -3100,6 +3198,7 @@ fn plan_pass(
         notes,
         warnings: report.warnings,
         tenant_ids: tenant.ids,
+        info: tenant.info,
     };
     Ok((plan, risky))
 }
@@ -3203,6 +3302,8 @@ struct TenantPlan {
     /// (`TenantCollection::after_deletes`).
     late: Vec<Op>,
     ids: TenantIds,
+    /// See `Plan::info`.
+    info: Vec<String>,
 }
 
 /// Plans the tenant-level changes of `report` (see `scope.rs`).
@@ -3233,6 +3334,7 @@ fn plan_tenant(
         deletes: Vec::new(),
         late: Vec::new(),
         ids: TenantIds::new(),
+        info: Vec::new(),
     };
     for api in scope::TENANT_APIS.iter().copied() {
         plan_tenant_api(api, report, live, snap, ids, notes, problems, &mut plan)?;
@@ -3600,23 +3702,24 @@ fn plan_tenant_api(
             // nothing about the rest of a definition the tenant already has
             // (the labels and snippets of a folder, for example).
             if change.kind == Kind::Update && snap.manifest().converted_from.is_some() {
-                // A converted folder whose parent is converted too must sit
-                // below that parent, or its objects cannot see what the
-                // folders above it define, and what it names is missing.
+                // A converted folder must sit below the parent the
+                // conversion gives it, converted or not. Below another
+                // parent it is another folder of the tenant that only has
+                // the device group's name (`Mobile Users`, a branch folder
+                // someone made): its objects would not see what the
+                // converted folders above define, and the device group's
+                // rules would land in a folder that serves something else.
                 let parent = |v: Option<&Value>| {
                     v.and_then(|v| v.get("parent"))
                         .and_then(Value::as_str)
                         .map(str::to_string)
                 };
                 let (want, have) = (parent(change.wanted), parent(change.current));
-                let converted_parent = want
-                    .as_deref()
-                    .is_some_and(|p| snap.manifest().folder(p).is_some());
-                if c.is_folders && converted_parent && want != have {
+                if c.is_folders && want.is_some() && want != have {
                     problems.push(format!(
                         "{label}: the tenant has this folder below `{}`, and {} puts it below \
-                         `{}`; its objects could not see the objects of the folders above it, \
-                         so nothing is planned (give the device group another folder with \
+                         `{}`, so it is another folder that only has this name; nothing is \
+                         planned (give the device group another folder name with \
                          --map-device-group, or move the folder in SCM)",
                         printable(have.as_deref().unwrap_or_default()),
                         snap.shown(),
@@ -4008,6 +4111,27 @@ fn plan_tenant_api(
                     }
                 }
             };
+            // What the request holds besides the body the plan prints.
+            if matches!(op, Op::Create { .. }) && c.whole_schema {
+                plan.info.push(format!(
+                    "{label}: the request also carries, as `null`, every other attribute the \
+                     tenant lists for an object of this family (a lock flag as `false`), \
+                     because the API refuses a create that lacks one; the body above is what \
+                     the snapshot holds"
+                ));
+            }
+            let renamed: Vec<String> = c
+                .renamed_in(&body)
+                .iter()
+                .map(|(path, name)| format!("`{path}` as `{name}`"))
+                .collect();
+            if !renamed.is_empty() {
+                plan.info.push(format!(
+                    "{label}: the request sends {}, the name the request schema has for it; \
+                     the body above shows the name a listing gives it",
+                    renamed.join(", ")
+                ));
+            }
             match c.after_deletes {
                 true => plan.late.push(op),
                 false => plan.writes.push(op),
@@ -4400,6 +4524,9 @@ pub fn render(plan: &Plan) -> String {
     }
     for note in &plan.notes {
         out.push_str(&format!("? {note}\n"));
+    }
+    for line in &plan.info {
+        out.push_str(&format!("note: {line}\n"));
     }
     if let Some(apis) = tenant_apis_of(&plan.ops, Effect::AtOnce) {
         out.push_str(&format!(
@@ -8281,6 +8408,7 @@ mod tests {
             notes: Vec::new(),
             warnings: Vec::new(),
             tenant_ids: TenantIds::new(),
+            info: Vec::new(),
         }
     }
 
@@ -12405,16 +12533,66 @@ mod tests {
             assert!(plan.notes.is_empty(), "{:?}", plan.notes);
         }
 
-        /// A router the tenant has is never reduced: only the create of a
-        /// loop is. Here `a` exists and is updated to name the new `b`,
-        /// which names `a`; that is no loop of creates.
+        /// A router the tenant has is never reduced: only a create of a
+        /// loop is. Here the tenant's `a` is updated to name the new `b`,
+        /// and `b` and the new `c` name each other. The loop is broken at
+        /// a create, and the update of `a` is one whole update by the id
+        /// the tenant listed, sent after the create it names.
         #[test]
         fn an_update_in_a_loop_is_left_as_one_update() {
+            let tenant = routers(vec![router(1, "a", &[])]);
+            let wanted = routers(vec![
+                router(1, "a", &["b"]),
+                router(2, "b", &["c", "a"]),
+                router(3, "c", &["b"]),
+            ]);
+            let plan = planned(&live(&[F], tenant), &snap(&[F], wanted));
+            assert_eq!(
+                op_lines(&plan),
+                [
+                    "create Branch/virtual-routers/b (without \
+                     routing_table.ip.static_route.nexthop.next_vr entries that name c; \
+                     completed below)",
+                    "update Branch/virtual-routers/a",
+                    "create Branch/virtual-routers/c",
+                    "update Branch/virtual-routers/b (adds the \
+                     routing_table.ip.static_route.nexthop.next_vr entries that name c)",
+                ]
+            );
+            // The reduced create keeps the route to the router the tenant
+            // has, and loses only the one into the loop.
+            let Op::Create { body: reduced, .. } = &plan.ops[0] else {
+                panic!("{:?}", plan.ops);
+            };
+            assert_eq!(route_names(reduced), ["plain", "to-a"]);
+            let Op::Update {
+                id: sent,
+                before,
+                body,
+                ..
+            } = &plan.ops[1]
+            else {
+                panic!(
+                    "the tenant's router is completed and not updated: {:?}",
+                    plan.ops
+                );
+            };
+            assert_eq!(sent, &id(1));
+            assert_eq!(route_names(before), ["plain"]);
+            assert_eq!(route_names(body), ["plain", "to-b"]);
+            assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+            assert!(
+                plan.notes[0].starts_with("Branch/virtual-routers/b: it and"),
+                "{:?}",
+                plan.notes
+            );
+
+            // Without the third router there is no loop of creates at all.
             let tenant = routers(vec![router(1, "a", &[])]);
             let wanted = routers(vec![router(1, "a", &["b"]), router(2, "b", &["a"])]);
             let plan = planned(&live(&[F], tenant), &snap(&[F], wanted));
             assert_eq!(
-                brief(&plan),
+                op_lines(&plan),
                 [
                     "create Branch/virtual-routers/b",
                     "update Branch/virtual-routers/a",
@@ -12702,29 +12880,61 @@ mod tests {
             );
         }
 
-        /// The same name with the same port is the same object, and a
-        /// collection without such a key is never checked.
+        /// What the port check must let through: an interface on a port no
+        /// interface of the listing holds, one without a port, and one that
+        /// has the name of the interface that holds its port (the folder's
+        /// own interface under the name and port of the one it inherits).
+        /// An interface that only changes is no create and is not checked.
         #[test]
         fn the_port_check_leaves_other_creates_alone() {
             let e = "ethernet-interfaces";
-            let tenant: Files = vec![(F, e, vec![ethernet(1, "$a", F, "ethernet1/1")])];
-            let wanted: Files = vec![(
-                F,
-                e,
-                vec![
-                    with(ethernet(1, "$a", F, "ethernet1/1"), json!({"comment": "c"})),
-                    json!({"id": (id(5)), "name": "$b", "folder": F, "layer3": {}}),
-                ],
-            )];
-            let plan = planned(&live(&[F], tenant), &snap(&[F], wanted));
+            let above = ethernet(9, "$up", "All", "ethernet1/9");
+            let tenant: Files = vec![
+                ("All", e, vec![above.clone()]),
+                (
+                    F,
+                    e,
+                    vec![above.clone(), ethernet(1, "$a", F, "ethernet1/1")],
+                ),
+            ];
+            let wanted: Files = vec![
+                ("All", e, vec![above.clone()]),
+                (
+                    F,
+                    e,
+                    vec![
+                        above,
+                        with(ethernet(1, "$a", F, "ethernet1/1"), json!({"comment": "c"})),
+                        json!({"id": (id(5)), "name": "$b", "folder": F, "layer3": {}}),
+                        ethernet(6, "$c", F, "ethernet1/2"),
+                        ethernet(7, "$up", F, "ethernet1/9"),
+                    ],
+                ),
+            ];
+            let plan = planned(&live(&["All", F], tenant), &snap(&["All", F], wanted));
             assert_eq!(
                 brief(&plan),
                 [
                     "update Branch/ethernet-interfaces/$a",
                     "create Branch/ethernet-interfaces/$b",
+                    "create Branch/ethernet-interfaces/$c",
+                    "create Branch/ethernet-interfaces/$up",
                 ]
             );
             assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+            // The same four with `$c` on the port of `$a` leave `$c` out.
+            let tenant: Files = vec![(F, e, vec![ethernet(1, "$a", F, "ethernet1/1")])];
+            let wanted: Files = vec![(
+                F,
+                e,
+                vec![
+                    ethernet(1, "$a", F, "ethernet1/1"),
+                    ethernet(6, "$c", F, "ethernet1/1"),
+                ],
+            )];
+            let plan = planned(&live(&[F], tenant), &snap(&[F], wanted));
+            assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+            assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
             let registry: Vec<&str> = client::all_collections()
                 .filter(|c| !c.unique_in_line.is_empty())
                 .map(|c| c.name)
@@ -12738,6 +12948,453 @@ mod tests {
                     "loopback-interfaces",
                     "tunnel-interfaces"
                 ]
+            );
+        }
+
+        /// Review: the port check looks at the tenant's listing as it is
+        /// now. When the holder of the port is an object this same plan
+        /// deletes (the snapshot renamed the interface), the create is left
+        /// out and the delete stays, so the applied plan leaves the tenant
+        /// with no interface on that port, and the note tells the user to
+        /// rename an object the plan is about to delete.
+        #[test]
+        fn review_a_port_whose_holder_this_plan_deletes_is_not_lost() {
+            let e = "ethernet-interfaces";
+            let tenant: Files = vec![(F, e, vec![ethernet(1, "$old", F, "ethernet1/1")])];
+            let wanted: Files = vec![(F, e, vec![ethernet(2, "$new", F, "ethernet1/1")])];
+            let plan = planned(&live(&[F], tenant), &snap(&[F], wanted));
+            let lines = brief(&plan);
+            let deletes = lines
+                .iter()
+                .any(|l| l == "delete Branch/ethernet-interfaces/$old");
+            let creates = lines
+                .iter()
+                .any(|l| l == "create Branch/ethernet-interfaces/$new");
+            assert!(
+                deletes == creates,
+                "the plan deletes the interface on the port and does not create the one that \
+                 takes its place: {lines:?}; notes: {:?}",
+                plan.notes
+            );
+        }
+
+        /// The holder of a port that this plan deletes is deleted right
+        /// before the create, with a note about the gap.
+        #[test]
+        fn the_holder_of_a_port_is_deleted_right_before_the_create_that_needs_it() {
+            let e = "ethernet-interfaces";
+            let tenant: Files = vec![
+                (F, e, vec![ethernet(1, "$old", F, "ethernet1/1")]),
+                (
+                    F,
+                    "tags",
+                    vec![json!({"id": (id(3)), "name": "t", "folder": F})],
+                ),
+            ];
+            let wanted: Files = vec![
+                (F, e, vec![ethernet(2, "$new", F, "ethernet1/1")]),
+                (F, "addresses", vec![address(4, "x", F, "10.0.0.1")]),
+            ];
+            let plan = planned(&live(&[F], tenant), &snap(&[F], wanted));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/addresses/x",
+                    "delete Branch/ethernet-interfaces/$old",
+                    "create Branch/ethernet-interfaces/$new",
+                    "delete Branch/tags/t",
+                ]
+            );
+            assert_eq!(
+                plan.notes,
+                [
+                    "Branch/ethernet-interfaces/$new: Branch/ethernet-interfaces/$old holds a \
+                  value this object needs, and the API takes that value once along a folder's \
+                  line, so that object is deleted right before this one is created; if the \
+                  create fails, the tenant is without either until the import runs again"
+                ]
+            );
+        }
+
+        // Tests of the test review of 2026-12-15 (mutation testing).
+
+        static LATER: Reference = Reference {
+            field: "later",
+            to: &["virtual-routers"],
+            peer: false,
+            deferrable: true,
+        };
+        static AT_ONCE: Reference = Reference {
+            field: "at_once",
+            to: &["virtual-routers"],
+            peer: false,
+            deferrable: false,
+        };
+
+        type Why = BTreeMap<(usize, usize), Vec<(&'static Reference, String)>>;
+
+        /// Two objects that wait for each other, with the references behind
+        /// each of the two dependencies.
+        fn pair_with(
+            first: Vec<(&'static Reference, String)>,
+            second: Vec<(&'static Reference, String)>,
+        ) -> (Vec<BTreeSet<usize>>, Why) {
+            let deps = vec![BTreeSet::from([1usize]), BTreeSet::from([0usize])];
+            let why: Why = BTreeMap::from([((0, 1), first), ((1, 0), second)]);
+            (deps, why)
+        }
+
+        /// A dependency behind which one reference can be left out and
+        /// another cannot stays: leaving the first entry out would still
+        /// send the second, which names an object that does not exist yet.
+        #[test]
+        fn mutation_review_a_dependency_goes_only_when_every_reference_behind_it_can_wait() {
+            let mixed = vec![(&LATER, "b".to_string()), (&AT_ONCE, "b".to_string())];
+            let (mut deps, why) = pair_with(mixed, vec![(&AT_ONCE, "a".to_string())]);
+            let (_, loops, left_out, freed) =
+                order_breaking_loops(&mut deps, &why, &BTreeSet::new(), |(w, _)| w, |_| true);
+            assert_eq!(loops.len(), 1, "the loop stays: {loops:?}");
+            assert!(left_out.is_empty() && freed.is_empty(), "{left_out:?}");
+            assert_eq!(deps, [BTreeSet::from([1]), BTreeSet::from([0])]);
+            // With only the reference that can wait, the same loop breaks.
+            let (mut deps, why) = pair_with(
+                vec![(&LATER, "b".to_string())],
+                vec![(&AT_ONCE, "a".to_string())],
+            );
+            let (order, loops, left_out, freed) =
+                order_breaking_loops(&mut deps, &why, &BTreeSet::new(), |(w, _)| w, |_| true);
+            assert!(loops.is_empty(), "{loops:?}");
+            assert_eq!(order, [0, 1]);
+            assert_eq!(
+                left_out,
+                BTreeMap::from([(0, BTreeSet::from([("later", "b".to_string())]))])
+            );
+            assert_eq!(freed, BTreeMap::from([(0, BTreeSet::from([1]))]));
+        }
+
+        /// A dependency that comes from the order of creates never goes,
+        /// an object that cannot be reduced is never the one that is, and a
+        /// dependency nothing explains stays.
+        #[test]
+        fn mutation_review_a_fixed_dependency_and_an_object_that_cannot_be_reduced_keep_the_loop() {
+            let later = |name: &str| vec![(&LATER, name.to_string())];
+            // (Run on a thread of its own: a planner that takes a fixed
+            // dependency for one that can go never gets rid of it and would
+            // order the same loop forever.)
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (mut deps, why) = pair_with(later("b"), vec![(&AT_ONCE, "a".to_string())]);
+                let fixed = BTreeSet::from([(0, 1)]);
+                let (_, loops, left_out, _) =
+                    order_breaking_loops(&mut deps, &why, &fixed, |(w, _)| w, |_| true);
+                let _ = done.send((loops, left_out));
+            });
+            let (loops, left_out) = result
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the ordering ends");
+            assert_eq!(loops.len(), 1, "{loops:?}");
+            assert!(left_out.is_empty(), "{left_out:?}");
+            // Only the second object can be reduced: the loop is broken
+            // there, and the first object is sent whole.
+            let (mut deps, why) = pair_with(later("b"), later("a"));
+            let (order, loops, left_out, _) =
+                order_breaking_loops(&mut deps, &why, &BTreeSet::new(), |(w, _)| w, |i| i == 1);
+            assert!(loops.is_empty(), "{loops:?}");
+            assert_eq!(order, [1, 0]);
+            assert_eq!(left_out.keys().copied().collect::<Vec<_>>(), [1]);
+            // Nothing can be reduced.
+            let (mut deps, why) = pair_with(later("b"), later("a"));
+            let (_, loops, left_out, _) =
+                order_breaking_loops(&mut deps, &why, &BTreeSet::new(), |(w, _)| w, |_| false);
+            assert_eq!(loops.len(), 1);
+            assert!(left_out.is_empty());
+            // A dependency without a recorded reference stays.
+            let (mut deps, _) = pair_with(Vec::new(), Vec::new());
+            let (_, loops, _, _) = order_breaking_loops(
+                &mut deps,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                |(w, _)| w,
+                |_| true,
+            );
+            assert_eq!(loops.len(), 1);
+        }
+
+        /// A third router that names a router of the loop is no part of the
+        /// break: it is sent whole, so it still waits for the router it
+        /// names, although the reduced create no longer does.
+        #[test]
+        fn mutation_review_a_router_outside_the_loop_still_waits_for_the_router_it_names() {
+            let files = routers(vec![
+                router(1, "a", &["b"]),
+                router(2, "aa", &["b"]),
+                router(3, "b", &["a"]),
+            ]);
+            let plan = planned(&live(&[F], Vec::new()), &snap(&[F], files));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/virtual-routers/a",
+                    "create Branch/virtual-routers/b",
+                    "update Branch/virtual-routers/a",
+                    "create Branch/virtual-routers/aa",
+                ]
+            );
+            let Op::Create { body, .. } = &plan.ops[3] else {
+                panic!("{:?}", plan.ops[3]);
+            };
+            assert_eq!(route_names(body), ["plain", "to-b"]);
+            assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+            assert!(
+                !plan.notes[0].contains("virtual-routers/aa"),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// A router that names two routers of its loop is created without
+        /// both routes only when both dependencies are on a loop; the
+        /// update gives it both back, and the reduced body is the one the
+        /// create sends.
+        #[test]
+        fn mutation_review_a_reduced_create_keeps_every_entry_that_names_an_object_outside_the_break(
+        ) {
+            // `a` names `b` (loop) and `z`, which names nobody: the route to
+            // `z` stays in the create, which waits for `z`.
+            let files = routers(vec![
+                router(1, "a", &["b", "z"]),
+                router(2, "b", &["a"]),
+                router(3, "z", &[]),
+            ]);
+            let plan = planned(&live(&[F], Vec::new()), &snap(&[F], files));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/virtual-routers/z",
+                    "create Branch/virtual-routers/a",
+                    "create Branch/virtual-routers/b",
+                    "update Branch/virtual-routers/a",
+                ]
+            );
+            let (Op::Create { body: created, .. }, Op::Complete { before, body, .. }) =
+                (&plan.ops[1], &plan.ops[3])
+            else {
+                panic!("{:?}", plan.ops);
+            };
+            assert_eq!(route_names(created), ["plain", "to-z"]);
+            assert_eq!(before, created);
+            assert_eq!(route_names(body), ["plain", "to-b", "to-z"]);
+        }
+
+        /// The port check is about another object: a create under the name
+        /// of an object that a folder above holds with the same port is
+        /// planned as before, and so is a create whose port only an object
+        /// of another collection holds.
+        #[test]
+        fn mutation_review_the_port_check_is_about_an_object_of_another_name_in_the_same_collection(
+        ) {
+            let e = "ethernet-interfaces";
+            let theirs = ethernet(1, "$uplink", "All", "ethernet1/1");
+            let tenant: Files = vec![
+                ("All", e, vec![theirs.clone()]),
+                (F, e, vec![theirs.clone()]),
+                (
+                    F,
+                    "tunnel-interfaces",
+                    vec![tunnel_interface(7, "$t", F, "ethernet1/2")],
+                ),
+            ];
+            let wanted: Files = vec![
+                ("All", e, vec![theirs.clone()]),
+                (
+                    F,
+                    e,
+                    vec![
+                        theirs,
+                        ethernet(2, "$uplink", F, "ethernet1/1"),
+                        ethernet(3, "$second", F, "ethernet1/2"),
+                    ],
+                ),
+                (
+                    F,
+                    "tunnel-interfaces",
+                    vec![tunnel_interface(7, "$t", F, "ethernet1/2")],
+                ),
+            ];
+            let plan = planned(&live(&["All", F], tenant), &snap(&["All", F], wanted));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/ethernet-interfaces/$second",
+                    "create Branch/ethernet-interfaces/$uplink",
+                ]
+            );
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        }
+
+        /// The report speaks of a reduced create only while its update is
+        /// missing: not when a later operation failed after the update was
+        /// applied, and not when the update was applied and only its
+        /// answer could not be read.
+        #[test]
+        fn mutation_review_a_completed_object_is_not_reported_as_incomplete() {
+            let files = routers(vec![
+                router(1, "a", &["b"]),
+                router(2, "b", &["a"]),
+                router(3, "z", &[]),
+            ]);
+            let plan = planned(&live(&[F], Vec::new()), &snap(&[F], files));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/virtual-routers/a",
+                    "create Branch/virtual-routers/b",
+                    "update Branch/virtual-routers/a",
+                    "create Branch/virtual-routers/z",
+                ]
+            );
+            let (mut client, t) = writer();
+            t.respond(201, &stored_in(71, "a"));
+            t.respond(201, &stored_in(72, "b"));
+            t.respond(200, &stored_in(71, "a"));
+            t.respond(400, r#"{"_errors":[{"code":"E","message":"no"}]}"#);
+            let applied = execute(&plan, &mut client, &mut Vec::new());
+            assert_eq!(applied.applied, 3);
+            let text = report(&plan, &applied);
+            assert!(
+                text.contains("FAILED create Branch/virtual-routers/z"),
+                "{text}"
+            );
+            assert!(!text.contains("was created without"), "{text}");
+
+            // The update answers 200 with a body that is no object: it was
+            // applied, so the router has its route.
+            let plan = loop_plan();
+            let (mut client, t) = writer();
+            t.respond(201, &stored_in(71, "a"));
+            t.respond(201, &stored_in(72, "b"));
+            t.respond(200, "not json");
+            let applied = execute(&plan, &mut client, &mut Vec::new());
+            let failure = applied.failure.as_ref().expect("the answer is unreadable");
+            assert_eq!((failure.index, failure.outcome), (2, WriteOutcome::Applied));
+            let text = report(&plan, &applied);
+            assert!(
+                text.contains("UNREAD update Branch/virtual-routers/a"),
+                "{text}"
+            );
+            assert!(!text.contains("was created without"), "{text}");
+        }
+
+        /// A completing update the API refuses is reported as failed, with
+        /// what the object lacks.
+        #[test]
+        fn mutation_review_a_refused_second_phase_says_that_the_update_failed() {
+            let plan = loop_plan();
+            let (mut client, t) = writer();
+            t.respond(201, &stored_in(71, "a"));
+            t.respond(201, &stored_in(72, "b"));
+            t.respond(400, r#"{"_errors":[{"code":"E","message":"no"}]}"#);
+            let applied = execute(&plan, &mut client, &mut Vec::new());
+            assert_eq!(applied.applied, 2);
+            let text = report(&plan, &applied);
+            assert!(
+                text.contains(
+                    "Branch/virtual-routers/a was created without its \
+                     routing_table.ip.static_route.nexthop.next_vr entries that name b, and the \
+                     update that adds them failed. Run the import again to add them"
+                ),
+                "{text}"
+            );
+        }
+
+        /// The next hops of a logical router are deferrable too (spec
+        /// only): the route sits in a `vrf` entry, and only the route goes,
+        /// in the IPv4 and the IPv6 table alike. The `vrf` entry and its
+        /// other routes stay in the reduced create.
+        #[test]
+        fn mutation_review_logical_routers_that_name_each_other_lose_only_the_routes() {
+            let lr = |n: u32, name: &str, next: &str| {
+                json!({"id": (id(n)), "name": name, "folder": F, "vrf": [{"name": "default",
+                    "interface": ["$ethernet1_1"],
+                    "routing_table": {
+                        "ip": {"static_route": [
+                            {"name": "plain", "destination": "10.0.0.0/8",
+                             "nexthop": {"ip_address": "192.0.2.1"}},
+                            {"name": "v4", "destination": "10.1.0.0/16",
+                             "nexthop": {"next_lr": next}}]},
+                        "ipv6": {"static_route": [
+                            {"name": "v6", "destination": "2001:db8::/32",
+                             "nexthop": {"next_lr": next}}]}}}]})
+            };
+            let files: Files = vec![(F, "logical-routers", vec![lr(1, "a", "b"), lr(2, "b", "a")])];
+            let plan = planned(&live(&[F], Vec::new()), &snap(&[F], files));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/logical-routers/a",
+                    "create Branch/logical-routers/b",
+                    "update Branch/logical-routers/a",
+                ]
+            );
+            let (
+                Op::Create { body: reduced, .. },
+                Op::Complete {
+                    body: full,
+                    left_out,
+                    ..
+                },
+            ) = (&plan.ops[0], &plan.ops[2])
+            else {
+                panic!("{:?}", plan.ops);
+            };
+            assert_eq!(
+                reduced["vrf"],
+                json!([{"name": "default", "interface": ["$ethernet1_1"],
+                    "routing_table": {
+                        "ip": {"static_route": [
+                            {"name": "plain", "destination": "10.0.0.0/8",
+                             "nexthop": {"ip_address": "192.0.2.1"}}]},
+                        "ipv6": {}}}])
+            );
+            assert_eq!(full["vrf"], lr(1, "a", "b")["vrf"]);
+            assert_eq!(
+                left_out,
+                &[
+                    (
+                        "vrf.routing_table.ip.static_route.nexthop.next_lr",
+                        vec!["b".to_string()]
+                    ),
+                    (
+                        "vrf.routing_table.ipv6.static_route.nexthop.next_lr",
+                        vec!["b".to_string()]
+                    ),
+                ]
+            );
+            assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+        }
+
+        /// The note names the place of the holder: a snippet when the
+        /// holder is a snippet's object the folder lists.
+        #[test]
+        fn mutation_review_the_port_note_names_the_snippet_that_holds_the_port() {
+            let e = "ethernet-interfaces";
+            let held = with(
+                ethernet(1, "$from-snippet", F, "ethernet1/5"),
+                json!({"snippet": "branch-ports"}),
+            );
+            let tenant: Files = vec![(F, e, vec![held.clone()])];
+            let wanted: Files = vec![(F, e, vec![held, ethernet(2, "$mine", F, "ethernet1/5")])];
+            let plan = planned(&live(&[F], tenant), &snap(&[F], wanted));
+            assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+            assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+            assert!(
+                plan.notes[0].starts_with(
+                    "Branch/ethernet-interfaces/$mine: the tenant's \
+                     ethernet-interfaces/$from-snippet (snippet branch-ports) holds the \
+                     `default_value` `ethernet1/5`"
+                ),
+                "{:?}",
+                plan.notes
             );
         }
     }
@@ -17325,6 +17982,7 @@ mod tests {
                 notes: Vec::new(),
                 warnings: Vec::new(),
                 tenant_ids: TenantIds::new(),
+                info: Vec::new(),
             };
             let t = FakeTransport::default();
             t.respond(200, &token_body("tok", 900));
@@ -18251,6 +18909,48 @@ mod tests {
                     note("folders", "Cloud", "folder"),
                     note("folders", "ngfw-shared", "folder"),
                 ]
+            );
+        }
+
+        /// Review: the port check reads the tenant's listing of the target
+        /// folder. A folder this plan creates has none, so a port that a
+        /// folder above the new one already gave another name is not seen
+        /// (the live case: converted device-group folders below a folder
+        /// whose interface holds the port).
+        #[test]
+        fn review_a_port_taken_above_a_folder_the_plan_creates_is_noted() {
+            let t = "tunnel-interfaces";
+            let theirs = json!({"id": (id(1)), "name": "$tun-hub", "folder": "All",
+                                "default_value": "tunnel.1"});
+            let mut live = base();
+            live.files = vec![
+                ("All", t, vec![theirs.clone()]),
+                ("Shared", t, vec![theirs.clone()]),
+            ];
+            let mut snap = live.clone();
+            snap.folders.push(("New", "Shared"));
+            snap.files.push((
+                "New",
+                t,
+                vec![
+                    theirs,
+                    json!({"id": (id(2)), "name": "$tunnel_1", "folder": "New",
+                           "default_value": "tunnel.1"}),
+                ],
+            ));
+            let plan = planned(&live, &snap);
+            assert_eq!(
+                lines(&plan),
+                ["create tenant setup/folders/New"],
+                "{:?}",
+                plan.notes
+            );
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.contains("holds the `default_value` `tunnel.1`")),
+                "{:?}",
+                plan.notes
             );
         }
     }
@@ -20426,6 +21126,15 @@ mod tests {
                      it, and the update request holds no `app_group_ids`, which the request \
                      schema has, so the update may take the application out of its groups (the \
                      update stays planned)\n",
+                    // Security review L9: the printed body holds the name a
+                    // listing gives the subdomain, and a line names the
+                    // name the request sends it under.
+                    "note: tenant agentless-access/applications/example-web-app: the request \
+                     sends `webapp_settings.access_domains.assigned_subdomain` as `subdomain`, \
+                     the name the request schema has for it; the body above shows the name a \
+                     listing gives it\n",
+                    "plan: 0 to create, 1 to update, 0 to move, 0 to delete; 1 marked `?` not \
+                     planned\n",
                 ],
             );
             let sent = writes(&t, "agentless-access");
@@ -20451,6 +21160,28 @@ mod tests {
                 &["update tenant agentless-access/applications/example-web-app\n"],
             );
             assert!(!out.contains("lists it"), "{out}");
+        }
+
+        /// Review test (2026-12-15): the note about a tag under another
+        /// name is for a plan that both creates and deletes a tag. A plan
+        /// that only creates one, or only deletes one, renames nothing and
+        /// gets no such note.
+        #[test]
+        fn mutation_review_a_plan_that_only_creates_or_only_deletes_a_tag_gets_no_rename_note() {
+            let more: Vec<Edit> = vec![("tags", copy_as("example-new-tag", "id"))];
+            let base = Scratch::new("docs-review-tag-create-only");
+            let snap = exported(&base, "browser", &more);
+            let out = planned(&snap, "browser", &[]);
+            has(&out, &["create tenant browser/tags/example-new-tag\n"]);
+            assert!(!out.contains("delete tenant browser/tags"), "{out}");
+            assert!(!out.contains("creates and deletes objects"), "{out}");
+
+            let base = Scratch::new("docs-review-tag-delete-only");
+            let snap = exported(&base, "browser", &[]);
+            let out = planned(&snap, "browser", &more);
+            has(&out, &["delete tenant browser/tags/example-new-tag\n"]);
+            assert!(!out.contains("create tenant browser/tags"), "{out}");
+            assert!(!out.contains("creates and deletes objects"), "{out}");
         }
     }
 
@@ -20589,8 +21320,17 @@ mod tests {
                     ),
                     "plan: 1 to create, 1 to update, 0 to move, 0 to delete\n",
                     "applied all 2 operation(s)",
+                    // Security review L3: the create request holds more
+                    // keys than the printed body, and a line says so.
+                    &format!(
+                        "note: {NAT_RULE}: the request also carries, as `null`, every other \
+                         attribute the tenant lists for an object of this family (a lock flag \
+                         as `false`), because the API refuses a create that lacks one; the \
+                         body above is what the snapshot holds\n"
+                    ),
                 ],
             );
+            assert_eq!(out.matches("the request also carries").count(), 1, "{out}");
             assert!(
                 !out.contains("policyset:"),
                 "the set name is no part of a body: {out}"
@@ -20945,6 +21685,35 @@ mod tests {
                     .all(|(_, url, _)| !url.contains("natpolicyrules")),
                 "{sent:?}"
             );
+        }
+
+        /// Test review of 2026-12-15: a rule that a snapshot holds without
+        /// the name of its set (a file edited by hand) is not planned, and
+        /// the note says what is missing; no request names a set for it.
+        #[test]
+        fn mutation_review_a_rule_without_the_name_of_its_set_is_not_planned() {
+            let base = Scratch::new("item28-review-no-set-key");
+            // Neither side orders the rule, and the tenant does not have it.
+            let unordered = || all("natpolicyset-order", no_order().into());
+            let snap = exported(&base, &[unordered()]);
+            let file = snap.join("tenant/sdwan/natpolicyrules.yaml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            let line = "  policyset: example-natpolicysets\n";
+            assert_eq!(text.matches(line).count(), 1, "{text}");
+            std::fs::write(&file, text.replace(line, "")).unwrap();
+            let tenant: Vec<Edit> = vec![clear("natpolicyrules"), unordered()];
+            let (importer, t) = lab(&tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[
+                    "? tenant sdwan/natpolicyrules/example-natpolicyrules (-): it has no \
+                   `policyset`, which says what it belongs to; not planned\n",
+                ],
+            );
+            assert!(!out.contains("create tenant sdwan/natpolicyrules"), "{out}");
+            assert!(sent(&t, &tenant).is_empty());
         }
 
         fn without_ids() -> Edit {

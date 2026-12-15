@@ -1188,20 +1188,39 @@ fn pull_tenant(
                         .localize_with(&mut raw, &name_of, &has_name)
                         .map_err(|msg| {
                             format!("the listing of tenant {}/{}: {msg}", api.name, c.name)
-                        })
-                        .and_then(|()| {
-                            c.current(raw).map_err(|msg| {
-                                format!(
-                                    "the listing of tenant {}/{} does not say which object is \
+                        });
+                    // A name that two collections of a reference hold says
+                    // nothing, so the listed id stays in the snapshot.
+                    let unresolved = raw
+                        .iter()
+                        .filter(|item| !c.unresolved_ids(item).is_empty())
+                        .count();
+                    if shaped.is_ok() && unresolved > 0 {
+                        warn(
+                            warnings,
+                            format!(
+                                "warning: {unresolved} object(s) of tenant {}/{} name an object \
+                                 by an id that scmuggler cannot turn into a name, because two \
+                                 collections hold an object of that name; the id of this tenant \
+                                 stays in the snapshot, and such an object is written only into \
+                                 this tenant",
+                                api.name, c.name
+                            ),
+                        );
+                    }
+                    let shaped = shaped.and_then(|()| {
+                        c.current(raw).map_err(|msg| {
+                            format!(
+                                "the listing of tenant {}/{} does not say which object is \
                                      current: {msg} (scmuggler tells the objects of this \
                                      collection apart by {}, so two with one value cannot be \
                                      exported)",
-                                    api.name,
-                                    c.name,
-                                    c.key_names()
-                                )
-                            })
-                        });
+                                api.name,
+                                c.name,
+                                c.key_names()
+                            )
+                        })
+                    });
                     let current = match shaped {
                         Ok(current) => current,
                         // A listing of an API no tenant was seen to answer
@@ -8149,6 +8168,46 @@ mod tests {
             assert_eq!(t.api_requests("browser").len(), 1);
         }
 
+        /// Test review of 2026-12-15: the hint about the roles is for a
+        /// refusal of the first listing. When the first listing of the
+        /// browser answered, the service account has a role that works, so
+        /// a refusal of a later collection gets its warning without it.
+        #[test]
+        fn mutation_review_a_later_refusal_of_the_browser_gets_no_hint_about_roles() {
+            let (mut client, t) = tenant(Some("americas"));
+            t.respond_api(
+                "browser",
+                200,
+                r#"{"pageInfo": {"hasNextPage": false}, "data": []}"#,
+            )
+            .respond_api("browser", 403, "insufficient permission");
+            let pulled = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
+            let tags: Vec<&String> = pulled
+                .tenant_warnings
+                .iter()
+                .filter(|w| w.contains("/seb-api/v1/") && w.contains("HTTP 403"))
+                .collect();
+            assert_eq!(tags.len(), 1, "{:?}", pulled.tenant_warnings);
+            assert!(
+                pulled
+                    .tenant_warnings
+                    .iter()
+                    .all(|w| !w.contains("Super User")),
+                "{:?}",
+                pulled.tenant_warnings
+            );
+            let entry = pulled.manifest.tenant_entry("browser").unwrap();
+            assert!(!entry.unavailable.iter().any(|c| c == "user-groups"));
+            assert!(entry.unavailable.iter().any(|c| c == "tags"));
+        }
+
         /// Documentation review: the settings objects and wrapped lists of
         /// TLS Protect Cloud are exported from the fixtures, a settings
         /// object as one item, and the default template by its name.
@@ -8424,6 +8483,60 @@ mod tests {
                 .collect();
             assert_eq!(apps, ["dns", "ssl"]);
             assert!(pulled.tenant_warnings.iter().all(|w| !w.contains("sdwan")));
+        }
+
+        /// Test review of 2026-12-15: a set the API lists with an empty id
+        /// cannot be asked for its rules, so no request is sent for it (an
+        /// empty id would give a path without the set, or stop the export),
+        /// and the rules of the other sets are exported as before.
+        #[test]
+        fn mutation_review_a_set_listed_with_an_empty_id_is_not_asked_for_its_rules() {
+            let (mut client, t) = tenant();
+            let mut given = security();
+            for (name, items) in &mut given {
+                if name.starts_with("ngfwsecuritypolicyset") {
+                    let fields = items[0].as_object_mut().unwrap();
+                    assert_eq!(
+                        fields.insert("id".to_string(), json!("")),
+                        Some(json!("18"))
+                    );
+                }
+            }
+            // The one listing of rules is the one of the set `Branch`.
+            let rules_of_default = given
+                .iter()
+                .rposition(|(name, _)| *name == "ngfwsecuritypolicyrules")
+                .unwrap();
+            given.remove(rules_of_default);
+            let listing = |items: &[Value]| {
+                json!({"count": (items.len() as u64), "items": (Value::Array(items.to_vec()))})
+                    .to_string()
+            };
+            for c in crate::sdwan::SDWAN.collections {
+                let mine = given.iter().find(|(name, _)| *name == c.name);
+                let body = match (c.within, mine) {
+                    (Some(_), None) => continue,
+                    (_, Some((_, items))) => listing(items),
+                    (None, None) => listing(&[]),
+                };
+                t.respond_api("sdwan", 200, &body);
+            }
+            let pulled = pull_all(&mut client);
+            assert_eq!(
+                rule_requests(&t),
+                ["/sdwan/v2.3/api/ngfwsecuritypolicysets/17/ngfwsecuritypolicyrules"]
+            );
+            let rules = file(&pulled, "ngfwsecuritypolicyrules");
+            let names: Vec<(&str, &str)> = rules
+                .iter()
+                .map(|r| {
+                    (
+                        r["policyset"].as_str().unwrap(),
+                        r["name"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(names, [("Branch", "dns"), ("Branch", "web")]);
         }
 
         /// The same state listed in another order gives the same files.

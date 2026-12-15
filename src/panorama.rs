@@ -1897,8 +1897,10 @@ fn note_template_names(
     collection: &'static str,
     items: &[Value],
     defined: &BTreeMap<&'static str, BTreeSet<String>>,
+    below: (&str, &BTreeMap<&'static str, BTreeSet<String>>),
     report: &mut Report,
 ) {
+    let (folder, below) = below;
     for (c, kind, path) in TEMPLATE_REFS.iter().filter(|(c, _, _)| *c == collection) {
         for item in items {
             let mut at = item;
@@ -1914,6 +1916,16 @@ fn note_template_names(
             for name in names.into_iter().filter(|n| {
                 *n != "any" && !n.starts_with('$') && !known.is_some_and(|k| k.contains(*n))
             }) {
+                // A name that folders below define is no name the
+                // conversion lacks: it is only not listed here.
+                if below.get(kind).is_some_and(|b| b.contains(name)) {
+                    report
+                        .template_names_below
+                        .entry((c, kind, folder.to_string()))
+                        .or_default()
+                        .insert(name.to_string());
+                    continue;
+                }
                 report
                     .template_names
                     .entry((c, kind))
@@ -2193,6 +2205,11 @@ pub struct Report {
     /// conversion does not define in the rule's folder or above it, by
     /// collection and kind.
     pub template_names: BTreeMap<(&'static str, &'static str), BTreeSet<String>>,
+    /// The zones and interfaces that the rules of a folder name and that
+    /// the conversion defines only in folders below that folder (a zone
+    /// that followed its interface down, `place_dependents`), by rule
+    /// collection, kind, and the folder of the rules.
+    pub template_names_below: BTreeMap<(&'static str, &'static str, String), BTreeSet<String>>,
 }
 
 impl Report {
@@ -2242,6 +2259,19 @@ impl Report {
             out.push_str(&format!(
                 "needed: {collection} name the {kind} {}, which the conversion does not define \
                  in the folder of the rule or above it; the tenant must have them there\n",
+                names.join(", ")
+            ));
+        }
+        for ((collection, kind, folder), names) in &self.template_names_below {
+            let names: Vec<String> = names
+                .iter()
+                .map(|n| format!("`{}`", printable(n)))
+                .collect();
+            out.push_str(&format!(
+                "needed: {collection} of folder `{}` name the {kind} {}, which the conversion \
+                 defines only in folders below that folder, so the folder of the rule does not \
+                 list them; a lab tenant took rules that name a zone their folder does not list\n",
+                printable(folder),
                 names.join(", ")
             ));
         }
@@ -2388,6 +2418,20 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
             );
         }
     }
+    // The folders for a group's own firewalls are known only now.
+    if let Some(parent) = &opts.device_group_parent {
+        let defined = containers
+            .iter()
+            .skip(1)
+            .any(|c| c.folder.eq_ignore_ascii_case(parent));
+        if defined {
+            bail!(
+                "--device-group-parent `{}` is a folder this conversion defines below a device \
+                 group, so the folders would form a loop",
+                printable(parent)
+            );
+        }
+    }
     let dirs = folders::dir_names(containers.iter().map(|c| c.folder.as_str()))?;
     // Each folder's own items, by collection.
     let mut own: Vec<BTreeMap<&'static str, Vec<Value>>> = Vec::new();
@@ -2421,14 +2465,22 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
     substitute_predefined_profiles(&containers, &mut own, &mut report);
     drop_default_actions(&mut own);
     normalize_sinkholes(&mut own, &mut report);
+    let lines: Vec<Vec<usize>> = (0..containers.len())
+        .map(|i| lineage(&containers, i))
+        .collect();
     for (at, container) in containers.iter().enumerate() {
-        let defined = defined_names(&containers, &own, at);
+        let defined = names_in(&own, &lines[at]);
+        let lower: Vec<usize> = (0..containers.len())
+            .filter(|&d| d != at && lines[d].contains(&at))
+            .collect();
+        let below = names_in(&own, &lower);
         for c in &held {
             let found = own[at].get(c.name).map(Vec::as_slice).unwrap_or_default();
             report
                 .counts
                 .insert((container.folder.clone(), c.name), found.len());
-            note_template_names(c.name, found, &defined, &mut report);
+            let below = (container.folder.as_str(), &below);
+            note_template_names(c.name, found, &defined, below, &mut report);
         }
     }
     // As in a tenant's listing, a folder's file also holds the copies of
@@ -3480,6 +3532,22 @@ fn firewalls_folder(group: &str, taken: &BTreeSet<String>) -> String {
     unreachable!("some number gives a free name")
 }
 
+/// Folders a tenant has without anyone creating them (the lab tenant's
+/// listing, "SCM API facts"). A device group never becomes one of them by
+/// its own name.
+const WELL_KNOWN_FOLDERS: &[&str] = &[
+    "All",
+    "Shared",
+    "Prisma Access",
+    "Mobile Users Container",
+    "Mobile Users",
+    "Mobile Users Explicit Proxy",
+    "Remote Networks",
+    "Service Connections",
+    "Colo Connect",
+    "ngfw-shared",
+];
+
 /// The collections whose items are interfaces that an SCM folder names
 /// through a variable: the name is `$` and the PAN-OS name (`variable_name`),
 /// which the item keeps as its `default_value`. Seen on the lab tenant for
@@ -3626,16 +3694,33 @@ fn rename_interfaces(
             .flat_map(|i| defined[i].iter().cloned())
             .collect();
         let mut taken: HashSet<String> = seen.values().cloned().collect();
+        // An interface whose PAN-OS name already starts with `$` keeps it,
+        // so no other interface of the folder may get that name.
+        for collection in VARIABLE_INTERFACES.iter().chain(SUBINTERFACES) {
+            for item in own[at].get(collection).into_iter().flatten() {
+                if let Some(name) = item["name"].as_str().filter(|n| n.starts_with('$')) {
+                    taken.insert(name.to_string());
+                }
+            }
+        }
+        // The next number to try behind a wanted name that is taken, so
+        // many interfaces of one wanted name are numbered in one pass.
+        let mut next_number: HashMap<String, usize> = HashMap::new();
         let folder = containers[at].folder.clone();
         let mut assign = |old: &str, wanted: String, report: &mut Report| -> String {
             if let Some(known) = seen.get(old) {
                 return known.clone();
             }
             let mut name = wanted.clone();
-            let mut n = 2;
-            while taken.contains(&name) {
-                name = format!("{wanted}-{n}");
-                n += 1;
+            if taken.contains(&name) {
+                let n = next_number.entry(wanted.clone()).or_insert(2);
+                loop {
+                    name = format!("{wanted}-{n}");
+                    *n += 1;
+                    if !taken.contains(&name) {
+                        break;
+                    }
+                }
             }
             if name != wanted {
                 report.notes.push(format!(
@@ -3652,6 +3737,9 @@ fn rename_interfaces(
             name
         };
         let mut mine: Vec<(String, String)> = Vec::new();
+        // The interfaces of this folder by their PAN-OS name, so a
+        // subinterface finds its parent without a search.
+        let mut by_old: HashMap<String, String> = HashMap::new();
         for collection in VARIABLE_INTERFACES {
             for item in own[at].get_mut(collection).into_iter().flatten() {
                 let Value::Object(m) = item else { continue };
@@ -3665,6 +3753,7 @@ fn rename_interfaces(
                 m.entry("default_value".to_string())
                     .or_insert_with(|| old.as_str().into());
                 m.insert("name".into(), new.as_str().into());
+                by_old.insert(old.clone(), new.clone());
                 mine.push((old, new));
             }
         }
@@ -3679,12 +3768,30 @@ fn rename_interfaces(
                 }
                 // The parent still has its PAN-OS name here; the fields
                 // that name an interface are rewritten below.
+                // The API takes a subinterface only under the name
+                // `<variable name of the parent>.<tag>` (seen live for layer
+                // 3). PAN-OS lets the number behind the dot differ from the
+                // tag, so the name is built from the tag where there is
+                // one, which no tenant was shown; without a tag it is what
+                // follows the parent in the PAN-OS name.
                 let parent = m.get("parent_interface").and_then(Value::as_str);
+                let tag = ["tag", "vlan_tag"]
+                    .iter()
+                    .find_map(|key| match m.get(*key) {
+                        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                        Some(Value::Number(n)) => Some(n.to_string()),
+                        _ => None,
+                    });
                 let below = parent.and_then(|p| {
                     let rest = old.strip_prefix(p)?;
-                    let renamed = mine.iter().find(|(from, _)| from == p).map(|(_, to)| to);
+                    let renamed = by_old.get(p);
                     let renamed = renamed.or_else(|| seen_name(&defined, containers, at, p))?;
-                    Some(format!("{renamed}{}", &variable_name(rest)[1..]))
+                    Some(match &tag {
+                        Some(tag) => {
+                            format!("{renamed}{}", &variable_name(&format!(".{tag}"))[1..])
+                        }
+                        None => format!("{renamed}{}", &variable_name(rest)[1..]),
+                    })
                 });
                 let wanted = below.unwrap_or_else(|| variable_name(&old));
                 let new = assign(&old, wanted, report);
@@ -3804,6 +3911,32 @@ const REQUIREMENTS: &[Requirement] = &[
     },
 ];
 
+/// What every object but a rule and a variable needs: the variables its
+/// values name. A string value that starts with `$` and is the name of a
+/// variable of the conversion names that variable, wherever it sits in the
+/// object (the spec does not say which fields take one), and a write that
+/// names a variable its folder does not list is refused (seen live, item
+/// 20).
+static NAMED_VARIABLE: Requirement = Requirement {
+    collection: "",
+    field: "",
+    of: &[VARIABLES],
+    must: false,
+};
+
+/// The collection of the variables.
+const VARIABLES: &str = "variables";
+
+/// The strings below `v` that start with `$`.
+fn dollar_strings<'v>(v: &'v Value, found: &mut Vec<&'v str>) {
+    match v {
+        Value::String(s) if s.starts_with('$') => found.push(s),
+        Value::Array(list) => list.iter().for_each(|v| dollar_strings(v, found)),
+        Value::Object(m) => m.values().for_each(|v| dollar_strings(v, found)),
+        _ => {}
+    }
+}
+
 /// The requirements of `collection`: its rows of `REQUIREMENTS`, and one
 /// for each of its `INTERFACE_FIELDS`, which name an interface of any kind.
 fn requirements_of(collection: &str) -> Vec<&'static Requirement> {
@@ -3866,10 +3999,21 @@ fn place_dependents(
 ) {
     let n = own.len();
     let lines: Vec<Vec<usize>> = (0..n).map(|i| lineage(containers, i)).collect();
+    // The names of the variables of the conversion. Every object but a
+    // rule and a variable follows the ones it names.
+    let variables: HashSet<&str> = own
+        .iter()
+        .flat_map(|m| m.get(VARIABLES).into_iter().flatten())
+        .filter_map(|v| v["name"].as_str())
+        .collect();
+    let variables: HashSet<String> = variables.into_iter().map(str::to_string).collect();
+    let is_rulebase =
+        |c: &str| client::collection_named(c).is_some_and(|(_, c)| c.rulebase().is_some());
+    let names_variables = |c: &str| !variables.is_empty() && c != VARIABLES && !is_rulebase(c);
     let dependents: Vec<&'static str> = own
         .iter()
         .flat_map(|m| m.keys().copied())
-        .filter(|c| !requirements_of(c).is_empty())
+        .filter(|c| !requirements_of(c).is_empty() || names_variables(c))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -3881,6 +4025,7 @@ fn place_dependents(
         .iter()
         .flat_map(|c| requirements_of(c))
         .flat_map(|r| r.of.iter().copied())
+        .chain((!variables.is_empty()).then_some(VARIABLES))
         .collect();
     let mut defined: Vec<HashSet<(&'static str, String)>> = own
         .iter()
@@ -3911,7 +4056,7 @@ fn place_dependents(
                 let Some(list) = own[at].get(collection) else {
                     continue;
                 };
-                let rows = requirements_of(collection);
+                let rows: Vec<&'static Requirement> = requirements_of(collection);
                 let mut leaving: Vec<(usize, Vec<usize>, Option<String>)> = Vec::new();
                 for (index, item) in list.iter().enumerate() {
                     let key = item_key(item);
@@ -3920,11 +4065,23 @@ fn place_dependents(
                     }
                     // What the folder's line lacks: (collections, name).
                     let mut lacking: Vec<(&'static Requirement, &str)> = Vec::new();
+                    let mut named: Vec<(&'static Requirement, &str)> = Vec::new();
                     for row in &rows {
                         let parts: Vec<&str> = row.field.split('.').collect();
                         let mut names = Vec::new();
                         strings_below(item, &parts, &mut names);
-                        for name in names {
+                        named.extend(names.into_iter().map(|name| (*row, name)));
+                    }
+                    if names_variables(collection) {
+                        let mut names = Vec::new();
+                        dollar_strings(item, &mut names);
+                        names.retain(|name| variables.contains(*name));
+                        names.sort_unstable();
+                        names.dedup();
+                        named.extend(names.into_iter().map(|name| (&NAMED_VARIABLE, name)));
+                    }
+                    {
+                        for (row, name) in named {
                             if in_line(&defined, at, row.of, name) {
                                 continue;
                             }
@@ -4362,15 +4519,14 @@ fn substitute_predefined_profiles(
     }
 }
 
-/// The zones and the interfaces (names and `default_value`s) the folder at
-/// `at` and the folders above it define.
-fn defined_names(
-    containers: &[Container],
+/// The zones and the interfaces (names and `default_value`s) the folders
+/// at `indexes` define.
+fn names_in(
     own: &[BTreeMap<&'static str, Vec<Value>>],
-    at: usize,
+    indexes: &[usize],
 ) -> BTreeMap<&'static str, BTreeSet<String>> {
     let mut out: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
-    for i in lineage(containers, at) {
+    for &i in indexes {
         for (collection, items) in &own[i] {
             let kind = match *collection {
                 "zones" => "zones",
@@ -4605,6 +4761,37 @@ fn containers<'a>(
             below: Some(below),
             description,
         });
+    }
+    // A device group named like a folder every tenant has would be imported
+    // into that folder: its rules would land in `Mobile Users` or `All`.
+    // Only a name the user gave with --map-device-group may be one.
+    for (name, c) in out.iter().skip(1).filter_map(|c| {
+        let name = c.from.strip_prefix("device group ")?;
+        Some((name, c))
+    }) {
+        let Some(known) = WELL_KNOWN_FOLDERS
+            .iter()
+            .find(|k| k.eq_ignore_ascii_case(&c.folder))
+        else {
+            continue;
+        };
+        if opts.device_groups.iter().any(|(from, _)| from == name) {
+            report.warnings.push(format!(
+                "device group `{}` is mapped to `{}`, a folder every tenant has, so its objects \
+                 and rules go into that folder",
+                printable(name),
+                printable(&c.folder)
+            ));
+            continue;
+        }
+        bail!(
+            "device group `{}` would become the folder `{}`, and `{known}` is a folder a tenant \
+             already has, so an import would write the device group's config into it; give the \
+             device group another folder name with --map-device-group or --device-group-prefix \
+             (or map it to that folder on purpose with --map-device-group)",
+            printable(name),
+            printable(&c.folder)
+        );
     }
     let bad: Vec<String> = out
         .iter()
@@ -6761,6 +6948,102 @@ mod tests {
         assert!(sim.written().is_empty());
     }
 
+    /// Security review M3: the same holds when the conversion puts the
+    /// device group below a folder it does not define (`ngfw-shared` with
+    /// the default tree). A tenant folder of that name below another
+    /// parent is another folder, and the plan fails.
+    #[test]
+    fn a_device_group_on_a_tenant_folder_below_another_parent_fails_the_plan() {
+        let base = Scratch::new("convert-other-parent");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All"), ("Other", "All")]);
+        let opts = Options {
+            device_groups: vec![("DG-BRANCH".to_string(), "Other".to_string())],
+            ..defaults()
+        };
+        let dir = written(&base, &opts);
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+        };
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        let result = import::run_for(
+            "lab",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::Apply(Consent::Yes),
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let e = format!("{:#}", result.unwrap_err());
+        assert!(
+            e.contains("tenant setup/folders/Other: the tenant has this folder below `All`, and")
+                && e.contains(
+                    "puts it below `ngfw-shared`, so it is another folder that only has this \
+                     name; nothing is planned (give the device group another folder name with \
+                     --map-device-group, or move the folder in SCM)"
+                ),
+            "{e}"
+        );
+        assert!(sim.written().is_empty());
+    }
+
+    /// Security review M3: a device group never becomes a folder every
+    /// tenant has by its own name, in any letter case. A name the user
+    /// maps there on purpose is taken with a warning, and the two flags
+    /// that name existing folders keep working.
+    #[test]
+    fn a_device_group_named_like_a_well_known_folder_is_refused_unless_mapped() {
+        let root = |name: &str| {
+            xml::parse(&format!(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='{name}'/></device-group></entry></devices></config>"
+            ))
+            .unwrap()
+        };
+        for name in [
+            "Mobile Users",
+            "remote networks",
+            "ALL",
+            "Shared",
+            "Colo Connect",
+        ] {
+            let Err(e) = convert(&root(name), &defaults()) else {
+                panic!("{name} was converted");
+            };
+            let e = e.to_string();
+            assert!(
+                e.starts_with(&format!(
+                    "device group `{name}` would become the folder `{name}`, and `"
+                )) && e.contains("--map-device-group"),
+                "{name}: {e}"
+            );
+        }
+        // A prefix gives the folder another name.
+        let prefixed = Options {
+            prefix: "pan-".to_string(),
+            ..defaults()
+        };
+        convert(&root("Mobile Users"), &prefixed).unwrap();
+        // Mapped on purpose: taken, with a warning.
+        let mapped = Options {
+            device_groups: vec![("DG".to_string(), "Remote Networks".to_string())],
+            ..defaults()
+        };
+        let c = convert(&root("DG"), &mapped).unwrap();
+        assert_eq!(
+            c.report.warnings,
+            [
+                "device group `DG` is mapped to `Remote Networks`, a folder every tenant has, so \
+              its objects and rules go into that folder"
+            ]
+        );
+        // The shared folder and the device-group parent may be such folders.
+        let c = convert(&root("DG"), &defaults()).unwrap();
+        assert!(c.report.warnings.is_empty(), "{:?}", c.report.warnings);
+    }
+
     /// A security rule in `shared`, with `extra` inside its entry.
     fn one_rule(extra: &str) -> Element {
         xml::parse(&format!(
@@ -8317,8 +8600,10 @@ mod tests {
         pinned(&c, "converted-subinterfaces.txt");
         let text = c.report.render(true);
         for line in [
-            "needed: security-rules name the zones `users`, which the conversion does not \
-             define in the folder of the rule or above it; the tenant must have them there\n",
+            "needed: security-rules of folder `DG-EDGE` name the zones `users`, which the \
+             conversion defines only in folders below that folder, so the folder of the rule \
+             does not list them; a lab tenant took rules that name a zone their folder does \
+             not list\n",
             "placed: 4 object(s) of folder `DG-EDGE` name an interface or another object that \
              only folders below it define (layer3-subinterfaces `ethernet1/1.102`, \
              virtual-routers `VR-HUB`, virtual-routers `VR-USERS`, zones `users`); each goes \
@@ -10402,6 +10687,31 @@ mod dependents29 {
         }
     }
 
+    /// PAN-OS lets the number behind the dot of a subinterface differ from
+    /// its tag. The lab tenant took a layer 3 subinterface only under the
+    /// name `<variable name of the parent>.<tag>`, so the name is built
+    /// from the tag; this case itself was sent to no tenant.
+    #[test]
+    fn a_subinterface_is_named_by_its_tag_and_not_by_its_panos_suffix() {
+        let net = "<network><interface><ethernet><entry name='ethernet1/1'><layer3><units>\
+                   <entry name='ethernet1/1.5'><tag>102</tag></entry>\
+                   <entry name='ethernet1/1.7'/></units></layer3></entry></ethernet></interface>\
+                   </network><vsys><entry name='vsys1'><zone><entry name='z'><network><layer3>\
+                   <member>ethernet1/1.5</member></layer3></network></entry></zone></entry></vsys>";
+        let root = config(&group("DG", "T"), &tmpl("T", net), "<entry name='DG'/>");
+        let c = convert(&root, &opts()).unwrap();
+        assert_eq!(
+            own(&c, "DG", "layer3-subinterfaces"),
+            ["$ethernet1_1.102", "$ethernet1_1.7"]
+        );
+        let sub = &items(&c, "DG", "layer3-subinterfaces")[0];
+        assert_eq!(sub["tag"], json!(102));
+        assert_eq!(sub["parent_interface"], json!("$ethernet1_1"));
+        // What names the subinterface follows the new name.
+        let zone = &items(&c, "DG", "zones")[0];
+        assert_eq!(zone["network"]["layer3"], json!(["$ethernet1_1.102"]));
+    }
+
     /// Where every folder gets the same ethernet interface nothing moves.
     #[test]
     fn a_subinterface_whose_parent_is_in_its_folder_stays() {
@@ -10465,6 +10775,130 @@ mod dependents29 {
             ]
         );
     }
+
+    /// Review: a variable is what template stacks most often differ in.
+    /// The placement rule moves the parent group's value to its
+    /// `-firewalls` folder, while the interface that names the variable is
+    /// the same in every stack and stays in the parent group's folder,
+    /// where no folder in its line defines the variable (seen live: a
+    /// write that names a variable the folder does not list is refused).
+    #[test]
+    fn review_an_object_follows_the_variable_it_names() {
+        let t = "<entry name='T'><config><devices><entry name='localhost.localdomain'>\
+                 <network><interface><ethernet><entry name='ethernet1/1'><layer3><ip>\
+                 <entry name='$ip'/></ip></layer3></entry></ethernet></interface></network>\
+                 </entry></devices></config></entry>";
+        let stack = |name: &str, value: &str| {
+            format!(
+                "<entry name='{name}'><templates><member>T</member></templates><variable>\
+                 <entry name='$ip'><type><ip-netmask>{value}</ip-netmask></type></entry>\
+                 </variable></entry>"
+            )
+        };
+        let doc = format!(
+            "<config><shared/><devices><entry name='localhost.localdomain'>\
+             <device-group>{}{}</device-group><template>{t}</template>\
+             <template-stack>{}{}</template-stack></entry></devices><readonly><devices>\
+             <entry name='localhost.localdomain'><device-group><entry name='DG-P'/>\
+             <entry name='DG-A'><parent-dg>DG-P</parent-dg></entry></device-group></entry>\
+             </devices></readonly></config>",
+            group("DG-P", "S-P"),
+            group("DG-A", "S-A"),
+            stack("S-P", "10.0.0.1/24"),
+            stack("S-A", "10.0.1.1/24"),
+        );
+        let c = convert(&xml::parse(&doc).unwrap(), &opts()).unwrap();
+        // Every folder that defines the interface lists the variable its
+        // address names (a folder's file holds what the folders above
+        // define), or a line says that it does not.
+        let mut defining = 0;
+        for (dir, name, list) in &c.files {
+            if *name != "ethernet-interfaces" {
+                continue;
+            }
+            for interface in list.iter().filter(|v| v["folder"] == json!(dir.as_str())) {
+                defining += 1;
+                assert_eq!(interface["layer3"]["ip"][0]["name"], json!("$ip"));
+                let listed = items(&c, dir, "variables")
+                    .iter()
+                    .any(|v| v["name"] == json!("$ip"));
+                let said = c
+                    .report
+                    .not_converted
+                    .iter()
+                    .chain(&c.report.warnings)
+                    .chain(&c.report.notes)
+                    .any(|l| l.contains("$ip"));
+                assert!(
+                    listed || said,
+                    "folder `{dir}` defines an interface that names `$ip`, and neither it nor \
+                     a folder above it defines that variable; placed: {:?}",
+                    c.report.placed
+                );
+            }
+        }
+        assert!(defining > 0);
+    }
+
+    /// Review: a zone that follows its subinterface into the folders below
+    /// leaves the device group's own rules behind. The rules stay in the
+    /// group's folder and name a zone that only folders below it define.
+    /// The reviewer took that for a refused create; the lab tenant took
+    /// such rules (the AWS apply of 2026-12-15), so the rule stays and the
+    /// assertion was changed from "the zone is in the rule's line" to the
+    /// `needed:` line that says where the zone is.
+    #[test]
+    fn review_a_rule_keeps_the_zone_it_names_in_its_line() {
+        let templates: String = [("T-P", "parent"), ("T-A", "a"), ("T-B", "b")]
+            .iter()
+            .map(|(t, comment)| tmpl(t, &network("ethernet", "ethernet1/1", comment, "")))
+            .collect();
+        let rule = "<pre-rulebase><security><rules><entry name='R'><from><member>inside</member>\
+                    </from><to><member>any</member></to><source><member>any</member></source>\
+                    <destination><member>any</member></destination><application>\
+                    <member>any</member></application><service><member>any</member></service>\
+                    <action>allow</action></entry></rules></security></pre-rulebase>";
+        let parent = format!(
+            "<entry name='DG-P'><reference-templates><member>T-P</member>\
+             </reference-templates>{rule}</entry>"
+        );
+        let root = config(
+            &format!("{parent}{}{}", group("DG-A", "T-A"), group("DG-B", "T-B")),
+            &templates,
+            "<entry name='DG-P'/><entry name='DG-A'><parent-dg>DG-P</parent-dg></entry>\
+             <entry name='DG-B'><parent-dg>DG-P</parent-dg></entry>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        // The rule is not moved: the lab tenant took security and NAT
+        // rules in a folder whose line does not define the zones they name
+        // (seen live on 2026-12-15). The output says where the zone is.
+        let text = c.report.render(false);
+        assert!(
+            text.contains(
+                "needed: security-rules of folder `DG-P` name the zones `inside`, which the \
+                 conversion defines only in folders below that folder, so the folder of the \
+                 rule does not list them; a lab tenant took rules that name a zone their \
+                 folder does not list\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("which the conversion does not define"),
+            "{text}"
+        );
+        let mut rules = 0;
+        for (dir, name, list) in &c.files {
+            if *name != "security-rules" {
+                continue;
+            }
+            for rule in list.iter().filter(|v| v["folder"] == json!(dir.as_str())) {
+                rules += 1;
+                assert_eq!(dir, "DG-P");
+                assert_eq!(rule["from"], json!(["inside"]));
+            }
+        }
+        assert_eq!(rules, 1);
+    }
 }
 
 #[cfg(test)]
@@ -10527,5 +10961,777 @@ mod scale25 {
         );
         assert_eq!(c.report.counts[&("DG7".to_string(), "addresses")], 2_000);
         assert!(took.as_secs() < 20, "took {took:?}");
+    }
+}
+
+/// Tests of the security review of 2026-12-15 (area 4, the converter).
+/// Each fails as long as the finding it names stands.
+#[cfg(test)]
+mod sec_review_1215 {
+    use super::*;
+    use crate::import::{self, Limits, Mode};
+    use crate::json::json;
+    use crate::scratch::Scratch;
+    use crate::sim::{Home, Sim};
+
+    fn defaults() -> Options {
+        Options {
+            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            ..Options::default()
+        }
+    }
+
+    fn doc(groups: &str, templates: &str, parents: &str) -> Element {
+        xml::parse(&format!(
+            "<config><shared/><devices><entry name='localhost.localdomain'>\
+             <device-group>{groups}</device-group><template>{templates}</template>\
+             </entry></devices><readonly><devices><entry name='localhost.localdomain'>\
+             <device-group>{parents}</device-group></entry></devices></readonly></config>"
+        ))
+        .unwrap()
+    }
+
+    fn tmpl(name: &str, devices: &str) -> String {
+        format!(
+            "<entry name='{name}'><config><devices><entry name='localhost.localdomain'>\
+             {devices}</entry></devices></config></entry>"
+        )
+    }
+
+    fn dry_run(sim: &Sim, dir: &std::path::Path) -> std::result::Result<String, String> {
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+        };
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        let result = import::run_for(
+            "lab",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let out = String::from_utf8(out).unwrap();
+        match result {
+            Ok(()) => Ok(out),
+            Err(e) => Err(format!("{e:#}")),
+        }
+    }
+
+    /// With the default tree a top device group is defined below
+    /// `ngfw-shared`, which the conversion does not hold, so the planner's
+    /// check for a tenant folder below another parent does not apply. A
+    /// device group named like a folder the tenant has elsewhere (the model
+    /// tenant's `Mobile Users` below `All`) is
+    /// then imported into that folder, and its rule is created there.
+    #[test]
+    fn sec_review_a_device_group_named_like_a_tenant_folder_elsewhere_is_not_imported_into_it() {
+        let rule = "<pre-rulebase><security><rules><entry name='allow-all'>\
+            <from><member>any</member></from><to><member>any</member></to>\
+            <source><member>any</member></source><destination><member>any</member></destination>\
+            <source-user><member>any</member></source-user><category><member>any</member>\
+            </category><application><member>any</member></application>\
+            <service><member>any</member></service><action>allow</action></entry></rules>\
+            </security></pre-rulebase>";
+        let root = doc(
+            &format!("<entry name='Mobile Users'>{rule}</entry>"),
+            "",
+            "",
+        );
+        let converted = match convert(&root, &defaults()) {
+            // A refusal by `convert` is one way to close this.
+            Err(_) => return,
+            Ok(c) => c,
+        };
+        let base = Scratch::new("sec-review-dg-name");
+        let dir = base.join("converted");
+        crate::export::write_built(&dir, &converted.manifest, &converted.files).unwrap();
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All"), ("Mobile Users", "All")]);
+        sim.seed(
+            "security-rules",
+            Home::folder("Mobile Users"),
+            &json!({"name": "deny-all", "action": "deny", "from": ["any"], "to": ["any"],
+                "source": ["any"], "destination": ["any"], "application": ["any"],
+                "category": ["any"], "service": ["any"], "source_user": ["any"]}),
+        );
+        // A plan that fails is the other way to close it.
+        let Ok(plan) = dry_run(&sim, &dir) else {
+            return;
+        };
+        assert!(
+            !plan.contains("create Mobile Users/security-rules/allow-all"),
+            "the converted snapshot puts `Mobile Users` below ngfw-shared, the tenant has it \
+             below All, and the plan writes into it all the same:\n{plan}"
+        );
+    }
+
+    /// `containers` refuses a device group whose folder is the device-group
+    /// parent, but the folder that is added for a group's own firewalls is
+    /// not checked, so the definitions can form a loop.
+    #[test]
+    fn sec_review_a_firewalls_folder_never_is_the_device_group_parent() {
+        let net = |v: &str| {
+            format!(
+                "<network><interface><loopback><units><entry name='loopback.1'/></units>\
+                 </loopback></interface><virtual-router><entry name='{v}'><interface>\
+                 <member>ethernet1/1</member></interface></entry></virtual-router></network>"
+            )
+        };
+        let root = doc(
+            "<entry name='DG-A'><reference-templates><member>T-A</member>\
+             </reference-templates></entry><entry name='DG-B'><reference-templates>\
+             <member>T-B</member></reference-templates></entry>",
+            &format!("{}{}", tmpl("T-A", &net("vr-a")), tmpl("T-B", &net("vr-b"))),
+            "<entry name='DG-A'/><entry name='DG-B'><parent-dg>DG-A</parent-dg></entry>",
+        );
+        let opts = Options {
+            device_group_parent: Some("DG-A-firewalls".to_string()),
+            ..defaults()
+        };
+        let Ok(c) = convert(&root, &opts) else { return };
+        let defs = &c
+            .files
+            .iter()
+            .find(|(d, n, _)| d == "tenant/setup" && *n == "folders")
+            .unwrap()
+            .2;
+        let parent_of = |name: &str| {
+            defs.iter()
+                .find(|d| d["name"].as_str() == Some(name))
+                .and_then(|d| d["parent"].as_str())
+        };
+        assert!(
+            !(parent_of("DG-A") == Some("DG-A-firewalls")
+                && parent_of("DG-A-firewalls") == Some("DG-A")),
+            "the folder definitions form a loop: {defs:?}"
+        );
+    }
+
+    /// An interface whose PAN-OS name starts with `$` keeps its name
+    /// unchecked and is not counted among the names that are taken, so
+    /// another interface gets the same `$` name.
+    #[test]
+    fn sec_review_an_interface_named_with_a_dollar_does_not_share_its_name() {
+        let ethernet = "<network><interface><ethernet>\
+            <entry name='$ethernet1_1'><comment>a</comment></entry>\
+            <entry name='ethernet1/1'><comment>b</comment></entry>\
+            </ethernet></interface></network>";
+        let root = doc(
+            "<entry name='DG'><reference-templates><member>T</member></reference-templates>\
+             </entry>",
+            &tmpl("T", ethernet),
+            "",
+        );
+        let c = convert(&root, &defaults()).unwrap();
+        let names: Vec<&str> = c
+            .files
+            .iter()
+            .filter(|(d, n, _)| d == "DG" && *n == "ethernet-interfaces")
+            .flat_map(|(_, _, items)| items.iter())
+            .filter_map(|i| i["name"].as_str())
+            .collect();
+        let distinct: BTreeSet<&str> = names.iter().copied().collect();
+        assert_eq!(names.len(), distinct.len(), "{names:?}");
+    }
+
+    /// Interfaces whose PAN-OS names give one `$` name are numbered by
+    /// counting up from 2 for each of them, which is quadratic.
+    #[test]
+    fn sec_review_many_interfaces_of_one_variable_name_convert_in_seconds() {
+        let n = 20_000;
+        let marks = ['/', ':', '!', '+', '=', ',', ';', '@'];
+        // `a<mark><digits>` with the mark at another place gives the same
+        // `$` name for many different PAN-OS names.
+        let mut entries = String::new();
+        for i in 0..n {
+            let mut name: Vec<char> = "x".repeat(16).chars().collect();
+            let mut bits = i;
+            for slot in name.iter_mut() {
+                *slot = marks[bits % marks.len()];
+                bits /= marks.len();
+            }
+            let name: String = name.into_iter().collect();
+            entries.push_str(&format!("<entry name='{name}'/>"));
+        }
+        let root = doc(
+            "<entry name='DG'><reference-templates><member>T</member></reference-templates>\
+             </entry>",
+            &tmpl(
+                "T",
+                &format!(
+                    "<network><interface><ethernet>{entries}</ethernet></interface></network>"
+                ),
+            ),
+            "",
+        );
+        // The same number of interfaces with names that give different
+        // `$` names, for comparison.
+        let plain: String = (0..n).map(|i| format!("<entry name='e{i}'/>")).collect();
+        let control = doc(
+            "<entry name='DG'><reference-templates><member>T</member></reference-templates>\
+             </entry>",
+            &tmpl(
+                "T",
+                &format!("<network><interface><ethernet>{plain}</ethernet></interface></network>"),
+            ),
+            "",
+        );
+        let started = std::time::Instant::now();
+        convert(&control, &defaults()).unwrap();
+        let control_took = started.elapsed();
+        let started = std::time::Instant::now();
+        let c = convert(&root, &defaults()).unwrap();
+        let took = started.elapsed();
+        assert_eq!(
+            c.report.counts[&("DG".to_string(), "ethernet-interfaces")],
+            n
+        );
+        assert!(
+            took.as_secs() < 20,
+            "{n} interfaces of one `$` name took {took:?}; {n} of different names took \
+             {control_took:?}"
+        );
+    }
+
+    /// Every name of the two fixtures with a bidi override behind it: the
+    /// whole report, with `--verbose`, must come out escaped.
+    #[test]
+    fn sec_review_no_name_of_a_hostile_config_reaches_the_report_unescaped() {
+        for file in ["panorama.xml", "subinterfaces.xml"] {
+            let path = format!(
+                "{}/tests/fixtures/panorama/{file}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let text = std::fs::read_to_string(path).unwrap();
+            let root = xml::parse(&text).unwrap();
+            let mut keep: BTreeSet<String> =
+                ["localhost.localdomain".to_string()].into_iter().collect();
+            for area in ["device-group", "template", "template-stack"] {
+                for from in [
+                    vec!["devices", "entry", area],
+                    vec!["readonly", "devices", "entry", area],
+                ] {
+                    if let Some(e) = root.at(&from) {
+                        for entry in e.entries(&[]) {
+                            keep.extend(entry.attr("name").map(str::to_string));
+                        }
+                    }
+                }
+            }
+            let mut hostile = String::new();
+            let mut rest = text.as_str();
+            let mut changed = 0;
+            loop {
+                let next = ["entry name=\"", "<member>"]
+                    .iter()
+                    .filter_map(|m| rest.find(m).map(|at| (at, m.len())))
+                    .min();
+                let Some((at, len)) = next else { break };
+                let (head, tail) = rest.split_at(at + len);
+                hostile.push_str(head);
+                let end = tail.find(['"', '<']).unwrap();
+                let name = &tail[..end];
+                hostile.push_str(name);
+                if !keep.contains(name) && !name.starts_with("vsys") && !name.is_empty() {
+                    hostile.push_str("&#x202E;");
+                    changed += 1;
+                }
+                rest = &tail[end..];
+            }
+            hostile.push_str(rest);
+            assert!(changed > 20, "{file}: {changed}");
+            let root = xml::parse(&hostile).unwrap();
+            let c = match convert(&root, &defaults()) {
+                Ok(c) => c,
+                Err(e) => panic!("{file}: {}", printable(&format!("{e:#}"))),
+            };
+            let report = c.report.render(true);
+            assert!(
+                report.contains("\\u{202e}"),
+                "{file}: no escaped name in the report"
+            );
+            let lines: Vec<&str> = report.lines().filter(|l| l.contains('\u{202e}')).collect();
+            assert!(
+                lines.is_empty(),
+                "{file}: {} raw lines, first: {:?}",
+                lines.len(),
+                lines.first()
+            );
+            for folder in &c.manifest.folders {
+                assert!(!folder.name.contains('\u{202e}') && !folder.dir.contains('\u{202e}'));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+/// Tests of the test review of 2026-12-15 (mutation testing of the
+/// interface names, the placement of dependents, the sinkholes, and the
+/// predefined profiles). The steps are called with hand-made folders where
+/// a Panorama config cannot give the case.
+mod mutation_review29 {
+    use super::*;
+    use crate::json::json;
+
+    type Own = Vec<BTreeMap<&'static str, Vec<Value>>>;
+
+    /// Folders by name and converted parent, parents first.
+    fn folders(pairs: &[(&str, Option<&str>)]) -> Vec<Container<'static>> {
+        pairs
+            .iter()
+            .map(|(folder, parent)| Container {
+                element: None,
+                description: None,
+                from: format!("device group {folder}"),
+                folder: folder.to_string(),
+                below: None,
+                parent: parent.map(str::to_string),
+            })
+            .collect()
+    }
+
+    fn own_of(files: &[&[(&'static str, Vec<Value>)]]) -> Own {
+        files
+            .iter()
+            .map(|folder| folder.iter().cloned().collect())
+            .collect()
+    }
+
+    fn names(own: &Own, at: usize, collection: &str) -> Vec<String> {
+        own[at]
+            .get(collection)
+            .into_iter()
+            .flatten()
+            .map(|v| v["name"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn ethernet(name: &str, folder: &str, comment: &str) -> Value {
+        json!({"name": name, "folder": folder, "comment": comment, "layer3": {}})
+    }
+
+    /// A subinterface whose tag is the number behind the dot of its name.
+    /// (The reviewer's helper gave every unit the tag 7; since the review
+    /// the name is built from the tag, so a unit `.8` with tag 7 would be
+    /// named `.7`.)
+    fn sub(name: &str, folder: &str, parent: &str) -> Value {
+        let tag: u32 = name
+            .rsplit('.')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap();
+        json!({"name": name, "folder": folder, "parent_interface": parent, "tag": tag})
+    }
+
+    fn zone(name: &str, folder: &str, members: &[&str]) -> Value {
+        let members: Vec<Value> = members.iter().map(|m| Value::from(*m)).collect();
+        json!({"name": name, "folder": folder, "network": {"layer3": members}})
+    }
+
+    /// An interface that a folder above also defines gets the variable
+    /// name it has there, without a line: the two are one name in the
+    /// tenant, and a number behind it would make them two ports of one
+    /// PAN-OS name.
+    #[test]
+    fn an_interface_a_folder_above_defines_keeps_the_name_it_has_there() {
+        let containers = folders(&[("Top", None), ("Low", Some("Top"))]);
+        let mut own = own_of(&[
+            &[(
+                "ethernet-interfaces",
+                vec![ethernet("ethernet1/1", "Top", "top")],
+            )],
+            &[
+                (
+                    "ethernet-interfaces",
+                    vec![ethernet("ethernet1/1", "Low", "low")],
+                ),
+                ("zones", vec![zone("z", "Low", &["ethernet1/1"])]),
+            ],
+        ]);
+        let mut report = Report::default();
+        rename_interfaces(&containers, &mut own, &mut report);
+        assert_eq!(names(&own, 0, "ethernet-interfaces"), ["$ethernet1_1"]);
+        assert_eq!(names(&own, 1, "ethernet-interfaces"), ["$ethernet1_1"]);
+        assert_eq!(
+            own[1]["zones"][0]["network"]["layer3"],
+            json!(["$ethernet1_1"])
+        );
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+    }
+
+    /// A `default_value` an item already has is kept, and an interface
+    /// that already has a variable name is left as it is: no second `$`,
+    /// no `default_value` made of the variable name.
+    #[test]
+    fn a_default_value_and_a_variable_name_that_are_there_are_kept() {
+        let containers = folders(&[("F", None)]);
+        let mut held = ethernet("ethernet1/3", "F", "c");
+        if let Value::Object(m) = &mut held {
+            m.insert("default_value".into(), "ethernet1/13".into());
+        }
+        let mut own = own_of(&[&[
+            (
+                "ethernet-interfaces",
+                vec![held, ethernet("$uplink", "F", "named")],
+            ),
+            (
+                "layer3-subinterfaces",
+                vec![sub("$uplink.7", "F", "$uplink")],
+            ),
+        ]]);
+        let mut report = Report::default();
+        rename_interfaces(&containers, &mut own, &mut report);
+        let interfaces = &own[0]["ethernet-interfaces"];
+        assert_eq!(interfaces[0]["name"], json!("$ethernet1_3"));
+        assert_eq!(interfaces[0]["default_value"], json!("ethernet1/13"));
+        assert_eq!(interfaces[1]["name"], json!("$uplink"));
+        assert!(interfaces[1].get("default_value").is_none());
+        let unit = &own[0]["layer3-subinterfaces"][0];
+        assert_eq!(unit["name"], json!("$uplink.7"));
+        assert_eq!(unit["parent_interface"], json!("$uplink"));
+    }
+
+    /// Seen live: a subinterface must be named `<variable name of the
+    /// parent>.<tag>`. When the parent got a number behind its name,
+    /// because another interface has the plain one, the subinterface is
+    /// named after the name the parent really has; and below a parent that
+    /// a folder above defines, after the name it has there.
+    #[test]
+    fn a_subinterface_is_named_after_the_name_its_parent_really_got() {
+        let containers = folders(&[("Top", None), ("Low", Some("Top"))]);
+        let mut own = own_of(&[
+            &[
+                (
+                    "ethernet-interfaces",
+                    vec![
+                        ethernet("ethernet1/1", "Top", "slash"),
+                        ethernet("ethernet1_1", "Top", "underscore"),
+                    ],
+                ),
+                (
+                    "layer3-subinterfaces",
+                    vec![sub("ethernet1_1.7", "Top", "ethernet1_1")],
+                ),
+            ],
+            &[(
+                "layer3-subinterfaces",
+                vec![sub("ethernet1_1.8", "Low", "ethernet1_1")],
+            )],
+        ]);
+        let mut report = Report::default();
+        rename_interfaces(&containers, &mut own, &mut report);
+        assert_eq!(
+            names(&own, 0, "ethernet-interfaces"),
+            ["$ethernet1_1", "$ethernet1_1-2"]
+        );
+        let unit = &own[0]["layer3-subinterfaces"][0];
+        assert_eq!(unit["name"], json!("$ethernet1_1-2.7"));
+        assert_eq!(unit["parent_interface"], json!("$ethernet1_1-2"));
+        let below = &own[1]["layer3-subinterfaces"][0];
+        assert_eq!(below["name"], json!("$ethernet1_1-2.8"));
+        assert_eq!(below["parent_interface"], json!("$ethernet1_1-2"));
+        assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+    }
+
+    /// An object goes to the topmost folders below that define what it
+    /// lacks, and to no folder below one of those: a folder further down
+    /// lists the copy of the folder above it.
+    #[test]
+    fn a_dependent_goes_to_the_topmost_folders_that_define_what_it_names_only() {
+        let containers = folders(&[
+            ("P", None),
+            ("A", Some("P")),
+            ("A1", Some("A")),
+            ("B", Some("P")),
+        ]);
+        let mut own = own_of(&[
+            &[(
+                "layer3-subinterfaces",
+                vec![sub("ethernet1/1.7", "P", "ethernet1/1")],
+            )],
+            &[(
+                "ethernet-interfaces",
+                vec![ethernet("ethernet1/1", "A", "a")],
+            )],
+            &[("addresses", vec![json!({"name": "x", "folder": "A1"})])],
+            &[(
+                "ethernet-interfaces",
+                vec![ethernet("ethernet1/1", "B", "b")],
+            )],
+        ]);
+        let mut report = Report::default();
+        place_dependents(&containers, &mut own, &mut report);
+        assert!(names(&own, 0, "layer3-subinterfaces").is_empty());
+        assert_eq!(names(&own, 1, "layer3-subinterfaces"), ["ethernet1/1.7"]);
+        assert!(names(&own, 2, "layer3-subinterfaces").is_empty());
+        assert_eq!(names(&own, 3, "layer3-subinterfaces"), ["ethernet1/1.7"]);
+        assert_eq!(own[1]["layer3-subinterfaces"][0]["folder"], json!("A"));
+        assert_eq!(own[3]["layer3-subinterfaces"][0]["folder"], json!("B"));
+        assert_eq!(report.placed.len(), 1, "{:?}", report.placed);
+        assert!(
+            report.placed[0].ends_with("(`A`, `B`)"),
+            "{:?}",
+            report.placed
+        );
+        assert!(report.not_converted.is_empty());
+    }
+
+    /// What names a moved object follows it, round after round: an IKE
+    /// gateway goes where its interface is, and the IPsec tunnel that names
+    /// the gateway goes after it; a logical router goes where the
+    /// interface of its `vrf` is, and the router whose static route names
+    /// it goes after it.
+    #[test]
+    fn a_tunnel_follows_its_gateway_and_a_logical_router_the_router_it_names() {
+        let containers = folders(&[("P", None), ("A", Some("P")), ("B", Some("P"))]);
+        let gateway = json!({"name": "gw", "folder": "P",
+            "local_address": {"interface": "ethernet1/1"}});
+        let tunnel = json!({"name": "vpn", "folder": "P",
+            "auto_key": {"ike_gateway": [{"name": "gw"}]}});
+        let edge = json!({"name": "edge", "folder": "P",
+            "vrf": [{"name": "default", "interface": ["ethernet1/1"]}]});
+        let hub = json!({"name": "hub", "folder": "P", "vrf": [{"name": "default",
+            "routing_table": {"ip": {"static_route": [
+                {"name": "r", "destination": "10.0.0.0/8", "nexthop": {"next_lr": "edge"}}]}}}]});
+        let mut own = own_of(&[
+            &[
+                ("ike-gateways", vec![gateway]),
+                ("ipsec-tunnels", vec![tunnel]),
+                ("logical-routers", vec![edge, hub]),
+            ],
+            &[(
+                "ethernet-interfaces",
+                vec![ethernet("ethernet1/1", "A", "a")],
+            )],
+            &[(
+                "ethernet-interfaces",
+                vec![ethernet("ethernet1/1", "B", "b")],
+            )],
+        ]);
+        let mut report = Report::default();
+        place_dependents(&containers, &mut own, &mut report);
+        for collection in ["ike-gateways", "ipsec-tunnels", "logical-routers"] {
+            assert!(names(&own, 0, collection).is_empty(), "{collection}");
+        }
+        for at in [1, 2] {
+            assert_eq!(names(&own, at, "ike-gateways"), ["gw"]);
+            assert_eq!(names(&own, at, "ipsec-tunnels"), ["vpn"]);
+            assert_eq!(names(&own, at, "logical-routers"), ["edge", "hub"]);
+        }
+        assert!(
+            report.not_converted.is_empty(),
+            "{:?}",
+            report.not_converted
+        );
+        assert_eq!(report.placed.len(), 1, "{:?}", report.placed);
+        assert!(report.placed[0].starts_with("4 object(s) of folder `P`"));
+    }
+
+    /// A layer 2 subinterface cannot exist without its parent either
+    /// (spec only): with no folder that defines the parent it is not
+    /// converted, and a line says so.
+    #[test]
+    fn a_layer_2_subinterface_without_a_parent_is_not_converted() {
+        let containers = folders(&[("P", None)]);
+        let mut own = own_of(&[&[(
+            "layer2-subinterfaces",
+            vec![json!({"name": "ethernet1/9.5", "folder": "P",
+                "parent_interface": "ethernet1/9", "vlan_tag": "5"})],
+        )]]);
+        let mut report = Report::default();
+        place_dependents(&containers, &mut own, &mut report);
+        assert!(names(&own, 0, "layer2-subinterfaces").is_empty());
+        assert_eq!(report.not_converted.len(), 1);
+        assert!(
+            report.not_converted[0]
+                .starts_with("layer2-subinterfaces `ethernet1/9.5` of folder `P`: its"),
+            "{:?}",
+            report.not_converted
+        );
+    }
+
+    /// The object a folder below defines under the same name is that
+    /// folder's own and wins over the copy that comes down.
+    #[test]
+    fn a_folders_own_object_wins_over_a_dependent_that_comes_down() {
+        let containers = folders(&[("P", None), ("A", Some("P"))]);
+        let mut own = own_of(&[
+            &[("zones", vec![zone("inside", "P", &["ethernet1/1"])])],
+            &[
+                (
+                    "ethernet-interfaces",
+                    vec![ethernet("ethernet1/1", "A", "a")],
+                ),
+                (
+                    "zones",
+                    vec![zone("inside", "A", &["ethernet1/1", "ethernet1/2"])],
+                ),
+            ],
+        ]);
+        let mut report = Report::default();
+        place_dependents(&containers, &mut own, &mut report);
+        assert!(names(&own, 0, "zones").is_empty());
+        assert_eq!(
+            own[1]["zones"],
+            [zone("inside", "A", &["ethernet1/1", "ethernet1/2"])]
+        );
+    }
+
+    /// An object that names two interfaces which no single folder below
+    /// defines together stays where it is, with a line: a copy in a folder
+    /// that defines only one of them would be refused there as well.
+    #[test]
+    fn a_dependent_whose_names_no_single_folder_defines_stays_with_a_line() {
+        let containers = folders(&[("P", None), ("A", Some("P")), ("B", Some("P"))]);
+        let mut own = own_of(&[
+            &[(
+                "zones",
+                vec![zone("both", "P", &["ethernet1/1", "ethernet1/2"])],
+            )],
+            &[(
+                "ethernet-interfaces",
+                vec![ethernet("ethernet1/1", "A", "a")],
+            )],
+            &[(
+                "ethernet-interfaces",
+                vec![ethernet("ethernet1/2", "B", "b")],
+            )],
+        ]);
+        let mut report = Report::default();
+        place_dependents(&containers, &mut own, &mut report);
+        assert_eq!(names(&own, 0, "zones"), ["both"]);
+        assert!(names(&own, 1, "zones").is_empty());
+        assert!(names(&own, 2, "zones").is_empty());
+        assert!(report.placed.is_empty(), "{:?}", report.placed);
+        assert_eq!(
+            report.not_converted,
+            [
+                "zones `both` of folder `P` names `ethernet1/1`, `ethernet1/2`, which only \
+              folders below it define, and no single folder below defines all of them; it stays \
+              in `P`, where the tenant will refuse it"
+            ]
+        );
+    }
+
+    fn dns_profile(domains: Value) -> Own {
+        own_of(&[&[(
+            "dns-security-profiles",
+            vec![json!({"name": "AS", "folder": "F", "botnet_domains": domains})],
+        )]])
+    }
+
+    /// Seen live: a profile whose list or category action is `sinkhole`
+    /// is refused without both addresses. A profile that sinkholes only
+    /// through a category gets them, and one that sinkholes nothing gets
+    /// no sinkhole at all.
+    #[test]
+    fn a_category_that_sinkholes_gets_the_sinkhole_and_a_profile_without_one_gets_none() {
+        let wanted = json!({"ipv4_address": "pan-sinkhole-default-ip", "ipv6_address": "::1"});
+        let mut by_category = dns_profile(json!({"dns_security_categories": [
+            {"name": "pan-dns-sec-malware", "action": "sinkhole"},
+            {"name": "pan-dns-sec-grayware", "action": "block"}]}));
+        let mut report = Report::default();
+        normalize_sinkholes(&mut by_category, &mut report);
+        let profile = &by_category[0]["dns-security-profiles"][0];
+        assert_eq!(profile["botnet_domains"]["sinkhole"], wanted);
+
+        let quiet = json!({"dns_security_categories": [
+            {"name": "pan-dns-sec-malware", "action": "block"}],
+            "lists": [{"name": "default-paloalto-dns", "action": {"alert": {}}}]});
+        let mut none = dns_profile(quiet.clone());
+        normalize_sinkholes(&mut none, &mut report);
+        assert_eq!(none[0]["dns-security-profiles"][0]["botnet_domains"], quiet);
+        assert!(
+            report.not_converted.is_empty(),
+            "{:?}",
+            report.not_converted
+        );
+
+        // An address Panorama gave is taken to mean that the profile
+        // sinkholes, and a custom one has no SCM value: a line says so.
+        let mut custom = dns_profile(json!({"sinkhole": {"ipv4_address": "192.0.2.9"}}));
+        normalize_sinkholes(&mut custom, &mut report);
+        assert_eq!(
+            custom[0]["dns-security-profiles"][0]["botnet_domains"]["sinkhole"],
+            wanted
+        );
+        assert_eq!(
+            report.not_converted,
+            [
+                "dns-security-profiles `AS`: the sinkhole address `192.0.2.9`, because SCM takes \
+              only 127.0.0.1 or the Palo Alto Networks sinkhole; the profile uses the Palo Alto \
+              Networks sinkhole"
+            ]
+        );
+    }
+
+    /// The PAN-OS antivirus and WildFire analysis profiles `default` are
+    /// predefined too: a group's antivirus member takes the place of a
+    /// missing WildFire member first, and then names `best-practice`, as
+    /// `strict file blocking` does. A name PAN-OS does not ship is kept.
+    #[test]
+    fn a_predefined_antivirus_or_wildfire_member_names_best_practice() {
+        let group = |members: &str| {
+            let root = xml::parse(&format!(
+                "<config><shared><profile-group><entry name='G'>{members}</entry>\
+                 </profile-group></shared></config>"
+            ))
+            .unwrap();
+            let opts = Options {
+                shared_folder: "ngfw-shared".to_string(),
+                ..Options::default()
+            };
+            let c = convert(&root, &opts).unwrap();
+            let groups = &c
+                .files
+                .iter()
+                .find(|(dir, name, _)| dir == "ngfw-shared" && *name == "profile-groups")
+                .expect("the profile groups")
+                .2;
+            groups[0].clone()
+        };
+        let av = group(
+            "<virus><member>default</member></virus>\
+             <file-blocking><member>strict file blocking</member></file-blocking>",
+        );
+        assert_eq!(av["virus_and_wildfire_analysis"], json!(["best-practice"]));
+        assert_eq!(av["file_blocking"], json!(["best-practice"]));
+        assert!(av.get("virus").is_none(), "{av:?}");
+        // Without a replaced anti-spyware member the group gets no DNS
+        // security profile.
+        assert!(av.get("dns_security").is_none(), "{av:?}");
+        let wildfire = group("<wildfire-analysis><member>default</member></wildfire-analysis>");
+        assert_eq!(
+            wildfire["virus_and_wildfire_analysis"],
+            json!(["best-practice"])
+        );
+        let own = group(
+            "<virus><member>strict</member></virus>\
+             <url-filtering><member>strict</member></url-filtering>",
+        );
+        assert_eq!(own["virus_and_wildfire_analysis"], json!(["strict"]));
+        assert_eq!(own["url_filtering"], json!(["strict"]));
+    }
+
+    /// A group that names its own DNS security profile keeps it when its
+    /// anti-spyware member is replaced by `best-practice`.
+    #[test]
+    fn a_group_keeps_the_dns_security_profile_it_names_when_its_spyware_is_replaced() {
+        let containers = folders(&[("F", None)]);
+        let mut own = own_of(&[&[(
+            "profile-groups",
+            vec![json!({"name": "G", "folder": "F", "spyware": ["strict"],
+                        "dns_security": ["Mine"], "url_filtering": ["Kept"]})],
+        )]]);
+        let mut report = Report::default();
+        substitute_predefined_profiles(&containers, &mut own, &mut report);
+        let group = &own[0]["profile-groups"][0];
+        assert_eq!(group["spyware"], json!(["best-practice"]));
+        assert_eq!(group["dns_security"], json!(["Mine"]));
+        assert_eq!(group["url_filtering"], json!(["Kept"]));
+        assert_eq!(report.not_converted.len(), 1, "{:?}", report.not_converted);
     }
 }

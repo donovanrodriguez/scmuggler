@@ -500,7 +500,17 @@ An interface with a variable name stands for a port or unit in its
 When the tenant's listing of the target folder already holds an interface
 with that value under another name, the create is not planned, and a `?`
 line names the tenant's interface, its folder, and the value. Whatever names
-the new interface is refused by the API until the names are reconciled.
+the new interface is refused by the API until the names are reconciled. For
+a folder the plan creates, the listing of the folder above it is checked.
+When the same plan deletes the interface that holds the value, that delete
+is sent right before the create, and a `?` line says that the tenant is
+without either if the create fails.
+
+A `note:` line below the `?` lines says what a request holds besides the
+body the plan prints: a create in Prisma SD-WAN also carries the family's
+other attributes as `null`, and an update of an agentless application sends
+one key under the name the request has for it. Such a line leaves nothing
+out of the plan.
 
 `--collection NAME` (repeatable) plans operations only for the named
 collections. The tenant is still read for every collection the snapshot
@@ -599,7 +609,15 @@ down to the fourth level below `ngfw-shared` and refused a fifth, so
 `convert` prints a warning when a folder would sit deeper.
 A folder name must match `^[a-zA-Z\d\-_\. ]+$` and have at most 64
 characters, the limits of the SCM API; a device group whose name does not
-fit needs `--map-device-group`. A non-empty `--out` is replaced only when its
+fit needs `--map-device-group`. A device group whose folder would have the
+name of a folder every tenant has (`All`, `Shared`, `Prisma Access`,
+`Mobile Users Container`, `Mobile Users`, `Mobile Users Explicit Proxy`,
+`Remote Networks`, `Service Connections`, `Colo Connect`, `ngfw-shared`, in
+any letter case) is refused, because an import would write its rules into
+that folder; map it to another name, or to that name on purpose with
+`--map-device-group`, which prints a warning. An import fails its plan when
+the tenant has a folder of a converted name below another parent than the
+conversion gives it. A non-empty `--out` is replaced only when its
 manifest says it is a converted snapshot (`converted_from` and the marker
 described below), so an export is never overwritten.
 
@@ -661,8 +679,15 @@ conversion moves the subinterface to the folders that define the ethernet
 interface, and with it the zones, routers, and other template objects that
 name it. A second `placed:` line names those objects and the folders they
 went to. A subinterface whose parent interface is nowhere in the config is
-not converted. A rule that names a zone which moved down stays where it is
-and its zone is listed under `needed:`.
+not converted. An object also follows the variables it names: when a
+variable sits only in folders below, the interface or router that names it
+goes there too. A subinterface is named by its tag, also when the number
+behind the dot of its PAN-OS name is another one.
+
+A rule is never moved. A rule that names a zone which moved down stays where
+it is, and a `needed:` line names the rule's folder and says that the
+conversion defines the zone only in folders below it. A lab tenant created
+such rules without a refusal.
 
 An ethernet, aggregate, loopback, tunnel, or VLAN interface gets the name
 `$` and its PAN-OS name (`$tunnel.1`), which it keeps as `default_value`,

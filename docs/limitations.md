@@ -73,8 +73,14 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   to an interface with another name is not created. The plan prints a `?`
   line, and zones and routers that name the new interface are refused by
   the API until the names match. Only the tenant's listing of the target
-  folder is checked, and the rule was seen on a tenant for ethernet
-  interfaces only.
+  folder is checked (for a new folder, the listing of the folder above it),
+  and the rule was seen on a tenant for ethernet interfaces only. When the
+  plan itself deletes the interface that holds the port, the delete is sent
+  right before the create; if that delete has to wait for other deletes,
+  neither is planned.
+- A member of an aggregate interface is created before the aggregate
+  interface it names, because of the order of the collections, and whether
+  the API takes that was never seen.
 - The order of agent profiles, tunnel profiles, mobile authentication
   settings, and traffic steering rules is kept and compared, and `import`
   never changes it. That the listing order is the order they are matched in

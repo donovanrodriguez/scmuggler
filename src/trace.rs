@@ -11,13 +11,21 @@
 //! request repeats the one before it. Level 2 (`-vv`) adds the names of the
 //! request headers, three response headers, and the shape of each body (key
 //! names, JSON types, array lengths). Level 3 (`-vvv`) writes the bodies
-//! whole, except the values under keys that look like secrets.
+//! whole, except what the registries and the key names call a secret.
 //!
 //! At every level a trace never holds a token or the value of an
 //! `Authorization` header, and of the token exchange it holds only the
 //! method, the host and path, and the status. The text of an error answer
 //! is kept at every level, cut and with long digit runs, UUIDs, and email
-//! addresses replaced.
+//! addresses replaced; an answer that is JSON first loses what level 3
+//! hides.
+//!
+//! What level 3 hides in a body (`Rules`): every value at a secret path of
+//! the registries (the paths of the collection the request URL names, or of
+//! every collection for a URL this version does not know), every value
+//! under a key that looks like a secret, every URL with user info, and the
+//! `name` of a device entry of the folders listing, which is a serial
+//! number. Strings and keys are escaped for a terminal.
 
 use crate::error::{Context, Result};
 use crate::http::{HttpError, Method, Request, Response, Transport};
@@ -59,6 +67,48 @@ const SECRET_WORDS: [&str; 11] = [
     "pin",
     "authorization",
 ];
+
+/// `O_NOFOLLOW` of `open(2)`: fail when the last part of the path is a
+/// symbolic link. The crate has no `libc` dependency, so the number is
+/// written out for the targets whose value was read in the `libc` crate
+/// (0.2.191): Linux on x86 and x86-64 (`0x20000`, also in glibc's
+/// `bits/fcntl-linux.h`), Linux on ARM and AArch64 (`0x8000`), and macOS
+/// and the BSDs (`0x100`). On any other target the open has no such flag
+/// and the check before it is the only one.
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+const O_NOFOLLOW: Option<i32> = Some(0x20000);
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW: Option<i32> = Some(0x8000);
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x100);
+#[cfg(all(
+    unix,
+    not(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64"
+        )
+    )),
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW: Option<i32> = None;
 
 struct State {
     out: Option<Box<dyn Write + Send>>,
@@ -116,10 +166,27 @@ impl Sink {
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
+            // The check above and the open are two steps, and a link put
+            // there in between would be followed. With `O_NOFOLLOW` the
+            // open itself fails on a link (`ELOOP`).
+            if let Some(flag) = O_NOFOLLOW {
+                options.custom_flags(flag);
+            }
         }
-        let file = options
-            .open(path)
-            .with_context(|| format!("--trace-file {shown}: cannot create the trace file"))?;
+        let file = options.open(path).with_context(|| {
+            format!(
+                "--trace-file {shown}: cannot create the trace file (a symbolic link at the \
+                 path is never followed)"
+            )
+        })?;
+        // What was opened must be a regular file, whatever the path was
+        // when it was checked.
+        let opened = file
+            .metadata()
+            .with_context(|| format!("--trace-file {shown}: cannot check the opened file"))?;
+        if !opened.is_file() {
+            crate::error::bail!("--trace-file {shown}: the path is no regular file");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -214,6 +281,7 @@ impl Sink {
         if token {
             return self.write(fields);
         }
+        let rules = Rules::of(&req.url);
         if self.level >= 2 {
             let names = req
                 .headers
@@ -230,7 +298,7 @@ impl Sink {
                 fields.push(("request_header_values", Value::Object(shown)));
             }
             if !req.body.is_empty() {
-                fields.push(self.body("request_shape", "request_body", &req.body));
+                fields.push(self.body("request_shape", "request_body", &req.body, &rules));
             }
             if let Ok(resp) = result {
                 let mut headers = json::Map::new();
@@ -241,12 +309,12 @@ impl Sink {
                 }
                 fields.push(("response_headers", Value::Object(headers)));
                 fields.push(("etag", Value::Bool(resp.header("etag").is_some())));
-                fields.push(self.body("response_shape", "response_body", &resp.body));
+                fields.push(self.body("response_shape", "response_body", &resp.body, &rules));
             }
         }
         if let Ok(resp) = result {
             if resp.status >= 400 {
-                fields.push(("error_text", Value::from(error_text(&resp.body))));
+                fields.push(("error_text", Value::from(error_text(&resp.body, &rules))));
             }
         }
         self.write(fields);
@@ -260,9 +328,10 @@ impl Sink {
         shape_key: &'static str,
         value_key: &'static str,
         body: &[u8],
+        rules: &Rules,
     ) -> (&'static str, Value) {
         match json::parse_bytes(body) {
-            Ok(parsed) if self.level >= VALUES_LEVEL => (value_key, hidden(&parsed)),
+            Ok(parsed) if self.level >= VALUES_LEVEL => (value_key, escaped(rules.hide(&parsed))),
             Ok(parsed) => (shape_key, Value::from(crate::probe::shape(&parsed))),
             Err(_) => (
                 shape_key,
@@ -304,32 +373,161 @@ fn shows_value(name: &str) -> bool {
     region || name.eq_ignore_ascii_case("content-type")
 }
 
-/// `v` with `<hidden>` in place of every value under a key that looks like
-/// a secret, at any depth.
-fn hidden(v: &Value) -> Value {
-    match v {
-        Value::Array(members) => Value::Array(members.iter().map(hidden).collect()),
-        Value::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(key, value)| {
+/// What a body of one request is hidden by, besides the key names of
+/// `SECRET_WORDS`: the secret paths of the registries, and whether the body
+/// is the folders listing, whose device entries are named by their serial
+/// number.
+struct Rules {
+    secrets: &'static [&'static str],
+    devices: bool,
+}
+
+/// The secret paths of a tenant-level collection: its `secrets`, and the
+/// paths its secret flags stand for.
+fn tenant_paths(c: &crate::scope::TenantCollection) -> impl Iterator<Item = &'static str> {
+    let flagged = c.secret_flags.iter().map(|(_, path)| *path);
+    let objects = c.secret_flag_objects.iter().map(|(_, path)| *path);
+    c.secrets.iter().copied().chain(flagged).chain(objects)
+}
+
+/// Every secret path of every registry, for a body whose request names no
+/// collection this version knows.
+fn every_secret_path() -> &'static [&'static str] {
+    static ALL: OnceLock<Vec<&'static str>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let folders = crate::client::all_collections().flat_map(|c| c.secrets.iter().copied());
+        let tenant = crate::scope::TENANT_APIS
+            .iter()
+            .flat_map(|api| api.collections.iter())
+            .flat_map(tenant_paths);
+        let all: std::collections::BTreeSet<&'static str> = folders.chain(tenant).collect();
+        all.into_iter().collect()
+    })
+}
+
+/// The path of the folders listing, whose entries of devices are named by
+/// their serial number.
+const FOLDERS_PATH: &str = "/config/setup/v1/folders";
+
+impl Rules {
+    /// The rules for the bodies of a request to `url`: the secret paths of
+    /// the folder collection whose path the URL has on the config API's
+    /// host, or of every collection of the tenant-level API whose host and
+    /// prefix it has, or, for any other URL, of every collection there is.
+    fn of(url: &str) -> Rules {
+        static KNOWN: OnceLock<Vec<(String, Vec<&'static str>)>> = OnceLock::new();
+        let known = KNOWN.get_or_init(|| {
+            let mut known: Vec<(String, Vec<&'static str>)> = Vec::new();
+            for c in crate::client::all_collections() {
+                let start = format!("{}{}", crate::client::BASE_URL, c.path);
+                match known.iter_mut().find(|(s, _)| *s == start) {
+                    Some((_, paths)) => paths.extend(c.secrets),
+                    None => known.push((start, c.secrets.to_vec())),
+                }
+            }
+            for api in crate::scope::TENANT_APIS {
+                let start = format!("{}{}", api.base_url, api.prefix);
+                let paths = api.collections.iter().flat_map(tenant_paths).collect();
+                known.push((start, paths));
+            }
+            // The longest start first, so `/x/rules` wins over `/x`.
+            known.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
+            known
+        });
+        let address = url.split(['?', '#']).next().unwrap_or_default();
+        let path = address
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
+            .unwrap_or_default();
+        let found = known.iter().find(|(start, _)| {
+            address
+                .strip_prefix(start.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', ':']))
+        });
+        Rules {
+            secrets: match found {
+                Some((_, paths)) => paths.as_slice(),
+                None => every_secret_path(),
+            },
+            devices: path == FOLDERS_PATH || path.starts_with(&format!("{FOLDERS_PATH}/")),
+        }
+    }
+
+    /// `v` as a trace of level 3 holds it. Hidden are: every value at one
+    /// of the secret paths, counted from any object of the body, because a
+    /// listing, a single object, and an error answer that echoes an object
+    /// hold it at different depths; every value under a key that looks like
+    /// a secret; every URL with user info; and the `name` of a device entry
+    /// of the folders listing.
+    fn hide(&self, v: &Value) -> Value {
+        match v {
+            Value::Array(members) => Value::Array(members.iter().map(|m| self.hide(m)).collect()),
+            Value::Object(_) => {
+                let mut at_paths = v.clone();
+                crate::snapshot::hide_secret_values(&mut at_paths, self.secrets);
+                let device = self.devices && crate::folders::is_device(v);
+                let Value::Object(fields) = at_paths else {
+                    return Value::from(HIDDEN);
+                };
+                let fields = fields.into_iter().map(|(key, value)| {
                     let lower = key.to_lowercase();
-                    match SECRET_WORDS.iter().any(|word| lower.contains(word)) {
-                        true => (key.clone(), Value::from(HIDDEN)),
-                        false => (key.clone(), hidden(value)),
+                    let by_name = SECRET_WORDS.iter().any(|word| lower.contains(word));
+                    let hidden = by_name
+                        || (device && key == "name")
+                        || value.as_str() == Some(crate::snapshot::SECRET_PLACEHOLDER);
+                    match hidden {
+                        true => (key, Value::from(HIDDEN)),
+                        false => (key, self.hide(&value)),
                     }
-                })
-                .collect(),
-        ),
-        other => other.clone(),
+                });
+                Value::Object(fields.collect())
+            }
+            Value::String(s) if is_url_with_user_info(s) => Value::from(HIDDEN),
+            other => other.clone(),
+        }
     }
 }
 
-/// The text of an error answer as a trace holds it: without email
-/// addresses, UUIDs, and runs of eight or more digits (a server's error
-/// text names tenants and objects by id), cut, and escaped.
-fn error_text(body: &[u8]) -> String {
-    let text = redact(&String::from_utf8_lossy(body));
+/// `v` with every string and every key escaped for a terminal: JSON
+/// escapes the C0 controls and leaves DEL, the C1 controls, and the bidi
+/// format characters as they are.
+fn escaped(v: Value) -> Value {
+    match v {
+        Value::String(s) => Value::from(printable(&s)),
+        Value::Array(members) => Value::Array(members.into_iter().map(escaped).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (printable(&key), escaped(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// True for a string that is a URL with user info (`scheme://user@host`),
+/// which can hold a password or a token.
+fn is_url_with_user_info(s: &str) -> bool {
+    s.contains("://") && !s.contains(char::is_whitespace) && crate::scope::has_user_info(s)
+}
+
+/// `v` hidden as the body of a request this version knows no collection
+/// for.
+#[cfg(test)]
+fn hidden(v: &Value) -> Value {
+    Rules::of("").hide(v)
+}
+
+/// The text of an error answer as a trace holds it. An answer that is JSON
+/// goes through the hiding of level 3 first, at every level, because a
+/// server can echo the object it refused. Then email addresses, UUIDs, and
+/// runs of eight or more digits go (a server's error text names tenants and
+/// objects by id), and the text is cut and escaped.
+fn error_text(body: &[u8], rules: &Rules) -> String {
+    let text = match json::parse_bytes(body) {
+        Ok(parsed) => redact(&rules.hide(&parsed).to_string()),
+        Err(_) => redact(&String::from_utf8_lossy(body)),
+    };
     match text.char_indices().nth(ERROR_TEXT_CHARS) {
         Some((cut, _)) => format!("{}...", printable(&text[..cut])),
         None => printable(&text),
@@ -1098,7 +1296,7 @@ mod tests {
         );
         assert_eq!(
             records[1]["error_text"],
-            r#"{"message": "tsg <digits>", "token": "abc"}"#
+            r#"{"message":"tsg <digits>","token":"<hidden>"}"#
         );
         // A body that is no JSON is never written out.
         assert_eq!(records[2]["response_shape"], "(no JSON, 31 bytes)");
@@ -1261,5 +1459,408 @@ mod tests {
         );
         let err = Sink::create(&dir.join("."), 1).err().unwrap();
         assert!(format!("{err:#}").contains("no regular file"), "{err:#}");
+    }
+
+    // Tests of the test review of 2026-12-15.
+
+    /// The token URL alone marks the token exchange, whatever the request
+    /// carries: a request to it without Basic credentials and without a
+    /// form body is recorded like the real one, at every level.
+    #[test]
+    fn mutation_review_a_request_to_the_token_url_is_a_token_exchange_whatever_it_carries() {
+        for level in 1..=3 {
+            let answer_body = r#"{"access_token": "tok-from-json"}"#;
+            let (t, out) = traced(level, vec![Ok(answer(400, &[], answer_body))]);
+            let req = Request::post(format!("{}?client=abc", crate::auth::TOKEN_URL))
+                .header("Authorization", "Bearer tok-abc")
+                .json(&json!({"client_secret": SECRET}));
+            t.send(&req).unwrap();
+            let text = out.text();
+            let record = &out.records()[0];
+            assert_eq!(record["token_exchange"], json!(true), "{text}");
+            assert_eq!(
+                keys(record),
+                [
+                    "method",
+                    "ms",
+                    "retry",
+                    "seq",
+                    "status",
+                    "token_exchange",
+                    "took_ms",
+                    "url"
+                ],
+                "{level}"
+            );
+            for gone in [SECRET, "tok-", "client=abc", "Bearer", "body", "shape"] {
+                assert!(!text.contains(gone), "{level}: {gone} in {text}");
+            }
+        }
+    }
+
+    /// A request body that is no JSON is described by its length at level
+    /// 2 and at level 3, and its text is in neither.
+    #[test]
+    fn mutation_review_a_request_body_that_is_no_json_is_never_written_out() {
+        for level in [2, 3] {
+            let (t, out) = traced(level, vec![Ok(answer(200, &[], "{}"))]);
+            let mut req = Request::post("https://api.example.test/upload");
+            req.body = format!("password={SECRET}\n").into_bytes();
+            t.send(&req).unwrap();
+            let text = out.text();
+            assert!(
+                !text.contains(SECRET) && !text.contains("password"),
+                "{text}"
+            );
+            let record = &out.records()[0];
+            assert_eq!(record["request_shape"], "(no JSON, 30 bytes)", "{level}");
+            assert!(record.get("request_body").is_none());
+        }
+    }
+
+    /// The retry mark needs the same method and the same URL with its
+    /// query: another page of the same path after a failure is a new
+    /// request, and so is another method on the same URL.
+    #[test]
+    fn mutation_review_a_retry_is_the_same_method_and_the_same_url_with_its_query() {
+        let (t, out) = traced(
+            1,
+            vec![
+                Ok(answer(503, &[], "")),
+                Ok(answer(200, &[], "[]")),
+                Ok(answer(429, &[], "")),
+                Ok(answer(200, &[], "{}")),
+                Ok(answer(429, &[], "")),
+                Ok(answer(200, &[], "[]")),
+                Ok(answer(404, &[], "")),
+                Ok(answer(200, &[], "[]")),
+            ],
+        );
+        let page = |offset: u32| format!("https://api.example.test/x?offset={offset}");
+        t.send(&Request::get(page(0))).unwrap();
+        t.send(&Request::get(page(200))).unwrap();
+        t.send(&Request::get(page(0))).unwrap();
+        t.send(&Request::delete(page(0))).unwrap();
+        t.send(&Request::get(page(0))).unwrap();
+        t.send(&Request::get(page(0))).unwrap();
+        // A 404 is no failure the retry layer repeats.
+        t.send(&Request::get(page(0))).unwrap();
+        t.send(&Request::get(page(0))).unwrap();
+        let retries: Vec<bool> = out
+            .records()
+            .iter()
+            .map(|r| r["retry"] == json!(true))
+            .collect();
+        assert_eq!(
+            retries,
+            [false, false, false, false, false, true, false, false]
+        );
+    }
+
+    /// Nothing a server or a caller controls reaches the output raw: a
+    /// bidi control in a URL, in a transport error, and in an error text
+    /// that is long enough to be cut is written as an escape. (The JSON
+    /// string escapes C0 controls itself, so only the characters
+    /// `printable` knows beyond those show that it was called.)
+    #[test]
+    fn mutation_review_bidi_controls_in_a_url_an_error_and_a_cut_text_are_escaped() {
+        let long = format!("bad \u{202e}reversed {}", "x".repeat(ERROR_TEXT_CHARS + 50));
+        let (t, out) = traced(
+            1,
+            vec![
+                Ok(answer(500, &[], &long)),
+                Err(HttpError::Network("reset by \u{202e}peer\u{2066}".into())),
+            ],
+        );
+        t.send(&Request::get("https://api.example.test/x?name=a\u{202e}b"))
+            .unwrap();
+        t.send(&Request::get("https://api.example.test/y"))
+            .unwrap_err();
+        let text = out.text();
+        for raw in ['\u{202e}', '\u{2066}'] {
+            assert!(!text.contains(raw), "{raw:?} is raw in {text}");
+        }
+        let records = out.records();
+        assert_eq!(
+            records[0]["url"],
+            "https://api.example.test/x?name=a\\u{202e}b"
+        );
+        let cut = records[0]["error_text"].as_str().unwrap();
+        assert!(cut.starts_with("bad \\u{202e}reversed xxx"), "{cut}");
+        assert!(cut.ends_with("..."));
+        assert_eq!(
+            records[1]["error"],
+            "network error: reset by \\u{202e}peer\\u{2066}"
+        );
+    }
+
+    /// A key of a body is written into a shape, and a server chooses it:
+    /// a bidi control in a key is escaped like one in a value. A URL is
+    /// cut at its fragment as at its query.
+    #[test]
+    fn mutation_review_a_key_in_a_shape_is_escaped_and_a_fragment_is_cut() {
+        let body = "{\"a\u{202e}b\": [{\"c\u{2066}d\": 1}]}";
+        let (t, out) = traced(2, vec![Ok(answer(200, &[], body))]);
+        t.send(&Request::get("https://api.example.test/x")).unwrap();
+        let text = out.text();
+        assert!(
+            !text.contains('\u{202e}') && !text.contains('\u{2066}'),
+            "{text}"
+        );
+        assert_eq!(
+            out.records()[0]["response_shape"],
+            "{a\\u{202e}b: [1: {c\\u{2066}d: number}]}"
+        );
+        assert_eq!(
+            without_query("https://h.example.test/p#frag"),
+            "https://h.example.test/p"
+        );
+        assert_eq!(
+            without_query("https://h.example.test/p?q=1#frag"),
+            "https://h.example.test/p"
+        );
+    }
+
+    /// Review finding (2026-12-15), fixed since: `error_text` was the body
+    /// of an error answer with only email addresses, UUIDs, and digit runs
+    /// replaced, so an error answer that echoed a value under a key that
+    /// looks like a secret put that value into the trace at every level.
+    /// An answer that is JSON now goes through the hiding of level 3 first
+    /// (`error_text`), and `level_three_writes_bodies_and_hides_secret_like_keys`
+    /// pins `"token":"<hidden>"` where it pinned the leak.
+    #[test]
+    fn mutation_review_an_error_answer_that_echoes_a_secret_does_not_put_it_into_the_trace() {
+        for level in 1..=3 {
+            let echoed = json!({"_errors": [{"code": "E003", "message": "invalid object",
+                "details": {"bind_password": SECRET}}]});
+            let (t, out) = traced(level, vec![Ok(answer(400, &[], &echoed.to_string()))]);
+            t.send(&Request::get("https://api.example.test/x")).unwrap();
+            let text = out.text();
+            assert!(!text.contains(SECRET), "level {level}: {text}");
+        }
+    }
+}
+
+/// Tests of the security review of 2026-12-15. Each fails as long as the
+/// finding it names stands.
+#[cfg(test)]
+mod sec_review {
+    use super::*;
+    use crate::json::json;
+    use std::collections::VecDeque;
+    use std::sync::Mutex as M;
+
+    const SECRET: &str = "example-secret-value";
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<M<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Shared {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    struct Canned(M<VecDeque<Response>>);
+    impl Transport for Canned {
+        fn send(&self, _: &Request) -> std::result::Result<Response, HttpError> {
+            Ok(self.0.lock().unwrap().pop_front().expect("an answer"))
+        }
+    }
+
+    fn traced(level: u8, answers: Vec<(u16, String)>) -> (Traced<Canned>, Shared) {
+        let out = Shared::default();
+        let sink = Sink::to(Box::new(out.clone()), level, "");
+        let answers = answers
+            .into_iter()
+            .map(|(status, body)| Response {
+                status,
+                headers: Vec::new(),
+                body: body.into_bytes(),
+            })
+            .collect();
+        (Traced::new(Canned(M::new(answers)), Some(sink)), out)
+    }
+
+    /// `error_text` is written at every level from the raw body, so a value
+    /// under a key that level 3 hides is written out at `-v`.
+    #[test]
+    fn sec_review_error_text_writes_a_value_under_a_secret_like_key_at_every_level() {
+        let body = json!({"_errors": [{"code": "E003", "message": "invalid object",
+            "details": {"object": {"name": "gw", "pre_shared_key": {"key": SECRET},
+            "bind_password": SECRET}}}]})
+        .to_string();
+        for level in [1, 2, 3] {
+            let (t, out) = traced(level, vec![(400, body.clone())]);
+            t.send(&Request::post("https://api.example.test/x"))
+                .unwrap();
+            assert!(
+                !out.text().contains(SECRET),
+                "level {level} writes a secret of an error answer: {}",
+                out.text()
+            );
+        }
+    }
+
+    /// A body of level 3 is JSON-escaped only, which leaves DEL, the C1
+    /// controls, and the bidi format characters as they are.
+    #[test]
+    fn sec_review_level_three_bodies_reach_the_terminal_without_printable() {
+        let body = json!({"data": [{"name": "a\u{202e}b", "description": "x\u{9b}31my\u{7f}",
+            "k\u{2066}ey": 1}]})
+        .to_string();
+        let (t, out) = traced(3, vec![(200, body)]);
+        t.send(&Request::get("https://api.example.test/x")).unwrap();
+        let text = out.text();
+        let raw: Vec<char> = text
+            .chars()
+            .filter(|c| crate::text::is_unsafe_for_terminal(*c) && *c != '\n')
+            .collect();
+        assert!(raw.is_empty(), "unescaped in the trace: {raw:?}");
+    }
+
+    /// An object with `value` at `path` (a registry secret path).
+    fn at(path: &str, value: &str) -> Value {
+        let path = path.split("@!").next().unwrap();
+        let mut v = Value::from(value);
+        for part in path.rsplit('.') {
+            let key = if part == "*" { "anything" } else { part };
+            let mut fields = json::Map::new();
+            fields.insert(key.to_string(), v);
+            v = Value::Object(fields);
+        }
+        v
+    }
+
+    /// Every path the registries call a secret must be hidden at level 3.
+    #[test]
+    fn sec_review_level_three_hides_every_secret_path_of_the_registries() {
+        let mut escaped = Vec::new();
+        for c in crate::client::all_collections() {
+            for path in c.secrets {
+                if hidden(&at(path, SECRET)).to_string().contains(SECRET) {
+                    escaped.push(format!("{}: {path}", c.name));
+                }
+            }
+        }
+        for api in crate::scope::TENANT_APIS {
+            for c in api.collections {
+                let flagged = c.secret_flags.iter().map(|(_, path)| path);
+                let objects = c.secret_flag_objects.iter().map(|(_, path)| path);
+                for path in c.secrets.iter().chain(flagged).chain(objects) {
+                    if hidden(&at(path, SECRET)).to_string().contains(SECRET) {
+                        escaped.push(format!("{}/{}: {path}", api.name, c.name));
+                    }
+                }
+            }
+        }
+        escaped.sort();
+        escaped.dedup();
+        assert!(
+            escaped.is_empty(),
+            "{} secret paths are written at -vvv:\n{}",
+            escaped.len(),
+            escaped.join("\n")
+        );
+    }
+
+    /// The request URL picks the secret paths: the collection of a folder
+    /// listing, every collection of a tenant-level API, and every path of
+    /// every registry for a URL this version does not know. A path of
+    /// another collection is not applied to a known one.
+    #[test]
+    fn the_request_url_picks_the_secret_paths_of_its_collection() {
+        let strata = "https://api.strata.paloaltonetworks.com";
+        // No word of `SECRET_WORDS` is in these keys, so only the paths
+        // of the registry hide the value.
+        let profile = json!({"data": [{"name": "h", "format": {"traffic": {
+            "url_format": SECRET}}}]});
+        let known = Rules::of(&format!(
+            "{strata}/config/objects/v1/http-server-profiles?folder=All&limit=200"
+        ));
+        assert!(!known.hide(&profile).to_string().contains(SECRET));
+        let by_id = Rules::of(&format!(
+            "{strata}/config/objects/v1/http-server-profiles/00000000-0000-4000-8000-000000000001"
+        ));
+        assert!(!by_id.hide(&profile).to_string().contains(SECRET));
+        let other = Rules::of(&format!("{strata}/config/objects/v1/addresses?folder=All"));
+        assert!(other.hide(&profile).to_string().contains(SECRET));
+        let unknown = Rules::of("https://api.example.test/somewhere");
+        assert!(!unknown.hide(&profile).to_string().contains(SECRET));
+        // A rulebase path has a move request behind a colon.
+        let moved = Rules::of(&format!(
+            "{strata}/config/security/v1/security-rules/00000000-0000-4000-8000-000000000001:move"
+        ));
+        assert!(moved.secrets.len() < every_secret_path().len());
+        // A tenant-level API is known by its host and prefix.
+        let edl = json!({"data": [{"name": "e", "url": "https://h.example/l",
+            "auth": {"basic": {"user": "u", "word": SECRET}}}]});
+        for api in crate::scope::TENANT_APIS {
+            let url = format!("{}{}/x", api.base_url, api.prefix);
+            let rules = Rules::of(&url);
+            let own: Vec<&str> = api.collections.iter().flat_map(tenant_paths).collect();
+            assert_eq!(rules.secrets, own.as_slice(), "{}", api.name);
+            assert_eq!(rules.hide(&edl), edl, "{}", api.name);
+        }
+        // Only the folders listing hides the name of a device entry.
+        let device = json!({"name": "n", "type": "on-prem"});
+        assert_eq!(other.hide(&device), device);
+        let folders = Rules::of(&format!("{strata}/config/setup/v1/folders?limit=200"));
+        assert_eq!(
+            folders.hide(&device),
+            json!({"name": HIDDEN, "type": "on-prem"})
+        );
+    }
+
+    /// The folders listing names a firewall by its serial number, which
+    /// level 3 writes although it hides `serial_number`.
+    #[test]
+    fn sec_review_level_three_writes_the_serial_number_that_names_a_device() {
+        let body = json!({"data": [{"id": "i", "name": "007951000123456", "parent": "All",
+            "type": "on-prem", "serial_number": "007951000123456", "model": "PA-440",
+            "device_only": true}], "limit": 200, "offset": 0, "total": 1})
+        .to_string();
+        let (t, out) = traced(3, vec![(200, body)]);
+        t.send(&Request::get(
+            "https://api.example.test/config/setup/v1/folders?limit=200",
+        ))
+        .unwrap();
+        assert!(!out.text().contains("007951000123456"), "{}", out.text());
+    }
+
+    /// A URL with user info is a secret in the registries (`secret_urls`,
+    /// `url_format`); level 3 writes it.
+    #[test]
+    fn sec_review_level_three_writes_a_url_with_user_info() {
+        let body = json!({"data": [{"name": "edl", "url": "https://user:hunter2@host.example/l"}]})
+            .to_string();
+        let (t, out) = traced(3, vec![(200, body)]);
+        t.send(&Request::get("https://api.example.test/x")).unwrap();
+        assert!(!out.text().contains("hunter2"), "{}", out.text());
+    }
+
+    /// The check for a symbolic link and the open are two steps, and the
+    /// open follows a link that is put there in between. This scans the
+    /// source, because a race cannot be run in a test.
+    #[test]
+    fn sec_review_the_trace_file_is_opened_without_following_a_link() {
+        let source = include_str!("trace.rs");
+        let create = source
+            .split("pub fn create(")
+            .nth(1)
+            .and_then(|rest| rest.split("pub fn to(").next())
+            .unwrap();
+        assert!(
+            create.contains("custom_flags") || create.contains("create_new(true)"),
+            "Sink::create opens the path with neither O_NOFOLLOW nor create_new"
+        );
     }
 }
