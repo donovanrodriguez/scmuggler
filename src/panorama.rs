@@ -2417,6 +2417,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
     }
     rename_interfaces(&containers, &mut own, &mut report);
     link_profiles(&containers, &mut own, &mut report);
+    substitute_predefined_profiles(&containers, &mut own, &mut report);
     drop_default_actions(&mut own);
     normalize_sinkholes(&mut own, &mut report);
     for (at, container) in containers.iter().enumerate() {
@@ -3872,6 +3873,11 @@ fn link_profiles(
             .flat_map(|&i| own[i].get("dns-security-profiles").into_iter().flatten())
             .map(item_key)
             .collect();
+        let spy: BTreeSet<String> = line
+            .iter()
+            .flat_map(|&i| own[i].get("anti-spyware-profiles").into_iter().flatten())
+            .map(item_key)
+            .collect();
         for group in own[at].get_mut("profile-groups").into_iter().flatten() {
             let Value::Object(m) = group else { continue };
             if let Some(virus) = m.remove("virus") {
@@ -3892,6 +3898,11 @@ fn link_profiles(
                 .and_then(|s| s[0].as_str())
                 .map(str::to_string);
             let Some(name) = spyware else { continue };
+            // `substitute_predefined_profiles` gives such a group the
+            // predefined DNS security profile of SCM.
+            if is_panos_predefined("spyware", &name) && !spy.contains(&name) {
+                continue;
+            }
             if dns.contains(&name) {
                 m.insert(
                     "dns_security".into(),
@@ -3908,6 +3919,110 @@ fn link_profiles(
                 printable(&name)
             ));
         }
+    }
+}
+
+/// The security profiles PAN-OS ships with, by the member of a profile
+/// group that names them and the collection a converted profile of that
+/// kind is in. SCM has none of them; its predefined profile of every kind
+/// is `best-practice` (seen in the lab tenant's listings).
+const PANOS_PREDEFINED: &[(&str, &str, &[&str])] = &[
+    ("spyware", "anti-spyware-profiles", &["default", "strict"]),
+    (
+        "vulnerability",
+        "vulnerability-protection-profiles",
+        &["default", "strict"],
+    ),
+    (
+        "virus_and_wildfire_analysis",
+        "wildfire-anti-virus-profiles",
+        &["default"],
+    ),
+    ("url_filtering", "url-access-profiles", &["default"]),
+    (
+        "file_blocking",
+        "file-blocking-profiles",
+        &["basic file blocking", "strict file blocking"],
+    ),
+];
+
+/// The predefined profile of SCM that stands in for a PAN-OS one.
+const SCM_PREDEFINED: &str = "best-practice";
+
+fn is_panos_predefined(member: &str, name: &str) -> bool {
+    PANOS_PREDEFINED
+        .iter()
+        .any(|(m, _, names)| *m == member && names.contains(&name))
+}
+
+/// Replaces a profile group member that names a profile PAN-OS ships with
+/// (`default`, `strict`, the two file blocking profiles) by `best-practice`,
+/// the predefined profile of SCM, unless the folder or one above it
+/// converted a profile of that name. Seen live on 2026-12-15: the create of
+/// a group that names the URL filtering profile `default` is refused,
+/// `'default' is not a valid reference`. A group whose anti-spyware profile
+/// is replaced and that names no DNS security profile gets `best-practice`
+/// there too. Each replacement is a line, and the default output counts
+/// them, because `best-practice` can block what the PAN-OS profile allowed.
+fn substitute_predefined_profiles(
+    containers: &[Container],
+    own: &mut [BTreeMap<&'static str, Vec<Value>>],
+    report: &mut Report,
+) {
+    let mut replaced = 0usize;
+    for at in 0..containers.len() {
+        let line = lineage(containers, at);
+        let converted: Vec<BTreeSet<String>> = PANOS_PREDEFINED
+            .iter()
+            .map(|(_, collection, _)| {
+                line.iter()
+                    .flat_map(|&i| own[i].get(collection).into_iter().flatten())
+                    .map(item_key)
+                    .collect()
+            })
+            .collect();
+        for group in own[at].get_mut("profile-groups").into_iter().flatten() {
+            let Value::Object(m) = group else { continue };
+            let group_name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut spyware_replaced = false;
+            for ((member, _, _), have) in PANOS_PREDEFINED.iter().zip(&converted) {
+                let Some(Value::Array(names)) = m.get_mut(*member) else {
+                    continue;
+                };
+                for value in names.iter_mut() {
+                    let Some(name) = value.as_str().map(str::to_string) else {
+                        continue;
+                    };
+                    if !is_panos_predefined(member, &name) || have.contains(&name) {
+                        continue;
+                    }
+                    *value = Value::from(SCM_PREDEFINED);
+                    replaced += 1;
+                    spyware_replaced |= *member == "spyware";
+                    report.not_converted.push(format!(
+                        "profile-groups `{}` of folder `{}`: `{member}` named the PAN-OS                          predefined profile `{}`, which SCM does not have; it names the SCM                          predefined profile `{SCM_PREDEFINED}` now",
+                        printable(&group_name),
+                        printable(&containers[at].folder),
+                        printable(&name)
+                    ));
+                }
+            }
+            if spyware_replaced && !m.contains_key("dns_security") {
+                m.insert(
+                    "dns_security".into(),
+                    Value::Array(vec![SCM_PREDEFINED.into()]),
+                );
+            }
+        }
+    }
+    if replaced > 0 {
+        report.notes.push(format!(
+            "{replaced} profile group member(s) named a predefined PAN-OS profile (`default`,              `strict`, a predefined file blocking profile), which SCM does not have; each names              the SCM predefined profile `{SCM_PREDEFINED}` now, which can block more than the              PAN-OS profile did (--verbose lists them)"
+        ));
     }
 }
 
@@ -8468,6 +8583,59 @@ mod tests {
                 .collect()
         }
 
+        /// Seen live on 2026-12-15: a profile group that names a PAN-OS
+        /// predefined profile is refused, so the member becomes the SCM
+        /// predefined profile, unless the config converts one of that name.
+        #[test]
+        fn a_group_that_names_a_panos_predefined_profile_names_best_practice() {
+            let config = |own: &str| {
+                xml::parse(&format!(
+                    "<config><shared><profiles>{own}</profiles><profile-group>\
+                     <entry name='G'><url-filtering><member>default</member></url-filtering>\
+                     <spyware><member>strict</member></spyware>\
+                     <vulnerability><member>Mine</member></vulnerability>\
+                     <file-blocking><member>basic file blocking</member></file-blocking>\
+                     </entry></profile-group></shared></config>"
+                ))
+                .unwrap()
+            };
+            let c = convert(&config(""), &options()).unwrap();
+            let group = file(&c, "ngfw-shared", "profile-groups")[0].clone();
+            assert_eq!(group["url_filtering"], json!(["best-practice"]));
+            assert_eq!(group["spyware"], json!(["best-practice"]));
+            assert_eq!(group["dns_security"], json!(["best-practice"]));
+            assert_eq!(group["file_blocking"], json!(["best-practice"]));
+            assert_eq!(group["vulnerability"], json!(["Mine"]));
+            let lines = &c.report.not_converted;
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|l| l.contains("predefined profile"))
+                    .count(),
+                3
+            );
+            assert!(
+                lines.iter().all(|l| !l.contains("gives no converted DNS")),
+                "{lines:?}"
+            );
+            assert_eq!(
+                c.report
+                    .notes
+                    .iter()
+                    .filter(|n| n.starts_with("3 profile"))
+                    .count(),
+                1
+            );
+
+            // A profile of that name that the config defines is kept.
+            let own = "<url-filtering><entry name='default'><alert><member>games</member>\
+                       </alert></entry></url-filtering>";
+            let c = convert(&config(own), &options()).unwrap();
+            let group = file(&c, "ngfw-shared", "profile-groups")[0].clone();
+            assert_eq!(group["url_filtering"], json!(["default"]));
+            assert_eq!(group["spyware"], json!(["best-practice"]));
+        }
+
         /// Seen live on 2026-12-15: a DNS security profile that sinkholes
         /// needs both sinkhole addresses, in the values SCM takes.
         #[test]
@@ -9372,26 +9540,36 @@ mod review25 {
     }
 
     /// Item 25 review, A6: a profile group whose anti-spyware profile gives
-    /// no DNS security profile (a predefined one) gets a line.
+    /// no DNS security profile gets a line. Since item 29 a PAN-OS
+    /// predefined profile (`strict`) is replaced by the SCM predefined one
+    /// with its DNS security profile, so the line is for a profile the
+    /// config names and does not convert.
     #[test]
     fn review_a_group_with_a_predefined_spyware_profile_gets_a_line() {
-        let root = xml::parse(
-            "<config><shared><profile-group><entry name='G'><spyware><member>strict\
-             </member></spyware></entry></profile-group></shared></config>",
-        )
-        .unwrap();
-        let c = convert(&root, &opts()).unwrap();
+        let group = |member: &str| {
+            xml::parse(&format!(
+                "<config><shared><profile-group><entry name='G'><spyware><member>{member}\
+                 </member></spyware></entry></profile-group></shared></config>"
+            ))
+            .unwrap()
+        };
+        let c = convert(&group("Elsewhere-AS"), &opts()).unwrap();
         assert!(items(&c, "ngfw-shared", "profile-groups")[0]
             .get("dns_security")
             .is_none());
         let lines = c.report.render(true);
         assert!(
             lines.contains(
-                "profile-groups `G` of folder `ngfw-shared`: its anti-spyware profile `strict` \
-                 gives no converted DNS security profile"
+                "profile-groups `G` of folder `ngfw-shared`: its anti-spyware profile \
+                 `Elsewhere-AS` gives no converted DNS security profile"
             ),
             "{lines}"
         );
+        let c = convert(&group("strict"), &opts()).unwrap();
+        let g = &items(&c, "ngfw-shared", "profile-groups")[0];
+        assert_eq!(g["spyware"], json!(["best-practice"]));
+        assert_eq!(g["dns_security"], json!(["best-practice"]));
+        assert!(!c.report.render(true).contains("gives no converted DNS"));
     }
 
     /// Item 25 review, A1: what a parent group's template gives and a child
