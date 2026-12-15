@@ -43,8 +43,25 @@ pub const SOURCE: &str = "panorama";
 pub const TSG_ID: &str = "panorama";
 
 /// The folder `shared` goes to unless `--shared-folder` names another: the
-/// container above the firewall folders on the lab tenant.
-pub const DEFAULT_SHARED_FOLDER: &str = "ngfw-shared";
+/// root of every tenant's folder tree, which the SCM UI calls Global.
+/// Panorama's shared objects are seen by every device group, and the root is
+/// the one folder every firewall folder sees.
+pub const DEFAULT_SHARED_FOLDER: &str = ROOT_FOLDER;
+
+/// The root folder of a tenant. It has no parent, and `convert` never
+/// defines it.
+pub const ROOT_FOLDER: &str = "All";
+
+/// The folder the top device groups go below when `shared` goes to the
+/// root: the container the SCM UI calls All Firewalls, where firewall
+/// folders belong. Every tenant has it, and `convert` never defines it.
+pub const DEFAULT_DEVICE_GROUP_PARENT: &str = "ngfw-shared";
+
+/// The deepest folder level below All Firewalls that an import can count
+/// on. The lab tenant refused the create of a folder at the fifth level
+/// on 2026-12-15 (HTTP 500 `DC_0001`, "No more containers can be added as
+/// children"); seen on that one tenant only.
+const MAX_FOLDER_LEVELS: usize = 4;
 
 /// The longest container name the SCM specs allow (`folder`, `maxLength`).
 const MAX_FOLDER_NAME: usize = 64;
@@ -2131,6 +2148,21 @@ pub struct Options {
     /// Put in front of the folder name of every device group that
     /// `device_groups` does not name.
     pub prefix: String,
+    /// The tenant folder the top device groups are defined below. `None`
+    /// means `DEFAULT_DEVICE_GROUP_PARENT` when `shared` goes to the root,
+    /// and the shared folder otherwise.
+    pub device_group_parent: Option<String>,
+}
+
+impl Options {
+    /// The folder the top device groups are defined below.
+    pub fn group_parent(&self) -> &str {
+        match &self.device_group_parent {
+            Some(parent) => parent,
+            None if self.shared_folder == ROOT_FOLDER => DEFAULT_DEVICE_GROUP_PARENT,
+            None => &self.shared_folder,
+        }
+    }
 }
 
 /// What a conversion found that is worth a line, besides the snapshot.
@@ -2153,6 +2185,11 @@ pub struct Report {
     /// One line per device group whose template objects are converted into
     /// other folders than its own (`template_items`).
     pub placed: Vec<String>,
+    /// Lines of the default output about where the conversion put things
+    /// and what that means in the tenant.
+    pub notes: Vec<String>,
+    /// Lines of the default output about something an import may fail on.
+    pub warnings: Vec<String>,
     /// Names of zones and interfaces that converted rules name and that the
     /// conversion does not define in the rule's folder or above it, by
     /// collection and kind.
@@ -2208,6 +2245,12 @@ impl Report {
                  in the folder of the rule or above it; the tenant must have them there\n",
                 names.join(", ")
             ));
+        }
+        for line in &self.notes {
+            out.push_str(&format!("note: {line}\n"));
+        }
+        for line in &self.warnings {
+            out.push_str(&format!("warning: {line}\n"));
         }
         if !verbose {
             let n = self.not_converted_count();
@@ -2270,7 +2313,13 @@ struct Container<'a> {
     /// `shared` or `device group <name>`.
     from: String,
     folder: String,
+    /// The converted folder above this one, whose objects it sees. For a
+    /// top device group that is the shared folder, also when the tenant
+    /// has a folder between the two that the conversion does not hold.
     parent: Option<String>,
+    /// The tenant folder this one is defined below, when the snapshot
+    /// defines it at all.
+    below: Option<String>,
     description: Option<String>,
 }
 
@@ -2326,6 +2375,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
             )),
             from,
             folder: name,
+            below: Some(parent.clone()),
             parent: Some(parent),
         };
         containers.insert(group + 1, folder);
@@ -2366,7 +2416,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         }
         own.push(items);
     }
-    rename_interfaces(&containers, &mut own);
+    rename_interfaces(&containers, &mut own, &mut report);
     link_profiles(&containers, &mut own, &mut report);
     for (at, container) in containers.iter().enumerate() {
         let defined = defined_names(&containers, &own, at);
@@ -2394,7 +2444,8 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
             files.push((dir.clone(), c.name, snapshot::canonicalize(raw, c)));
         }
     }
-    let definitions = folder_definitions(&containers, opts);
+    note_placement(&containers, &own, opts, &mut report);
+    let definitions = folder_definitions(&containers);
     let setup = scope::SETUP
         .collection(scope::SETUP_FOLDERS)
         .expect("the setup API has folders");
@@ -3411,15 +3462,39 @@ fn firewalls_folder(group: &str, taken: &BTreeSet<String>) -> String {
 }
 
 /// The collections whose items are interfaces that an SCM folder names
-/// through a variable: the name is `$` and the PAN-OS name, which the item
-/// keeps as its `default_value` (the spec's patterns for `default_value`
-/// and, for loopbacks, for `name`; "Item 22 API facts" saw a tunnel
-/// interface stored this way).
+/// through a variable: the name is `$` and the PAN-OS name (`variable_name`),
+/// which the item keeps as its `default_value`. Seen on the lab tenant for
+/// tunnel interfaces ("Item 22 API facts") and for ethernet interfaces,
+/// whose create under the PAN-OS name is refused ("Item 29 facts"); the
+/// spec's patterns say it for loopback and VLAN interfaces, and aggregate
+/// interfaces are taken to follow the ethernet ones.
 const VARIABLE_INTERFACES: &[&str] = &[
+    "ethernet-interfaces",
+    "aggregate-interfaces",
     "loopback-interfaces",
     "tunnel-interfaces",
     "vlan-interfaces",
 ];
+
+/// The subinterface collections. A subinterface has no `default_value`;
+/// its name is the name of its parent interface and what follows it in the
+/// PAN-OS name (`ethernet1/1.100` below `$ethernet1_1` is
+/// `$ethernet1_1.100`), which is the form the spec's example gives
+/// (`parent-interface.vlan-tag`). No tenant showed one.
+const SUBINTERFACES: &[&str] = &["layer3-subinterfaces", "layer2-subinterfaces"];
+
+/// The `$` name of the interface PAN-OS calls `name`: `$` and the name,
+/// with `_` for every character outside the pattern the spec gives a
+/// loopback interface name (`^\$[a-zA-Z\d\-_\. ]+$`), so `ethernet1/1` is
+/// `$ethernet1_1`.
+fn variable_name(name: &str) -> String {
+    let kept = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ');
+    let body: String = name
+        .chars()
+        .map(|c| if kept(c) { c } else { '_' })
+        .collect();
+    format!("${body}")
+}
 
 /// The fields of the template collections whose values name an interface,
 /// written like a registry `refs` path (object keys joined with `.`, an
@@ -3432,6 +3507,9 @@ const INTERFACE_FIELDS: &[(&str, &str)] = &[
     ("zones", "network.virtual_wire"),
     ("zones", "network.tap"),
     ("zones", "network.external"),
+    ("ethernet-interfaces", "aggregate_group"),
+    ("layer3-subinterfaces", "parent_interface"),
+    ("layer2-subinterfaces", "parent_interface"),
     ("dhcp-interfaces", "name"),
     ("dns-proxies", "interface"),
     ("ipsec-tunnels", "tunnel_interface"),
@@ -3506,35 +3584,101 @@ fn rename_at(v: &mut Value, parts: &[&str], renamed: &HashMap<String, String>) {
     }
 }
 
-/// Gives the interfaces of `VARIABLE_INTERFACES` their `$` names and makes
-/// the values that name one of them use the new name: the fields of
-/// `INTERFACE_FIELDS` and the registry references to an interface
-/// collection, in the folder that defines the interface and the folders
-/// below it.
-fn rename_interfaces(containers: &[Container], own: &mut [BTreeMap<&'static str, Vec<Value>>]) {
-    let mut defined: Vec<Vec<String>> = vec![Vec::new(); own.len()];
-    for (at, items) in own.iter_mut().enumerate() {
+/// Gives the interfaces of `VARIABLE_INTERFACES` and `SUBINTERFACES` their
+/// `$` names and makes the values that name one of them use the new name:
+/// the fields of `INTERFACE_FIELDS` and the registry references to an
+/// interface collection, in the folder that defines the interface and the
+/// folders below it. An interface of a name that a folder above defines
+/// gets the name it has there. Two interfaces with different PAN-OS names
+/// never get one `$` name: the later one gets a number behind it, with a
+/// line.
+fn rename_interfaces(
+    containers: &[Container],
+    own: &mut [BTreeMap<&'static str, Vec<Value>>],
+    report: &mut Report,
+) {
+    // The PAN-OS name and the `$` name of each interface a folder defines.
+    let mut defined: Vec<Vec<(String, String)>> = vec![Vec::new(); own.len()];
+    for at in 0..own.len() {
+        // What this folder sees from the folders above it.
+        let mut seen: HashMap<String, String> = lineage(containers, at)
+            .into_iter()
+            .filter(|i| *i != at)
+            .flat_map(|i| defined[i].iter().cloned())
+            .collect();
+        let mut taken: HashSet<String> = seen.values().cloned().collect();
+        let folder = containers[at].folder.clone();
+        let mut assign = |old: &str, wanted: String, report: &mut Report| -> String {
+            if let Some(known) = seen.get(old) {
+                return known.clone();
+            }
+            let mut name = wanted.clone();
+            let mut n = 2;
+            while taken.contains(&name) {
+                name = format!("{wanted}-{n}");
+                n += 1;
+            }
+            if name != wanted {
+                report.notes.push(format!(
+                    "interface `{}` of folder `{}` is named `{}`, because `{}` is the name of \
+                     another interface there",
+                    printable(old),
+                    printable(&folder),
+                    printable(&name),
+                    printable(&wanted)
+                ));
+            }
+            taken.insert(name.clone());
+            seen.insert(old.to_string(), name.clone());
+            name
+        };
+        let mut mine: Vec<(String, String)> = Vec::new();
         for collection in VARIABLE_INTERFACES {
-            for item in items.get_mut(collection).into_iter().flatten() {
+            for item in own[at].get_mut(collection).into_iter().flatten() {
                 let Value::Object(m) = item else { continue };
-                let Some(name) = m.get("name").and_then(Value::as_str).map(str::to_string) else {
+                let Some(old) = m.get("name").and_then(Value::as_str).map(str::to_string) else {
                     continue;
                 };
-                if name.starts_with('$') {
+                if old.starts_with('$') {
                     continue;
                 }
+                let new = assign(&old, variable_name(&old), report);
                 m.entry("default_value".to_string())
-                    .or_insert_with(|| name.as_str().into());
-                m.insert("name".into(), format!("${name}").as_str().into());
-                defined[at].push(name);
+                    .or_insert_with(|| old.as_str().into());
+                m.insert("name".into(), new.as_str().into());
+                mine.push((old, new));
             }
         }
+        for collection in SUBINTERFACES {
+            for item in own[at].get_mut(collection).into_iter().flatten() {
+                let Value::Object(m) = item else { continue };
+                let Some(old) = m.get("name").and_then(Value::as_str).map(str::to_string) else {
+                    continue;
+                };
+                if old.starts_with('$') {
+                    continue;
+                }
+                // The parent still has its PAN-OS name here; the fields
+                // that name an interface are rewritten below.
+                let parent = m.get("parent_interface").and_then(Value::as_str);
+                let below = parent.and_then(|p| {
+                    let rest = old.strip_prefix(p)?;
+                    let renamed = mine.iter().find(|(from, _)| from == p).map(|(_, to)| to);
+                    let renamed = renamed.or_else(|| seen_name(&defined, containers, at, p))?;
+                    Some(format!("{renamed}{}", &variable_name(rest)[1..]))
+                });
+                let wanted = below.unwrap_or_else(|| variable_name(&old));
+                let new = assign(&old, wanted, report);
+                m.insert("name".into(), new.as_str().into());
+                mine.push((old, new));
+            }
+        }
+        defined[at] = mine;
     }
     for (at, items) in own.iter_mut().enumerate() {
         let renamed: HashMap<String, String> = lineage(containers, at)
             .into_iter()
-            .flat_map(|i| defined[i].iter())
-            .map(|n| (n.clone(), format!("${n}")))
+            .flat_map(|i| defined[i].iter().cloned())
             .collect();
         if renamed.is_empty() {
             continue;
@@ -3559,6 +3703,20 @@ fn rename_interfaces(containers: &[Container], own: &mut [BTreeMap<&'static str,
             }
         }
     }
+}
+
+/// The `$` name a folder above the one at `at` gave the interface `old`.
+fn seen_name<'d>(
+    defined: &'d [Vec<(String, String)>],
+    containers: &[Container],
+    at: usize,
+    old: &str,
+) -> Option<&'d String> {
+    let above = lineage(containers, at).into_iter().filter(|i| *i != at);
+    above
+        .flat_map(|i| defined[i].iter())
+        .find(|(from, _)| from == old)
+        .map(|(_, to)| to)
 }
 
 /// Links profiles the way an SCM profile group names them. A group's
@@ -3671,12 +3829,83 @@ fn lineage(containers: &[Container], at: usize) -> Vec<usize> {
     line
 }
 
+/// What the default output says about where the folders are in the tenant:
+/// that shared rules in the root also apply to Prisma Access, that the
+/// device groups must be able to see the shared folder, and that a folder
+/// may sit deeper than SCM was seen to allow.
+fn note_placement(
+    containers: &[Container],
+    own: &[BTreeMap<&'static str, Vec<Value>>],
+    opts: &Options,
+    report: &mut Report,
+) {
+    let shared = &opts.shared_folder;
+    let group_parent = opts.group_parent();
+    let rules: usize = client::all_collections()
+        .filter(|c| c.rulebase().is_some())
+        .filter_map(|c| own.first()?.get(c.name))
+        .map(Vec::len)
+        .sum();
+    if *shared == ROOT_FOLDER && rules > 0 {
+        report.notes.push(format!(
+            "the {rules} rule(s) of Panorama's shared rulebases are in the folder `{ROOT_FOLDER}` \
+             (Global), where they also apply to Prisma Access, which a Panorama for firewalls \
+             never covered; `--shared-folder {DEFAULT_DEVICE_GROUP_PARENT}` keeps them on \
+             firewalls only"
+        ));
+    }
+    if *shared != ROOT_FOLDER && group_parent != shared && containers.len() > 1 {
+        report.notes.push(format!(
+            "the device groups are placed below `{}`, which in the tenant must be `{}` or a \
+             folder below it; otherwise their folders do not see the shared objects",
+            printable(group_parent),
+            printable(shared)
+        ));
+    }
+    // The level of each folder below All Firewalls, as far as it is known
+    // without the tenant: a parent other than that folder is at least one
+    // level down, and two when the conversion defines it below another.
+    let base = match (group_parent, opts.shared_parent.as_deref()) {
+        (DEFAULT_DEVICE_GROUP_PARENT, _) => 0,
+        (parent, Some(above)) if parent == shared && above != DEFAULT_DEVICE_GROUP_PARENT => 2,
+        _ => 1,
+    };
+    let mut level: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut deepest: Option<(usize, &str)> = None;
+    for c in containers.iter().skip(1) {
+        let above = c.below.as_deref().and_then(|p| level.get(p)).copied();
+        let mine = above.unwrap_or(base) + 1;
+        level.insert(&c.folder, mine);
+        if deepest.is_none_or(|(most, _)| mine > most) {
+            deepest = Some((mine, &c.folder));
+        }
+    }
+    if let Some((mine, folder)) = deepest.filter(|(mine, _)| *mine > MAX_FOLDER_LEVELS) {
+        let counted = match base {
+            0 => String::new(),
+            _ => format!(
+                " (counting `{}` as level {base}, which is the least it can be below All \
+                 Firewalls)",
+                printable(group_parent)
+            ),
+        };
+        report.warnings.push(format!(
+            "folder `{}` is at level {mine} below `{DEFAULT_DEVICE_GROUP_PARENT}` (All \
+             Firewalls){counted}, and SCM was seen to refuse a fifth folder level there, so an \
+             import may fail to create it; give the device groups a flatter place with \
+             --map-device-group or --device-group-parent",
+            printable(folder)
+        ));
+    }
+}
+
 /// The definitions in `tenant/setup/folders.yaml`: every device group
-/// folder, and the shared folder when `--shared-parent` names its parent.
-fn folder_definitions(containers: &[Container], opts: &Options) -> Vec<Value> {
+/// folder below the tenant folder it belongs under, and the shared folder
+/// when `--shared-parent` names its parent.
+fn folder_definitions(containers: &[Container]) -> Vec<Value> {
     let mut out = Vec::new();
     for c in containers {
-        let Some(parent) = c.parent.as_deref().or(opts.shared_parent.as_deref()) else {
+        let Some(parent) = c.below.as_deref() else {
             continue;
         };
         let mut m = json::Map::new();
@@ -3727,8 +3956,10 @@ fn containers<'a>(
         from: "shared".to_string(),
         folder: opts.shared_folder.clone(),
         parent: None,
+        below: opts.shared_parent.clone(),
         description: None,
     }];
+    let group_parent = opts.group_parent().to_string();
     // Parents first: a device group comes after the one above it.
     let depth = |dg: &str| -> Result<usize> {
         let (mut at, mut depth) = (dg, 0);
@@ -3763,18 +3994,21 @@ fn containers<'a>(
     }
     ordered.sort_by_key(|(depth, name, _)| (*depth, *name));
     for (_, name, g) in ordered {
-        let parent = match parents.get(name) {
-            Some(p) if known.contains(*p) => folder_of(p),
+        // A top device group sees the shared folder and is defined below
+        // the device-group parent, which may be another folder.
+        let top = (opts.shared_folder.clone(), group_parent.clone());
+        let (parent, below) = match parents.get(name) {
+            Some(p) if known.contains(*p) => (folder_of(p), folder_of(p)),
             Some(p) => {
                 report.not_converted.push(format!(
                     "the parent `{}` of device group `{}` is no device group of this config, \
-                     so its folder is placed below the shared folder",
+                     so its folder is placed with the top device groups",
                     printable(p),
                     printable(name)
                 ));
-                opts.shared_folder.clone()
+                top
             }
-            None => opts.shared_folder.clone(),
+            None => top,
         };
         let description = g
             .child("description")
@@ -3785,6 +4019,7 @@ fn containers<'a>(
             from: format!("device group {name}"),
             folder: folder_of(name),
             parent: Some(parent),
+            below: Some(below),
             description,
         });
     }
@@ -3801,7 +4036,31 @@ fn containers<'a>(
             bad.join(", ")
         );
     }
+    if let Some(parent) = &opts.device_group_parent {
+        if !is_folder_name(parent) {
+            bail!(
+                "--device-group-parent `{}` does not match the SCM pattern ^[a-zA-Z\\d\\-_\\. ]+$ \
+                 or is longer than {MAX_FOLDER_NAME} characters",
+                printable(parent)
+            );
+        }
+    }
     if let Some(parent) = &opts.shared_parent {
+        if opts.shared_folder == ROOT_FOLDER {
+            bail!(
+                "--shared-parent cannot be used when the shared folder is `{ROOT_FOLDER}`: that \
+                 is the root of the tenant's folders and has no parent; name another folder \
+                 with --shared-folder, or leave --shared-parent out"
+            );
+        }
+        if *parent == group_parent && group_parent != opts.shared_folder {
+            bail!(
+                "--shared-parent and --device-group-parent both name `{}`, which would put \
+                 the device groups next to the shared folder, where they cannot see its \
+                 objects",
+                printable(parent)
+            );
+        }
         if !is_folder_name(parent) {
             bail!(
                 "--shared-parent `{}` does not match the SCM pattern ^[a-zA-Z\\d\\-_\\. ]+$ or is \
@@ -3834,6 +4093,15 @@ fn containers<'a>(
                 printable(&c.folder)
             );
         }
+    }
+    if let Some(group) = out.iter().skip(1).find(|c| c.folder == group_parent) {
+        bail!(
+            "{} would become the folder `{}`, which is the folder the device groups go below, \
+             so the folders would form a loop; give the device group another folder with \
+             --map-device-group, or name another folder with --device-group-parent",
+            printable(&group.from),
+            printable(&group_parent)
+        );
     }
     Ok(out)
 }
@@ -4641,7 +4909,18 @@ mod tests {
         xml::parse_bytes(&std::fs::read(FIXTURE).unwrap()).unwrap()
     }
 
+    /// The tree most tests convert into: `shared` in the firewall container
+    /// and the device groups below it, as `--shared-folder ngfw-shared`
+    /// gives. The default tree has its own tests in `item_29`.
     fn options() -> Options {
+        Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        }
+    }
+
+    /// What `convert` does without a folder flag.
+    fn defaults() -> Options {
         Options {
             shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
             ..Options::default()
@@ -4765,39 +5044,43 @@ mod tests {
         // TPL-BASE comes before TPL-NET, so its comment wins, and the link
         // speed only TPL-NET sets is kept.
         assert_eq!(
-            f("ethernet-interfaces", "ethernet1/1"),
+            f("ethernet-interfaces", "$ethernet1_1"),
             json!({"comment": "untrust", "folder": "DG-BRANCH", "link_speed": "1000",
-                   "name": "ethernet1/1",
+                   "name": "$ethernet1_1", "default_value": "ethernet1/1",
                    "layer3": {"interface_management_profile": "MGMT-PING",
                               "ip": [{"name": "198.51.100.2/24"}]}})
         );
-        assert_eq!(f("ethernet-interfaces", "ethernet1/5")["tap"], json!({}));
+        assert_eq!(f("ethernet-interfaces", "$ethernet1_5")["tap"], json!({}));
         assert_eq!(
-            f("ethernet-interfaces", "ethernet1/4")["aggregate_group"],
+            f("ethernet-interfaces", "$ethernet1_4")["aggregate_group"],
+            json!("$ae1")
+        );
+        assert_eq!(
+            f("layer3-subinterfaces", "$ethernet1_2.10"),
+            json!({"comment": "users", "folder": "DG-BRANCH", "ip": [{"name": "192.0.2.1/26"}],
+                   "name": "$ethernet1_2.10", "parent_interface": "$ethernet1_2", "tag": 10})
+        );
+        assert_eq!(
+            f("layer3-subinterfaces", "$ae1.5"),
+            json!({"folder": "DG-BRANCH", "name": "$ae1.5", "parent_interface": "$ae1", "tag": 5})
+        );
+        assert_eq!(
+            f("layer2-subinterfaces", "$ethernet1_3.20"),
+            json!({"folder": "DG-BRANCH", "name": "$ethernet1_3.20",
+                   "parent_interface": "$ethernet1_3", "vlan_tag": "20"})
+        );
+        assert_eq!(
+            f("aggregate-interfaces", "$ae1")["default_value"],
             json!("ae1")
         );
         assert_eq!(
-            f("layer3-subinterfaces", "ethernet1/2.10"),
-            json!({"comment": "users", "folder": "DG-BRANCH", "ip": [{"name": "192.0.2.1/26"}],
-                   "name": "ethernet1/2.10", "parent_interface": "ethernet1/2", "tag": 10})
-        );
-        assert_eq!(
-            f("layer3-subinterfaces", "ae1.5"),
-            json!({"folder": "DG-BRANCH", "name": "ae1.5", "parent_interface": "ae1", "tag": 5})
-        );
-        assert_eq!(
-            f("layer2-subinterfaces", "ethernet1/3.20"),
-            json!({"folder": "DG-BRANCH", "name": "ethernet1/3.20",
-                   "parent_interface": "ethernet1/3", "vlan_tag": "20"})
-        );
-        assert_eq!(
-            f("aggregate-interfaces", "ae1")["layer3"],
+            f("aggregate-interfaces", "$ae1")["layer3"],
             json!({"ip": [{"name": "203.0.113.1/30"}], "lacp": {"enable": true, "mode": "active"}})
         );
         assert_eq!(
             f("zones", "TRUST"),
             json!({"enable_user_identification": true, "folder": "DG-BRANCH", "name": "TRUST",
-                   "network": {"layer3": ["ethernet1/2.10", "$vlan.30"],
+                   "network": {"layer3": ["$ethernet1_2.10", "$vlan.30"],
                                "zone_protection_profile": "ZP-DEFAULT"}})
         );
         // DG-STORE references stacks that give the same config below
@@ -4840,7 +5123,7 @@ mod tests {
         );
         assert_eq!(
             f("virtual-routers", "default")["interface"],
-            json!(["ethernet1/1", "$tunnel.1"])
+            json!(["$ethernet1_1", "$tunnel.1"])
         );
         let vrf = &f("logical-routers", "lr-1")["vrf"][0];
         assert_eq!(vrf["interface"], json!(["$loopback.1"]));
@@ -5015,7 +5298,7 @@ mod tests {
         assert_eq!(
             f("virtual-routers", "default")["routing_table"],
             json!({"ip": {"static_route": [{"destination": "0.0.0.0/0",
-                "interface": "ethernet1/1", "metric": 10, "name": "default-route",
+                "interface": "$ethernet1_1", "metric": 10, "name": "default-route",
                 "nexthop": {"ip_address": "198.51.100.1"}}]}})
         );
         assert_eq!(
@@ -5040,14 +5323,14 @@ mod tests {
         assert_eq!(
             f("dns-proxies", "DNS-PROXY"),
             json!({"default": {"primary": "192.0.2.53"}, "enabled": true, "folder": "DG-BRANCH",
-                   "interface": ["ethernet1/2.10"], "name": "DNS-PROXY"})
+                   "interface": ["$ethernet1_2.10"], "name": "DNS-PROXY"})
         );
         assert_eq!(
             f("qos-profiles", "QOS-1")["aggregate_bandwidth"],
             json!({"egress_max": 100})
         );
         assert_eq!(
-            f("dhcp-interfaces", "ethernet1/2.10")["server"],
+            f("dhcp-interfaces", "$ethernet1_2.10")["server"],
             json!({"ip_pool": ["192.0.2.10-192.0.2.50"], "mode": "enabled",
                    "option": {"gateway": "192.0.2.1", "lease": {"timeout": 720}}})
         );
@@ -5358,7 +5641,7 @@ mod tests {
         assert_eq!(nat[0]["name"], json!("SNAT-OUT"));
         assert_eq!(
             nat[0]["source_translation"],
-            json!({"dynamic_ip_and_port": {"interface_address": {"interface": "ethernet1/1"}}})
+            json!({"dynamic_ip_and_port": {"interface_address": {"interface": "$ethernet1_1"}}})
         );
         assert_eq!(
             nat[1]["destination_translation"],
@@ -5374,7 +5657,7 @@ mod tests {
         assert_eq!(pbf["from"], json!({"zone": ["TRUST"]}));
         assert_eq!(
             pbf["action"],
-            json!({"forward": {"egress_interface": "ethernet1/2",
+            json!({"forward": {"egress_interface": "$ethernet1_2",
                                "nexthop": {"ip_address": "192.0.2.1"}}})
         );
     }
@@ -7419,7 +7702,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/panorama/converted.txt"
         );
-        let c = converted();
+        let c = convert(&fixture(), &defaults()).unwrap();
         let mut text = String::new();
         for (dir, collection, items) in c.files.iter().filter(|(_, _, i)| !i.is_empty()) {
             text.push_str(&format!("# {dir}/{collection}\n"));
@@ -7876,7 +8159,7 @@ mod tests {
             ),
             (
                 "layer2-subinterfaces",
-                json!({"name": "ae2.7", "parent_interface": "ae2", "vlan_tag": "7"}),
+                json!({"name": "$ae2.7", "parent_interface": "$ae2", "vlan_tag": "7"}),
             ),
             (
                 "bgp-address-family-profiles",
@@ -8036,6 +8319,582 @@ mod tests {
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
+
+    /// Item 29: `shared` goes to the root folder, the top device groups go
+    /// below All Firewalls, and ethernet interfaces get variable names.
+    mod item_29 {
+        use super::*;
+
+        fn definitions(c: &Converted) -> Vec<(String, String)> {
+            file(c, "tenant/setup", "folders")
+                .iter()
+                .map(|d| {
+                    let text = |key: &str| d[key].as_str().unwrap().to_string();
+                    (text("name"), text("parent"))
+                })
+                .collect()
+        }
+
+        /// A chain of device groups, each below the one before it.
+        fn chain(names: &[&str]) -> Element {
+            let groups: String = names
+                .iter()
+                .map(|n| format!("<entry name='{n}'/>"))
+                .collect();
+            let parents: String = names
+                .windows(2)
+                .map(|w| {
+                    format!(
+                        "<entry name='{}'><parent-dg>{}</parent-dg></entry>",
+                        w[1], w[0]
+                    )
+                })
+                .collect();
+            xml::parse(&format!(
+                "<config><shared/><devices><entry name='localhost.localdomain'>\
+                 <device-group>{groups}</device-group></entry></devices><readonly><devices>\
+                 <entry name='localhost.localdomain'><device-group>{parents}</device-group>\
+                 </entry></devices></readonly></config>"
+            ))
+            .unwrap()
+        }
+
+        fn failure(root: &Element, opts: Options) -> String {
+            match convert(root, &opts) {
+                Ok(_) => panic!("the conversion must fail"),
+                Err(e) => format!("{e:#}"),
+            }
+        }
+
+        /// Without a folder flag `shared` is the root folder `All`, a top
+        /// device group is defined below `ngfw-shared`, a child group below
+        /// its parent group, and neither `All` nor `ngfw-shared` is defined
+        /// or held.
+        #[test]
+        fn shared_goes_to_the_root_and_the_device_groups_below_all_firewalls() {
+            assert_eq!(DEFAULT_SHARED_FOLDER, "All");
+            assert_eq!(DEFAULT_DEVICE_GROUP_PARENT, "ngfw-shared");
+            let c = convert(&fixture(), &defaults()).unwrap();
+            let names: Vec<&str> = c.manifest.folders.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["All", "DG-BRANCH", "DG-STORE"]);
+            assert_eq!(c.manifest.filter, ["All", "DG-BRANCH", "DG-STORE"]);
+            assert_eq!(
+                definitions(&c),
+                [
+                    ("DG-BRANCH".to_string(), "ngfw-shared".to_string()),
+                    ("DG-STORE".to_string(), "DG-BRANCH".to_string()),
+                ]
+            );
+            let shared = named(file(&c, "All", "addresses"), "WILDCARD-DOC");
+            assert_eq!(shared["folder"], json!("All"));
+            assert!(c.files.iter().all(|(dir, _, _)| dir != "ngfw-shared"));
+            for (_, _, items) in &c.files {
+                for item in items {
+                    assert_ne!(item["folder"], json!("ngfw-shared"), "{item}");
+                }
+            }
+            assert_eq!(
+                c.report.folders[0],
+                ("All".to_string(), "shared".to_string())
+            );
+        }
+
+        /// A device-group folder lists what the shared folder defines, as a
+        /// tenant listing of a folder below `All` does, although the folder
+        /// between them is no part of the conversion: copies with the
+        /// shared folder's name, and the shared pre rules first.
+        #[test]
+        fn a_device_group_folder_sees_the_root_across_the_folder_between() {
+            let c = convert(&fixture(), &defaults()).unwrap();
+            let old = converted();
+            for (dir, collection) in [
+                ("DG-STORE", "addresses"),
+                ("DG-STORE", "security-rules"),
+                ("DG-BRANCH", "security-rules"),
+                ("DG-BRANCH", "tags"),
+                ("DG-BRANCH", "variables"),
+            ] {
+                let keys = |c: &Converted| -> Vec<(String, String)> {
+                    file(c, dir, collection)
+                        .iter()
+                        .map(|v| {
+                            let folder = v["folder"].as_str().unwrap();
+                            let folder = folder.replace("ngfw-shared", "All");
+                            (v["name"].as_str().unwrap().to_string(), folder)
+                        })
+                        .collect()
+                };
+                assert!(!keys(&c).is_empty(), "{dir}/{collection}");
+                assert_eq!(keys(&c), keys(&old), "{dir}/{collection}");
+            }
+            let addresses = file(&c, "DG-STORE", "addresses");
+            assert_eq!(named(addresses, "FQDN-EXAMPLE")["folder"], json!("All"));
+            let rules = file(&c, "DG-STORE", "security-rules");
+            let order: Vec<&str> = rules.iter().map(|r| r["name"].as_str().unwrap()).collect();
+            assert_eq!(order, ["DENY-BAD", "ALLOW-WEB", "ALLOW-DNS", "STORE-WEB"]);
+            assert_eq!(rules[0]["folder"], json!("All"));
+            assert!(file(&c, "DG-BRANCH", "security-rules-post").is_empty());
+            // What the report counts, needs, and leaves out is the same in
+            // both trees: the shared folder is above the device groups.
+            assert_eq!(c.report.template_names, old.report.template_names);
+            assert_eq!(c.report.not_converted, old.report.not_converted);
+            assert_eq!(c.report.placed, old.report.placed);
+            let counts = |c: &Converted, shared: &str| -> Vec<usize> {
+                let shared = shared.to_string();
+                let of = |f: &str| match f {
+                    "shared" => shared.clone(),
+                    other => other.to_string(),
+                };
+                ["shared", "DG-BRANCH", "DG-STORE"]
+                    .iter()
+                    .flat_map(|f| {
+                        ["addresses", "variables", "zones", "security-rules"]
+                            .map(|n| c.report.counts[&(of(f), n)])
+                    })
+                    .collect()
+            };
+            assert_eq!(counts(&c, "All"), counts(&old, "ngfw-shared"));
+        }
+
+        /// The folder the top device groups go below: the flag, or
+        /// `ngfw-shared` when `shared` is the root, or the shared folder.
+        #[test]
+        fn the_device_group_parent_follows_the_flags() {
+            let with = |shared: &str, parent: Option<&str>, group: Option<&str>| Options {
+                shared_folder: shared.to_string(),
+                shared_parent: parent.map(str::to_string),
+                device_group_parent: group.map(str::to_string),
+                ..Options::default()
+            };
+            let top = |opts: &Options| -> Vec<(String, String)> {
+                definitions(&convert(&fixture(), opts).unwrap())
+            };
+            let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+            let store = pair("DG-STORE", "DG-BRANCH");
+            assert_eq!(
+                top(&with("All", None, None)),
+                [pair("DG-BRANCH", "ngfw-shared"), store.clone()]
+            );
+            assert_eq!(
+                top(&with("All", None, Some("Branch Firewalls"))),
+                [pair("DG-BRANCH", "Branch Firewalls"), store.clone()]
+            );
+            // A shared folder of its own keeps the device groups below it,
+            // and with a parent the snapshot defines one tree.
+            assert_eq!(
+                top(&with("ngfw-shared", None, None)),
+                [pair("DG-BRANCH", "ngfw-shared"), store.clone()]
+            );
+            assert_eq!(
+                top(&with("Panorama", Some("ngfw-shared"), None)),
+                [
+                    pair("DG-BRANCH", "Panorama"),
+                    store.clone(),
+                    pair("Panorama", "ngfw-shared")
+                ]
+            );
+            let apart = with("Panorama", Some("ngfw-shared"), Some("Sites"));
+            assert_eq!(
+                top(&apart),
+                [
+                    pair("DG-BRANCH", "Sites"),
+                    store.clone(),
+                    pair("Panorama", "ngfw-shared")
+                ]
+            );
+            // The files are the same wherever the groups are defined.
+            let c = convert(&fixture(), &apart).unwrap();
+            let rules = file(&c, "DG-BRANCH", "security-rules");
+            assert_eq!(rules[0]["folder"], json!("Panorama"));
+            assert_eq!(
+                c.report.notes,
+                [
+                    "the device groups are placed below `Sites`, which in the tenant must be \
+                  `Panorama` or a folder below it; otherwise their folders do not see the \
+                  shared objects"
+                ]
+            );
+            assert!(convert(&fixture(), &with("Panorama", None, None))
+                .unwrap()
+                .report
+                .notes
+                .is_empty());
+            assert_eq!(with("X", None, None).group_parent(), "X");
+            assert_eq!(with("All", None, None).group_parent(), "ngfw-shared");
+            assert_eq!(with("All", None, Some("Y")).group_parent(), "Y");
+        }
+
+        #[test]
+        fn folder_flags_that_cannot_work_are_refused() {
+            let with = |shared: &str, parent: Option<&str>, group: Option<&str>| Options {
+                shared_folder: shared.to_string(),
+                shared_parent: parent.map(str::to_string),
+                device_group_parent: group.map(str::to_string),
+                ..Options::default()
+            };
+            let root = fixture();
+            let e = failure(&root, with("All", Some("ngfw-shared"), None));
+            assert!(
+                e.contains(
+                    "--shared-parent cannot be used when the shared folder is `All`: that is \
+                     the root of the tenant's folders and has no parent"
+                ),
+                "{e}"
+            );
+            let e = failure(&root, with("All", None, Some("no/slash")));
+            assert!(
+                e.contains("--device-group-parent `no/slash` does not match the SCM pattern"),
+                "{e}"
+            );
+            let e = failure(&root, with("All", None, Some(&"x".repeat(65))));
+            assert!(e.contains("longer than 64 characters"), "{e}");
+            let e = failure(&root, with("All", None, Some("DG-STORE")));
+            assert!(
+                e.contains(
+                    "device group DG-STORE would become the folder `DG-STORE`, which is the \
+                     folder the device groups go below"
+                ),
+                "{e}"
+            );
+            let named_like_parent = Options {
+                device_groups: vec![("DG-BRANCH".to_string(), "ngfw-shared".to_string())],
+                ..defaults()
+            };
+            let e = failure(&root, named_like_parent);
+            assert!(e.contains("would form a loop"), "{e}");
+            let e = failure(&root, with("Panorama", Some("Sites"), Some("Sites")));
+            assert!(
+                e.contains(
+                    "--shared-parent and --device-group-parent both name `Sites`, which would \
+                     put the device groups next to the shared folder"
+                ),
+                "{e}"
+            );
+            // The checks of the shared parent still hold for another folder.
+            let e = failure(&root, with("Panorama", Some("Panorama"), None));
+            assert!(e.contains("is the shared folder itself"), "{e}");
+        }
+
+        /// Shared rules in the root also apply to Prisma Access, which the
+        /// default output says once; without shared rules, and with another
+        /// shared folder, it does not.
+        #[test]
+        fn shared_rules_in_the_root_get_one_line_about_prisma_access() {
+            let c = convert(&fixture(), &defaults()).unwrap();
+            let line =
+                "note: the 2 rule(s) of Panorama's shared rulebases are in the folder `All` \
+                        (Global), where they also apply to Prisma Access, which a Panorama for \
+                        firewalls never covered; `--shared-folder ngfw-shared` keeps them on \
+                        firewalls only\n";
+            for verbose in [false, true] {
+                let text = c.report.render(verbose);
+                assert_eq!(text.matches(line).count(), 1, "{text}");
+                assert_eq!(text.matches("Prisma Access").count(), 1, "{text}");
+            }
+            let own: usize = ["security-rules", "security-rules-post"]
+                .iter()
+                .map(|n| c.report.counts[&("All".to_string(), *n)])
+                .sum();
+            assert!(own >= 2, "the fixture has shared pre and post rules");
+            let old = converted().report.render(false);
+            assert!(!old.contains("Prisma Access"), "{old}");
+            let none = convert(&chain(&["A", "B"]), &defaults()).unwrap();
+            assert!(none.report.notes.is_empty(), "{:?}", none.report.notes);
+        }
+
+        /// SCM was seen to refuse a fifth folder level below All Firewalls.
+        /// Four levels of device groups fit there by default; a deeper place
+        /// gets a warning in the default output and still converts.
+        #[test]
+        fn a_folder_below_the_fourth_level_gets_a_warning() {
+            let four = chain(&["L1", "L2", "L3", "L4"]);
+            let fits = convert(&four, &defaults()).unwrap();
+            assert!(
+                fits.report.warnings.is_empty(),
+                "{:?}",
+                fits.report.warnings
+            );
+            // Below another folder the groups start one level down at least.
+            let below = Options {
+                device_group_parent: Some("Sites".to_string()),
+                ..defaults()
+            };
+            let c = convert(&four, &below).unwrap();
+            assert_eq!(
+                c.report.warnings,
+                [
+                    "folder `L4` is at level 5 below `ngfw-shared` (All Firewalls) (counting \
+                  `Sites` as level 1, which is the least it can be below All Firewalls), and \
+                  SCM was seen to refuse a fifth folder level there, so an import may fail to \
+                  create it; give the device groups a flatter place with --map-device-group or \
+                  --device-group-parent"
+                ]
+            );
+            assert!(c
+                .report
+                .render(false)
+                .contains("warning: folder `L4` is at level 5"));
+            assert_eq!(definitions(&c).len(), 4, "the conversion goes on");
+            // A shared folder that the snapshot defines below All Firewalls
+            // is level 1, and below any other folder level 2 at least.
+            let tree = |parent: &str| Options {
+                shared_folder: "Panorama".to_string(),
+                shared_parent: Some(parent.to_string()),
+                ..Options::default()
+            };
+            let three = chain(&["L1", "L2", "L3"]);
+            assert!(convert(&three, &tree("ngfw-shared"))
+                .unwrap()
+                .report
+                .warnings
+                .is_empty());
+            let deep = convert(&three, &tree("context-collectors")).unwrap();
+            assert_eq!(deep.report.warnings.len(), 1);
+            assert!(
+                deep.report.warnings[0].starts_with(
+                    "folder `L3` is at level 5 below `ngfw-shared` (All Firewalls) (counting \
+                     `Panorama` as level 2"
+                ),
+                "{:?}",
+                deep.report.warnings
+            );
+            assert_eq!(
+                convert(&four, &tree("ngfw-shared"))
+                    .unwrap()
+                    .report
+                    .warnings
+                    .len(),
+                1
+            );
+        }
+
+        /// A converted import into the root only creates: an object `All`
+        /// already holds under a converted name with other content gets the
+        /// note and no write, nothing the tenant had is changed or deleted,
+        /// in `All` or in a Prisma Access folder next to the firewalls, and
+        /// the device-group folders are created below `ngfw-shared`.
+        #[test]
+        fn an_import_into_the_root_only_creates() {
+            let base = Scratch::new("convert-into-root");
+            let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All"), ("Mobile Users", "All")]);
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": "WILDCARD-DOC", "ip_netmask": "203.0.113.7/32",
+                        "description": "set in the tenant"}),
+            );
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": "LIVE-ONLY", "ip_netmask": "192.0.2.200"}),
+            );
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &json!({"name": "LIVE-RULE", "action": "allow", "from": ["any"], "to": ["any"],
+                        "source": ["any"], "destination": ["any"], "application": ["any"],
+                        "category": ["any"], "service": ["any"], "source_user": ["any"]}),
+            );
+            sim.seed(
+                "addresses",
+                Home::folder("Mobile Users"),
+                &json!({"name": "MOBILE-ONLY", "ip_netmask": "192.0.2.201"}),
+            );
+            sim.seed(
+                "tags",
+                Home::folder("ngfw-shared"),
+                &json!({"name": "FIREWALLS-ONLY"}),
+            );
+            let before = sim.objects();
+            let dir = written(&base, &defaults());
+            let plan = import_into(&sim, &dir, Mode::DryRun);
+            assert!(!plan.contains("update "), "{plan}");
+            assert!(!plan.contains("\ndelete "), "{plan}");
+            assert!(
+                !plan.contains("\nmove   All/security-rules/LIVE-RULE"),
+                "{plan}"
+            );
+            let notes: Vec<&str> = plan
+                .lines()
+                .filter(|l| l.starts_with("? ") && l.contains("WILDCARD-DOC"))
+                .collect();
+            assert_eq!(notes.len(), 1, "{plan}");
+            assert!(
+                notes[0].starts_with(
+                    "? All/addresses/WILDCARD-DOC: the tenant has this object with other \
+                     content than"
+                ),
+                "{plan}"
+            );
+            assert!(
+                plan.contains("create tenant setup/folders/DG-BRANCH\n")
+                    && plan.contains("  +parent: ngfw-shared\n"),
+                "{plan}"
+            );
+            for folder in ["All", "ngfw-shared"] {
+                let line = format!("tenant setup/folders/{folder}\n");
+                assert!(!plan.contains(&line), "{folder} is never defined: {plan}");
+            }
+            assert!(
+                plan.contains("create All/addresses/FQDN-EXAMPLE\n"),
+                "{plan}"
+            );
+
+            let out = import_into(&sim, &dir, Mode::Apply(Consent::Yes));
+            assert!(out.contains("applied all"), "{out}");
+            for w in sim.written() {
+                assert!(
+                    !matches!(
+                        w.method,
+                        crate::http::Method::Put | crate::http::Method::Delete
+                    ),
+                    "{} {}",
+                    w.method.as_str(),
+                    w.url
+                );
+            }
+            let after = sim.objects();
+            for old in &before {
+                let kept = after.iter().find(|o| o.id == old.id);
+                assert_eq!(kept.map(|o| &o.value), Some(&old.value), "{old:?}");
+            }
+            assert!(after.len() > before.len() + 50);
+            // A second run finds nothing left to create.
+            let again = import_into(&sim, &dir, Mode::DryRun);
+            assert!(!again.contains("\ncreate "), "{again}");
+        }
+
+        /// An ethernet or aggregate interface is a variable in an SCM
+        /// folder: `$` and its PAN-OS name with `_` where the name has a
+        /// character a variable name cannot hold, and the PAN-OS name as
+        /// `default_value`. A subinterface follows its parent, and every
+        /// value that names one of them follows too.
+        #[test]
+        fn ethernet_and_aggregate_interfaces_get_variable_names() {
+            assert_eq!(variable_name("ethernet1/1"), "$ethernet1_1");
+            assert_eq!(variable_name("ae1"), "$ae1");
+            assert_eq!(variable_name("loopback.1"), "$loopback.1");
+            assert_eq!(variable_name("a b-c_d.e"), "$a b-c_d.e");
+            assert_eq!(variable_name("x:y/z é"), "$x_y_z _");
+            let c = convert(&fixture(), &defaults()).unwrap();
+            let f = |collection: &str, name: &str| {
+                named(file(&c, "DG-BRANCH", collection), name).clone()
+            };
+            let one = f("ethernet-interfaces", "$ethernet1_1");
+            assert_eq!(one["default_value"], json!("ethernet1/1"));
+            assert!(one.get("slot").is_none());
+            assert_eq!(
+                f("ethernet-interfaces", "$ethernet1_4")["aggregate_group"],
+                json!("$ae1")
+            );
+            assert_eq!(
+                f("aggregate-interfaces", "$ae1")["default_value"],
+                json!("ae1")
+            );
+            let sub = f("layer3-subinterfaces", "$ethernet1_2.10");
+            assert_eq!(sub["parent_interface"], json!("$ethernet1_2"));
+            assert!(sub.get("default_value").is_none());
+            assert_eq!(
+                f("layer2-subinterfaces", "$ethernet1_3.20")["parent_interface"],
+                json!("$ethernet1_3")
+            );
+            assert_eq!(
+                f("zones", "TRUST")["network"]["layer3"],
+                json!(["$ethernet1_2.10", "$vlan.30"])
+            );
+            assert_eq!(
+                f("virtual-routers", "default")["interface"],
+                json!(["$ethernet1_1", "$tunnel.1"])
+            );
+            assert_eq!(
+                f("dhcp-interfaces", "$ethernet1_2.10")["name"],
+                json!("$ethernet1_2.10")
+            );
+            let nat = file(&c, "DG-BRANCH", "nat-rules");
+            assert_eq!(
+                nat[0]["source_translation"]["dynamic_ip_and_port"]["interface_address"]
+                    ["interface"],
+                json!("$ethernet1_1")
+            );
+            // No PAN-OS name of an interface is left as a name or a
+            // reference in a folder that sees the interface; it stays as a
+            // `default_value`, and in comments.
+            for (dir, collection, items) in &c.files {
+                if !collection.ends_with("interfaces") {
+                    continue;
+                }
+                for item in items.iter().filter(|i| i["folder"] != json!("All")) {
+                    let name = item["name"].as_str().unwrap_or("$");
+                    assert!(name.starts_with('$'), "{dir}/{collection}: {name}");
+                }
+            }
+            // The rules of a folder that sees the interfaces need none of
+            // them from the tenant.
+            let needed: Vec<&String> = c
+                .report
+                .template_names
+                .iter()
+                .filter(|((_, kind), _)| *kind == "interfaces")
+                .flat_map(|(_, names)| names.iter())
+                .collect();
+            assert!(
+                needed.iter().all(|n| !n.starts_with("$ethernet")),
+                "{needed:?}"
+            );
+        }
+
+        /// Two interfaces whose PAN-OS names give one variable name are
+        /// kept apart, with a line, and each reference follows its own.
+        #[test]
+        fn two_interfaces_never_get_one_variable_name() {
+            let ethernet = "<network><interface><ethernet>\
+                <entry name='ethernet1/1'><comment>a</comment></entry>\
+                <entry name='ethernet1_1'><comment>b</comment></entry>\
+                </ethernet></interface><virtual-router><entry name='vr'><interface>\
+                <member>ethernet1_1</member><member>ethernet1/1</member></interface></entry>\
+                </virtual-router></network>";
+            let doc = format!(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'><reference-templates><member>T</member></reference-templates>\
+                 </entry></device-group><template><entry name='T'><config><devices>\
+                 <entry name='localhost.localdomain'>{ethernet}</entry></devices></config>\
+                 </entry></template></entry></devices></config>"
+            );
+            let c = convert(&xml::parse(&doc).unwrap(), &defaults()).unwrap();
+            let interfaces = file(&c, "DG", "ethernet-interfaces");
+            let pairs: Vec<(&str, &str)> = interfaces
+                .iter()
+                .map(|i| {
+                    (
+                        i["name"].as_str().unwrap(),
+                        i["default_value"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                pairs,
+                [
+                    ("$ethernet1_1", "ethernet1/1"),
+                    ("$ethernet1_1-2", "ethernet1_1")
+                ]
+            );
+            assert_eq!(
+                named(file(&c, "DG", "virtual-routers"), "vr")["interface"],
+                json!(["$ethernet1_1-2", "$ethernet1_1"])
+            );
+            assert_eq!(
+                c.report.notes,
+                [
+                    "interface `ethernet1_1` of folder `DG` is named `$ethernet1_1-2`, because \
+                  `$ethernet1_1` is the name of another interface there"
+                ]
+            );
+            assert!(c
+                .report
+                .render(false)
+                .contains("note: interface `ethernet1_1`"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -8045,7 +8904,7 @@ mod review25 {
 
     fn opts() -> Options {
         Options {
-            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            shared_folder: "ngfw-shared".to_string(),
             ..Options::default()
         }
     }
@@ -8116,7 +8975,7 @@ mod review25 {
                 r["interface"]
                     .as_array()
                     .unwrap()
-                    .contains(&json!("ethernet1/1"))
+                    .contains(&json!("$ethernet1_1"))
             })
             .collect();
         assert_eq!(
@@ -8518,7 +9377,7 @@ mod scale25 {
         doc.push_str("</template-stack></entry></devices></config>");
         let root = xml::parse(&doc).unwrap();
         let opts = Options {
-            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            shared_folder: "ngfw-shared".to_string(),
             ..Options::default()
         };
         let start = std::time::Instant::now();

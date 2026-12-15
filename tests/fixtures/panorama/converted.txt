@@ -1,33 +1,33 @@
-# ngfw-shared/addresses
-- folder: ngfw-shared
+# All/addresses
+- folder: All
   fqdn: www.example.com
   name: FQDN-EXAMPLE
 - description: web server
-  folder: ngfw-shared
+  folder: All
   ip_netmask: "192.0.2.10"
   name: H-192.0.2.10
   tag:
     - WEB
-- folder: ngfw-shared
+- folder: All
   ip_range: "198.51.100.1-198.51.100.20"
   name: RANGE-DOC
-- folder: ngfw-shared
+- folder: All
   ip_wildcard: 10.0.0.0/0.0.255.0
   name: WILDCARD-DOC
-# ngfw-shared/address-groups
+# All/address-groups
 - dynamic:
     filter: "'WEB'"
-  folder: ngfw-shared
+  folder: All
   name: G-DYNAMIC
   tag:
     - WEB
-- folder: ngfw-shared
+- folder: All
   name: G-STATIC
   static:
     - H-192.0.2.10
     - FQDN-EXAMPLE
-# ngfw-shared/services
-- folder: ngfw-shared
+# All/services
+- folder: All
   name: TCP-8443
   protocol:
     tcp:
@@ -35,7 +35,7 @@
   tag:
     - WEB
 - description: alternate ssh
-  folder: ngfw-shared
+  folder: All
   name: TCP-SSH-ALT
   protocol:
     tcp:
@@ -45,79 +45,79 @@
         timewait_timeout: 10
       port: "2222"
       source_port: "1024-65535"
-- folder: ngfw-shared
+- folder: All
   name: UDP-5000
   protocol:
     udp:
       override:
         timeout: 60
       port: "5000"
-# ngfw-shared/service-groups
-- folder: ngfw-shared
+# All/service-groups
+- folder: All
   members:
     - TCP-SSH-ALT
   name: SG-TAGGED
   tag:
     - WEB
-- folder: ngfw-shared
+- folder: All
   members:
     - TCP-8443
     - UDP-5000
   name: SG-WEB
-# ngfw-shared/tags
+# All/tags
 - color: Red
   comments: blocked traffic
-  folder: ngfw-shared
+  folder: All
   name: BLOCK
-- folder: ngfw-shared
+- folder: All
   name: ODD
 - color: Lime
-  folder: ngfw-shared
+  folder: All
   name: WEB
-# ngfw-shared/regions
+# All/regions
 - address:
     - 192.0.2.0/24
-  folder: ngfw-shared
+  folder: All
   geo_location:
     latitude: 37.42
     longitude: -122.08
   name: HQ
-# ngfw-shared/schedules
-- folder: ngfw-shared
+# All/schedules
+- folder: All
   name: NIGHTLY
   schedule_type:
     recurring:
       daily:
         - "01:00-03:00"
-- folder: ngfw-shared
+- folder: All
   name: ONCE
   schedule_type:
     non_recurring:
       - 2026/01/01@00:00-2026/01/02@00:00
-- folder: ngfw-shared
+- folder: All
   name: WORK-HOURS
   schedule_type:
     recurring:
       weekly:
         monday:
           - "08:00-17:00"
-# ngfw-shared/application-filters
+# All/application-filters
 - category:
     - networking
   evasive: true
-  folder: ngfw-shared
+  folder: All
   name: AF-RISKY
   risk:
     - 4
     - 5
-# ngfw-shared/application-groups
-- folder: ngfw-shared
+# All/application-groups
+- folder: All
   members:
     - web-browsing
     - ssl
   name: AG-WEB
-# ngfw-shared/external-dynamic-lists
-- folder: ngfw-shared
+# All/external-dynamic-lists
+- folder: All
   name: EDL-BLOCK
   type:
     ip:
@@ -127,34 +127,34 @@
       recurring:
         five_minute: {}
       url: https://lists.example.com/block.txt
-# ngfw-shared/url-categories
-- folder: ngfw-shared
+# All/url-categories
+- folder: All
   list:
     - www.example.com
   name: Allow
   type: URL List
-# ngfw-shared/hip-objects
+# All/hip-objects
 - description: disk encryption on
   disk_encryption:
     criteria:
       is_installed: true
-  folder: ngfw-shared
+  folder: All
   name: HIP-ENCRYPTED
-# ngfw-shared/hip-profiles
-- folder: ngfw-shared
+# All/hip-profiles
+- folder: All
   match: "\"HIP-ENCRYPTED\""
   name: HIP-MANAGED
-# ngfw-shared/dynamic-user-groups
+# All/dynamic-user-groups
 - description: flagged users
   filter: "'risky'"
-  folder: ngfw-shared
+  folder: All
   name: DUG-RISKY
-# ngfw-shared/syslog-server-profiles
-- folder: ngfw-shared
+# All/syslog-server-profiles
+- folder: All
   name: SYSLOG-1
   server: []
-# ngfw-shared/http-server-profiles
-- folder: ngfw-shared
+# All/http-server-profiles
+- folder: All
   format:
     system:
       name: system-format
@@ -167,22 +167,22 @@
       name: h1
       port: 443
       protocol: HTTPS
-# ngfw-shared/log-forwarding-profiles
-- folder: ngfw-shared
+# All/log-forwarding-profiles
+- folder: All
   match_list:
     - filter: All Logs
       log_type: traffic
       name: traffic
   name: default
-# ngfw-shared/system-match-list
+# All/system-match-list
 - filter: (severity geq critical)
-  folder: ngfw-shared
+  folder: All
   name: SYS-CRITICAL
   send_http:
     - HTTP-HOOK
   send_to_panorama: true
-# ngfw-shared/sdwan-path-quality-profiles
-- folder: ngfw-shared
+# All/sdwan-path-quality-profiles
+- folder: All
   metric:
     latency:
       sensitivity: high
@@ -191,15 +191,15 @@
       sensitivity: high
       threshold: 1
   name: PQ-VOICE
-# ngfw-shared/sdwan-traffic-distribution-profiles
-- folder: ngfw-shared
+# All/sdwan-traffic-distribution-profiles
+- folder: All
   link_tags:
     - name: broadband
       weight: 100
   name: TD-BEST
   traffic_distribution: Best Available Path
-# ngfw-shared/anti-spyware-profiles
-- folder: ngfw-shared
+# All/anti-spyware-profiles
+- folder: All
   name: Alert-Only-AS
   rules:
     - action:
@@ -211,7 +211,7 @@
         - any
       threat_name: any
 - cloud_inline_analysis: true
-  folder: ngfw-shared
+  folder: All
   mica_engine_spyware_enabled:
     - inline_policy_action: alert
       name: HTTP Command and Control detector
@@ -238,8 +238,8 @@
         default: {}
       name: "10001"
       packet_capture: disable
-# ngfw-shared/vulnerability-protection-profiles
-- folder: ngfw-shared
+# All/vulnerability-protection-profiles
+- folder: All
   name: Mixed-VP
   rules:
     - action:
@@ -274,7 +274,7 @@
         - name: "192.0.2.50"
       name: "30001"
       packet_capture: disable
-- folder: ngfw-shared
+- folder: All
   name: Outbound-VP
   rules:
     - action:
@@ -290,9 +290,9 @@
       threat_name: any
       vendor_id:
         - any
-# ngfw-shared/wildfire-anti-virus-profiles
+# All/wildfire-anti-virus-profiles
 - description: mail wildfire
-  folder: ngfw-shared
+  folder: All
   mlav_exception:
     - description: false positive
       filename: invented.exe
@@ -305,9 +305,9 @@
         - smtp
       direction: both
       name: mail
-- folder: ngfw-shared
+- folder: All
   name: Outbound-AV
-- folder: ngfw-shared
+- folder: All
   name: Outbound-WF
   rules:
     - analysis: public-cloud
@@ -317,13 +317,13 @@
       file_type:
         - any
       name: All
-# ngfw-shared/dns-security-profiles
+# All/dns-security-profiles
 - botnet_domains:
     sinkhole: {}
-  folder: ngfw-shared
+  folder: All
   name: Outbound-AS
-# ngfw-shared/file-blocking-profiles
-- folder: ngfw-shared
+# All/file-blocking-profiles
+- folder: All
   name: Outbound-FB
   rules:
     - action: block
@@ -334,7 +334,7 @@
         - exe
         - dll
       name: Block-PE
-# ngfw-shared/url-access-profiles
+# All/url-access-profiles
 - alert:
     - news
   cloud_inline_cat: true
@@ -344,7 +344,7 @@
     log_severity: medium
     mode:
       disabled: {}
-  folder: ngfw-shared
+  folder: All
   local_inline_cat: true
   log_http_hdr_referer: true
   log_http_hdr_user_agent: true
@@ -359,12 +359,12 @@
     log_severity: high
     mode:
       ip_user: {}
-  folder: ngfw-shared
+  folder: All
   log_http_hdr_xff: true
   name: Outbound-URL
-# ngfw-shared/data-objects
+# All/data-objects
 - description: card numbers
-  folder: ngfw-shared
+  folder: All
   name: DO-CARDS
   pattern_type:
     predefined:
@@ -372,9 +372,9 @@
         - file_type:
             - any
           name: credit-card-numbers
-# ngfw-shared/data-filtering-profiles
+# All/data-filtering-profiles
 - data_capture: true
-  folder: ngfw-shared
+  folder: All
   name: DF-1
   rules:
     - alert_threshold: 1
@@ -387,15 +387,15 @@
         - any
       log_severity: high
       name: r1
-# ngfw-shared/decryption-profiles
-- folder: ngfw-shared
+# All/decryption-profiles
+- folder: All
   name: Decrypt-Default
   ssl_forward_proxy:
     block_expired_certificate: true
   ssl_protocol_settings:
     enc_algo_rc4: false
     min_version: tls1-2
-- folder: ngfw-shared
+- folder: All
   name: Decrypt-Full
   ssl_forward_proxy:
     block_expired_certificate: true
@@ -416,7 +416,7 @@
     keyxchg_algo_rsa: false
     max_version: max
     min_version: tls1-2
-# ngfw-shared/dos-protection-profiles
+# All/dos-protection-profiles
 - description: per source
   flood:
     tcp_syn:
@@ -427,15 +427,15 @@
         block:
           duration: 300
         maximal_rate: 40000
-  folder: ngfw-shared
+  folder: All
   name: DOS-CLASSIFIED
   resource:
     sessions:
       enabled: true
       max_concurrent_limit: 32768
   type: classified
-# ngfw-shared/profile-groups
-- folder: ngfw-shared
+# All/profile-groups
+- folder: All
   name: AV-Only
   virus_and_wildfire_analysis:
     - Mail-AV
@@ -443,13 +443,13 @@
     - DF-1
   dns_security:
     - DNS-1
-  folder: ngfw-shared
+  folder: All
   name: Data-And-DNS
 - dns_security:
     - Outbound-AS
   file_blocking:
     - Outbound-FB
-  folder: ngfw-shared
+  folder: All
   name: Outbound
   spyware:
     - Outbound-AS
@@ -459,7 +459,7 @@
     - Outbound-WF
   vulnerability:
     - Outbound-VP
-# ngfw-shared/security-rules
+# All/security-rules
 - action: deny
   application:
     - any
@@ -470,7 +470,7 @@
   destination_hip:
     - any
   disabled: false
-  folder: ngfw-shared
+  folder: All
   from:
     - any
   log_end: true
@@ -488,7 +488,7 @@
     - BLOCK
   to:
     - any
-# ngfw-shared/security-rules-post
+# All/security-rules-post
 - action: allow
   application:
     - any
@@ -496,7 +496,7 @@
     - any
   destination:
     - any
-  folder: ngfw-shared
+  folder: All
   from:
     - any
   log_setting: default
@@ -509,11 +509,11 @@
     - any
   to:
     - any
-# ngfw-shared/anti-spyware-signatures
+# All/anti-spyware-signatures
 - default_action:
     drop: {}
   direction: client2server
-  folder: ngfw-shared
+  folder: All
   severity: high
   signature:
     standard:
@@ -530,34 +530,34 @@
         scope: protocol-data-unit
   threat_id: "15001"
   threatname: invented-beacon
-# ngfw-shared/applications
+# All/applications
 - category: business-systems
   default:
     port:
       - tcp/7777
   description: an invented application
   evasive_behavior: false
-  folder: ngfw-shared
+  folder: All
   name: invented-app
   risk: 2
   subcategory: database
   technology: client-server
-# ngfw-shared/vulnerability-protection-signatures
+# All/vulnerability-protection-signatures
 - affected_host:
     server: true
   cve:
     - CVE-0000-0001
   direction: client2server
-  folder: ngfw-shared
+  folder: All
   severity: critical
   threat_id: "41001"
   threatname: invented-overflow
 # DG-BRANCH/addresses
-- folder: ngfw-shared
+- folder: All
   fqdn: www.example.com
   name: FQDN-EXAMPLE
 - description: web server
-  folder: ngfw-shared
+  folder: All
   ip_netmask: "192.0.2.10"
   name: H-192.0.2.10
   tag:
@@ -565,26 +565,26 @@
 - folder: DG-BRANCH
   ip_netmask: 203.0.113.0/24
   name: N-BRANCH
-- folder: ngfw-shared
+- folder: All
   ip_range: "198.51.100.1-198.51.100.20"
   name: RANGE-DOC
-- folder: ngfw-shared
+- folder: All
   ip_wildcard: 10.0.0.0/0.0.255.0
   name: WILDCARD-DOC
 # DG-BRANCH/address-groups
 - dynamic:
     filter: "'WEB'"
-  folder: ngfw-shared
+  folder: All
   name: G-DYNAMIC
   tag:
     - WEB
-- folder: ngfw-shared
+- folder: All
   name: G-STATIC
   static:
     - H-192.0.2.10
     - FQDN-EXAMPLE
 # DG-BRANCH/services
-- folder: ngfw-shared
+- folder: All
   name: TCP-8443
   protocol:
     tcp:
@@ -592,7 +592,7 @@
   tag:
     - WEB
 - description: alternate ssh
-  folder: ngfw-shared
+  folder: All
   name: TCP-SSH-ALT
   protocol:
     tcp:
@@ -602,7 +602,7 @@
         timewait_timeout: 10
       port: "2222"
       source_port: "1024-65535"
-- folder: ngfw-shared
+- folder: All
   name: UDP-5000
   protocol:
     udp:
@@ -610,13 +610,13 @@
         timeout: 60
       port: "5000"
 # DG-BRANCH/service-groups
-- folder: ngfw-shared
+- folder: All
   members:
     - TCP-SSH-ALT
   name: SG-TAGGED
   tag:
     - WEB
-- folder: ngfw-shared
+- folder: All
   members:
     - TCP-8443
     - UDP-5000
@@ -624,34 +624,34 @@
 # DG-BRANCH/tags
 - color: Red
   comments: blocked traffic
-  folder: ngfw-shared
+  folder: All
   name: BLOCK
-- folder: ngfw-shared
+- folder: All
   name: ODD
 - color: Lime
-  folder: ngfw-shared
+  folder: All
   name: WEB
 # DG-BRANCH/regions
 - address:
     - 192.0.2.0/24
-  folder: ngfw-shared
+  folder: All
   geo_location:
     latitude: 37.42
     longitude: -122.08
   name: HQ
 # DG-BRANCH/schedules
-- folder: ngfw-shared
+- folder: All
   name: NIGHTLY
   schedule_type:
     recurring:
       daily:
         - "01:00-03:00"
-- folder: ngfw-shared
+- folder: All
   name: ONCE
   schedule_type:
     non_recurring:
       - 2026/01/01@00:00-2026/01/02@00:00
-- folder: ngfw-shared
+- folder: All
   name: WORK-HOURS
   schedule_type:
     recurring:
@@ -681,19 +681,19 @@
 - category:
     - networking
   evasive: true
-  folder: ngfw-shared
+  folder: All
   name: AF-RISKY
   risk:
     - 4
     - 5
 # DG-BRANCH/application-groups
-- folder: ngfw-shared
+- folder: All
   members:
     - web-browsing
     - ssl
   name: AG-WEB
 # DG-BRANCH/external-dynamic-lists
-- folder: ngfw-shared
+- folder: All
   name: EDL-BLOCK
   type:
     ip:
@@ -704,7 +704,7 @@
         five_minute: {}
       url: https://lists.example.com/block.txt
 # DG-BRANCH/url-categories
-- folder: ngfw-shared
+- folder: All
   list:
     - www.example.com
   name: Allow
@@ -714,19 +714,19 @@
   disk_encryption:
     criteria:
       is_installed: true
-  folder: ngfw-shared
+  folder: All
   name: HIP-ENCRYPTED
 # DG-BRANCH/hip-profiles
-- folder: ngfw-shared
+- folder: All
   match: "\"HIP-ENCRYPTED\""
   name: HIP-MANAGED
 # DG-BRANCH/dynamic-user-groups
 - description: flagged users
   filter: "'risky'"
-  folder: ngfw-shared
+  folder: All
   name: DUG-RISKY
 # DG-BRANCH/syslog-server-profiles
-- folder: ngfw-shared
+- folder: All
   name: SYSLOG-1
   server: []
 - folder: DG-BRANCH
@@ -739,7 +739,7 @@
       server: "192.0.2.80"
       transport: UDP
 # DG-BRANCH/http-server-profiles
-- folder: ngfw-shared
+- folder: All
   format:
     system:
       name: system-format
@@ -753,7 +753,7 @@
       port: 443
       protocol: HTTPS
 # DG-BRANCH/log-forwarding-profiles
-- folder: ngfw-shared
+- folder: All
   match_list:
     - filter: All Logs
       log_type: traffic
@@ -767,7 +767,7 @@
     - TPL-SYSLOG
 # DG-BRANCH/system-match-list
 - filter: (severity geq critical)
-  folder: ngfw-shared
+  folder: All
   name: SYS-CRITICAL
   send_http:
     - HTTP-HOOK
@@ -855,52 +855,58 @@
   tcp_timestamp_strip: true
 # DG-BRANCH/ethernet-interfaces
 - comment: untrust
+  default_value: ethernet1/1
   folder: DG-BRANCH
   layer3:
     interface_management_profile: MGMT-PING
     ip:
       - name: 198.51.100.2/24
   link_speed: "1000"
-  name: ethernet1/1
-- folder: DG-BRANCH
+  name: $ethernet1_1
+- default_value: ethernet1/2
+  folder: DG-BRANCH
   layer3:
     dhcp_client:
       create_default_route: false
-  name: ethernet1/2
-- folder: DG-BRANCH
-  layer2: {}
-  name: ethernet1/3
-- aggregate_group: ae1
+  name: $ethernet1_2
+- default_value: ethernet1/3
   folder: DG-BRANCH
-  name: ethernet1/4
-- folder: DG-BRANCH
-  name: ethernet1/5
+  layer2: {}
+  name: $ethernet1_3
+- aggregate_group: $ae1
+  default_value: ethernet1/4
+  folder: DG-BRANCH
+  name: $ethernet1_4
+- default_value: ethernet1/5
+  folder: DG-BRANCH
+  name: $ethernet1_5
   tap: {}
 # DG-BRANCH/aggregate-interfaces
-- folder: DG-BRANCH
+- default_value: ae1
+  folder: DG-BRANCH
   layer3:
     ip:
       - name: 203.0.113.1/30
     lacp:
       enable: true
       mode: active
-  name: ae1
+  name: $ae1
 # DG-BRANCH/layer2-subinterfaces
 - folder: DG-BRANCH
-  name: ethernet1/3.20
-  parent_interface: ethernet1/3
+  name: $ethernet1_3.20
+  parent_interface: $ethernet1_3
   vlan_tag: "20"
 # DG-BRANCH/layer3-subinterfaces
 - folder: DG-BRANCH
-  name: ae1.5
-  parent_interface: ae1
+  name: $ae1.5
+  parent_interface: $ae1
   tag: 5
 - comment: users
   folder: DG-BRANCH
   ip:
     - name: 192.0.2.1/26
-  name: ethernet1/2.10
-  parent_interface: ethernet1/2
+  name: $ethernet1_2.10
+  parent_interface: $ethernet1_2
   tag: 10
 # DG-BRANCH/vlan-interfaces
 - default_value: vlan.30
@@ -921,7 +927,7 @@
   name: $tunnel.1
 # DG-BRANCH/dhcp-interfaces
 - folder: DG-BRANCH
-  name: ethernet1/2.10
+  name: $ethernet1_2.10
   server:
     ip_pool:
       - "192.0.2.10-192.0.2.50"
@@ -936,7 +942,7 @@
   name: TRUST
   network:
     layer3:
-      - ethernet1/2.10
+      - $ethernet1_2.10
       - $vlan.30
     zone_protection_profile: ZP-DEFAULT
 - folder: DG-BRANCH
@@ -972,7 +978,7 @@
       key: <secret not exported>
   folder: DG-BRANCH
   local_address:
-    interface: ethernet1/1
+    interface: $ethernet1_1
   name: GW-HUB
   peer_address:
     ip: "203.0.113.9"
@@ -998,7 +1004,7 @@
 # DG-BRANCH/gre-tunnels
 - folder: DG-BRANCH
   local_address:
-    interface: ethernet1/1
+    interface: $ethernet1_1
   name: GRE-1
   peer_address:
     ip: "203.0.113.10"
@@ -1010,7 +1016,7 @@
   enabled: true
   folder: DG-BRANCH
   interface:
-    - ethernet1/2.10
+    - $ethernet1_2.10
   name: DNS-PROXY
 # DG-BRANCH/qos-profiles
 - aggregate_bandwidth:
@@ -1040,20 +1046,20 @@
 # DG-BRANCH/virtual-routers
 - folder: DG-BRANCH
   interface:
-    - ethernet1/1
+    - $ethernet1_1
     - $tunnel.1
   name: default
   routing_table:
     ip:
       static_route:
         - destination: 0.0.0.0/0
-          interface: ethernet1/1
+          interface: $ethernet1_1
           metric: 10
           name: default-route
           nexthop:
             ip_address: "198.51.100.1"
 # DG-BRANCH/sdwan-path-quality-profiles
-- folder: ngfw-shared
+- folder: All
   metric:
     latency:
       sensitivity: high
@@ -1063,14 +1069,14 @@
       threshold: 1
   name: PQ-VOICE
 # DG-BRANCH/sdwan-traffic-distribution-profiles
-- folder: ngfw-shared
+- folder: All
   link_tags:
     - name: broadband
       weight: 100
   name: TD-BEST
   traffic_distribution: Best Available Path
 # DG-BRANCH/anti-spyware-profiles
-- folder: ngfw-shared
+- folder: All
   name: Alert-Only-AS
   rules:
     - action:
@@ -1082,7 +1088,7 @@
         - any
       threat_name: any
 - cloud_inline_analysis: true
-  folder: ngfw-shared
+  folder: All
   mica_engine_spyware_enabled:
     - inline_policy_action: alert
       name: HTTP Command and Control detector
@@ -1110,7 +1116,7 @@
       name: "10001"
       packet_capture: disable
 # DG-BRANCH/vulnerability-protection-profiles
-- folder: ngfw-shared
+- folder: All
   name: Mixed-VP
   rules:
     - action:
@@ -1145,7 +1151,7 @@
         - name: "192.0.2.50"
       name: "30001"
       packet_capture: disable
-- folder: ngfw-shared
+- folder: All
   name: Outbound-VP
   rules:
     - action:
@@ -1163,7 +1169,7 @@
         - any
 # DG-BRANCH/wildfire-anti-virus-profiles
 - description: mail wildfire
-  folder: ngfw-shared
+  folder: All
   mlav_exception:
     - description: false positive
       filename: invented.exe
@@ -1176,9 +1182,9 @@
         - smtp
       direction: both
       name: mail
-- folder: ngfw-shared
+- folder: All
   name: Outbound-AV
-- folder: ngfw-shared
+- folder: All
   name: Outbound-WF
   rules:
     - analysis: public-cloud
@@ -1191,10 +1197,10 @@
 # DG-BRANCH/dns-security-profiles
 - botnet_domains:
     sinkhole: {}
-  folder: ngfw-shared
+  folder: All
   name: Outbound-AS
 # DG-BRANCH/file-blocking-profiles
-- folder: ngfw-shared
+- folder: All
   name: Outbound-FB
   rules:
     - action: block
@@ -1215,7 +1221,7 @@
     log_severity: medium
     mode:
       disabled: {}
-  folder: ngfw-shared
+  folder: All
   local_inline_cat: true
   log_http_hdr_referer: true
   log_http_hdr_user_agent: true
@@ -1230,12 +1236,12 @@
     log_severity: high
     mode:
       ip_user: {}
-  folder: ngfw-shared
+  folder: All
   log_http_hdr_xff: true
   name: Outbound-URL
 # DG-BRANCH/data-objects
 - description: card numbers
-  folder: ngfw-shared
+  folder: All
   name: DO-CARDS
   pattern_type:
     predefined:
@@ -1245,7 +1251,7 @@
           name: credit-card-numbers
 # DG-BRANCH/data-filtering-profiles
 - data_capture: true
-  folder: ngfw-shared
+  folder: All
   name: DF-1
   rules:
     - alert_threshold: 1
@@ -1259,14 +1265,14 @@
       log_severity: high
       name: r1
 # DG-BRANCH/decryption-profiles
-- folder: ngfw-shared
+- folder: All
   name: Decrypt-Default
   ssl_forward_proxy:
     block_expired_certificate: true
   ssl_protocol_settings:
     enc_algo_rc4: false
     min_version: tls1-2
-- folder: ngfw-shared
+- folder: All
   name: Decrypt-Full
   ssl_forward_proxy:
     block_expired_certificate: true
@@ -1298,7 +1304,7 @@
         block:
           duration: 300
         maximal_rate: 40000
-  folder: ngfw-shared
+  folder: All
   name: DOS-CLASSIFIED
   resource:
     sessions:
@@ -1306,7 +1312,7 @@
       max_concurrent_limit: 32768
   type: classified
 # DG-BRANCH/profile-groups
-- folder: ngfw-shared
+- folder: All
   name: AV-Only
   virus_and_wildfire_analysis:
     - Mail-AV
@@ -1314,13 +1320,13 @@
     - DF-1
   dns_security:
     - DNS-1
-  folder: ngfw-shared
+  folder: All
   name: Data-And-DNS
 - dns_security:
     - Outbound-AS
   file_blocking:
     - Outbound-FB
-  folder: ngfw-shared
+  folder: All
   name: Outbound
   spyware:
     - Outbound-AS
@@ -1355,7 +1361,7 @@
   destination_hip:
     - any
   disabled: false
-  folder: ngfw-shared
+  folder: All
   from:
     - any
   log_end: true
@@ -1519,10 +1525,10 @@
   source_translation:
     dynamic_ip_and_port:
       interface_address:
-        interface: ethernet1/1
+        interface: $ethernet1_1
   to:
     - UNTRUST
-  to_interface: ethernet1/1
+  to_interface: $ethernet1_1
 - destination:
     - N-BRANCH
   destination_translation:
@@ -1592,7 +1598,7 @@
 # DG-BRANCH/pbf-rules
 - action:
     forward:
-      egress_interface: ethernet1/2
+      egress_interface: $ethernet1_2
       nexthop:
         ip_address: "192.0.2.1"
   application:
@@ -1696,7 +1702,7 @@
 - default_action:
     drop: {}
   direction: client2server
-  folder: ngfw-shared
+  folder: All
   severity: high
   signature:
     standard:
@@ -1790,7 +1796,7 @@
       - tcp/7777
   description: an invented application
   evasive_behavior: false
-  folder: ngfw-shared
+  folder: All
   name: invented-app
   risk: 2
   subcategory: database
@@ -1801,16 +1807,16 @@
   cve:
     - CVE-0000-0001
   direction: client2server
-  folder: ngfw-shared
+  folder: All
   severity: critical
   threat_id: "41001"
   threatname: invented-overflow
 # DG-STORE/addresses
-- folder: ngfw-shared
+- folder: All
   fqdn: www.example.com
   name: FQDN-EXAMPLE
 - description: web server
-  folder: ngfw-shared
+  folder: All
   ip_netmask: "192.0.2.10"
   name: H-192.0.2.10
   tag:
@@ -1818,26 +1824,26 @@
 - folder: DG-BRANCH
   ip_netmask: 203.0.113.0/24
   name: N-BRANCH
-- folder: ngfw-shared
+- folder: All
   ip_range: "198.51.100.1-198.51.100.20"
   name: RANGE-DOC
-- folder: ngfw-shared
+- folder: All
   ip_wildcard: 10.0.0.0/0.0.255.0
   name: WILDCARD-DOC
 # DG-STORE/address-groups
 - dynamic:
     filter: "'WEB'"
-  folder: ngfw-shared
+  folder: All
   name: G-DYNAMIC
   tag:
     - WEB
-- folder: ngfw-shared
+- folder: All
   name: G-STATIC
   static:
     - H-192.0.2.10
     - FQDN-EXAMPLE
 # DG-STORE/services
-- folder: ngfw-shared
+- folder: All
   name: TCP-8443
   protocol:
     tcp:
@@ -1845,7 +1851,7 @@
   tag:
     - WEB
 - description: alternate ssh
-  folder: ngfw-shared
+  folder: All
   name: TCP-SSH-ALT
   protocol:
     tcp:
@@ -1855,7 +1861,7 @@
         timewait_timeout: 10
       port: "2222"
       source_port: "1024-65535"
-- folder: ngfw-shared
+- folder: All
   name: UDP-5000
   protocol:
     udp:
@@ -1863,13 +1869,13 @@
         timeout: 60
       port: "5000"
 # DG-STORE/service-groups
-- folder: ngfw-shared
+- folder: All
   members:
     - TCP-SSH-ALT
   name: SG-TAGGED
   tag:
     - WEB
-- folder: ngfw-shared
+- folder: All
   members:
     - TCP-8443
     - UDP-5000
@@ -1877,37 +1883,37 @@
 # DG-STORE/tags
 - color: Red
   comments: blocked traffic
-  folder: ngfw-shared
+  folder: All
   name: BLOCK
-- folder: ngfw-shared
+- folder: All
   name: ODD
 - color: Azure Blue
   folder: DG-STORE
   name: STORE
 - color: Lime
-  folder: ngfw-shared
+  folder: All
   name: WEB
 # DG-STORE/regions
 - address:
     - 192.0.2.0/24
-  folder: ngfw-shared
+  folder: All
   geo_location:
     latitude: 37.42
     longitude: -122.08
   name: HQ
 # DG-STORE/schedules
-- folder: ngfw-shared
+- folder: All
   name: NIGHTLY
   schedule_type:
     recurring:
       daily:
         - "01:00-03:00"
-- folder: ngfw-shared
+- folder: All
   name: ONCE
   schedule_type:
     non_recurring:
       - 2026/01/01@00:00-2026/01/02@00:00
-- folder: ngfw-shared
+- folder: All
   name: WORK-HOURS
   schedule_type:
     recurring:
@@ -1937,19 +1943,19 @@
 - category:
     - networking
   evasive: true
-  folder: ngfw-shared
+  folder: All
   name: AF-RISKY
   risk:
     - 4
     - 5
 # DG-STORE/application-groups
-- folder: ngfw-shared
+- folder: All
   members:
     - web-browsing
     - ssl
   name: AG-WEB
 # DG-STORE/external-dynamic-lists
-- folder: ngfw-shared
+- folder: All
   name: EDL-BLOCK
   type:
     ip:
@@ -1960,7 +1966,7 @@
         five_minute: {}
       url: https://lists.example.com/block.txt
 # DG-STORE/url-categories
-- folder: ngfw-shared
+- folder: All
   list:
     - www.example.com
   name: Allow
@@ -1970,19 +1976,19 @@
   disk_encryption:
     criteria:
       is_installed: true
-  folder: ngfw-shared
+  folder: All
   name: HIP-ENCRYPTED
 # DG-STORE/hip-profiles
-- folder: ngfw-shared
+- folder: All
   match: "\"HIP-ENCRYPTED\""
   name: HIP-MANAGED
 # DG-STORE/dynamic-user-groups
 - description: flagged users
   filter: "'risky'"
-  folder: ngfw-shared
+  folder: All
   name: DUG-RISKY
 # DG-STORE/syslog-server-profiles
-- folder: ngfw-shared
+- folder: All
   name: SYSLOG-1
   server: []
 - folder: DG-BRANCH
@@ -1995,7 +2001,7 @@
       server: "192.0.2.80"
       transport: UDP
 # DG-STORE/http-server-profiles
-- folder: ngfw-shared
+- folder: All
   format:
     system:
       name: system-format
@@ -2009,7 +2015,7 @@
       port: 443
       protocol: HTTPS
 # DG-STORE/log-forwarding-profiles
-- folder: ngfw-shared
+- folder: All
   match_list:
     - filter: All Logs
       log_type: traffic
@@ -2023,7 +2029,7 @@
     - TPL-SYSLOG
 # DG-STORE/system-match-list
 - filter: (severity geq critical)
-  folder: ngfw-shared
+  folder: All
   name: SYS-CRITICAL
   send_http:
     - HTTP-HOOK
@@ -2111,52 +2117,58 @@
   tcp_timestamp_strip: true
 # DG-STORE/ethernet-interfaces
 - comment: untrust
+  default_value: ethernet1/1
   folder: DG-BRANCH
   layer3:
     interface_management_profile: MGMT-PING
     ip:
       - name: 198.51.100.2/24
   link_speed: "1000"
-  name: ethernet1/1
-- folder: DG-BRANCH
+  name: $ethernet1_1
+- default_value: ethernet1/2
+  folder: DG-BRANCH
   layer3:
     dhcp_client:
       create_default_route: false
-  name: ethernet1/2
-- folder: DG-BRANCH
-  layer2: {}
-  name: ethernet1/3
-- aggregate_group: ae1
+  name: $ethernet1_2
+- default_value: ethernet1/3
   folder: DG-BRANCH
-  name: ethernet1/4
-- folder: DG-BRANCH
-  name: ethernet1/5
+  layer2: {}
+  name: $ethernet1_3
+- aggregate_group: $ae1
+  default_value: ethernet1/4
+  folder: DG-BRANCH
+  name: $ethernet1_4
+- default_value: ethernet1/5
+  folder: DG-BRANCH
+  name: $ethernet1_5
   tap: {}
 # DG-STORE/aggregate-interfaces
-- folder: DG-BRANCH
+- default_value: ae1
+  folder: DG-BRANCH
   layer3:
     ip:
       - name: 203.0.113.1/30
     lacp:
       enable: true
       mode: active
-  name: ae1
+  name: $ae1
 # DG-STORE/layer2-subinterfaces
 - folder: DG-BRANCH
-  name: ethernet1/3.20
-  parent_interface: ethernet1/3
+  name: $ethernet1_3.20
+  parent_interface: $ethernet1_3
   vlan_tag: "20"
 # DG-STORE/layer3-subinterfaces
 - folder: DG-BRANCH
-  name: ae1.5
-  parent_interface: ae1
+  name: $ae1.5
+  parent_interface: $ae1
   tag: 5
 - comment: users
   folder: DG-BRANCH
   ip:
     - name: 192.0.2.1/26
-  name: ethernet1/2.10
-  parent_interface: ethernet1/2
+  name: $ethernet1_2.10
+  parent_interface: $ethernet1_2
   tag: 10
 # DG-STORE/vlan-interfaces
 - default_value: vlan.30
@@ -2177,7 +2189,7 @@
   name: $tunnel.1
 # DG-STORE/dhcp-interfaces
 - folder: DG-BRANCH
-  name: ethernet1/2.10
+  name: $ethernet1_2.10
   server:
     ip_pool:
       - "192.0.2.10-192.0.2.50"
@@ -2192,7 +2204,7 @@
   name: TRUST
   network:
     layer3:
-      - ethernet1/2.10
+      - $ethernet1_2.10
       - $vlan.30
     zone_protection_profile: ZP-DEFAULT
 - folder: DG-BRANCH
@@ -2228,7 +2240,7 @@
       key: <secret not exported>
   folder: DG-BRANCH
   local_address:
-    interface: ethernet1/1
+    interface: $ethernet1_1
   name: GW-HUB
   peer_address:
     ip: "203.0.113.9"
@@ -2254,7 +2266,7 @@
 # DG-STORE/gre-tunnels
 - folder: DG-BRANCH
   local_address:
-    interface: ethernet1/1
+    interface: $ethernet1_1
   name: GRE-1
   peer_address:
     ip: "203.0.113.10"
@@ -2266,7 +2278,7 @@
   enabled: true
   folder: DG-BRANCH
   interface:
-    - ethernet1/2.10
+    - $ethernet1_2.10
   name: DNS-PROXY
 # DG-STORE/qos-profiles
 - aggregate_bandwidth:
@@ -2296,20 +2308,20 @@
 # DG-STORE/virtual-routers
 - folder: DG-BRANCH
   interface:
-    - ethernet1/1
+    - $ethernet1_1
     - $tunnel.1
   name: default
   routing_table:
     ip:
       static_route:
         - destination: 0.0.0.0/0
-          interface: ethernet1/1
+          interface: $ethernet1_1
           metric: 10
           name: default-route
           nexthop:
             ip_address: "198.51.100.1"
 # DG-STORE/sdwan-path-quality-profiles
-- folder: ngfw-shared
+- folder: All
   metric:
     latency:
       sensitivity: high
@@ -2319,14 +2331,14 @@
       threshold: 1
   name: PQ-VOICE
 # DG-STORE/sdwan-traffic-distribution-profiles
-- folder: ngfw-shared
+- folder: All
   link_tags:
     - name: broadband
       weight: 100
   name: TD-BEST
   traffic_distribution: Best Available Path
 # DG-STORE/anti-spyware-profiles
-- folder: ngfw-shared
+- folder: All
   name: Alert-Only-AS
   rules:
     - action:
@@ -2338,7 +2350,7 @@
         - any
       threat_name: any
 - cloud_inline_analysis: true
-  folder: ngfw-shared
+  folder: All
   mica_engine_spyware_enabled:
     - inline_policy_action: alert
       name: HTTP Command and Control detector
@@ -2366,7 +2378,7 @@
       name: "10001"
       packet_capture: disable
 # DG-STORE/vulnerability-protection-profiles
-- folder: ngfw-shared
+- folder: All
   name: Mixed-VP
   rules:
     - action:
@@ -2401,7 +2413,7 @@
         - name: "192.0.2.50"
       name: "30001"
       packet_capture: disable
-- folder: ngfw-shared
+- folder: All
   name: Outbound-VP
   rules:
     - action:
@@ -2419,7 +2431,7 @@
         - any
 # DG-STORE/wildfire-anti-virus-profiles
 - description: mail wildfire
-  folder: ngfw-shared
+  folder: All
   mlav_exception:
     - description: false positive
       filename: invented.exe
@@ -2432,9 +2444,9 @@
         - smtp
       direction: both
       name: mail
-- folder: ngfw-shared
+- folder: All
   name: Outbound-AV
-- folder: ngfw-shared
+- folder: All
   name: Outbound-WF
   rules:
     - analysis: public-cloud
@@ -2447,10 +2459,10 @@
 # DG-STORE/dns-security-profiles
 - botnet_domains:
     sinkhole: {}
-  folder: ngfw-shared
+  folder: All
   name: Outbound-AS
 # DG-STORE/file-blocking-profiles
-- folder: ngfw-shared
+- folder: All
   name: Outbound-FB
   rules:
     - action: block
@@ -2471,7 +2483,7 @@
     log_severity: medium
     mode:
       disabled: {}
-  folder: ngfw-shared
+  folder: All
   local_inline_cat: true
   log_http_hdr_referer: true
   log_http_hdr_user_agent: true
@@ -2486,12 +2498,12 @@
     log_severity: high
     mode:
       ip_user: {}
-  folder: ngfw-shared
+  folder: All
   log_http_hdr_xff: true
   name: Outbound-URL
 # DG-STORE/data-objects
 - description: card numbers
-  folder: ngfw-shared
+  folder: All
   name: DO-CARDS
   pattern_type:
     predefined:
@@ -2501,7 +2513,7 @@
           name: credit-card-numbers
 # DG-STORE/data-filtering-profiles
 - data_capture: true
-  folder: ngfw-shared
+  folder: All
   name: DF-1
   rules:
     - alert_threshold: 1
@@ -2515,14 +2527,14 @@
       log_severity: high
       name: r1
 # DG-STORE/decryption-profiles
-- folder: ngfw-shared
+- folder: All
   name: Decrypt-Default
   ssl_forward_proxy:
     block_expired_certificate: true
   ssl_protocol_settings:
     enc_algo_rc4: false
     min_version: tls1-2
-- folder: ngfw-shared
+- folder: All
   name: Decrypt-Full
   ssl_forward_proxy:
     block_expired_certificate: true
@@ -2554,7 +2566,7 @@
         block:
           duration: 300
         maximal_rate: 40000
-  folder: ngfw-shared
+  folder: All
   name: DOS-CLASSIFIED
   resource:
     sessions:
@@ -2562,7 +2574,7 @@
       max_concurrent_limit: 32768
   type: classified
 # DG-STORE/profile-groups
-- folder: ngfw-shared
+- folder: All
   name: AV-Only
   virus_and_wildfire_analysis:
     - Mail-AV
@@ -2570,13 +2582,13 @@
     - DF-1
   dns_security:
     - DNS-1
-  folder: ngfw-shared
+  folder: All
   name: Data-And-DNS
 - dns_security:
     - Outbound-AS
   file_blocking:
     - Outbound-FB
-  folder: ngfw-shared
+  folder: All
   name: Outbound
   spyware:
     - Outbound-AS
@@ -2611,7 +2623,7 @@
   destination_hip:
     - any
   disabled: false
-  folder: ngfw-shared
+  folder: All
   from:
     - any
   log_end: true
@@ -2808,10 +2820,10 @@
   source_translation:
     dynamic_ip_and_port:
       interface_address:
-        interface: ethernet1/1
+        interface: $ethernet1_1
   to:
     - UNTRUST
-  to_interface: ethernet1/1
+  to_interface: $ethernet1_1
 - destination:
     - N-BRANCH
   destination_translation:
@@ -2893,7 +2905,7 @@
 # DG-STORE/pbf-rules
 - action:
     forward:
-      egress_interface: ethernet1/2
+      egress_interface: $ethernet1_2
       nexthop:
         ip_address: "192.0.2.1"
   application:
@@ -3013,7 +3025,7 @@
 - default_action:
     drop: {}
   direction: client2server
-  folder: ngfw-shared
+  folder: All
   severity: high
   signature:
     standard:
@@ -3107,7 +3119,7 @@
       - tcp/7777
   description: an invented application
   evasive_behavior: false
-  folder: ngfw-shared
+  folder: All
   name: invented-app
   risk: 2
   subcategory: database
@@ -3118,7 +3130,7 @@
   cve:
     - CVE-0000-0001
   direction: client2server
-  folder: ngfw-shared
+  folder: All
   severity: critical
   threat_id: "41001"
   threatname: invented-overflow

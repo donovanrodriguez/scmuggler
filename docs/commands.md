@@ -537,20 +537,43 @@ scmuggler diff ./pano-snapshot tenant:prod
 scmuggler import --tenant prod --from ./pano-snapshot
 ```
 
-`shared` becomes one folder, `ngfw-shared` unless `--shared-folder` names
-another. Each device group becomes a folder of its own name below the folder
-of its parent device group, or below the shared folder when it has no
-parent. `--map-device-group` gives one device group another folder name, and
+`shared` becomes the folder `All`, the root of the tenant's folders, which
+the SCM UI calls Global. Every firewall folder sees what `All` holds, as
+every device group sees `shared`. Each device group becomes a folder of its
+own name below the folder of its parent device group. A device group without
+a parent goes below `ngfw-shared`, the folder the UI calls All Firewalls.
+`convert` defines neither `All` nor `ngfw-shared`; every tenant has them.
+`--map-device-group` gives one device group another folder name, and
 `--device-group-prefix` puts a text in front of the names of all the others:
 
 ```bash
-scmuggler convert --from panorama-running.xml --out ./pano-snapshot --shared-folder "Branch Shared" --shared-parent All
 scmuggler convert --from panorama-running.xml --out ./pano-snapshot --map-device-group DG-EAST=East --device-group-prefix pano-
 ```
 
+Rules in `All` also apply to Prisma Access, which a Panorama for firewalls
+never covered. When `shared` holds rules, `convert` says so in its output.
+Three flags move things:
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-snapshot --shared-folder ngfw-shared
+scmuggler convert --from panorama-running.xml --out ./pano-snapshot --device-group-parent "Branch Firewalls"
+scmuggler convert --from panorama-running.xml --out ./pano-snapshot --shared-folder "Branch Shared" --shared-parent ngfw-shared
+```
+
+- `--shared-folder` names another folder for `shared`. `ngfw-shared` keeps
+  the shared objects and rules on firewalls only. With any folder but `All`,
+  the device groups go below that folder.
+- `--device-group-parent` names the tenant folder the top device groups go
+  below. It must exist in the tenant, and it must be the shared folder or a
+  folder below it, or the device-group folders do not see the shared objects.
+- `--shared-parent` makes the snapshot define the shared folder below that
+  parent, so an import creates it. It cannot be used with `All`, which has
+  no parent.
+
 The snapshot defines every device-group folder in `tenant/setup/folders.yaml`,
-so an import creates the ones the tenant lacks. The shared folder must exist
-in the tenant, unless `--shared-parent` names the folder to create it in.
+so an import creates the ones the tenant lacks. A lab tenant accepted folders
+down to the fourth level below `ngfw-shared` and refused a fifth, so
+`convert` prints a warning when a folder would sit deeper.
 A folder name must match `^[a-zA-Z\d\-_\. ]+$` and have at most 64
 characters, the limits of the SCM API; a device group whose name does not
 fit needs `--map-device-group`. A non-empty `--out` is replaced only when its
@@ -607,10 +630,15 @@ folder list on stderr shows it with that explanation, and the snapshot
 defines it so an import creates it. Move those firewalls into it in SCM.
 `--verbose` prints one `placed:` line per device group with the count.
 
-A loopback, tunnel, or VLAN interface gets the name `$` and its PAN-OS name
-(`$tunnel.1`), which it keeps as `default_value`, because an SCM folder names
-these interfaces through a variable; every zone, router, tunnel, and rule
-that names the interface uses the new name. An antivirus profile becomes a
+An ethernet, aggregate, loopback, tunnel, or VLAN interface gets the name
+`$` and its PAN-OS name (`$tunnel.1`), which it keeps as `default_value`,
+because an SCM folder names these interfaces through a variable. A character
+a variable name cannot hold becomes `_`, so `ethernet1/1` is `$ethernet1_1`.
+A subinterface is named after its parent (`$ethernet1_2.10`). Every zone,
+router, tunnel, and rule that names the interface uses the new name. A lab
+tenant refused an ethernet interface under its PAN-OS name and stores its own
+this way; the aggregate and subinterface names follow the same rule and were
+not checked. An antivirus profile becomes a
 WildFire and antivirus profile of its name (its decoder actions have no SCM
 field; when a WildFire analysis profile of the same name exists, the two
 become one profile and the WildFire profile wins a field both set), and a profile group that names only an antivirus profile names that
@@ -656,8 +684,10 @@ defines with the same type and value is not defined again; one with another
 value is kept and reported.
 
 `convert` refuses a file larger than 128 MiB, a device-group tree deeper than
-the four levels Panorama allows, and a `--shared-parent` that is no valid
-folder name, the shared folder itself, or one of the converted folders.
+the four levels Panorama allows, a `--shared-parent` that is no valid
+folder name, the shared folder itself, or one of the converted folders, and
+a `--device-group-parent` that is no valid folder name or the folder of a
+device group.
 
 The snapshot records `converted_from: panorama` in its manifest, next to a
 `tenant` entry named `Converted_From_Panorama`. A converted snapshot holds

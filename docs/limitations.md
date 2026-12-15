@@ -10,8 +10,11 @@ mislead.
   stacks it references with `reference-templates`; a template no device group
   references has no folder and is not converted, and a rule in the shared
   folder can name zones only the device groups' templates define (the
-  `needed:` lines list them). Nothing it wrote has been applied to a tenant
-  yet, and the names SCM gives ethernet and aggregate interfaces in a folder
+  `needed:` lines list them). `shared` goes to the root folder `All`, so its
+  rules also apply to Prisma Access unless `--shared-folder` names another
+  folder. An ethernet or aggregate interface is named `$` and its PAN-OS name
+  (`$ethernet1_1`), as a lab tenant stores its own ethernet interfaces; the
+  names of aggregate interfaces and subinterfaces follow the same rule and
   were never checked. An import of a converted snapshot only creates, so it
   never brings an existing object of the same name in line with Panorama.
 - The 157 collections under [Collections](collections.md), the folder, snippet, and label

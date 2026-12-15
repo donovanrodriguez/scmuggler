@@ -105,7 +105,7 @@ enum Command {
         /// --collection applications` adds one of the two that are read
         /// only on request. Tenant-level config is left out when the
         /// selection lacks a collection of the standard kind (the first
-        /// table under "Collections" in the README)
+        /// table in docs/collections.md)
         #[arg(long = "collection", value_name = "NAME")]
         collections: Vec<String>,
         /// List requests sent at the same time while a folder is read, from
@@ -195,14 +195,22 @@ enum Command {
         /// directory is replaced only when it holds a converted snapshot
         #[arg(long, value_name = "DIR")]
         out: String,
-        /// Folder that `shared` becomes
+        /// Folder that `shared` becomes. The default is the root of the
+        /// tenant's folders (Global in the SCM UI), which every firewall
+        /// folder sees; rules there also apply to Prisma Access
         #[arg(long, value_name = "NAME", default_value = panorama::DEFAULT_SHARED_FOLDER)]
         shared_folder: String,
         /// Also define the shared folder below this folder, so that an import
         /// creates it when the tenant lacks it. Without it the shared folder
-        /// must exist in the tenant
+        /// must exist in the tenant. Not with the root as the shared folder
         #[arg(long, value_name = "NAME")]
         shared_parent: Option<String>,
+        /// Tenant folder the top device groups go below. It must exist in
+        /// the tenant; convert never defines it. The default is ngfw-shared
+        /// (All Firewalls in the SCM UI) when `shared` goes to the root, and
+        /// the shared folder otherwise
+        #[arg(long, value_name = "NAME")]
+        device_group_parent: Option<String>,
         /// Put a device group into a folder of another name (repeatable):
         /// <device group>=<folder>
         #[arg(long = "map-device-group", value_name = "FROM=TO")]
@@ -367,6 +375,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             out,
             shared_folder,
             shared_parent,
+            device_group_parent,
             map_device_groups,
             device_group_prefix,
             verbose,
@@ -376,6 +385,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             &panorama::Options {
                 shared_folder,
                 shared_parent,
+                device_group_parent,
                 device_groups: panorama::parse_maps(&map_device_groups)?,
                 prefix: device_group_prefix,
             },

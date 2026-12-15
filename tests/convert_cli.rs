@@ -130,11 +130,127 @@ fn a_panorama_config_becomes_a_snapshot_that_diff_reads() {
     let differs = run(&["diff", out.to_str().unwrap(), other.to_str().unwrap()]);
     assert_eq!(differs.status.code(), Some(1), "{}", text(&differs.stderr));
     let stdout = text(&differs.stdout);
-    assert!(stdout.contains("D ngfw-shared/tags/ODD\n"), "{stdout}");
+    assert!(stdout.contains("D All/tags/ODD\n"), "{stdout}");
     assert!(
-        stdout.contains("D Branches/tags/ODD (folder ngfw-shared)\n"),
+        stdout.contains("D Branches/tags/ODD (folder All)\n"),
         "{stdout}"
     );
+}
+
+/// Without a folder flag `shared` goes to the root folder `All` and the top
+/// device groups below `ngfw-shared`, and the output says what that means
+/// for the shared rules. The folder flags move both.
+#[test]
+fn shared_goes_to_the_root_folder_unless_a_flag_says_otherwise() {
+    let base = scratch("folders");
+    let from = fixture();
+    let convert = |out: &Path, flags: &[&str]| -> Output {
+        let mut args = vec![
+            "convert",
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        args.extend_from_slice(flags);
+        run(&args)
+    };
+    let out = base.join("default");
+    let result = convert(&out, &[]);
+    let stderr = text(&result.stderr);
+    assert_eq!(result.status.code(), Some(0), "{stderr}");
+    for line in [
+        "  All (from shared)\n",
+        "  DG-BRANCH (from device group DG-BRANCH)\n",
+        "note: the 2 rule(s) of Panorama's shared rulebases are in the folder `All` (Global), \
+         where they also apply to Prisma Access",
+        "`--shared-folder ngfw-shared` keeps them on firewalls only\n",
+    ] {
+        assert!(stderr.contains(line), "missing {line:?} in\n{stderr}");
+    }
+    assert!(!stderr.contains("warning:"), "{stderr}");
+    assert!(out.join("All/addresses.yaml").is_file());
+    assert!(!out.join("ngfw-shared").exists());
+    let folders = std::fs::read_to_string(out.join("tenant/setup/folders.yaml")).unwrap();
+    assert!(
+        folders.contains("  name: DG-BRANCH\n  parent: ngfw-shared\n"),
+        "{folders}"
+    );
+    assert!(
+        folders.contains("- name: DG-STORE\n  parent: DG-BRANCH\n"),
+        "{folders}"
+    );
+    assert!(!folders.contains("name: All\n") && !folders.contains("name: ngfw-shared\n"));
+    let interfaces = std::fs::read_to_string(out.join("DG-BRANCH/ethernet-interfaces.yaml"));
+    let interfaces = interfaces.unwrap();
+    assert!(
+        interfaces.contains("  default_value: ethernet1/1\n")
+            && interfaces.contains("  name: $ethernet1_1\n"),
+        "{interfaces}"
+    );
+
+    let out = base.join("parent");
+    let result = convert(&out, &["--device-group-parent", "Branch Firewalls"]);
+    assert_eq!(result.status.code(), Some(0), "{}", text(&result.stderr));
+    let folders = std::fs::read_to_string(out.join("tenant/setup/folders.yaml")).unwrap();
+    assert!(
+        folders.contains("  parent: Branch Firewalls\n"),
+        "{folders}"
+    );
+
+    // The firewall container as the shared folder: the tree of before.
+    let out = base.join("firewalls");
+    let result = convert(&out, &["--shared-folder", "ngfw-shared"]);
+    let stderr = text(&result.stderr);
+    assert_eq!(result.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("  ngfw-shared (from shared)\n"), "{stderr}");
+    assert!(!stderr.contains("Prisma Access"), "{stderr}");
+    assert!(out.join("ngfw-shared/addresses.yaml").is_file());
+
+    // A shared folder of its own below a parent is one tree.
+    let out = base.join("tree");
+    let flags = [
+        "--shared-folder",
+        "Panorama",
+        "--shared-parent",
+        "ngfw-shared",
+    ];
+    let result = convert(&out, &flags);
+    assert_eq!(result.status.code(), Some(0), "{}", text(&result.stderr));
+    let folders = std::fs::read_to_string(out.join("tenant/setup/folders.yaml")).unwrap();
+    assert!(
+        folders.contains("  name: DG-BRANCH\n  parent: Panorama\n"),
+        "{folders}"
+    );
+    assert!(
+        folders.contains("- name: Panorama\n  parent: ngfw-shared\n"),
+        "{folders}"
+    );
+
+    for (flags, message) in [
+        (
+            vec!["--shared-parent", "ngfw-shared"],
+            "--shared-parent cannot be used when the shared folder is `All`",
+        ),
+        (
+            vec!["--device-group-parent", "DG-BRANCH"],
+            "is the folder the device groups go below",
+        ),
+        (
+            vec!["--device-group-parent", "a/b"],
+            "--device-group-parent `a/b` does not match the SCM pattern",
+        ),
+    ] {
+        let out = base.join("refused");
+        let result = convert(&out, &flags);
+        assert_eq!(result.status.code(), Some(1), "{flags:?}");
+        assert!(
+            text(&result.stderr).contains(message),
+            "{}",
+            text(&result.stderr)
+        );
+        assert!(!out.exists(), "{flags:?}: nothing is written");
+    }
 }
 
 #[test]
