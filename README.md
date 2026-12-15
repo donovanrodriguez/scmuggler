@@ -30,17 +30,30 @@ verified on one lab tenant on Linux. macOS and Windows were not tried.
 each part was checked against a real tenant. Try a new kind of change on a
 test object first.
 
-## Install
+## Build and install
 
-scmuggler is built from source with Cargo. You need a Rust toolchain and a C
-compiler, because the TLS library's cryptography (aws-lc-rs) is compiled from
-C. It was built and tested with Rust 1.100 on Linux; the oldest Rust version
-that works was not determined.
+scmuggler is built from source with Cargo. You need:
+
+- a Rust toolchain with Cargo, for example from <https://rustup.rs>. It was
+  built and tested with Rust 1.100 on Linux; the oldest Rust version that
+  works was not determined.
+- a C compiler (`gcc` or `clang`), because the TLS library's cryptography
+  (aws-lc-rs) is compiled from C. On Linux with GCC it builds without CMake
+  and without other system libraries.
+- network access to crates.io for the first build, which downloads the
+  dependencies.
 
 ```
+git clone <repository URL>
+cd scmuggler
 cargo build --release          # the binary is target/release/scmuggler
-cargo install --path .         # or install it, by default into ~/.cargo/bin
+./target/release/scmuggler --version
+cargo install --path .         # optional: install into ~/.cargo/bin
 ```
+
+The release binary is about 8 MB and needs nothing else at run time but the
+system's CA certificates. To update, pull and build again. `cargo test` runs
+the test suite, which never contacts a tenant.
 
 ## Setup
 
