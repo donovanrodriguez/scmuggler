@@ -21,7 +21,9 @@ snapshots or live tenants, and imports a snapshot into another tenant. Next to
 the folder config it handles the tenant-level AI Security (Prisma AIRS)
 profiles and custom topics, and the config of five more products: Enterprise
 DLP, Device Security (IoT), Strata Logging Service log forwarding, custom
-posture checks, and custom roles (see "Other tenant-level products").
+posture checks, and custom roles (see "Other tenant-level products"). Nine
+more products are built from their API specs alone, because no tenant was
+available that answers them (see "Products built from the specs alone").
 
 ```
 scmuggler folders --tenant prod                                # list the folders
@@ -50,7 +52,8 @@ far each command has been tested.
 | `import` (dry run) | Yes, read-only | Sends list requests only |
 | `import --apply` | Yes, on test objects in one lab tenant, in every area of the config API | Creates, updates, moves, and deletes were applied and removed again. See the list below for what was not tried |
 | `convert` | Needs no tenant | Two Panorama configs were converted, and `diff` and an import dry run of each ran against the lab tenant before the template conversion was added. Nothing converted has been applied to a tenant |
-| Other tenant-level products | One read-only listing per product | Enterprise DLP, Device Security, log forwarding, posture checks, and custom roles are built from the API specs and tested without a tenant. No write to them has been sent to any tenant |
+| Other tenant-level products | Yes, in part | Enterprise DLP, Device Security, log forwarding, posture checks, and custom roles are built from the API specs. On 2026-12-15 a data pattern, a peripheral, a Device Security group and site, a posture check, and a custom role were created and removed again in the lab tenant through `import --apply`. Updates, log forwarding, data profiles, endpoint policies, subnets, and segments were never written to a tenant |
+| Products built from the specs alone | No | The ADNS resolver, Secure Agentless Access, compliance frameworks, the ZTNA Connector, AIRS model security and red teaming, Prisma Access Browser, TLS Protect Cloud, and Prisma SD-WAN were never seen to answer. The lab tenant refused one list request to each. Every shape and every write is from the specs and was tested without a tenant |
 
 `import --apply` ran against the lab tenant on 2026-12-06 with objects named
 `scmuggler-test-*`: tags, addresses, an address group, a service, a service
@@ -190,6 +193,12 @@ cargo install --path .         # or install it, by default into ~/.cargo/bin
 
    The same location is used on every operating system. To use another file,
    pass `-c <FILE>` or `--config <FILE>` to any command.
+
+   A tenant may also have `region = "americas"` (or `europe`, `de`, `uk`, and
+   so on): the region the tenant was set up in. The ZTNA Connector API and
+   the compliance framework API want it in the `x-panw-region` header, and
+   scmuggler cannot learn it anywhere else. Without it those two products
+   are not asked and are recorded as not available, with a warning.
 3. Put each client secret into the environment variable that
    `client_secret_env` names. Secrets never go into the config file or this
    repository.
@@ -1367,6 +1376,9 @@ snapshot from a version before them gets one `? tenant <product>` line.
   profile uses, for example) is not deleted.
 - Data patterns and data profiles that the server keeps as deleted are left
   out of a snapshot.
+- The listing of posture checks leaves out the `data` of a check (seen on
+  the lab tenant), so each custom check is also read by id. Predefined
+  checks are kept as listed.
 - A posture check is identified by its name, management type, and object
   type, shown as `tenant posture/checks/<name> (<management type>, <object
   type>)`, because the API lists one name for several platforms. Predefined
@@ -1380,6 +1392,88 @@ snapshot from a version before them gets one `? tenant <product>` line.
   treat the tenant.
 - No API spec of these products describes a push. The plan says that it is
   not known whether a change needs one.
+
+## Products built from the specs alone
+
+An export of every folder also asks nine product APIs that no tenant was
+seen to answer. The lab tenant refused one list request to each of them, so
+their list shapes, keys, and write requests come from the OpenAPI specs and
+were tested only against a fake server. Treat a snapshot of them, and above
+all an import into them, as unverified until you have checked it against
+your tenant.
+
+| Directory | Product | Files |
+|---|---|---|
+| `tenant/adns` | Advanced DNS Security resolver | `ca-certs`, `edls`, `custom-fqdns`, `internal-domains`, `misconfigured-domains`, `profiles`, `connection-sources`, `connection-source-subnets`, `security-policy-rules` |
+| `tenant/agentless-access` | Secure Agentless Access | `application-profiles`, `applications`, `application-groups`, `application-policies` |
+| `tenant/compliance` | compliance frameworks | `definitions` |
+| `tenant/ztna-connector` | ZTNA Connector | `connector-groups`, `connectors`, `applications`, `subnets`, `wildcards` |
+| `tenant/airs-model-security` | AIRS model security | `security-groups`, `supply-chain-security-groups`, `custom-rules` |
+| `tenant/airs-red-teaming` | AIRS red teaming | `adapters`, `targets`, `custom-prompt-sets` |
+| `tenant/browser` | Prisma Access Browser | `user-groups`, `tags`, `applications`, `application-groups`, `device-groups`, `cloud-storage`, `sign-in-policy`, `security-policy`, `access-and-data-policy`, `customization-policy` |
+| `tenant/tls-protect` | TLS Protect Cloud | `tags`, `issuer-policies` |
+| `tenant/sdwan` | Prisma SD-WAN | 55 tenant-scoped families, among them the policy sets and policy set stacks, prefixes, zones, contexts, IPFIX, DNS service, path groups, WAN networks, VRF contexts, probes, service labels, endpoints, and binding maps, and `sites` |
+
+What differs from the products above:
+
+- Nothing says what these APIs answer a tenant that does not have the
+  product. The lab tenant got HTTP 403, 404, 400, 424, and 503 from them. So
+  for these nine products a list request that fails, or whose answer
+  scmuggler cannot read, is recorded as not available with a warning that
+  holds the status or the reason, and the export goes on. A network error,
+  an authentication failure, and HTTP 429 still stop the export. Each
+  product costs a tenant without it one request (two for Prisma SD-WAN). A
+  collection that the snapshot in `--out` already holds stops the export
+  when it turns unavailable, as for every other product.
+- The ZTNA Connector and the compliance frameworks need `region` in the
+  config file (see "Setup").
+- Where a listing names another object by its id, a snapshot holds that
+  object's name, and an import puts the id of the target tenant back. A
+  resolver connection source names its profile this way, an agentless
+  application group its applications, a ZTNA application its connector
+  groups, and an SD-WAN policy set stack its policy sets. An id that no
+  listing resolves stays as it is, and such an object is written only into
+  the tenant it was exported from, or not at all.
+- A listing that says an object has a secret without showing it (a resolver
+  EDL with a password, an agentless application with a password or key) puts
+  `<secret not exported>` into the snapshot, and `import` never writes that
+  object. The serial numbers a browser device group lists are hidden the
+  same way.
+- Exported and compared, and never written: resolver CA certificates, custom
+  FQDN lists, subnets, and security policy rules; ZTNA connectors, which are
+  deployed virtual machines; red teaming targets, which hold credentials,
+  and adapters; browser applications, cloud storage integrations, and the
+  rules and sections of the four browser policies; the two TLS Protect Cloud
+  collections; and SD-WAN sites. The plan prints a `?` line with the reason.
+- A browser policy is exported as the ordered list of its rules and sections
+  without the scope and controls of each rule, and a red teaming adapter
+  without its script. Those are only in the answers by id, which scmuggler
+  does not read yet.
+- Writes to Prisma Access Browser change its draft, and writes to a
+  compliance framework land in a revision that is not released. scmuggler
+  never publishes or releases. The plan, the question before an apply, and
+  the report say so.
+- Predefined and default objects are never written: read-only resolver and
+  agentless profiles, the compliance frameworks of Palo Alto Networks,
+  browser user groups of the identity provider and baseline rules, and the
+  SD-WAN objects a listing marks as default or predefined.
+- A planned create or update of an agentless application policy, or of a
+  ZTNA application, subnet, or wildcard, gets a `?` line that says it
+  changes who or what can be reached. The operation stays in the plan.
+- A URL with a user and password in it (a resolver EDL, an SD-WAN liveness
+  probe) is replaced by `<secret not exported>`.
+- A snapshot of these products holds personal and location data: the
+  directory users an agentless policy names (mail address, domain, account
+  name), account names in application and EDL settings, and the addresses
+  and coordinates of SD-WAN sites and service endpoints. Treat it as you
+  treat the tenant.
+- An SD-WAN update reads the object first and sends it back with the
+  snapshot's keys laid over it, so what a snapshot does not hold (the rule
+  order of a policy set) stays as the tenant has it.
+- Of Prisma SD-WAN only tenant-scoped families are read. The rules inside
+  policy sets and everything below a site or a device are not.
+- Not read at all: CIE cloud dynamic user groups (the spec names no server)
+  and the multitenant 5G API (the spec does not define its authentication).
 
 ## Exit codes
 
@@ -1689,6 +1783,12 @@ rustls. The same token is used for both API hosts.
 - Rate limits of the API were not observed, also not with four requests at a
   time. Apart from the predefined regions, no listing on the lab tenant held
   more than 200 items, which is one page.
+- Nine product APIs are built from their specs alone and were never checked
+  against a tenant (see "Products built from the specs alone"). A failure of
+  a list request to one of them, an HTTP 5xx or an unreadable answer
+  included, leaves that part out of a new snapshot with a warning instead
+  of stopping the export. An id that no listing of the product resolves
+  stays in the snapshot as the tenant gave it.
 
 ## Development
 

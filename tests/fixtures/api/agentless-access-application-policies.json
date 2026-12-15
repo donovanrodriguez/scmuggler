@@ -1,0 +1,57 @@
+{
+  "data": [
+    {
+      "app_group_ids": [
+        "00000000-0000-4000-8000-00000000000c"
+      ],
+      "app_ids": [
+        "00000000-0000-4000-8000-000000000004"
+      ],
+      "description": "example-description",
+      "enabled": true,
+      "name": "example-app-policy",
+      "policy_id": "00000000-0000-4000-8000-00000000000d",
+      "profile_id": "00000000-0000-4000-8000-000000000001",
+      "rules": {
+        "actions": [
+          {
+            "action": "allow"
+          }
+        ]
+      }
+    },
+    {
+      "app_group_ids": [
+        "00000000-0000-4000-8000-00000000000c"
+      ],
+      "app_ids": [
+        "00000000-0000-4000-8000-000000000004"
+      ],
+      "description": "example-description",
+      "enabled": true,
+      "name": "example-user-policy",
+      "policy_id": "00000000-0000-4000-8000-000000000e09",
+      "profile_id": "00000000-0000-4000-8000-000000000001",
+      "rules": {
+        "actions": [
+          {
+            "action": "allow",
+            "user_groups": [
+              "cn=example-group,dc=example,dc=com"
+            ],
+            "users": [
+              {
+                "cie_mail": "example-user@example.com",
+                "cie_netbios": "EXAMPLE",
+                "cie_sAMAccountName": "example-user"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

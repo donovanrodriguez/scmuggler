@@ -84,10 +84,12 @@ impl ReqwestTransport {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
             Method::Put => reqwest::Method::PUT,
+            Method::Patch => reqwest::Method::PATCH,
             Method::Delete => reqwest::Method::DELETE,
         };
         let mut builder = self.http.request(method, &req.url).headers(headers);
-        if !req.body.is_empty() || matches!(req.method, Method::Post | Method::Put) {
+        if !req.body.is_empty() || matches!(req.method, Method::Post | Method::Put | Method::Patch)
+        {
             builder = builder.body(req.body.clone());
         }
         builder.build().map_err(|e| classify(&ErrorFacts::of(&e)))

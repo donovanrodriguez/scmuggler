@@ -1,0 +1,27 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "authentication_protocol": "chap",
+      "tacacs_plus_servers": [
+        {
+          "secret": "example-secret-value",
+          "timeout": 1,
+          "server_port": 1,
+          "server_fqdn": "example-server-fqdn",
+          "server_ipv6": "example-server-ipv6",
+          "server_ip": "example-server-ip"
+        }
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-tacacs-plus-profiles",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001c02",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

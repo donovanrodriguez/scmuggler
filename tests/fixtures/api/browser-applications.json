@@ -1,0 +1,76 @@
+{
+  "pageInfo": {
+    "hasNextPage": false
+  },
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-000000000404",
+      "name": "example-custom-app",
+      "description": "example-description",
+      "type": "custom",
+      "category": "example-category",
+      "classification": "Sanctioned",
+      "tags": [
+        {
+          "id": "00000000-0000-4000-8000-000000000403",
+          "name": "example-app-tag"
+        }
+      ],
+      "metadata": {
+        "createdTime": "2026-01-01T00:00:00Z",
+        "lastUpdatedTime": "2026-01-01T00:00:00Z",
+        "createdBy": "example-createdBy",
+        "lastUpdatedBy": "example-lastUpdatedBy",
+        "configurationVersion": {
+          "id": "00000000-0000-4000-8000-000000000406",
+          "status": "active",
+          "number": 1
+        }
+      },
+      "urls": [
+        "https://app.example.com"
+      ],
+      "iconId": "00000000-0000-4000-8000-000000000407"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000408",
+      "name": "example-private-app",
+      "description": "example-description",
+      "type": "private",
+      "category": "example-category",
+      "classification": "Sanctioned",
+      "tags": [],
+      "metadata": {
+        "createdTime": "2026-01-01T00:00:00Z",
+        "lastUpdatedTime": "2026-01-01T00:00:00Z",
+        "createdBy": "example-createdBy",
+        "lastUpdatedBy": "example-lastUpdatedBy",
+        "configurationVersion": {
+          "id": "00000000-0000-4000-8000-000000000406",
+          "status": "active",
+          "number": 1
+        }
+      },
+      "urls": [
+        "https://app.example.com"
+      ],
+      "iconId": "00000000-0000-4000-8000-000000000407",
+      "primaryUrl": "https://private.example.com",
+      "routeToPrisma": true,
+      "cidrs": [
+        "198.51.100.0/24"
+      ]
+    }
+  ],
+  "metadata": {
+    "createdTime": "2026-01-01T00:00:00Z",
+    "lastUpdatedTime": "2026-01-01T00:00:00Z",
+    "createdBy": "example-createdBy",
+    "lastUpdatedBy": "example-lastUpdatedBy",
+    "configurationVersion": {
+      "id": "00000000-0000-4000-8000-000000000406",
+      "status": "active",
+      "number": 1
+    }
+  }
+}

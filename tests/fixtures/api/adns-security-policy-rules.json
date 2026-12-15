@@ -1,0 +1,33 @@
+{
+  "data": [
+    {
+      "created_at": "2026-01-01T00:00:00Z",
+      "description": "example-description",
+      "is_enabled": true,
+      "last_updated_at": "2026-01-01T00:00:00Z",
+      "name": "example-rule",
+      "policy_id": "00000000-0000-4000-8000-000000000014",
+      "priority": 1,
+      "profile_id": "00000000-0000-4000-8000-00000000000e",
+      "profile_name": "example-profile",
+      "rule": {
+        "conditions": [
+          {
+            "type": "usergroup",
+            "values": [
+              {
+                "id": "00000000-0000-4000-8000-000000000016",
+                "value": "example-value"
+              }
+            ]
+          }
+        ]
+      },
+      "rule_id": "00000000-0000-4000-8000-000000000017",
+      "tsg_id": "00000000-0000-4000-8000-000000000018"
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

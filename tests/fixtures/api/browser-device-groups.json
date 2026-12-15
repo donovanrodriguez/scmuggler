@@ -1,0 +1,54 @@
+{
+  "pageInfo": {
+    "hasNextPage": false
+  },
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-00000000040c",
+      "name": "example-device-group",
+      "platform": "Desktop Browser",
+      "createdBy": "example-createdBy",
+      "updatedBy": "example-updatedBy",
+      "createdAt": "2026-01-01T00:00:00Z",
+      "updatedAt": "2026-01-01T00:00:00Z",
+      "attributes": {
+        "osPassword": {
+          "negate": true,
+          "enabled": true,
+          "complexity": {
+            "enabled": true
+          },
+          "maxAge": 1,
+          "minLength": 1
+        },
+        "diskEncryption": {
+          "negate": true,
+          "enabled": true,
+          "anyVendor": true,
+          "specificVendors": [
+            "2BrightSparks Pte Ltd"
+          ]
+        },
+        "serialNumber": {
+          "negate": true,
+          "enabled": true,
+          "serials": [
+            "example-secret-value"
+          ]
+        },
+        "mobileDeviceManagement": {
+          "enabled": true,
+          "systems": [
+            {
+              "name": "Jamf",
+              "configurationValue": "example-secret-value"
+            }
+          ]
+        }
+      },
+      "devices": [
+        "example-device-1"
+      ]
+    }
+  ]
+}

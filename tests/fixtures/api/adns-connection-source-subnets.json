@@ -1,0 +1,31 @@
+{
+  "data": [
+    {
+      "cidr": "192.0.2.0/24",
+      "connection_source_id": "00000000-0000-4000-8000-000000000010",
+      "connection_source_name": "example-source",
+      "created_at": "2026-01-01T00:00:00Z",
+      "id": "00000000-0000-4000-8000-000000000042",
+      "is_verified": true,
+      "last_updated_at": "2026-01-01T00:00:00Z",
+      "name": "example-subnet",
+      "status": "unverified",
+      "verification_url": "example-verification-url"
+    },
+    {
+      "cidr": "198.51.100.0/24",
+      "connection_source_id": "00000000-0000-4000-8000-000000000010",
+      "connection_source_name": "example-source",
+      "created_at": "2026-01-01T00:00:00Z",
+      "id": "00000000-0000-4000-8000-000000000e04",
+      "is_verified": true,
+      "last_updated_at": "2026-01-01T00:00:00Z",
+      "name": "example-second-subnet",
+      "status": "unverified",
+      "verification_url": "example-verification-url"
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

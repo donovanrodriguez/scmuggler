@@ -1,0 +1,238 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "dns_forward_config": {
+        "dns_servers": [
+          {
+            "address_family": "ipv4",
+            "source_port": 1,
+            "forward_dnsservicerole_id": "00000000-0000-4000-8000-000000001502",
+            "dnsserver_port": 1,
+            "dnsserver_ip": "example-dnsserver-ip",
+            "domain_names": [
+              "example-domain-names"
+            ],
+            "ip_prefix": "example-ip-prefix"
+          }
+        ],
+        "send_to_all_dns_servers": true,
+        "max_source_port": 1,
+        "min_source_port": 1
+      },
+      "authoritative_config": {
+        "mx_host_records": [
+          {
+            "preference": 1,
+            "hostname": "example-hostname",
+            "mx_name": "example-mx-name"
+          }
+        ],
+        "txt_records": [
+          {
+            "texts": [
+              "example-texts"
+            ],
+            "domain_name": "example-domain-name"
+          }
+        ],
+        "ptr_records": [
+          {
+            "target": "example-target",
+            "name": "example-name"
+          }
+        ],
+        "cname_records": [
+          {
+            "ttl": 1,
+            "target": "example-target",
+            "name": [
+              "example-name"
+            ]
+          }
+        ],
+        "dns_resource_records": [
+          {
+            "hex_data": "example-hex-data",
+            "rr_number": 1,
+            "name": "example-name"
+          }
+        ],
+        "caa_records": [
+          {
+            "value": "example-value",
+            "tag": "example-tag",
+            "flags": "example-flags",
+            "name": "example-name"
+          }
+        ],
+        "naptr_records": [
+          {
+            "replacement": "example-replacement",
+            "regexp": "example-regexp",
+            "service": "example-service",
+            "flags": "example-flags",
+            "preference": 1,
+            "order": 1,
+            "name": "example-name"
+          }
+        ],
+        "srv_hosts": [
+          {
+            "weight": 1,
+            "priority": 1,
+            "port": 1,
+            "target": 1,
+            "domain_name": "example-domain-name",
+            "protocol": "example-protocol",
+            "service": "example-service"
+          }
+        ],
+        "synth_domains": [
+          {
+            "prefix": "example-prefix",
+            "ipaddress_prefix": "example-ipaddress-prefix",
+            "end_ipaddress": "example-end-ipaddress",
+            "start_ipaddress": "example-start-ipaddress",
+            "domain": "example-domain"
+          }
+        ],
+        "host_records": [
+          {
+            "ttl": 1,
+            "ipv6_address": "example-ipv6-address",
+            "ipv4_address": "example-ipv4-address",
+            "domain_names": [
+              "example-domain-names"
+            ]
+          }
+        ],
+        "ttl": 1,
+        "peers": [
+          "example-peers"
+        ],
+        "secondary_servers": [
+          "example-secondary-servers"
+        ],
+        "soa": [
+          {
+            "expiry": 1,
+            "retry": 1,
+            "refresh": 1,
+            "host_master": "example-host-master",
+            "serial_number": 1
+          }
+        ],
+        "zones": [
+          {
+            "exclude_prefix": [
+              "example-exclude-prefix"
+            ],
+            "include_prefix": [
+              "example-include-prefix"
+            ],
+            "domain_name": "example-domain-name"
+          }
+        ],
+        "servers": [
+          {
+            "dnsservicerole_id": "00000000-0000-4000-8000-000000001502",
+            "domain_name": "example-domain-name"
+          }
+        ]
+      },
+      "domains_to_addresses": [
+        {
+          "ipv6_address": "example-ipv6-address",
+          "ipv4_address": "example-ipv4-address",
+          "domain_names": [
+            "example-domain-names"
+          ]
+        }
+      ],
+      "dnssec_config": {
+        "trust_anchors": [
+          {
+            "key_digest": {
+              "digest": "example-digest",
+              "digest_type": 1,
+              "algorithm": 1,
+              "key_tag": 1
+            },
+            "domain": "example-domain",
+            "class": "example-class"
+          }
+        ],
+        "dns_check_unsigned": true,
+        "disable_dnssec_timecheck": true,
+        "enabled": true
+      },
+      "enable_dnssec_proxy": true,
+      "dns_rebind_config": {
+        "rebind_domains": [
+          "example-rebind-domains"
+        ],
+        "enable_localhost_rebind": true,
+        "stop_dns_rebind_privateip": true
+      },
+      "cache_config": {
+        "cache_size": 1,
+        "negative_cache_ttl": 1,
+        "max_cache_ttl": 1,
+        "min_cache_ttl": 1,
+        "disable_negative_caching": true
+      },
+      "dns_response_overrides": {
+        "aliases": [
+          {
+            "mask": 1,
+            "replace_ip": "example-replace-ip",
+            "original_end_ip": "example-original-end-ip",
+            "original_start_ip": "example-original-start-ip",
+            "original_ip": "example-original-ip"
+          }
+        ],
+        "ignore_ip_addresses": [
+          "example-ignore-ip-addresses"
+        ],
+        "bogus_nx_domains": [
+          "example-bogus-nx-domains"
+        ],
+        "disable_private_ip_lookups": true,
+        "local_ttl": 1,
+        "max_ttl": 1
+      },
+      "dns_queries_metadata": {
+        "add_subnets": [
+          {
+            "ipv6_prefix_length": 1,
+            "ipv6_address": "example-ipv6-address",
+            "ipv4_prefix_length": 1,
+            "ipv4_address": "example-ipv4-address"
+          }
+        ],
+        "add_customer_premises_equipment": {
+          "identifier_text": "example-identifier-text",
+          "type": "text"
+        },
+        "add_client_mac": {
+          "mac_encoding_format": "base64"
+        }
+      },
+      "edns_packet_max": 1,
+      "enable_dns_loop_detection": true,
+      "enable_strict_domain_name": true,
+      "listen_port": 1,
+      "listen_dnsservicerole_id": "00000000-0000-4000-8000-000000001502",
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-dnsserviceprofiles",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001545",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

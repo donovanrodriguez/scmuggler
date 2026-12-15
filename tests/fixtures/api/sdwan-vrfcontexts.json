@@ -1,0 +1,29 @@
+{
+  "count": 2,
+  "items": [
+    {
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-vrfcontexts",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001682",
+      "default_vrf_context": false,
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    },
+    {
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-default-vrfcontext",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-00000000ffd1",
+      "default_vrf_context": true,
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

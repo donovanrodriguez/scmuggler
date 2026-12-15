@@ -1,0 +1,59 @@
+{
+  "data": [
+    {
+      "description": "example-description",
+      "is_read_only": false,
+      "name": "example-app-profile",
+      "profile_id": "00000000-0000-4000-8000-000000000001",
+      "rdp": {
+        "allow_audio": true,
+        "allow_copy": true,
+        "allow_file_download": true,
+        "allow_file_upload": true,
+        "allow_paste": true
+      },
+      "ssh": {
+        "allow_copy": true,
+        "allow_file_download": true,
+        "allow_file_upload": true,
+        "allow_paste": true
+      },
+      "vnc": {
+        "allow_copy": true,
+        "allow_file_download": true,
+        "allow_file_upload": true,
+        "allow_paste": true,
+        "read_only": true
+      }
+    },
+    {
+      "description": "example-description",
+      "is_read_only": true,
+      "name": "example-default-app-profile",
+      "profile_id": "00000000-0000-4000-8000-000000000002",
+      "rdp": {
+        "allow_audio": true,
+        "allow_copy": true,
+        "allow_file_download": true,
+        "allow_file_upload": true,
+        "allow_paste": true
+      },
+      "ssh": {
+        "allow_copy": true,
+        "allow_file_download": true,
+        "allow_file_upload": true,
+        "allow_paste": true
+      },
+      "vnc": {
+        "allow_copy": true,
+        "allow_file_download": true,
+        "allow_file_upload": true,
+        "allow_paste": true,
+        "read_only": true
+      }
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 2
+}

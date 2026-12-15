@@ -1,0 +1,11 @@
+{
+  "pageInfo": {
+    "hasNextPage": false
+  },
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-000000000403",
+      "name": "example-app-tag"
+    }
+  ]
+}

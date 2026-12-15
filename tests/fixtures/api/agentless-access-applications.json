@@ -1,0 +1,154 @@
+{
+  "data": [
+    {
+      "app_group_ids": [
+        "00000000-0000-4000-8000-00000000000c"
+      ],
+      "app_groups": [
+        {
+          "id": "00000000-0000-4000-8000-00000000000c",
+          "name": "example-app-group"
+        }
+      ],
+      "app_id": "00000000-0000-4000-8000-000000000004",
+      "created_at": "2026-01-01T00:00:00Z",
+      "description": "example-description",
+      "destinations": [
+        {
+          "host": "ssh.example.com",
+          "id": "00000000-0000-4000-8000-000000000005",
+          "is_primary": true,
+          "port": 22,
+          "protocol": "example-protocol"
+        }
+      ],
+      "launch_url": "example-launch-url",
+      "name": "example-ssh-app",
+      "ssh_settings": {
+        "credentials": {
+          "username": "example-username"
+        },
+        "has_credentials": {
+          "has_passphrase": false,
+          "has_password": false,
+          "has_private_key": true,
+          "has_sftp_passphrase": false,
+          "has_sftp_password": false,
+          "has_sftp_private_key": false
+        },
+        "host_key": "example-host-key"
+      },
+      "type": "ssh",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "app_group_ids": [
+        "00000000-0000-4000-8000-00000000000c"
+      ],
+      "app_groups": [
+        {
+          "id": "00000000-0000-4000-8000-00000000000c",
+          "name": "example-app-group"
+        }
+      ],
+      "app_id": "00000000-0000-4000-8000-000000000008",
+      "created_at": "2026-01-01T00:00:00Z",
+      "description": "example-description",
+      "destinations": [
+        {
+          "host": "web.example.com",
+          "id": "00000000-0000-4000-8000-000000000009",
+          "is_primary": true,
+          "port": 443,
+          "protocol": "example-protocol"
+        }
+      ],
+      "launch_url": "example-launch-url",
+      "name": "example-web-app",
+      "type": "private_webapp",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "webapp_settings": {
+        "access_domains": [
+          {
+            "assigned_subdomain": "example-assigned-subdomain",
+            "custom_domain": "example-custom-domain",
+            "custom_domain_cert_name": "example-custom-domain-cert-name",
+            "fqdn_id": "00000000-0000-4000-8000-00000000000a",
+            "generated_cname": "example-generated-cname"
+          }
+        ],
+        "access_mode": "example-access-mode"
+      }
+    },
+    {
+      "app_id": "00000000-0000-4000-8000-000000000e05",
+      "created_at": "2026-01-01T00:00:00Z",
+      "description": "example-description",
+      "destinations": [
+        {
+          "host": "rdp.example.com",
+          "id": "00000000-0000-4000-8000-000000000e06",
+          "is_primary": true,
+          "port": 3389,
+          "protocol": "example-protocol"
+        }
+      ],
+      "launch_url": "example-launch-url",
+      "name": "example-rdp-app",
+      "type": "rdp",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "rdp_settings": {
+        "credentials": {
+          "username": "example-username"
+        },
+        "domain": "example-domain",
+        "security_mode": "nla",
+        "has_credentials": {
+          "has_passphrase": false,
+          "has_password": true,
+          "has_private_key": false,
+          "has_sftp_passphrase": false,
+          "has_sftp_password": false,
+          "has_sftp_private_key": false
+        }
+      }
+    },
+    {
+      "app_id": "00000000-0000-4000-8000-000000000e07",
+      "created_at": "2026-01-01T00:00:00Z",
+      "description": "example-description",
+      "destinations": [
+        {
+          "host": "vnc.example.com",
+          "id": "00000000-0000-4000-8000-000000000e08",
+          "is_primary": true,
+          "port": 5900,
+          "protocol": "example-protocol"
+        }
+      ],
+      "launch_url": "example-launch-url",
+      "name": "example-vnc-app",
+      "type": "vnc",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "vnc_settings": {
+        "credentials": {
+          "username": "example-username"
+        },
+        "sftp_hostname": "sftp.example.com",
+        "sftp_port": 22,
+        "sftp_username": "example-username",
+        "has_credentials": {
+          "has_passphrase": false,
+          "has_password": true,
+          "has_private_key": false,
+          "has_sftp_passphrase": false,
+          "has_sftp_password": false,
+          "has_sftp_private_key": true
+        }
+      }
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 4
+}

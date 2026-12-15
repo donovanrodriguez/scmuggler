@@ -1,0 +1,25 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "default_template": false,
+      "ntp_servers": [
+        {
+          "max_poll": 1,
+          "min_poll": 1,
+          "version": 1,
+          "host": "example-host"
+        }
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-ntp-templates",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001b02",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

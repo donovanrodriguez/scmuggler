@@ -1,0 +1,202 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "defaultrule_policyset": {
+        "defaultrule_policyset": true,
+        "link_health_rules": [
+          {
+            "network_context_ids": [
+              "example-network-context-ids"
+            ],
+            "path_filter_update": true,
+            "app_acceleration_update": true,
+            "thresholdprofile": {
+              "flow_metrics_thresholds": {
+                "percentage_flow_utilization": 1
+              },
+              "circuit_utilization_metrics_thresholds": {
+                "percentage_circuit_utilization": 1
+              },
+              "system_health_metrics_thresholds": {
+                "disk_utilization": 1,
+                "memory_utilization": 1,
+                "cpu_utilization": 1
+              },
+              "synthetic_probe_thresholds": {
+                "dns_txn_failure_pct": {},
+                "packet_loss": {},
+                "jitter": {},
+                "latency": {},
+                "init_failure_pct": {}
+              },
+              "is_default": true,
+              "hard_limit_app_metrics": {
+                "udp_trt": 1,
+                "max_rtt": 1,
+                "max_init_failure_rate": 1
+              },
+              "soft_limit_app_metrics": {
+                "udp_trt": 1,
+                "max_rtt": 1,
+                "max_init_failure_rate": 1
+              },
+              "lqm_thresholds": {
+                "min_mos": 1,
+                "max_packet_loss": 1,
+                "max_jitter": 1,
+                "max_latency": 1
+              },
+              "tags": [
+                "example-tags"
+              ],
+              "description": "example-description",
+              "name": "example-name",
+              "region": "example-region",
+              "disabled_reason": "example-disabled-reason",
+              "disabled": true,
+              "inactive_reason": "example-inactive-reason",
+              "inactive": true,
+              "_etag": 1,
+              "id": "00000000-0000-4000-8000-000000001a41"
+            },
+            "default_rule": true,
+            "type": "app_circuit_health",
+            "enabled": true,
+            "actions": [
+              {
+                "always_on": true,
+                "action_type": "raise_alarm",
+                "circuit_utilization_perf": {},
+                "sys_perf": {},
+                "probe_perf": {},
+                "app_perf": {},
+                "lqm_perf": {}
+              }
+            ],
+            "thresholdprofile_id": "00000000-0000-4000-8000-000000001a42",
+            "service_label_ids": [
+              "example-service-label-ids"
+            ],
+            "path_filters": [
+              {
+                "path_type": "vpn",
+                "label": "example-label"
+              }
+            ],
+            "app_filters": {
+              "app_transfer_types": [
+                "rt-audio"
+              ],
+              "application_ids": [
+                "example-application-ids"
+              ]
+            },
+            "policyset_id": "00000000-0000-4000-8000-000000001a43",
+            "tags": [
+              "example-tags"
+            ],
+            "description": "example-description",
+            "name": "example-name",
+            "region": "example-region",
+            "disabled_reason": "example-disabled-reason",
+            "disabled": true,
+            "inactive_reason": "example-inactive-reason",
+            "inactive": true,
+            "_etag": 1,
+            "id": "00000000-0000-4000-8000-000000001a44"
+          }
+        ],
+        "link_health_policyrule_order": [
+          "example-link-health-policyrule-order"
+        ],
+        "policy_rules": [
+          {
+            "policyset_id": "00000000-0000-4000-8000-000000001a45",
+            "tags": [
+              "example-tags"
+            ],
+            "description": "example-description",
+            "name": "example-name",
+            "region": "example-region",
+            "disabled_reason": "example-disabled-reason",
+            "disabled": true,
+            "inactive_reason": "example-inactive-reason",
+            "inactive": true,
+            "_etag": 1,
+            "id": "00000000-0000-4000-8000-000000001a46"
+          }
+        ],
+        "send_to_element": true,
+        "clone_from": "example-clone-from",
+        "tags": [
+          "example-tags"
+        ],
+        "description": "example-description",
+        "name": "example-name",
+        "region": "example-region",
+        "disabled_reason": "example-disabled-reason",
+        "disabled": true,
+        "inactive_reason": "example-inactive-reason",
+        "inactive": true,
+        "_etag": 1,
+        "id": "00000000-0000-4000-8000-000000001a47"
+      },
+      "defaultrule_policyset_id": "00000000-0000-4000-8000-00000000190d",
+      "default_policysetstack": false,
+      "policyset_ids_update": true,
+      "policysets": [
+        {
+          "policy_rules": [
+            {
+              "policyset_id": "00000000-0000-4000-8000-000000001a49",
+              "tags": [
+                "example-tags"
+              ],
+              "description": "example-description",
+              "name": "example-name",
+              "region": "example-region",
+              "disabled_reason": "example-disabled-reason",
+              "disabled": true,
+              "inactive_reason": "example-inactive-reason",
+              "inactive": true,
+              "_etag": 1,
+              "id": "00000000-0000-4000-8000-000000001a4a"
+            }
+          ],
+          "send_to_element": true,
+          "clone_from": "example-clone-from",
+          "tags": [
+            "example-tags"
+          ],
+          "description": "example-description",
+          "name": "example-name",
+          "region": "example-region",
+          "disabled_reason": "example-disabled-reason",
+          "disabled": true,
+          "inactive_reason": "example-inactive-reason",
+          "inactive": true,
+          "_etag": 1,
+          "id": "00000000-0000-4000-8000-000000001a4b"
+        }
+      ],
+      "policyset_ids": [
+        "00000000-0000-4000-8000-00000000190d"
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-perfmgmtpolicysetstacks",
+      "region": "example-region",
+      "disabled_reason": "example-disabled-reason",
+      "disabled": true,
+      "inactive_reason": "example-inactive-reason",
+      "inactive": true,
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001a4d",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

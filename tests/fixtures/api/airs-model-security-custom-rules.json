@@ -1,0 +1,57 @@
+{
+  "custom_rules": [
+    {
+      "artifact_type": "MODEL",
+      "compatible_sources": [
+        "LOCAL"
+      ],
+      "condition": {
+        "key": "example-key",
+        "operator": "equals",
+        "type": "example-type",
+        "value": "example-value"
+      },
+      "created_at": "2026-01-01T00:00:00Z",
+      "created_by": "example-user",
+      "description": "example-description",
+      "enabled_security_group_count": 1,
+      "is_archived": false,
+      "name": "example-custom-rule",
+      "remediation_message": "example-remediation-message",
+      "rule_action": "FAIL",
+      "tsg_id": "00000000-0000-4000-8000-000000000207",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "updated_by": "example-user",
+      "uuid": "00000000-0000-4000-8000-000000000209",
+      "violation_message": "example-violation-message"
+    },
+    {
+      "artifact_type": "MODEL",
+      "compatible_sources": [
+        "LOCAL"
+      ],
+      "condition": {
+        "key": "example-key",
+        "operator": "equals",
+        "type": "example-type",
+        "value": "example-value"
+      },
+      "created_at": "2026-01-01T00:00:00Z",
+      "created_by": "example-user",
+      "description": "example-description",
+      "enabled_security_group_count": 1,
+      "is_archived": true,
+      "name": "example-archived-rule",
+      "remediation_message": "example-remediation-message",
+      "rule_action": "FAIL",
+      "tsg_id": "00000000-0000-4000-8000-000000000207",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "updated_by": "example-user",
+      "uuid": "00000000-0000-4000-8000-00000000020a",
+      "violation_message": "example-violation-message"
+    }
+  ],
+  "pagination": {
+    "total_items": 2
+  }
+}

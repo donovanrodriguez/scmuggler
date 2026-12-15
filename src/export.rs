@@ -989,6 +989,26 @@ fn bound_note(c: &Collection) -> String {
     )
 }
 
+/// True for a failure of a listing that says nothing certain about the
+/// tenant: a status other than 401 and 429, or an answer that is no listing.
+fn is_soft(e: &ClientError) -> bool {
+    match e {
+        ClientError::Status { status, .. } => !matches!(status, 401 | 429),
+        ClientError::InvalidJson { .. } | ClientError::Pagination { .. } => true,
+        _ => false,
+    }
+}
+
+/// The warning for a collection of an unseen API that is left out.
+fn unusable(api: &scope::TenantApi, c: &scope::TenantCollection, why: &str) -> String {
+    format!(
+        "warning: tenant {}/{} is left out of this snapshot: {why}. No tenant was seen to \
+         answer the {} API, so this may be an answer scmuggler does not know, a product the \
+         tenant does not have, or a service that is down",
+        api.name, c.name, api.title
+    )
+}
+
 /// Lists every collection of every tenant-level API. A collection the API
 /// answers with HTTP 403 or 404 gets no file and is recorded as unavailable,
 /// with a warning that holds the server's text; any other failure ends the
@@ -1015,10 +1035,35 @@ fn pull_tenant(
             unavailable: Vec::new(),
         };
         let dir = snapshot::tenant_dir(api.name);
-        for c in api.collections {
-            eprint!("{verb} tenant {}/{} ... ", api.name, c.name);
-            entry.collections.push(c.name.to_string());
+        // An API that was never seen to answer is asked once: when its
+        // first listing says the tenant does not have the product, the
+        // other collections are not asked.
+        let mut absent = false;
+        for (at, c) in api.collections.iter().enumerate() {
             let what = || format!("export the tenant-level {} config", api.title);
+            let held = || {
+                previous
+                    .and_then(|p| p.tenant_entry(api.name))
+                    .is_some_and(|t| t.holds(c.name))
+            };
+            entry.collections.push(c.name.to_string());
+            if absent {
+                if held() {
+                    bail!(
+                        "{}: the snapshot in --out holds the tenant-level {}/{} config, and the \
+                         API does not serve {} for this tenant now; a passing failure gives the \
+                         same answer, so the export stops and the previous snapshot is unchanged \
+                         (export to another directory if the tenant no longer has the product)",
+                        what(),
+                        api.name,
+                        c.name,
+                        api.collections[0].name
+                    );
+                }
+                entry.unavailable.push(c.name.to_string());
+                continue;
+            }
+            eprint!("{verb} tenant {}/{} ... ", api.name, c.name);
             let listed = match listed_ahead.remove(&(api.name, c.name)) {
                 Some(raw) => Ok(raw),
                 None => client.list_tenant(api, c),
@@ -1042,40 +1087,62 @@ fn pull_tenant(
                             .find(|(_, revisions)| revisions.iter().any(|l| l.id == id))
                             .map(|(name, _)| name.to_string())
                     };
-                    if let Err(msg) = c.localize(&mut raw, &name_of) {
-                        eprintln!("failed");
-                        bail!(
-                            "{}: the listing of tenant {}/{}: {msg}",
-                            what(),
-                            api.name,
-                            c.name
-                        );
-                    }
-                    let current = match c.current(raw) {
+                    let shaped = c
+                        .localize(&mut raw, &name_of)
+                        .map_err(|msg| {
+                            format!("the listing of tenant {}/{}: {msg}", api.name, c.name)
+                        })
+                        .and_then(|()| {
+                            c.current(raw).map_err(|msg| {
+                                format!(
+                                    "the listing of tenant {}/{} does not say which object is \
+                                     current: {msg} (scmuggler tells the objects of this \
+                                     collection apart by {}, so two with one value cannot be \
+                                     exported)",
+                                    api.name,
+                                    c.name,
+                                    c.key_names()
+                                )
+                            })
+                        });
+                    let current = match shaped {
                         Ok(current) => current,
+                        // A listing of an API no tenant was seen to answer
+                        // that scmuggler cannot read is left out, like one
+                        // the API did not give.
+                        Err(msg) if api.unseen && !held() => {
+                            eprintln!("not usable");
+                            absent = at == 0;
+                            warn(warnings, unusable(api, c, &msg));
+                            entry.unavailable.push(c.name.to_string());
+                            continue;
+                        }
                         Err(msg) => {
                             eprintln!("failed");
-                            bail!(
-                                "{}: the listing of tenant {}/{} does not say which object is \
-                                 current: {msg} (scmuggler tells the objects of this collection \
-                                 apart by {}, so two with one value cannot be exported)",
-                                what(),
-                                api.name,
-                                c.name,
-                                c.key_names()
-                            );
+                            bail!("{}: {msg}", what());
                         }
                     };
                     let items = c.canonicalize(current);
                     eprintln!("{}", items.len());
                     files.push((dir.clone(), c.name, items));
                 }
-                Err(e @ ClientError::TenantApiUnavailable { .. }) => {
+                Err(
+                    e @ (ClientError::TenantApiUnavailable { .. }
+                    | ClientError::TenantApiUnconfigured { .. }),
+                ) => {
                     eprintln!("not available");
-                    let held = previous
-                        .and_then(|p| p.tenant_entry(api.name))
-                        .is_some_and(|t| t.holds(c.name));
-                    if held {
+                    absent = api.unseen && at == 0;
+                    if let (true, ClientError::TenantApiUnconfigured { .. }) = (held(), &e) {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "the snapshot in --out holds the tenant-level {}/{} config, \
+                                 which was exported with a `region` for this tenant in the \
+                                 config file; put `region` back, or export to another directory",
+                                api.name, c.name
+                            )
+                        });
+                    }
+                    if held() {
                         return Err(e).with_context(|| {
                             format!(
                                 "the snapshot in --out holds the tenant-level {}/{} config, and \
@@ -1087,9 +1154,26 @@ fn pull_tenant(
                             )
                         });
                     }
-                    if entry.unavailable.is_empty() {
-                        warn(warnings, format!("warning: {e}"));
+                    if entry.unavailable.is_empty() || (api.unseen && at > 0) {
+                        let down = match (api.unseen, &e) {
+                            (true, ClientError::TenantApiUnavailable { .. }) => {
+                                " No tenant was seen to answer this API, so the service may \
+                                 also be down."
+                            }
+                            _ => "",
+                        };
+                        warn(warnings, format!("warning: {e}{down}"));
                     }
+                    entry.unavailable.push(c.name.to_string());
+                }
+                // An API no tenant was seen to answer: an answer that is no
+                // listing, or a status after the first page, is no reason to
+                // fail an export of everything else. A transport error, a
+                // 401, and a 429 still are.
+                Err(e) if api.unseen && is_soft(&e) && !held() => {
+                    eprintln!("not usable");
+                    absent = at == 0;
+                    warn(warnings, unusable(api, c, &e.to_string()));
                     entry.unavailable.push(c.name.to_string());
                 }
                 Err(e) => {
@@ -1098,7 +1182,18 @@ fn pull_tenant(
                 }
             }
         }
-        if !entry.unavailable.is_empty() {
+        let none = entry.unavailable.len() == api.collections.len();
+        if none && entry.unavailable.len() > 3 {
+            warn(
+                warnings,
+                format!(
+                    "warning: the tenant-level {} config is not in this snapshot: the API does \
+                     not serve any of its {} collections for this tenant",
+                    api.title,
+                    api.collections.len()
+                ),
+            );
+        } else if !entry.unavailable.is_empty() {
             warn(
                 warnings,
                 format!(
@@ -4299,7 +4394,8 @@ mod tests {
             for c in EXPORT_PATHS {
                 t.respond(200, &one_rule_or_object(c, item));
             }
-            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()))
+                .with_region(Some("americas".to_string()));
             (client, t)
         }
 
@@ -4457,7 +4553,7 @@ mod tests {
             // with HTTP 404 when nothing is queued.
             assert_eq!(
                 pulled.tenant_warnings.len(),
-                12,
+                30,
                 "{:?}",
                 pulled.tenant_warnings
             );
@@ -6884,7 +6980,8 @@ mod tests {
             for c in EXPORT_PATHS {
                 t.respond(200, &one_rule_or_object(c, "a"));
             }
-            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()))
+                .with_region(Some("americas".to_string()));
             (client, t)
         }
 
@@ -7122,6 +7219,57 @@ mod tests {
             assert_eq!(listed, ["2"]);
         }
 
+        /// Live (2026-12-15): the listing gives a custom check without its
+        /// `data`, and the answer by id has it. A check that is not locked
+        /// is read by id; a predefined one is kept as listed.
+        #[test]
+        fn a_custom_posture_check_gets_its_data_from_the_answer_by_id() {
+            let listing = r#"{"data": [
+                {"id": "c-1", "name": "scmuggler-test-check", "type": "custom",
+                 "action": "alert", "description": "d", "fields_affected": ["action"],
+                 "management_type": "ngfw", "object_type": "Security Policy",
+                 "rationale": "r", "recommendation": "rec", "severity": "Low"},
+                {"id": "p-1", "name": "predefined-check", "type": "predefined",
+                 "action": "alert", "description": "d", "management_type": "cloud",
+                 "object_type": "Security Policy", "severity": "Low"}],
+                "total": 2, "limit": 200, "offset": 0}"#;
+            let by_id = r#"{"id": "c-1", "name": "scmuggler-test-check", "type": "custom",
+                "action": "alert", "description": "d", "fields_affected": ["action"],
+                "management_type": "ngfw", "object_type": "Security Policy",
+                "rationale": "r", "recommendation": "rec", "severity": "Low",
+                "sub_type": "s", "impact": "i", "created_at": "2026-12-15T00:00:00Z",
+                "data": {"if": [{"==": [{"var": "action"}, "allow"]}, true, false]}}"#;
+            let (mut client, t) = tenant();
+            for (api, c, body) in fixtures::PRODUCTS {
+                match (*api, *c) {
+                    ("posture", "checks") => t.respond_api(api, 200, listing),
+                    _ => t.respond_api(api, 200, body),
+                };
+            }
+            t.respond_detail("posture", 200, by_id);
+            let out = scratch("item26-posture-detail");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let text = read(&out.join("tenant/posture/checks.yaml"));
+            assert!(
+                text.contains(
+                    "- action: alert\n  data:\n    if:\n      - ==:\n          - var: \
+                     action\n          - allow\n      - true\n      - false\n"
+                ),
+                "{text}"
+            );
+            assert!(text.contains("  sub_type: s\n"), "{text}");
+            for gone in ["fields_affected", "recommendation", "impact", "created_at"] {
+                assert!(!text.contains(gone), "{gone}: {text}");
+            }
+            let read_by_id: Vec<String> =
+                t.detail_requests().iter().map(|r| r.url.clone()).collect();
+            assert_eq!(
+                read_by_id,
+                ["https://api.strata.paloaltonetworks.com/posture/checks/v1/all-checks/c-1"],
+                "the predefined check is not read by id"
+            );
+        }
+
         /// The posture checks of the lab tenant list one name for several
         /// platforms, equal copies, and locked copies with other content;
         /// none of it stops the export.
@@ -7145,6 +7293,507 @@ mod tests {
             assert_eq!(text.matches("name: example-equal").count(), 1, "{text}");
             assert_eq!(text.matches("name: example-differ").count(), 2, "{text}");
             assert!(text.find("first copy").unwrap() < text.find("second copy").unwrap());
+        }
+    }
+
+    /// The product APIs of item 27, which no tenant was seen to answer.
+    mod item_27 {
+        use super::*;
+        use crate::scope::{fixtures, SEEN_APIS, TENANT_APIS};
+
+        fn tenant(region: Option<&str>) -> (ScmClient, FakeTransport) {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond(200, &folder_listing(&[("Shared", "")]));
+            for c in EXPORT_PATHS {
+                t.respond(200, &one_rule_or_object(c, "a"));
+            }
+            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()))
+                .with_region(region.map(str::to_string));
+            (client, t)
+        }
+
+        fn read(path: &Path) -> String {
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+
+        fn entry<'m>(manifest: &'m Manifest, api: &str) -> &'m TenantEntry {
+            manifest.tenant_entry(api).unwrap()
+        }
+
+        #[test]
+        fn the_apis_of_item_27_are_exported_with_names_where_the_listings_have_ids() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            let out = scratch("item27-export");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            for api in &TENANT_APIS[SEEN_APIS..] {
+                let entry = entry(&manifest, api.name);
+                assert!(entry.unavailable.is_empty(), "{}", api.name);
+                let asked = t.api_requests(api.name);
+                assert_eq!(asked.len(), api.collections.len(), "{}", api.name);
+                assert!(asked.iter().all(|r| r.method == crate::http::Method::Get));
+                for c in api.collections {
+                    let path = out.join(format!("tenant/{}/{}.yaml", api.name, c.name));
+                    let text = read(&path);
+                    assert!(!text.contains("example-secret-value"), "{text}");
+                    for key in c.strip.iter().filter(|k| !k.contains('.')) {
+                        let held = text
+                            .lines()
+                            .any(|line| line.trim_start_matches("- ").trim_start() == *key);
+                        let starts = format!("{key}:");
+                        let keyed = text.lines().any(|line| {
+                            let line = line.strip_prefix("- ").unwrap_or(line);
+                            line.strip_prefix("  ").unwrap_or(line).starts_with(&starts)
+                        });
+                        assert!(!held && !keyed, "{key} in {}", path.display());
+                    }
+                }
+            }
+            let file = |path: &str| read(&out.join(path));
+            assert_eq!(
+                file("tenant/adns/connection-sources.yaml"),
+                "- description: example-description\n  is_dynamic_ip: true\n  name: \
+                 example-source\n  profile_id: example-profile\n"
+            );
+            assert_eq!(
+                file("tenant/adns/edls.yaml"),
+                "- ca_cert_id: example-ca\n  is_expansion_enabled: true\n  name: example-edl\n  \
+                 password: <secret not exported>\n  poll_duration: FIVE_MINUTES\n  url: \
+                 https://edl.example.com/list.txt\n  user: example-user\n- \
+                 is_expansion_enabled: true\n  name: example-open-edl\n  poll_duration: \
+                 FIVE_MINUTES\n  url: https://edl.example.com/list.txt\n- \
+                 is_expansion_enabled: true\n  name: example-userinfo-edl\n  poll_duration: \
+                 FIVE_MINUTES\n  url: <secret not exported>\n"
+            );
+            assert_eq!(
+                file("tenant/agentless-access/application-groups.yaml"),
+                "- app_ids:\n    - example-web-app\n    - example-ssh-app\n  description: \
+                 example-description\n  name: example-app-group\n"
+            );
+            let policy = file("tenant/agentless-access/application-policies.yaml");
+            assert!(
+                policy.contains("  profile_id: example-app-profile\n"),
+                "{policy}"
+            );
+            assert!(
+                policy.contains("app_group_ids:\n    - example-app-group\n"),
+                "{policy}"
+            );
+            let frameworks = file("tenant/compliance/definitions.yaml");
+            assert!(
+                frameworks.contains("name: example-framework\n"),
+                "{frameworks}"
+            );
+            assert!(!frameworks.contains("CCF-0000"), "{frameworks}");
+            let sent = &t.api_requests("compliance")[0];
+            assert!(sent
+                .headers
+                .contains(&("X-PANW-Region".to_string(), "americas".to_string())));
+        }
+
+        /// A tenant without these products: each API is asked once, the
+        /// answer of the fake transport is HTTP 404, and the export goes on.
+        #[test]
+        fn a_tenant_without_the_products_costs_one_request_per_api() {
+            let (mut client, t) = tenant(Some("americas"));
+            let pulled = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
+            for api in &TENANT_APIS[SEEN_APIS..] {
+                assert_eq!(t.api_requests(api.name).len(), 1, "{}", api.name);
+                let entry = entry(&pulled.manifest, api.name);
+                let all: Vec<String> = api.collections.iter().map(|c| c.name.to_string()).collect();
+                assert_eq!(entry.collections, all, "{}", api.name);
+                assert_eq!(entry.unavailable, all, "{}", api.name);
+                let dir = format!("tenant/{}", api.name);
+                assert!(pulled.files.iter().all(|(d, _, _)| *d != dir));
+            }
+        }
+
+        /// The lab tenant got HTTP 400 from Prisma SD-WAN, 424 from the
+        /// ZTNA Connector, and 503 from TLS Protect Cloud. For an API no
+        /// tenant was seen to answer, such a first answer is recorded as
+        /// not available with its status, and the export succeeds.
+        #[test]
+        fn a_first_page_failure_of_any_status_is_recorded_with_the_status() {
+            for status in [400, 424, 503] {
+                let (mut client, t) = tenant(None);
+                t.respond_api("adns", status, "<html>upstream</html>");
+                let pulled = pull(
+                    &mut client,
+                    "0",
+                    &[],
+                    &DEFAULT,
+                    Purpose::Export { previous: None },
+                )
+                .unwrap();
+                let entry = entry(&pulled.manifest, "adns");
+                assert_eq!(entry.unavailable.len(), entry.collections.len());
+                let warning = pulled
+                    .tenant_warnings
+                    .iter()
+                    .find(|w| w.contains("/adns-resolver/v1/ca-certs"))
+                    .unwrap();
+                assert!(
+                    warning.starts_with(&format!(
+                        "warning: GET /adns-resolver/v1/ca-certs: HTTP {status}: the API does \
+                         not serve this collection for the tenant"
+                    )),
+                    "{warning}"
+                );
+                assert_eq!(t.api_requests("adns").len(), 1);
+                assert!(
+                    pulled.tenant_warnings.iter().any(|w| w
+                        == "warning: the tenant-level Advanced DNS Security resolver config is \
+                            not in this snapshot: the API does not serve any of its 9 \
+                            collections for this tenant"),
+                    "{:?}",
+                    pulled.tenant_warnings
+                );
+            }
+        }
+
+        /// The lab tenant's HTTP 400 for the profile call of Prisma SD-WAN
+        /// is recorded with its path and status.
+        #[test]
+        fn a_refused_sdwan_profile_call_is_a_warning_and_no_failure() {
+            let (mut client, t) = tenant(None);
+            t.respond_session("sdwan", 400, "bad request");
+            let pulled = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
+            let entry = entry(&pulled.manifest, "sdwan");
+            assert_eq!(entry.unavailable.len(), entry.collections.len());
+            assert!(
+                pulled
+                    .tenant_warnings
+                    .iter()
+                    .any(|w| w.starts_with("warning: GET /sdwan/v2.1/api/profile: HTTP 400:")),
+                "{:?}",
+                pulled.tenant_warnings
+            );
+            assert!(t.api_requests("sdwan").is_empty());
+            assert_eq!(t.session_requests().len(), 1);
+        }
+
+        /// Without a `region` in the config file, the APIs that need one
+        /// are not asked and are recorded as not available.
+        #[test]
+        fn an_api_that_needs_a_region_is_not_available_without_one() {
+            let (mut client, t) = tenant(None);
+            let pulled = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
+            assert!(t.api_requests("compliance").is_empty());
+            let entry = entry(&pulled.manifest, "compliance");
+            assert_eq!(entry.unavailable, ["definitions"]);
+            assert!(
+                pulled.tenant_warnings.iter().any(|w| w
+                    == "warning: request not sent: the compliance frameworks API needs the \
+                        tenant's region in the `X-PANW-Region` header, and the config file has \
+                        no `region` for this tenant"),
+                "{:?}",
+                pulled.tenant_warnings
+            );
+        }
+
+        /// A product the snapshot in `--out` holds may not drop out of it
+        /// because the API fails once: the export stops, also for the
+        /// collections that are not asked after the first refusal.
+        #[test]
+        fn a_product_the_previous_snapshot_holds_does_not_turn_unavailable() {
+            let out = scratch("item27-held");
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            export(&mut client, "0", &out, &[]).unwrap();
+            let before = read(&out.join("tenant/adns/profiles.yaml"));
+
+            let (mut client, t) = tenant(Some("americas"));
+            for (api, c, body) in fixtures::PRODUCTS {
+                match (*api, *c) {
+                    ("adns", "ca-certs") => t.respond_api(api, 503, "busy"),
+                    ("adns", _) => &t,
+                    _ => t.respond_api(api, 200, body),
+                };
+            }
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("holds the tenant-level adns/ca-certs config"),
+                "{text}"
+            );
+            assert!(text.contains("HTTP 503"), "{text}");
+            assert_eq!(read(&out.join("tenant/adns/profiles.yaml")), before);
+        }
+
+        /// An API no tenant was seen to answer: a later collection that
+        /// fails is left out with a warning that holds the reason. HTTP 429
+        /// and a transport error still fail the export, and so does a
+        /// failure of a collection the snapshot in `--out` holds.
+        #[test]
+        fn a_later_failure_is_a_warning_and_a_429_or_a_lost_connection_is_not() {
+            let (mut client, t) = tenant(None);
+            t.respond_api("adns", 200, r#"{"data": []}"#)
+                .respond_api("adns", 500, "broken");
+            let pulled = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
+            assert!(entry(&pulled.manifest, "adns")
+                .unavailable
+                .contains(&"edls".to_string()));
+            let warning = pulled
+                .tenant_warnings
+                .iter()
+                .find(|w| w.starts_with("warning: GET /adns-resolver/v1/edls: HTTP 500:"))
+                .unwrap();
+            assert!(
+                warning.contains("the service may also be down"),
+                "{warning}"
+            );
+
+            for first in [true, false] {
+                let (mut client, t) = tenant(None);
+                if !first {
+                    t.respond_api("adns", 200, r#"{"data": []}"#);
+                }
+                t.respond_api("adns", 429, "slow down");
+                let out = scratch("item27-429");
+                let err = export(&mut client, "0", &out, &[]).unwrap_err();
+                assert!(format!("{err:#}").contains("HTTP 429"), "{err:#}");
+                let (mut client, t) = tenant(None);
+                if !first {
+                    t.respond_api("adns", 200, r#"{"data": []}"#);
+                }
+                t.fail_api("adns", "connection reset");
+                let out = scratch("item27-reset");
+                let err = export(&mut client, "0", &out, &[]).unwrap_err();
+                assert!(format!("{err:#}").contains("connection reset"), "{err:#}");
+            }
+        }
+
+        /// A snapshot that holds an API which needs the region, exported
+        /// again without `region` in the config file: the message says to
+        /// put it back.
+        #[test]
+        fn a_removed_region_stops_the_export_and_says_to_put_it_back() {
+            let out = scratch("item27-region-gone");
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            export(&mut client, "0", &out, &[]).unwrap();
+            let (mut client, t) = tenant(None);
+            fixtures::queue_all(&t);
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains(
+                    "holds the tenant-level compliance/definitions config, which was exported \
+                     with a `region` for this tenant in the config file; put `region` back, or \
+                     export to another directory"
+                ),
+                "{text}"
+            );
+        }
+
+        /// The fixtures hold an RDP and a VNC application with credential
+        /// flags and a policy that names directory users.
+        #[test]
+        fn agentless_applications_of_every_kind_hide_their_credentials() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            let out = scratch("item27-saa-kinds");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let apps = read(&out.join("tenant/agentless-access/applications.yaml"));
+            assert!(
+                apps.contains(
+                    "  name: example-rdp-app\n  rdp_settings:\n    credentials:\n      password: \
+                     <secret not exported>\n      username: example-username\n"
+                ),
+                "{apps}"
+            );
+            assert!(
+                apps.contains("    sftp_private_key: <secret not exported>\n"),
+                "{apps}"
+            );
+            assert!(!apps.contains("has_credentials"), "{apps}");
+            let policies = read(&out.join("tenant/agentless-access/application-policies.yaml"));
+            assert!(
+                policies.contains("cie_mail: example-user@example.com\n"),
+                "{policies}"
+            );
+        }
+
+        /// An HTTP 200 that is no listing is named in the warning.
+        #[test]
+        fn an_answer_that_is_no_listing_is_left_out_with_the_reason() {
+            let (mut client, t) = tenant(None);
+            t.respond_api("tls-protect", 200, "<html>sign in</html>");
+            let pulled = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
+            let warning = pulled
+                .tenant_warnings
+                .iter()
+                .find(|w| w.starts_with("warning: tenant tls-protect/tags is left out"))
+                .unwrap();
+            assert!(warning.contains("invalid JSON"), "{warning}");
+            assert!(warning.contains("No tenant was seen to answer the TLS Protect Cloud API"));
+            assert!(!warning.contains("sign in"), "{warning}");
+            let entry = entry(&pulled.manifest, "tls-protect");
+            assert_eq!(entry.unavailable, ["tags", "issuer-policies"]);
+        }
+
+        /// An answer that is no listing for a collection the snapshot in
+        /// `--out` holds stops the export and leaves the snapshot alone.
+        #[test]
+        fn an_unreadable_answer_for_a_held_collection_stops_the_export() {
+            let out = scratch("item27-held-soft");
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            export(&mut client, "0", &out, &[]).unwrap();
+            let (mut client, t) = tenant(Some("americas"));
+            for (api, c, body) in fixtures::PRODUCTS {
+                match (*api, *c) {
+                    ("adns", "edls") => t.respond_api(api, 200, "<html>sign in</html>"),
+                    _ => t.respond_api(api, 200, body),
+                };
+            }
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            assert!(format!("{err:#}").contains("invalid JSON"), "{err:#}");
+            assert!(read(&out.join("tenant/adns/edls.yaml")).contains("example-edl"));
+        }
+
+        /// Review of item 27: only a refusal of the first collection ends
+        /// the asking. When the first one answered and a later one is
+        /// refused with 403 or 404, the collections after it are still
+        /// asked, and each is recorded for itself.
+        #[test]
+        fn review_a_refusal_after_the_first_collection_does_not_end_the_asking() {
+            let (mut client, t) = tenant(None);
+            t.respond_api("adns", 200, r#"{"data": []}"#)
+                .respond_api("adns", 403, "no")
+                .respond_api("adns", 200, r#"{"data": [], "total": 0}"#);
+            let pulled = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
+            let adns = scope::api("adns").unwrap();
+            assert_eq!(t.api_requests("adns").len(), adns.collections.len());
+            let entry = entry(&pulled.manifest, "adns");
+            let refused: Vec<&str> = adns.collections[1..]
+                .iter()
+                .map(|c| c.name)
+                .filter(|name| *name != "custom-fqdns")
+                .collect();
+            assert_eq!(entry.unavailable, refused);
+            let dir = "tenant/adns".to_string();
+            let held: Vec<&str> = pulled
+                .files
+                .iter()
+                .filter(|(d, _, _)| *d == dir)
+                .map(|(_, name, _)| *name)
+                .collect();
+            assert_eq!(held, ["ca-certs", "custom-fqdns"]);
+        }
+
+        /// Review of item 27: a collection that is not asked, because the
+        /// first collection of its API was refused, may not drop out of the
+        /// snapshot in `--out` either. Here that snapshot holds every
+        /// collection of the resolver but the first.
+        #[test]
+        fn review_a_held_collection_that_is_not_asked_stops_the_export() {
+            let out = scratch("item27-held-unasked");
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            export(&mut client, "0", &out, &[]).unwrap();
+            let mut manifest = snapshot::read_manifest(&out).unwrap();
+            let entries = manifest.tenant.as_mut().unwrap();
+            let adns = entries.iter_mut().find(|e| e.api == "adns").unwrap();
+            adns.unavailable.push("ca-certs".to_string());
+            snapshot::write_manifest(&out, &manifest).unwrap();
+            std::fs::remove_file(out.join("tenant/adns/ca-certs.yaml")).unwrap();
+            let before = read(&out.join("tenant/adns/profiles.yaml"));
+
+            let (mut client, t) = tenant(Some("americas"));
+            for (api, c, body) in fixtures::PRODUCTS {
+                match (*api, *c) {
+                    ("adns", "ca-certs") => t.respond_api(api, 503, "busy"),
+                    ("adns", _) => &t,
+                    _ => t.respond_api(api, 200, body),
+                };
+            }
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains(
+                    "holds the tenant-level adns/edls config, and the API does not serve \
+                     ca-certs for this tenant now"
+                ),
+                "{text}"
+            );
+            assert_eq!(t.api_requests("adns").len(), 1);
+            assert_eq!(read(&out.join("tenant/adns/profiles.yaml")), before);
+        }
+
+        #[test]
+        fn review_an_unseen_api_whose_first_answer_is_no_listing_does_not_fail_a_default_export() {
+            for body in ["<html>sign in</html>", "{}", r#"{"items": []}"#] {
+                let (mut client, t) = tenant(None);
+                t.respond_api("tls-protect", 200, body);
+                let pulled = pull(
+                    &mut client,
+                    "0",
+                    &[],
+                    &DEFAULT,
+                    Purpose::Export { previous: None },
+                );
+                assert!(pulled.is_ok(), "{body}: {:#}", pulled.err().unwrap());
+            }
+        }
+
+        #[test]
+        fn review_an_unseen_api_whose_second_collection_fails_does_not_fail_a_default_export() {
+            let (mut client, t) = tenant(None);
+            t.respond_api("tls-protect", 200, r#"{"count": 0, "tags": []}"#)
+                .respond_api("tls-protect", 503, "<html>no</html>");
+            let pulled = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            );
+            assert!(pulled.is_ok(), "{:#}", pulled.err().unwrap());
         }
     }
 }

@@ -1,0 +1,15 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "is_l2": true,
+      "tcp_allow_non_syn": true,
+      "description": "example-description",
+      "name": "example-securityzones",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001042",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

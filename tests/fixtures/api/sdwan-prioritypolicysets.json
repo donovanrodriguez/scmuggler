@@ -1,0 +1,54 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "template": true,
+      "default_rule_dscp_mappings": [
+        {
+          "transfer_type": "rt-audio",
+          "priority_number": 1,
+          "dscp": [
+            1
+          ]
+        }
+      ],
+      "business_priority_names": [
+        {
+          "priority_name": "example-priority-name",
+          "priority_number": 1
+        }
+      ],
+      "bandwidth_allocation_schemes": [
+        {
+          "business_priorities": [
+            {
+              "bandwidth_split_per_type": {
+                "bulk": 1,
+                "transactional": 1,
+                "rt_video": 1,
+                "rt_audio": 1
+              },
+              "bandwidth_allocation": 1,
+              "priority_number": 1
+            }
+          ],
+          "bandwidth_range": {
+            "high": 1,
+            "low": 1
+          }
+        }
+      ],
+      "defaultrule_policyset": false,
+      "clone_from": "example-clone-from",
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-prioritypolicysets",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001882",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

@@ -1,0 +1,174 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "used_for": "fabric_vpn",
+      "dpd_timeout": 1,
+      "dpd_delay": 1,
+      "dpd_enable": true,
+      "authentication": {
+        "ppk_config": {
+          "ppk_secret_configured": true,
+          "ppk_secret_hash": "example-secret-value",
+          "ppk_secret_encrypted": "example-secret-value",
+          "ppk_secret": "example-secret-value",
+          "ppk_key_id": "00000000-0000-4000-8000-000000001bc1",
+          "mode": "preferred",
+          "enabled": true,
+          "key_enabled": true
+        },
+        "peer_id_check": "Exact",
+        "comment": "example-comment",
+        "certificate_profile_id": "00000000-0000-4000-8000-000000001bc2",
+        "local_pa_certificate_id": "00000000-0000-4000-8000-000000001bc3",
+        "strict_validation_peer_extended_key_use": true,
+        "permit_peer_id_mismatch": true,
+        "ikev1_params": {
+          "xauth_secret_encrypted": "example-secret-value",
+          "xauth_secret_hash": "example-secret-value",
+          "xauth_secret": "example-secret-value",
+          "xauth_id": "example-identity",
+          "xauth_type": "none"
+        },
+        "remote_id": "example-identity",
+        "local_id_custom": "example-local-id-custom",
+        "local_id": "local_ip",
+        "x509Objects": {
+          "pkcs12_certificate": "example-secret-value",
+          "passphrase": "example-secret-value",
+          "keyPair": "example-secret-value",
+          "private_key": "example-secret-value",
+          "certHolder": "example-secret-value",
+          "certificate": "example-certificate",
+          "is_local_ca_cert_set": true,
+          "local_ca_certs_set": [
+            {}
+          ],
+          "local_ca_certificate": "example-local-ca-certificate",
+          "is_remote_ca_cert_set": true,
+          "remote_ca_certs_set": [
+            {}
+          ],
+          "remote_ca_certificate": "example-remote-ca-certificate"
+        },
+        "passphrase_encrypted": "example-secret-value",
+        "passphrase": "example-secret-value",
+        "private_key_encrypted": "example-secret-value",
+        "private_key": "example-secret-value",
+        "certificate": "example-certificate",
+        "local_ca_certificate": "example-local-ca-certificate",
+        "remote_ca_certificate": "example-remote-ca-certificate",
+        "pa_master_key_id": "00000000-0000-4000-8000-000000001bc6",
+        "secret_encrypted": "example-secret-value",
+        "secret_hash": "example-secret-value",
+        "secret": "example-secret-value",
+        "type": "none"
+      },
+      "ike_group": {
+        "pqc_kem_config": {
+          "round_7_algorithms": [
+            "example-round-7-algorithms"
+          ],
+          "round_6_algorithms": [
+            "example-round-6-algorithms"
+          ],
+          "round_5_algorithms": [
+            "example-round-5-algorithms"
+          ],
+          "round_4_algorithms": [
+            "example-round-4-algorithms"
+          ],
+          "round_3_algorithms": [
+            "example-round-3-algorithms"
+          ],
+          "round_2_algorithms": [
+            "example-round-2-algorithms"
+          ],
+          "round_1_algorithms": [
+            "example-round-1-algorithms"
+          ],
+          "enabled": true,
+          "block_vulnerable_cipher": true
+        },
+        "port": 1,
+        "reauth": true,
+        "authentication_multiple": 1,
+        "aggressive": true,
+        "lifetime_units": "example-lifetime-units",
+        "lifetime": 1,
+        "proposals": [
+          {
+            "prf": "md5",
+            "hash": "sha256",
+            "encryption": "aes256gcm16",
+            "dh_groups": "modp768"
+          }
+        ],
+        "key_exchange": "ikev1"
+      },
+      "esp_group": {
+        "pqc_kem_config": {
+          "round_7_algorithms": [
+            "example-round-7-algorithms"
+          ],
+          "round_6_algorithms": [
+            "example-round-6-algorithms"
+          ],
+          "round_5_algorithms": [
+            "example-round-5-algorithms"
+          ],
+          "round_4_algorithms": [
+            "example-round-4-algorithms"
+          ],
+          "round_3_algorithms": [
+            "example-round-3-algorithms"
+          ],
+          "round_2_algorithms": [
+            "example-round-2-algorithms"
+          ],
+          "round_1_algorithms": [
+            "example-round-1-algorithms"
+          ],
+          "enabled": true,
+          "block_vulnerable_cipher": true
+        },
+        "lifesize": {
+          "units": "example-units",
+          "value": 1
+        },
+        "force_encapsulation": true,
+        "responder_sase_proposals": {
+          "hash": [
+            "md5"
+          ],
+          "encryption": [
+            "none"
+          ],
+          "dh_group": [
+            "none"
+          ]
+        },
+        "proposals": [
+          {
+            "prf": "md5",
+            "hash": "sha256",
+            "encryption": "aes256gcm16",
+            "dh_groups": "modp768"
+          }
+        ],
+        "mode": "tunnel",
+        "lifetime_units": "example-lifetime-units",
+        "lifetime": 1
+      },
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-ipsecprofiles",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001bc8",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

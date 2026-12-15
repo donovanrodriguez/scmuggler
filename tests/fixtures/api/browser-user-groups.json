@@ -1,0 +1,21 @@
+{
+  "pageInfo": {
+    "hasNextPage": false
+  },
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-000000000401",
+      "name": "example-local-group",
+      "lastUpdated": "2026-01-01T00:00:00Z",
+      "createdAt": "2026-01-01T00:00:00Z",
+      "provider": "local"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000402",
+      "name": "example-sso-group",
+      "lastUpdated": "2026-01-01T00:00:00Z",
+      "createdAt": "2026-01-01T00:00:00Z",
+      "provider": "sso"
+    }
+  ]
+}

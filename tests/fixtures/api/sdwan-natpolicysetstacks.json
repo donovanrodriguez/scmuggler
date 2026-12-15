@@ -1,0 +1,20 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "default_policysetstack": false,
+      "policyset_ids": [
+        "00000000-0000-4000-8000-000000001808"
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-natpolicysetstacks",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001942",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

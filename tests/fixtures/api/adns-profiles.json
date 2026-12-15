@@ -1,0 +1,79 @@
+{
+  "data": [
+    {
+      "category_overrides": [
+        {
+          "action": "allow",
+          "category_id": "00000000-0000-4000-8000-000000000008",
+          "is_custom_sinkhole": true
+        }
+      ],
+      "created_at": "2026-01-01T00:00:00Z",
+      "custom_fqdn_overrides": [
+        {
+          "action": "allow",
+          "id": "00000000-0000-4000-8000-000000000005",
+          "is_custom_sinkhole": true,
+          "name": "example-fqdns"
+        }
+      ],
+      "description": "example-description",
+      "edl_overrides": [
+        {
+          "action": "allow",
+          "id": "00000000-0000-4000-8000-000000000003",
+          "is_custom_sinkhole": true,
+          "name": "example-edl"
+        }
+      ],
+      "id": "00000000-0000-4000-8000-00000000000e",
+      "last_updated_at": "2026-01-01T00:00:00Z",
+      "name": "example-profile",
+      "read_only": false,
+      "safesearch_enabled": true,
+      "youtube_restricted_mode": "moderate"
+    },
+    {
+      "category_overrides": [
+        {
+          "action": "allow",
+          "category_id": "00000000-0000-4000-8000-000000000008",
+          "is_custom_sinkhole": true
+        }
+      ],
+      "created_at": "2026-01-01T00:00:00Z",
+      "custom_fqdn_overrides": [],
+      "description": "example-description",
+      "edl_overrides": [],
+      "id": "00000000-0000-4000-8000-00000000000f",
+      "last_updated_at": "2026-01-01T00:00:00Z",
+      "name": "example-default-profile",
+      "read_only": true,
+      "safesearch_enabled": true,
+      "youtube_restricted_mode": "moderate"
+    },
+    {
+      "category_overrides": [
+        {
+          "action": "sinkhole",
+          "category_id": "00000000-0000-4000-8000-000000000008",
+          "is_custom_sinkhole": true,
+          "custom_sinkhole_id": "00000000-0000-4000-8000-000000000e03"
+        }
+      ],
+      "created_at": "2026-01-01T00:00:00Z",
+      "custom_fqdn_overrides": [],
+      "description": "example-description",
+      "edl_overrides": [],
+      "id": "00000000-0000-4000-8000-000000000e02",
+      "last_updated_at": "2026-01-01T00:00:00Z",
+      "name": "example-sinkhole-profile",
+      "read_only": false,
+      "safesearch_enabled": true,
+      "youtube_restricted_mode": "moderate"
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 3
+}

@@ -1,0 +1,17 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "default_for_public_interfaces": false,
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-natzones",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001082",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

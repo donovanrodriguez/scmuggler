@@ -1,0 +1,13 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "description": "example-description",
+      "name": "example-localprefixfilters",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001342",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

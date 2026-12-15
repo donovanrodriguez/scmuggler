@@ -1,0 +1,31 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "vrf_context_route_leak_rules": [
+        {
+          "ipv4_prefixes": [
+            "example-ipv4-prefixes"
+          ],
+          "dest_vrf_context_id": "00000000-0000-4000-8000-000000001682",
+          "src_vrf_context_id": "00000000-0000-4000-8000-000000001682",
+          "description": "example-description",
+          "name": "example-name"
+        }
+      ],
+      "vrf_context_ids": [
+        "00000000-0000-4000-8000-000000001682"
+      ],
+      "default_vrf_context_profile": false,
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-vrfcontextprofiles",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-0000000016c4",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

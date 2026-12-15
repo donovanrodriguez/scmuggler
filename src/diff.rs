@@ -5816,4 +5816,94 @@ mod tests {
             assert!(!out.contains("example-twice"), "{out}");
         }
     }
+
+    /// The product APIs of item 27, which no tenant was seen to answer.
+    mod item_27 {
+        use super::*;
+        use crate::scope::fixtures;
+
+        #[test]
+        fn a_snapshot_of_the_apis_of_item_27_diffs_clean_and_a_change_shows_by_name() {
+            let region = || Some("americas".to_string());
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let base = scratch("item27-diff");
+            let snap = base.join("snap");
+            let (exporter, t) = tenant.client(&["Shared"]);
+            fixtures::queue_all(&t);
+            let mut exporter = exporter.with_region(region());
+            export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+
+            let (client, t) = tenant.client(&["Shared"]);
+            fixtures::queue_all(&t);
+            let side = snap.to_str().unwrap();
+            let client = client.with_region(region());
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(result.unwrap(), "{out}");
+            assert_eq!(lines(&out)[2], "no differences");
+
+            // The tenant's source now names the other profile, by its id.
+            let (client, t) = tenant.client(&["Shared"]);
+            for (api, c, body) in fixtures::PRODUCTS {
+                match (*api, *c) {
+                    ("adns", "connection-sources") => t.respond_api(
+                        api,
+                        200,
+                        &body.replace(
+                            "00000000-0000-4000-8000-00000000000e",
+                            "00000000-0000-4000-8000-00000000000f",
+                        ),
+                    ),
+                    ("compliance", "definitions") => t.respond_api(api, 200, r#"{"data": []}"#),
+                    _ => t.respond_api(api, 200, body),
+                };
+            }
+            let client = client.with_region(region());
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(!result.unwrap(), "{out}");
+            let shown = lines(&out);
+            assert!(
+                shown.contains(&"M tenant adns/connection-sources/example-source"),
+                "{out}"
+            );
+            assert!(out.contains("-profile_id: example-profile\n"), "{out}");
+            assert!(
+                out.contains("+profile_id: example-default-profile\n"),
+                "{out}"
+            );
+            assert!(
+                shown.contains(&"D tenant compliance/definitions/example-framework"),
+                "{out}"
+            );
+            assert!(!out.contains("00000000-0000-4000-8000"), "{out}");
+        }
+
+        /// A side that could not ask an API (no region) says nothing about
+        /// it, so the other side's objects are no adds.
+        #[test]
+        fn an_api_one_side_could_not_ask_is_not_compared() {
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let base = scratch("item27-diff-region");
+            let snap = base.join("snap");
+            let (exporter, t) = tenant.client(&["Shared"]);
+            fixtures::queue_all(&t);
+            let mut exporter = exporter.with_region(Some("americas".to_string()));
+            export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+
+            let (client, t) = tenant.client(&["Shared"]);
+            fixtures::queue_all(&t);
+            let side = snap.to_str().unwrap();
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(!result.unwrap(), "{out}");
+            let about: Vec<&str> = lines(&out)
+                .into_iter()
+                .filter(|line| line.contains("compliance"))
+                .collect();
+            assert_eq!(about.len(), 1, "{out}");
+            assert!(
+                about[0].starts_with("? tenant compliance/definitions"),
+                "{out}"
+            );
+            assert!(!out.contains("\nA ") && !out.contains("\nD "), "{out}");
+        }
+    }
 }

@@ -1,0 +1,31 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "enabled": true,
+      "authentication": {
+        "passphrase": "example-secret-value",
+        "local_private_key": "example-secret-value",
+        "local_certificate": "example-local-certificate",
+        "remote_ca_certificate": "example-remote-ca-certificate",
+        "collector_secret_encrypted": "example-secret-value",
+        "collector_secret": "example-secret-value",
+        "collector_name": "example-collector-name"
+      },
+      "source_interface": "example-source-interface",
+      "port": 1,
+      "server_fqdn": "example-server-fqdn",
+      "server_ip": "example-server-ip",
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-useridagents",
+      "site_id": "00000000-0000-4000-8000-000000001ccc",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001d83",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

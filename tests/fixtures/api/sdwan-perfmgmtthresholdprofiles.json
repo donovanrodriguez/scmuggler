@@ -1,0 +1,33 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "hard_limit_app_metrics": {
+        "udp_trt": 1,
+        "max_rtt": 1,
+        "max_init_failure_rate": 1
+      },
+      "soft_limit_app_metrics": {
+        "udp_trt": 1,
+        "max_rtt": 1,
+        "max_init_failure_rate": 1
+      },
+      "lqm_thresholds": {
+        "min_mos": 1,
+        "max_packet_loss": 1,
+        "max_jitter": 1,
+        "max_latency": 1
+      },
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-perfmgmtthresholdprofiles",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-0000000017c2",
+      "is_default": false,
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

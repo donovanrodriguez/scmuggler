@@ -1,0 +1,15 @@
+{
+  "providers": [
+    {
+      "id": "00000000-0000-4000-8000-00000000040d",
+      "displayName": "example-cloud-storage",
+      "type": "microsoft",
+      "status": "connected",
+      "microsoft": {
+        "tenantId": "00000000-0000-4000-8000-00000000040e",
+        "clientId": "00000000-0000-4000-8000-00000000040f",
+        "clientSecret": "example-secret-value"
+      }
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "option_export_timeout": 1,
+      "template_export_timeout": 1,
+      "options": [
+        "APP_DEF_ID_TABLE"
+      ],
+      "generate_biflow": true,
+      "flow_fields": [
+        "INTERFACES"
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-ipfixtemplates",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001482",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

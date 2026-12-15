@@ -1,0 +1,21 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-dnsserviceroles",
+      "region": "example-region",
+      "disabled_reason": "example-disabled-reason",
+      "disabled": true,
+      "inactive_reason": "example-inactive-reason",
+      "inactive": true,
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001502",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

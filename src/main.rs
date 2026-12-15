@@ -18,6 +18,7 @@ mod retry;
 mod scope;
 #[cfg(test)]
 mod scratch;
+mod sdwan;
 #[cfg(test)]
 mod sim;
 mod snapshot;

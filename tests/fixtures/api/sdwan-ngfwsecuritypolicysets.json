@@ -1,0 +1,21 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "policyrule_order": [
+        "example-policyrule-order"
+      ],
+      "defaultrule_policyset": false,
+      "clone_from": "example-clone-from",
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-ngfwsecuritypolicysets",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-0000000018c2",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

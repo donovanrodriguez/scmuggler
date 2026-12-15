@@ -1,0 +1,34 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "app_acceleration_enabled": true,
+      "probe_profile_id": "00000000-0000-4000-8000-000000001742",
+      "l3_reachability": {
+        "probe_config_ids": [
+          "00000000-0000-4000-8000-000000001702"
+        ],
+        "use_element_default": true
+      },
+      "bwc_enabled": true,
+      "use_lqm_for_non_hub_paths": true,
+      "lqm_enabled": true,
+      "use_for_application_reachability_probes": true,
+      "use_for_controller_connections": true,
+      "vpnlink_configuration": {
+        "keep_alive_failure_count": 1,
+        "keep_alive_interval": 1
+      },
+      "label": "example-label",
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-waninterfacelabels",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001783",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

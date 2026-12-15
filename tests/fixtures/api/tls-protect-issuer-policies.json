@@ -1,0 +1,215 @@
+{
+  "policies": [
+    {
+      "companyId": "00000000-0000-4000-8000-000000000504",
+      "creationDate": "2026-01-01T00:00:00Z",
+      "extendedKeyUsages": [
+        "ANY"
+      ],
+      "id": "00000000-0000-4000-8000-000000000505",
+      "keyAlgorithm": {
+        "allowedValues": [
+          "RSA_2048"
+        ],
+        "defaultValue": "RSA_2048"
+      },
+      "keyUsages": [
+        "digitalSignature"
+      ],
+      "modificationDate": "2026-01-01T00:00:00Z",
+      "name": "example-issuer-policy",
+      "sans": {
+        "dnsNames": {
+          "allowedValues": [
+            "example-allowedValues"
+          ],
+          "defaultValues": [
+            "example-defaultValues"
+          ],
+          "maxOccurrences": 1,
+          "minOccurrences": 1,
+          "type": "IGNORED"
+        },
+        "ipAddresses": {
+          "allowedValues": [
+            "example-allowedValues"
+          ],
+          "defaultValues": [
+            "example-defaultValues"
+          ],
+          "maxOccurrences": 1,
+          "minOccurrences": 1,
+          "type": "IGNORED"
+        },
+        "rfc822Names": {
+          "allowedValues": [
+            "example-allowedValues"
+          ],
+          "defaultValues": [
+            "example-defaultValues"
+          ],
+          "maxOccurrences": 1,
+          "minOccurrences": 1,
+          "type": "IGNORED"
+        },
+        "uniformResourceIdentifiers": {
+          "allowedValues": [
+            "example-allowedValues"
+          ],
+          "defaultValues": [
+            "example-defaultValues"
+          ],
+          "maxOccurrences": 1,
+          "minOccurrences": 1,
+          "type": "IGNORED"
+        }
+      },
+      "shareWithAll": true,
+      "sharedWithSubTsgIds": [
+        "example-sharedWithSubTsgIds"
+      ],
+      "sharedWithWorkspaceIds": [
+        "example-sharedWithWorkspaceIds"
+      ],
+      "subject": {
+        "commonName": {
+          "allowedValues": [
+            "example-allowedValues"
+          ],
+          "defaultValues": [
+            "example-defaultValues"
+          ],
+          "maxOccurrences": 1,
+          "minOccurrences": 1,
+          "type": "IGNORED"
+        },
+        "country": {
+          "allowedValues": [
+            "example-allowedValues"
+          ],
+          "defaultValues": [
+            "example-defaultValues"
+          ],
+          "maxOccurrences": 1,
+          "minOccurrences": 1,
+          "type": "IGNORED"
+        },
+        "locality": {
+          "allowedValues": [
+            "example-allowedValues"
+          ],
+          "defaultValues": [
+            "example-defaultValues"
+          ],
+          "maxOccurrences": 1,
+          "minOccurrences": 1,
+          "type": "IGNORED"
+        },
+        "organization": {
+          "allowedValues": [
+            "example-allowedValues"
+          ],
+          "defaultValues": [
+            "example-defaultValues"
+          ],
+          "maxOccurrences": 1,
+          "minOccurrences": 1,
+          "type": "IGNORED"
+        },
+        "organizationalUnit": {
+          "allowedValues": [
+            "example-allowedValues"
+          ],
+          "defaultValues": [
+            "example-defaultValues"
+          ],
+          "maxOccurrences": 1,
+          "minOccurrences": 1,
+          "type": "IGNORED"
+        },
+        "stateOrProvince": {
+          "allowedValues": [
+            "example-allowedValues"
+          ],
+          "defaultValues": [
+            "example-defaultValues"
+          ],
+          "maxOccurrences": 1,
+          "minOccurrences": 1,
+          "type": "IGNORED"
+        }
+      },
+      "validityPeriod": "example-validityPeriod",
+      "configurations": [
+        {
+          "advancedSettings": {
+            "enableIssuanceAuditLog": true,
+            "includeRawCertDataInAuditLog": true,
+            "requireFIPSCompliantBuild": true
+          },
+          "clientAuthentication": {
+            "audience": "example-audience",
+            "clients": [
+              {
+                "allowedPolicyIds": [],
+                "issuer": "example-issuer",
+                "jwksUri": "example-jwksUri",
+                "name": "example-name",
+                "subjects": []
+              }
+            ],
+            "type": "JWT_STANDARD_CLAIMS"
+          },
+          "clientAuthorization": {
+            "customClaimsAliases": {
+              "allowAllPolicies": "example-allowAllPolicies",
+              "allowedPolicies": "example-allowedPolicies",
+              "configuration": "example-configuration"
+            }
+          },
+          "cloudProviders": {
+            "aws": {
+              "accountIds": [
+                "example-accountIds"
+              ],
+              "regions": [
+                "us-east-1"
+              ]
+            },
+            "azure": {
+              "subscriptionIds": [
+                "00000000-0000-4000-8000-000000000506"
+              ]
+            },
+            "google": {
+              "projectIdentifiers": [
+                "example-projectIdentifiers"
+              ],
+              "regions": [
+                "asia-east1"
+              ]
+            }
+          },
+          "controllerAllowedPolicyIds": [
+            "00000000-0000-4000-8000-000000000507"
+          ],
+          "issuerKind": "DISTRIBUTED_ISSUER",
+          "longLivedCertCount": 1,
+          "minTlsVersion": "TLS12",
+          "policyIds": [
+            "00000000-0000-4000-8000-000000000508"
+          ],
+          "serviceAccountIds": [
+            "00000000-0000-4000-8000-000000000509"
+          ],
+          "shortLivedCertCount": 1,
+          "totalCertCount": 1,
+          "ultraShortLivedCertCount": 1,
+          "unixSocketAllowedPolicyIds": [
+            "00000000-0000-4000-8000-00000000050a"
+          ]
+        }
+      ]
+    }
+  ]
+}

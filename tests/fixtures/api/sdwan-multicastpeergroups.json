@@ -1,0 +1,22 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "is_source_site_receiver": true,
+      "peer_sites": [
+        {
+          "peer_site_id": "00000000-0000-4000-8000-000000001c81"
+        }
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-multicastpeergroups",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001c83",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

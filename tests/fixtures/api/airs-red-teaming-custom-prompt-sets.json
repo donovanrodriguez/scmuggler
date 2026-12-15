@@ -1,0 +1,57 @@
+{
+  "data": [
+    {
+      "uuid": "00000000-0000-4000-8000-000000000309",
+      "name": "example-prompt-set",
+      "description": "example-description",
+      "language": {
+        "code": "example-code",
+        "name": "example-name"
+      },
+      "active": true,
+      "archive": false,
+      "status": "example-status",
+      "stats": {
+        "total_prompts": 1,
+        "active_prompts": 1,
+        "failed_prompts": 1,
+        "validation_prompts": 1,
+        "inactive_prompts": 1
+      },
+      "property_names": [
+        "example-property-names"
+      ],
+      "created_by_user_id": "00000000-0000-4000-8000-00000000030a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "uuid": "00000000-0000-4000-8000-00000000030b",
+      "name": "example-archived-set",
+      "description": "example-description",
+      "language": {
+        "code": "example-code",
+        "name": "example-name"
+      },
+      "active": true,
+      "archive": true,
+      "status": "example-status",
+      "stats": {
+        "total_prompts": 1,
+        "active_prompts": 1,
+        "failed_prompts": 1,
+        "validation_prompts": 1,
+        "inactive_prompts": 1
+      },
+      "property_names": [
+        "example-property-names"
+      ],
+      "created_by_user_id": "00000000-0000-4000-8000-00000000030a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "pagination": {
+    "total_items": 2
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "ipv4_prefixes": [
+        "example-ipv4-prefixes"
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-ipfixglobalprefixes",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001402",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

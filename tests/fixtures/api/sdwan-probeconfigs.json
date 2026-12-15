@@ -1,0 +1,35 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "enabled": true,
+      "endpoints": [
+        {
+          "http_response_string": "example-http-response-string",
+          "http_response_codes": [
+            1
+          ],
+          "allow_insecure_https_connection": true,
+          "path_types": [
+            "vpn"
+          ],
+          "probe_count": 1,
+          "probe_cycle_duration": 1,
+          "protocol": "http",
+          "fqdn": "example-fqdn",
+          "dns_server_ip": "example-dns-server-ip",
+          "ipv4_address": "example-ipv4-address"
+        }
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-probeconfigs",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001702",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

@@ -1,0 +1,69 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "liveliness_probe": {
+        "use_tunnel_for_url_dns_resolution": true,
+        "http": [
+          {
+            "http_status_codes": [
+              1
+            ],
+            "failure_count": 1,
+            "interval": 1,
+            "url": "https://probe.example.com/health"
+          }
+        ],
+        "icmp_ping": [
+          {
+            "failure_count": 1,
+            "interval": 1,
+            "ip_addresses": [
+              "example-ip-addresses"
+            ]
+          }
+        ]
+      },
+      "sase_properties": {
+        "lqm_enabled": true,
+        "active": true
+      },
+      "is_sase": false,
+      "disable_tunnel_reoptimization": true,
+      "location": {
+        "description": "example-description",
+        "latitude": 1,
+        "longitude": 1
+      },
+      "address": {
+        "country": "example-country",
+        "post_code": "example-post-code",
+        "state": "example-state",
+        "city": "example-city",
+        "street2": "example-street2",
+        "street": "example-street"
+      },
+      "allow_enterprise_traffic": true,
+      "service_link_peers": {
+        "hostnames": [
+          "example-hostnames"
+        ],
+        "ip_addresses": [
+          "example-ip-addresses"
+        ]
+      },
+      "site_id": "00000000-0000-4000-8000-000000001ccc",
+      "admin_up": true,
+      "type": "cg-transit",
+      "description": "example-description",
+      "name": "example-serviceendpoints",
+      "tags": [
+        "example-tags"
+      ],
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001d03",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

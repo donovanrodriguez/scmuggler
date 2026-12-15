@@ -1,0 +1,57 @@
+{
+  "data": [
+    {
+      "ca_cert_id": "00000000-0000-4000-8000-000000000001",
+      "checked_at": "2026-01-01T00:00:00Z",
+      "error_message": "example-error-message",
+      "error_type": "INVALID_URL",
+      "expanded_lines": 1,
+      "has_password": true,
+      "http_status": 1,
+      "id": "00000000-0000-4000-8000-000000000003",
+      "invalid_lines": 1,
+      "is_expansion_enabled": true,
+      "is_truncated": true,
+      "name": "example-edl",
+      "poll_duration": "FIVE_MINUTES",
+      "status": "SUCCESS",
+      "url": "https://edl.example.com/list.txt",
+      "user": "example-user",
+      "valid_lines": 1
+    },
+    {
+      "checked_at": "2026-01-01T00:00:00Z",
+      "error_message": "example-error-message",
+      "error_type": "INVALID_URL",
+      "expanded_lines": 1,
+      "has_password": false,
+      "http_status": 1,
+      "id": "00000000-0000-4000-8000-000000000004",
+      "invalid_lines": 1,
+      "is_expansion_enabled": true,
+      "is_truncated": true,
+      "name": "example-open-edl",
+      "poll_duration": "FIVE_MINUTES",
+      "status": "SUCCESS",
+      "url": "https://edl.example.com/list.txt",
+      "valid_lines": 1
+    },
+    {
+      "checked_at": "2026-01-01T00:00:00Z",
+      "error_message": "example-error-message",
+      "error_type": "INVALID_URL",
+      "expanded_lines": 1,
+      "has_password": false,
+      "http_status": 1,
+      "id": "00000000-0000-4000-8000-000000000e01",
+      "invalid_lines": 1,
+      "is_expansion_enabled": true,
+      "is_truncated": true,
+      "name": "example-userinfo-edl",
+      "poll_duration": "FIVE_MINUTES",
+      "status": "SUCCESS",
+      "url": "https://example-user:example-secret-value@edl.example.com/list.txt",
+      "valid_lines": 1
+    }
+  ]
+}

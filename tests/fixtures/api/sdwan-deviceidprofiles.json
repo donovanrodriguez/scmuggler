@@ -1,0 +1,40 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "num_associated_sites": 1,
+      "v3_config": {
+        "snmp_privacy_password_encrypted": "example-secret-value",
+        "snmp_privacy_password": "example-secret-value",
+        "snmp_privacy_protocol": "none",
+        "snmp_auth_password_encrypted": "example-secret-value",
+        "snmp_auth_password": "example-secret-value",
+        "snmp_auth_protocol": "none",
+        "snmp_security_level": "noauth",
+        "snmp_username": "example-snmp-username"
+      },
+      "v2_config": {
+        "snmp_community_string": "example-secret-value"
+      },
+      "snmp_version": "v2",
+      "snmp_discovery_device_refresh_frequency": 1,
+      "snmp_discovery_network_refresh_frequency": 1,
+      "snmp_discovery_use_local_neighbours": true,
+      "snmp_discovery_enabled": true,
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-deviceidprofiles",
+      "region": "example-region",
+      "disabled_reason": "example-disabled-reason",
+      "disabled": true,
+      "inactive_reason": "example-inactive-reason",
+      "inactive": true,
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001b82",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

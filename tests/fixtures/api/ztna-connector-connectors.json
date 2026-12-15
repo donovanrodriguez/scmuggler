@@ -1,0 +1,45 @@
+{
+  "data": [
+    {
+      "oid": "00000000-0000-4000-8000-000000000103",
+      "name": "example-connector",
+      "description": "example-description",
+      "group": "00000000-0000-4000-8000-000000000101",
+      "cgnx_sw_version": "example-cgnx-sw-version",
+      "cgnx_vion_ip": "192.0.2.11",
+      "cgnx_location": "example-cgnx-location",
+      "cidr": "192.0.2.0/24",
+      "local_ip": "192.0.2.10",
+      "sc_id": "00000000-0000-4000-8000-000000000104",
+      "sc_name": "example-sc-name",
+      "token_active": "example-secret-value",
+      "token_secret": "example-secret-value",
+      "state_bits": 1,
+      "flags": {
+        "config_state": "example-config-state",
+        "tunnel_up": true,
+        "token_state": "example-token-state",
+        "control_plane_up": true,
+        "capabilities": {
+          "wildcard_supported": true,
+          "ipsubnet_supported": true
+        }
+      },
+      "error": {},
+      "cgnx_scheduled_sw_version": "example-cgnx-scheduled-sw-version",
+      "cgnx_scheduled_download": "example-cgnx-scheduled-download",
+      "cgnx_scheduled_upgrade": "example-cgnx-scheduled-upgrade",
+      "cgnx_upgrade_state": "download_cancelled",
+      "cgnx_upgrade_description": "example-cgnx-upgrade-description",
+      "cgnx_upgrade_failure_info": "example-cgnx-upgrade-failure-info",
+      "cgnx_upgrade_download_percent": 1,
+      "cgnx_upgrade_retry_count": 1,
+      "cgnx_upgrade_status_last_updated": "example-cgnx-upgrade-status-last-updated",
+      "created_time": "2026-01-01T00:00:00Z",
+      "updated_time": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "total": 1,
+  "limit": 100,
+  "offset": 0
+}

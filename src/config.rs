@@ -14,6 +14,7 @@
 //! tsg_id = "0987654321"
 //! client_id = "..."
 //! client_secret_env = "SCMUGGLER_LAB_SECRET"
+//! region = "americas"   # optional; see `Tenant::region`
 //! ```
 
 use crate::error::{bail, Context, Result};
@@ -34,6 +35,9 @@ pub struct Tenant {
     pub client_id: String,
     /// Name of the environment variable holding the client secret.
     pub client_secret_env: String,
+    /// The region the tenant was set up in (`americas`, `de`, ...), for the
+    /// APIs that want it in the `x-panw-region` header. Optional.
+    pub region: Option<String>,
 }
 
 impl Config {
@@ -90,10 +94,28 @@ impl Config {
                 Some(other) => bail!("`{key}` must be a quoted string at {}", position(other)),
                 None => bail!("the tenant table at line {} has no `{key}`", entry.line),
             };
+            let region = match fields.get("region") {
+                None => None,
+                Some(_) => Some(field("region")?),
+            };
+            if let Some(region) = &region {
+                let plain = (1..=32).contains(&region.len())
+                    && region
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                if !plain {
+                    bail!(
+                        "`region` of the tenant table at line {} must be 1 to 32 lower-case \
+                         letters, digits, and `-` (`americas`, `de`, `uk`, ...)",
+                        entry.line
+                    );
+                }
+            }
             let tenant = Tenant {
                 tsg_id: field("tsg_id")?,
                 client_id: field("client_id")?,
                 client_secret_env: field("client_secret_env")?,
+                region,
             };
             tenants.insert(name.clone(), tenant);
         }
@@ -174,6 +196,7 @@ mod tests {
             tsg_id: tsg_id.into(),
             client_id: client_id.into(),
             client_secret_env: env.into(),
+            region: None,
         }
     }
 
@@ -217,6 +240,39 @@ mod tests {
             )
         );
         assert!(cfg.tenant("staging").is_err());
+        assert_eq!(cfg.tenant("prod").unwrap().region, None);
+        assert_eq!(
+            cfg.tenant("lab").unwrap().region.as_deref(),
+            Some("americas")
+        );
+    }
+
+    /// `region` is optional, and a value that is no plain word is refused
+    /// without being quoted.
+    #[test]
+    fn a_region_is_optional_and_must_be_a_plain_word() {
+        let with = |region: &str| {
+            format!(
+                "[tenants.lab]\ntsg_id = \"1\"\nclient_id = \"a\"\nclient_secret_env = \"X\"\n{region}"
+            )
+        };
+        let cfg = parse(&with("region = \"de\"\n")).unwrap();
+        assert_eq!(cfg.tenant("lab").unwrap().region.as_deref(), Some("de"));
+        assert_eq!(
+            parse(&with("")).unwrap().tenant("lab").unwrap().region,
+            None
+        );
+        for bad in [
+            "region = \"US East\"\n",
+            "region = \"\"\n",
+            "region = \"de\\r\\nx: y\"\n",
+        ] {
+            let e = format!("{:#}", parse(&with(bad)).unwrap_err());
+            assert!(e.contains("`region`"), "{e}");
+            assert!(!e.contains("US East") && !e.contains("x: y"), "{e}");
+        }
+        let e = format!("{:#}", parse(&with("region = 7\n")).unwrap_err());
+        assert!(e.contains("`region` must be a quoted string"), "{e}");
     }
 
     #[test]
@@ -361,5 +417,33 @@ mod tests {
         let e = config.tenant("a\u{1b}[31mRED\rX").unwrap_err().to_string();
         assert_eq!(e, r"tenant 'a\u{1b}[31mRED\u{d}X' not found in config");
         assert!(!e.chars().any(text::is_unsafe_for_terminal), "{e}");
+    }
+
+    /// Review of item 27: the limits of a `region` value. It goes into a
+    /// request header, so it is at most 32 lower-case letters, digits, and
+    /// `-`.
+    #[test]
+    fn review_a_region_has_at_most_32_characters_and_no_upper_case_letter() {
+        let with = |region: &str| {
+            format!(
+                "[tenants.lab]\ntsg_id = \"1\"\nclient_id = \"a\"\nclient_secret_env = \"X\"\nregion = \"{region}\"\n"
+            )
+        };
+        let longest = "a".repeat(32);
+        let cfg = parse(&with(&longest)).unwrap();
+        assert_eq!(
+            cfg.tenant("lab").unwrap().region.as_deref(),
+            Some(longest.as_str())
+        );
+        let cfg = parse(&with("us-east-1")).unwrap();
+        assert_eq!(
+            cfg.tenant("lab").unwrap().region.as_deref(),
+            Some("us-east-1")
+        );
+        for bad in ["a".repeat(33), "DE".to_string(), "Americas".to_string()] {
+            let e = format!("{:#}", parse(&with(&bad)).unwrap_err());
+            assert!(e.contains("`region`"), "{bad}: {e}");
+            assert!(!e.contains(&bad), "the value is not quoted: {e}");
+        }
     }
 }

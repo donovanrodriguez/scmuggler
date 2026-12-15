@@ -11,6 +11,7 @@ pub enum Method {
     Get,
     Post,
     Put,
+    Patch,
     Delete,
 }
 
@@ -20,6 +21,7 @@ impl Method {
             Method::Get => "GET",
             Method::Post => "POST",
             Method::Put => "PUT",
+            Method::Patch => "PATCH",
             Method::Delete => "DELETE",
         }
     }
@@ -65,6 +67,13 @@ impl Request {
     pub fn put(url: impl Into<String>) -> Self {
         Self {
             method: Method::Put,
+            ..Self::post(url)
+        }
+    }
+
+    pub fn patch(url: impl Into<String>) -> Self {
+        Self {
+            method: Method::Patch,
             ..Self::post(url)
         }
     }
@@ -289,6 +298,10 @@ pub mod fake {
         snippet_requests: Rc<RefCell<Vec<Request>>>,
         api_responses: Rc<RefCell<ApiAnswers>>,
         api_requests: Rc<RefCell<Vec<(&'static str, Request)>>>,
+        detail_responses: Rc<RefCell<ApiAnswers>>,
+        detail_requests: Rc<RefCell<Vec<Request>>>,
+        session_responses: Rc<RefCell<ApiAnswers>>,
+        session_requests: Rc<RefCell<Vec<Request>>>,
         all_requests: Rc<RefCell<Vec<Request>>>,
     }
 
@@ -314,6 +327,36 @@ pub mod fake {
                 path.strip_prefix(a.base_url)
                     .and_then(|rest| rest.strip_prefix(a.prefix))
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+            .map(|a| a.name)
+    }
+
+    /// The API of item 26 or later whose collection `req` reads an object
+    /// of by id for its details (`TenantCollection::detail`). The setup
+    /// API has a queue of its own.
+    fn detail_read(req: &Request) -> Option<&'static str> {
+        let path = req.url.split('?').next().unwrap_or_default();
+        let api = crate::scope::api(tenant_api(&req.url)?)?;
+        let by_id = api.collections.iter().any(|c| {
+            !c.detail.is_empty()
+                && path
+                    .strip_prefix(api.base_url)
+                    .and_then(|rest| rest.strip_prefix(c.list_path))
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        });
+        (req.method == Method::Get && by_id).then_some(api.name)
+    }
+
+    /// The API whose session call `req` is (`TenantApi::session_path`).
+    fn session_call(req: &Request) -> Option<&'static str> {
+        let path = req.url.split('?').next().unwrap_or_default();
+        crate::scope::TENANT_APIS
+            .iter()
+            .find(|a| {
+                req.method == Method::Get
+                    && a.session_path
+                        .is_some_and(|session| path.strip_prefix(a.base_url) == Some(session))
             })
             .map(|a| a.name)
     }
@@ -571,6 +614,51 @@ pub mod fake {
             self
         }
 
+        /// Queues an answer for the next session call of `api` (the
+        /// profile call of Prisma SD-WAN). With nothing queued such a call
+        /// is answered with HTTP 200 and `{}`, and it never takes an answer
+        /// queued with `respond_api`.
+        pub fn respond_session(&self, api: &'static str, status: u16, body: &str) -> &Self {
+            self.session_responses
+                .borrow_mut()
+                .entry(api)
+                .or_default()
+                .push_back(Ok(Response {
+                    status,
+                    headers: Vec::new(),
+                    body: body.as_bytes().to_vec(),
+                }));
+            self
+        }
+
+        /// Queues an answer for the next read by id of an object of `api`
+        /// whose collection takes details from that answer
+        /// (`TenantCollection::detail`). With nothing queued such a read is
+        /// answered with HTTP 200 and `{}`, and it never takes an answer
+        /// queued with `respond_api`.
+        pub fn respond_detail(&self, api: &'static str, status: u16, body: &str) -> &Self {
+            self.detail_responses
+                .borrow_mut()
+                .entry(api)
+                .or_default()
+                .push_back(Ok(Response {
+                    status,
+                    headers: Vec::new(),
+                    body: body.as_bytes().to_vec(),
+                }));
+            self
+        }
+
+        /// The reads by id that `respond_detail` answers.
+        pub fn detail_requests(&self) -> Vec<Request> {
+            self.detail_requests.borrow().clone()
+        }
+
+        /// The session calls that were sent.
+        pub fn session_requests(&self) -> Vec<Request> {
+            self.session_requests.borrow().clone()
+        }
+
         /// The requests sent to the tenant-level API called `api`.
         pub fn api_requests(&self, api: &str) -> Vec<Request> {
             let requests = self.api_requests.borrow();
@@ -587,6 +675,36 @@ pub mod fake {
     impl Transport for FakeTransport {
         fn send(&self, req: &Request) -> Result<Response, HttpError> {
             self.all_requests.borrow_mut().push(req.clone());
+            if let Some(api) = session_call(req) {
+                self.session_requests.borrow_mut().push(req.clone());
+                let queued = self
+                    .session_responses
+                    .borrow_mut()
+                    .get_mut(api)
+                    .and_then(VecDeque::pop_front);
+                return queued.unwrap_or_else(|| {
+                    Ok(Response {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: b"{}".to_vec(),
+                    })
+                });
+            }
+            if let Some(api) = detail_read(req) {
+                self.detail_requests.borrow_mut().push(req.clone());
+                let queued = self
+                    .detail_responses
+                    .borrow_mut()
+                    .get_mut(api)
+                    .and_then(VecDeque::pop_front);
+                return queued.unwrap_or_else(|| {
+                    Ok(Response {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: b"{}".to_vec(),
+                    })
+                });
+            }
             match tenant_api(&req.url) {
                 Some("airs") => {
                     self.tenant_requests.borrow_mut().push(req.clone());
@@ -750,6 +868,7 @@ mod tests {
             (Request::get("https://x"), Method::Get, "GET"),
             (Request::post("https://x"), Method::Post, "POST"),
             (Request::put("https://x"), Method::Put, "PUT"),
+            (Request::patch("https://x"), Method::Patch, "PATCH"),
             (Request::delete("https://x"), Method::Delete, "DELETE"),
         ];
         for (req, method, name) in cases {

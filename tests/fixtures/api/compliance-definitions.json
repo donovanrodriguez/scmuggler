@@ -1,0 +1,110 @@
+{
+  "data": [
+    {
+      "id": "CCF-00000000-0000-4000-8000-0000000000c1",
+      "name": "example-framework",
+      "description": "example-description",
+      "source_url": "https://compliance.example.com/framework",
+      "source": "example-source",
+      "category": "CCF",
+      "status": "draft",
+      "releasable": true,
+      "hierarchy_header": {
+        "levels": [
+          {
+            "title": "example-title",
+            "name": "example-name",
+            "description": "example-description"
+          }
+        ],
+        "groups": [
+          {
+            "group": "example-group",
+            "name": "example-name",
+            "description": "example-description",
+            "color": "example-color"
+          }
+        ]
+      },
+      "hierarchy_data": {
+        "children": [
+          {
+            "name": "example-name",
+            "description": "example-description",
+            "bpc_mapped": [
+              1
+            ],
+            "children": [
+              {
+                "name": "example-name",
+                "description": "example-description",
+                "bpc_mapped": [],
+                "children": []
+              }
+            ]
+          }
+        ]
+      },
+      "logo": {
+        "image": "example-image",
+        "type": "example-type",
+        "name": "example-name"
+      },
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": "PCF-00000000-0000-4000-8000-0000000000c2",
+      "name": "example-predefined-framework",
+      "description": "example-description",
+      "source_url": "https://compliance.example.com/framework",
+      "source": "example-source",
+      "category": "PCF",
+      "status": "released",
+      "releasable": true,
+      "hierarchy_header": {
+        "levels": [
+          {
+            "title": "example-title",
+            "name": "example-name",
+            "description": "example-description"
+          }
+        ],
+        "groups": [
+          {
+            "group": "example-group",
+            "name": "example-name",
+            "description": "example-description",
+            "color": "example-color"
+          }
+        ]
+      },
+      "hierarchy_data": {
+        "children": [
+          {
+            "name": "example-name",
+            "description": "example-description",
+            "bpc_mapped": [
+              1
+            ],
+            "children": [
+              {
+                "name": "example-name",
+                "description": "example-description",
+                "bpc_mapped": [],
+                "children": []
+              }
+            ]
+          }
+        ]
+      },
+      "logo": {
+        "image": "example-image",
+        "type": "example-type",
+        "name": "example-name"
+      },
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ]
+}

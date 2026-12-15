@@ -43,6 +43,90 @@ pub struct IdRef {
     pub id_key: &'static str,
     /// The referring object also repeats the revision of its target here.
     pub revision_key: Option<&'static str>,
+    pub form: RefForm,
+}
+
+/// How a reference holds the object it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefForm {
+    /// The listing gives the name under `name_key` and the id under
+    /// `id_key`. A snapshot keeps the name, and a write sends both.
+    Pair,
+    /// As `Pair`, and a write sends the id alone: the request schema has
+    /// no name there.
+    SendId,
+    /// The listing gives only ids under `id_key`, as one string or an
+    /// array of strings. A snapshot holds the names of those objects under
+    /// the same key, and a write puts the ids of the target tenant back. An
+    /// id the listing of `to` does not hold stays as it is, and a write of
+    /// that object is never planned.
+    Id,
+    /// As `Id`, with the ids in one string, separated by commas.
+    IdsWithCommas,
+}
+
+impl IdRef {
+    /// A reference of the `RefForm::Id` form.
+    pub const fn id(path: &'static str, key: &'static str, to: &'static str) -> Self {
+        IdRef {
+            path,
+            to,
+            name_key: key,
+            id_key: key,
+            revision_key: None,
+            form: RefForm::Id,
+        }
+    }
+
+    /// True when the snapshot holds names where the listing held ids.
+    pub fn swaps(&self) -> bool {
+        matches!(self.form, RefForm::Id | RefForm::IdsWithCommas)
+    }
+}
+
+/// The names or ids a `RefForm::Id` or `IdsWithCommas` key holds.
+fn swap_values(form: RefForm, v: Option<&Value>) -> Vec<&str> {
+    match (form, v) {
+        (RefForm::IdsWithCommas, Some(Value::String(s))) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect(),
+        (_, Some(Value::String(s))) if !s.is_empty() => vec![s.as_str()],
+        (_, Some(Value::Array(members))) => members.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Replaces each string a swap key holds with what `change` gives for it.
+fn swap_each(
+    form: RefForm,
+    holder: &mut json::Map,
+    key: &str,
+    change: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    match (form, holder.get_mut(key)) {
+        (RefForm::IdsWithCommas, Some(Value::String(s))) => {
+            let parts: Vec<&str> = s
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            let changed: Result<Vec<String>, String> =
+                parts.into_iter().map(&mut *change).collect();
+            *s = changed?.join(",");
+        }
+        (_, Some(Value::String(s))) if !s.is_empty() => *s = change(s)?,
+        (_, Some(Value::Array(members))) => {
+            for member in members.iter_mut() {
+                if let Value::String(s) = member {
+                    *s = change(s)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// How a write request names the object it is for.
@@ -84,6 +168,8 @@ pub enum IdShape {
 pub enum Reply {
     /// The stored object, with its id.
     Object,
+    /// The stored object under this key of the answer (`{"item": {...}}`).
+    Under(&'static str),
     /// The id of the new object, as a JSON string or as plain text.
     Id,
     /// Nothing scmuggler uses (a count or a status message).
@@ -138,7 +224,8 @@ pub struct TenantCollection {
     /// each with its own id. A snapshot keeps the highest revision.
     pub every_revision_listed: bool,
     /// Top-level keys the server assigns; a snapshot does not hold them and
-    /// a write does not send them.
+    /// a write does not send them. A key with a `.` is a path into the
+    /// item (an array on the way adds no part).
     pub strip: &'static [&'static str],
     pub refs: &'static [IdRef],
     /// `POST <create_path>`.
@@ -239,6 +326,51 @@ pub struct TenantCollection {
     /// Values a write grants that deserve a note: a path (an array on the
     /// way adds no part) and the start of a string value there.
     pub grants: &'static [(&'static str, &'static str)],
+    /// A listed flag that says the object has a secret the listing leaves
+    /// out (`has_password`), and the path of that secret. The flag is
+    /// removed, and a snapshot holds the placeholder at the path when the
+    /// flag was set, so the object is never written.
+    pub secret_flags: &'static [(&'static str, &'static str)],
+    /// The method of an update request.
+    pub update_verb: Verb,
+    /// A key whose listed value is an object and whose request value is
+    /// one field of that object (a language as `{code, name}` and as its
+    /// code): the key and the field. A snapshot holds the field's value.
+    /// An array of such objects becomes an array of the field's values.
+    pub flatten: &'static [(&'static str, &'static str)],
+    /// Request headers every request of this collection carries (a
+    /// preview header the spec requires).
+    pub headers: &'static [(&'static str, &'static str)],
+    /// A key of the stored object that an update must send back with the
+    /// object's id (`_etag`). The object is read by id right before the
+    /// update, and the body is that object without its other `_` keys,
+    /// with the keys a write sends replaced by the snapshot's.
+    pub body_etag: Option<&'static str>,
+    /// With `detail`: only the items that are not locked are read by id
+    /// (a predefined posture check is kept as listed).
+    pub detail_unlocked: bool,
+    /// Paths of URLs. A URL with user info (`https://user:password@host`)
+    /// is a secret: a snapshot holds the placeholder in its place, and the
+    /// object is never written.
+    pub secret_urls: &'static [&'static str],
+    /// The only keys kept inside the object under a top-level key, for an
+    /// object the server may fill with more than the spec lists.
+    pub keep_in: &'static [(&'static str, &'static [&'static str])],
+    /// An object of secret flags and the path of a secret: when the object
+    /// still holds a flag that is set after the known `secret_flags` were
+    /// read, the placeholder goes to that path, so a flag this version
+    /// does not know also keeps the object from being written.
+    pub secret_flag_objects: &'static [(&'static str, &'static str)],
+    /// What a write of this collection opens (who can reach an
+    /// application): a planned create or update gets a note with it.
+    pub opens: &'static str,
+}
+
+/// The method an update is sent with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    Put,
+    Patch,
 }
 
 /// One rule that locks an item of a collection.
@@ -261,8 +393,8 @@ pub enum Lock {
 pub enum Effect {
     /// The API has no candidate config and no push (seen for AIRS).
     AtOnce,
-    /// The write changes candidate config, which someone pushes later.
-    #[allow(dead_code)]
+    /// The write changes a draft or candidate config, which someone
+    /// publishes or pushes later; scmuggler never does.
     Candidate,
     /// It was never verified which of the two holds.
     Unknown,
@@ -295,6 +427,20 @@ pub enum Paging {
     /// `offset` and the page size under `limit` in the query; paging goes
     /// on until a page holds fewer items than were asked for.
     Offset { limit: &'static str },
+    /// As `Offset`, with the offset under `skip` and the page size under
+    /// `limit`; the total, when the answer has one, is
+    /// `pagination.total_items`.
+    Skip,
+    /// One request whose answer is `{count, items}` and may also hold
+    /// `total_count` and `next_query` (the `ListQueryResponse` of Prisma
+    /// SD-WAN). `count` and `total_count` must equal the number of items,
+    /// and a `next_query` that is not empty says more exist: both are
+    /// errors, because scmuggler sends no query that pages.
+    Whole,
+    /// `limit` and, after the first page, `cursor` in the query. The
+    /// answer holds `pageInfo: {hasNextPage, cursor}`, and paging goes on
+    /// with that cursor while `hasNextPage` is true.
+    Cursor,
 }
 
 /// A config API whose objects belong to the tenant and to no folder.
@@ -316,6 +462,18 @@ pub struct TenantApi {
     /// does not have the product (or the service account lacks a role for
     /// it). Any other status, and these on a later page, is a failure.
     pub absent_when: &'static [u16],
+    /// True for an API that was never seen to answer on any tenant (item
+    /// 27). Nothing says what its refusals look like, so every status but
+    /// 401 and 429 on the first page of a listing counts as not available,
+    /// and the warning holds the status.
+    pub unseen: bool,
+    /// A request header that must carry the tenant's region, which only
+    /// the config file knows (`region` of the tenant). Without it the API
+    /// is not asked and counts as not available.
+    pub region_header: Option<&'static str>,
+    /// A path that must be read once with each access token before any
+    /// other request of the API (the profile call of Prisma SD-WAN).
+    pub session_path: Option<&'static str>,
     pub paging: Paging,
     pub page_size: usize,
     /// Whether a write is in effect at once or waits for a push.
@@ -326,7 +484,7 @@ pub struct TenantApi {
 }
 
 /// The fields most collections leave at these values.
-const PLAIN: TenantCollection = TenantCollection {
+pub(crate) const PLAIN: TenantCollection = TenantCollection {
     name: "",
     list_path: "",
     list_key: "",
@@ -373,6 +531,16 @@ const PLAIN: TenantCollection = TenantCollection {
     archived: None,
     tenant_key: None,
     grants: &[],
+    secret_flags: &[],
+    update_verb: Verb::Put,
+    flatten: &[],
+    headers: &[],
+    body_etag: None,
+    detail_unlocked: false,
+    secret_urls: &[],
+    keep_in: &[],
+    secret_flag_objects: &[],
+    opens: "",
 };
 
 /// A collection that is exported and compared and never written.
@@ -384,7 +552,7 @@ const READ_ONLY: TenantCollection = TenantCollection {
 };
 
 /// A product that answers 403 or 404 when the tenant does not have it.
-const OPTIONAL: &[u16] = &[403, 404];
+pub(crate) const OPTIONAL: &[u16] = &[403, 404];
 
 const AIRS_TOPIC_REF: IdRef = IdRef {
     path: "policy.ai-security-profiles.model-configuration.model-protection.topic-list.topic",
@@ -392,6 +560,7 @@ const AIRS_TOPIC_REF: IdRef = IdRef {
     name_key: "topic_name",
     id_key: "topic_id",
     revision_key: Some("revision"),
+    form: RefForm::Pair,
 };
 
 /// AI Security (Prisma AIRS) management config: custom topics and the
@@ -404,6 +573,9 @@ pub static AIRS: TenantApi = TenantApi {
     base_url: "https://api.sase.paloaltonetworks.com",
     prefix: "/aisec",
     absent_when: OPTIONAL,
+    unseen: false,
+    region_header: None,
+    session_path: None,
     paging: Paging::OffsetWithTotalItems,
     page_size: 100,
     effect: Effect::AtOnce,
@@ -486,6 +658,9 @@ pub static SETUP: TenantApi = TenantApi {
     prefix: "/config/setup/v1",
     // The setup API is part of every tenant, so a 403 or 404 is a failure.
     absent_when: &[],
+    unseen: false,
+    region_header: None,
+    session_path: None,
     paging: Paging::OffsetWithTotal,
     page_size: 200,
     // A created folder, snippet, and label were listed at once, as candidate
@@ -718,6 +893,9 @@ pub static DLP: TenantApi = TenantApi {
     base_url: "https://api.dlp.paloaltonetworks.com",
     prefix: "/v2/api",
     absent_when: OPTIONAL,
+    unseen: false,
+    region_header: None,
+    session_path: None,
     paging: Paging::SpringPage,
     // The server caps `size` at 50 (seen live).
     page_size: 50,
@@ -984,6 +1162,9 @@ pub static IOT: TenantApi = TenantApi {
     base_url: "https://api.strata.paloaltonetworks.com",
     prefix: "/iot/pub/v1",
     absent_when: OPTIONAL,
+    unseen: false,
+    region_header: None,
+    session_path: None,
     paging: Paging::Single {
         size: None,
         count: Some("total"),
@@ -1156,6 +1337,9 @@ pub static LOG_FORWARDING: TenantApi = TenantApi {
     base_url: "https://api.sase.paloaltonetworks.com",
     prefix: "/logging-service/logforwarding/v1",
     absent_when: OPTIONAL,
+    unseen: false,
+    region_header: None,
+    session_path: None,
     paging: Paging::Single {
         size: Some("resultSize"),
         count: None,
@@ -1228,6 +1412,9 @@ pub static POSTURE: TenantApi = TenantApi {
     base_url: "https://api.strata.paloaltonetworks.com",
     prefix: "/posture/checks/v1",
     absent_when: OPTIONAL,
+    unseen: false,
+    region_header: None,
+    session_path: None,
     paging: Paging::OffsetWithTotal,
     // The spec's maximum `limit`.
     page_size: 200,
@@ -1241,6 +1428,10 @@ pub static POSTURE: TenantApi = TenantApi {
         // The live listing repeats a name for each platform (live,
         // 2026-12-15); both keys are in the create request.
         key_also: &["management_type", "object_type"],
+        // The listing leaves `data` and `sub_type` out of a check (live,
+        // 2026-12-15); the answer by id has them.
+        detail: &["data", "sub_type"],
+        detail_unlocked: true,
         same_name_twice: true,
         locked: &[Lock::Other("type", &["custom"]), Lock::Empty("type")],
         keep: Some(&[
@@ -1277,6 +1468,9 @@ pub static IAM: TenantApi = TenantApi {
     base_url: "https://api.sase.paloaltonetworks.com",
     prefix: "/iam/v1",
     absent_when: OPTIONAL,
+    unseen: false,
+    region_header: None,
+    session_path: None,
     paging: Paging::Single {
         size: None,
         count: Some("count"),
@@ -1320,9 +1514,1133 @@ pub static IAM: TenantApi = TenantApi {
     }],
 };
 
+/// The key most collections of the APIs of item 27 list their items under.
+const UNDER_DATA: TenantCollection = TenantCollection {
+    list_key: "data",
+    id_shape: IdShape::Token,
+    ..PLAIN
+};
+
+const ADNS_EDLS: &str = "/adns-resolver/v1/edls";
+const ADNS_INTERNAL: &str = "/adns-resolver/v1/internal-domains";
+const ADNS_MISCONFIGURED: &str = "/adns-resolver/v1/misconfigured-domains";
+const ADNS_PROFILES: &str = "/adns-resolver/v1/profiles";
+const ADNS_SOURCES: &str = "/adns-resolver/v1/connection-sources";
+
+const ADNS_ONE_PAGE: Option<Paging> = Some(Paging::Single {
+    size: None,
+    count: None,
+});
+
+const ADNS_EDL_KEYS: &[&str] = &[
+    "name",
+    "url",
+    "user",
+    "poll_duration",
+    "is_expansion_enabled",
+    "ca_cert_id",
+];
+
+const ADNS_PROFILE_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "category_overrides",
+    "custom_fqdn_overrides",
+    "edl_overrides",
+    "safesearch_enabled",
+    "youtube_restricted_mode",
+];
+
+/// An override of a DNS profile names its list by id and, in a listing,
+/// by name too; the request schema has only the id.
+const fn adns_override(path: &'static str, to: &'static str) -> IdRef {
+    IdRef {
+        path,
+        to,
+        name_key: "name",
+        id_key: "id",
+        revision_key: None,
+        form: RefForm::SendId,
+    }
+}
+
+/// The Advanced DNS Security resolver (`scm/config/adnsr/adnsr-apis.yaml`).
+/// The lab tenant has no license for it (HTTP 403), so every shape here is
+/// from the spec alone; see "Item 27 API facts" in CLAUDE.md.
+pub static ADNS: TenantApi = TenantApi {
+    name: "adns",
+    title: "Advanced DNS Security resolver",
+    base_url: "https://api.strata.paloaltonetworks.com",
+    prefix: "/adns-resolver/v1",
+    absent_when: OPTIONAL,
+    unseen: true,
+    region_header: None,
+    session_path: None,
+    paging: Paging::Offset { limit: "limit" },
+    // The spec's default `limit`; its maximum is 1,000.
+    page_size: 200,
+    effect: Effect::Unknown,
+    collections: &[
+        TenantCollection {
+            name: "ca-certs",
+            list_path: "/adns-resolver/v1/ca-certs",
+            paging: ADNS_ONE_PAGE,
+            strip: &["id", "download_path"],
+            keep: Some(&["name"]),
+            reason: "a CA certificate is uploaded as a file (multipart/form-data), which \
+                     scmuggler does not send",
+            noun: "CA certificate",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "edls",
+            list_path: ADNS_EDLS,
+            paging: ADNS_ONE_PAGE,
+            strip: &["id"],
+            keep: Some(&[
+                "name",
+                "url",
+                "user",
+                "password",
+                "poll_duration",
+                "is_expansion_enabled",
+                "ca_cert_id",
+            ]),
+            // A listing never holds the password, only `has_password`.
+            secrets: &["password"],
+            secret_flags: &[("has_password", "password")],
+            secret_urls: &["url"],
+            refs: &[IdRef::id("", "ca_cert_id", "ca-certs")],
+            sends: Some(ADNS_EDL_KEYS),
+            create_path: ADNS_EDLS,
+            update_path: ADNS_EDLS,
+            delete_path: ADNS_EDLS,
+            create_reply: Reply::Under("item"),
+            update_reply: Reply::Under("item"),
+            noun: "external dynamic list",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "custom-fqdns",
+            list_path: "/adns-resolver/v1/custom-fqdns",
+            strip: &["id"],
+            keep: Some(&["name", "description"]),
+            reason: "a custom FQDN list is created and replaced by uploading its FQDN file \
+                     (multipart/form-data), which scmuggler does not send",
+            noun: "custom FQDN list",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "internal-domains",
+            list_path: ADNS_INTERNAL,
+            name_key: "domain",
+            strip: &["id"],
+            keep: Some(&["domain", "description"]),
+            sends: Some(&["domain", "description"]),
+            create_path: ADNS_INTERNAL,
+            update_path: ADNS_INTERNAL,
+            delete_path: ADNS_INTERNAL,
+            create_reply: Reply::Under("item"),
+            update_reply: Reply::Under("item"),
+            noun: "internal domain",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "misconfigured-domains",
+            list_path: ADNS_MISCONFIGURED,
+            name_key: "domain",
+            strip: &["id"],
+            keep: Some(&["domain", "description"]),
+            sends: Some(&["domain", "description"]),
+            create_path: ADNS_MISCONFIGURED,
+            update_path: ADNS_MISCONFIGURED,
+            delete_path: ADNS_MISCONFIGURED,
+            create_reply: Reply::Under("item"),
+            update_reply: Reply::Under("item"),
+            noun: "misconfigured domain",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "profiles",
+            list_path: ADNS_PROFILES,
+            strip: &["id"],
+            locked: &[Lock::Flag("read_only")],
+            keep: Some(&[
+                "name",
+                "description",
+                "category_overrides",
+                "custom_fqdn_overrides",
+                "edl_overrides",
+                "safesearch_enabled",
+                "youtube_restricted_mode",
+                "read_only",
+            ]),
+            refs: &[
+                adns_override("edl_overrides", "edls"),
+                adns_override("custom_fqdn_overrides", "custom-fqdns"),
+            ],
+            // The spec does not say what a custom sinkhole id names.
+            id_keys: &["custom_sinkhole_id"],
+            sends: Some(ADNS_PROFILE_KEYS),
+            create_path: ADNS_PROFILES,
+            update_path: ADNS_PROFILES,
+            delete_path: ADNS_PROFILES,
+            create_reply: Reply::Under("item"),
+            update_reply: Reply::Under("item"),
+            noun: "DNS profile",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "connection-sources",
+            list_path: ADNS_SOURCES,
+            strip: &["id"],
+            keep: Some(&["name", "description", "is_dynamic_ip", "profile_id"]),
+            refs: &[IdRef::id("", "profile_id", "profiles")],
+            sends: Some(&["name", "description", "is_dynamic_ip", "profile_id"]),
+            update_sends: Some(&["name", "description", "profile_id"]),
+            create_path: ADNS_SOURCES,
+            update_path: ADNS_SOURCES,
+            delete_path: ADNS_SOURCES,
+            create_reply: Reply::Under("item"),
+            update_reply: Reply::Under("item"),
+            noun: "connection source",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "connection-source-subnets",
+            list_path: "/adns-resolver/v1/connection-sources/subnets",
+            name_key: "cidr",
+            key_also: &["connection_source_id"],
+            strip: &["id"],
+            keep: Some(&["cidr", "name", "connection_source_id"]),
+            refs: &[IdRef::id("", "connection_source_id", "connection-sources")],
+            reason: "a subnet is added under its connection source and then verified with a \
+                     token, which scmuggler does not do",
+            noun: "connection source subnet",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "security-policy-rules",
+            list_path: "/adns-resolver/v1/security-policy/rules",
+            id_key: "rule_id",
+            strip: &["rule_id", "policy_id", "tsg_id"],
+            keep: Some(&[
+                "name",
+                "description",
+                "is_enabled",
+                "priority",
+                "profile_id",
+                "rule",
+            ]),
+            refs: &[IdRef::id("", "profile_id", "profiles")],
+            reason: "the priority of a rule shifts the rules below it, and scmuggler does not \
+                     order such writes",
+            noun: "DNS security policy rule",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+    ],
+};
+
+const SAA_PROFILES: &str = "/secure-agentless-access/v1/application-profiles";
+const SAA_APPS: &str = "/secure-agentless-access/v1/applications";
+const SAA_GROUPS: &str = "/secure-agentless-access/v1/application-groups";
+const SAA_POLICIES: &str = "/secure-agentless-access/v1/application-policies";
+
+const SAA_PROFILE_KEYS: &[&str] = &["name", "description", "rdp", "ssh", "vnc"];
+
+const SAA_APP_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "type",
+    "destinations",
+    "rdp_settings",
+    "ssh_settings",
+    "vnc_settings",
+    "webapp_settings",
+];
+
+const SAA_POLICY_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "enabled",
+    "profile_id",
+    "app_ids",
+    "app_group_ids",
+    "rules",
+];
+
+/// Secure Agentless Access (`scm/config/secure_agentless_access/
+/// saa-apis.yaml`). The lab tenant answered HTTP 404, so every shape is
+/// from the spec alone. The spec lists the `x-panw-region` header as
+/// optional here, and scmuggler does not send it.
+pub static SAA: TenantApi = TenantApi {
+    name: "agentless-access",
+    title: "Secure Agentless Access",
+    base_url: "https://api.strata.paloaltonetworks.com",
+    prefix: "/secure-agentless-access/v1",
+    absent_when: OPTIONAL,
+    unseen: true,
+    region_header: None,
+    session_path: None,
+    paging: Paging::Offset { limit: "limit" },
+    // The spec's default `limit` is 20 and its maximum 1,000.
+    page_size: 200,
+    effect: Effect::Unknown,
+    collections: &[
+        TenantCollection {
+            name: "application-profiles",
+            list_path: SAA_PROFILES,
+            id_key: "profile_id",
+            strip: &["profile_id"],
+            locked: &[Lock::Flag("is_read_only")],
+            keep: Some(&["name", "description", "rdp", "ssh", "vnc", "is_read_only"]),
+            sends: Some(SAA_PROFILE_KEYS),
+            create_path: SAA_PROFILES,
+            update_path: SAA_PROFILES,
+            delete_path: SAA_PROFILES,
+            noun: "application profile",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "applications",
+            list_path: SAA_APPS,
+            id_key: "app_id",
+            // The groups say which applications they hold (`app_ids`).
+            strip: &[
+                "app_id",
+                "destinations.id",
+                "rdp_settings.has_credentials",
+                "ssh_settings.has_credentials",
+                "vnc_settings.has_credentials",
+                "webapp_settings.access_domains.fqdn_id",
+                "webapp_settings.access_domains.assigned_subdomain",
+                "webapp_settings.access_domains.generated_cname",
+            ],
+            keep: Some(SAA_APP_KEYS),
+            // A listing never holds these; `has_credentials` says which exist.
+            secrets: &[
+                "rdp_settings.credentials.password",
+                "ssh_settings.credentials.password",
+                "ssh_settings.passphrase",
+                "ssh_settings.private_key",
+                "vnc_settings.credentials.password",
+                "vnc_settings.sftp_password",
+                "vnc_settings.sftp_passphrase",
+                "vnc_settings.sftp_private_key",
+            ],
+            secret_flags: &[
+                (
+                    "rdp_settings.has_credentials.has_password",
+                    "rdp_settings.credentials.password",
+                ),
+                (
+                    "ssh_settings.has_credentials.has_password",
+                    "ssh_settings.credentials.password",
+                ),
+                (
+                    "ssh_settings.has_credentials.has_passphrase",
+                    "ssh_settings.passphrase",
+                ),
+                (
+                    "ssh_settings.has_credentials.has_private_key",
+                    "ssh_settings.private_key",
+                ),
+                (
+                    "vnc_settings.has_credentials.has_password",
+                    "vnc_settings.credentials.password",
+                ),
+                (
+                    "vnc_settings.has_credentials.has_sftp_password",
+                    "vnc_settings.sftp_password",
+                ),
+                (
+                    "vnc_settings.has_credentials.has_sftp_passphrase",
+                    "vnc_settings.sftp_passphrase",
+                ),
+                (
+                    "vnc_settings.has_credentials.has_sftp_private_key",
+                    "vnc_settings.sftp_private_key",
+                ),
+            ],
+            // A flag this version does not know still marks a secret.
+            secret_flag_objects: &[
+                (
+                    "rdp_settings.has_credentials",
+                    "rdp_settings.credentials.password",
+                ),
+                (
+                    "ssh_settings.has_credentials",
+                    "ssh_settings.credentials.password",
+                ),
+                (
+                    "vnc_settings.has_credentials",
+                    "vnc_settings.credentials.password",
+                ),
+            ],
+            sends: Some(SAA_APP_KEYS),
+            create_path: SAA_APPS,
+            update_path: SAA_APPS,
+            delete_path: SAA_APPS,
+            noun: "application",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "application-groups",
+            list_path: SAA_GROUPS,
+            id_key: "group_id",
+            strip: &["group_id", "apps"],
+            keep: Some(&["name", "description", "app_ids"]),
+            refs: &[IdRef::id("", "app_ids", "applications")],
+            sends: Some(&["name", "description", "app_ids"]),
+            create_path: SAA_GROUPS,
+            update_path: SAA_GROUPS,
+            delete_path: SAA_GROUPS,
+            noun: "application group",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "application-policies",
+            list_path: SAA_POLICIES,
+            id_key: "policy_id",
+            strip: &["policy_id"],
+            keep: Some(SAA_POLICY_KEYS),
+            refs: &[
+                IdRef::id("", "profile_id", "application-profiles"),
+                IdRef::id("", "app_ids", "applications"),
+                IdRef::id("", "app_group_ids", "application-groups"),
+            ],
+            // The users and groups of a rule come from the tenant's directory.
+            id_keys: &["users", "user_groups"],
+            opens: "who can reach which application without an agent",
+            sends: Some(SAA_POLICY_KEYS),
+            create_path: SAA_POLICIES,
+            update_path: SAA_POLICIES,
+            delete_path: SAA_POLICIES,
+            noun: "application policy",
+            ..UNDER_DATA
+        },
+    ],
+};
+
+const COMPLIANCE_DEFINITIONS: &str = "/posture/compliance-frameworks/v1/definitions";
+
+const FRAMEWORK_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "source_url",
+    "source",
+    "category",
+    "hierarchy_header",
+    "hierarchy_data",
+    "logo",
+];
+
+/// Custom compliance frameworks (`scm/config/posture-management/
+/// compliance-framework/compliance-center.yaml`). The lab tenant answered
+/// HTTP 403. Every request needs the `X-PANW-Region` header (spec), and an
+/// update lands in an in-progress revision that someone releases later.
+pub static COMPLIANCE: TenantApi = TenantApi {
+    name: "compliance",
+    title: "compliance frameworks",
+    base_url: "https://api.strata.paloaltonetworks.com",
+    prefix: "/posture/compliance-frameworks/v1",
+    absent_when: OPTIONAL,
+    unseen: true,
+    region_header: Some("X-PANW-Region"),
+    session_path: None,
+    paging: Paging::Single {
+        size: None,
+        count: None,
+    },
+    page_size: 200,
+    effect: Effect::Candidate,
+    collections: &[TenantCollection {
+        name: "definitions",
+        list_path: COMPLIANCE_DEFINITIONS,
+        // `status` and `releasable` say whether a revision is released,
+        // which scmuggler never does.
+        strip: &["id", "status", "releasable", "created_at", "updated_at"],
+        // `PCF` is a framework of Palo Alto Networks and `CCF` a custom one.
+        locked: &[Lock::Other("category", &["CCF"]), Lock::Empty("category")],
+        keep: Some(FRAMEWORK_KEYS),
+        sends: Some(FRAMEWORK_KEYS),
+        create_path: COMPLIANCE_DEFINITIONS,
+        update_path: COMPLIANCE_DEFINITIONS,
+        delete_path: COMPLIANCE_DEFINITIONS,
+        // The answers repeat the request and hold no id.
+        create_reply: Reply::Ignored,
+        update_reply: Reply::Ignored,
+        noun: "compliance framework",
+        ..UNDER_DATA
+    }],
+};
+
+const ZTNA_GROUPS: &str = "/sse/connector/v2.0/api/connector-groups";
+const ZTNA_APPS: &str = "/sse/connector/v2.0/api/applications";
+const ZTNA_SUBNETS: &str = "/sse/connector/v2.0/api/subnets";
+const ZTNA_WILDCARDS: &str = "/sse/connector/v2.0/api/wildcards";
+
+/// What the collections of the ZTNA Connector API share: an id under
+/// `oid`, and writes whose answers hold nothing.
+const ZTNA_OBJECT: TenantCollection = TenantCollection {
+    id_key: "oid",
+    create_reply: Reply::Ignored,
+    update_reply: Reply::Ignored,
+    ..UNDER_DATA
+};
+
+/// An application, a subnet, and a wildcard name their connector groups
+/// by id, several of them in one string with commas between.
+const ZTNA_BY_GROUP: &[IdRef] = &[IdRef {
+    path: "",
+    to: "connector-groups",
+    name_key: "group",
+    id_key: "group",
+    revision_key: None,
+    form: RefForm::IdsWithCommas,
+}];
+
+const ZTNA_GROUP_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "is_autoscale",
+    "preserve_user_id",
+    "is_ngfw",
+    "pba_project_name",
+];
+
+const ZTNA_APP_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "group",
+    "spec",
+    "app_enabled",
+    "icmp_allowed",
+    "use_dc_ip",
+];
+
+const ZTNA_SUBNET_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "group",
+    "ip_subnets",
+    "app_enabled",
+    "icmp_allowed",
+];
+
+const ZTNA_WILDCARD_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "group",
+    "fqdn",
+    "tcp_port",
+    "udp_port",
+    "probe_type",
+    "probe_port",
+    "app_enabled",
+    "icmp_allowed",
+    "enable_policy",
+    "use_dc_ip",
+];
+
+/// The update request of a wildcard marks `fqdn` read-only.
+const ZTNA_WILDCARD_CHANGES: &[&str] = &[
+    "name",
+    "description",
+    "group",
+    "tcp_port",
+    "udp_port",
+    "probe_type",
+    "probe_port",
+    "app_enabled",
+    "icmp_allowed",
+    "enable_policy",
+    "use_dc_ip",
+];
+
+/// The ZTNA Connector (`access/ztna/latest_ztna_connector-v1.1.yaml`). The
+/// lab tenant answered HTTP 424 to a request without the `x-panw-region`
+/// header, which the docs say this API requires, so nothing here was seen.
+/// A connector is a deployed virtual machine and is exported and compared
+/// only; its tokens and addresses are left out.
+pub static ZTNA: TenantApi = TenantApi {
+    name: "ztna-connector",
+    title: "ZTNA Connector",
+    base_url: "https://api.sase.paloaltonetworks.com",
+    prefix: "/sse/connector/v2.0/api",
+    absent_when: OPTIONAL,
+    unseen: true,
+    region_header: Some("x-panw-region"),
+    session_path: None,
+    paging: Paging::Offset { limit: "limit" },
+    // The spec gives `limit` neither a default nor a maximum.
+    page_size: 100,
+    effect: Effect::Unknown,
+    collections: &[
+        TenantCollection {
+            name: "connector-groups",
+            list_path: ZTNA_GROUPS,
+            strip: &["oid", "token_active", "token_secret"],
+            keep: Some(ZTNA_GROUP_KEYS),
+            sends: Some(ZTNA_GROUP_KEYS),
+            // The update request marks every other key read-only.
+            update_sends: Some(&["description", "pba_project_name"]),
+            create_path: ZTNA_GROUPS,
+            update_path: ZTNA_GROUPS,
+            deletes: false,
+            reason: "a connector group holds deployed connectors, which a snapshot does not \
+                     know of",
+            noun: "connector group",
+            ..ZTNA_OBJECT
+        },
+        TenantCollection {
+            name: "connectors",
+            list_path: "/sse/connector/v2.0/api/connectors",
+            strip: &["oid", "token_active", "token_secret"],
+            keep: Some(&["name", "description", "group"]),
+            refs: &[IdRef::id("", "group", "connector-groups")],
+            reason: "a connector is a deployed virtual machine",
+            noun: "connector",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..ZTNA_OBJECT
+        },
+        TenantCollection {
+            name: "applications",
+            list_path: ZTNA_APPS,
+            strip: &["oid", "anycast_ip"],
+            keep: Some(ZTNA_APP_KEYS),
+            refs: ZTNA_BY_GROUP,
+            opens: "what the connectors of its groups make reachable",
+            sends: Some(ZTNA_APP_KEYS),
+            create_path: ZTNA_APPS,
+            update_path: ZTNA_APPS,
+            delete_path: ZTNA_APPS,
+            noun: "application",
+            ..ZTNA_OBJECT
+        },
+        TenantCollection {
+            name: "subnets",
+            list_path: ZTNA_SUBNETS,
+            strip: &["oid"],
+            keep: Some(ZTNA_SUBNET_KEYS),
+            refs: ZTNA_BY_GROUP,
+            opens: "what the connectors of its groups make reachable",
+            sends: Some(ZTNA_SUBNET_KEYS),
+            create_path: ZTNA_SUBNETS,
+            update_path: ZTNA_SUBNETS,
+            delete_path: ZTNA_SUBNETS,
+            noun: "subnet",
+            ..ZTNA_OBJECT
+        },
+        TenantCollection {
+            name: "wildcards",
+            list_path: ZTNA_WILDCARDS,
+            id_key: "id",
+            // `applications` lists what the wildcard discovered.
+            strip: &["id", "applications"],
+            keep: Some(ZTNA_WILDCARD_KEYS),
+            refs: ZTNA_BY_GROUP,
+            opens: "what the connectors of its groups make reachable",
+            sends: Some(ZTNA_WILDCARD_KEYS),
+            update_sends: Some(ZTNA_WILDCARD_CHANGES),
+            create_path: ZTNA_WILDCARDS,
+            update_path: ZTNA_WILDCARDS,
+            delete_path: ZTNA_WILDCARDS,
+            noun: "wildcard",
+            ..ZTNA_OBJECT
+        },
+    ],
+};
+
+fn is_tombstone(v: &Value) -> bool {
+    v.get("is_tombstone") == Some(&Value::Bool(true))
+}
+
+fn is_archived_rule(v: &Value) -> bool {
+    v.get("is_archived") == Some(&Value::Bool(true))
+}
+
+fn is_archived_set(v: &Value) -> bool {
+    v.get("archive") == Some(&Value::Bool(true))
+}
+
+const AIMS_GROUPS: &str = "/aims/mgmt/v1/security-groups";
+const AIMS_SUPPLY_CHAIN: &str = "/aims/mgmt/v1/supply-chain-security-groups";
+const AIMS_CUSTOM_RULES: &str = "/aims/mgmt/v1/custom-rules";
+
+const AIMS_RULE_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "artifact_type",
+    "compatible_sources",
+    "condition",
+    "remediation_message",
+    "rule_action",
+    "violation_message",
+];
+
+/// AIRS model security management (`prisma-airs-model-security/management/
+/// mgmt-plane.yml`). The lab tenant answered HTTP 403. The spec names no
+/// authentication scheme; the bearer token of the other AIRS API is sent.
+pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
+    name: "airs-model-security",
+    title: "AIRS model security",
+    base_url: "https://api.sase.paloaltonetworks.com",
+    prefix: "/aims/mgmt",
+    absent_when: OPTIONAL,
+    unseen: true,
+    region_header: None,
+    session_path: None,
+    paging: Paging::Skip,
+    // The spec's maximum `limit`.
+    page_size: 100,
+    effect: Effect::Unknown,
+    collections: &[
+        TenantCollection {
+            name: "security-groups",
+            list_path: AIMS_GROUPS,
+            list_key: "security_groups",
+            id_key: "uuid",
+            strip: &["uuid", "tsg_id", "created_at", "updated_at"],
+            archived: Some(is_tombstone),
+            keep: Some(&["name", "description", "source_type", "artifact_type"]),
+            sends: Some(&["name", "description", "source_type"]),
+            // The update request takes a name and a description alone.
+            update_sends: Some(&["name", "description"]),
+            create_path: AIMS_GROUPS,
+            update_path: AIMS_GROUPS,
+            delete_path: AIMS_GROUPS,
+            noun: "security group",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "supply-chain-security-groups",
+            list_path: AIMS_SUPPLY_CHAIN,
+            list_key: "supply_chain_security_groups",
+            id_key: "uuid",
+            strip: &["uuid", "tsg_id", "version", "created_at", "updated_at"],
+            archived: Some(is_tombstone),
+            keep: Some(&["name", "description"]),
+            sends: Some(&["name", "description"]),
+            create_path: AIMS_SUPPLY_CHAIN,
+            update_path: AIMS_SUPPLY_CHAIN,
+            delete_path: AIMS_SUPPLY_CHAIN,
+            update_verb: Verb::Patch,
+            noun: "supply chain security group",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "custom-rules",
+            list_path: AIMS_CUSTOM_RULES,
+            list_key: "custom_rules",
+            id_key: "uuid",
+            strip: &["uuid", "tsg_id", "created_at", "updated_at"],
+            archived: Some(is_archived_rule),
+            keep: Some(AIMS_RULE_KEYS),
+            sends: Some(AIMS_RULE_KEYS),
+            update_sends: Some(&[
+                "name",
+                "description",
+                "condition",
+                "remediation_message",
+                "rule_action",
+                "violation_message",
+            ]),
+            create_path: AIMS_CUSTOM_RULES,
+            update_path: AIMS_CUSTOM_RULES,
+            deletes: false,
+            reason: "the API archives a custom rule and has no delete request",
+            noun: "custom rule",
+            ..UNDER_DATA
+        },
+    ],
+};
+
+const REDTEAM_SETS: &str = "/ai-red-teaming/mgmt-plane/v1/custom-attack/custom-prompt-set";
+
+/// AIRS red teaming management (`prisma-airs-redteam/management/
+/// mp-openapi.yaml`). The lab tenant answered HTTP 403. A target holds
+/// credentials and an adapter a script; a listing gives neither, so both
+/// are exported as the listing shows them and never written.
+pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
+    name: "airs-red-teaming",
+    title: "AIRS red teaming",
+    base_url: "https://api.sase.paloaltonetworks.com",
+    prefix: "/ai-red-teaming/mgmt-plane",
+    absent_when: OPTIONAL,
+    unseen: true,
+    region_header: None,
+    session_path: None,
+    paging: Paging::Skip,
+    // The spec's maximum `limit`.
+    page_size: 100,
+    effect: Effect::Unknown,
+    collections: &[
+        TenantCollection {
+            name: "adapters",
+            list_path: "/ai-red-teaming/mgmt-plane/v1/adapters",
+            id_key: "uuid",
+            strip: &["uuid", "created_at", "updated_at"],
+            keep: Some(&["name"]),
+            reason: "a listing holds only the name of an adapter, and a write needs its \
+                     script, a test prompt, and the values of its secret variables",
+            noun: "adapter",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "targets",
+            list_path: "/ai-red-teaming/mgmt-plane/v1/target",
+            id_key: "uuid",
+            strip: &["uuid", "tsg_id", "created_at", "updated_at"],
+            keep: Some(&[
+                "name",
+                "description",
+                "target_type",
+                "connection_type",
+                "api_endpoint_type",
+                "response_mode",
+                "auth_type",
+                "session_supported",
+                "adapter_uuid",
+            ]),
+            refs: &[IdRef::id("", "adapter_uuid", "adapters")],
+            reason: "a target holds the credentials of the system it tests, which a listing \
+                     never gives",
+            noun: "target",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "custom-prompt-sets",
+            list_path: "/ai-red-teaming/mgmt-plane/v1/custom-attack/list-custom-prompt-sets",
+            id_key: "uuid",
+            strip: &["uuid", "created_at", "updated_at"],
+            archived: Some(is_archived_set),
+            keep: Some(&["name", "description", "language", "property_names"]),
+            // A listing gives the language as `{code, name}` and a create
+            // takes the code; an update cannot change it.
+            flatten: &[("language", "code")],
+            sends: Some(&["name", "description", "language", "property_names"]),
+            update_sends: Some(&["name", "description", "property_names"]),
+            create_path: REDTEAM_SETS,
+            update_path: REDTEAM_SETS,
+            deletes: false,
+            reason: "the API archives a custom prompt set and has no delete request",
+            noun: "custom prompt set",
+            ..UNDER_DATA
+        },
+    ],
+};
+
+const BROWSER_USER_GROUPS: &str = "/seb-api/v1/user-groups";
+const BROWSER_TAGS: &str = "/seb-api/v1/applications/tags";
+const BROWSER_APP_GROUPS: &str = "/seb-api/v1/application-groups";
+const BROWSER_DEVICE_GROUPS: &str = "/seb-api/v1/device-groups";
+
+/// One of the four policies of the browser: the ordered list of its rules
+/// and sections as the listing gives them. The scope and the controls of a
+/// rule are only in the answer by id, which scmuggler does not read.
+const BROWSER_POLICY: TenantCollection = TenantCollection {
+    key_also: &["type"],
+    strip: &["id", "section.id"],
+    locked: &[Lock::Flag("isBaseline")],
+    keep: Some(&[
+        "name",
+        "type",
+        "section",
+        "description",
+        "mode",
+        "position",
+        "evaluationOrder",
+        "isBaseline",
+    ]),
+    reason: "a listing holds neither the scope nor the controls of a rule, and scmuggler \
+             does not send the position requests that order a policy",
+    noun: "policy rule or section",
+    creates: false,
+    changes: false,
+    deletes: false,
+    ..UNDER_DATA
+};
+
+/// Prisma Access Browser (`prisma-browser/PrismaAccess-Browser-Management-
+/// latest.yaml`). The lab tenant answered HTTP 403. A listing reads the
+/// draft configuration (the spec's default `configurationVersion`), and a
+/// write changes that draft; `configuration-management/draft/publish`
+/// puts it into effect, and scmuggler never calls it.
+pub static BROWSER: TenantApi = TenantApi {
+    name: "browser",
+    title: "Prisma Access Browser",
+    base_url: "https://api.sase.paloaltonetworks.com",
+    prefix: "/seb-api/v1",
+    absent_when: OPTIONAL,
+    unseen: true,
+    region_header: None,
+    session_path: None,
+    paging: Paging::Cursor,
+    // The spec's default `limit`.
+    page_size: 100,
+    effect: Effect::Candidate,
+    collections: &[
+        TenantCollection {
+            name: "user-groups",
+            list_path: BROWSER_USER_GROUPS,
+            strip: &["id", "lastUpdated", "createdAt"],
+            // A group of the identity provider is not made here.
+            locked: &[Lock::Other("provider", &["local"])],
+            keep: Some(&["name", "provider"]),
+            sends: Some(&["name"]),
+            create_path: BROWSER_USER_GROUPS,
+            changes: false,
+            deletes: false,
+            reason: "a snapshot does not hold the members of a group, which are people, and \
+                     an update replaces them",
+            noun: "user group",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "tags",
+            list_path: BROWSER_TAGS,
+            // The spec marks the tag requests as a preview that needs this.
+            headers: &[("x-prisma-browser-preview", "application-tags")],
+            strip: &["id"],
+            keep: Some(&["name"]),
+            sends: Some(&["name"]),
+            create_path: BROWSER_TAGS,
+            delete_path: BROWSER_TAGS,
+            changes: false,
+            reason: "an application tag is only its name",
+            noun: "application tag",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "applications",
+            list_path: "/seb-api/v1/applications",
+            strip: &["id", "metadata", "iconId"],
+            flatten: &[("tags", "name")],
+            keep: Some(&[
+                "name",
+                "description",
+                "type",
+                "category",
+                "classification",
+                "tags",
+                "urls",
+                "primaryUrl",
+                "routeToPrisma",
+                "domainSuffix",
+                "cidrs",
+                "address",
+                "protocol",
+                "port",
+            ]),
+            reason: "an application is written through a path that names its type, with a \
+                     request schema for each type, which scmuggler does not build",
+            noun: "application",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "application-groups",
+            list_path: BROWSER_APP_GROUPS,
+            strip: &["id", "metadata"],
+            // A listing gives `{id, name, type}` per application and a
+            // request takes the ids.
+            flatten: &[("applications", "id")],
+            refs: &[IdRef::id("", "applications", "applications")],
+            keep: Some(&["name", "description", "applications"]),
+            sends: Some(&["name", "description", "applications"]),
+            create_path: BROWSER_APP_GROUPS,
+            update_path: BROWSER_APP_GROUPS,
+            delete_path: BROWSER_APP_GROUPS,
+            update_verb: Verb::Patch,
+            noun: "application group",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "device-groups",
+            list_path: BROWSER_DEVICE_GROUPS,
+            strip: &[
+                "id",
+                "devices",
+                "createdBy",
+                "updatedBy",
+                "createdAt",
+                "updatedAt",
+            ],
+            // The serial numbers of devices are no config to copy.
+            secrets: &[
+                "attributes.serialNumber.serials",
+                "attributes.mobileDeviceManagement.systems.configurationValue",
+            ],
+            keep: Some(&["name", "platform", "attributes"]),
+            sends: Some(&["name", "platform", "attributes"]),
+            create_path: BROWSER_DEVICE_GROUPS,
+            update_path: BROWSER_DEVICE_GROUPS,
+            delete_path: BROWSER_DEVICE_GROUPS,
+            noun: "device group",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "cloud-storage",
+            list_path: "/seb-api/v1/integrations/cloud-storage",
+            list_key: "providers",
+            paging: Some(Paging::Single {
+                size: None,
+                count: None,
+            }),
+            name_key: "displayName",
+            strip: &["id", "status"],
+            keep: Some(&["displayName", "type", "microsoft", "google"]),
+            // The spec lists no secret in an answer; if a server echoes one
+            // it is hidden, and nothing else of the two objects is kept.
+            keep_in: &[
+                ("microsoft", &["tenantId", "clientId", "clientSecret"]),
+                ("google", &["emailAddress", "serviceAccountKey"]),
+            ],
+            secrets: &["microsoft.clientSecret", "google.serviceAccountKey"],
+            reason: "an integration holds a client secret or a key of the storage provider, \
+                     which a listing never gives",
+            noun: "cloud storage integration",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "sign-in-policy",
+            list_path: "/seb-api/v1/policy/sign-in",
+            ..BROWSER_POLICY
+        },
+        TenantCollection {
+            name: "security-policy",
+            list_path: "/seb-api/v1/policy/security",
+            ..BROWSER_POLICY
+        },
+        TenantCollection {
+            name: "access-and-data-policy",
+            list_path: "/seb-api/v1/policy/access-and-data",
+            ..BROWSER_POLICY
+        },
+        TenantCollection {
+            name: "customization-policy",
+            list_path: "/seb-api/v1/policy/customization",
+            ..BROWSER_POLICY
+        },
+    ],
+};
+
+const TLS_UNBUILT: &str = "the write requests of TLS Protect Cloud are not built, because no \
+                           tenant was seen to answer this API";
+
+/// TLS Protect Cloud (`scm/config/ngts/tlsprotect-cloud.yaml`). The lab
+/// tenant answered HTTP 503 with a body that is no JSON. Only two
+/// listings whose answer the spec gives as a list are read, and nothing is
+/// written. Credentials, service accounts, sub CA providers (an HSM pin),
+/// and the issuer configurations that name them are not read.
+pub static TLS_PROTECT: TenantApi = TenantApi {
+    name: "tls-protect",
+    title: "TLS Protect Cloud",
+    base_url: "https://api.strata.paloaltonetworks.com",
+    prefix: "/ngts",
+    absent_when: OPTIONAL,
+    unseen: true,
+    region_header: None,
+    session_path: None,
+    paging: Paging::Single {
+        size: None,
+        count: None,
+    },
+    page_size: 200,
+    effect: Effect::Unknown,
+    collections: &[
+        TenantCollection {
+            name: "tags",
+            list_path: "/ngts/v1/tags",
+            list_key: "tags",
+            paging: Some(Paging::Single {
+                size: None,
+                count: Some("count"),
+            }),
+            strip: &["id", "companyId"],
+            locked: &[Lock::Flag("isReserved")],
+            keep: Some(&["name", "key", "isReserved"]),
+            reason: TLS_UNBUILT,
+            noun: "tag",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "issuer-policies",
+            list_path: "/ngts/v1/distributedissuers/policies",
+            list_key: "policies",
+            strip: &["id", "companyId", "creationDate", "modificationDate"],
+            keep: Some(&[
+                "name",
+                "extendedKeyUsages",
+                "keyAlgorithm",
+                "keyUsages",
+                "sans",
+                "subject",
+                "validityPeriod",
+            ]),
+            reason: TLS_UNBUILT,
+            noun: "issuer policy",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+    ],
+};
+
 /// Every tenant API an export reads, in the order it reads them.
-pub static TENANT_APIS: &[&TenantApi] =
-    &[&AIRS, &SETUP, &DLP, &IOT, &LOG_FORWARDING, &POSTURE, &IAM];
+pub static TENANT_APIS: &[&TenantApi] = &[
+    &AIRS,
+    &SETUP,
+    &DLP,
+    &IOT,
+    &LOG_FORWARDING,
+    &POSTURE,
+    &IAM,
+    &ADNS,
+    &SAA,
+    &COMPLIANCE,
+    &ZTNA,
+    &AIRS_MODEL_SECURITY,
+    &AIRS_RED_TEAMING,
+    &BROWSER,
+    &TLS_PROTECT,
+    &crate::sdwan::SDWAN,
+];
+
+/// How many entries of `TENANT_APIS` were seen to answer on a tenant
+/// (items 16, 20, and 26); the ones after them are from the specs alone.
+#[cfg(test)]
+pub const SEEN_APIS: usize = 7;
 
 /// The API called `name` in a manifest.
 pub fn api(name: &str) -> Option<&'static TenantApi> {
@@ -1330,6 +2648,12 @@ pub fn api(name: &str) -> Option<&'static TenantApi> {
 }
 
 impl TenantApi {
+    /// True when `status` on the first page of a listing means the tenant
+    /// does not have the product (see `absent_when` and `unseen`).
+    pub fn absent(&self, status: u16) -> bool {
+        self.absent_when.contains(&status) || (self.unseen && !matches!(status, 401 | 429))
+    }
+
     pub fn collection(&self, name: &str) -> Option<&'static TenantCollection> {
         self.collections.iter().find(|c| c.name == name)
     }
@@ -1388,7 +2712,50 @@ fn each_mut(
 }
 
 fn parts(path: &str) -> Vec<&str> {
-    path.split('.').collect()
+    path.split('.').filter(|part| !part.is_empty()).collect()
+}
+
+/// Sets the value at `path` below `fields`, making the objects on the way.
+fn put_at(fields: &mut json::Map, path: &[&str], value: Value) {
+    match path {
+        [] => {}
+        [last] => {
+            fields.insert(last.to_string(), value);
+        }
+        [first, rest @ ..] => {
+            let child = fields
+                .entry(first.to_string())
+                .or_insert_with(|| Value::Object(json::Map::new()));
+            if let Some(child) = child.as_object_mut() {
+                put_at(child, rest, value);
+            }
+        }
+    }
+}
+
+/// Removes and returns the value at `path` below `fields`.
+fn take_at(fields: &mut json::Map, path: &[&str]) -> Option<Value> {
+    match path {
+        [] => None,
+        [last] => fields.remove(*last),
+        [first, rest @ ..] => take_at(fields.get_mut(*first)?.as_object_mut()?, rest),
+    }
+}
+
+/// Removes what `path` names below `v`; an array on the way adds no part.
+fn remove_at(v: &mut Value, path: &[&str]) {
+    match (v, path) {
+        (Value::Array(members), _) => members.iter_mut().for_each(|m| remove_at(m, path)),
+        (Value::Object(fields), [last]) => {
+            fields.remove(*last);
+        }
+        (Value::Object(fields), [first, rest @ ..]) => {
+            if let Some(child) = fields.get_mut(*first) {
+                remove_at(child, rest);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `v` with only the top-level keys in `keys`.
@@ -1409,6 +2776,13 @@ fn keep_keys(v: &Value, keys: &[&str]) -> Value {
 /// URL parser takes as a step in the path.
 pub fn is_path_name(name: &str) -> bool {
     !matches!(name.trim(), "." | "..")
+}
+
+/// True for a URL whose authority holds user info (`user:password@`).
+pub fn has_user_info(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority.contains('@')
 }
 
 /// True for an id of the `IdShape::Token` form.
@@ -1457,7 +2831,7 @@ impl TenantCollection {
         };
         (self.changes && by_id(self.update_at))
             || (self.deletes && by_id(self.delete_at))
-            || (self.changes && self.etag.is_some())
+            || (self.changes && (self.etag.is_some() || self.body_etag.is_some()))
     }
 
     /// True when `id` can be sent for an object of this collection. A
@@ -1474,7 +2848,20 @@ impl TenantCollection {
 
     /// True when `v` has a value at one of the `secrets` paths.
     pub fn has_secret(&self, v: &Value) -> bool {
-        crate::snapshot::has_secret_field(v, self.secrets)
+        let in_url = self.secret_urls.iter().any(|path| {
+            let path = parts(path);
+            let Some((last, above)) = path.split_last() else {
+                return false;
+            };
+            let mut holders = Vec::new();
+            each(v, above, &mut holders);
+            holders.iter().any(|holder| {
+                swap_values(RefForm::Id, holder.get(last))
+                    .iter()
+                    .any(|url| *url == crate::snapshot::SECRET_PLACEHOLDER || has_user_info(url))
+            })
+        });
+        in_url || crate::snapshot::has_secret_field(v, self.secrets)
     }
 
     /// True when `name` can name an object in a request. A name that
@@ -1650,6 +3037,60 @@ impl TenantCollection {
                 };
                 fields.insert(rule.into.to_string(), Value::from(name));
             }
+            for (key, inner) in self.flatten {
+                match fields.get_mut(*key) {
+                    Some(Value::Array(members)) => {
+                        for member in members.iter_mut() {
+                            if let Some(value) = member.get_mut(inner).map(Value::take) {
+                                *member = value;
+                            }
+                        }
+                    }
+                    Some(holder) => {
+                        if let Some(value) = holder.get_mut(inner).map(Value::take) {
+                            *holder = value;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            for (flag, path) in self.secret_flags {
+                let flag = take_at(fields, &parts(flag));
+                if !matches!(flag, None | Some(Value::Null | Value::Bool(false))) {
+                    let hidden = Value::from(crate::snapshot::SECRET_PLACEHOLDER);
+                    put_at(fields, &parts(path), hidden);
+                }
+            }
+            for (flags, path) in self.secret_flag_objects {
+                let unset = |v: &Value| matches!(v, Value::Null | Value::Bool(false));
+                let set = match take_at(fields, &parts(flags)) {
+                    None => false,
+                    Some(Value::Object(left)) => !left.values().all(unset),
+                    Some(other) => !unset(&other),
+                };
+                if set {
+                    let hidden = Value::from(crate::snapshot::SECRET_PLACEHOLDER);
+                    put_at(fields, &parts(path), hidden);
+                }
+            }
+        }
+        for reference in self.refs.iter().filter(|r| r.swaps()) {
+            for item in raw.iter_mut() {
+                each_mut(item, &parts(reference.path), &mut |holder| {
+                    swap_each(reference.form, holder, reference.id_key, &mut |id| {
+                        let name = name_of(reference.to, id).unwrap_or_else(|| id.to_string());
+                        // A comma would split the name when it is read back.
+                        match reference.form == RefForm::IdsWithCommas && name.contains(',') {
+                            true => Err(format!(
+                                "an item names an object of `{}` whose name holds a comma, \
+                                 which a list of names with commas between cannot hold",
+                                reference.to
+                            )),
+                            false => Ok(name),
+                        }
+                    })
+                })?;
+            }
         }
         Ok(())
     }
@@ -1730,7 +3171,10 @@ impl TenantCollection {
             let mut found = Vec::new();
             each(v, &parts(reference.path), &mut found);
             for holder in found {
-                if let Some(name) = holder.get(reference.name_key).and_then(Value::as_str) {
+                if reference.swaps() {
+                    let names = swap_values(reference.form, holder.get(reference.id_key));
+                    out.extend(names.into_iter().map(|name| (reference, name)));
+                } else if let Some(name) = holder.get(reference.name_key).and_then(Value::as_str) {
                     out.push((reference, name));
                 }
             }
@@ -1751,9 +3195,11 @@ impl TenantCollection {
             .revision_key
             .and_then(|k| raw.get(k))
             .and_then(Value::as_u64);
+        // A raw item holds ids where a swapped reference will hold names.
         let names = self
             .referenced(raw)
             .into_iter()
+            .filter(|(r, _)| !r.swaps())
             .map(|(r, n)| (r.to, n.to_string()))
             .collect();
         Some(Listed {
@@ -1857,15 +3303,38 @@ impl TenantCollection {
         {
             let item = &mut item;
             if let Some(fields) = item.as_object_mut() {
-                for key in self.strip {
+                for key in self.strip.iter().filter(|key| !key.contains('.')) {
                     fields.remove(*key);
                 }
                 if let Some(keep) = self.keep {
                     fields.retain(|key, _| keep.contains(&key.as_str()));
                 }
             }
+            for path in self.strip.iter().filter(|key| key.contains('.')) {
+                remove_at(item, &parts(path));
+            }
+            if let Some(fields) = item.as_object_mut() {
+                for (key, inner) in self.keep_in {
+                    if let Some(Value::Object(held)) = fields.get_mut(*key) {
+                        held.retain(|name, _| inner.contains(&name.as_str()));
+                    }
+                }
+            }
             crate::snapshot::hide_secret_values(item, self.secrets);
-            for reference in self.refs {
+            for path in self.secret_urls {
+                let path = parts(path);
+                if let Some((last, above)) = path.split_last() {
+                    let _ = each_mut(item, above, &mut |holder| {
+                        swap_each(RefForm::Id, holder, last, &mut |url| {
+                            Ok(match has_user_info(url) {
+                                true => crate::snapshot::SECRET_PLACEHOLDER.to_string(),
+                                false => url.to_string(),
+                            })
+                        })
+                    });
+                }
+            }
+            for reference in self.refs.iter().filter(|r| !r.swaps()) {
                 let _ = each_mut(item, &parts(reference.path), &mut |holder| {
                     holder.remove(reference.id_key);
                     if let Some(key) = reference.revision_key {
@@ -1910,6 +3379,23 @@ impl TenantCollection {
             return Err("the object to write must be a JSON object".to_string());
         }
         for reference in self.refs {
+            let unknown = || {
+                format!(
+                    "a reference under `{}` names an object of `{}` whose id in the tenant is \
+                     not known",
+                    reference.path, reference.to
+                )
+            };
+            if reference.swaps() {
+                each_mut(&mut body, &parts(reference.path), &mut |holder| {
+                    swap_each(reference.form, holder, reference.id_key, &mut |name| {
+                        known(reference.to, name)
+                            .map(|(id, _)| id)
+                            .ok_or_else(unknown)
+                    })
+                })?;
+                continue;
+            }
             each_mut(&mut body, &parts(reference.path), &mut |holder| {
                 let Some(name) = holder.get(reference.name_key).and_then(Value::as_str) else {
                     return Err(format!(
@@ -1918,12 +3404,11 @@ impl TenantCollection {
                     ));
                 };
                 let Some((id, revision)) = known(reference.to, name) else {
-                    return Err(format!(
-                        "a reference under `{}` names an object of `{}` whose id in the tenant \
-                         is not known",
-                        reference.path, reference.to
-                    ));
+                    return Err(unknown());
                 };
+                if reference.form == RefForm::SendId {
+                    holder.remove(reference.name_key);
+                }
                 holder.insert(reference.id_key.to_string(), Value::from(id));
                 if let (Some(key), Some(revision)) = (reference.revision_key, revision) {
                     holder.insert(key.to_string(), Value::from(revision));
@@ -2075,6 +3560,47 @@ mod tests {
                     "/posture/checks/v1"
                 ),
                 ("iam", "https://api.sase.paloaltonetworks.com", "/iam/v1"),
+                (
+                    "adns",
+                    "https://api.strata.paloaltonetworks.com",
+                    "/adns-resolver/v1"
+                ),
+                (
+                    "agentless-access",
+                    "https://api.strata.paloaltonetworks.com",
+                    "/secure-agentless-access/v1"
+                ),
+                (
+                    "compliance",
+                    "https://api.strata.paloaltonetworks.com",
+                    "/posture/compliance-frameworks/v1"
+                ),
+                (
+                    "ztna-connector",
+                    "https://api.sase.paloaltonetworks.com",
+                    "/sse/connector/v2.0/api"
+                ),
+                (
+                    "airs-model-security",
+                    "https://api.sase.paloaltonetworks.com",
+                    "/aims/mgmt"
+                ),
+                (
+                    "airs-red-teaming",
+                    "https://api.sase.paloaltonetworks.com",
+                    "/ai-red-teaming/mgmt-plane"
+                ),
+                (
+                    "browser",
+                    "https://api.sase.paloaltonetworks.com",
+                    "/seb-api/v1"
+                ),
+                (
+                    "tls-protect",
+                    "https://api.strata.paloaltonetworks.com",
+                    "/ngts"
+                ),
+                ("sdwan", "https://api.sase.paloaltonetworks.com", "/sdwan"),
             ]
         );
     }
@@ -2454,7 +3980,7 @@ mod tests {
     /// why when it does not.
     #[test]
     fn the_product_apis_say_what_is_written_and_what_never_is() {
-        let table: Vec<(&str, &str, bool, bool, bool)> = TENANT_APIS[2..]
+        let table: Vec<(&str, &str, bool, bool, bool)> = TENANT_APIS[2..SEEN_APIS]
             .iter()
             .flat_map(|a| {
                 a.collections
@@ -2486,7 +4012,7 @@ mod tests {
                 ("iam", "custom-roles", true, true, false),
             ]
         );
-        for a in &TENANT_APIS[2..] {
+        for a in &TENANT_APIS[2..SEEN_APIS] {
             let effect = match a.name {
                 "iam" => Effect::Access,
                 _ => Effect::Unknown,
@@ -2551,7 +4077,8 @@ mod tests {
         let mut checked = Vec::new();
         for a in TENANT_APIS {
             for c in a.collections.iter().filter(|c| !c.secrets.is_empty()) {
-                let items = raw(a.name, c.name);
+                let mut items = raw(a.name, c.name);
+                c.localize(&mut items, &|_, _| None).unwrap();
                 assert!(
                     items.iter().any(|v| c.has_secret(v)),
                     "{}/{}",
@@ -2566,7 +4093,20 @@ mod tests {
         }
         assert_eq!(
             checked,
-            ["peripherals", "syslog-profiles", "https-profiles"]
+            [
+                "peripherals",
+                "syslog-profiles",
+                "https-profiles",
+                "edls",
+                "applications",
+                "device-groups",
+                "cloud-storage",
+                "apnprofiles",
+                "deviceidprofiles",
+                "ipsecprofiles",
+                "tacacs-plus-profiles",
+                "useridagents"
+            ]
         );
     }
 
@@ -2823,8 +4363,10 @@ mod tests {
             _ => None,
         };
         let covered: Vec<(&str, &str)> = table.iter().map(|(a, c, _, _)| (*a, *c)).collect();
+        let seen: Vec<&str> = TENANT_APIS[..SEEN_APIS].iter().map(|a| a.name).collect();
         let all: Vec<(&str, &str)> = fixtures::PRODUCTS
             .iter()
+            .filter(|(a, _, _)| seen.contains(a))
             .map(|(a, c, _)| (*a, *c))
             .collect();
         assert_eq!(covered, all);
@@ -3144,6 +4686,1160 @@ mod tests {
         };
         assert_eq!(out, again, "the order of the listing does not matter");
     }
+    mod item_27 {
+        use super::*;
+
+        /// The names of the fixture objects of an API by collection and id,
+        /// as an export knows them from the listings.
+        fn names(api: &'static str) -> impl Fn(&str, &str) -> Option<String> {
+            let mut known: BTreeMap<(String, String), String> = BTreeMap::new();
+            for c in super::super::api(api).unwrap().collections {
+                for item in raw(api, c.name) {
+                    let id = item.get(c.id_key).and_then(Value::as_str);
+                    if let (Some(id), Some(name)) = (id, c.name_of(&item)) {
+                        known.insert((c.name.to_string(), id.to_string()), name.to_string());
+                    }
+                }
+            }
+            move |from: &str, id: &str| known.get(&(from.to_string(), id.to_string())).cloned()
+        }
+
+        /// The snapshot form of a fixture.
+        fn exported(api: &'static str, name: &str) -> Vec<Value> {
+            let c = product(api, name);
+            let mut items = raw(api, name);
+            c.localize(&mut items, &names(api)).unwrap();
+            c.canonicalize(c.current(items).unwrap())
+        }
+
+        #[test]
+        fn an_api_no_tenant_answered_counts_every_first_page_failure_but_401_as_absent() {
+            for api in &TENANT_APIS[SEEN_APIS..] {
+                assert!(api.unseen, "{}", api.name);
+                assert_eq!(api.absent_when, [403, 404], "{}", api.name);
+                for status in [400, 403, 404, 424, 500, 503] {
+                    assert!(api.absent(status), "{} {status}", api.name);
+                }
+                assert!(!api.absent(401) && !api.absent(429), "{}", api.name);
+            }
+            for api in &TENANT_APIS[..SEEN_APIS] {
+                assert!(!api.unseen, "{}", api.name);
+                for status in [400, 424, 500, 503] {
+                    assert!(!api.absent(status), "{} {status}", api.name);
+                }
+            }
+        }
+
+        /// What each collection of the APIs of item 27 lets an import do.
+        #[test]
+        fn the_apis_of_item_27_say_what_is_written_and_what_never_is() {
+            let table: Vec<(&str, &str, bool, bool, bool)> = TENANT_APIS[SEEN_APIS..]
+                .iter()
+                .flat_map(|a| {
+                    a.collections
+                        .iter()
+                        .map(move |c| (a.name, c.name, c.creates, c.changes, c.deletes))
+                })
+                .collect();
+            assert_eq!(
+                table,
+                [
+                    ("adns", "ca-certs", false, false, false),
+                    ("adns", "edls", true, true, true),
+                    ("adns", "custom-fqdns", false, false, false),
+                    ("adns", "internal-domains", true, true, true),
+                    ("adns", "misconfigured-domains", true, true, true),
+                    ("adns", "profiles", true, true, true),
+                    ("adns", "connection-sources", true, true, true),
+                    ("adns", "connection-source-subnets", false, false, false),
+                    ("adns", "security-policy-rules", false, false, false),
+                    ("agentless-access", "application-profiles", true, true, true),
+                    ("agentless-access", "applications", true, true, true),
+                    ("agentless-access", "application-groups", true, true, true),
+                    ("agentless-access", "application-policies", true, true, true),
+                    ("compliance", "definitions", true, true, true),
+                    ("ztna-connector", "connector-groups", true, true, false),
+                    ("ztna-connector", "connectors", false, false, false),
+                    ("ztna-connector", "applications", true, true, true),
+                    ("ztna-connector", "subnets", true, true, true),
+                    ("ztna-connector", "wildcards", true, true, true),
+                    ("airs-model-security", "security-groups", true, true, true),
+                    (
+                        "airs-model-security",
+                        "supply-chain-security-groups",
+                        true,
+                        true,
+                        true
+                    ),
+                    ("airs-model-security", "custom-rules", true, true, false),
+                    ("airs-red-teaming", "adapters", false, false, false),
+                    ("airs-red-teaming", "targets", false, false, false),
+                    ("airs-red-teaming", "custom-prompt-sets", true, true, false),
+                    ("browser", "user-groups", true, false, false),
+                    ("browser", "tags", true, false, true),
+                    ("browser", "applications", false, false, false),
+                    ("browser", "application-groups", true, true, true),
+                    ("browser", "device-groups", true, true, true),
+                    ("browser", "cloud-storage", false, false, false),
+                    ("browser", "sign-in-policy", false, false, false),
+                    ("browser", "security-policy", false, false, false),
+                    ("browser", "access-and-data-policy", false, false, false),
+                    ("browser", "customization-policy", false, false, false),
+                    ("tls-protect", "tags", false, false, false),
+                    ("tls-protect", "issuer-policies", false, false, false),
+                    ("sdwan", "networkcontexts", true, true, true),
+                    ("sdwan", "securityzones", true, true, true),
+                    ("sdwan", "natzones", true, true, true),
+                    ("sdwan", "natpolicypools", true, true, true),
+                    ("sdwan", "natglobalprefixes", true, true, true),
+                    ("sdwan", "natlocalprefixes", true, true, true),
+                    ("sdwan", "networkpolicyglobalprefixes", true, true, true),
+                    ("sdwan", "networkpolicylocalprefixes", true, true, true),
+                    ("sdwan", "prioritypolicyglobalprefixes", true, true, true),
+                    ("sdwan", "prioritypolicylocalprefixes", true, true, true),
+                    (
+                        "sdwan",
+                        "ngfwsecuritypolicyglobalprefixes",
+                        true,
+                        true,
+                        true
+                    ),
+                    ("sdwan", "ngfwsecuritypolicylocalprefixes", true, true, true),
+                    ("sdwan", "globalprefixfilters", true, true, true),
+                    ("sdwan", "localprefixfilters", true, true, true),
+                    ("sdwan", "ipfixcollectorcontexts", true, true, true),
+                    ("sdwan", "ipfixfiltercontexts", true, true, true),
+                    ("sdwan", "ipfixglobalprefixes", true, true, true),
+                    ("sdwan", "ipfixlocalprefixes", true, true, true),
+                    ("sdwan", "ipfixtemplates", true, true, true),
+                    ("sdwan", "ipfixprofiles", true, true, true),
+                    ("sdwan", "dnsserviceroles", true, true, true),
+                    ("sdwan", "dnsserviceprofiles", true, true, true),
+                    ("sdwan", "elementsystemlimitprofiles", true, true, true),
+                    ("sdwan", "pathgroups", true, true, true),
+                    ("sdwan", "wannetworks", true, true, true),
+                    ("sdwan", "wanoverlays", true, true, true),
+                    ("sdwan", "vrfcontexts", true, true, true),
+                    ("sdwan", "vrfcontextprofiles", true, true, true),
+                    ("sdwan", "probeconfigs", true, true, true),
+                    ("sdwan", "probeprofiles", true, true, true),
+                    ("sdwan", "waninterfacelabels", false, true, false),
+                    ("sdwan", "perfmgmtthresholdprofiles", true, true, true),
+                    ("sdwan", "natpolicysets", true, true, true),
+                    ("sdwan", "networkpolicysets", true, true, true),
+                    ("sdwan", "prioritypolicysets", true, true, true),
+                    ("sdwan", "ngfwsecuritypolicysets", true, true, true),
+                    ("sdwan", "perfmgmtpolicysets", true, true, true),
+                    ("sdwan", "natpolicysetstacks", true, true, true),
+                    ("sdwan", "networkpolicysetstacks", true, true, true),
+                    ("sdwan", "prioritypolicysetstacks", true, true, true),
+                    ("sdwan", "ngfwsecuritypolicysetstacks", true, true, true),
+                    ("sdwan", "perfmgmtpolicysetstacks", true, true, true),
+                    ("sdwan", "securityprofilegroups", true, true, true),
+                    ("sdwan", "syslogserverprofiles", true, true, true),
+                    ("sdwan", "ntp-templates", true, true, true),
+                    ("sdwan", "apnprofiles", true, true, true),
+                    ("sdwan", "deviceidprofiles", true, true, true),
+                    ("sdwan", "ipsecprofiles", true, true, true),
+                    ("sdwan", "tacacs-plus-profiles", true, true, true),
+                    ("sdwan", "servicelabels", true, true, true),
+                    ("sdwan", "multicastpeergroups", true, true, true),
+                    ("sdwan", "sites", false, false, false),
+                    ("sdwan", "serviceendpoints", true, true, true),
+                    ("sdwan", "servicebindingmaps", true, true, true),
+                    ("sdwan", "useridagents", true, true, true),
+                ]
+            );
+            for a in &TENANT_APIS[SEEN_APIS..] {
+                for c in a.collections {
+                    let refuses = !(c.creates && c.changes && c.deletes);
+                    assert_eq!(refuses, !c.reason.is_empty(), "{}/{}", a.name, c.name);
+                    assert_eq!(c.id_shape, IdShape::Token, "{}/{}", a.name, c.name);
+                    assert!(!c.every_revision_listed, "{}/{}", a.name, c.name);
+                }
+            }
+            let effects: Vec<(&str, Effect, Option<&str>)> = TENANT_APIS[SEEN_APIS..]
+                .iter()
+                .map(|a| (a.name, a.effect, a.region_header))
+                .collect();
+            assert_eq!(
+                effects,
+                [
+                    ("adns", Effect::Unknown, None),
+                    ("agentless-access", Effect::Unknown, None),
+                    ("compliance", Effect::Candidate, Some("X-PANW-Region")),
+                    ("ztna-connector", Effect::Unknown, Some("x-panw-region")),
+                    ("airs-model-security", Effect::Unknown, None),
+                    ("airs-red-teaming", Effect::Unknown, None),
+                    ("browser", Effect::Candidate, None),
+                    ("tls-protect", Effect::Unknown, None),
+                    ("sdwan", Effect::Unknown, None),
+                ]
+            );
+        }
+
+        /// The ids the fixtures use all have this form, so the check below
+        /// finds one that was left in a file.
+        const FIXTURE_ID: &str = "00000000-0000-4000-8000-";
+
+        /// No id a listing gives reaches a snapshot: a reference holds the
+        /// name of its object. The exceptions are ids of catalogs and
+        /// directories no listing of the API holds, which `id_keys` mark
+        /// where a write would carry them into another tenant.
+        #[test]
+        fn no_listed_id_of_a_fixture_reaches_the_snapshot() {
+            let kept: &[(&str, &str, &str)] = &[
+                ("adns", "profiles", "category_id"),
+                ("adns", "security-policy-rules", "\"id\""),
+                // The ids of the customer's own Entra tenant and client.
+                ("browser", "cloud-storage", "tenantId"),
+                ("browser", "cloud-storage", "clientId"),
+            ];
+            for api in &TENANT_APIS[SEEN_APIS..] {
+                for c in api.collections {
+                    let items = exported(api.name, c.name);
+                    assert!(!items.is_empty(), "{}/{}", api.name, c.name);
+                    for item in &items {
+                        assert!(c.key_of(item).is_some(), "{}/{}", api.name, c.name);
+                        let mut text = item.to_string();
+                        for (_, _, key) in kept
+                            .iter()
+                            .filter(|(a, n, _)| *a == api.name && *n == c.name)
+                        {
+                            assert!(text.contains(key), "{}/{}: no {key}", api.name, c.name);
+                            text = text
+                                .split_inclusive(',')
+                                .filter(|part| !part.contains(key))
+                                .collect();
+                        }
+                        // An id under one of the collection's `id_keys`
+                        // stays, and marks the object for its own tenant.
+                        for key in c.id_keys {
+                            text = text
+                                .split_inclusive(',')
+                                .filter(|part| !part.contains(&format!("\"{key}\"")))
+                                .collect();
+                        }
+                        assert!(
+                            !text.contains(FIXTURE_ID),
+                            "{}/{} keeps an id: {text}",
+                            api.name,
+                            c.name
+                        );
+                        assert!(!text.contains("example-secret-value"), "{text}");
+                        for key in c.strip.iter().filter(|k| !k.contains('.')) {
+                            assert!(item.get(key).is_none(), "{}/{}: {key}", api.name, c.name);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_listed_id_becomes_the_name_of_its_object_and_a_write_puts_the_id_back() {
+            let sources = exported("adns", "connection-sources");
+            assert_eq!(
+                sources,
+                [
+                    json!({"name": "example-source", "description": "example-description",
+                    "is_dynamic_ip": true, "profile_id": "example-profile"})
+                ]
+            );
+            let c = product("adns", "connection-sources");
+            assert_eq!(
+                c.referenced(&sources[0])
+                    .iter()
+                    .map(|(r, n)| (r.to, *n))
+                    .collect::<Vec<_>>(),
+                [("profiles", "example-profile")]
+            );
+            let known = |to: &str, name: &str| match (to, name) {
+                ("profiles", "example-profile") => Some(("target-id".to_string(), None)),
+                _ => None,
+            };
+            let body = c.write_body(&sources[0], &known).unwrap();
+            assert_eq!(body["profile_id"], "target-id");
+            let err = c.write_body(&sources[0], &|_, _| None).unwrap_err();
+            assert_eq!(
+                err,
+                "a reference under `` names an object of `profiles` whose id in the tenant is \
+                 not known"
+            );
+            assert!(!err.contains("example"));
+            // A raw item holds ids, which are no names of other objects.
+            let raw = &raw("adns", "connection-sources")[0];
+            assert!(c.listed(raw).unwrap().names.is_empty());
+        }
+
+        #[test]
+        fn an_array_of_ids_and_a_comma_list_of_ids_are_swapped_member_by_member() {
+            let groups = exported("agentless-access", "application-groups");
+            assert_eq!(
+                groups[0]["app_ids"],
+                json!(["example-web-app", "example-ssh-app"])
+            );
+            let c = product("agentless-access", "application-groups");
+            let body = c
+                .write_body(&groups[0], &|_, name| Some((format!("id-of-{name}"), None)))
+                .unwrap();
+            assert_eq!(
+                body["app_ids"],
+                json!(["id-of-example-web-app", "id-of-example-ssh-app"])
+            );
+            let mut holder = json!({"group": "a1, b2"});
+            swap_each(
+                RefForm::IdsWithCommas,
+                holder.as_object_mut().unwrap(),
+                "group",
+                &mut |id| Ok(format!("<{id}>")),
+            )
+            .unwrap();
+            assert_eq!(holder, json!({"group": "<a1>,<b2>"}));
+            assert_eq!(
+                swap_values(RefForm::IdsWithCommas, holder.get("group")),
+                ["<a1>", "<b2>"]
+            );
+        }
+
+        /// An id the listings do not hold stays as it is, and a write of
+        /// the object then finds no object of that name.
+        #[test]
+        fn an_id_no_listing_holds_stays_and_cannot_be_written() {
+            let c = product("adns", "connection-sources");
+            let mut items = vec![json!({"id": "s1", "name": "s", "profile_id": "gone-id"})];
+            c.localize(&mut items, &|_, _| None).unwrap();
+            assert_eq!(items[0]["profile_id"], "gone-id");
+            let wanted = c.canonical_one(items.remove(0));
+            assert!(c.write_body(&wanted, &|_, _| None).is_err());
+        }
+
+        /// A DNS profile names its lists by id and name; a snapshot keeps
+        /// the name, and a write sends the id alone, as the request schema
+        /// has it.
+        #[test]
+        fn an_override_keeps_the_name_and_is_sent_with_the_id_alone() {
+            let profiles = exported("adns", "profiles");
+            let custom = profiles
+                .iter()
+                .find(|p| p["name"] == "example-profile")
+                .unwrap();
+            assert_eq!(
+                custom["edl_overrides"],
+                json!([{"action": "allow", "is_custom_sinkhole": true, "name": "example-edl"}])
+            );
+            let c = product("adns", "profiles");
+            let body = c
+                .write_body(custom, &|to, name| Some((format!("{to}:{name}"), None)))
+                .unwrap();
+            assert_eq!(
+                body["edl_overrides"],
+                json!([{"action": "allow", "is_custom_sinkhole": true, "id": "edls:example-edl"}])
+            );
+            assert_eq!(
+                body["custom_fqdn_overrides"][0]["id"],
+                "custom-fqdns:example-fqdns"
+            );
+            assert!(c.is_locked(&profiles[0]) != c.is_locked(&profiles[1]));
+            assert!(c.holds_ids(&json!({"edl_overrides": [{"custom_sinkhole_id": "x"}]})));
+            assert!(!c.holds_ids(custom));
+        }
+
+        /// A listing says that an object has a secret without giving it:
+        /// the snapshot then holds the placeholder, so the object is never
+        /// written.
+        #[test]
+        fn a_flag_for_a_secret_the_listing_leaves_out_becomes_the_placeholder() {
+            let hidden = crate::snapshot::SECRET_PLACEHOLDER;
+            let edls = exported("adns", "edls");
+            let c = product("adns", "edls");
+            let with: Vec<bool> = edls.iter().map(|e| c.has_secret(e)).collect();
+            assert_eq!(with, [true, false, true], "{edls:?}");
+            assert_eq!(edls[2]["url"], hidden, "a URL with user info is a secret");
+            assert_eq!(edls[0]["password"], hidden);
+            assert_eq!(edls[0]["ca_cert_id"], "example-ca");
+            assert!(edls.iter().all(|e| e.get("has_password").is_none()));
+            let apps = exported("agentless-access", "applications");
+            let ssh = apps.iter().find(|a| a["type"] == "ssh").unwrap();
+            assert_eq!(
+                ssh["ssh_settings"],
+                json!({"credentials": {"username": "example-username"},
+                    "host_key": "example-host-key", "private_key": hidden})
+            );
+            let apps_c = product("agentless-access", "applications");
+            assert!(apps_c.has_secret(ssh));
+            let web = apps.iter().find(|a| a["type"] == "private_webapp").unwrap();
+            assert!(!apps_c.has_secret(web));
+            let domain = &web["webapp_settings"]["access_domains"][0];
+            assert!(domain.get("fqdn_id").is_none() && domain.get("generated_cname").is_none());
+            assert!(web["destinations"][0].get("id").is_none());
+            assert!(web.get("app_group_ids").is_none());
+        }
+
+        /// A connector's tokens and addresses never reach a snapshot, and
+        /// what names connector groups holds their names.
+        #[test]
+        fn a_connector_keeps_its_name_and_group_and_an_application_names_its_groups() {
+            assert_eq!(
+                exported("ztna-connector", "connectors"),
+                [
+                    json!({"name": "example-connector", "description": "example-description",
+                    "group": "example-connector-group"})
+                ]
+            );
+            let apps = exported("ztna-connector", "applications");
+            assert_eq!(
+                apps[0]["group"],
+                "example-connector-group,example-second-group"
+            );
+            let c = product("ztna-connector", "applications");
+            let named: Vec<&str> = c.referenced(&apps[0]).iter().map(|(_, n)| *n).collect();
+            assert_eq!(named, ["example-connector-group", "example-second-group"]);
+            let body = c
+                .write_body(&apps[0], &|_, name| Some((format!("<{name}>"), None)))
+                .unwrap();
+            assert_eq!(
+                body["group"],
+                "<example-connector-group>,<example-second-group>"
+            );
+            let groups = exported("ztna-connector", "connector-groups");
+            assert!(groups.iter().all(|g| g.get("token_secret").is_none()));
+        }
+
+        /// What the server keeps after a delete or an archive is no config.
+        #[test]
+        fn tombstones_and_archived_objects_are_left_out() {
+            for (api, name, kept) in [
+                (
+                    "airs-model-security",
+                    "security-groups",
+                    "example-security-group",
+                ),
+                ("airs-model-security", "custom-rules", "example-custom-rule"),
+                (
+                    "airs-red-teaming",
+                    "custom-prompt-sets",
+                    "example-prompt-set",
+                ),
+            ] {
+                assert_eq!(raw(api, name).len(), 2, "{api}/{name}");
+                let names: Vec<String> = exported(api, name)
+                    .iter()
+                    .map(|v| v["name"].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(names, [kept], "{api}/{name}");
+            }
+            let sets = exported("airs-red-teaming", "custom-prompt-sets");
+            assert_eq!(sets[0]["language"], "example-code");
+            let targets = exported("airs-red-teaming", "targets");
+            assert_eq!(targets[0]["adapter_uuid"], "example-adapter");
+        }
+
+        /// scmuggler never pushes, publishes, or discards: no path of any
+        /// tenant API names such an action.
+        #[test]
+        fn no_tenant_api_path_publishes_pushes_or_discards() {
+            for api in TENANT_APIS {
+                for c in api.collections {
+                    for path in [c.list_path, c.create_path, c.update_path, c.delete_path] {
+                        let lower = path.to_ascii_lowercase();
+                        for action in ["publish", "discard", "push", ":", "release", "enable"] {
+                            assert!(!lower.contains(action), "{path}");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// A browser policy is the list of its rules and sections with
+        /// their positions; a baseline rule is locked.
+        #[test]
+        fn a_browser_policy_keeps_its_order_as_positions() {
+            let policy = exported("browser", "security-policy");
+            let shown: Vec<(String, &Value)> = policy
+                .iter()
+                .map(|item| {
+                    let c = product("browser", "security-policy");
+                    (c.key_of(item).unwrap(), &item["position"])
+                })
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    ("example-baseline-rule (Rule)".to_string(), &json!(3)),
+                    ("example-section (Section)".to_string(), &json!(2)),
+                    ("example-security-rule (Rule)".to_string(), &json!(1)),
+                ]
+            );
+            assert_eq!(policy[0]["section"], json!({"name": "example-section"}));
+            let c = product("browser", "security-policy");
+            assert!(c.is_locked(&policy[0]) && !c.is_locked(&policy[2]));
+            let groups = exported("browser", "application-groups");
+            assert_eq!(
+                groups[0]["applications"],
+                json!(["example-private-app", "example-custom-app"])
+            );
+            let apps = exported("browser", "applications");
+            assert_eq!(apps[0]["tags"], json!(["example-app-tag"]));
+            let users = product("browser", "user-groups");
+            assert!(users.is_locked(&json!({"name": "g", "provider": "sso"})));
+            assert!(!users.is_locked(&json!({"name": "g", "provider": "local"})));
+            let devices = exported("browser", "device-groups");
+            assert_eq!(
+                devices[0]["attributes"]["serialNumber"]["serials"],
+                json!([(crate::snapshot::SECRET_PLACEHOLDER)])
+            );
+            assert!(devices[0].get("devices").is_none());
+        }
+
+        /// A policy set stack holds its sets in order, by name, and a
+        /// site names its stacks and profiles by name.
+        #[test]
+        fn an_sdwan_stack_names_its_sets_and_a_site_names_its_stacks() {
+            let stacks = exported("sdwan", "natpolicysetstacks");
+            assert_eq!(stacks[0]["policyset_ids"], json!(["example-natpolicysets"]));
+            let site = &exported("sdwan", "sites")[0];
+            assert_eq!(site["nat_policysetstack_id"], "example-natpolicysetstacks");
+            assert_eq!(site["vrf_context_profile_id"], "example-vrfcontextprofiles");
+            let sites = product("sdwan", "sites");
+            assert!(
+                sites.holds_ids(site),
+                "a site holds ids no listing resolves"
+            );
+            assert!(!sites.creates && !sites.changes && !sites.deletes);
+            let endpoints = exported("sdwan", "serviceendpoints");
+            assert_eq!(endpoints[0]["site_id"], "example-sites");
+            for c in crate::sdwan::SDWAN.collections {
+                for path in [c.list_path, c.create_path, c.update_path, c.delete_path] {
+                    let rest = path.strip_prefix("/sdwan/v").unwrap_or(path);
+                    let versioned = rest.split_once("/api/").is_some_and(|(version, family)| {
+                        version.split('.').all(|n| n.parse::<u8>().is_ok()) && !family.contains('{')
+                    });
+                    assert!(path.is_empty() || versioned, "{path}");
+                }
+                assert_eq!(c.body_etag, Some("_etag"), "{}", c.name);
+                assert!(
+                    c.strip.contains(&"_etag") && c.strip.contains(&"id"),
+                    "{}",
+                    c.name
+                );
+            }
+            let stacks = product("sdwan", "natpolicysetstacks");
+            assert!(stacks.is_locked(&json!({"name": "s", "default_policysetstack": true})));
+            assert!(!stacks.is_locked(&json!({"name": "s", "default_policysetstack": false})));
+        }
+
+        #[test]
+        fn a_predefined_framework_and_a_read_only_profile_are_locked() {
+            let frameworks = product("compliance", "definitions");
+            assert!(!frameworks.is_locked(&json!({"name": "f", "category": "CCF"})));
+            assert!(frameworks.is_locked(&json!({"name": "f", "category": "PCF"})));
+            assert!(frameworks.is_locked(&json!({"name": "f", "category": "NEW"})));
+            assert!(frameworks.is_locked(&json!({"name": "f"})));
+            let exported = exported("compliance", "definitions");
+            assert!(exported.iter().all(|f| f.get("status").is_none()));
+            let profiles = product("agentless-access", "application-profiles");
+            assert!(profiles.is_locked(&json!({"name": "p", "is_read_only": true})));
+            assert!(profiles.is_locked(&json!({"name": "p", "is_read_only": "yes"})));
+            assert!(!profiles.is_locked(&json!({"name": "p", "is_read_only": false})));
+            let policies = product("agentless-access", "application-policies");
+            assert!(policies.holds_ids(&json!({"rules": {"actions": [{"users": [{"id": "u"}]}]}})));
+            assert!(!policies.holds_ids(&json!({"rules": {"actions": [{"action": "allow"}]}})));
+        }
+
+        /// An object with one key and one value.
+        fn only(key: &str, value: Value) -> Value {
+            Value::Object([(key.to_string(), value)].into_iter().collect())
+        }
+
+        /// Review of item 27: each of the eight flags of an agentless
+        /// application puts the placeholder where its secret would be, so
+        /// such an application is never written. The fixture has only the
+        /// private key of an SSH application.
+        #[test]
+        fn review_every_credential_flag_of_an_agentless_application_hides_its_secret() {
+            let c = product("agentless-access", "applications");
+            let hidden = crate::snapshot::SECRET_PLACEHOLDER;
+            let cases: [(&str, &str, &[&str]); 8] = [
+                ("rdp_settings", "has_password", &["credentials", "password"]),
+                ("ssh_settings", "has_password", &["credentials", "password"]),
+                ("ssh_settings", "has_passphrase", &["passphrase"]),
+                ("ssh_settings", "has_private_key", &["private_key"]),
+                ("vnc_settings", "has_password", &["credentials", "password"]),
+                ("vnc_settings", "has_sftp_password", &["sftp_password"]),
+                ("vnc_settings", "has_sftp_passphrase", &["sftp_passphrase"]),
+                (
+                    "vnc_settings",
+                    "has_sftp_private_key",
+                    &["sftp_private_key"],
+                ),
+            ];
+            for (settings, flag, path) in cases {
+                for set in [true, false] {
+                    let flags = only("has_credentials", only(flag, Value::Bool(set)));
+                    let mut app = json!({"app_id": "a1", "name": "a", "type": "t"});
+                    app.as_object_mut()
+                        .unwrap()
+                        .insert(settings.to_string(), flags);
+                    let mut items = vec![app];
+                    c.localize(&mut items, &|_, _| None).unwrap();
+                    let app = c.canonical_one(items.remove(0));
+                    let at = path.iter().fold(&app[settings], |v, key| &v[*key]);
+                    let what = format!("{settings} {flag} {set}: {app}");
+                    assert_eq!(c.has_secret(&app), set, "{what}");
+                    assert_eq!(at.as_str() == Some(hidden), set, "{what}");
+                    assert!(app[settings].get("has_credentials").is_none(), "{what}");
+                }
+                // A value typed into a snapshot at that place is a secret too.
+                let typed = path
+                    .iter()
+                    .rev()
+                    .fold(Value::from("typed-by-hand"), |v, key| only(key, v));
+                let app = only(settings, typed);
+                assert!(c.has_secret(&app), "{settings} {flag}: {app}");
+            }
+        }
+
+        /// Review of item 27: a reserved tag of TLS Protect Cloud is locked.
+        #[test]
+        fn review_a_reserved_tls_protect_tag_is_locked() {
+            let c = product("tls-protect", "tags");
+            let locked: Vec<(String, bool)> = raw("tls-protect", "tags")
+                .iter()
+                .map(|tag| (tag["name"].as_str().unwrap().to_string(), c.is_locked(tag)))
+                .collect();
+            assert_eq!(
+                locked,
+                [
+                    ("example-tls-tag".to_string(), false),
+                    ("example-reserved-tag".to_string(), true),
+                ]
+            );
+            assert!(c.is_locked(&json!({"name": "t", "isReserved": "yes"})));
+            assert!(!c.is_locked(&json!({"name": "t"})));
+        }
+
+        /// Review of item 27: a subnet of the resolver is identified by its
+        /// CIDR and its connection source, so one CIDR under two sources is
+        /// two objects and no duplicate.
+        #[test]
+        fn review_a_resolver_subnet_is_keyed_by_its_cidr_and_its_source() {
+            let c = product("adns", "connection-source-subnets");
+            let listed = exported("adns", "connection-source-subnets");
+            assert_eq!(
+                c.key_of(&listed[0]).unwrap(),
+                "192.0.2.0/24 (example-source)"
+            );
+            let two = vec![
+                json!({"id": "s1", "cidr": "192.0.2.0/24", "connection_source_id": "a"}),
+                json!({"id": "s2", "cidr": "192.0.2.0/24", "connection_source_id": "b"}),
+            ];
+            let kept = c.current(two).unwrap();
+            let keys: Vec<String> = kept.iter().map(|s| c.key_of(s).unwrap()).collect();
+            assert_eq!(keys, ["192.0.2.0/24 (a)", "192.0.2.0/24 (b)"]);
+            let same = vec![
+                json!({"id": "s1", "cidr": "192.0.2.0/24", "connection_source_id": "a"}),
+                json!({"id": "s2", "cidr": "192.0.2.0/24", "connection_source_id": "a"}),
+            ];
+            assert!(c.current(same).is_err());
+        }
+
+        /// Review of item 27: the client refuses a write by the flags of a
+        /// collection, and the registry also leaves the path of a request
+        /// that is never sent empty, so neither check stands alone.
+        #[test]
+        fn review_a_request_that_is_never_sent_has_no_path() {
+            for api in &TENANT_APIS[SEEN_APIS..] {
+                for c in api.collections {
+                    let what = format!("{}/{}", api.name, c.name);
+                    assert_eq!(c.creates, !c.create_path.is_empty(), "{what}");
+                    assert_eq!(c.changes, !c.update_path.is_empty(), "{what}");
+                    assert_eq!(c.deletes, !c.delete_path.is_empty(), "{what}");
+                }
+            }
+        }
+
+        /// Review of item 27: an update sends only the keys its request
+        /// takes, where the spec gives the update a smaller schema than
+        /// the create.
+        #[test]
+        fn review_an_update_leaves_out_the_keys_only_a_create_takes() {
+            let cases: [(&str, &str, Value, &[&str]); 4] = [
+                (
+                    "adns",
+                    "connection-sources",
+                    json!({"name": "s", "description": "d", "is_dynamic_ip": true,
+                        "profile_id": "p"}),
+                    &["is_dynamic_ip"],
+                ),
+                (
+                    "ztna-connector",
+                    "connector-groups",
+                    json!({"name": "g", "description": "d", "is_autoscale": true,
+                        "preserve_user_id": true, "is_ngfw": true, "pba_project_name": "p"}),
+                    &["name", "is_autoscale", "preserve_user_id", "is_ngfw"],
+                ),
+                (
+                    "airs-model-security",
+                    "custom-rules",
+                    json!({"name": "r", "description": "d", "artifact_type": "MODEL",
+                        "compatible_sources": ["LOCAL"], "condition": "c",
+                        "remediation_message": "m", "rule_action": "BLOCK",
+                        "violation_message": "v"}),
+                    &["artifact_type", "compatible_sources"],
+                ),
+                (
+                    "airs-red-teaming",
+                    "custom-prompt-sets",
+                    json!({"name": "s", "description": "d", "language": "en",
+                        "property_names": ["p"]}),
+                    &["language"],
+                ),
+            ];
+            for (api, name, object, left_out) in cases {
+                let c = product(api, name);
+                assert_eq!(c.sent_for(false, &object), object, "{api}/{name}");
+                let mut update = object.clone();
+                for key in left_out {
+                    update.as_object_mut().unwrap().remove(*key);
+                }
+                assert_eq!(c.sent_for(true, &object), update, "{api}/{name}");
+            }
+        }
+
+        /// Review of item 27: the resolver answers every create and update
+        /// with the stored object under `item` (spec), and both AIRS model
+        /// security group listings leave out what the server keeps of a
+        /// deleted group.
+        #[test]
+        fn review_the_resolver_replies_under_item_and_tombstones_are_no_groups() {
+            for name in [
+                "edls",
+                "internal-domains",
+                "misconfigured-domains",
+                "profiles",
+                "connection-sources",
+            ] {
+                let c = product("adns", name);
+                assert_eq!(
+                    (c.create_reply, c.update_reply),
+                    (Reply::Under("item"), Reply::Under("item")),
+                    "{name}"
+                );
+            }
+            for name in ["security-groups", "supply-chain-security-groups"] {
+                let gone = product("airs-model-security", name).archived.unwrap();
+                assert!(gone(&json!({"name": "g", "is_tombstone": true})), "{name}");
+                assert!(
+                    !gone(&json!({"name": "g", "is_tombstone": false})),
+                    "{name}"
+                );
+                assert!(!gone(&json!({"name": "g"})), "{name}");
+            }
+        }
+
+        /// Review of item 27: the generated table of `src/sdwan.rs`, family
+        /// by family: the API version and the path of its requests, the
+        /// flag that locks an object, and how many secret paths, keys with
+        /// ids of other products, and references to other families it
+        /// declares. A change to a family shows here; the table itself was
+        /// copied from the code and not checked against the spec again.
+        #[test]
+        fn review_the_sdwan_table_states_version_lock_secrets_and_ids_of_each_family() {
+            let expected: [(&str, &str, &str, &str, usize, usize, usize); 55] = [
+                ("networkcontexts", "v2.0", "networkcontexts", "", 0, 0, 0),
+                ("securityzones", "v2.2", "securityzones", "", 0, 0, 0),
+                (
+                    "natzones",
+                    "v2.0",
+                    "natzones",
+                    "default_for_public_interfaces",
+                    0,
+                    0,
+                    0,
+                ),
+                ("natpolicypools", "v2.0", "natpolicypools", "", 0, 0, 0),
+                (
+                    "natglobalprefixes",
+                    "v2.0",
+                    "natglobalprefixes",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                ("natlocalprefixes", "v2.0", "natlocalprefixes", "", 0, 0, 0),
+                (
+                    "networkpolicyglobalprefixes",
+                    "v2.1",
+                    "networkpolicyglobalprefixes",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "networkpolicylocalprefixes",
+                    "v2.0",
+                    "networkpolicylocalprefixes",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "prioritypolicyglobalprefixes",
+                    "v2.1",
+                    "prioritypolicyglobalprefixes",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "prioritypolicylocalprefixes",
+                    "v2.0",
+                    "prioritypolicylocalprefixes",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "ngfwsecuritypolicyglobalprefixes",
+                    "v2.1",
+                    "ngfwsecuritypolicyglobalprefixes",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "ngfwsecuritypolicylocalprefixes",
+                    "v2.0",
+                    "ngfwsecuritypolicylocalprefixes",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "globalprefixfilters",
+                    "v2.0",
+                    "globalprefixfilters",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "localprefixfilters",
+                    "v2.0",
+                    "localprefixfilters",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "ipfixcollectorcontexts",
+                    "v2.0",
+                    "ipfixcollectorcontexts",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "ipfixfiltercontexts",
+                    "v2.0",
+                    "ipfixfiltercontexts",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "ipfixglobalprefixes",
+                    "v2.0",
+                    "ipfixglobalprefixes",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "ipfixlocalprefixes",
+                    "v2.0",
+                    "ipfixlocalprefixes",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                ("ipfixtemplates", "v2.0", "ipfixtemplates", "", 0, 0, 0),
+                ("ipfixprofiles", "v2.0", "ipfixprofiles", "", 0, 3, 3),
+                ("dnsserviceroles", "v2.0", "dnsserviceroles", "", 0, 0, 0),
+                (
+                    "dnsserviceprofiles",
+                    "v2.1",
+                    "dnsserviceprofiles",
+                    "",
+                    0,
+                    0,
+                    3,
+                ),
+                (
+                    "elementsystemlimitprofiles",
+                    "v2.0",
+                    "elementsystemlimitprofiles",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                ("pathgroups", "v2.1", "pathgroups", "", 0, 0, 0),
+                ("wannetworks", "v2.1", "wannetworks", "", 0, 0, 0),
+                ("wanoverlays", "v2.0", "wanoverlays", "", 0, 0, 0),
+                (
+                    "vrfcontexts",
+                    "v2.0",
+                    "vrfcontexts",
+                    "default_vrf_context",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "vrfcontextprofiles",
+                    "v2.0",
+                    "vrfcontextprofiles",
+                    "default_vrf_context_profile",
+                    0,
+                    0,
+                    3,
+                ),
+                ("probeconfigs", "v2.1", "probeconfigs", "", 0, 0, 0),
+                ("probeprofiles", "v2.0", "probeprofiles", "", 0, 0, 1),
+                (
+                    "waninterfacelabels",
+                    "v2.6",
+                    "waninterfacelabels",
+                    "",
+                    0,
+                    0,
+                    2,
+                ),
+                (
+                    "perfmgmtthresholdprofiles",
+                    "v2.1",
+                    "perfmgmtthresholdprofiles",
+                    "is_default",
+                    0,
+                    0,
+                    0,
+                ),
+                ("natpolicysets", "v2.0", "natpolicysets", "", 0, 0, 0),
+                (
+                    "networkpolicysets",
+                    "v2.0",
+                    "networkpolicysets",
+                    "defaultrule_policyset",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "prioritypolicysets",
+                    "v2.0",
+                    "prioritypolicysets",
+                    "defaultrule_policyset",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "ngfwsecuritypolicysets",
+                    "v2.0",
+                    "ngfwsecuritypolicysets",
+                    "defaultrule_policyset",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "perfmgmtpolicysets",
+                    "v2.0",
+                    "perfmgmtpolicysets",
+                    "defaultrule_policyset",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "natpolicysetstacks",
+                    "v2.0",
+                    "natpolicysetstacks",
+                    "default_policysetstack",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "networkpolicysetstacks",
+                    "v2.0",
+                    "networkpolicysetstacks",
+                    "default_policysetstack",
+                    0,
+                    0,
+                    2,
+                ),
+                (
+                    "prioritypolicysetstacks",
+                    "v2.0",
+                    "prioritypolicysetstacks",
+                    "default_policysetstack",
+                    0,
+                    0,
+                    2,
+                ),
+                (
+                    "ngfwsecuritypolicysetstacks",
+                    "v2.0",
+                    "ngfwsecuritypolicysetstacks",
+                    "",
+                    0,
+                    0,
+                    2,
+                ),
+                (
+                    "perfmgmtpolicysetstacks",
+                    "v2.0",
+                    "perfmgmtpolicysetstacks",
+                    "default_policysetstack",
+                    0,
+                    0,
+                    2,
+                ),
+                (
+                    "securityprofilegroups",
+                    "v2.0",
+                    "securityprofilegroups",
+                    "predefined",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "syslogserverprofiles",
+                    "v2.1",
+                    "syslogserverprofiles",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "ntp-templates",
+                    "v2.0",
+                    "templates/ntp",
+                    "default_template",
+                    0,
+                    0,
+                    0,
+                ),
+                ("apnprofiles", "v2.0", "apnprofiles", "", 2, 0, 0),
+                ("deviceidprofiles", "v2.0", "deviceidprofiles", "", 5, 0, 0),
+                ("ipsecprofiles", "v2.3", "ipsecprofiles", "", 18, 4, 0),
+                (
+                    "tacacs-plus-profiles",
+                    "v2.0",
+                    "tacacs_plus_profiles",
+                    "",
+                    1,
+                    0,
+                    0,
+                ),
+                ("servicelabels", "v2.1", "servicelabels", "", 0, 0, 0),
+                (
+                    "multicastpeergroups",
+                    "v2.1",
+                    "multicastpeergroups",
+                    "",
+                    0,
+                    1,
+                    0,
+                ),
+                ("sites", "v4.13", "sites", "", 0, 4, 7),
+                (
+                    "serviceendpoints",
+                    "v3.1",
+                    "serviceendpoints",
+                    "is_sase",
+                    0,
+                    0,
+                    1,
+                ),
+                (
+                    "servicebindingmaps",
+                    "v2.1",
+                    "servicebindingmaps",
+                    "is_default",
+                    0,
+                    0,
+                    2,
+                ),
+                ("useridagents", "v2.0", "useridagents", "", 4, 0, 1),
+            ];
+            let families = crate::sdwan::SDWAN.collections;
+            assert_eq!(families.len(), expected.len());
+            for (c, (name, version, family, lock, secrets, ids, refs)) in
+                families.iter().zip(expected)
+            {
+                let path = format!("/sdwan/{version}/api/{family}");
+                let flag = match c.locked {
+                    [] => "",
+                    [Lock::Flag(key)] => key,
+                    _ => "another kind of lock",
+                };
+                assert_eq!(
+                    (c.name, c.list_path, flag),
+                    (name, path.as_str(), lock),
+                    "{name}"
+                );
+                assert_eq!(
+                    (c.secrets.len(), c.id_keys.len(), c.refs.len()),
+                    (secrets, ids, refs),
+                    "{name}"
+                );
+                // Every request of a family goes to the version it is listed at.
+                for written in [c.create_path, c.update_path, c.delete_path] {
+                    assert!(written.is_empty() || written == path, "{name}: {written}");
+                }
+                if !lock.is_empty() {
+                    let with = |value: Value| {
+                        let mut object = json!({"name": "x"});
+                        object
+                            .as_object_mut()
+                            .unwrap()
+                            .insert(lock.to_string(), value);
+                        object
+                    };
+                    assert!(c.is_locked(&with(Value::Bool(true))), "{name}");
+                    assert!(!c.is_locked(&with(Value::Bool(false))), "{name}");
+                    assert!(!c.is_locked(&json!({"name": "x"})), "{name}");
+                    assert!(
+                        c.keep.is_some_and(|keys| keys.contains(&lock)),
+                        "{name}: the flag must reach the snapshot, or a locked object is \
+                         planned from it"
+                    );
+                    assert!(
+                        !c.sends.is_some_and(|keys| keys.contains(&lock)),
+                        "{name}: the flag is not sent"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The fixtures of the collections of the product APIs of item 26, in the
@@ -3151,6 +5847,23 @@ mod tests {
 #[cfg(test)]
 pub mod fixtures {
     use crate::http::fake::FakeTransport;
+
+    /// The fixture of one collection of an API of item 27.
+    macro_rules! fx {
+        ($api:literal, $collection:literal) => {
+            (
+                $api,
+                $collection,
+                include_str!(concat!(
+                    "../tests/fixtures/api/",
+                    $api,
+                    "-",
+                    $collection,
+                    ".json"
+                )),
+            )
+        };
+    }
 
     pub const PRODUCTS: &[(&str, &str, &str)] = &[
         (
@@ -3248,6 +5961,98 @@ pub mod fixtures {
             "custom-roles",
             include_str!("../tests/fixtures/api/iam-custom-roles.json"),
         ),
+        fx!("adns", "ca-certs"),
+        fx!("adns", "edls"),
+        fx!("adns", "custom-fqdns"),
+        fx!("adns", "internal-domains"),
+        fx!("adns", "misconfigured-domains"),
+        fx!("adns", "profiles"),
+        fx!("adns", "connection-sources"),
+        fx!("adns", "connection-source-subnets"),
+        fx!("adns", "security-policy-rules"),
+        fx!("agentless-access", "application-profiles"),
+        fx!("agentless-access", "applications"),
+        fx!("agentless-access", "application-groups"),
+        fx!("agentless-access", "application-policies"),
+        fx!("compliance", "definitions"),
+        fx!("ztna-connector", "connector-groups"),
+        fx!("ztna-connector", "connectors"),
+        fx!("ztna-connector", "applications"),
+        fx!("ztna-connector", "subnets"),
+        fx!("ztna-connector", "wildcards"),
+        fx!("airs-model-security", "security-groups"),
+        fx!("airs-model-security", "supply-chain-security-groups"),
+        fx!("airs-model-security", "custom-rules"),
+        fx!("airs-red-teaming", "adapters"),
+        fx!("airs-red-teaming", "targets"),
+        fx!("airs-red-teaming", "custom-prompt-sets"),
+        fx!("browser", "user-groups"),
+        fx!("browser", "tags"),
+        fx!("browser", "applications"),
+        fx!("browser", "application-groups"),
+        fx!("browser", "device-groups"),
+        fx!("browser", "cloud-storage"),
+        fx!("browser", "sign-in-policy"),
+        fx!("browser", "security-policy"),
+        fx!("browser", "access-and-data-policy"),
+        fx!("browser", "customization-policy"),
+        fx!("tls-protect", "tags"),
+        fx!("tls-protect", "issuer-policies"),
+        fx!("sdwan", "networkcontexts"),
+        fx!("sdwan", "securityzones"),
+        fx!("sdwan", "natzones"),
+        fx!("sdwan", "natpolicypools"),
+        fx!("sdwan", "natglobalprefixes"),
+        fx!("sdwan", "natlocalprefixes"),
+        fx!("sdwan", "networkpolicyglobalprefixes"),
+        fx!("sdwan", "networkpolicylocalprefixes"),
+        fx!("sdwan", "prioritypolicyglobalprefixes"),
+        fx!("sdwan", "prioritypolicylocalprefixes"),
+        fx!("sdwan", "ngfwsecuritypolicyglobalprefixes"),
+        fx!("sdwan", "ngfwsecuritypolicylocalprefixes"),
+        fx!("sdwan", "globalprefixfilters"),
+        fx!("sdwan", "localprefixfilters"),
+        fx!("sdwan", "ipfixcollectorcontexts"),
+        fx!("sdwan", "ipfixfiltercontexts"),
+        fx!("sdwan", "ipfixglobalprefixes"),
+        fx!("sdwan", "ipfixlocalprefixes"),
+        fx!("sdwan", "ipfixtemplates"),
+        fx!("sdwan", "ipfixprofiles"),
+        fx!("sdwan", "dnsserviceroles"),
+        fx!("sdwan", "dnsserviceprofiles"),
+        fx!("sdwan", "elementsystemlimitprofiles"),
+        fx!("sdwan", "pathgroups"),
+        fx!("sdwan", "wannetworks"),
+        fx!("sdwan", "wanoverlays"),
+        fx!("sdwan", "vrfcontexts"),
+        fx!("sdwan", "vrfcontextprofiles"),
+        fx!("sdwan", "probeconfigs"),
+        fx!("sdwan", "probeprofiles"),
+        fx!("sdwan", "waninterfacelabels"),
+        fx!("sdwan", "perfmgmtthresholdprofiles"),
+        fx!("sdwan", "natpolicysets"),
+        fx!("sdwan", "networkpolicysets"),
+        fx!("sdwan", "prioritypolicysets"),
+        fx!("sdwan", "ngfwsecuritypolicysets"),
+        fx!("sdwan", "perfmgmtpolicysets"),
+        fx!("sdwan", "natpolicysetstacks"),
+        fx!("sdwan", "networkpolicysetstacks"),
+        fx!("sdwan", "prioritypolicysetstacks"),
+        fx!("sdwan", "ngfwsecuritypolicysetstacks"),
+        fx!("sdwan", "perfmgmtpolicysetstacks"),
+        fx!("sdwan", "securityprofilegroups"),
+        fx!("sdwan", "syslogserverprofiles"),
+        fx!("sdwan", "ntp-templates"),
+        fx!("sdwan", "apnprofiles"),
+        fx!("sdwan", "deviceidprofiles"),
+        fx!("sdwan", "ipsecprofiles"),
+        fx!("sdwan", "tacacs-plus-profiles"),
+        fx!("sdwan", "servicelabels"),
+        fx!("sdwan", "multicastpeergroups"),
+        fx!("sdwan", "sites"),
+        fx!("sdwan", "serviceendpoints"),
+        fx!("sdwan", "servicebindingmaps"),
+        fx!("sdwan", "useridagents"),
     ];
 
     pub fn body(api: &str, collection: &str) -> &'static str {
@@ -3267,8 +6072,8 @@ pub mod fixtures {
 
     /// Queues the fixture listings of every product API.
     pub fn queue_all(t: &FakeTransport) {
-        for api in ["dlp", "iot", "log-forwarding", "posture", "iam"] {
-            queue(t, api);
+        for api in &super::TENANT_APIS[2..] {
+            queue(t, api.name);
         }
     }
 
@@ -3300,5 +6105,145 @@ pub mod fixtures {
             kept.is_empty(),
             "an archived pattern is a snapshot object: {kept:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod sec_review {
+    use super::*;
+    use crate::json::json;
+
+    #[test]
+    fn sec_review_pkcs12_and_key_pair_of_an_ipsec_profile_are_hidden() {
+        let c = crate::sdwan::SDWAN.collection("ipsecprofiles").unwrap();
+        let raw = json!({"id": "1", "_etag": 1, "name": "p", "authentication": {
+            "type": "x509",
+            "x509Objects": {"pkcs12_certificate": "MIIK-PKCS12-WITH-KEY",
+                "keyPair": {"private": "KEYPAIR-PRIVATE"}, "private_key": "x"}}});
+        let out = c.canonicalize(vec![raw]);
+        let text = crate::json::to_string(&out[0]);
+        assert!(!text.contains("MIIK-PKCS12-WITH-KEY"), "{text}");
+        assert!(!text.contains("KEYPAIR-PRIVATE"), "{text}");
+    }
+
+    #[test]
+    fn sec_review_a_profile_with_only_a_pkcs12_bundle_counts_as_holding_a_secret() {
+        let c = crate::sdwan::SDWAN.collection("ipsecprofiles").unwrap();
+        let v = json!({"name": "p", "authentication": {
+            "x509Objects": {"pkcs12_certificate": "MIIK", "keyPair": {"private": "k"}}}});
+        assert!(c.has_secret(&v));
+    }
+
+    #[test]
+    fn sec_review_a_cloud_storage_secret_the_server_echoes_is_hidden() {
+        let c = BROWSER.collection("cloud-storage").unwrap();
+        let raw = json!({"id": "1", "displayName": "d", "type": "microsoft",
+            "microsoft": {"tenantId": "t", "clientId": "c", "clientSecret": "AZURE-SECRET"},
+            "google": {"emailAddress": "a@b", "serviceAccountKey": "GOOGLE-KEY"}});
+        let text = crate::json::to_string(&c.canonicalize(vec![raw])[0]);
+        assert!(
+            !text.contains("AZURE-SECRET") && !text.contains("GOOGLE-KEY"),
+            "{text}"
+        );
+    }
+
+    /// A credential flag this version does not know still marks the
+    /// application as holding a secret.
+    #[test]
+    fn sec_review_an_unknown_credential_flag_fails_closed() {
+        let c = SAA.collection("applications").unwrap();
+        let app = |flags: Value| {
+            let mut items = vec![json!({"app_id": "a", "name": "a", "type": "ssh",
+                "ssh_settings": {"host_key": "k", "has_credentials": flags}})];
+            c.localize(&mut items, &|_, _| None).unwrap();
+            c.canonical_one(items.remove(0))
+        };
+        assert!(c.has_secret(&app(json!({"has_password": false, "has_otp_seed": true}))));
+        assert!(c.has_secret(&app(json!("yes"))));
+        let plain = app(json!({"has_password": false, "has_otp_seed": false}));
+        assert!(!c.has_secret(&plain));
+        assert_eq!(plain["ssh_settings"], json!({"host_key": "k"}));
+    }
+
+    /// A URL with user info is hidden and marks the object; a plain URL
+    /// stays.
+    #[test]
+    fn sec_review_a_url_with_user_info_is_a_secret() {
+        assert!(has_user_info("https://u:p@host/x"));
+        assert!(has_user_info("u@host"));
+        assert!(!has_user_info("https://host/x?mail=a@b"));
+        assert!(!has_user_info("https://host/a@b"));
+        let edls = ADNS.collection("edls").unwrap();
+        let listed = json!({"id": "1", "name": "e", "url": "https://u:TOKEN@edl.example.com/l"});
+        assert!(edls.has_secret(&listed));
+        let kept = edls.canonical_one(listed);
+        assert_eq!(kept["url"], crate::snapshot::SECRET_PLACEHOLDER);
+        assert!(edls.has_secret(&kept));
+        let endpoints = crate::sdwan::SDWAN.collection("serviceendpoints").unwrap();
+        let probe = |url: &str| json!({"name": "e", "liveliness_probe": {"http": [{"url": url}]}});
+        let kept = endpoints.canonical_one(probe("https://u:TOKEN@probe.example.com/"));
+        assert!(!crate::json::to_string(&kept).contains("TOKEN"));
+        assert!(endpoints.has_secret(&kept));
+        assert!(!endpoints.has_secret(&probe("https://probe.example.com/")));
+    }
+
+    /// The device management settings of a browser device group and the
+    /// whole of what a server adds to a cloud storage object are not kept.
+    #[test]
+    fn sec_review_device_management_values_and_extra_integration_keys_are_not_kept() {
+        let groups = BROWSER.collection("device-groups").unwrap();
+        let group = json!({"name": "g", "attributes": {"mobileDeviceManagement":
+            {"systems": [{"name": "Jamf", "configurationValue": "MDM-TOKEN"}]}}});
+        assert!(groups.has_secret(&group));
+        assert!(!crate::json::to_string(&groups.canonical_one(group)).contains("MDM-TOKEN"));
+        let storage = BROWSER.collection("cloud-storage").unwrap();
+        let kept = storage.canonical_one(json!({"displayName": "d", "type": "google",
+            "google": {"emailAddress": "a@example.com", "privateKeyId": "KEY-ID"}}));
+        assert_eq!(kept["google"], json!({"emailAddress": "a@example.com"}));
+    }
+
+    /// The token goes to every path named here: the session call is under
+    /// its API's prefix, names no key and no action, and only the known
+    /// APIs have one or a region header.
+    #[test]
+    fn sec_review_session_paths_and_region_headers_are_pinned() {
+        let special: Vec<(&str, Option<&str>, Option<&str>)> = TENANT_APIS
+            .iter()
+            .filter(|a| a.session_path.is_some() || a.region_header.is_some())
+            .map(|a| (a.name, a.session_path, a.region_header))
+            .collect();
+        assert_eq!(
+            special,
+            [
+                ("compliance", None, Some("X-PANW-Region")),
+                ("ztna-connector", None, Some("x-panw-region")),
+                ("sdwan", Some("/sdwan/v2.1/api/profile"), None),
+            ]
+        );
+        for api in TENANT_APIS {
+            if let Some(path) = api.session_path {
+                let rest = path.strip_prefix(api.prefix);
+                assert!(rest.is_some_and(|r| r.starts_with('/')), "{path}");
+                let lower = path.to_ascii_lowercase();
+                for word in [
+                    "apikey", "publish", "discard", "push", ":", "release", "enable",
+                ] {
+                    assert!(!lower.contains(word), "{path}");
+                }
+            }
+        }
+    }
+
+    /// A connector group whose name holds a comma cannot be told from two
+    /// groups in a list with commas, so the listing is refused.
+    #[test]
+    fn sec_review_a_group_name_with_a_comma_is_refused_and_not_split() {
+        let apps = ZTNA.collection("applications").unwrap();
+        let mut items = vec![json!({"oid": "a", "name": "app", "group": "g1"})];
+        let err = apps
+            .localize(&mut items, &|_, _| Some("east,west".to_string()))
+            .unwrap_err();
+        assert!(err.contains("whose name holds a comma"), "{err}");
+        assert!(!err.contains("east"), "{err}");
     }
 }

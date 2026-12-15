@@ -1,0 +1,25 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "is_default": false,
+      "service_bindings": [
+        {
+          "service_endpoint_ids": [
+            "00000000-0000-4000-8000-000000001d03"
+          ],
+          "service_label_id": "00000000-0000-4000-8000-000000001c42"
+        }
+      ],
+      "description": "example-description",
+      "name": "example-servicebindingmaps",
+      "tags": [
+        "example-tags"
+      ],
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001d43",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

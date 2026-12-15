@@ -1,0 +1,64 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "sampler": {
+        "time_spacing": 1,
+        "time_interval": 1,
+        "algorithm": "time_based"
+      },
+      "export_cache_timeout": 1,
+      "ipfixtemplate_id": "00000000-0000-4000-8000-000000001482",
+      "filters": [
+        {
+          "rtp_transport_type": "audio",
+          "app_def_ids": [
+            "example-app-def-ids"
+          ],
+          "wan_path_direction": "lan_to_wan",
+          "priority_traffic_types": [
+            "P1_Video"
+          ],
+          "protocols": [
+            "tcp"
+          ],
+          "src_ports": [
+            {
+              "end": "example-end",
+              "start": "example-start"
+            }
+          ],
+          "src_prefixes_id": "00000000-0000-4000-8000-0000000014c2",
+          "dst_ports": [
+            {
+              "end": "example-end",
+              "start": "example-start"
+            }
+          ],
+          "dst_prefixes_id": "00000000-0000-4000-8000-0000000014c3",
+          "ipfixfiltercontext_ids": [
+            "00000000-0000-4000-8000-0000000013c2"
+          ]
+        }
+      ],
+      "collector_config": [
+        {
+          "max_message_size": 1,
+          "ipfixcollectorcontext_id": "00000000-0000-4000-8000-000000001382",
+          "protocol": "tcp",
+          "host_port": 1,
+          "host": "example-host"
+        }
+      ],
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-ipfixprofiles",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-0000000014c6",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

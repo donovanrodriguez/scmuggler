@@ -1,0 +1,56 @@
+{
+  "count": 1,
+  "items": [
+    {
+      "element_system_limit_profile_id": "00000000-0000-4000-8000-000000001582",
+      "sgi_config": {
+        "sgi_tag": 1,
+        "sgi_vendor_id": "SGI_VENDOR_ID_TYPE_8909"
+      },
+      "app_acceleration_enabled": true,
+      "prefer_lan_default_over_wan_default_route": true,
+      "branch_gateway": true,
+      "perfmgmt_policysetstack_id": "00000000-0000-4000-8000-000000001a4d",
+      "vrf_context_profile_id": "00000000-0000-4000-8000-0000000016c4",
+      "multicast_peer_group_id": "00000000-0000-4000-8000-000000001c83",
+      "security_policysetstack_id": "00000000-0000-4000-8000-000000001cc5",
+      "extended_tags": [
+        {
+          "value": "example-value",
+          "key": "example-key",
+          "value_type": "example-value-type"
+        }
+      ],
+      "nat_policysetstack_id": "00000000-0000-4000-8000-000000001942",
+      "priority_policysetstack_id": "00000000-0000-4000-8000-0000000019c3",
+      "network_policysetstack_id": "00000000-0000-4000-8000-000000001991",
+      "service_binding": "example-service-binding",
+      "security_policyset_id": "00000000-0000-4000-8000-000000001cc9",
+      "element_cluster_role": "NONE",
+      "policy_set_id": "00000000-0000-4000-8000-000000001cca",
+      "location": {
+        "description": "example-description",
+        "latitude": 1,
+        "longitude": 1
+      },
+      "address": {
+        "country": "example-country",
+        "post_code": "example-post-code",
+        "state": "example-state",
+        "city": "example-city",
+        "street2": "example-street2",
+        "street": "example-street"
+      },
+      "admin_state": "monitor",
+      "tags": [
+        "example-tags"
+      ],
+      "description": "example-description",
+      "name": "example-sites",
+      "_etag": 3,
+      "id": "00000000-0000-4000-8000-000000001ccc",
+      "_created_on_utc": 17000000000000000,
+      "_updated_on_utc": 17000000000000000
+    }
+  ]
+}

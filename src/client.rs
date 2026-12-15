@@ -1896,6 +1896,12 @@ pub enum ClientError {
         status: u16,
         body: String,
     },
+    /// An API that needs the tenant's region in a header was not asked,
+    /// because the config file gives the tenant none.
+    TenantApiUnconfigured {
+        title: &'static str,
+        header: &'static str,
+    },
     /// The caller passed something that cannot be sent. Nothing reached the
     /// network.
     BadArgument(String),
@@ -1944,6 +1950,11 @@ impl fmt::Display for ClientError {
                 "GET {path}: HTTP {status}: the API does not serve this collection for the \
                  tenant (the product may not be licensed, or the service account may lack a \
                  role for it). Server said: {body}"
+            )?,
+            ClientError::TenantApiUnconfigured { title, header } => write!(
+                f,
+                "request not sent: the {title} API needs the tenant's region in the `{header}` \
+                 header, and the config file has no `region` for this tenant"
             )?,
             ClientError::BadArgument(msg) => write!(f, "request not sent: {msg}")?,
             ClientError::Pagination { path, msg } => write!(f, "GET {path}: pagination: {msg}")?,
@@ -2050,6 +2061,12 @@ pub struct ScmClient {
     max_pages: usize,
     /// Page size for tenant-level APIs in place of `TenantApi::page_size`.
     tenant_page_size: Option<usize>,
+    /// The tenant's region from the config file, for the APIs that need
+    /// it in a header (`TenantApi::region_header`).
+    region: Option<String>,
+    /// The access token with which the session call of an API was made
+    /// (`TenantApi::session_path`), by API name.
+    sessions: std::collections::HashMap<&'static str, String>,
 }
 
 impl ScmClient {
@@ -2062,7 +2079,7 @@ impl ScmClient {
             Box::new(SystemClock),
         );
         let transport = production_transport()?;
-        let mut client = Self::new(Box::new(transport), auth);
+        let mut client = Self::new(Box::new(transport), auth).with_region(tenant.region.clone());
         client.workers = Some(Box::new(|| {
             worker_transport().map(|t| Box::new(t) as Box<dyn Transport>)
         }));
@@ -2102,6 +2119,42 @@ impl ScmClient {
             page_size: PAGE_SIZE,
             max_pages: MAX_PAGES,
             tenant_page_size: None,
+            region: None,
+            sessions: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Sets the region the config file gives for the tenant.
+    pub fn with_region(mut self, region: Option<String>) -> Self {
+        self.region = region;
+        self
+    }
+
+    /// The headers of a request for `c`: the API's and the collection's.
+    fn headers_of(
+        &self,
+        api: &TenantApi,
+        c: &TenantCollection,
+    ) -> Result<Vec<(&'static str, String)>, ClientError> {
+        let mut headers = self.api_headers(api)?;
+        headers.extend(
+            c.headers
+                .iter()
+                .map(|(name, value)| (*name, value.to_string())),
+        );
+        Ok(headers)
+    }
+
+    /// The headers every request of `api` carries. An API that needs the
+    /// tenant's region is not asked without one.
+    fn api_headers(&self, api: &TenantApi) -> Result<Vec<(&'static str, String)>, ClientError> {
+        match (api.region_header, &self.region) {
+            (None, _) => Ok(Vec::new()),
+            (Some(header), Some(region)) => Ok(vec![(header, region.clone())]),
+            (Some(header), None) => Err(ClientError::TenantApiUnconfigured {
+                title: api.title,
+                header,
+            }),
         }
     }
 
@@ -2324,7 +2377,7 @@ impl ScmClient {
 
     /// Pages through `path` with `limit` and `offset` appended to `base`.
     fn list_paged(&mut self, path: &str, base: &[(&str, &str)]) -> Result<Vec<Value>, ClientError> {
-        self.list_paged_in(path, base, &[])
+        self.list_paged_in(path, base, &|_| false)
     }
 
     /// `list_paged`, where a status of `absent` on the first page becomes
@@ -2334,7 +2387,7 @@ impl ScmClient {
         &mut self,
         path: &str,
         base: &[(&str, &str)],
-        absent: &[u16],
+        absent: &dyn Fn(u16) -> bool,
     ) -> Result<Vec<Value>, ClientError> {
         let fail = |msg: String| ClientError::Pagination {
             path: path.to_string(),
@@ -2351,9 +2404,7 @@ impl ScmClient {
             let mut query = base.to_vec();
             query.extend([("limit", limit.as_str()), ("offset", off.as_str())]);
             let mut body = match self.get_json(path, &query) {
-                Err(ClientError::Status { status, body, .. })
-                    if offset == 0 && absent.contains(&status) =>
-                {
+                Err(ClientError::Status { status, body, .. }) if offset == 0 && absent(status) => {
                     return Err(ClientError::TenantApiUnavailable {
                         path: path.to_string(),
                         status,
@@ -2681,14 +2732,17 @@ impl ScmClient {
         match c.paging.unwrap_or(api.paging) {
             Paging::OffsetWithTotal => {
                 let usual = std::mem::replace(&mut self.page_size, size);
-                let listed = self.list_paged_in(c.list_path, c.query, api.absent_when);
+                let listed = self.list_paged_in(c.list_path, c.query, &|status| api.absent(status));
                 self.page_size = usual;
                 listed
             }
             Paging::OffsetWithTotalItems => self.list_total_items(api, c),
-            Paging::Single { size: param, count } => self.list_single(api, c, param, count),
+            Paging::Single { size: param, count } => self.list_single(api, c, param, count, false),
+            Paging::Whole => self.list_single(api, c, None, Some("count"), true),
             Paging::SpringPage => self.list_spring(api, c),
-            Paging::Offset { limit } => self.list_offset(api, c, limit),
+            Paging::Offset { limit } => self.list_offset(api, c, "offset", limit),
+            Paging::Skip => self.list_offset(api, c, "skip", "limit"),
+            Paging::Cursor => self.list_cursor(api, c),
         }
     }
 
@@ -2697,16 +2751,22 @@ impl ScmClient {
     fn tenant_page(
         &mut self,
         api: &TenantApi,
-        path: &str,
+        c: &TenantCollection,
         query: &[(&str, &str)],
         first: bool,
     ) -> Result<Value, ClientError> {
-        let resp = match self.send_to(api.base_url, Method::Get, path, query, None) {
-            Err(ClientError::Status { status, body, .. })
-                if first && api.absent_when.contains(&status) =>
-            {
+        let path = c.list_path;
+        let headers = self.headers_of(api, c)?;
+        let asked = self.send_with(api.base_url, Method::Get, path, query, None, &headers);
+        let resp = match asked {
+            Err(ClientError::Status {
+                status,
+                body,
+                path: failed,
+                ..
+            }) if first && api.absent(status) => {
                 return Err(ClientError::TenantApiUnavailable {
-                    path: path.to_string(),
+                    path: failed,
                     status,
                     body,
                 })
@@ -2724,6 +2784,7 @@ impl ScmClient {
         c: &TenantCollection,
         size: Option<&str>,
         count: Option<&str>,
+        whole: bool,
     ) -> Result<Vec<Value>, ClientError> {
         let path = c.list_path;
         let limit = self.tenant_page_size.unwrap_or(api.page_size);
@@ -2732,8 +2793,15 @@ impl ScmClient {
         if let Some(param) = size {
             query.push((param, shown.as_str()));
         }
-        let mut body = self.tenant_page(api, path, &query, true)?;
+        let mut body = self.tenant_page(api, c, &query, true)?;
         let counted = count.and_then(|k| body.get(k)).and_then(Value::as_u64);
+        let total = body.get("total_count").and_then(Value::as_u64);
+        let more = match body.get("next_query") {
+            None | Some(Value::Null) => false,
+            Some(Value::Object(fields)) => !fields.is_empty(),
+            Some(Value::String(text)) => !text.is_empty(),
+            Some(_) => true,
+        };
         let items = match &mut body {
             Value::Array(items) => std::mem::take(items),
             other => tenant_items(other, c, 0)?,
@@ -2746,6 +2814,18 @@ impl ScmClient {
         if let Some(counted) = counted.filter(|n| *n != items.len() as u64) {
             return Err(fail(format!(
                 "the response holds {} items and says {counted}",
+                items.len()
+            )));
+        }
+        if let (true, Some(total)) = (whole, total.filter(|n| *n != items.len() as u64)) {
+            return Err(fail(format!(
+                "the response holds {} items and says total_count {total}",
+                items.len()
+            )));
+        }
+        if whole && more {
+            return Err(fail(format!(
+                "the response holds {} items and a next_query, so more exist",
                 items.len()
             )));
         }
@@ -2792,7 +2872,7 @@ impl ScmClient {
             if !c.id_key.is_empty() {
                 query.push(("sort", sort.as_str()));
             }
-            let mut body = self.tenant_page(api, path, &query, page_number == 0)?;
+            let mut body = self.tenant_page(api, c, &query, page_number == 0)?;
             let total = ["total_elements", "totalElements"]
                 .iter()
                 .find_map(|k| body.get(k).and_then(Value::as_u64))
@@ -2885,6 +2965,7 @@ impl ScmClient {
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
+        skip: &str,
         limit: &str,
     ) -> Result<Vec<Value>, ClientError> {
         let path = c.list_path;
@@ -2902,9 +2983,14 @@ impl ScmClient {
             let offset = items.len();
             let off = offset.to_string();
             let mut query = c.query.to_vec();
-            query.extend([("offset", off.as_str()), (limit, shown.as_str())]);
-            let mut body = self.tenant_page(api, path, &query, offset == 0)?;
-            if let Some(total) = body.get("total").and_then(Value::as_u64) {
+            query.extend([(skip, off.as_str()), (limit, shown.as_str())]);
+            let mut body = self.tenant_page(api, c, &query, offset == 0)?;
+            let total = body.get("total").and_then(Value::as_u64).or_else(|| {
+                body.get("pagination")
+                    .and_then(|p| p.get("total_items"))
+                    .and_then(Value::as_u64)
+            });
+            if let Some(total) = total {
                 match first_total {
                     None => first_total = Some(total),
                     Some(first) if first != total => {
@@ -2945,6 +3031,67 @@ impl ScmClient {
         )))
     }
 
+    /// `Paging::Cursor`: `limit`, and from the second page on the `cursor`
+    /// the page before gave. A page that says there is a next one without
+    /// a cursor, a cursor seen before, and an id seen twice are errors.
+    fn list_cursor(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+    ) -> Result<Vec<Value>, ClientError> {
+        let path = c.list_path;
+        let fail = |msg: String| ClientError::Pagination {
+            path: path.to_string(),
+            msg,
+        };
+        let size = self.tenant_page_size.unwrap_or(api.page_size).to_string();
+        let mut items: Vec<Value> = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut cursors = std::collections::HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..self.max_pages {
+            let mut query = c.query.to_vec();
+            query.push(("limit", size.as_str()));
+            if let Some(cursor) = &cursor {
+                query.push(("cursor", cursor.as_str()));
+            }
+            let mut body = self.tenant_page(api, c, &query, cursor.is_none())?;
+            let info = body.get("pageInfo");
+            let more = match info.and_then(|i| i.get("hasNextPage")) {
+                Some(Value::Bool(more)) => *more,
+                _ => return Err(fail("the response has no pageInfo.hasNextPage".to_string())),
+            };
+            let next = info
+                .and_then(|i| i.get("cursor"))
+                .and_then(Value::as_str)
+                .filter(|next| !next.is_empty())
+                .map(str::to_string);
+            let page = tenant_items(&mut body, c, items.len())?;
+            check_objects(&page, c, items.len())?;
+            check_ids(&page, c, &mut ids).map_err(fail)?;
+            items.extend(page);
+            if !more {
+                return Ok(items);
+            }
+            let Some(next) = next else {
+                return Err(fail(
+                    "the response says there is a next page and gives no cursor".to_string(),
+                ));
+            };
+            if !cursors.insert(next.clone()) {
+                return Err(fail(
+                    "the response repeats a cursor; the server may be ignoring it".to_string(),
+                ));
+            }
+            cursor = Some(next);
+        }
+        Err(fail(format!(
+            "stopped after {} pages and {} items without reaching the end",
+            self.max_pages,
+            items.len()
+        )))
+    }
+
     /// `Paging::OffsetWithTotalItems` (see `list_tenant`).
     fn list_total_items(
         &mut self,
@@ -2971,7 +3118,7 @@ impl ScmClient {
             let off = offset.to_string();
             let mut query = c.query.to_vec();
             query.extend([("offset", off.as_str()), ("limit", limit.as_str())]);
-            let mut body = self.tenant_page(api, path, &query, offset == 0)?;
+            let mut body = self.tenant_page(api, c, &query, offset == 0)?;
             let pagination = body.get("pagination");
             let total = pagination
                 .and_then(|p| p.get("total_items"))
@@ -3066,8 +3213,10 @@ impl ScmClient {
     /// Reads each of `items` by its id (`GET <list_path>/<id>`) and adds
     /// the fields of `TenantCollection::detail` that the listing left out;
     /// a field the listing gave is kept, and every other key of the answer
-    /// is dropped. An item without a UUID id is left as it is. The requests
-    /// go through the prefetch workers first.
+    /// is dropped. An item without an id of the collection's shape is left
+    /// as it is, and so is a locked one when the collection reads only the
+    /// others (`detail_unlocked`). The requests go through the prefetch
+    /// workers first.
     pub fn tenant_details(
         &mut self,
         api: &TenantApi,
@@ -3077,8 +3226,12 @@ impl ScmClient {
         let paths: Vec<Option<String>> = items
             .iter()
             .map(|item| {
+                if c.detail_unlocked && c.is_locked(item) {
+                    return None;
+                }
                 let id = item.get(c.id_key).and_then(Value::as_str)?;
-                is_uuid(id).then(|| format!("{}/{id}", c.list_path))
+                let id = id_segment(c, id).ok()?;
+                Some(format!("{}/{id}", c.list_path))
             })
             .collect();
         let urls: Vec<String> = paths
@@ -3122,7 +3275,16 @@ impl ScmClient {
         }
         tenant_body(c, body)?;
         let sent = wrapped(c, body.clone());
-        let resp = self.send_to(api.base_url, Method::Post, c.create_path, &[], Some(&sent))?;
+        let headers = self.headers_of(api, c)?;
+        let base = api.base_url;
+        let resp = self.send_with(
+            base,
+            Method::Post,
+            c.create_path,
+            &[],
+            Some(&sent),
+            &headers,
+        )?;
         tenant_reply(c, c.create_reply, Method::Post, c.create_path, &resp)
     }
 
@@ -3150,8 +3312,37 @@ impl ScmClient {
         if let (Some(extra), Some(fields)) = (extra, body.as_object_mut()) {
             fields.extend(extra);
         }
-        let sent = wrapped(c, body);
-        let mut headers: Vec<(&str, String)> = Vec::new();
+        let mut headers: Vec<(&str, String)> = self.headers_of(api, c)?;
+        if let Some(key) = c.body_etag {
+            let read = format!("{}/{}", c.update_path, id_segment(c, id)?);
+            let resp = self.send_with(api.base_url, Method::Get, &read, &[], None, &headers)?;
+            let stored = parse_object(Method::Get, &read, &resp)?;
+            let Some(tag) = stored.get(key).filter(|tag| !matches!(tag, Value::Null)) else {
+                return Err(ClientError::BadArgument(format!(
+                    "GET {read} gave no `{key}`, which the update must send"
+                )));
+            };
+            // The update replaces the object, so it is the stored object
+            // with the snapshot's keys laid over it: a key the snapshot does
+            // not keep (the rule order of a policy set) stays as the tenant
+            // has it. The server's own `_` keys are not sent back.
+            let mut merged = json::Map::new();
+            for (name, value) in stored.as_object().into_iter().flatten() {
+                if !name.starts_with('_') {
+                    merged.insert(name.clone(), value.clone());
+                }
+            }
+            for name in c.update_sends.or(c.sends).into_iter().flatten() {
+                merged.remove(*name);
+            }
+            if let Some(fields) = body.as_object() {
+                merged.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            merged.insert(key.to_string(), tag.clone());
+            merged.insert(c.id_key.to_string(), Value::from(id));
+            body = Value::Object(merged);
+        }
+        let sent = wrapped(c, body.clone());
         if let Some(header) = c.etag {
             let read = format!("{}/{}", c.list_path, id_segment(c, id)?);
             let resp = self.send_to(api.base_url, Method::Get, &read, &[], None)?;
@@ -3163,15 +3354,12 @@ impl ScmClient {
             headers.push((header, tag));
         }
         let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let resp = self.send_with(
-            api.base_url,
-            Method::Put,
-            &path,
-            &query,
-            Some(&sent),
-            &headers,
-        )?;
-        tenant_reply(c, c.update_reply, Method::Put, &path, &resp)
+        let method = match c.update_verb {
+            scope::Verb::Put => Method::Put,
+            scope::Verb::Patch => Method::Patch,
+        };
+        let resp = self.send_with(api.base_url, method, &path, &query, Some(&sent), &headers)?;
+        tenant_reply(c, c.update_reply, method, &path, &resp)
     }
 
     /// Deletes an object of a tenant-level collection, named as
@@ -3193,7 +3381,9 @@ impl ScmClient {
         let (path, query, body) = addressed(c, c.delete_at, c.delete_path, id, name)?;
         let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let body = body.map(Value::Object);
-        self.send_to(api.base_url, Method::Delete, &path, &query, body.as_ref())?;
+        let headers = self.headers_of(api, c)?;
+        let base = api.base_url;
+        self.send_with(base, Method::Delete, &path, &query, body.as_ref(), &headers)?;
         Ok(())
     }
 
@@ -3242,10 +3432,21 @@ impl ScmClient {
         let mut retried = false;
         loop {
             let token = self.auth.token(self.transport.as_ref())?;
+            // An API with a session call gets it once with each token,
+            // before anything else; that covers the repeat after a 401.
+            if let Some((name, session)) = session_of(base, path) {
+                if self.sessions.get(name) != Some(&token) {
+                    self.send_with(base, Method::Get, session, &[], None, &[])?;
+                    let current = self.auth.token(self.transport.as_ref())?;
+                    self.sessions.insert(name, current);
+                    continue;
+                }
+            }
             let req = match method {
                 Method::Get => Request::get(&url),
                 Method::Post => Request::post(&url),
                 Method::Put => Request::put(&url),
+                Method::Patch => Request::patch(&url),
                 Method::Delete => Request::delete(&url),
             };
             let mut req = req.header("Authorization", format!("Bearer {token}"));
@@ -3318,6 +3519,19 @@ impl ScmClient {
             }
         }
     }
+}
+
+/// The API whose session call must come before a request to `path` on
+/// `base` (`TenantApi::session_path`), with that call's path. The session
+/// call itself needs none.
+fn session_of(base: &str, path: &str) -> Option<(&'static str, &'static str)> {
+    scope::TENANT_APIS.iter().find_map(|api| {
+        let session = api.session_path?;
+        let under = path
+            .strip_prefix(api.prefix)
+            .is_some_and(|rest| rest.starts_with('/'));
+        (base == api.base_url && under && path != session).then_some((api.name, session))
+    })
 }
 
 /// Sends a GET with `token` for each URL on up to `jobs` threads, each with
@@ -3631,6 +3845,17 @@ fn tenant_reply(
     match reply {
         Reply::Ignored => Ok(None),
         Reply::Object => parse_object(method, path, resp).map(Some),
+        Reply::Under(key) => {
+            let mut answer = parse_object(method, path, resp)?;
+            match answer.get_mut(key).map(Value::take) {
+                Some(stored @ Value::Object(_)) => Ok(Some(stored)),
+                _ => Err(ClientError::InvalidJson {
+                    method,
+                    path: path.to_string(),
+                    msg: format!("the response has no object under \"{key}\""),
+                }),
+            }
+        }
         Reply::Id => {
             let text = String::from_utf8_lossy(&resp.body);
             let text = text.trim();
@@ -9944,7 +10169,7 @@ mod tests {
 
         fn product_client(t: &FakeTransport, page_size: usize) -> ScmClient {
             t.respond(200, &token_body("tok-1", 900));
-            let mut c = client(t, 200);
+            let mut c = client(t, 200).with_region(Some("americas".to_string()));
             c.tenant_page_size = Some(page_size);
             c
         }
@@ -10130,7 +10355,7 @@ mod tests {
         /// spec says they mean a missing license.
         #[test]
         fn only_403_and_404_on_the_first_page_mean_the_product_is_absent() {
-            for api in &scope::TENANT_APIS[2..] {
+            for api in &scope::TENANT_APIS[2..scope::SEEN_APIS] {
                 let first = &api.collections[0];
                 for status in [403, 404] {
                     let t = FakeTransport::default();
@@ -10705,6 +10930,9 @@ mod tests {
                 base_url: "https://other.example.com",
                 prefix: "/config/setup/v1",
                 absent_when: &[],
+                unseen: false,
+                region_header: None,
+                session_path: None,
                 paging: Paging::OffsetWithTotal,
                 page_size: 2,
                 effect: scope::Effect::Unknown,
@@ -10725,6 +10953,747 @@ mod tests {
                 format!("https://other.example.com/config/setup/v1/folders/{id}")
             );
             assert_eq!(items[0]["description"], "d");
+        }
+    }
+
+    /// The product APIs of item 27, which no tenant was seen to answer:
+    /// what a failure on a first page means, the region header, and the
+    /// answers of their writes.
+    mod item_27 {
+        use super::*;
+        use crate::scope::{ADNS, COMPLIANCE, SAA};
+
+        fn of(api: &'static TenantApi, name: &str) -> &'static TenantCollection {
+            api.collection(name).unwrap()
+        }
+
+        fn fresh(t: &FakeTransport, page_size: usize) -> ScmClient {
+            t.respond(200, &token_body("tok-1", 900));
+            let mut c = client(t, 200);
+            c.tenant_page_size = Some(page_size);
+            c
+        }
+
+        fn with_region(t: &FakeTransport, page_size: usize) -> ScmClient {
+            fresh(t, page_size).with_region(Some("de".to_string()))
+        }
+
+        fn urls(t: &FakeTransport, api: &str) -> Vec<String> {
+            t.api_requests(api)
+                .iter()
+                .map(|r| format!("{} {}", r.method, r.url))
+                .collect()
+        }
+
+        /// Nothing says what these APIs answer a tenant without the
+        /// product, and the lab tenant got 400, 424, and 503 from three of
+        /// them, so every status on a first page but 401 means not
+        /// available and the status is kept for the warning.
+        #[test]
+        fn every_first_page_failure_but_401_means_the_product_is_not_available() {
+            for api in &scope::TENANT_APIS[scope::SEEN_APIS..] {
+                let first = &api.collections[0];
+                for status in [400, 403, 404, 424, 500, 503] {
+                    let t = FakeTransport::default();
+                    t.respond_api(api.name, status, "<html>no</html>");
+                    let err = with_region(&t, 2).list_tenant(api, first).unwrap_err();
+                    assert!(
+                        matches!(err, ClientError::TenantApiUnavailable { status: s, .. } if s == status),
+                        "{} {status}: {err:?}",
+                        api.name
+                    );
+                    assert!(err.to_string().contains(&format!("HTTP {status}")), "{err}");
+                }
+                let t = FakeTransport::default();
+                t.respond_api(api.name, 429, "slow down");
+                let err = with_region(&t, 2).list_tenant(api, first).unwrap_err();
+                assert!(
+                    matches!(err, ClientError::Status { status: 429, .. }),
+                    "{}: {err:?}",
+                    api.name
+                );
+                let t = FakeTransport::default();
+                t.respond_api(api.name, 401, "\"no\"")
+                    .respond(200, &token_body("tok-2", 900))
+                    .respond_api(api.name, 401, "\"no\"");
+                let err = with_region(&t, 2).list_tenant(api, first).unwrap_err();
+                assert!(
+                    matches!(err, ClientError::Unauthorized { .. }),
+                    "{}: {err:?}",
+                    api.name
+                );
+                let t = FakeTransport::default();
+                t.fail_api(api.name, "connection reset");
+                let err = with_region(&t, 2).list_tenant(api, first).unwrap_err();
+                assert!(
+                    matches!(err, ClientError::Network { .. }),
+                    "{}: {err:?}",
+                    api.name
+                );
+            }
+        }
+
+        /// The API answered the first page, so a failure after it is one.
+        #[test]
+        fn a_failure_on_a_later_page_fails_the_listing() {
+            let t = FakeTransport::default();
+            t.respond_api(
+                "adns",
+                200,
+                r#"{"data": [{"id": "d1", "domain": "a.example.com"}], "total": 2}"#,
+            )
+            .respond_api("adns", 503, "busy");
+            let err = fresh(&t, 1)
+                .list_tenant(&ADNS, of(&ADNS, "internal-domains"))
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::Status { status: 503, .. }),
+                "{err:?}"
+            );
+            assert_eq!(
+                urls(&t, "adns"),
+                [
+                    "GET https://api.strata.paloaltonetworks.com/adns-resolver/v1/internal-domains?offset=0&limit=1",
+                    "GET https://api.strata.paloaltonetworks.com/adns-resolver/v1/internal-domains?offset=1&limit=1",
+                ]
+            );
+        }
+
+        /// A listing that ends below its total, as a server would give
+        /// that caps the page size below what was asked, is an error.
+        #[test]
+        fn a_page_the_server_cut_short_is_an_error_and_never_a_short_list() {
+            let t = FakeTransport::default();
+            let page = r#"{"data": [{"profile_id": "p1", "name": "a"}], "total": 5, "limit": 1, "offset": 0}"#;
+            t.respond_api("agentless-access", 200, page);
+            let err = fresh(&t, 200)
+                .list_tenant(&SAA, of(&SAA, "application-profiles"))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("1 items arrived, but the response says total 5"),
+                "{err}"
+            );
+        }
+
+        /// The compliance API wants the tenant's region in a header, which
+        /// only the config file knows. Without it nothing is sent.
+        #[test]
+        fn an_api_that_needs_the_region_is_not_asked_without_one() {
+            let definitions = of(&COMPLIANCE, "definitions");
+            let t = FakeTransport::default();
+            let mut c = fresh(&t, 2);
+            let body = json!({"name": "f"});
+            let errors = [
+                c.list_tenant(&COMPLIANCE, definitions).unwrap_err(),
+                c.tenant_create(&COMPLIANCE, definitions, &body)
+                    .unwrap_err(),
+                c.tenant_update(&COMPLIANCE, definitions, "CCF-1", "f", &body)
+                    .unwrap_err(),
+                c.tenant_delete(&COMPLIANCE, definitions, "CCF-1", "f")
+                    .unwrap_err(),
+            ];
+            for err in errors {
+                assert!(
+                    matches!(err, ClientError::TenantApiUnconfigured { .. }),
+                    "{err:?}"
+                );
+                assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+                assert_eq!(
+                    err.to_string(),
+                    "request not sent: the compliance frameworks API needs the tenant's region \
+                     in the `X-PANW-Region` header, and the config file has no `region` for \
+                     this tenant"
+                );
+            }
+            assert!(t.all_requests().is_empty(), "not even a token request");
+        }
+
+        #[test]
+        fn the_region_goes_into_the_header_of_every_request_of_such_an_api() {
+            let definitions = of(&COMPLIANCE, "definitions");
+            let t = FakeTransport::default();
+            t.respond_api("compliance", 200, r#"{"data": []}"#)
+                .respond_api("compliance", 201, r#"{"name": "f"}"#)
+                .respond_api("compliance", 200, r#"{"name": "f"}"#)
+                .respond_api("compliance", 204, "");
+            let mut c = with_region(&t, 2);
+            let body = json!({"name": "f", "category": "CCF"});
+            assert!(c.list_tenant(&COMPLIANCE, definitions).unwrap().is_empty());
+            assert_eq!(
+                c.tenant_create(&COMPLIANCE, definitions, &body).unwrap(),
+                None
+            );
+            let id = "CCF-00000000-0000-4000-8000-0000000000c1";
+            c.tenant_update(&COMPLIANCE, definitions, id, "f", &body)
+                .unwrap();
+            c.tenant_delete(&COMPLIANCE, definitions, id, "f").unwrap();
+            let base = "https://api.strata.paloaltonetworks.com/posture/compliance-frameworks/v1";
+            assert_eq!(
+                urls(&t, "compliance"),
+                [
+                    format!("GET {base}/definitions"),
+                    format!("POST {base}/definitions"),
+                    format!("PUT {base}/definitions/{id}"),
+                    format!("DELETE {base}/definitions/{id}"),
+                ]
+            );
+            for req in t.api_requests("compliance") {
+                let region: Vec<&str> = req
+                    .headers
+                    .iter()
+                    .filter(|(name, _)| name == "X-PANW-Region")
+                    .map(|(_, value)| value.as_str())
+                    .collect();
+                assert_eq!(region, ["de"], "{} {}", req.method, req.url);
+                assert!(!req.retry_safe || req.method == Method::Get);
+            }
+            // An API that does not ask for the region never gets the header.
+            let t = FakeTransport::default();
+            t.respond_api("adns", 200, r#"{"data": []}"#);
+            with_region(&t, 2)
+                .list_tenant(&ADNS, of(&ADNS, "edls"))
+                .unwrap();
+            let sent = &t.api_requests("adns")[0];
+            assert!(sent
+                .headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("x-panw-region")));
+        }
+
+        /// The resolver answers a create and an update with the stored
+        /// object under `item`.
+        #[test]
+        fn a_stored_object_is_read_from_under_its_key_of_the_answer() {
+            let domains = of(&ADNS, "internal-domains");
+            let t = FakeTransport::default();
+            t.respond_api(
+                "adns",
+                201,
+                r#"{"item": {"id": "d-1", "domain": "a.example.com"}}"#,
+            )
+            .respond_api(
+                "adns",
+                200,
+                r#"{"item": {"id": "d-1", "domain": "a.example.com"}}"#,
+            )
+            .respond_api("adns", 204, "")
+            .respond_api("adns", 201, r#"{"id": "d-2"}"#);
+            let mut c = fresh(&t, 2);
+            let body = json!({"domain": "a.example.com"});
+            let stored = c.tenant_create(&ADNS, domains, &body).unwrap();
+            assert_eq!(
+                stored,
+                Some(json!({"id": "d-1", "domain": "a.example.com"}))
+            );
+            c.tenant_update(&ADNS, domains, "d-1", "a.example.com", &body)
+                .unwrap();
+            c.tenant_delete(&ADNS, domains, "d-1", "a.example.com")
+                .unwrap();
+            let err = c.tenant_create(&ADNS, domains, &body).unwrap_err();
+            assert!(matches!(err, ClientError::InvalidJson { .. }), "{err:?}");
+            assert_eq!(err.write_outcome(), WriteOutcome::Applied);
+            let base = "https://api.strata.paloaltonetworks.com/adns-resolver/v1/internal-domains";
+            assert_eq!(
+                urls(&t, "adns"),
+                [
+                    format!("POST {base}"),
+                    format!("PUT {base}/d-1"),
+                    format!("DELETE {base}/d-1"),
+                    format!("POST {base}"),
+                ]
+            );
+            let sent = &t.api_requests("adns")[0];
+            assert_eq!(sent.body, br#"{"domain":"a.example.com"}"#);
+        }
+
+        /// The AIRS management APIs page with `skip` and `limit` and give
+        /// the total under `pagination.total_items`.
+        #[test]
+        fn a_skip_listing_pages_until_its_total() {
+            let api = &scope::AIRS_MODEL_SECURITY;
+            let groups = of(api, "security-groups");
+            let page = |ids: &[&str]| {
+                let items: Vec<Value> = ids
+                    .iter()
+                    .map(|id| json!({"uuid": (*id), "name": (*id)}))
+                    .collect();
+                json!({"security_groups": items, "pagination": {"total_items": 3}}).to_string()
+            };
+            let t = FakeTransport::default();
+            t.respond_api(api.name, 200, &page(&["a", "b"]))
+                .respond_api(api.name, 200, &page(&["c"]));
+            let items = fresh(&t, 2).list_tenant(api, groups).unwrap();
+            assert_eq!(items.len(), 3);
+            let base = "https://api.sase.paloaltonetworks.com/aims/mgmt/v1/security-groups";
+            assert_eq!(
+                urls(&t, api.name),
+                [
+                    format!("GET {base}?skip=0&limit=2"),
+                    format!("GET {base}?skip=2&limit=2"),
+                ]
+            );
+            let t = FakeTransport::default();
+            t.respond_api(api.name, 200, &page(&["a", "b"]))
+                .respond_api(api.name, 200, &page(&[]));
+            let err = fresh(&t, 2).list_tenant(api, groups).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("2 items arrived, but the response says total 3"),
+                "{err}"
+            );
+        }
+
+        /// A supply chain security group is changed with PATCH, which is
+        /// sent once like every write.
+        #[test]
+        fn an_update_goes_out_with_the_method_the_collection_names() {
+            let api = &scope::AIRS_MODEL_SECURITY;
+            let groups = of(api, "supply-chain-security-groups");
+            let t = FakeTransport::default();
+            t.respond_api(api.name, 200, r#"{"uuid": "u-1", "name": "g"}"#)
+                .respond_api(api.name, 503, "busy");
+            let mut c = fresh(&t, 2);
+            let body = json!({"name": "g", "description": "d"});
+            c.tenant_update(api, groups, "u-1", "g", &body).unwrap();
+            let err = c.tenant_update(api, groups, "u-1", "g", &body).unwrap_err();
+            assert_eq!(err.write_outcome(), WriteOutcome::Unknown);
+            let sent = t.api_requests(api.name);
+            assert_eq!(sent.len(), 2, "a write is never repeated");
+            assert_eq!(sent[0].method, Method::Patch);
+            assert!(!sent[0].retry_safe);
+            assert_eq!(
+                sent[0].url,
+                "https://api.sase.paloaltonetworks.com/aims/mgmt/v1/supply-chain-security-groups/u-1"
+            );
+        }
+
+        /// The browser API pages with a cursor.
+        #[test]
+        fn a_cursor_listing_follows_the_cursor_until_the_last_page() {
+            let api = &scope::BROWSER;
+            let groups = of(api, "user-groups");
+            let page = |ids: &[&str], next: Option<&str>| {
+                let items: Vec<Value> = ids
+                    .iter()
+                    .map(|id| json!({"id": (*id), "name": (*id)}))
+                    .collect();
+                let info = match next {
+                    Some(cursor) => json!({"hasNextPage": true, "cursor": cursor}),
+                    None => json!({"hasNextPage": false}),
+                };
+                json!({"pageInfo": info, "data": items}).to_string()
+            };
+            let t = FakeTransport::default();
+            t.respond_api("browser", 200, &page(&["a", "b"], Some("c 1")))
+                .respond_api("browser", 200, &page(&["c"], None));
+            let items = fresh(&t, 2).list_tenant(api, groups).unwrap();
+            assert_eq!(items.len(), 3);
+            let base = "https://api.sase.paloaltonetworks.com/seb-api/v1/user-groups";
+            assert_eq!(
+                urls(&t, "browser"),
+                [
+                    format!("GET {base}?limit=2"),
+                    format!("GET {base}?limit=2&cursor=c%201"),
+                ]
+            );
+            let failing: [(Vec<String>, &str); 4] = [
+                (
+                    vec![page(&["a"], Some("x")), page(&["b"], Some("x"))],
+                    "repeats a cursor",
+                ),
+                (
+                    vec![json!({"pageInfo": {"hasNextPage": true}, "data": []}).to_string()],
+                    "gives no cursor",
+                ),
+                (
+                    vec![json!({"data": []}).to_string()],
+                    "no pageInfo.hasNextPage",
+                ),
+                (
+                    vec![page(&["a"], Some("x")), page(&["a"], None)],
+                    "more than once",
+                ),
+            ];
+            for (pages, expected) in failing {
+                let t = FakeTransport::default();
+                for body in &pages {
+                    t.respond_api("browser", 200, body);
+                }
+                let err = fresh(&t, 2).list_tenant(api, groups).unwrap_err();
+                assert!(err.to_string().contains(expected), "{expected}: {err}");
+            }
+            // A failure after the first page is no missing product.
+            let t = FakeTransport::default();
+            t.respond_api("browser", 200, &page(&["a"], Some("x")))
+                .respond_api("browser", 403, "no");
+            let err = fresh(&t, 2).list_tenant(api, groups).unwrap_err();
+            assert!(
+                matches!(err, ClientError::Status { status: 403, .. }),
+                "{err:?}"
+            );
+        }
+
+        /// The tag requests are a preview that needs a header (spec).
+        #[test]
+        fn the_tag_requests_carry_the_preview_header() {
+            let api = &scope::BROWSER;
+            let tags = of(api, "tags");
+            let t = FakeTransport::default();
+            t.respond_api(
+                "browser",
+                200,
+                r#"{"pageInfo": {"hasNextPage": false}, "data": []}"#,
+            )
+            .respond_api("browser", 201, r#"{"id": "t-1"}"#)
+            .respond_api("browser", 204, "");
+            let mut c = fresh(&t, 2);
+            c.list_tenant(api, tags).unwrap();
+            c.tenant_create(api, tags, &json!({"name": "t"})).unwrap();
+            c.tenant_delete(api, tags, "t-1", "t").unwrap();
+            for req in t.api_requests("browser") {
+                assert!(
+                    req.headers.contains(&(
+                        "x-prisma-browser-preview".to_string(),
+                        "application-tags".to_string()
+                    )),
+                    "{} {}",
+                    req.method,
+                    req.url
+                );
+            }
+            let t = FakeTransport::default();
+            t.respond_api(
+                "browser",
+                200,
+                r#"{"pageInfo": {"hasNextPage": false}, "data": []}"#,
+            );
+            fresh(&t, 2)
+                .list_tenant(api, of(api, "user-groups"))
+                .unwrap();
+            let sent = &t.api_requests("browser")[0];
+            assert!(sent
+                .headers
+                .iter()
+                .all(|(k, _)| k != "x-prisma-browser-preview"));
+        }
+
+        /// Prisma SD-WAN answers 403 until the profile was read with the
+        /// access token (docs), so that call comes first, once per token.
+        #[test]
+        fn the_sdwan_profile_is_read_once_with_each_token_before_anything_else() {
+            let api = &crate::sdwan::SDWAN;
+            let zones = of(api, "natzones");
+            let empty = r#"{"count": 0, "items": []}"#;
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 200, empty)
+                .respond_api("sdwan", 200, empty)
+                .respond_api("sdwan", 401, "expired")
+                .respond(200, &token_body("tok-2", 900))
+                .respond_api("sdwan", 200, empty)
+                .respond_api("sdwan", 200, empty);
+            let mut c = fresh(&t, 2);
+            c.list_tenant(api, zones).unwrap();
+            c.list_tenant(api, zones).unwrap();
+            c.list_tenant(api, zones).unwrap();
+            c.list_tenant(api, zones).unwrap();
+            let all: Vec<String> = t
+                .all_requests()
+                .iter()
+                .map(|r| r.url.rsplit('/').next().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                all,
+                [
+                    "access_token",
+                    "profile",
+                    "natzones",
+                    "natzones",
+                    "natzones",
+                    "access_token",
+                    "profile",
+                    "natzones",
+                    "natzones",
+                ],
+                "the profile is read again once the token changed"
+            );
+            assert_eq!(
+                t.session_requests()[0].url,
+                "https://api.sase.paloaltonetworks.com/sdwan/v2.1/api/profile"
+            );
+        }
+
+        /// The lab tenant answered the profile call with HTTP 400: the
+        /// product is then not available, and the warning names that path.
+        #[test]
+        fn a_refused_sdwan_profile_means_the_product_is_not_available() {
+            let api = &crate::sdwan::SDWAN;
+            let t = FakeTransport::default();
+            t.respond_session("sdwan", 400, r#"{"_error": [{"code": "BAD_REQUEST"}]}"#);
+            let err = fresh(&t, 2)
+                .list_tenant(api, &api.collections[0])
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("GET /sdwan/v2.1/api/profile: HTTP 400: the API does not serve"),
+                "{err}"
+            );
+            assert!(t.api_requests("sdwan").is_empty());
+        }
+
+        /// An SD-WAN update sends the `_etag` and the `id` of the stored
+        /// object, which it reads right before.
+        #[test]
+        fn an_sdwan_update_sends_the_etag_it_just_read() {
+            let api = &crate::sdwan::SDWAN;
+            let zones = of(api, "natzones");
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 200, r#"{"id": "17", "_etag": 4, "name": "z"}"#)
+                .respond_api("sdwan", 200, r#"{"id": "17", "_etag": 5, "name": "z"}"#)
+                .respond_api("sdwan", 200, r#"{"id": "17", "name": "z"}"#);
+            let mut c = fresh(&t, 2);
+            let body = json!({"name": "z", "description": "d"});
+            let stored = c.tenant_update(api, zones, "17", "z", &body).unwrap();
+            assert_eq!(stored.unwrap()["_etag"], json!(5));
+            let sent = t.api_requests("sdwan");
+            assert_eq!(sent[0].method, Method::Get);
+            assert_eq!(
+                sent[0].url,
+                "https://api.sase.paloaltonetworks.com/sdwan/v2.0/api/natzones/17"
+            );
+            assert_eq!(sent[1].method, Method::Put);
+            assert_eq!(sent[1].url, sent[0].url);
+            assert_eq!(
+                json::parse_bytes(&sent[1].body).unwrap(),
+                json!({"name": "z", "description": "d", "_etag": 4, "id": "17"})
+            );
+            let err = c.tenant_update(api, zones, "17", "z", &body).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("gave no `_etag`, which the update must send"),
+                "{err}"
+            );
+            assert_eq!(t.api_requests("sdwan").len(), 3, "no PUT without the etag");
+        }
+
+        /// The body of an SD-WAN update is the stored object with the
+        /// snapshot's keys laid over it: a key the snapshot dropped goes, a
+        /// key it never keeps stays, and the server's `_` keys are not sent.
+        #[test]
+        fn an_sdwan_update_replaces_only_the_keys_a_snapshot_keeps() {
+            let api = &crate::sdwan::SDWAN;
+            let zones = of(api, "natzones");
+            let t = FakeTransport::default();
+            let stored = r#"{"id": "17", "_etag": 4, "_schema": 2, "_created_on_utc": 1,
+                "name": "z", "description": "old", "tags": ["gone"], "unknown_key": 5}"#;
+            t.respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, stored);
+            let body = json!({"name": "z", "description": "new"});
+            fresh(&t, 2)
+                .tenant_update(api, zones, "17", "z", &body)
+                .unwrap();
+            let sent = t.api_requests("sdwan");
+            assert_eq!(
+                json::parse_bytes(&sent[1].body).unwrap(),
+                json!({"id": "17", "_etag": 4, "name": "z", "description": "new",
+                    "unknown_key": 5})
+            );
+        }
+
+        /// What `import` never writes is refused by the client too, and
+        /// so is a body with a secret or an id that is no path segment.
+        #[test]
+        fn the_client_refuses_what_a_collection_never_takes() {
+            let t = FakeTransport::default();
+            let mut c = with_region(&t, 2);
+            for api in &scope::TENANT_APIS[scope::SEEN_APIS..] {
+                for coll in api.collections {
+                    let body = json!({"name": "x"});
+                    if !coll.creates {
+                        let err = c.tenant_create(api, coll, &body).unwrap_err();
+                        assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+                    }
+                    if !coll.changes {
+                        let err = c.tenant_update(api, coll, "id-1", "x", &body).unwrap_err();
+                        assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+                    }
+                    if !coll.deletes {
+                        let err = c.tenant_delete(api, coll, "id-1", "x").unwrap_err();
+                        assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+                    }
+                    if coll.changes && coll.uses_id() {
+                        let err = c.tenant_update(api, coll, "../x", "x", &body).unwrap_err();
+                        assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+                    }
+                }
+            }
+            let edls = of(&ADNS, "edls");
+            let secret = json!({"name": "e", "password": "typed-by-hand"});
+            let err = c.tenant_create(&ADNS, edls, &secret).unwrap_err();
+            assert!(err.to_string().contains("never sent"), "{err}");
+            assert!(t.all_requests().is_empty());
+        }
+
+        /// Review of item 27: a client whose token is new makes the profile
+        /// call before a create, an update, and a delete too, because the
+        /// docs say every other call answers 403 without it.
+        #[test]
+        fn review_the_sdwan_profile_is_read_before_a_write_with_a_new_token() {
+            let api = &crate::sdwan::SDWAN;
+            let zones = of(api, "natzones");
+            let body = json!({"name": "z"});
+            let sent = |t: &FakeTransport| -> Vec<String> {
+                t.all_requests()
+                    .iter()
+                    .map(|r| format!("{} {}", r.method, r.url.rsplit('/').next().unwrap()))
+                    .collect()
+            };
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 201, r#"{"id": "17", "_etag": 1}"#);
+            fresh(&t, 2).tenant_create(api, zones, &body).unwrap();
+            assert_eq!(
+                sent(&t),
+                ["POST access_token", "GET profile", "POST natzones"]
+            );
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 200, r#"{"id": "17", "_etag": 4}"#)
+                .respond_api("sdwan", 200, r#"{"id": "17", "_etag": 5}"#);
+            fresh(&t, 2)
+                .tenant_update(api, zones, "17", "z", &body)
+                .unwrap();
+            assert_eq!(
+                sent(&t),
+                ["POST access_token", "GET profile", "GET 17", "PUT 17"]
+            );
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 204, "");
+            fresh(&t, 2).tenant_delete(api, zones, "17", "z").unwrap();
+            assert_eq!(sent(&t), ["POST access_token", "GET profile", "DELETE 17"]);
+        }
+
+        /// Review of item 27: an `_etag` of `null` is no etag, so the update
+        /// is not sent.
+        #[test]
+        fn review_an_sdwan_update_is_not_sent_with_a_null_etag() {
+            let api = &crate::sdwan::SDWAN;
+            let zones = of(api, "natzones");
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 200, r#"{"id": "17", "_etag": null, "name": "z"}"#);
+            let err = fresh(&t, 2)
+                .tenant_update(api, zones, "17", "z", &json!({"name": "z"}))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("gave no `_etag`, which the update must send"),
+                "{err}"
+            );
+            assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+            assert_eq!(t.api_requests("sdwan").len(), 1, "no PUT without the etag");
+        }
+
+        /// Review of item 27: the write flags of a collection stop a
+        /// request on their own, also when the collection has a path for
+        /// it. In the registry every such path is empty, so only an entry
+        /// made for this test shows the flags at work.
+        #[test]
+        fn review_a_write_flag_refuses_a_request_although_the_path_is_there() {
+            static READ_ONLY: TenantCollection = TenantCollection {
+                name: "read-only",
+                list_path: "/adns-resolver/v1/read-only",
+                create_path: "/adns-resolver/v1/read-only",
+                update_path: "/adns-resolver/v1/read-only",
+                delete_path: "/adns-resolver/v1/read-only",
+                creates: false,
+                changes: false,
+                deletes: false,
+                reason: "made for a test",
+                noun: "read-only object",
+                ..scope::PLAIN
+            };
+            let t = FakeTransport::default();
+            let mut c = fresh(&t, 2);
+            let body = json!({"name": "x"});
+            let id = "00000000-0000-4000-8000-000000000001";
+            let errors = [
+                c.tenant_create(&ADNS, &READ_ONLY, &body).unwrap_err(),
+                c.tenant_update(&ADNS, &READ_ONLY, id, "x", &body)
+                    .unwrap_err(),
+                c.tenant_delete(&ADNS, &READ_ONLY, id, "x").unwrap_err(),
+            ];
+            for err in errors {
+                assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+                assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+            }
+            assert!(t.all_requests().is_empty(), "not even a token request");
+        }
+
+        /// Review of item 27: the client of a configured tenant has the
+        /// region of the config file. Nothing is sent; the secret variable
+        /// is one every test run has.
+        #[test]
+        fn review_a_client_for_a_tenant_carries_the_region_of_the_config_file() {
+            let tenant = |region: Option<&str>| Tenant {
+                tsg_id: "1".to_string(),
+                client_id: "a".to_string(),
+                client_secret_env: "PATH".to_string(),
+                region: region.map(str::to_string),
+            };
+            let with = ScmClient::for_tenant(&tenant(Some("de"))).unwrap();
+            assert_eq!(with.region.as_deref(), Some("de"));
+            let without = ScmClient::for_tenant(&tenant(None)).unwrap();
+            assert_eq!(without.region, None);
+        }
+
+        #[test]
+        fn review_an_sdwan_listing_that_says_more_pages_exist_is_not_taken_as_complete() {
+            let api = &crate::sdwan::SDWAN;
+            let sets = of(api, "perfmgmtpolicysets");
+            let t = FakeTransport::default();
+            t.respond_api(
+                "sdwan",
+                200,
+                r#"{"count": 1, "total_count": 3, "next_query": {"offset": 1},
+                    "items": [{"id": "1", "_etag": 1, "name": "a"}]}"#,
+            );
+            let listed = fresh(&t, 2).list_tenant(api, sets);
+            assert!(listed.is_err(), "a partial list was accepted: {listed:?}");
+        }
+
+        #[test]
+        fn review_an_sdwan_policy_set_update_keeps_the_rule_order_the_tenant_holds() {
+            let api = &crate::sdwan::SDWAN;
+            let sets = of(api, "ngfwsecuritypolicysets");
+            let t = FakeTransport::default();
+            let stored =
+                r#"{"id": "17", "_etag": 4, "name": "s", "policyrule_order": ["r2", "r1"]}"#;
+            t.respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, stored);
+            let mut c = fresh(&t, 2);
+            let body = sets.sent_for(true, &json!({"name": "s", "description": "d"}));
+            c.tenant_update(api, sets, "17", "s", &body).unwrap();
+            let sent = t.api_requests("sdwan");
+            let put = json::parse_bytes(&sent[1].body).unwrap();
+            assert_eq!(put["policyrule_order"], json!(["r2", "r1"]), "{put:?}");
+        }
+
+        #[test]
+        fn review_a_repeat_after_a_401_reads_the_sdwan_profile_before_the_listing() {
+            let api = &crate::sdwan::SDWAN;
+            let zones = of(api, "natzones");
+            let empty = r#"{"count": 0, "items": []}"#;
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 401, "expired")
+                .respond(200, &token_body("tok-2", 900))
+                .respond_api("sdwan", 200, empty);
+            let mut c = fresh(&t, 2);
+            c.list_tenant(api, zones).unwrap();
+            let all: Vec<String> = t
+                .all_requests()
+                .iter()
+                .map(|r| r.url.rsplit('/').next().unwrap().to_string())
+                .collect();
+            let token = all.iter().rposition(|u| u == "access_token").unwrap();
+            assert_eq!(all[token + 1], "profile", "{all:?}");
         }
     }
 }

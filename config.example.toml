@@ -13,3 +13,8 @@ client_secret_env = "SCMUGGLER_PROD_SECRET"
 tsg_id = "0987654321"
 client_id = "svc-scmuggler@0987654321.iam.panserviceaccount.com"
 client_secret_env = "SCMUGGLER_LAB_SECRET"
+# Optional. The region the tenant was set up in (americas, europe, de, uk,
+# au, ca, in, jp, sg, ...). The ZTNA Connector API and the compliance
+# framework API want it in the x-panw-region header; without it scmuggler
+# does not ask those two APIs and records them as not available.
+region = "americas"

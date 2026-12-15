@@ -1,0 +1,35 @@
+{
+  "pageInfo": {
+    "hasNextPage": false
+  },
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-000000000409",
+      "name": "example-browser-app-group",
+      "description": "example-description",
+      "applications": [
+        {
+          "id": "00000000-0000-4000-8000-000000000408",
+          "name": "example-private-app",
+          "type": "private"
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000404",
+          "name": "example-custom-app",
+          "type": "custom"
+        }
+      ],
+      "metadata": {
+        "createdTime": "2026-01-01T00:00:00Z",
+        "lastUpdatedTime": "2026-01-01T00:00:00Z",
+        "createdBy": "example-createdBy",
+        "lastUpdatedBy": "example-lastUpdatedBy",
+        "configurationVersion": {
+          "id": "00000000-0000-4000-8000-00000000040b",
+          "status": "active",
+          "number": 1
+        }
+      }
+    }
+  ]
+}
