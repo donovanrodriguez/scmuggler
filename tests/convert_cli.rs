@@ -331,3 +331,106 @@ fn out_is_required() {
     let result = run(&["convert", "--from", from.to_str().unwrap()]);
     assert_eq!(result.status.code(), Some(2));
 }
+
+/// `--device-group` converts the named device group with what is above
+/// it, `--device-group-only` leaves the content above out, and both fail
+/// before anything is written when they are used wrongly.
+#[test]
+fn a_device_group_can_be_converted_alone() {
+    let base = scratch("select");
+    let from = fixture();
+    let from = from.to_str().unwrap();
+    let out = base.join("store");
+    let one = run(&[
+        "convert",
+        "--from",
+        from,
+        "--out",
+        out.to_str().unwrap(),
+        "--device-group",
+        "DG-STORE",
+    ]);
+    let stderr = text(&one.stderr);
+    assert!(one.status.success(), "{stderr}");
+    for line in [
+        "  All (from shared, above a selected device group)\n",
+        "  DG-BRANCH (from device group DG-BRANCH, above a selected device group)\n",
+        "  DG-STORE (from device group DG-STORE, selected)\n",
+        "note: 2 folder(s) are converted only because a selected device group is below them \
+         (`All`, `DG-BRANCH`); an import creates their objects and rules too \
+         (--device-group-only leaves their content out)\n",
+    ] {
+        assert!(stderr.contains(line), "missing {line:?} in\n{stderr}");
+    }
+    assert!(out.join("DG-STORE").is_dir() && out.join("DG-BRANCH").is_dir());
+
+    let out = base.join("branch-only");
+    let only = run(&[
+        "convert",
+        "--from",
+        from,
+        "--out",
+        out.to_str().unwrap(),
+        "--device-group",
+        "DG-BRANCH",
+        "--device-group-only",
+    ]);
+    let stderr = text(&only.stderr);
+    assert!(only.status.success(), "{stderr}");
+    for line in [
+        "  All (from shared, above a selected device group, folder only)\n",
+        "  DG-BRANCH (from device group DG-BRANCH, selected)\n",
+        "  DG-STORE (from device group DG-STORE, selected)\n",
+        "  All: nothing\n",
+        "needed: nat-rules name the services `TCP-8443`, which `shared` or a device group above \
+         defines and --device-group-only left out; the tenant must have them in the folder of \
+         the object that names them or above it\n",
+    ] {
+        assert!(stderr.contains(line), "missing {line:?} in\n{stderr}");
+    }
+    // The snapshot diffs clean against itself and holds nothing of `shared`.
+    let same = run(&["diff", out.to_str().unwrap(), out.to_str().unwrap()]);
+    assert!(same.status.success(), "{}", text(&same.stderr));
+    let shared = std::fs::read_to_string(out.join("All").join("addresses.yaml")).unwrap();
+    assert_eq!(shared, "[]\n");
+
+    // An unknown name: an error that lists the device groups, nothing written.
+    let out = base.join("unknown");
+    let unknown = run(&[
+        "convert",
+        "--from",
+        from,
+        "--out",
+        out.to_str().unwrap(),
+        "--device-group",
+        "DG-NONE",
+    ]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(
+        text(&unknown.stderr).contains(
+            "--device-group names `DG-NONE`, which is no device group of this config; the \
+             device groups are `DG-BRANCH`, `DG-STORE`"
+        ),
+        "{}",
+        text(&unknown.stderr)
+    );
+    assert!(!out.exists());
+
+    // `--device-group-only` alone is a usage error.
+    let out = base.join("usage");
+    let usage = run(&[
+        "convert",
+        "--from",
+        from,
+        "--out",
+        out.to_str().unwrap(),
+        "--device-group-only",
+    ]);
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(
+        text(&usage.stderr).contains("--device-group <NAME>"),
+        "{}",
+        text(&usage.stderr)
+    );
+    assert!(!out.exists());
+}

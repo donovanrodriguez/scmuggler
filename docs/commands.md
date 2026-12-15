@@ -583,6 +583,43 @@ a parent goes below `ngfw-shared`, the folder the UI calls All Firewalls.
 scmuggler convert --from panorama-running.xml --out ./pano-snapshot --map-device-group DG-EAST=East --device-group-prefix pano-
 ```
 
+`--device-group NAME` (repeatable) converts part of the config, so device
+groups can be migrated one at a time. It takes the Panorama name of a device
+group, before any mapping or prefix. The named device group is converted
+with every device group below it, and with what it inherits from: the device
+groups above it and `shared`. The other device groups are left out, and so
+are the template stacks and templates that only they reference:
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-east --device-group DG-EAST
+```
+
+The folder list says what each folder is, and a `note:` line names the
+folders that are converted only because a selected device group is below
+them. An import of the result creates their objects and rules too:
+
+```text
+folders:
+  All (from shared, above a selected device group)
+  DG-BRANCH (from device group DG-BRANCH, above a selected device group)
+  DG-STORE (from device group DG-STORE, selected)
+```
+
+`--device-group-only`, which needs `--device-group`, leaves the content of
+`shared` and of the device groups above the selected ones out. Their folders
+are kept, without objects, so the selected folders have a place, and the
+selected folders list no copies of what was left out:
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-east --device-group DG-EAST --device-group-only
+```
+
+A rule or other object of a selected device group can name an object that
+only `shared` or a device group above defines. Each such name is listed on a
+`needed:` line with the collection it is in, and the tenant must have it in
+that folder or above it before the import. A name that is no device group is
+an error that lists the device groups, and nothing is written.
+
 Rules in `All` also apply to Prisma Access, which a Panorama for firewalls
 never covered. When `shared` holds rules, `convert` says so in its output.
 Three flags move things:

@@ -2163,6 +2163,14 @@ pub struct Options {
     /// means `DEFAULT_DEVICE_GROUP_PARENT` when `shared` goes to the root,
     /// and the shared folder otherwise.
     pub device_group_parent: Option<String>,
+    /// `--device-group`: the Panorama names of the device groups to
+    /// convert. Empty means every device group. A named group brings the
+    /// groups below it, and `shared` and the groups above it come along,
+    /// because the selected ones inherit from them.
+    pub only_groups: Vec<String>,
+    /// `--device-group-only`: `shared` and the groups above the selected
+    /// ones keep their folders and lose their content.
+    pub selected_only: bool,
 }
 
 impl Options {
@@ -2210,6 +2218,22 @@ pub struct Report {
     /// that followed its interface down, `place_dependents`), by rule
     /// collection, kind, and the folder of the rules.
     pub template_names_below: BTreeMap<(&'static str, &'static str, String), BTreeSet<String>>,
+    /// With `--device-group`: what each folder is in the selection
+    /// (`ROLE_SELECTED`, `ROLE_ABOVE`, or `ROLE_FOLDER_ONLY`). Empty
+    /// without the flag.
+    pub roles: BTreeMap<String, &'static str>,
+    /// With `--device-group`: the number of device groups left out.
+    pub left_out_groups: usize,
+    /// The template stacks and templates that only left-out device groups
+    /// (or, with `--device-group-only`, groups that keep only their folder)
+    /// reference. They are left out by the user's choice, so they get no
+    /// line about a stack no device group references.
+    pub left_templates: BTreeSet<String>,
+    /// With `--device-group-only`: the objects that converted objects name
+    /// through a registry reference and that only `shared` or a device
+    /// group whose content was left out defines, by the collection of the
+    /// object that names them and the collection they are in.
+    pub left_out_names: BTreeMap<(&'static str, &'static str), BTreeSet<String>>,
 }
 
 impl Report {
@@ -2230,10 +2254,20 @@ impl Report {
         let mut out = String::new();
         out.push_str("folders:\n");
         for (folder, from) in &self.folders {
+            let role = match self.roles.get(folder) {
+                Some(role) => format!(", {role}"),
+                None => String::new(),
+            };
             out.push_str(&format!(
-                "  {} (from {})\n",
+                "  {} (from {}{role})\n",
                 printable(folder),
                 printable(from)
+            ));
+        }
+        if self.left_out_groups > 0 {
+            out.push_str(&format!(
+                "  left out: {} device group(s) that --device-group does not cover\n",
+                self.left_out_groups
             ));
         }
         out.push_str("converted:\n");
@@ -2259,6 +2293,18 @@ impl Report {
             out.push_str(&format!(
                 "needed: {collection} name the {kind} {}, which the conversion does not define \
                  in the folder of the rule or above it; the tenant must have them there\n",
+                names.join(", ")
+            ));
+        }
+        for ((collection, target), names) in &self.left_out_names {
+            let names: Vec<String> = names
+                .iter()
+                .map(|n| format!("`{}`", printable(n)))
+                .collect();
+            out.push_str(&format!(
+                "needed: {collection} name the {target} {}, which `shared` or a device group \
+                 above defines and --device-group-only left out; the tenant must have them in \
+                 the folder of the object that names them or above it\n",
                 names.join(", ")
             ));
         }
@@ -2336,6 +2382,15 @@ pub struct Converted {
     pub report: Report,
 }
 
+/// What `Report::roles` says of a folder a `--device-group` names or that
+/// is below a named one.
+pub const ROLE_SELECTED: &str = "selected";
+/// Of a folder that is converted in full because a selected one is below
+/// it.
+pub const ROLE_ABOVE: &str = "above a selected device group";
+/// Of a folder that `--device-group-only` keeps without its content.
+pub const ROLE_FOLDER_ONLY: &str = "above a selected device group, folder only";
+
 /// One container of the config and the folder it becomes.
 struct Container<'a> {
     element: Option<&'a Element>,
@@ -2381,7 +2436,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         bail!("the config has neither `shared` nor device groups, so this is no Panorama config");
     }
     let mut report = Report::default();
-    let mut containers = containers(root, opts, &mut report)?;
+    let (mut containers, omitted) = containers(root, opts, &mut report)?;
     let held = held_collections();
     let mut files: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
     let variables = variables(root, &containers, &mut report);
@@ -2407,6 +2462,9 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
             below: Some(parent.clone()),
             parent: Some(parent),
         };
+        if let Some(role) = report.roles.get(&containers[group].folder).copied() {
+            report.roles.insert(folder.folder.clone(), role);
+        }
         containers.insert(group + 1, folder);
     }
     if let Some(parent) = &opts.shared_parent {
@@ -2483,6 +2541,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
             note_template_names(c.name, found, &defined, below, &mut report);
         }
     }
+    note_left_out_names(&containers, &own, &omitted, &lines, &mut report);
     // As in a tenant's listing, a folder's file also holds the copies of
     // what the folders above it define, the folder nearest the root first
     // and before the folder's own rules. A post rulebase gets no copies,
@@ -3485,7 +3544,8 @@ fn template_items(
         for t in root.entries(&["devices", "entry", list]) {
             let name = t.attr("name").unwrap_or_default();
             let held = t.child("config").map_or(0, entries_below);
-            if held > 0 && !templates.used.contains(name) {
+            let left = report.left_templates.contains(name);
+            if held > 0 && !templates.used.contains(name) && !left {
                 report.not_converted.push(format!(
                     "{kind} `{}`: {held} entries, because no device group references it, so its \
                      config has no folder",
@@ -4519,6 +4579,73 @@ fn substitute_predefined_profiles(
     }
 }
 
+/// With `--device-group-only`: records under `Report::left_out_names` every
+/// object that a converted object names through a registry reference (or
+/// as a tag) and that only `omitted` defines, the containers whose content
+/// was left out. A name that the folder of the object or a folder above it
+/// defines in one of the reference's collections is not one of them.
+fn note_left_out_names(
+    containers: &[Container],
+    own: &[BTreeMap<&'static str, Vec<Value>>],
+    omitted: &[&Element],
+    lines: &[Vec<usize>],
+    report: &mut Report,
+) {
+    if omitted.is_empty() {
+        return;
+    }
+    // What the omitted containers define. Their own report is dropped: the
+    // user left them out.
+    let mut gone: HashSet<(&'static str, String)> = HashSet::new();
+    for element in omitted {
+        let mut walker = Walker::new("", "");
+        walker.walk(element, &[], None, false, &mut Report::default());
+        for (collection, items) in walker.finish() {
+            gone.extend(items.iter().map(|v| (collection, item_key(v))));
+        }
+    }
+    let defined: Vec<HashSet<(&'static str, String)>> = own
+        .iter()
+        .map(|m| {
+            m.iter()
+                .flat_map(|(c, list)| list.iter().map(move |v| (*c, item_key(v))))
+                .collect()
+        })
+        .collect();
+    const TAGS: &[&str] = &["tags"];
+    for (at, _) in containers.iter().enumerate() {
+        for (collection, items) in &own[at] {
+            let refs = client::collection_named(collection).map_or(&[][..], |(_, c)| c.refs);
+            let fields = refs.iter().map(|r| (r.field, r.to)).chain([("tag", TAGS)]);
+            for (field, to) in fields {
+                let parts: Vec<&str> = field.split('.').collect();
+                for item in items {
+                    let mut names = Vec::new();
+                    strings_below(item, &parts, &mut names);
+                    for name in names {
+                        let here = |t: &&'static str| {
+                            lines[at]
+                                .iter()
+                                .any(|&i| defined[i].contains(&(*t, name.to_string())))
+                        };
+                        if to.iter().any(here) {
+                            continue;
+                        }
+                        let left = to.iter().find(|t| gone.contains(&(**t, name.to_string())));
+                        if let Some(target) = left {
+                            report
+                                .left_out_names
+                                .entry((collection, target))
+                                .or_default()
+                                .insert(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The zones and the interfaces (names and `default_value`s) the folders
 /// at `indexes` define.
 fn names_in(
@@ -4664,7 +4791,7 @@ fn containers<'a>(
     root: &'a Element,
     opts: &Options,
     report: &mut Report,
-) -> Result<Vec<Container<'a>>> {
+) -> Result<(Vec<Container<'a>>, Vec<&'a Element>)> {
     let groups = root.entries(&["devices", "entry", "device-group"]);
     let parents: BTreeMap<&str, &str> = root
         .entries(&["readonly", "devices", "entry", "device-group"])
@@ -4732,7 +4859,77 @@ fn containers<'a>(
         );
     }
     ordered.sort_by_key(|(depth, name, _)| (*depth, *name));
+    // --device-group: the named groups and the groups below them are
+    // selected, and the groups above a selected one come along.
+    let selecting = !opts.only_groups.is_empty();
+    if let Some(unknown) = opts
+        .only_groups
+        .iter()
+        .find(|name| !known.contains(name.as_str()))
+    {
+        let names: Vec<String> = known
+            .iter()
+            .map(|n| format!("`{}`", printable(n)))
+            .collect();
+        bail!(
+            "--device-group names `{}`, which is no device group of this config; the device \
+             groups are {}",
+            printable(unknown),
+            names.join(", ")
+        );
+    }
+    let above = |dg: &str| -> Vec<&str> {
+        let mut line = Vec::new();
+        let mut at = dg;
+        while let Some(p) = parents.get(at).filter(|p| known.contains(**p)) {
+            line.push(*p);
+            at = p;
+        }
+        line
+    };
+    let named = |dg: &str| opts.only_groups.iter().any(|n| n == dg);
+    let selected: BTreeSet<&str> = known
+        .iter()
+        .copied()
+        .filter(|dg| !selecting || named(dg) || above(dg).iter().any(|a| named(a)))
+        .collect();
+    let came_along: BTreeSet<&str> = selected
+        .iter()
+        .flat_map(|dg| above(dg))
+        .filter(|a| !selected.contains(a))
+        .collect();
+    let mut omitted: Vec<&'a Element> = Vec::new();
+    let mut dropped: Vec<&'a Element> = Vec::new();
+    if selecting {
+        let role = match opts.selected_only {
+            true => ROLE_FOLDER_ONLY,
+            false => ROLE_ABOVE,
+        };
+        report.roles.insert(opts.shared_folder.clone(), role);
+        if opts.selected_only {
+            omitted.extend(out[0].element.take());
+        }
+    }
     for (_, name, g) in ordered {
+        if !selected.contains(name) && !came_along.contains(name) {
+            dropped.push(g);
+            report.left_out_groups += 1;
+            continue;
+        }
+        // A group above a selected one keeps its folder; with
+        // --device-group-only it loses its content.
+        let folder_only = opts.selected_only && came_along.contains(name);
+        if selecting {
+            let role = match (selected.contains(name), folder_only) {
+                (true, _) => ROLE_SELECTED,
+                (false, true) => ROLE_FOLDER_ONLY,
+                (false, false) => ROLE_ABOVE,
+            };
+            report.roles.insert(folder_of(name), role);
+        }
+        if folder_only {
+            omitted.push(g);
+        }
         // A top device group sees the shared folder and is defined below
         // the device-group parent, which may be another folder.
         let top = (opts.shared_folder.clone(), group_parent.clone());
@@ -4754,7 +4951,7 @@ fn containers<'a>(
             .map(|d| d.text.clone())
             .filter(|d| !d.is_empty());
         out.push(Container {
-            element: Some(g),
+            element: (!folder_only).then_some(g),
             from: format!("device group {name}"),
             folder: folder_of(name),
             parent: Some(parent),
@@ -4873,7 +5070,67 @@ fn containers<'a>(
             printable(&group_parent)
         );
     }
-    Ok(out)
+    if selecting {
+        // The stacks and templates that only groups without converted
+        // content reference are left out with them.
+        let stacks = root.entries(&["devices", "entry", "template-stack"]);
+        let referenced = |groups: &mut dyn Iterator<Item = &'a Element>| -> BTreeSet<String> {
+            let mut names = BTreeSet::new();
+            for group in groups {
+                let refs = group.child("reference-templates").map(Element::members);
+                for name in refs.unwrap_or_default() {
+                    names.insert(name.to_string());
+                    let stack = stacks.iter().find(|s| s.attr("name") == Some(name));
+                    let members = stack
+                        .and_then(|s| s.child("templates"))
+                        .map(Element::members);
+                    names.extend(members.unwrap_or_default().into_iter().map(str::to_string));
+                }
+            }
+            names
+        };
+        let kept = referenced(&mut out.iter().skip(1).filter_map(|c| c.element));
+        let left = referenced(&mut dropped.iter().chain(&omitted).copied());
+        report.left_templates = left.difference(&kept).cloned().collect();
+        let folders = |role: &str| -> Vec<String> {
+            let mut names: Vec<String> = out
+                .iter()
+                .filter(|c| report.roles.get(&c.folder).copied() == Some(role))
+                .map(|c| format!("`{}`", printable(&c.folder)))
+                .collect();
+            names.dedup();
+            names
+        };
+        let along = folders(ROLE_ABOVE);
+        if !along.is_empty() {
+            report.notes.push(format!(
+                "{} folder(s) are converted only because a selected device group is below \
+                 them ({}); an import creates their objects and rules too \
+                 (--device-group-only leaves their content out)",
+                along.len(),
+                along.join(", ")
+            ));
+        }
+        let bare = folders(ROLE_FOLDER_ONLY);
+        if !bare.is_empty() {
+            report.notes.push(format!(
+                "--device-group-only: the content of {} folder(s) above the selected device \
+                 groups is left out ({}); the folders are kept so the selected ones have a \
+                 place, and what the selected objects name there is listed under `needed:`",
+                bare.len(),
+                bare.join(", ")
+            ));
+        }
+        if report.left_out_groups > 0 || !report.left_templates.is_empty() {
+            report.notes.push(format!(
+                "{} device group(s) and {} template stack(s) or template(s) that only \
+                 left-out device groups reference are left out (--device-group)",
+                report.left_out_groups,
+                report.left_templates.len()
+            ));
+        }
+    }
+    Ok((out, omitted))
 }
 
 /// Converts the elements below one container (or one template root) into
@@ -5528,7 +5785,12 @@ fn variables(
     }
     for (i, s) in stacks.iter().enumerate() {
         let n = vars_of(s).len();
-        if n > 0 && !used_stacks.contains(&i) {
+        let left = |e: &Element| {
+            report
+                .left_templates
+                .contains(e.attr("name").unwrap_or_default())
+        };
+        if n > 0 && !used_stacks.contains(&i) && !left(s) {
             report.not_converted.push(format!(
                 "template stack `{}`: {n} variable(s), because no device group references it",
                 printable(s.attr("name").unwrap_or_default())
@@ -5537,7 +5799,10 @@ fn variables(
     }
     for (j, t) in templates.iter().enumerate() {
         let n = vars_of(t).len();
-        if n > 0 && !used_templates.contains(&j) {
+        let left = report
+            .left_templates
+            .contains(t.attr("name").unwrap_or_default());
+        if n > 0 && !used_templates.contains(&j) && !left {
             report.not_converted.push(format!(
                 "template `{}`: {n} variable(s), because no device group references a stack \
                  that holds it",
@@ -10898,6 +11163,420 @@ mod dependents29 {
             }
         }
         assert_eq!(rules, 1);
+    }
+}
+
+/// `--device-group` and `--device-group-only` (roadmap item 29).
+#[cfg(test)]
+mod selection29 {
+    use super::*;
+    use crate::json::json;
+
+    fn defaults() -> Options {
+        Options {
+            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            ..Options::default()
+        }
+    }
+
+    fn only(names: &[&str]) -> Options {
+        Options {
+            only_groups: names.iter().map(|n| n.to_string()).collect(),
+            ..defaults()
+        }
+    }
+
+    fn folder_only(names: &[&str]) -> Options {
+        Options {
+            selected_only: true,
+            ..only(names)
+        }
+    }
+
+    fn address(name: &str) -> String {
+        format!("<address><entry name='{name}'><fqdn>{name}.example.com</fqdn></entry></address>")
+    }
+
+    fn template(name: &str) -> String {
+        format!(
+            "<entry name='{name}'><config><devices><entry name='localhost.localdomain'>\
+             <network><interface><loopback><units><entry name='loopback.1'><comment>{name}\
+             </comment></entry></units></loopback></interface></network></entry></devices>\
+             </config><variable><entry name='$v-{name}'><type><fqdn>v.example.com</fqdn></type>\
+             </entry></variable></entry>"
+        )
+    }
+
+    fn group(name: &str, template: &str, more: &str) -> String {
+        let refs = match template {
+            "" => String::new(),
+            t => format!("<reference-templates><member>{t}</member></reference-templates>"),
+        };
+        format!(
+            "<entry name='{name}'>{refs}{}{more}</entry>",
+            address(&format!("addr-{name}"))
+        )
+    }
+
+    /// `shared`, and this tree of device groups: DG-P above DG-A and DG-B,
+    /// DG-A above DG-A1, and DG-X alone. DG-P, DG-A1, and DG-B reference a
+    /// template of their own and DG-X a stack; DG-A references none.
+    /// DG-A has a rule that names an address of `shared`, one of DG-P, and
+    /// one of its own, and a tag of `shared`.
+    fn tree() -> Element {
+        let rule = "<pre-rulebase><security><rules><entry name='R'><from><member>any</member>\
+                    </from><to><member>any</member></to><source><member>addr-shared</member>\
+                    <member>addr-DG-P</member><member>addr-DG-A</member></source><destination>\
+                    <member>any</member></destination><application><member>any</member>\
+                    </application><service><member>any</member></service><action>allow</action>\
+                    <tag><member>t-shared</member></tag></entry></rules></security>\
+                    </pre-rulebase>";
+        let groups: String = [
+            group("DG-P", "T-P", ""),
+            group("DG-A", "", rule),
+            group("DG-A1", "T-A1", ""),
+            group("DG-B", "T-B", ""),
+            group("DG-X", "S-X", ""),
+        ]
+        .concat();
+        let templates: String = ["T-P", "T-A1", "T-B", "T-X"]
+            .iter()
+            .map(|t| template(t))
+            .collect();
+        xml::parse(&format!(
+            "<config><shared>{}<tag><entry name='t-shared'/></tag></shared><devices>\
+             <entry name='localhost.localdomain'><device-group>{groups}</device-group>\
+             <template>{templates}</template><template-stack><entry name='S-X'><templates>\
+             <member>T-X</member></templates></entry></template-stack></entry></devices>\
+             <readonly><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG-P'/><entry name='DG-X'/>\
+             <entry name='DG-A'><parent-dg>DG-P</parent-dg></entry>\
+             <entry name='DG-B'><parent-dg>DG-P</parent-dg></entry>\
+             <entry name='DG-A1'><parent-dg>DG-A</parent-dg></entry>\
+             </device-group></entry></devices></readonly></config>",
+            address("addr-shared")
+        ))
+        .unwrap()
+    }
+
+    fn folders(c: &Converted) -> Vec<(&str, Option<&str>)> {
+        let roles = &c.report.roles;
+        let named = c.report.folders.iter();
+        named
+            .map(|(f, _)| (f.as_str(), roles.get(f).copied()))
+            .collect()
+    }
+
+    fn own(c: &Converted, dir: &str, collection: &str) -> Vec<String> {
+        let file = c
+            .files
+            .iter()
+            .find(|(d, n, _)| d == dir && *n == collection);
+        let items = file
+            .map(|(_, _, items)| items.as_slice())
+            .unwrap_or_default();
+        items
+            .iter()
+            .filter(|v| v["folder"] == json!(dir))
+            .map(|v| v["name"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn defined(c: &Converted) -> Vec<String> {
+        let setup = c
+            .files
+            .iter()
+            .find(|(d, _, _)| d == "tenant/setup")
+            .unwrap();
+        setup
+            .2
+            .iter()
+            .map(|v| v["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Without the flag every device group is converted and the output
+    /// says nothing of a selection.
+    #[test]
+    fn without_the_flag_everything_is_converted_as_before() {
+        let c = convert(&tree(), &defaults()).unwrap();
+        let names: Vec<&str> = folders(&c).iter().map(|(f, _)| *f).collect();
+        assert_eq!(
+            names,
+            [
+                "All",
+                "DG-P",
+                "DG-P-firewalls",
+                "DG-X",
+                "DG-A",
+                "DG-B",
+                "DG-A1"
+            ]
+        );
+        assert!(c.report.roles.is_empty() && c.report.left_out_groups == 0);
+        assert!(c.report.left_templates.is_empty());
+        let text = c.report.render(true);
+        assert!(
+            !text.contains("selected") && !text.contains("left out: "),
+            "{text}"
+        );
+        assert!(c.report.notes.iter().all(|n| !n.contains("--device-group")));
+    }
+
+    #[test]
+    fn a_leaf_brings_the_groups_above_it_and_shared() {
+        let c = convert(&tree(), &only(&["DG-A1"])).unwrap();
+        assert_eq!(
+            folders(&c),
+            [
+                ("All", Some(ROLE_ABOVE)),
+                ("DG-P", Some(ROLE_ABOVE)),
+                ("DG-P-firewalls", Some(ROLE_ABOVE)),
+                ("DG-A", Some(ROLE_ABOVE)),
+                ("DG-A1", Some(ROLE_SELECTED)),
+            ]
+        );
+        assert_eq!(c.report.left_out_groups, 2);
+        assert_eq!(
+            c.manifest.filter,
+            ["All", "DG-P", "DG-P-firewalls", "DG-A", "DG-A1"]
+        );
+        assert_eq!(defined(&c), ["DG-A", "DG-A1", "DG-P", "DG-P-firewalls"]);
+        // The groups above are converted in full, with their templates.
+        assert_eq!(own(&c, "All", "addresses"), ["addr-shared"]);
+        assert_eq!(own(&c, "DG-P", "addresses"), ["addr-DG-P"]);
+        assert_eq!(own(&c, "DG-A", "security-rules"), ["R"]);
+        assert_eq!(own(&c, "DG-P-firewalls", "variables"), ["$v-T-P"]);
+        assert_eq!(own(&c, "DG-A1", "variables"), ["$v-T-A1"]);
+        // Nothing of the groups left out, and no line that calls their
+        // templates unreferenced.
+        let all = c.files.iter().flat_map(|(_, _, items)| items.iter());
+        let text: String = all.map(Value::to_string).collect();
+        assert!(!text.contains("DG-B") && !text.contains("DG-X"), "{text}");
+        assert!(!text.contains("T-B") && !text.contains("T-X"), "{text}");
+        let lines = &c.report.not_converted;
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.contains("no device group references")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            c.report.notes,
+            [
+                "3 folder(s) are converted only because a selected device group is below them \
+                 (`All`, `DG-P`, `DG-A`); an import creates their objects and rules too \
+                 (--device-group-only leaves their content out)",
+                "2 device group(s) and 3 template stack(s) or template(s) that only left-out \
+                 device groups reference are left out (--device-group)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_middle_group_brings_its_subtree_and_what_is_above_it() {
+        let c = convert(&tree(), &only(&["DG-A"])).unwrap();
+        assert_eq!(
+            folders(&c),
+            [
+                ("All", Some(ROLE_ABOVE)),
+                ("DG-P", Some(ROLE_ABOVE)),
+                ("DG-P-firewalls", Some(ROLE_ABOVE)),
+                ("DG-A", Some(ROLE_SELECTED)),
+                ("DG-A1", Some(ROLE_SELECTED)),
+            ]
+        );
+        assert_eq!(c.report.left_out_groups, 2);
+    }
+
+    #[test]
+    fn two_names_select_two_branches() {
+        let c = convert(&tree(), &only(&["DG-B", "DG-X"])).unwrap();
+        assert_eq!(
+            folders(&c),
+            [
+                ("All", Some(ROLE_ABOVE)),
+                ("DG-P", Some(ROLE_ABOVE)),
+                ("DG-P-firewalls", Some(ROLE_ABOVE)),
+                ("DG-X", Some(ROLE_SELECTED)),
+                ("DG-B", Some(ROLE_SELECTED)),
+            ]
+        );
+        assert_eq!(c.report.left_out_groups, 2);
+        // The stack of DG-X and its template are converted.
+        assert_eq!(own(&c, "DG-X", "variables"), ["$v-T-X"]);
+        let left: Vec<&str> = c.report.left_templates.iter().map(String::as_str).collect();
+        assert_eq!(left, ["T-A1"]);
+    }
+
+    /// A named group above another named one covers it: the whole subtree
+    /// of the upper one is selected.
+    #[test]
+    fn a_name_above_another_name_selects_the_whole_subtree() {
+        let c = convert(&tree(), &only(&["DG-A1", "DG-P"])).unwrap();
+        assert_eq!(
+            folders(&c),
+            [
+                ("All", Some(ROLE_ABOVE)),
+                ("DG-P", Some(ROLE_SELECTED)),
+                ("DG-P-firewalls", Some(ROLE_SELECTED)),
+                ("DG-A", Some(ROLE_SELECTED)),
+                ("DG-B", Some(ROLE_SELECTED)),
+                ("DG-A1", Some(ROLE_SELECTED)),
+            ]
+        );
+        assert_eq!(c.report.left_out_groups, 1);
+        assert_eq!(
+            c.report.notes,
+            [
+                "1 folder(s) are converted only because a selected device group is below them \
+                 (`All`); an import creates their objects and rules too (--device-group-only \
+                 leaves their content out)",
+                "1 device group(s) and 2 template stack(s) or template(s) that only left-out \
+                 device groups reference are left out (--device-group)",
+            ]
+        );
+    }
+
+    /// The names are Panorama names, also when the folders get other names.
+    #[test]
+    fn the_names_are_panorama_names_before_mapping_and_prefix() {
+        let opts = Options {
+            prefix: "pan-".to_string(),
+            device_groups: vec![("DG-A1".to_string(), "Leaf".to_string())],
+            ..only(&["DG-A1"])
+        };
+        let c = convert(&tree(), &opts).unwrap();
+        assert_eq!(
+            folders(&c),
+            [
+                ("All", Some(ROLE_ABOVE)),
+                ("pan-DG-P", Some(ROLE_ABOVE)),
+                ("pan-DG-P-firewalls", Some(ROLE_ABOVE)),
+                ("pan-DG-A", Some(ROLE_ABOVE)),
+                ("Leaf", Some(ROLE_SELECTED)),
+            ]
+        );
+        let Err(e) = convert(&tree(), &only(&["pan-DG-A"])) else {
+            panic!("a folder name was taken for a device group");
+        };
+        assert!(e.to_string().starts_with("--device-group names `pan-DG-A`"));
+    }
+
+    #[test]
+    fn a_name_that_is_no_device_group_is_an_error_that_lists_the_groups() {
+        let Err(e) = convert(&tree(), &only(&["DG-A", "DG\u{202e}Z"])) else {
+            panic!("converted");
+        };
+        assert_eq!(
+            e.to_string(),
+            "--device-group names `DG\\u{202e}Z`, which is no device group of this config; the \
+             device groups are `DG-A`, `DG-A1`, `DG-B`, `DG-P`, `DG-X`"
+        );
+    }
+
+    /// A group left out is not checked for a folder name every tenant has.
+    #[test]
+    fn a_group_left_out_is_not_checked_for_its_folder_name() {
+        let doc = "<config><shared/><devices><entry name='p'><device-group>\
+                   <entry name='Mobile Users'/><entry name='DG'/></device-group></entry>\
+                   </devices></config>";
+        let root = xml::parse(doc).unwrap();
+        assert!(convert(&root, &defaults()).is_err());
+        let c = convert(&root, &only(&["DG"])).unwrap();
+        assert_eq!(c.report.left_out_groups, 1);
+        assert!(convert(&root, &only(&["Mobile Users"])).is_err());
+    }
+
+    /// `--device-group-only`: the folders above keep their place and lose
+    /// their content, the selected group keeps its template config, and
+    /// what its objects name in the content that was left out is listed.
+    #[test]
+    fn folder_only_leaves_out_the_content_above_and_lists_what_is_needed() {
+        let c = convert(&tree(), &folder_only(&["DG-A"])).unwrap();
+        assert_eq!(
+            folders(&c),
+            [
+                ("All", Some(ROLE_FOLDER_ONLY)),
+                ("DG-P", Some(ROLE_FOLDER_ONLY)),
+                ("DG-A", Some(ROLE_SELECTED)),
+                ("DG-A1", Some(ROLE_SELECTED)),
+            ]
+        );
+        // The chain of folders is still defined.
+        assert_eq!(defined(&c), ["DG-A", "DG-A1", "DG-P"]);
+        for dir in ["All", "DG-P"] {
+            let held: usize = c
+                .files
+                .iter()
+                .filter(|(d, _, _)| d == dir)
+                .map(|(_, _, items)| items.len())
+                .sum();
+            assert_eq!(held, 0, "{dir}");
+        }
+        // The selected folder lists no copy of what was left out.
+        let listed = &c
+            .files
+            .iter()
+            .find(|(d, n, _)| d == "DG-A" && *n == "addresses")
+            .unwrap()
+            .2;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(own(&c, "DG-A", "addresses"), ["addr-DG-A"]);
+        // The template config of a selected group stays, and the one of
+        // a group that keeps only its folder is left out with it.
+        assert_eq!(own(&c, "DG-A1", "variables"), ["$v-T-A1"]);
+        assert_eq!(own(&c, "DG-A1", "loopback-interfaces"), ["$loopback.1"]);
+        assert!(c.report.folders.iter().all(|(f, _)| f != "DG-P-firewalls"));
+
+        // A selected group that references a stack keeps it.
+        let x = convert(&tree(), &folder_only(&["DG-X"])).unwrap();
+        assert_eq!(
+            folders(&x),
+            [
+                ("All", Some(ROLE_FOLDER_ONLY)),
+                ("DG-X", Some(ROLE_SELECTED))
+            ]
+        );
+        assert_eq!(own(&x, "DG-X", "variables"), ["$v-T-X"]);
+        assert_eq!(x.report.left_out_groups, 4);
+        let text = c.report.render(true);
+        for line in [
+            "  All (from shared, above a selected device group, folder only)\n",
+            "  DG-A (from device group DG-A, selected)\n",
+            "  left out: 2 device group(s) that --device-group does not cover\n",
+            "needed: security-rules name the addresses `addr-DG-P`, `addr-shared`, which \
+             `shared` or a device group above defines and --device-group-only left out; the \
+             tenant must have them in the folder of the object that names them or above it\n",
+            "needed: security-rules name the tags `t-shared`, which `shared` or a device group \
+             above defines and --device-group-only left out; the tenant must have them in the \
+             folder of the object that names them or above it\n",
+            "note: --device-group-only: the content of 2 folder(s) above the selected device \
+             groups is left out (`All`, `DG-P`); the folders are kept so the selected ones \
+             have a place, and what the selected objects name there is listed under \
+             `needed:`\n",
+            "note: 2 device group(s) and 4 template stack(s) or template(s) that only left-out \
+             device groups reference are left out (--device-group)\n",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in\n{text}");
+        }
+        assert!(!text.contains("addr-DG-A`"), "{text}");
+        assert!(!text.contains("no device group references"), "{text}");
+    }
+
+    /// Without `--device-group-only` nothing is listed as needed: what the
+    /// rule names is converted above it.
+    #[test]
+    fn a_selection_with_its_ancestors_needs_nothing() {
+        let c = convert(&tree(), &only(&["DG-A"])).unwrap();
+        assert!(c.report.left_out_names.is_empty());
+        let listed = &c
+            .files
+            .iter()
+            .find(|(d, n, _)| d == "DG-A" && *n == "addresses")
+            .unwrap()
+            .2;
+        assert_eq!(listed.len(), 3, "{listed:?}");
     }
 }
 

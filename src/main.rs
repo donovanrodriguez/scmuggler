@@ -219,6 +219,16 @@ enum Command {
         /// that --map-device-group does not name
         #[arg(long, value_name = "TEXT", default_value = "")]
         device_group_prefix: String,
+        /// Convert only this device group, the device groups below it, and
+        /// what it inherits from: the device groups above it and `shared`
+        /// (repeatable). The name is the Panorama name
+        #[arg(long = "device-group", value_name = "NAME")]
+        device_groups: Vec<String>,
+        /// With --device-group, leave out the content of `shared` and of
+        /// the device groups above the selected ones; their folders are
+        /// kept so the selected folders have a place
+        #[arg(long, requires = "device_groups")]
+        device_group_only: bool,
         /// List every part and field of the config that was not converted,
         /// with the reason
         #[arg(long)]
@@ -378,6 +388,8 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             device_group_parent,
             map_device_groups,
             device_group_prefix,
+            device_groups,
+            device_group_only,
             verbose,
         } => panorama::run(
             &from,
@@ -388,6 +400,8 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
                 device_group_parent,
                 device_groups: panorama::parse_maps(&map_device_groups)?,
                 prefix: device_group_prefix,
+                only_groups: device_groups,
+                selected_only: device_group_only,
             },
             verbose,
         ),

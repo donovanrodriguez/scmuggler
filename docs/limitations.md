@@ -22,6 +22,12 @@ mislead.
   subinterfaces, and layer 2 subinterfaces follow the same rules and were
   never checked. An import of a converted snapshot only creates, so it
   never brings an existing object of the same name in line with Panorama.
+- `convert --device-group` converts the device groups above a selected one
+  and `shared` in full, so an import of the result also creates their
+  objects and rules. With `--device-group-only` they are left out, and the
+  `needed:` lines list what the selected objects name there by the fields
+  scmuggler follows as references; a name in an expression or in a field it
+  does not follow is not listed.
 - The 157 collections under [Collections](collections.md), the folder, snippet, and label
   definitions, the two AI Security collections, and the 19 collections under
   [Other tenant-level products](tenant-level.md#other-tenant-level-products) are handled. Not handled:
