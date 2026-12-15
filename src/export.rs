@@ -213,6 +213,7 @@ fn export_into(
         client,
         tsg_id,
         &staging.path,
+        out,
         only,
         wanted,
         previous.as_ref(),
@@ -378,11 +379,15 @@ fn write_snapshot(
     client: &mut ScmClient,
     tsg_id: &str,
     out: &Path,
+    held_in: &Path,
     only: &[String],
     wanted: &Wanted,
     previous: Option<&Manifest>,
 ) -> Result<IdMap> {
     let pulled = pull(client, tsg_id, only, wanted, Purpose::Export { previous })?;
+    if previous.is_some() {
+        ensure_no_parent_dropped(held_in, &pulled.refused_parents)?;
+    }
     for (dir, collection, items) in &pulled.files {
         snapshot::write_collection(&out.join(dir), collection, items)?;
     }
@@ -466,6 +471,55 @@ pub struct Pulled {
     /// they were printed to stderr. Only tests read it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub tenant_warnings: Vec<String>,
+    /// The objects that did not answer the listing of a collection below
+    /// them, while others did (see `RefusedParents`).
+    pub refused_parents: Vec<RefusedParents>,
+}
+
+/// The parents that answered the listing of a tenant-level collection
+/// below them with a refusal (`ScmClient::list_within`), so the snapshot
+/// holds nothing of them for that collection: the directory of the API,
+/// the collection, the key an item names its parent under, and the names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedParents {
+    pub dir: String,
+    pub collection: &'static str,
+    pub key: &'static str,
+    pub parents: Vec<String>,
+}
+
+/// Fails when the snapshot in `held_in` holds, for a collection of
+/// `refused`, an object of a parent that did not answer this time. The
+/// refusal may be a passing failure, and replacing the snapshot would drop
+/// that config without a difference to show for it, as for a collection
+/// that turns unavailable.
+fn ensure_no_parent_dropped(held_in: &Path, refused: &[RefusedParents]) -> Result<()> {
+    for r in refused {
+        let dir = held_in.join(&r.dir);
+        let Some(items) = snapshot::read_collection_if_present(&dir, r.collection)? else {
+            continue;
+        };
+        let lost: BTreeSet<&str> = items
+            .iter()
+            .filter_map(|item| item.get(r.key).and_then(Value::as_str))
+            .filter(|parent| r.parents.iter().any(|p| p == parent))
+            .collect();
+        if !lost.is_empty() {
+            let names: Vec<String> = lost
+                .iter()
+                .map(|n| format!("`{}`", crate::text::printable(n)))
+                .collect();
+            bail!(
+                "the API now refuses to list {}/{} for {}, and the snapshot in --out holds \
+                 objects of it there; the previous snapshot is unchanged. If that config is \
+                 gone from the tenant, export to another directory",
+                crate::text::printable(&r.dir),
+                r.collection,
+                names.join(", ")
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Raw listings of tenant-level collections, by API and collection, that
@@ -935,6 +989,7 @@ pub fn pull(
     // Tenant-level config belongs to no folder, so a pull that is limited
     // to some folders leaves it out.
     let mut tenant_warnings: Vec<String> = Vec::new();
+    let mut refused_parents: Vec<RefusedParents> = Vec::new();
     let tenant = match read_tenant {
         true => Some(pull_tenant(
             client,
@@ -945,6 +1000,7 @@ pub fn pull(
             &mut files,
             &mut ids,
             &mut tenant_warnings,
+            &mut refused_parents,
         )?),
         false => None,
     };
@@ -975,6 +1031,7 @@ pub fn pull(
         tree,
         warnings,
         tenant_warnings,
+        refused_parents,
     })
 }
 
@@ -1099,6 +1156,7 @@ fn pull_tenant(
     files: &mut Vec<(String, &'static str, Vec<Value>)>,
     ids: &mut IdMap,
     warnings: &mut Vec<String>,
+    refused: &mut Vec<RefusedParents>,
 ) -> Result<Vec<TenantEntry>> {
     let mut entries = Vec::new();
     for api in scope::TENANT_APIS {
@@ -1156,6 +1214,8 @@ fn pull_tenant(
                 continue;
             }
             eprint!("{verb} tenant {}/{} ... ", api.name, c.name);
+            let mut partial: Vec<String> = Vec::new();
+            let mut gave_nothing = None;
             let listed = match (listed_ahead.remove(&(api.name, c.name)), c.within) {
                 (Some(raw), _) => Ok(raw),
                 (None, None) => client.list_tenant(api, c),
@@ -1168,17 +1228,64 @@ fn pull_tenant(
                             (!id.is_empty()).then(|| (id.clone(), name.to_string()))
                         })
                         .collect();
-                    client.list_within(api, c, &parents)
+                    client.list_within(api, c, &parents).map(|(raw, silent)| {
+                        if !silent.is_empty() {
+                            gave_nothing = Some((within, parents.len(), silent));
+                        }
+                        raw
+                    })
                 }
             };
+            // The parents that answered the listing with a refusal while
+            // others answered it. Their names are in the warning, and the
+            // caller checks them against the snapshot it replaces.
+            if let Some((within, asked, silent)) = gave_nothing {
+                let shown: Vec<String> = silent.iter().map(|n| crate::text::printable(n)).collect();
+                let names = match shown.len() {
+                    0..=5 => shown.join(", "),
+                    n => format!("{}, and {} more", shown[..3].join(", "), n - 3),
+                };
+                warn(
+                    warnings,
+                    format!(
+                        "warning: tenant {}/{}: {} of the {asked} objects of {} answered this \
+                         listing with a refusal ({names}); the snapshot holds nothing of them \
+                         for this collection, which may mean that they have none or that the \
+                         listing failed for them",
+                        api.name,
+                        c.name,
+                        silent.len(),
+                        crate::diff::tenant_subject(api.name, Some(within.parent)),
+                    ),
+                );
+                refused.push(RefusedParents {
+                    dir: snapshot::tenant_dir(api.name),
+                    collection: c.name,
+                    key: within.key,
+                    parents: silent,
+                });
+            }
             let listed = listed.and_then(|mut raw| {
                 let archived = |item: &Value| c.archived.is_some_and(|gone| gone(item));
                 raw.retain(|item| c.holds(item) && !archived(item));
                 if !c.detail.is_empty() {
-                    client.tenant_details(api, c, &mut raw)?;
+                    let short = client.tenant_details(api, c, &mut raw)?;
+                    partial.extend(short);
                 }
                 Ok(raw)
             });
+            // A list inside an object that could not be read to its end is
+            // in the snapshot with its total, and the export says so.
+            for line in partial.drain(..) {
+                warn(
+                    warnings,
+                    format!(
+                        "warning: tenant {}/{}: {line}; the snapshot holds what was read next \
+                         to the total, and a comparison sees only that part",
+                        api.name, c.name
+                    ),
+                );
+            }
             match listed {
                 Ok(mut raw) => {
                     c.own_tenant(&mut raw, tsg);
@@ -8390,8 +8497,11 @@ mod tests {
             );
             // Each policy fixture lists two rules and a section.
             for body in [sign_in, security, access, customization] {
-                t.respond_detail("browser", 200, &body)
-                    .respond_detail("browser", 200, "{}");
+                t.respond_detail("browser", 200, &body).respond_detail(
+                    "browser",
+                    200,
+                    &rule_by_id(r#""x": 1"#),
+                );
             }
         }
 
@@ -8445,7 +8555,7 @@ mod tests {
             assert_eq!(
                 file("tenant/airs-red-teaming/adapters.yaml"),
                 "- description: example-description\n  name: example-adapter\n  script_b64: \
-                 ZXhhbXBsZQ==\n  variables:\n    - key: API_BASE\n      type: VAR\n      value: \
+                 <secret not exported>\n  variables:\n    - key: API_BASE\n      type: VAR\n      value: \
                  <secret not exported>\n    - key: API_KEY\n      type: SECRET\n      value: \
                  <secret not exported>\n"
             );
@@ -8705,6 +8815,362 @@ mod tests {
             queue_sdwan(&t, "site-hubclusters", &[(429, "slow down")]);
             let out = scratch("item28-site-429");
             assert!(export(&mut client, "0", &out, &[]).is_err());
+        }
+
+        // ---- review of item 28, second part (rev28) ----
+
+        fn pulled(client: &mut ScmClient, previous: Option<&Manifest>) -> Result<Pulled> {
+            pull(client, "0", &[], &DEFAULT, Purpose::Export { previous })
+        }
+
+        fn browser_file(text_of: &Pulled, name: &str) -> String {
+            let (_, _, items) = text_of
+                .files
+                .iter()
+                .find(|(dir, c, _)| dir == "tenant/browser" && *c == name)
+                .unwrap_or_else(|| panic!("no file {name}"));
+            crate::yaml::emit(&Value::Array(items.clone()))
+        }
+
+        /// A custom HTTP header that the browser adds to requests is how a
+        /// site tells the managed browser from any other, so its value is
+        /// a shared secret, as the header values of an HTTP server profile
+        /// are. The extension configuration is free-form JSON.
+        #[test]
+        fn rev28_the_value_of_a_custom_http_header_of_a_browser_rule_is_hidden() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            let sign_in = rule_by_id(r#""action": "prompt""#);
+            let security = rule_by_id(r#""controls": {"cast": {"action": "block"}}"#);
+            let access = rule_by_id(
+                r#""access": {"action": "allow"},
+                "dataControls": {"customHttpHeader": {"mode": "enabled",
+                    "customHeaderName": "X-Managed-Browser",
+                    "customHeaderValue": "example-secret-value"}}"#,
+            );
+            let customization = rule_by_id(
+                r#""controls": {"customHttpHeader": {"mode": "enabled",
+                    "customHeaderName": "X-Managed-Browser",
+                    "customHeaderValue": "example-secret-value"},
+                  "extensionForceInstall": {"extensions": [{"id": "example-extension-id",
+                    "customConfiguration": "{\"licenseKey\": \"example-secret-value\"}"}]}}"#,
+            );
+            for body in [sign_in, security, access, customization] {
+                t.respond_detail("browser", 200, &body).respond_detail(
+                    "browser",
+                    200,
+                    &rule_by_id(r#""x": 1"#),
+                );
+            }
+            let got = pulled(&mut client, None).unwrap();
+            for name in ["access-and-data-policy", "customization-policy"] {
+                let text = browser_file(&got, name);
+                assert!(text.contains("X-Managed-Browser"), "{name}: {text}");
+                assert!(
+                    !text.contains("example-secret-value"),
+                    "{name} holds a secret:\n{text}"
+                );
+            }
+        }
+
+        /// `dlp.profileId` is the id of an Enterprise DLP data profile of
+        /// this tenant (spec: "the same value returned by EDLP GET
+        /// /v2/api/data-profiles"). `dataControls.dlpProfileId` is declared
+        /// under `id_keys`; this one is not.
+        #[test]
+        fn rev28_the_dlp_profile_id_of_a_browser_rule_is_a_declared_id() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            let plain = rule_by_id(r#""action": "prompt""#);
+            let access = rule_by_id(
+                r#""access": {"action": "allow"},
+                   "dlp": {"profileId": "11995025", "detectionConfidence": "high"}"#,
+            );
+            for body in [plain.clone(), plain.clone(), access, plain] {
+                t.respond_detail("browser", 200, &body).respond_detail(
+                    "browser",
+                    200,
+                    &rule_by_id(r#""x": 1"#),
+                );
+            }
+            let got = pulled(&mut client, None).unwrap();
+            let (_, _, items) = got
+                .files
+                .iter()
+                .find(|(dir, c, _)| dir == "tenant/browser" && *c == "access-and-data-policy")
+                .unwrap();
+            let policy = scope::api("browser")
+                .and_then(|a| a.collection("access-and-data-policy"))
+                .unwrap();
+            let text = browser_file(&got, "access-and-data-policy");
+            let kept = text.contains("11995025");
+            let declared = items.iter().any(|rule| policy.holds_ids(rule));
+            assert!(
+                !kept || declared,
+                "an id of another object is in the snapshot and no id key declares it:\n{text}"
+            );
+        }
+
+        /// An answer by id that is not the shape scmuggler expects must
+        /// not give a file that looks complete: here the resolver answers
+        /// without the `item` wrapper.
+        #[test]
+        fn rev28_a_detail_answer_of_another_shape_is_not_taken_as_no_detail() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            t.respond_detail(
+                "adns",
+                200,
+                r#"{"id": "00000000-0000-4000-8000-000000000005", "name": "example-fqdns",
+                    "fqdns": {"data": ["a.example.com"], "limit": 100, "offset": 0, "total": 1}}"#,
+            );
+            let got = pulled(&mut client, None);
+            let Ok(got) = got else { return };
+            let (_, _, items) = got
+                .files
+                .iter()
+                .find(|(dir, c, _)| dir == "tenant/adns" && *c == "custom-fqdns")
+                .unwrap();
+            let complete = items.iter().all(|item| item.get("fqdns").is_some());
+            let warned = got
+                .tenant_warnings
+                .iter()
+                .any(|w| w.contains("custom-fqdns"));
+            assert!(
+                complete || warned,
+                "the list is exported without its FQDNs and without a word: {items:?}\n{:?}",
+                got.tenant_warnings
+            );
+        }
+
+        /// Only the first page of the FQDNs of a list is read. A list that
+        /// is longer is compared by that page and its total alone, so the
+        /// export must say so.
+        #[test]
+        fn rev28_a_custom_fqdn_list_longer_than_one_page_gets_a_warning() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            let page: Vec<String> = (0..100).map(|n| format!("\"h{n}.example.com\"")).collect();
+            t.respond_detail(
+                "adns",
+                200,
+                &format!(
+                    r#"{{"item": {{"id": "00000000-0000-4000-8000-000000000005",
+                    "name": "example-fqdns", "fqdns": {{"data": [{}], "limit": 100,
+                    "offset": 0, "total": 5000}}}}}}"#,
+                    page.join(",")
+                ),
+            );
+            let got = pulled(&mut client, None).unwrap();
+            assert!(
+                got.tenant_warnings
+                    .iter()
+                    .any(|w| w.contains("custom-fqdns")),
+                "100 of 5000 FQDNs are in the snapshot and nothing says so: {:?}",
+                got.tenant_warnings
+            );
+        }
+
+        fn fqdn_page(names: &[&str], offset: usize, total: usize) -> String {
+            json!({"item": {"id": "00000000-0000-4000-8000-000000000005",
+                "name": "example-fqdns",
+                "fqdns": {"data": (Value::Array(names.iter().map(|n| Value::from(*n)).collect())),
+                    "limit": 1000, "offset": (offset as u64), "total": (total as u64)}}})
+            .to_string()
+        }
+
+        /// The FQDNs of a list are asked for with the spec's page size and
+        /// read page by page until the total is reached.
+        #[test]
+        fn the_fqdns_of_a_list_are_read_page_by_page_to_the_total() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            t.respond_detail(
+                "adns",
+                200,
+                &fqdn_page(&["a.example.com", "b.example.com"], 0, 3),
+            );
+            t.respond_detail("adns", 200, &fqdn_page(&["c.example.com"], 2, 3));
+            let got = pulled(&mut client, None).unwrap();
+            let (_, _, items) = got
+                .files
+                .iter()
+                .find(|(dir, c, _)| dir == "tenant/adns" && *c == "custom-fqdns")
+                .unwrap();
+            assert_eq!(
+                items[0]["fqdns"],
+                json!({"data": ["a.example.com", "b.example.com", "c.example.com"], "total": 3})
+            );
+            let asked: Vec<String> = t
+                .detail_requests()
+                .iter()
+                .filter(|r| r.url.contains("/custom-fqdns/"))
+                .map(|r| r.url.split('?').nth(1).unwrap_or_default().to_string())
+                .collect();
+            assert_eq!(
+                asked,
+                [
+                    "fqdn-limit=1000&fqdn-offset=0",
+                    "fqdn-limit=1000&fqdn-offset=2"
+                ]
+            );
+            let warned = got
+                .tenant_warnings
+                .iter()
+                .any(|w| w.contains("custom-fqdns"));
+            assert!(!warned, "{:?}", got.tenant_warnings);
+        }
+
+        /// A later page that cannot be read leaves the part that was read
+        /// next to the total, with a warning that says how much is missing.
+        #[test]
+        fn a_later_page_of_fqdns_that_fails_leaves_a_part_with_a_warning() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            t.respond_detail(
+                "adns",
+                200,
+                &fqdn_page(&["a.example.com", "b.example.com"], 0, 3),
+            );
+            t.respond_detail("adns", 500, "broken");
+            let got = pulled(&mut client, None).unwrap();
+            let (_, _, items) = got
+                .files
+                .iter()
+                .find(|(dir, c, _)| dir == "tenant/adns" && *c == "custom-fqdns")
+                .unwrap();
+            assert_eq!(
+                items[0]["fqdns"],
+                json!({"data": ["a.example.com", "b.example.com"], "total": 3})
+            );
+            let warning = got
+                .tenant_warnings
+                .iter()
+                .find(|w| w.contains("custom-fqdns"))
+                .unwrap();
+            assert!(warning.contains("holds 2 of 3 entries"), "{warning}");
+        }
+
+        /// An answer by id without any detail key is no answer: for the
+        /// resolver, which a tenant answered, the export fails, and for a
+        /// policy no tenant showed the collection is left out with the
+        /// reason.
+        #[test]
+        fn an_answer_by_id_without_its_keys_is_never_an_object_without_details() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            t.respond_detail("adns", 200, "{}");
+            let err = pulled(&mut client, None).map(|_| ()).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("has no object under `item`"), "{text}");
+
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            t.respond_detail("browser", 200, r#"{"id": "x", "name": "y"}"#);
+            let got = pulled(&mut client, None).unwrap();
+            let entry = got.manifest.tenant_entry("browser").unwrap();
+            assert_eq!(entry.unavailable, ["sign-in-policy"]);
+            let warning = got
+                .tenant_warnings
+                .iter()
+                .find(|w| w.contains("browser/sign-in-policy"))
+                .unwrap();
+            assert!(warning.contains("holds none of"), "{warning}");
+        }
+
+        /// The export that replaces a snapshot stops when a parent that
+        /// refused a listing has objects of that collection in it.
+        #[test]
+        fn a_refused_parent_with_objects_in_the_previous_snapshot_stops_the_export() {
+            let base = crate::scratch::Scratch::new("item28-refused-parent");
+            let dir = base.join("tenant/sdwan");
+            snapshot::write_collection(
+                &dir,
+                "site-hubclusters",
+                &[json!({"name": "hub", "site": "b-site"})],
+            )
+            .unwrap();
+            let refused = |parent: &str| RefusedParents {
+                dir: "tenant/sdwan".to_string(),
+                collection: "site-hubclusters",
+                key: "site",
+                parents: vec![parent.to_string()],
+            };
+            let err = ensure_no_parent_dropped(&base, &[refused("b-site")]).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("`b-site`"), "{text}");
+            assert!(
+                text.contains("the previous snapshot is unchanged"),
+                "{text}"
+            );
+            // A parent that held nothing, and a collection without a file.
+            ensure_no_parent_dropped(&base, &[refused("c-site")]).unwrap();
+            let other = RefusedParents {
+                collection: "site-spokeclusters",
+                ..refused("b-site")
+            };
+            ensure_no_parent_dropped(&base, &[other]).unwrap();
+        }
+
+        /// The decision on devices says that nothing that names a device
+        /// reaches a snapshot. The resources of an event correlation rule
+        /// are ids of whatever `resource_type` says, and the spec's enum
+        /// holds `element`, `machine`, `cellular_module`, and `user_id`.
+        #[test]
+        fn rev28_an_event_rule_does_not_keep_the_ids_of_devices_or_users() {
+            let c = scope::api("sdwan")
+                .and_then(|a| a.collection("eventcorrelationpolicyrules"))
+                .unwrap();
+            for kind in ["element", "machine", "cellular_module", "user_id"] {
+                let items = c.canonicalize(vec![json!({
+                    "id": "1", "_etag": 1, "name": "r", "policyset": "p",
+                    "resource_type": kind, "resource_ids": ["15184213911980227"],
+                })]);
+                let text = crate::yaml::emit(&Value::Array(items));
+                assert!(
+                    !text.contains("15184213911980227"),
+                    "the id of a resource of type {kind} is in the snapshot:\n{text}"
+                );
+            }
+        }
+
+        /// A site that answered for a family in the last export and
+        /// answers HTTP 404 now loses its objects from the snapshot. The
+        /// export must stop, as it does when the whole family turns
+        /// unavailable, or at least name the site.
+        #[test]
+        fn rev28_a_site_that_stops_answering_does_not_drop_its_config_without_a_word() {
+            let (mut client, t) = tenant(None);
+            sdwan_only(&t);
+            queue_sdwan(&t, "site-hubclusters", &[(200, HUB), (200, HUB)]);
+            let first = pulled(&mut client, None).unwrap();
+            let count = |p: &Pulled| {
+                let mut files = p.files.iter();
+                let (_, _, items) = files
+                    .find(|(dir, c, _)| dir == "tenant/sdwan" && *c == "site-hubclusters")
+                    .unwrap();
+                items.len()
+            };
+            assert_eq!(count(&first), 2);
+
+            let (mut client, t) = tenant(None);
+            sdwan_only(&t);
+            queue_sdwan(
+                &t,
+                "site-hubclusters",
+                &[(200, HUB), (404, "no such thing")],
+            );
+            let second = pulled(&mut client, Some(&first.manifest));
+            let Ok(second) = second else { return };
+            assert_eq!(count(&second), 1);
+            let entry = second.manifest.tenant_entry("sdwan").unwrap();
+            let said = second.tenant_warnings.iter().any(|w| w.contains("b-site"))
+                || entry.unavailable.iter().any(|u| u == "site-hubclusters");
+            assert!(
+                said,
+                "the hub cluster of b-site left the snapshot with no warning: {:?}",
+                second.tenant_warnings
+            );
         }
     }
 

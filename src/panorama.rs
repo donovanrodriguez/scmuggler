@@ -8647,6 +8647,7 @@ mod tests {
             tree: folders::Tree::default(),
             warnings: Vec::new(),
             tenant_warnings: Vec::new(),
+            refused_parents: Vec::new(),
         };
         (Snapshot::pulled("tenant:lab", pulled), ids)
     }

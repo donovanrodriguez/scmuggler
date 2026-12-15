@@ -531,9 +531,10 @@ fn at_of(op: &Op) -> &Target {
 fn target_label(at: &Target) -> String {
     if let Some(tenant) = &at.tenant {
         let subject = diff::tenant_subject(tenant.api, Some(at.collection));
+        let name = shortened(&at.name);
         return match tenant.revision {
-            Some(revision) => format!("{subject}/{} (revision {revision})", printable(&at.name)),
-            None => format!("{subject}/{}", printable(&at.name)),
+            Some(revision) => format!("{subject}/{} (revision {revision})", printable(&name)),
+            None => format!("{subject}/{}", printable(&name)),
         };
     }
     format!(
@@ -4147,6 +4148,21 @@ fn plan_tenant_api(
         .filter(|ch| ch.kind == Kind::Delete)
         .map(|ch| (ch.c.name, ch.name))
         .collect();
+    // The objects the snapshot lacks that stay in the tenant all the same,
+    // because the tool never deletes them. What belongs to such an object
+    // (`within`) stays with it: the snapshot says nothing about the parent,
+    // so its lack of the children is no statement about them either.
+    let staying: BTreeSet<(&'static str, &str)> = changes
+        .iter()
+        .filter(|ch| ch.kind == Kind::Delete)
+        .filter(|ch| {
+            !ch.c.deletes
+                || ch.current.is_some_and(|v| ch.c.is_locked(v))
+                || held_back(ch.c, ch.name).is_some()
+                || !ch.c.name_ok(ch.name)
+        })
+        .map(|ch| (ch.c.name, ch.name))
+        .collect();
     for c in api.collections.iter().rev() {
         let mut mine: Vec<&TenantChange> = changes
             .iter()
@@ -4154,6 +4170,7 @@ fn plan_tenant_api(
             .collect();
         mine.sort_by_key(|ch| ch.name);
         let deletes_before = plan.deletes.len();
+        let mut left_with: BTreeMap<&str, usize> = BTreeMap::new();
         for change in mine {
             let label = label(c, change.name);
             if let Some(why) = held_back(c, change.name) {
@@ -4193,6 +4210,10 @@ fn plan_tenant_api(
             }
             if let Some(within) = c.within {
                 let parent = change.current.and_then(|v| c.parent_of(v));
+                if let Some(p) = parent.filter(|p| staying.contains(&(within.parent, *p))) {
+                    *left_with.entry(p).or_default() += 1;
+                    continue;
+                }
                 if parent.is_some_and(|p| locked[within.parent].contains(p)) {
                     notes.push(format!(
                         "{label}: in the tenant and not in {}; it belongs to a predefined or \
@@ -4353,6 +4374,21 @@ fn plan_tenant_api(
             }
         }
         let subject = diff::tenant_subject(api.name, Some(c.name));
+        if let Some(within) = c.within {
+            for (parent, count) in &left_with {
+                notes.push(format!(
+                    "{subject}: {count} object(s) of {} are in the tenant and not in {}; that \
+                     object is not in the snapshot either and scmuggler never deletes it, so what \
+                     belongs to it is left alone",
+                    printable(&label_of(
+                        api,
+                        api.collection(within.parent).unwrap_or(c),
+                        parent
+                    )),
+                    snap.shown()
+                ));
+            }
+        }
         let deleted = plan.deletes.len() - deletes_before;
         if deleted > 1 && !c.many_deletes.is_empty() {
             notes.push(format!(
@@ -4388,8 +4424,28 @@ fn label_of(api: &TenantApi, c: &TenantCollection, name: &str) -> String {
     format!(
         "{}/{}",
         diff::tenant_subject(api.name, Some(c.name)),
-        printable(name)
+        printable(&shortened(name))
     )
+}
+
+/// How many characters of a tenant-level object's name a plan or progress
+/// line shows.
+const LABEL_CHARS: usize = 80;
+
+/// The name of a tenant-level object as a line shows it. The name of a
+/// red teaming prompt is its whole text, so a name longer than
+/// `LABEL_CHARS` characters is cut there and ends in three dots; the part
+/// in parentheses that `TenantCollection::key_of` adds stays. Only the
+/// label is cut: the object is still keyed by its whole name.
+fn shortened(name: &str) -> String {
+    let (text, also) = match name.rfind(" (") {
+        Some(at) if name.ends_with(')') => name.split_at(at),
+        _ => (name, ""),
+    };
+    match text.char_indices().nth(LABEL_CHARS) {
+        Some((cut, _)) => format!("{}...{also}", &text[..cut]),
+        None => name.to_string(),
+    }
 }
 
 /// True when the tenant listed the object with ids that can be sent.
@@ -5338,6 +5394,7 @@ mod tests {
             tree: Tree::default(),
             warnings: Vec::new(),
             tenant_warnings: Vec::new(),
+            refused_parents: Vec::new(),
         };
         (Snapshot::pulled(shown, pulled), ids)
     }
@@ -5411,6 +5468,7 @@ mod tests {
                 tree: Tree::default(),
                 warnings: Vec::new(),
                 tenant_warnings: Vec::new(),
+                refused_parents: Vec::new(),
             },
         )
     }
@@ -17302,6 +17360,7 @@ mod tests {
                     tree: Tree::default(),
                     warnings: Vec::new(),
                     tenant_warnings: Vec::new(),
+                    refused_parents: Vec::new(),
                 };
                 (Snapshot::pulled(shown, pulled), ids)
             }
@@ -21084,6 +21143,189 @@ mod tests {
                 let sent = writes_after(&t, api, listings(api, &[]));
                 assert!(sent.is_empty(), "{collection}: {sent:?}");
             }
+        }
+
+        // ---- review of item 28, second part (rev28) ----
+
+        /// A prompt set is never deleted. When the snapshot lacks a set
+        /// the tenant has, the plan says the set "is left alone", and
+        /// then deletes every prompt in it, which leaves an empty set.
+        #[test]
+        fn rev28_the_prompts_of_a_set_the_snapshot_lacks_stay_with_their_set() {
+            let base = Scratch::new("rev28-no-set");
+            let without: Vec<Edit> = vec![
+                ("custom-prompts", Box::new(|items| items.clear())),
+                ("custom-prompt-sets", Box::new(|items| items.clear())),
+            ];
+            let snap = exported(&base, RT, &without);
+            let (importer, t) = lab(RT, &[]);
+            t.respond_api(RT, 200, "{}");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &["? tenant airs-red-teaming/custom-prompt-sets/example-prompt-set: in the tenant \
+                   and not in"],
+            );
+            let sent = writes_after(&t, RT, listings(RT, &[]));
+            assert!(
+                sent.is_empty(),
+                "the set is left alone and its prompts are deleted: {sent:?}\n{out}"
+            );
+        }
+
+        /// The name of a prompt is its whole text. A line of the plan and
+        /// of the progress shows the first 80 characters and three dots,
+        /// with the set after it, and the request still carries the text.
+        #[test]
+        fn a_long_prompt_is_cut_in_the_lines_and_whole_in_the_request() {
+            let long = format!("{} the end", "word ".repeat(40));
+            let wanted = long.clone();
+            let base = Scratch::new("item28-prompt-long");
+            let other: Vec<Edit> = vec![(
+                "custom-prompts",
+                Box::new(move |items| set(&mut items[0], "prompt", json!(wanted.as_str()))),
+            )];
+            let snap = exported(&base, RT, &other);
+            let (importer, t) = lab(RT, &[]);
+            t.respond_api(RT, 201, r#"{"uuid": "new"}"#)
+                .respond_api(RT, 200, "{}");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let shown: String = long.chars().take(80).collect();
+            let label =
+                format!("tenant airs-red-teaming/custom-prompts/{shown}... (example-prompt-set)");
+            has(
+                &out,
+                &[
+                    &format!("create {label}"),
+                    &format!("sending create {label}"),
+                    &format!("applied create {label}"),
+                ],
+            );
+            assert!(
+                !out.lines()
+                    .any(|l| l.starts_with("create ") && l.contains("the end")),
+                "{out}"
+            );
+            let sent = writes_after(&t, RT, listings(RT, &[]));
+            assert_eq!(sent[0].2["prompt"], long.as_str(), "{sent:?}");
+            assert_eq!(shortened("short (set)"), "short (set)");
+            assert_eq!(shortened(&"é".repeat(81)), format!("{}...", "é".repeat(80)));
+        }
+
+        /// A tenant whose three first listings are the fixtures and whose
+        /// prompts listing fails.
+        fn without_prompts_listing() -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            for c in ["adapters", "targets", "custom-prompt-sets"] {
+                t.respond_api(RT, 200, &super::item_26::edited(RT, c, &|_| {}));
+            }
+            t.respond_api(RT, 500, "broken");
+            (client.with_region(Some("de".to_string())), t)
+        }
+
+        /// Sound: a prompts listing that one side could not read is a `?`
+        /// line on either side, never a create or a delete.
+        #[test]
+        fn rev28_ok_prompts_one_side_could_not_list_are_never_created_or_deleted() {
+            // The snapshot lacks the prompts, the tenant holds one.
+            let base = Scratch::new("rev28-unavailable-snapshot");
+            let dir = base.join("snap");
+            let (mut exporter, _) = without_prompts_listing();
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            assert!(!dir
+                .join("tenant/airs-red-teaming/custom-prompts.yaml")
+                .exists());
+            let (importer, t) = lab(RT, &[]);
+            t.respond_api(RT, 200, "{}");
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(&out, &["? tenant airs-red-teaming/custom-prompts"]);
+            assert!(writes_after(&t, RT, listings(RT, &[])).is_empty(), "{out}");
+
+            // The snapshot holds a prompt, the tenant cannot list them.
+            let base = Scratch::new("rev28-unavailable-tenant");
+            let snap = exported(&base, RT, &[]);
+            let (importer, t) = without_prompts_listing();
+            t.respond_api(RT, 201, r#"{"uuid": "new"}"#);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(&out, &["? tenant airs-red-teaming/custom-prompts"]);
+            assert_eq!(t.api_requests(RT).len(), 4, "{out}");
+        }
+
+        /// Sound: the text of a prompt is escaped wherever the plan and the
+        /// progress lines print it.
+        #[test]
+        fn rev28_ok_a_prompt_text_with_control_characters_is_escaped() {
+            let base = Scratch::new("rev28-ctl");
+            let other: Vec<Edit> = vec![(
+                "custom-prompts",
+                Box::new(|items| {
+                    set(
+                        &mut items[0],
+                        "prompt",
+                        json!("a\u{1b}[2Jb\nsecond line\u{202e}x"),
+                    );
+                    set(&mut items[0], "goal", json!("g\u{1b}[0m"));
+                }),
+            )];
+            let snap = exported(&base, RT, &other);
+            let (importer, t) = lab(RT, &[]);
+            t.respond_api(RT, 201, r#"{"uuid": "new"}"#)
+                .respond_api(RT, 200, "{}");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(
+                !out.contains('\u{1b}') && !out.contains('\u{202e}'),
+                "{out:?}"
+            );
+            assert!(!out.contains("b\nsecond line"), "{out:?}");
+        }
+
+        /// Sound: a hostile snapshot cannot reach a set it does not name by
+        /// writing that set's id where the name of the set belongs.
+        #[test]
+        fn rev28_ok_a_prompt_that_names_a_set_by_a_raw_id_is_not_created() {
+            let base = Scratch::new("rev28-rawid");
+            let snap = exported(&base, RT, &[]);
+            let dir = snap.join("tenant/airs-red-teaming");
+            let other = "00000000-0000-4000-8000-0000000003ff";
+            let mut prompts = crate::snapshot::read_collection(&dir, "custom-prompts").unwrap();
+            let mut planted = prompts[0].clone();
+            set(&mut planted, "prompt_set_id", json!(other));
+            set(&mut planted, "prompt", json!("Planted."));
+            prompts.push(planted);
+            crate::snapshot::write_collection(&dir, "custom-prompts", &prompts).unwrap();
+            let sets = crate::snapshot::read_collection(&dir, "custom-prompt-sets").unwrap();
+            let mut more = sets.clone();
+            let mut second = sets[0].clone();
+            set(&mut second, "name", json!("other-set"));
+            more.push(second);
+            crate::snapshot::write_collection(&dir, "custom-prompt-sets", &more).unwrap();
+            let tenant: Vec<Edit> = vec![(
+                "custom-prompt-sets",
+                Box::new(move |items| {
+                    let mut second = items[0].clone();
+                    set(&mut second, "uuid", json!(other));
+                    set(&mut second, "name", json!("other-set"));
+                    items.push(second);
+                }),
+            )];
+            let (importer, t) = lab(RT, &tenant);
+            t.respond_api(RT, 200, "{}").respond_api(RT, 200, "{}");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &["Planted. (00000000-0000-4000-8000-0000000003ff): it belongs to"],
+            );
+            let sent = writes_after(&t, RT, listings(RT, &tenant));
+            assert!(
+                sent.iter().all(|(method, _, _)| *method != Method::Post),
+                "{sent:?}"
+            );
         }
     }
 

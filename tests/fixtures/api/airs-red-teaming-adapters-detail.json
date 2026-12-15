@@ -1,0 +1,28 @@
+{
+  "uuid": "00000000-0000-4000-8000-000000000301",
+  "name": "example-adapter",
+  "description": "example-description",
+  "script_b64": "example-secret-value",
+  "network_broker_channel_uuid": "00000000-0000-4000-8000-000000000303",
+  "tsg_id": "00000000-0000-4000-8000-000000000304",
+  "status": "DRAFT",
+  "target_count": 1,
+  "created_by_user_id": "00000000-0000-4000-8000-000000000302",
+  "updated_by_user_id": "00000000-0000-4000-8000-000000000302",
+  "created_at": "2026-01-01T00:00:00Z",
+  "updated_at": "2026-01-01T00:00:00Z",
+  "variables": [
+    {
+      "key": "API_BASE",
+      "value": "example-secret-value",
+      "type": "VAR",
+      "is_redacted": false
+    },
+    {
+      "key": "API_KEY",
+      "value": "example-secret-value",
+      "type": "SECRET",
+      "is_redacted": true
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "item": {
+    "id": "00000000-0000-4000-8000-000000000005",
+    "name": "example-fqdns",
+    "description": "example-description",
+    "total_fqdns": 2,
+    "created_at": "2026-01-01T00:00:00Z",
+    "last_updated_at": "2026-01-01T00:00:00Z",
+    "fqdns": {
+      "data": [
+        "a.example.com",
+        "b.example.com"
+      ],
+      "limit": 1000,
+      "offset": 0,
+      "total": 2
+    }
+  }
+}

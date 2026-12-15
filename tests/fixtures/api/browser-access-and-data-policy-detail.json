@@ -1,0 +1,179 @@
+{
+  "id": "00000000-0000-4000-8000-0000000004e2",
+  "name": "example-rule-by-id",
+  "priority": 1,
+  "mode": "active",
+  "scope": {
+    "users": {
+      "isAny": false,
+      "users": [
+        {
+          "id": "00000000-0000-4000-8000-0000000004f1",
+          "name": "Example Person",
+          "email": "person@example.com"
+        }
+      ],
+      "userGroups": [
+        {
+          "id": "00000000-0000-4000-8000-000000000401",
+          "name": "example-local-group"
+        }
+      ]
+    },
+    "deviceGroups": {
+      "isAny": false,
+      "deviceGroups": [
+        {
+          "id": "00000000-0000-4000-8000-00000000040c",
+          "name": "example-device-group"
+        }
+      ]
+    },
+    "publicIps": {
+      "isAny": true,
+      "publicIps": []
+    },
+    "privateIps": {
+      "isAny": false,
+      "privateIps": [
+        "10.0.0.0/8"
+      ]
+    },
+    "locations": {
+      "isAny": false,
+      "locations": [
+        "DE"
+      ]
+    }
+  },
+  "metadata": {
+    "configurationVersion": {
+      "id": "00000000-0000-4000-8000-0000000004e1",
+      "status": "draft",
+      "number": 3
+    },
+    "createdBy": "person@example.com",
+    "createdTime": "2026-01-01T00:00:00Z",
+    "lastUpdatedBy": "person@example.com",
+    "lastUpdatedTime": "2026-01-01T00:00:00Z"
+  },
+  "access": {
+    "action": "allow",
+    "customDialogText": {
+      "title": "example-title",
+      "description": "example-description",
+      "externalLink": {
+        "label": "example-label",
+        "url": "https://user:example-secret-value@help.example.com/"
+      }
+    },
+    "enforceRedirect": {
+      "url": "https://user:example-secret-value@portal.example.com/",
+      "redirectMode": "newTab",
+      "autoRedirect": true
+    }
+  },
+  "authenticationState": "any",
+  "applications": {
+    "saas": {
+      "accessMode": "specific",
+      "specific": {
+        "applicationIds": [
+          {
+            "id": "00000000-0000-4000-8000-000000000404",
+            "name": "example-custom-app",
+            "appType": "custom"
+          }
+        ],
+        "urls": [
+          "https://user:example-secret-value@app.example.com/"
+        ],
+        "webClassifications": [
+          "Gambling"
+        ]
+      }
+    },
+    "applicationGroups": {
+      "accessMode": "specific",
+      "specific": {
+        "applicationGroupIds": [
+          {
+            "id": "00000000-0000-4000-8000-00000000040a",
+            "name": "example-browser-app-group"
+          }
+        ]
+      }
+    },
+    "tenantConditions": {
+      "aws": {
+        "accountIds": [
+          "123456789012"
+        ],
+        "regions": [
+          "eu-central-1"
+        ]
+      }
+    }
+  },
+  "controlSet": {
+    "id": "00000000-0000-4000-8000-0000000004c1",
+    "name": "Default"
+  },
+  "dlp": {
+    "profileId": "00000000-0000-4000-8000-0000000004d1",
+    "profile": {
+      "id": "00000000-0000-4000-8000-0000000004d1",
+      "name": "example-dlp-profile"
+    },
+    "detectionConfidence": "high"
+  },
+  "dataControls": {
+    "customHttpHeader": {
+      "mode": "enabled",
+      "customHeaderName": "X-Managed-Browser",
+      "customHeaderValue": "example-secret-value"
+    },
+    "userAgent": {
+      "additionalComponent": "example-secret-value"
+    },
+    "dlpProfileId": "example-dlp-profile-id",
+    "dlpProfile": {
+      "id": "00000000-0000-4000-8000-0000000004d1",
+      "name": "example-dlp-profile"
+    },
+    "screenshot": {
+      "action": "block",
+      "allowedApplicationIds": [
+        "example-application-pulid"
+      ]
+    },
+    "maliciousFileProtection": {
+      "action": "block",
+      "scanConfigurationId": "example-scan-configuration-id",
+      "customDialogText": {
+        "title": "example-title",
+        "description": "example-description",
+        "externalLink": {
+          "label": "example-label",
+          "url": "https://user:example-secret-value@help.example.com/"
+        }
+      }
+    }
+  },
+  "loginControls": {
+    "formLogin": {
+      "action": "allow",
+      "customDialogText": {
+        "title": "example-title",
+        "description": "example-description",
+        "externalLink": {
+          "label": "example-label",
+          "url": "https://user:example-secret-value@help.example.com/"
+        }
+      }
+    }
+  },
+  "tracking": {
+    "logLevel": "basic"
+  }
+}

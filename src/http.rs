@@ -702,11 +702,23 @@ pub mod fake {
                     .borrow_mut()
                     .get_mut(api)
                     .and_then(VecDeque::pop_front);
+                // With nothing queued the answer is the detail fixture of
+                // the collection, so no test reads an answer it did not
+                // choose without one being written down.
                 return queued.unwrap_or_else(|| {
+                    let path = req.url.split('?').next().unwrap_or_default();
+                    let base = crate::scope::api(api).map_or("", |a| a.base_url);
+                    let path = path.strip_prefix(base).unwrap_or(path);
+                    let body = crate::scope::fixtures::detail_at(api, path).unwrap_or_else(|| {
+                        panic!(
+                            "no detail answer queued and no detail fixture for {}",
+                            req.url
+                        )
+                    });
                     Ok(Response {
                         status: 200,
                         headers: Vec::new(),
-                        body: b"{}".to_vec(),
+                        body: body.as_bytes().to_vec(),
                     })
                 });
             }
@@ -735,7 +747,14 @@ pub mod fake {
                 });
                 return queued.unwrap_or_else(|| match (req.method, by_id) {
                     (Method::Get, false) => empty_answer(crate::client::Answer::Paged),
-                    (Method::Get, true) => empty_answer(crate::client::Answer::Object),
+                    // The answer by id of a folder has `description` and
+                    // `labels` always (seen live), and an answer without
+                    // any detail key is no answer the client takes.
+                    (Method::Get, true) => Ok(Response {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: br#"{"description": "", "labels": []}"#.to_vec(),
+                    }),
                     _ => panic!("unexpected request: {:?} {}", req.method, req.url),
                 });
             }

@@ -1,0 +1,133 @@
+{
+  "id": "00000000-0000-4000-8000-0000000004e2",
+  "name": "example-rule-by-id",
+  "priority": 1,
+  "mode": "active",
+  "scope": {
+    "users": {
+      "isAny": false,
+      "users": [
+        {
+          "id": "00000000-0000-4000-8000-0000000004f1",
+          "name": "Example Person",
+          "email": "person@example.com"
+        }
+      ],
+      "userGroups": [
+        {
+          "id": "00000000-0000-4000-8000-000000000401",
+          "name": "example-local-group"
+        }
+      ]
+    },
+    "deviceGroups": {
+      "isAny": false,
+      "deviceGroups": [
+        {
+          "id": "00000000-0000-4000-8000-00000000040c",
+          "name": "example-device-group"
+        }
+      ]
+    },
+    "publicIps": {
+      "isAny": true,
+      "publicIps": []
+    },
+    "privateIps": {
+      "isAny": false,
+      "privateIps": [
+        "10.0.0.0/8"
+      ]
+    },
+    "locations": {
+      "isAny": false,
+      "locations": [
+        "DE"
+      ]
+    }
+  },
+  "metadata": {
+    "configurationVersion": {
+      "id": "00000000-0000-4000-8000-0000000004e1",
+      "status": "draft",
+      "number": 3
+    },
+    "createdBy": "person@example.com",
+    "createdTime": "2026-01-01T00:00:00Z",
+    "lastUpdatedBy": "person@example.com",
+    "lastUpdatedTime": "2026-01-01T00:00:00Z"
+  },
+  "controls": {
+    "customHttpHeader": {
+      "mode": "enabled",
+      "customHeaderName": "X-Managed-Browser",
+      "customHeaderValue": "example-secret-value"
+    },
+    "userAgent": {
+      "additionalComponent": "example-secret-value"
+    },
+    "extensionForceInstall": {
+      "extensions": [
+        {
+          "id": "example-extension-id",
+          "source": "customURL",
+          "sourceUrl": "https://user:example-secret-value@ext.example.com/ext.crx",
+          "customConfiguration": "{\"licenseKey\": \"example-secret-value\"}"
+        }
+      ]
+    },
+    "enterpriseBrowserPolicies": {
+      "policies": [
+        {
+          "policy": "HomepageLocation",
+          "value": "example-secret-value"
+        }
+      ]
+    },
+    "customBrowserPreferences": {
+      "preferences": "{\"token\": \"example-secret-value\"}"
+    },
+    "customProfilePreferences": {
+      "preferences": "{\"token\": \"example-secret-value\"}"
+    },
+    "companyLogo": {
+      "companyLogoId": "example-logo-asset-id"
+    },
+    "backgroundImage": {
+      "backgroundImageId": "example-image-asset-id"
+    },
+    "browserIcon": {
+      "browserIconId": "example-icon-asset-id"
+    },
+    "eula": {
+      "contentId": "example-eula-asset-id",
+      "title": "example-title"
+    },
+    "identityProviderSyncedShortcuts": {
+      "idpAppsProviderId": "example-idp-provider-id"
+    },
+    "managedShortcuts": {
+      "shortcuts": [
+        {
+          "name": "example-shortcut",
+          "url": "https://user:example-secret-value@intranet.example.com/",
+          "shortcutIconId": "example-shortcut-icon-id"
+        }
+      ]
+    },
+    "proxyAutoConfigurationPacFile": {
+      "pacFileId": "example-pac-file-id"
+    },
+    "webAppForceList": {
+      "webApps": [
+        {
+          "url": "https://app.example.com/",
+          "displayName": "example-app",
+          "webAppIcon": {
+            "webAppIconId": "example-web-app-icon-id"
+          }
+        }
+      ]
+    }
+  }
+}

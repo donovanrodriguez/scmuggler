@@ -51,14 +51,29 @@ mislead.
   the enterprise prefix set, and custom application definitions are read and
   compared and never written, and their shape was never seen on a tenant.
   Nothing of a single device (an element) is read. An export asks 21 kinds
-  of config for every site, one request each.
+  of config for every site, one request each, so a tenant with S sites
+  costs up to 21 x S requests more, and each policy set, security group,
+  custom rule, and prompt set costs one request for what belongs to it.
+  The requests go out several at a time (`--jobs`). When the first three
+  sites all refuse a kind of config, the others are not asked for it, so a
+  kind the tenant does not serve costs three requests. A site that refuses
+  a kind while others answer is named in a warning, and an export into a
+  snapshot that holds config of that site there stops.
 - A browser policy rule is read with its scope and settings and is never
   written; the single users of a scope are left out. A browser makes one
   more request for every rule of its four policies, and the browser's rate
   limit of 600 requests a minute is not waited out.
 - A red teaming prompt is identified by its text, so two prompts with the
   same text in one prompt set make that file unreadable, and it is left out
-  with a warning.
+  with a warning. A plan line shows the first 80 characters of a prompt.
+- A snapshot holds the full text of red teaming prompts, the variable names
+  of red teaming adapters, the scopes of browser policy rules with group
+  names, and the network plan of each Prisma SD-WAN site with addresses.
+  Keep it where you would keep the tenant's config.
+- A red teaming adapter's script and the free-form settings of a browser
+  policy rule (custom header values, extension configuration, enterprise
+  policy values, preferences) are not in a snapshot, so `diff` cannot show
+  a change in them.
 - A Cloud NGFW managed by Strata Cloud Manager is covered through the same
   API as an NGFW folder and was never run against a tenant. Its API spec has
   66 of the 157 collections; a folder that holds a Cloud NGFW may refuse the

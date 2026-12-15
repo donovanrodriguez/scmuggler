@@ -972,8 +972,7 @@ pub static SDWAN: TenantApi = TenantApi {
         TenantCollection {
             name: "eventcorrelationpolicyrules",
             list_path: "/sdwan/v2.1/api/eventcorrelationpolicysets/{parent}/eventcorrelationpolicyrules",
-            keep: Some(&["policyset", "dampening_duration", "escalation_rules", "enabled", "priority", "suppress", "event_codes", "end_time", "start_time", "resource_ids", "sub_resource_type", "resource_type", "tags", "description", "name"]),
-            id_keys: &["resource_ids"],
+            keep: Some(&["policyset", "dampening_duration", "escalation_rules", "enabled", "priority", "suppress", "event_codes", "end_time", "start_time", "sub_resource_type", "resource_type", "tags", "description", "name"]),
             within: Some(Within { parent: "eventcorrelationpolicysets", key: "policyset" }),
             key_also: &["policyset"],
             names: &[("policyset", "eventcorrelationpolicysets")],
@@ -1019,7 +1018,7 @@ pub static SDWAN: TenantApi = TenantApi {
             name: "site-lannetworks",
             list_path: "/sdwan/v3.3/api/sites/{parent}/lannetworks",
             keep: Some(&["site", "vrf_context_id", "ipv6_config", "network_context_id", "ipv4_config", "scope", "tags", "description", "name"]),
-            strip: &["id", "_etag", "ipv4_config.dhcp_relay.source_interface"],
+            strip: &["id", "_etag", "ipv4_config.dhcp_relay.source_interface", "ipv4_config.dhcp_relay.option_82.remote_id", "ipv4_config.dhcp_relay.option_82.circuit_id"],
             refs: &[IdRef::id("", "vrf_context_id", "vrfcontexts"), IdRef::id("", "network_context_id", "networkcontexts")],
             within: Some(Within { parent: "sites", key: "site" }),
             key_also: &["site"],

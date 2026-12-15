@@ -2123,6 +2123,11 @@ pub type TransportFactory = Box<dyn Fn() -> Result<Box<dyn Transport>, HttpError
 
 /// List requests `ScmClient::prefetch` sends at the same time unless
 /// `--jobs` says otherwise.
+/// How many parents in a row may refuse the listing of a collection below
+/// them, from the first one on, before the collection counts as not served
+/// (see `ScmClient::list_within`).
+pub const REFUSALS_IN_A_ROW: usize = 3;
+
 pub const DEFAULT_JOBS: usize = 4;
 
 /// Upper bound of `--jobs`. The API's rate limit is not documented.
@@ -2842,12 +2847,24 @@ impl ScmClient {
     /// Lists the items of every parent in `parents` (the id and the name
     /// of each) and gives each item the name of its parent under the key
     /// `TenantCollection::within` names, which the API does not list.
+    ///
+    /// A collection no tenant was seen to answer may not exist below every
+    /// object (a hub cluster below a branch site): a parent that answers
+    /// 400 or 404 is taken to hold none, and its name is in the second
+    /// part of the result, so the caller can say which parents gave
+    /// nothing. When the first `REFUSALS_IN_A_ROW` parents all answer so,
+    /// or every parent does, the listing itself is not served and the
+    /// first refusal is the error; the other parents are then not asked.
+    ///
+    /// The first page of each parent's listing goes through the prefetch
+    /// workers, the first parents on their own so that a family the tenant
+    /// does not serve costs no more than those requests.
     pub fn list_within(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
         parents: &[(String, String)],
-    ) -> Result<Vec<Value>, ClientError> {
+    ) -> Result<(Vec<Value>, Vec<String>), ClientError> {
         let Some(within) = c.within else {
             return Err(ClientError::BadArgument(format!(
                 "a {} of tenant {} belongs to no other object",
@@ -2855,13 +2872,15 @@ impl ScmClient {
             )));
         };
         let mut all = Vec::new();
-        // A collection no tenant was seen to answer may not exist below
-        // every object (a hub cluster below a branch site): a parent that
-        // answers 400 or 404 is taken to hold none, unless every parent
-        // answers so, which says the listing itself is not served.
-        let mut refused: Option<ClientError> = None;
+        let mut first_refusal: Option<ClientError> = None;
+        let mut refused: Vec<String> = Vec::new();
         let mut answered = false;
-        for (id, name) in parents {
+        let probe = parents.len().min(REFUSALS_IN_A_ROW);
+        self.prefetch_within(api, c, &parents[..probe])?;
+        for (at, (id, name)) in parents.iter().enumerate() {
+            if at == probe {
+                self.prefetch_within(api, c, &parents[probe..])?;
+            }
             let listed = self.list_tenant_in(api, c, Some(id));
             let mut items = match listed {
                 Err(
@@ -2872,7 +2891,11 @@ impl ScmClient {
                         status: 400 | 404, ..
                     }),
                 ) if c.unseen => {
-                    refused.get_or_insert(e);
+                    first_refusal.get_or_insert(e);
+                    refused.push(name.clone());
+                    if !answered && refused.len() >= REFUSALS_IN_A_ROW {
+                        break;
+                    }
                     continue;
                 }
                 other => other?,
@@ -2885,10 +2908,55 @@ impl ScmClient {
             }
             all.append(&mut items);
         }
-        match (answered, refused) {
+        match (answered, first_refusal) {
             (false, Some(e)) => Err(e),
-            _ => Ok(all),
+            _ => Ok((all, refused)),
         }
+    }
+
+    /// Sends the first page request of the listing of `c` below each of
+    /// `parents` on the worker threads. Nothing is sent ahead for a list
+    /// shape whose first request this does not know, for a request that
+    /// needs a header of its own, or before the session call of the API
+    /// was made with the present token; the listing is then read in order.
+    fn prefetch_within(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        parents: &[(String, String)],
+    ) -> Result<(), ClientError> {
+        if self.workers.is_none() || parents.len() < 2 {
+            return Ok(());
+        }
+        if api.region_header.is_some() || !c.headers.is_empty() {
+            return Ok(());
+        }
+        let size = self.tenant_page_size.unwrap_or(api.page_size).to_string();
+        let mut query = c.query.to_vec();
+        match c.paging.unwrap_or(api.paging) {
+            Paging::Whole | Paging::Object | Paging::Single { size: None, .. } => {}
+            Paging::Single {
+                size: Some(param), ..
+            } => query.push((param, size.as_str())),
+            Paging::Skip => query.extend([("skip", "0"), ("limit", size.as_str())]),
+            Paging::Offset { limit } => query.extend([("offset", "0"), (limit, size.as_str())]),
+            _ => return Ok(()),
+        }
+        let mut urls = Vec::new();
+        for (id, _) in parents {
+            let path = placed(api, c, c.list_path, Some(id))?;
+            if let Some((name, _)) = session_of(api.base_url, &path) {
+                let token = self.auth.token(self.transport.as_ref())?;
+                if self.sessions.get(name) != Some(&token) {
+                    return Ok(());
+                }
+            }
+            urls.push(match query.is_empty() {
+                true => format!("{}{path}", api.base_url),
+                false => format!("{}{path}?{}", api.base_url, http::encode_pairs(&query)),
+            });
+        }
+        self.prefetch_urls(urls)
     }
 
     /// The path a list request of `c` goes to.
@@ -3425,30 +3493,36 @@ impl ScmClient {
         )))
     }
 
-    /// Reads each of `items` by its id (`GET <list_path>/<id>`) and adds
-    /// the fields of `TenantCollection::detail` that the listing left out;
-    /// a field the listing gave is kept, and every other key of the answer
-    /// is dropped. An item without an id of the collection's shape is left
-    /// as it is, and so is a locked one when the collection reads only the
-    /// others (`detail_unlocked`). The requests go through the prefetch
-    /// workers first.
+    /// Reads each of `items` by its id (`GET <list_path>/<id>`, or below
+    /// `detail_path`) and adds the fields of `TenantCollection::detail`
+    /// that the listing left out (`TenantCollection::merge_detail`). An
+    /// item without an id of the collection's shape is left as it is, and
+    /// so is one that is not read by id (`reads_detail`). An answer of
+    /// another shape is `InvalidJson`. The requests go through the
+    /// prefetch workers first.
+    ///
+    /// A list the answer holds in pages (`detail_pages`) is read to its
+    /// total. When a later page cannot be read or does not fit the pages
+    /// before it, what was read is kept with the total next to it, and the
+    /// returned lines say for which object and how much is missing.
     pub fn tenant_details(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
         items: &mut [Value],
-    ) -> Result<(), ClientError> {
+    ) -> Result<Vec<String>, ClientError> {
+        let first_query: Vec<(&str, String)> = match c.detail_pages {
+            Some(pages) => vec![
+                (pages.limit.0, pages.limit.1.to_string()),
+                (pages.offset, "0".to_string()),
+            ],
+            None => Vec::new(),
+        };
         let paths: Vec<Option<String>> = items
             .iter()
             .map(|item| {
-                if c.detail_unlocked && c.is_locked(item) {
+                if !c.reads_detail(item) {
                     return None;
-                }
-                // Only the items of one kind have an answer by id.
-                if let Some((key, value)) = c.detail_when {
-                    if item.get(key).and_then(Value::as_str) != Some(value) {
-                        return None;
-                    }
                 }
                 let id = item.get(c.id_key).and_then(Value::as_str)?;
                 let id = id_segment(c, id).ok()?;
@@ -3459,33 +3533,124 @@ impl ScmClient {
                 Some(format!("{below}/{id}"))
             })
             .collect();
+        let query_text = |query: &[(&str, String)]| -> String {
+            let pairs: Vec<String> = query.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            match pairs.is_empty() {
+                true => String::new(),
+                false => format!("?{}", pairs.join("&")),
+            }
+        };
         let urls: Vec<String> = paths
             .iter()
             .flatten()
-            .map(|path| format!("{}{path}", api.base_url))
+            .map(|path| format!("{}{path}{}", api.base_url, query_text(&first_query)))
             .collect();
         self.prefetch_urls(urls)?;
+        let mut partial = Vec::new();
         for (item, path) in items.iter_mut().zip(&paths) {
             let Some(path) = path else { continue };
-            let resp = self.send_to(api.base_url, Method::Get, path, &[], None)?;
-            let mut detail = parse_body(Method::Get, path, &resp)?;
-            // Some APIs wrap the object of an answer by id.
-            if let Some(under) = c.detail_under {
-                detail = match detail {
-                    Value::Object(mut outer) => outer.remove(under).unwrap_or(Value::Null),
-                    other => other,
-                };
-            }
-            let (Some(fields), Value::Object(found)) = (item.as_object_mut(), detail) else {
+            let unreadable = |reason: String| ClientError::InvalidJson {
+                method: Method::Get,
+                path: path.clone(),
+                msg: reason,
+            };
+            let borrowed: Vec<(&str, &str)> =
+                first_query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let resp = self.send_to(api.base_url, Method::Get, path, &borrowed, None)?;
+            let detail = parse_body(Method::Get, path, &resp)?;
+            c.merge_detail(item, detail).map_err(&unreadable)?;
+            let Some(pages) = c.detail_pages else {
                 continue;
             };
-            for (key, value) in found {
-                if c.detail.contains(&key.as_str()) {
-                    fields.entry(key).or_insert(value);
+            // The first page is in the item now. The pages after it are
+            // read until the list holds as many entries as its total.
+            let page_of = |item: &Value| -> Option<(usize, u64)> {
+                let list = item.get(pages.key)?;
+                let entries = list.get(pages.items)?.as_array()?.len();
+                Some((entries, list.get(pages.total)?.as_u64()?))
+            };
+            let Some((mut read, total)) = page_of(item) else {
+                return Err(unreadable(format!(
+                    "`{}` is no page with `{}` and a numeric `{}`",
+                    pages.key, pages.items, pages.total
+                )));
+            };
+            let name = c.name_of(item).unwrap_or_default().to_string();
+            let mut why: Option<String> = None;
+            let mut requests = 1;
+            while (read as u64) < total && why.is_none() {
+                if requests >= self.max_pages {
+                    why = Some(format!("stopped after {requests} pages"));
+                    break;
+                }
+                requests += 1;
+                let offset = read.to_string();
+                let size = pages.limit.1.to_string();
+                let query = [
+                    (pages.limit.0, size.as_str()),
+                    (pages.offset, offset.as_str()),
+                ];
+                let next = self
+                    .send_to(api.base_url, Method::Get, path, &query, None)
+                    .and_then(|resp| parse_body(Method::Get, path, &resp));
+                let next = match next {
+                    Ok(next) => next,
+                    // The connection, the token, and the rate limit are
+                    // failures of the export as everywhere.
+                    Err(
+                        e @ ClientError::Status {
+                            status: 401 | 429, ..
+                        },
+                    ) => return Err(e),
+                    Err(e @ (ClientError::Status { .. } | ClientError::InvalidJson { .. })) => {
+                        why = Some(e.to_string());
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let mut page = Value::Object(json::Map::new());
+                let more = c
+                    .merge_detail(&mut page, next)
+                    .ok()
+                    .and_then(|()| page_of(&page));
+                match more {
+                    Some((0, _)) => why = Some("a page before the total was empty".to_string()),
+                    Some((_, other)) if other != total => {
+                        why = Some(format!("the total changed from {total} to {other}"));
+                    }
+                    Some((entries, _)) if (read + entries) as u64 > total => {
+                        why = Some("the pages hold more entries than the total".to_string());
+                    }
+                    Some((entries, _)) => {
+                        let added = page
+                            .get_mut(pages.key)
+                            .and_then(|list| list.get_mut(pages.items))
+                            .map(Value::take);
+                        let held = item
+                            .get_mut(pages.key)
+                            .and_then(|list| list.get_mut(pages.items));
+                        if let (Some(Value::Array(held)), Some(Value::Array(mut added))) =
+                            (held, added)
+                        {
+                            held.append(&mut added);
+                        }
+                        read += entries;
+                    }
+                    None => why = Some("a page had another shape".to_string()),
                 }
             }
+            if let Some(why) = why {
+                partial.push(format!(
+                    "`{}` of {} `{}` holds {read} of {total} entries, because a later page could \
+                     not be read ({})",
+                    pages.key,
+                    c.noun,
+                    crate::text::printable(&name),
+                    crate::text::printable(&why)
+                ));
+            }
         }
-        Ok(())
+        Ok(partial)
     }
 
     /// Creates an object in a tenant-level collection: `POST <create_path>`
@@ -12439,7 +12604,8 @@ mod tests {
             ];
             let rules = fresh(&t)
                 .list_within(API, of("natpolicyrules"), &parents)
-                .unwrap();
+                .unwrap()
+                .0;
             assert_eq!(
                 sent(&t),
                 [
@@ -12495,6 +12661,119 @@ mod tests {
                 matches!(err, ClientError::Status { status: 500, .. }),
                 "{err:?}"
             );
+        }
+
+        fn sites(n: usize) -> Vec<(String, String)> {
+            (1..=n)
+                .map(|i| (i.to_string(), format!("site-{i}")))
+                .collect()
+        }
+
+        /// A parent that refuses the listing of a collection no tenant
+        /// showed holds none of it, and its name comes back, so the export
+        /// can say which parents gave nothing.
+        #[test]
+        fn the_parents_that_refuse_a_listing_below_them_are_named() {
+            let t = FakeTransport::default();
+            t.respond_api(
+                "sdwan",
+                200,
+                &listing(&[json!({"id": "h1", "name": "hub"})]),
+            )
+            .respond_api("sdwan", 404, "no such thing")
+            .respond_api("sdwan", 400, "not here");
+            let (items, refused) = fresh(&t)
+                .list_within(API, of("site-hubclusters"), &sites(3))
+                .unwrap();
+            assert_eq!(
+                items,
+                [json!({"id": "h1", "name": "hub", "site": "site-1"})]
+            );
+            assert_eq!(refused, ["site-2", "site-3"]);
+        }
+
+        /// When the first three parents all refuse, the family is not
+        /// served: the other parents are not asked and the refusal is the
+        /// error. A refusal after an answer does not end the asking.
+        #[test]
+        fn a_family_the_first_three_parents_refuse_is_not_asked_further() {
+            let t = FakeTransport::default();
+            for _ in 0..3 {
+                t.respond_api("sdwan", 404, "no such thing");
+            }
+            let err = fresh(&t)
+                .list_within(API, of("site-hubclusters"), &sites(40))
+                .unwrap_err();
+            assert!(
+                matches!(err, ClientError::TenantApiUnavailable { status: 404, .. }),
+                "{err:?}"
+            );
+            assert_eq!(sent(&t).len(), REFUSALS_IN_A_ROW, "{:?}", sent(&t));
+
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 200, &listing(&[]));
+            for _ in 0..4 {
+                t.respond_api("sdwan", 404, "no such thing");
+            }
+            let (items, refused) = fresh(&t)
+                .list_within(API, of("site-hubclusters"), &sites(5))
+                .unwrap();
+            assert!(items.is_empty());
+            assert_eq!(refused.len(), 4);
+            assert_eq!(sent(&t).len(), 5);
+        }
+
+        /// A transport for the worker threads that answers every listing
+        /// with one item named after the URL's parent.
+        #[derive(Clone, Default)]
+        struct Ahead {
+            seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        impl Transport for Ahead {
+            fn send(&self, req: &Request) -> Result<Response, HttpError> {
+                self.seen.lock().unwrap().push(req.url.clone());
+                let site = req.url.split('/').rev().nth(1).unwrap_or_default();
+                Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: listing(&[json!({"id": (format!("h{site}")), "name": "hub"})])
+                        .into_bytes(),
+                })
+            }
+        }
+
+        /// The listings below the parents go through the worker threads:
+        /// the first three on their own, then the rest, and none before
+        /// the session call of the API was made with the token.
+        #[test]
+        fn the_listings_below_the_parents_are_fetched_ahead() {
+            let t = FakeTransport::default();
+            let ahead = Ahead::default();
+            let shared = ahead.clone();
+            let mut c = fresh(&t).with_workers(
+                Box::new(move || Ok(Box::new(shared.clone()) as Box<dyn Transport>)),
+                4,
+            );
+            let hubs = of("site-hubclusters");
+            // Before the session call nothing is sent ahead.
+            t.respond_api("sdwan", 200, &listing(&[]))
+                .respond_api("sdwan", 200, &listing(&[]));
+            c.list_within(API, hubs, &sites(2)).unwrap();
+            assert!(ahead.seen.lock().unwrap().is_empty());
+            assert_eq!(sent(&t).len(), 2);
+
+            let (items, refused) = c.list_within(API, hubs, &sites(5)).unwrap();
+            assert!(refused.is_empty());
+            let names: Vec<&str> = items.iter().filter_map(|i| i["site"].as_str()).collect();
+            assert_eq!(names, ["site-1", "site-2", "site-3", "site-4", "site-5"]);
+            let mut seen = ahead.seen.lock().unwrap().clone();
+            seen.sort();
+            let wanted: Vec<String> = (1..=5)
+                .map(|i| format!("{}/sdwan/v4.0/api/sites/{i}/hubclusters", API.base_url))
+                .collect();
+            assert_eq!(seen, wanted);
+            assert_eq!(sent(&t).len(), 2, "nothing more went out in order");
         }
 
         /// A request for a rule without the id of its set, with an id that

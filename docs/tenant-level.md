@@ -159,7 +159,7 @@ tenant.
 | `tenant/compliance` | compliance frameworks | `definitions` |
 | `tenant/ztna-connector` | ZTNA Connector | `connector-groups`, `connectors`, `applications`, `subnets`, `wildcards` |
 | `tenant/airs-model-security` | AIRS model security | `security-groups`, `supply-chain-security-groups` (with their member groups), `custom-rules`, `rule-instances` (the rules of each security group with their state), `custom-rule-assignments` |
-| `tenant/airs-red-teaming` | AIRS red teaming | `adapters` (with script and variables), `targets`, `custom-prompt-sets`, `custom-prompts` |
+| `tenant/airs-red-teaming` | AIRS red teaming | `adapters` (with variable names and types), `targets`, `custom-prompt-sets`, `custom-prompts` |
 | `tenant/browser` | Prisma Access Browser | `user-groups`, `tags`, `applications`, `application-groups`, `device-groups`, `cloud-storage`, `sign-in-policy`, `security-policy`, `access-and-data-policy`, `customization-policy` |
 | `tenant/tls-protect` | TLS Protect Cloud | `tags`, `issuer-policies`, `tag-values`, `issuing-templates`, `request-approval-rules`, `revocation-approval-rules`, `auto-renewal`, `expiration-notifications`, `updates-config` |
 | `tenant/sdwan` | Prisma SD-WAN | 55 tenant-scoped families, among them the policy sets and policy set stacks, prefixes, zones, contexts, IPFIX, DNS service, path groups, WAN networks, VRF contexts, probes, service labels, endpoints, and binding maps, and `sites`; the rules of the network, priority, NAT, security, and performance policy sets (`networkpolicyrules`, `prioritypolicyrules`, `natpolicyrules`, `ngfwsecuritypolicyrules`, `perfmgmtpolicyrules`); and the rule order of the NAT, security, and performance sets (`natpolicyset-order`, `ngfwsecuritypolicyset-order`, `perfmgmtpolicyset-order`). Read and never written: the legacy and event policies (`securitypolicysets`, `securitypolicyrules`, `securitypolicyset-order`, `policysets`, `policyrules`, `eventcorrelationpolicysets`, `eventcorrelationpolicyrules`), `enterpriseprefixset`, `appdefs-custom` (the application definitions a tenant made), and 21 files of config below a site, each named `site-...` (WAN interfaces, LAN networks, DHCP servers, hub and spoke clusters, zones, the prefixes of the five local prefix kinds, prefix filters, multicast, ADEM, device ID, extensions, path prefix distribution, Prisma Access config, and ciphers) |
@@ -240,8 +240,14 @@ What differs from the products above:
   the rule's own answer. User groups, device groups, applications, and
   application groups are names. The people a scope lists are left out, so a
   rule that names single users shows only its groups. A rule is compared and
-  never written. A supply chain security group has its member groups from
-  the answer by id, and a red teaming adapter its script and variables.
+  never written. The value of a custom HTTP header, the extra user agent
+  text, the configuration of a forced extension, the value of an enterprise
+  browser policy, and the two preference texts are replaced by
+  `<secret not exported>`, and so is any URL of a rule that carries a user
+  name. A supply chain security group has its member groups from the answer
+  by id, and a red teaming adapter its description and the names and types
+  of its variables. The adapter's script is replaced by
+  `<secret not exported>`, because code can hold a credential.
 - Writes to Prisma Access Browser change its draft, and writes to a
   compliance framework land in a revision that is not released. scmuggler
   never publishes or releases. The plan, the question before an apply, and
@@ -314,7 +320,17 @@ What differs from the products above:
   identified by its text, so a changed text is a delete and a create. The
   value of every adapter variable is replaced by `<secret not exported>`,
   because only its `type` says whether it is a secret.
-- The FQDNs of a resolver custom FQDN list come from one page of the answer
-  by id. The file holds `total` next to them, so a longer list shows.
+- The FQDNs of a resolver custom FQDN list are read from the answer by id,
+  1,000 at a time, until the list's total is reached. When a later page
+  cannot be read, the file holds the part that was read next to `total`,
+  and the export prints a warning with both numbers.
+- What belongs to another object (a prompt to its prompt set, a rule to its
+  policy set) stays in the tenant when the snapshot lacks that object and
+  scmuggler never deletes it. The plan has one `?` line for it.
+- A snapshot of these products holds content to treat as you treat the
+  tenant: the full text of red teaming prompts, the variable names of
+  adapters, the scopes of browser policy rules with the names of user and
+  device groups, cloud account ids in tenant conditions, and the network
+  plan of every Prisma SD-WAN site with its addresses and prefixes.
 - Not read at all: CIE cloud dynamic user groups (the spec names no server)
   and the multitenant 5G API (the spec does not define its authentication).

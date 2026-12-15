@@ -1,0 +1,22 @@
+{
+  "uuid": "00000000-0000-4000-8000-000000000205",
+  "name": "example-supply-chain-group",
+  "description": "example-description",
+  "is_tombstone": false,
+  "state": "ACTIVE",
+  "version": 7,
+  "tsg_id": "00000000-0000-4000-8000-000000000201",
+  "created_at": "2026-01-01T00:00:00Z",
+  "updated_at": "2026-01-01T00:00:00Z",
+  "model_security_groups": [
+    {
+      "artifact_sg_uuid": "00000000-0000-4000-8000-000000000202",
+      "artifact_type": "MODEL",
+      "enabled_rule_count": 3,
+      "source_type": "LOCAL",
+      "state": "ACTIVE",
+      "version": 4
+    }
+  ],
+  "skill_security_groups": []
+}

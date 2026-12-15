@@ -1,0 +1,9 @@
+{
+  "id": "00000000-0000-0000-0000-0000000000f1",
+  "name": "example-custom-check",
+  "type": "custom",
+  "data": {
+    "condition": "example-condition"
+  },
+  "sub_type": "example-sub-type"
+}

@@ -246,6 +246,22 @@ pub struct Within {
     pub key: &'static str,
 }
 
+/// A list that the answer by id of an object holds as one page of it: the
+/// detail key `key` is an object with the entries under `items` and their
+/// number under `total`, and the request takes the page size and the offset
+/// as query parameters. The client reads page after page until the total
+/// is reached, and a snapshot holds the entries and the total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailPages {
+    pub key: &'static str,
+    pub items: &'static str,
+    pub total: &'static str,
+    /// The query parameter of the page size, and the size to ask for (the
+    /// spec's maximum).
+    pub limit: (&'static str, usize),
+    pub offset: &'static str,
+}
+
 /// What stands for the parent's id in the paths of a `Within` collection.
 pub const PARENT: &str = "{parent}";
 
@@ -488,6 +504,9 @@ pub struct TenantCollection {
     /// The key the answer by id holds the object under (`item` for the
     /// resolver).
     pub detail_under: Option<&'static str>,
+    /// A list inside the answer by id that the API gives in pages (the
+    /// FQDNs of a resolver custom FQDN list); see `DetailPages`.
+    pub detail_pages: Option<DetailPages>,
     /// An update of an object that an object of another collection lists
     /// gets a note (see `Membership`).
     pub membership: Option<Membership>,
@@ -733,6 +752,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     detail_path: "",
     detail_when: None,
     detail_under: None,
+    detail_pages: None,
     membership: None,
 };
 
@@ -1840,13 +1860,22 @@ pub static ADNS: TenantApi = TenantApi {
             name: "custom-fqdns",
             list_path: "/adns-resolver/v1/custom-fqdns",
             // The answer by id holds the FQDNs as a page (`{data, limit,
-            // offset, total}`) under `item`. The total stays next to the
-            // FQDNs, so a list longer than the one page that is read
-            // shows as such.
+            // offset, total}`) under `item`, and the client reads every
+            // page. The total stays next to the FQDNs, so a list that
+            // could not be read to its end shows as such.
             strip: &["id", "fqdns.limit", "fqdns.offset"],
             keep: Some(&["name", "description", "fqdns"]),
             detail: &["fqdns"],
             detail_under: Some("item"),
+            // `fqdn-limit` (default 100, maximum 1,000) and `fqdn-offset`
+            // of the spec.
+            detail_pages: Some(DetailPages {
+                key: "fqdns",
+                items: "data",
+                total: "total",
+                limit: ("fqdn-limit", 1000),
+                offset: "fqdn-offset",
+            }),
             reason: "a custom FQDN list is created and replaced by uploading its FQDN file \
                      (multipart/form-data), which scmuggler does not send",
             noun: "custom FQDN list",
@@ -2652,10 +2681,13 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             // The script and the variables are in the answer by id. A
             // variable is plain or a secret (`type`), and the value of
             // every variable is hidden, because nothing but that type says
-            // which one holds a credential.
+            // which one holds a credential. The script is code that can
+            // embed one, and the adapter is never written, so it is hidden
+            // too: a snapshot shows that an adapter has a script, its
+            // description, and the names and types of its variables.
             keep: Some(&["name", "description", "script_b64", "variables"]),
             detail: &["description", "script_b64", "variables"],
-            secrets: &["variables.value"],
+            secrets: &["script_b64", "variables.value"],
             reason: "a write of an adapter needs a test prompt and the values of its \
                      variables, which a snapshot hides",
             noun: "adapter",
@@ -2743,6 +2775,60 @@ const BROWSER_TAGS: &str = "/seb-api/v1/applications/tags";
 const BROWSER_APP_GROUPS: &str = "/seb-api/v1/application-groups";
 const BROWSER_DEVICE_GROUPS: &str = "/seb-api/v1/device-groups";
 
+/// What a rule of a browser policy holds that can be or carry a secret
+/// (item 28 review): the value of a custom HTTP header and of the extra
+/// user agent component, by which a site tells the managed browser from any
+/// other, and the free-form settings (the configuration of a forced
+/// extension, the value of an enterprise browser policy, and the two
+/// preference objects), which can carry a license key or a token. The
+/// policies are never written, so hiding them loses nothing for an import.
+const BROWSER_RULE_SECRETS: &[&str] = &[
+    "controls.customHttpHeader.customHeaderValue",
+    "dataControls.customHttpHeader.customHeaderValue",
+    "controls.userAgent.additionalComponent",
+    "dataControls.userAgent.additionalComponent",
+    "controls.extensionForceInstall.extensions.customConfiguration",
+    "controls.enterpriseBrowserPolicies.policies.value",
+    "controls.customBrowserPreferences.preferences",
+    "controls.customProfilePreferences.preferences",
+];
+
+/// Every field of a browser policy rule that the spec types as a URL or a
+/// URL pattern. One with user info is hidden.
+const BROWSER_RULE_URLS: &[&str] = &[
+    "controls.dnsOverHttps.resolverUrl",
+    "controls.extensionForceInstall.extensions.sourceUrl",
+    "controls.managedShortcuts.shortcuts.url",
+    "controls.sidebar.shortcuts.url",
+    "controls.webAppForceList.webApps.url",
+    "controls.webAppForceList.webApps.webAppIcon.iconUrl",
+    "controls.onBrowserStartup.urlsToOpen",
+    "controls.adminMessages.messages.externalLink",
+    "controls.customTexts.overrides.link.url",
+    "controls.internetExplorerCompatibilityMode.sites.url",
+    "controls.automaticClientCertificateSelection.rules.urlPatterns",
+    "access.enforceRedirect.url",
+    "applications.saas.specific.urls",
+    "access.customDialogText.externalLink.url",
+    "access.enforceRedirectDialogText.externalLink.url",
+    "access.openInPrismaBrowser.customDialogText.externalLink.url",
+    "dataControls.clipboard.dataIn.customDialogText.externalLink.url",
+    "dataControls.clipboard.dataOut.customDialogText.externalLink.url",
+    "dataControls.fileProtection.fileDownload.customDialogText.externalLink.url",
+    "dataControls.fileProtection.fileUpload.customDialogText.externalLink.url",
+    "dataControls.genAIPrompt.customDialogText.externalLink.url",
+    "dataControls.livePageScanning.customDialogText.externalLink.url",
+    "dataControls.maliciousFileProtection.customDialogText.externalLink.url",
+    "dataControls.print.customDialogText.externalLink.url",
+    "dataControls.promptInjectionProtection.customDialogText.externalLink.url",
+    "dataControls.readOnlyWebpage.customDialogText.externalLink.url",
+    "dataControls.typingGuard.customDialogText.externalLink.url",
+    "loginControls.formLogin.customDialogText.externalLink.url",
+    "loginControls.idpLogin.customDialogText.externalLink.url",
+    "loginControls.passkeyLogin.customDialogText.externalLink.url",
+    "loginControls.socialLogin.customDialogText.externalLink.url",
+];
+
 /// The keys every browser policy keeps of a listed rule or section.
 macro_rules! browser_policy_keys {
     ($($more:literal),*) => {
@@ -2785,7 +2871,11 @@ const BROWSER_POLICY: TenantCollection = TenantCollection {
         "controlSet.id",
         "dataControls.dlpProfile.id",
         "dlp.profile.id",
+        // The id of an Enterprise DLP data profile; its name stays under
+        // `dlp.profile`.
+        "dlp.profileId",
     ],
+    secret_urls: BROWSER_RULE_URLS,
     id_keys: &[
         "authProfileId",
         "dlpProfileId",
@@ -3046,6 +3136,7 @@ pub static BROWSER: TenantApi = TenantApi {
                 "tracking",
             ],
             detail_path: "/seb-api/v1/policy/access-and-data/rules",
+            secrets: BROWSER_RULE_SECRETS,
             ..BROWSER_POLICY
         },
         TenantCollection {
@@ -3054,6 +3145,7 @@ pub static BROWSER: TenantApi = TenantApi {
             keep: Some(browser_policy_keys!("controls")),
             detail: &["scope", "controls"],
             detail_path: "/seb-api/v1/policy/customization/rules",
+            secrets: BROWSER_RULE_SECRETS,
             ..BROWSER_POLICY
         },
     ],
@@ -3474,6 +3566,49 @@ pub fn is_token(id: &str) -> bool {
 }
 
 impl TenantCollection {
+    /// True when `item` of a listing is also read by id for its `detail`:
+    /// the collection takes details, the item is of the kind that has an
+    /// answer by id (`detail_when`), and it is not a locked one of a
+    /// collection that reads only the others (`detail_unlocked`).
+    pub fn reads_detail(&self, item: &Value) -> bool {
+        if self.detail.is_empty() || (self.detail_unlocked && self.is_locked(item)) {
+            return false;
+        }
+        self.detail_when
+            .is_none_or(|(key, value)| item.get(key).and_then(Value::as_str) == Some(value))
+    }
+
+    /// Adds to `item` the `detail` keys of `answer`, the answer by id of
+    /// that item, where the listing left them out; a key the listing gave
+    /// is kept, and every other key of the answer is dropped. An answer
+    /// that is no object, that lacks the key it holds the object under
+    /// (`detail_under`), or that holds none of the detail keys is an error:
+    /// it is no answer by id this version knows, and taking it for an
+    /// object without details would give a file that looks complete.
+    pub fn merge_detail(&self, item: &mut Value, answer: Value) -> Result<(), String> {
+        let found = match (self.detail_under, answer) {
+            (Some(under), Value::Object(mut outer)) => match outer.remove(under) {
+                Some(Value::Object(found)) => found,
+                _ => return Err(format!("the answer has no object under `{under}`")),
+            },
+            (None, Value::Object(found)) => found,
+            _ => return Err("the answer is no JSON object".to_string()),
+        };
+        if !self.detail.iter().any(|key| found.contains_key(*key)) {
+            let keys: Vec<String> = self.detail.iter().map(|k| format!("`{k}`")).collect();
+            return Err(format!("the answer holds none of {}", keys.join(", ")));
+        }
+        let Some(fields) = item.as_object_mut() else {
+            return Ok(());
+        };
+        for (key, value) in found {
+            if self.detail.contains(&key.as_str()) {
+                fields.entry(key).or_insert(value);
+            }
+        }
+        Ok(())
+    }
+
     /// True when `v` belongs to this collection (see `only`).
     pub fn holds(&self, v: &Value) -> bool {
         self.only.is_none_or(|config| config(v))
@@ -4826,6 +4961,12 @@ mod tests {
                 fields.insert(within.key.to_string(), Value::from(parent.as_str()));
             }
         }
+        // What the answer by id adds, as the client merges it.
+        if let Some(detail) = fixtures::detail(api, name) {
+            for item in items.iter_mut().filter(|item| c.reads_detail(item)) {
+                c.merge_detail(item, json::parse(detail).unwrap()).unwrap();
+            }
+        }
         items
     }
 
@@ -4929,20 +5070,9 @@ mod tests {
     fn no_secret_of_any_secret_bearing_tenant_collection_reaches_the_snapshot() {
         let mut checked = Vec::new();
         for a in TENANT_APIS {
-            // A secret that only the answer by id holds is no part of a
-            // listing fixture; `a_detail_secret_is_hidden` covers those.
-            let in_detail = |c: &&TenantCollection| {
-                let top = |path: &&str| path.split('.').next().unwrap_or_default().to_string();
-                !c.secrets.is_empty()
-                    && c.secrets
-                        .iter()
-                        .all(|s| c.detail.contains(&top(s).as_str()))
-            };
-            for c in a
-                .collections
-                .iter()
-                .filter(|c| !c.secrets.is_empty() && !in_detail(c))
-            {
+            // `raw` holds what the answer by id adds as well, so a secret
+            // that only that answer has is checked like any other.
+            for c in a.collections.iter().filter(|c| !c.secrets.is_empty()) {
                 let mut items = raw(a.name, c.name);
                 c.localize(&mut items, &|_, _| None).unwrap();
                 assert!(
@@ -4964,8 +5094,11 @@ mod tests {
                 "https-profiles",
                 "edls",
                 "applications",
+                "adapters",
                 "device-groups",
                 "cloud-storage",
+                "access-and-data-policy",
+                "customization-policy",
                 "apnprofiles",
                 "deviceidprofiles",
                 "ipsecprofiles",
@@ -5929,6 +6062,57 @@ mod tests {
         /// name of its object. The exceptions are ids of catalogs and
         /// directories no listing of the API holds, which `id_keys` mark
         /// where a write would carry them into another tenant.
+        /// What the review of the rest of item 28 took out of a snapshot,
+        /// from the fixtures: the relay agent ids of a LAN network, the
+        /// resource ids of an event correlation rule, the DLP profile id of
+        /// a browser rule, and the script of an adapter.
+        #[test]
+        fn the_fixtures_lose_what_the_review_took_out() {
+            let text = |api: &'static str, name: &'static str| {
+                crate::yaml::emit(&Value::Array(exported(api, name)))
+            };
+            let lan = text("sdwan", "site-lannetworks");
+            assert!(
+                lan.contains("option_82") && lan.contains("reforwarding_policy"),
+                "{lan}"
+            );
+            assert!(
+                !lan.contains("remote_id") && !lan.contains("circuit_id"),
+                "{lan}"
+            );
+            let event = text("sdwan", "eventcorrelationpolicyrules");
+            assert!(
+                event.contains("resource_type") && !event.contains("resource_ids"),
+                "{event}"
+            );
+            let rule = text("browser", "access-and-data-policy");
+            assert!(rule.contains("name: example-dlp-profile"), "{rule}");
+            assert!(!rule.contains("profileId:"), "{rule}");
+            assert!(
+                rule.contains("customHeaderName: X-Managed-Browser")
+                    && rule.contains("customHeaderValue: <secret not exported>"),
+                "{rule}"
+            );
+            let adapter = text("airs-red-teaming", "adapters");
+            assert!(
+                adapter.contains("script_b64: <secret not exported>"),
+                "{adapter}"
+            );
+            assert!(
+                adapter.contains("key: API_KEY") && adapter.contains("type: SECRET"),
+                "{adapter}"
+            );
+            // Every URL of a rule that carries user info is hidden.
+            for policy in [
+                "security-policy",
+                "access-and-data-policy",
+                "customization-policy",
+            ] {
+                let rule = text("browser", policy);
+                assert!(!rule.contains("user:"), "{policy}: {rule}");
+            }
+        }
+
         #[test]
         fn no_listed_id_of_a_fixture_reaches_the_snapshot() {
             let kept: &[(&str, &str, &str)] = &[
@@ -6967,7 +7151,7 @@ mod tests {
                     "eventcorrelationpolicysets/{parent}/eventcorrelationpolicyrules",
                     "",
                     0,
-                    1,
+                    0,
                     0,
                 ),
                 (
@@ -8343,6 +8527,102 @@ pub mod fixtures {
         fx!("sdwan", "site-prismaaccess-configs"),
         fx!("sdwan", "site-ciphers"),
     ];
+
+    /// The answers by id of the collections that take details
+    /// (`TenantCollection::detail`): one answer per collection, which
+    /// stands for the answer of every object that is read by id.
+    pub const DETAILS: &[(&str, &str, &str)] = &[
+        (
+            "posture",
+            "checks",
+            include_str!("../tests/fixtures/api/posture-checks-detail.json"),
+        ),
+        (
+            "adns",
+            "custom-fqdns",
+            include_str!("../tests/fixtures/api/adns-custom-fqdns-detail.json"),
+        ),
+        (
+            "airs-model-security",
+            "supply-chain-security-groups",
+            include_str!(
+                "../tests/fixtures/api/airs-model-security-supply-chain-security-groups-detail.json"
+            ),
+        ),
+        (
+            "airs-red-teaming",
+            "adapters",
+            include_str!("../tests/fixtures/api/airs-red-teaming-adapters-detail.json"),
+        ),
+        (
+            "browser",
+            "sign-in-policy",
+            include_str!("../tests/fixtures/api/browser-sign-in-policy-detail.json"),
+        ),
+        (
+            "browser",
+            "security-policy",
+            include_str!("../tests/fixtures/api/browser-security-policy-detail.json"),
+        ),
+        (
+            "browser",
+            "access-and-data-policy",
+            include_str!("../tests/fixtures/api/browser-access-and-data-policy-detail.json"),
+        ),
+        (
+            "browser",
+            "customization-policy",
+            include_str!("../tests/fixtures/api/browser-customization-policy-detail.json"),
+        ),
+    ];
+
+    /// The answer by id of an object of `collection`, when the collection
+    /// takes details.
+    pub fn detail(api: &str, collection: &str) -> Option<&'static str> {
+        DETAILS
+            .iter()
+            .find(|(a, c, _)| *a == api && *c == collection)
+            .map(|(_, _, body)| *body)
+    }
+
+    /// The detail fixture for a read by id at `path` (without the host) of
+    /// an object of `api`, by the collection whose detail path it is below.
+    pub fn detail_at(api: &str, path: &str) -> Option<&'static str> {
+        let found = super::api(api)?.collections.iter().find(|c| {
+            let below = match c.detail_path {
+                "" => c.list_path,
+                path => path,
+            };
+            !c.detail.is_empty()
+                && path
+                    .strip_prefix(below)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        })?;
+        detail(api, found.name)
+    }
+
+    #[test]
+    fn every_collection_that_takes_details_has_a_detail_fixture() {
+        for api in &super::TENANT_APIS[2..] {
+            for c in api.collections.iter().filter(|c| !c.detail.is_empty()) {
+                assert!(
+                    detail(api.name, c.name).is_some(),
+                    "{}/{}",
+                    api.name,
+                    c.name
+                );
+            }
+        }
+        for (api, collection, body) in DETAILS {
+            let c = super::api(api).and_then(|a| a.collection(collection));
+            assert!(
+                c.is_some_and(|c| !c.detail.is_empty()),
+                "{api}/{collection}"
+            );
+            crate::json::parse(body).unwrap();
+        }
+    }
 
     pub fn body(api: &str, collection: &str) -> &'static str {
         PRODUCTS

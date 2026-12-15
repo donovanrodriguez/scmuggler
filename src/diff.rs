@@ -2856,6 +2856,7 @@ mod tests {
                 tree: Default::default(),
                 warnings: Vec::new(),
                 tenant_warnings: Vec::new(),
+                refused_parents: Vec::new(),
             },
         )
     }
@@ -4576,6 +4577,7 @@ mod tests {
                     tree: Default::default(),
                     warnings: Vec::new(),
                     tenant_warnings: Vec::new(),
+                    refused_parents: Vec::new(),
                 },
             )
         }
@@ -4806,6 +4808,7 @@ mod tests {
                     tree: crate::folders::Tree::default(),
                     warnings: Vec::new(),
                     tenant_warnings: Vec::new(),
+                    refused_parents: Vec::new(),
                 },
             )
         }
