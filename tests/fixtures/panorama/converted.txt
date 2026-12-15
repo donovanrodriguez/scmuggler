@@ -317,7 +317,9 @@
       name: All
 # All/dns-security-profiles
 - botnet_domains:
-    sinkhole: {}
+    sinkhole:
+      ipv4_address: pan-sinkhole-default-ip
+      ipv6_address: "::1"
   folder: All
   name: Outbound-AS
 # All/file-blocking-profiles
@@ -1192,7 +1194,9 @@
       name: All
 # DG-BRANCH/dns-security-profiles
 - botnet_domains:
-    sinkhole: {}
+    sinkhole:
+      ipv4_address: pan-sinkhole-default-ip
+      ipv6_address: "::1"
   folder: All
   name: Outbound-AS
 # DG-BRANCH/file-blocking-profiles
@@ -2452,7 +2456,9 @@
       name: All
 # DG-STORE/dns-security-profiles
 - botnet_domains:
-    sinkhole: {}
+    sinkhole:
+      ipv4_address: pan-sinkhole-default-ip
+      ipv6_address: "::1"
   folder: All
   name: Outbound-AS
 # DG-STORE/file-blocking-profiles

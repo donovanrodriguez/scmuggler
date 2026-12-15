@@ -1319,8 +1319,7 @@ const MAPPINGS: &[Mapping] = &[
                 packet_capture:s<disable|single-packet|extended-capture>}] \
                 lists:[{action:{alert:e allow:e block:e sinkhole:e} \
                 packet_capture:s<disable|single-packet|extended-capture>}] \
-                sinkhole:{ipv4_address:s<127.0.0.1|pan-sinkhole-default-ip> \
-                ipv6_address:s<::1>} whitelist:[{description:s}]}",
+                sinkhole:{ipv4_address:s ipv6_address:s} whitelist:[{description:s}]}",
     )
     .within("botnet-domains"),
     m(
@@ -2419,6 +2418,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
     rename_interfaces(&containers, &mut own, &mut report);
     link_profiles(&containers, &mut own, &mut report);
     drop_default_actions(&mut own);
+    normalize_sinkholes(&mut own, &mut report);
     for (at, container) in containers.iter().enumerate() {
         let defined = defined_names(&containers, &own, at);
         for c in &held {
@@ -3734,6 +3734,85 @@ fn seen_name<'d>(
         .flat_map(|i| defined[i].iter())
         .find(|(from, _)| from == old)
         .map(|(_, to)| to)
+}
+
+/// The sinkhole of SCM that stands for the Palo Alto Networks sinkhole.
+const DEFAULT_SINKHOLE_V4: &str = "pan-sinkhole-default-ip";
+/// The only IPv6 sinkhole SCM takes.
+const SINKHOLE_V6: &str = "::1";
+
+/// Gives the DNS policies of a DNS security profile the sinkhole SCM
+/// requires. Seen live on 2026-12-15: a profile whose list or category
+/// action is `sinkhole` is refused without both addresses (`sinkhole
+/// constraints failed`), `ipv4_address` must be `127.0.0.1` or
+/// `pan-sinkhole-default-ip`, and `ipv6_address` must be `::1`. PAN-OS
+/// names its own sinkhole `sinkhole.paloaltonetworks.com` and
+/// `2600:5200::1`, which become the two SCM values; any other address has
+/// no SCM value and gets a line.
+fn normalize_sinkholes(own: &mut [BTreeMap<&'static str, Vec<Value>>], report: &mut Report) {
+    for folder in own.iter_mut() {
+        for profile in folder
+            .get_mut("dns-security-profiles")
+            .into_iter()
+            .flatten()
+        {
+            let name = profile["name"].as_str().unwrap_or_default().to_string();
+            let Some(Value::Object(domains)) = profile
+                .as_object_mut()
+                .and_then(|p| p.get_mut("botnet_domains"))
+            else {
+                continue;
+            };
+            let listed = |key: &str, hit: &dyn Fn(&Value) -> bool| {
+                domains
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|l| l.iter().any(|e| hit(&e["action"])))
+            };
+            let sinks = listed("lists", &|a| a.get("sinkhole").is_some())
+                || listed("dns_security_categories", &|a| {
+                    a.as_str() == Some("sinkhole")
+                })
+                || domains.contains_key("sinkhole");
+            if !sinks {
+                continue;
+            }
+            let given = |key: &str| {
+                domains
+                    .get("sinkhole")
+                    .and_then(|s| s.get(key))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
+            let v4 = match given("ipv4_address").as_deref() {
+                Some("127.0.0.1") => "127.0.0.1",
+                None | Some("sinkhole.paloaltonetworks.com") | Some(DEFAULT_SINKHOLE_V4) => {
+                    DEFAULT_SINKHOLE_V4
+                }
+                Some(other) => {
+                    report.not_converted.push(format!(
+                        "dns-security-profiles `{}`: the sinkhole address `{}`, because SCM takes                          only 127.0.0.1 or the Palo Alto Networks sinkhole; the profile uses the                          Palo Alto Networks sinkhole",
+                        printable(&name),
+                        printable(other)
+                    ));
+                    DEFAULT_SINKHOLE_V4
+                }
+            };
+            if let Some(other) =
+                given("ipv6_address").filter(|v| v != SINKHOLE_V6 && v != "2600:5200::1")
+            {
+                report.not_converted.push(format!(
+                    "dns-security-profiles `{}`: the IPv6 sinkhole address `{}`, because SCM                      takes only ::1",
+                    printable(&name),
+                    printable(&other)
+                ));
+            }
+            let mut sinkhole = json::Map::new();
+            sinkhole.insert("ipv4_address".to_string(), Value::from(v4));
+            sinkhole.insert("ipv6_address".to_string(), Value::from(SINKHOLE_V6));
+            domains.insert("sinkhole".to_string(), Value::Object(sinkhole));
+        }
+    }
 }
 
 /// The collections whose rules take the default action as a missing
@@ -8387,6 +8466,51 @@ mod tests {
                     (text("name"), text("parent"))
                 })
                 .collect()
+        }
+
+        /// Seen live on 2026-12-15: a DNS security profile that sinkholes
+        /// needs both sinkhole addresses, in the values SCM takes.
+        #[test]
+        fn a_sinkholing_dns_profile_gets_the_sinkhole_scm_takes() {
+            let profile = |sinkhole: &str| {
+                let root = xml::parse(&format!(
+                    "<config><shared><profiles><spyware><entry name='AS'><botnet-domains>\
+                     {sinkhole}<lists><entry name='default-paloalto-dns'><action><sinkhole/>\
+                     </action></entry></lists></botnet-domains></entry></spyware></profiles>\
+                     </shared></config>"
+                ))
+                .unwrap();
+                let c = convert(&root, &options()).unwrap();
+                let dns = file(&c, "ngfw-shared", "dns-security-profiles")[0].clone();
+                (
+                    dns["botnet_domains"]["sinkhole"].clone(),
+                    c.report.not_converted,
+                )
+            };
+            let default = json!({"ipv4_address": "pan-sinkhole-default-ip", "ipv6_address": "::1"});
+            let (sinkhole, lines) = profile("");
+            assert_eq!(sinkhole, default);
+            assert!(lines.iter().all(|l| !l.contains("sinkhole")), "{lines:?}");
+            let (sinkhole, lines) = profile(
+                "<sinkhole><ipv4-address>sinkhole.paloaltonetworks.com</ipv4-address>\
+                 <ipv6-address>2600:5200::1</ipv6-address></sinkhole>",
+            );
+            assert_eq!(sinkhole, default);
+            assert!(lines.iter().all(|l| !l.contains("sinkhole")), "{lines:?}");
+            let (sinkhole, _) =
+                profile("<sinkhole><ipv4-address>127.0.0.1</ipv4-address></sinkhole>");
+            assert_eq!(sinkhole["ipv4_address"], "127.0.0.1");
+            assert_eq!(sinkhole["ipv6_address"], "::1");
+            let (sinkhole, lines) = profile(
+                "<sinkhole><ipv4-address>192.0.2.9</ipv4-address>\
+                 <ipv6-address>2001:db8::9</ipv6-address></sinkhole>",
+            );
+            assert_eq!(sinkhole, default);
+            assert_eq!(lines.iter().filter(|l| l.contains("192.0.2.9")).count(), 1);
+            assert_eq!(
+                lines.iter().filter(|l| l.contains("2001:db8::9")).count(),
+                1
+            );
         }
 
         /// Seen live on 2026-12-15: the default action of a profile rule is
