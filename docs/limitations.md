@@ -218,3 +218,7 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   included, leaves that part out of a new snapshot with a warning instead
   of stopping the export. An id that no listing of the product resolves
   stays in the snapshot as the tenant gave it.
+- The Advanced DNS Security resolver accepts a `description` and
+  `is_dynamic_ip` on a connection source and lists neither back, so an
+  export does not hold them and a snapshot written by hand that sets them
+  always differs from the tenant.

@@ -32,7 +32,7 @@ API specs and tested without a tenant.
 | Posture checks | Yes | Custom checks | Read and write |
 | IAM custom roles | Yes | Create and update, never delete | Read and write |
 | Prisma SD-WAN: 55 tenant-scoped families and the rules of policy sets with their order | Yes | Yes | Read; zones, contexts, labels, policy sets, and rules written |
-| Advanced DNS Security resolver | Yes | Yes | Read only |
+| Advanced DNS Security resolver | Yes | Yes | Read; an EDL, two domains, a profile, and a connection source written |
 | Compliance frameworks | Yes | Custom frameworks | Read only |
 | ZTNA Connector, Prisma Access Browser, TLS Protect Cloud, AIRS model security, AIRS red teaming | Yes | In part | No: spec only (the first three were also checked against the vendor's guides) |
 | Secure Agentless Access | Yes | In part | In part, read-only: profiles and policies listed, applications and groups HTTP 404; writes spec only |
