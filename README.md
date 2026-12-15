@@ -65,8 +65,9 @@ cargo install --path .         # or install it, by default into ~/.cargo/bin
    A tenant may also have `region = "americas"` (or `europe`, `de`, `uk`, and
    so on): the region the tenant was set up in. The ZTNA Connector API and
    the compliance framework API want it in the `x-panw-region` header, and
-   scmuggler cannot learn it anywhere else. Without it those two products
-   are not asked and are recorded as not available, with a warning.
+   scmuggler does not look it up (the Aggregate Monitoring APIs list the
+   tenant hierarchy with its region). Without it those two products are not
+   asked and are recorded as not available, with a warning.
 3. Put each client secret into the environment variable that
    `client_secret_env` names. Secrets never go into the config file or this
    repository.

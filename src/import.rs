@@ -3024,6 +3024,36 @@ fn plan_tenant_api(
         }
         locked.insert(c.name, names);
     }
+    // The objects that are never written because of what they hold (see
+    // `TenantCollection::member_lock`), on either side.
+    let mut member_locked: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    for c in api.collections {
+        let Some(lock) = c.member_lock else { continue };
+        let Some(of) = api.collection(lock.of) else {
+            continue;
+        };
+        let mut names = BTreeSet::new();
+        for side in [live, snap] {
+            let members = side.tenant_listing(api, of)?.unwrap_or_default();
+            let field_of = |_: &str, name: &str, field: &str| -> Option<String> {
+                let found = members
+                    .iter()
+                    .find(|m| of.key_of(m).as_deref() == Some(name))?;
+                found.get(field)?.as_str().map(str::to_string)
+            };
+            for item in side.tenant_listing(api, c)?.unwrap_or_default() {
+                if let (true, Some(name)) = (c.locked_by_members(&item, &field_of), c.key_of(&item))
+                {
+                    names.insert(name);
+                }
+            }
+        }
+        member_locked.insert(c.name, names);
+    }
+    let held_back = |c: &TenantCollection, name: &str| -> Option<&'static str> {
+        let locked = member_locked.get(c.name).is_some_and(|n| n.contains(name));
+        c.member_lock.filter(|_| locked).map(|lock| lock.why)
+    };
     let strings = |v: Option<&Value>| -> Vec<String> {
         let members = v.and_then(Value::as_array).map(Vec::as_slice);
         let members = members.unwrap_or_default().iter();
@@ -3085,6 +3115,10 @@ fn plan_tenant_api(
                         _ => "changes",
                     }
                 ));
+                continue;
+            }
+            if let Some(why) = held_back(c, change.name) {
+                notes.push(format!("{label}: {why}; not planned"));
                 continue;
             }
             // The object of the collection this object belongs to, or is
@@ -3381,6 +3415,22 @@ fn plan_tenant_api(
             let said = notes.len();
             if let (Kind::Update, Some(current)) = (change.kind, change.current) {
                 let old = c.sent_for(true, &c.canonical_one(current.clone()));
+                // A value the update request marks read-only inside a key
+                // it sends: the update would carry the changed value.
+                let fixed = c.fixed_differences(
+                    &c.canonical_one(wanted.clone()),
+                    &c.canonical_one(current.clone()),
+                );
+                if !fixed.is_empty() {
+                    notes.push(format!(
+                        "{label}: differs in `{}`, which the update request of {} cannot change; \
+                         the update is not planned (delete it and create it again by hand to \
+                         change that)",
+                        fixed.join("`, `"),
+                        a(c.noun)
+                    ));
+                    continue;
+                }
                 // A key a create sends and an update does not cannot be
                 // changed on an object that exists.
                 if let Some(changeable) = c.update_sends {
@@ -3538,6 +3588,35 @@ fn plan_tenant_api(
                     c.opens
                 ));
             }
+            if change.kind == Kind::Create && !c.side_effect.is_empty() {
+                notes.push(format!(
+                    "{label}: this create {} (the create stays planned)",
+                    c.side_effect
+                ));
+            }
+            // An object that an object of another collection lists: the
+            // update request may not carry that membership.
+            if let (Kind::Update, Some(m)) = (change.kind, c.membership) {
+                let by = api.collection(m.by);
+                let listed = match by {
+                    Some(by) => live.tenant_listing(api, by)?.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let holders: Vec<String> = listed
+                    .iter()
+                    .filter(|v| strings(v.get(m.key)).iter().any(|n| n == change.name))
+                    .filter_map(|v| by.and_then(|by| by.key_of(v)))
+                    .map(|name| format!("`{}`", printable(&name)))
+                    .collect();
+                if !holders.is_empty() {
+                    notes.push(format!(
+                        "{label}: {} of {} lists it, and {} (the update stays planned)",
+                        holders.join(", "),
+                        diff::tenant_subject(api.name, Some(m.by)),
+                        m.note
+                    ));
+                }
+            }
             let op = match (before, viewed) {
                 (None, None) => {
                     names.insert(change.name.to_string());
@@ -3596,8 +3675,16 @@ fn plan_tenant_api(
             .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind == Kind::Delete)
             .collect();
         mine.sort_by_key(|ch| ch.name);
+        let deletes_before = plan.deletes.len();
         for change in mine {
             let label = label(c, change.name);
+            if let Some(why) = held_back(c, change.name) {
+                notes.push(format!(
+                    "{label}: in the tenant and not in {}; {why}, so it is left alone",
+                    snap.shown()
+                ));
+                continue;
+            }
             // A view goes with the object it is a view of, which has a
             // change of its own.
             if c.view_of.is_some() {
@@ -3780,6 +3867,31 @@ fn plan_tenant_api(
                     id: stored.id.clone(),
                 });
             }
+            if !c.side_effect.is_empty() {
+                notes.push(format!(
+                    "{label}: this delete {} (the delete stays planned)",
+                    c.side_effect
+                ));
+            }
+        }
+        let subject = diff::tenant_subject(api.name, Some(c.name));
+        let deleted = plan.deletes.len() - deletes_before;
+        if deleted > 1 && !c.many_deletes.is_empty() {
+            notes.push(format!(
+                "{subject}: {deleted} deletes are planned, and {} (the deletes stay planned)",
+                c.many_deletes
+            ));
+        }
+        let created = plan.writes.iter().any(|op| {
+            let here = at_of(op);
+            let api_here = here.tenant.as_ref().is_some_and(|t| t.api == api.name);
+            matches!(op, Op::Create { .. }) && api_here && here.collection == c.name
+        });
+        if created && deleted > 0 && !c.no_rename.is_empty() {
+            notes.push(format!(
+                "{subject}: this plan creates and deletes objects, and {} (both stay planned)",
+                c.no_rename
+            ));
         }
     }
     Ok(())
@@ -18827,9 +18939,23 @@ mod tests {
                     }),
                 ),
             ];
+            // No application carries the tag that goes; the case of one
+            // that does is `a_tag_an_application_carries_is_not_deleted`.
+            let untagged = |items: &mut Vec<Value>| {
+                for item in items.iter_mut() {
+                    set(item, "tags", json!([]));
+                }
+            };
+            let mut snapshot = snapshot;
+            snapshot.push(("applications", Box::new(untagged)));
             let snap = exported(&base, "browser", &snapshot);
-            let tenant: Vec<Edit> =
-                vec![("applications", Box::new(|items| other_ids(items, "id")))];
+            let tenant: Vec<Edit> = vec![(
+                "applications",
+                Box::new(move |items| {
+                    other_ids(items, "id");
+                    untagged(items);
+                }),
+            )];
             let (importer, t) = lab("browser", &tenant);
             for answer in ["new-1", "new-2", "g-1", "d-1"] {
                 t.respond_api("browser", 201, &format!(r#"{{"id": "{answer}"}}"#));
@@ -18845,6 +18971,9 @@ mod tests {
                     "update tenant browser/application-groups/example-browser-app-group\n",
                     "create tenant browser/device-groups/example-plain-group\n",
                     "delete tenant browser/tags/example-app-tag\n",
+                    "? tenant browser/tags: this plan creates and deletes objects, and a tag \
+                     under another name is a delete and a create, which takes the tag off the \
+                     applications that carry it (both stay planned)\n",
                     "? tenant browser/device-groups/example-device-group: it holds a secret",
                     "? tenant browser/security-policy/example-security-rule (Rule): scmuggler \
                      never changes a policy rule or section (a listing holds neither the scope \
@@ -19123,6 +19252,307 @@ mod tests {
                 "nothing is known to be applied: {out}"
             );
             assert_eq!(writes(&t, "compliance").len(), 1, "a write is sent once");
+        }
+    }
+
+    /// The documentation review of the ZTNA Connector, the browser, and
+    /// Secure Agentless Access: plan notes and refusals that the vendor's
+    /// specs and guides call for, each from data on the collection.
+    mod docs_review {
+        use super::item_26::{named, queue, set, writes, Edit};
+        use super::*;
+
+        fn lab(api: &'static str, edits: &[Edit]) -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            queue(&t, api, edits, "tsg-lab");
+            (client.with_region(Some("de".to_string())), t)
+        }
+
+        fn exported(base: &Scratch, api: &'static str, edits: &[Edit]) -> std::path::PathBuf {
+            let dir = base.join("snap");
+            let (mut exporter, _) = lab(api, edits);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            dir
+        }
+
+        fn planned(snap: &std::path::Path, api: &'static str, tenant: &[Edit]) -> String {
+            let (importer, t) = lab(api, tenant);
+            let (result, out, _) = run_with(snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(writes(&t, api).is_empty());
+            out
+        }
+
+        fn has(out: &str, lines: &[&str]) {
+            for line in lines {
+                assert!(out.contains(line), "missing `{line}` in:\n{out}");
+            }
+        }
+
+        /// What an `Edit` does to the items of a listing.
+        type Change = Box<dyn Fn(&mut Vec<Value>)>;
+
+        /// A copy of the first item under another name and id.
+        fn copy_as(name: &'static str, id_key: &'static str) -> Change {
+            Box::new(move |items| {
+                let mut more = items[0].clone();
+                set(&mut more, "name", json!(name));
+                set(&mut more, id_key, json!(format!("id-of-{name}")));
+                items.push(more);
+            })
+        }
+
+        /// A ZTNA application whose `spec` names another FQDN is not
+        /// updated, because the update request cannot change it; a change
+        /// of a port next to an unchanged FQDN is.
+        #[test]
+        fn a_changed_fqdn_of_a_ztna_application_is_noted_and_not_updated() {
+            let base = Scratch::new("docs-review-ztna-fqdn");
+            let other_fqdn: Vec<Edit> = vec![(
+                "applications",
+                Box::new(|items| {
+                    set(
+                        &mut items[0],
+                        "spec",
+                        json!([{"fqdn": "other.example.com", "tcp_port": "8443"}]),
+                    );
+                    set(&mut items[0], "description", json!("Changed"));
+                }),
+            )];
+            let snap = exported(&base, "ztna-connector", &other_fqdn);
+            let out = planned(&snap, "ztna-connector", &[]);
+            has(
+                &out,
+                &["? tenant ztna-connector/applications/example-fqdn-app: differs in `spec.fqdn`, \
+                   which the update request of an application cannot change; the update is not \
+                   planned (delete it and create it again by hand to change that)\n"],
+            );
+            assert!(
+                !out.contains("update tenant ztna-connector/applications"),
+                "{out}"
+            );
+
+            let base = Scratch::new("docs-review-ztna-port");
+            let other_port: Vec<Edit> = vec![(
+                "applications",
+                Box::new(|items| {
+                    let fqdn = items[0]["spec"][0]["fqdn"].clone();
+                    set(
+                        &mut items[0],
+                        "spec",
+                        json!([{"fqdn": fqdn, "tcp_port": "8443"}]),
+                    );
+                }),
+            )];
+            let snap = exported(&base, "ztna-connector", &other_port);
+            let out = planned(&snap, "ztna-connector", &[]);
+            has(
+                &out,
+                &["update tenant ztna-connector/applications/example-fqdn-app\n"],
+            );
+            assert!(!out.contains("spec.fqdn"), "{out}");
+        }
+
+        /// More than one delete of a ZTNA application gets the note about
+        /// the spacing the admin guide asks for; one delete gets none. A
+        /// wildcard that comes or goes gets the note about the commit.
+        #[test]
+        fn ztna_deletes_and_wildcards_get_the_notes_of_the_admin_guide() {
+            let base = Scratch::new("docs-review-ztna-deletes");
+            let snap = exported(&base, "ztna-connector", &[]);
+            let two_more: Vec<Edit> = vec![(
+                "applications",
+                Box::new(|items| {
+                    copy_as("example-second-app", "oid")(items);
+                    copy_as("example-third-app", "oid")(items);
+                }),
+            )];
+            let out = planned(&snap, "ztna-connector", &two_more);
+            has(
+                &out,
+                &[
+                    "delete tenant ztna-connector/applications/example-second-app\n",
+                    "delete tenant ztna-connector/applications/example-third-app\n",
+                    "? tenant ztna-connector/applications: 2 deletes are planned, and the admin \
+                     guide of the ZTNA Connector says to space each delete at least 30 seconds \
+                     apart",
+                    "(the deletes stay planned)\n",
+                ],
+            );
+            let one_more: Vec<Edit> = vec![("applications", copy_as("example-second-app", "oid"))];
+            let out = planned(&snap, "ztna-connector", &one_more);
+            has(
+                &out,
+                &["delete tenant ztna-connector/applications/example-second-app\n"],
+            );
+            assert!(!out.contains("30 seconds"), "{out}");
+
+            let extra_wildcard: Vec<Edit> =
+                vec![("wildcards", copy_as("example-old-wildcard", "id"))];
+            let out = planned(&snap, "ztna-connector", &extra_wildcard);
+            has(
+                &out,
+                &[
+                    "delete tenant ztna-connector/wildcards/example-old-wildcard\n",
+                    "? tenant ztna-connector/wildcards/example-old-wildcard: this delete can set \
+                     off a commit on the Prisma Access side",
+                    "(the delete stays planned)\n",
+                ],
+            );
+            let base = Scratch::new("docs-review-ztna-wildcard");
+            let snap = exported(
+                &base,
+                "ztna-connector",
+                &[("wildcards", copy_as("example-new-wildcard", "id"))],
+            );
+            let out = planned(&snap, "ztna-connector", &[]);
+            has(
+                &out,
+                &[
+                    "create tenant ztna-connector/wildcards/example-new-wildcard\n",
+                    "? tenant ztna-connector/wildcards/example-new-wildcard: this create can set \
+                     off a commit on the Prisma Access side",
+                ],
+            );
+            // An update of a wildcard sets nothing off.
+            let base = Scratch::new("docs-review-ztna-wildcard-update");
+            let changed: Vec<Edit> = vec![(
+                "wildcards",
+                Box::new(|items| set(&mut items[0], "description", json!("Changed"))),
+            )];
+            let snap = exported(&base, "ztna-connector", &changed);
+            let out = planned(&snap, "ztna-connector", &[]);
+            has(
+                &out,
+                &["update tenant ztna-connector/wildcards/example-wildcard\n"],
+            );
+            assert!(!out.contains("commit on the Prisma Access side"), "{out}");
+        }
+
+        /// A browser application group whose applications are all of the
+        /// catalog is never changed, created, or deleted; a group with
+        /// another application is written as before.
+        #[test]
+        fn a_browser_group_of_only_catalog_applications_is_never_written() {
+            let label = "tenant browser/application-groups/example-catalog-group";
+            let why = "every application it holds is of the browser's catalog, as in the two \
+                       groups the product manages itself, which no field tells apart from a \
+                       group someone made, so scmuggler never writes such a group";
+            let catalog = |f: &'static dyn Fn(&mut Vec<Value>)| -> Vec<Edit> {
+                vec![("application-groups", Box::new(f))]
+            };
+            let base = Scratch::new("docs-review-browser-group-update");
+            let snap = exported(
+                &base,
+                "browser",
+                &catalog(&|items| {
+                    let group = named(items, "name", "example-catalog-group");
+                    set(group, "description", json!("Changed"));
+                    let other = named(items, "name", "example-browser-app-group");
+                    set(other, "description", json!("Changed"));
+                }),
+            );
+            let out = planned(&snap, "browser", &[]);
+            has(
+                &out,
+                &[
+                    &format!("? {label}: {why}; not planned\n"),
+                    "update tenant browser/application-groups/example-browser-app-group\n",
+                ],
+            );
+            assert!(!out.contains(&format!("update {label}")), "{out}");
+
+            let without = catalog(&|items| items.retain(|g| g["name"] != "example-catalog-group"));
+            let base = Scratch::new("docs-review-browser-group-create");
+            let snap = exported(&base, "browser", &[]);
+            let out = planned(&snap, "browser", &without);
+            has(&out, &[&format!("? {label}: {why}; not planned\n")]);
+            assert!(!out.contains(&format!("create {label}")), "{out}");
+
+            let base = Scratch::new("docs-review-browser-group-delete");
+            let snap = exported(&base, "browser", &without);
+            let out = planned(&snap, "browser", &[]);
+            has(&out, &[&format!("? {label}: in the tenant and not in ")]);
+            has(&out, &[&format!("; {why}, so it is left alone\n")]);
+            assert!(!out.contains(&format!("delete {label}")), "{out}");
+        }
+
+        /// A tag that an application still carries is not deleted: the
+        /// guide says the API answers 409, so the plan fails first.
+        #[test]
+        fn a_tag_an_application_carries_is_not_deleted() {
+            let base = Scratch::new("docs-review-browser-tag");
+            let snap = exported(
+                &base,
+                "browser",
+                &[("tags", Box::new(|items| items.clear()))],
+            );
+            let (importer, t) = lab("browser", &[]);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(
+                err.contains(
+                    "cannot delete tenant browser/tags/example-app-tag: still named by tenant \
+                     browser/applications/example-catalog-app, tenant \
+                     browser/applications/example-custom-app"
+                ),
+                "{err}\n{out}"
+            );
+            assert!(writes(&t, "browser").is_empty());
+        }
+
+        /// An update of an agentless application that a group of the
+        /// tenant lists gets a note, and its body names the subdomain as
+        /// the request does.
+        #[test]
+        fn an_agentless_application_in_a_group_is_updated_with_a_note() {
+            let base = Scratch::new("docs-review-saa");
+            let changed: Vec<Edit> = vec![(
+                "applications",
+                Box::new(|items| {
+                    let web = named(items, "name", "example-web-app");
+                    set(web, "description", json!("Changed"));
+                }),
+            )];
+            let snap = exported(&base, "agentless-access", &changed);
+            let (importer, t) = lab("agentless-access", &[]);
+            t.respond_api("agentless-access", 200, r#"{"app_id": "a-1"}"#);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[
+                    "update tenant agentless-access/applications/example-web-app\n",
+                    "? tenant agentless-access/applications/example-web-app: \
+                     `example-app-group` of tenant agentless-access/application-groups lists \
+                     it, and the update request holds no `app_group_ids`, which the request \
+                     schema has, so the update may take the application out of its groups (the \
+                     update stays planned)\n",
+                ],
+            );
+            let sent = writes(&t, "agentless-access");
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0].0, Method::Put);
+            let domain = &sent[0].2["webapp_settings"]["access_domains"][0];
+            assert_eq!(domain["subdomain"], "example-assigned-subdomain");
+            assert!(
+                domain.get("assigned_subdomain").is_none(),
+                "{:?}",
+                sent[0].2
+            );
+            assert!(sent[0].2.get("app_group_ids").is_none());
+
+            // An application no group lists gets no such note.
+            let base = Scratch::new("docs-review-saa-alone");
+            let snap = exported(&base, "agentless-access", &changed);
+            let ungrouped: Vec<Edit> =
+                vec![("application-groups", Box::new(|items| items.clear()))];
+            let out = planned(&snap, "agentless-access", &ungrouped);
+            has(
+                &out,
+                &["update tenant agentless-access/applications/example-web-app\n"],
+            );
+            assert!(!out.contains("lists it"), "{out}");
         }
     }
 

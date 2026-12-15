@@ -1,0 +1,17 @@
+{
+  "additionalRecipients": [
+    {
+      "id": "00000000-0000-4000-8000-00000000052c",
+      "type": "USER"
+    }
+  ],
+  "channels": [
+    "EMAIL"
+  ],
+  "enabled": true,
+  "fallbackToPKIAdmin": true,
+  "includeCertificateDetails": false,
+  "personas": [
+    "OWNER"
+  ]
+}

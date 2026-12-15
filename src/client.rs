@@ -2821,6 +2821,7 @@ impl ScmClient {
             Paging::Offset { limit } => self.list_offset(api, c, "offset", limit),
             Paging::Skip => self.list_offset(api, c, "skip", "limit"),
             Paging::Cursor => self.list_cursor(api, c),
+            Paging::Object => self.list_object(api, c),
         }
     }
 
@@ -2852,6 +2853,31 @@ impl ScmClient {
             other => other?,
         };
         parse_body(Method::Get, path, &resp)
+    }
+
+    /// `Paging::Object`: one request whose answer is the one item. It gets
+    /// `scope::SINGLE_NAME` as its name when it has none, and an empty
+    /// object is no item. Anything but an object is `InvalidJson`.
+    fn list_object(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+    ) -> Result<Vec<Value>, ClientError> {
+        let body = self.tenant_page(api, c, c.query, true)?;
+        let Value::Object(mut fields) = body else {
+            return Err(ClientError::InvalidJson {
+                method: Method::Get,
+                path: c.list_path.to_string(),
+                msg: "the response is not an object".to_string(),
+            });
+        };
+        if fields.is_empty() {
+            return Ok(Vec::new());
+        }
+        fields
+            .entry(c.name_key.to_string())
+            .or_insert_with(|| Value::from(scope::SINGLE_NAME));
+        Ok(vec![Value::Object(fields)])
     }
 
     /// `Paging::Single`: one request, whose items are under `list_key` or
@@ -3127,6 +3153,8 @@ impl ScmClient {
         let mut ids = std::collections::HashSet::new();
         let mut cursors = std::collections::HashSet::new();
         let mut cursor: Option<String> = None;
+        // The first page says how many items exist, when it says so.
+        let mut total: Option<u64> = None;
         for _ in 0..self.max_pages {
             let mut query = c.query.to_vec();
             query.push(("limit", size.as_str()));
@@ -3144,12 +3172,23 @@ impl ScmClient {
                 .and_then(Value::as_str)
                 .filter(|next| !next.is_empty())
                 .map(str::to_string);
+            if cursor.is_none() {
+                total = info
+                    .and_then(|i| i.get("totalCount"))
+                    .and_then(Value::as_u64);
+            }
             let page = tenant_items(&mut body, c, items.len())?;
             check_objects(&page, c, items.len())?;
             check_ids(&page, c, &mut ids).map_err(fail)?;
             items.extend(page);
             if !more {
-                return Ok(items);
+                return match total.filter(|n| *n != items.len() as u64) {
+                    Some(n) => Err(fail(format!(
+                        "{} items arrived, but the first page says totalCount {n}",
+                        items.len()
+                    ))),
+                    None => Ok(items),
+                };
             }
             let Some(next) = next else {
                 return Err(fail(
@@ -11185,6 +11224,7 @@ mod tests {
                 absent_when: &[],
                 unseen: false,
                 asked_once: false,
+                refusal_hint: "",
                 region_header: None,
                 session_path: None,
                 paging: Paging::OffsetWithTotal,
@@ -12072,6 +12112,107 @@ mod tests {
                 .collect();
             let token = all.iter().rposition(|u| u == "access_token").unwrap();
             assert_eq!(all[token + 1], "profile", "{all:?}");
+        }
+    }
+
+    /// The documentation review of the product APIs: a settings object as
+    /// a listing, and the item count a first cursor page gives.
+    mod docs_review {
+        use super::*;
+
+        fn fresh(t: &FakeTransport) -> ScmClient {
+            t.respond(200, &token_body("tok-1", 900));
+            client(t, 200)
+        }
+
+        /// A settings object is the one item of its listing and gets the
+        /// name `settings`; an empty object is no item, and anything else
+        /// is no listing.
+        #[test]
+        fn a_settings_object_is_listed_as_one_item_named_settings() {
+            let api = &scope::TLS_PROTECT;
+            let c = api.collection("auto-renewal").unwrap();
+            let t = FakeTransport::default();
+            t.respond_api(
+                "tls-protect",
+                200,
+                r#"{"id": "7", "renewalWindow": {"days": 30}}"#,
+            )
+            .respond_api("tls-protect", 200, "{}")
+            .respond_api("tls-protect", 200, r#"{"name": "its own", "x": 1}"#)
+            .respond_api("tls-protect", 200, "[]")
+            .respond_api("tls-protect", 200, "<html>")
+            .respond_api("tls-protect", 503, "busy");
+            let mut client = fresh(&t);
+            assert_eq!(
+                client.list_tenant(api, c).unwrap(),
+                [json!({"id": "7", "name": "settings", "renewalWindow": {"days": 30}})]
+            );
+            assert!(client.list_tenant(api, c).unwrap().is_empty());
+            assert_eq!(client.list_tenant(api, c).unwrap()[0]["name"], "its own");
+            for _ in 0..2 {
+                let err = client.list_tenant(api, c).unwrap_err();
+                assert!(matches!(err, ClientError::InvalidJson { .. }), "{err:?}");
+            }
+            let err = client.list_tenant(api, c).unwrap_err();
+            assert!(
+                matches!(err, ClientError::TenantApiUnavailable { status: 503, .. }),
+                "{err:?}"
+            );
+            let sent = t.api_requests("tls-protect");
+            assert_eq!(sent.len(), 6);
+            assert!(sent.iter().all(|r| {
+                r.url
+                == "https://api.strata.paloaltonetworks.com/ngts/v1/autorenewal/tenantconfiguration"
+            }));
+        }
+
+        /// The first page of a cursor listing says how many items exist;
+        /// a listing that ends with another number is an error.
+        #[test]
+        fn a_cursor_listing_must_end_at_the_total_its_first_page_gives() {
+            let api = &scope::BROWSER;
+            let c = api.collection("user-groups").unwrap();
+            let page = |ids: &[&str], info: Value| {
+                let items: Vec<Value> = ids
+                    .iter()
+                    .map(|id| json!({"id": (*id), "name": (format!("g{id}"))}))
+                    .collect();
+                json!({"pageInfo": info, "data": (Value::Array(items))}).to_string()
+            };
+            let more = |total: Option<u64>| match total {
+                Some(n) => json!({"hasNextPage": true, "cursor": "c1", "totalCount": n}),
+                None => json!({"hasNextPage": true, "cursor": "c1"}),
+            };
+            for (total, ok) in [
+                (Some(3), true),
+                (None, true),
+                (Some(4), false),
+                (Some(2), false),
+            ] {
+                let t = FakeTransport::default();
+                t.respond_api("browser", 200, &page(&["1", "2"], more(total)))
+                    // A count on a later page is not what the listing is held to.
+                    .respond_api(
+                        "browser",
+                        200,
+                        &page(&["3"], json!({"hasNextPage": false, "totalCount": 99})),
+                    );
+                let listed = fresh(&t).list_tenant(api, c);
+                match ok {
+                    true => assert_eq!(listed.unwrap().len(), 3, "{total:?}"),
+                    false => {
+                        let err = listed.unwrap_err();
+                        assert!(matches!(err, ClientError::Pagination { .. }), "{err:?}");
+                        assert!(err.to_string().contains("totalCount"), "{err}");
+                    }
+                }
+            }
+            let t = FakeTransport::default();
+            let one = json!({"hasNextPage": false, "totalCount": 2});
+            t.respond_api("browser", 200, &page(&["1"], one));
+            let err = fresh(&t).list_tenant(api, c).unwrap_err();
+            assert!(matches!(err, ClientError::Pagination { .. }), "{err:?}");
         }
     }
 

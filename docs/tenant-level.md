@@ -161,7 +161,7 @@ tenant.
 | `tenant/airs-model-security` | AIRS model security | `security-groups`, `supply-chain-security-groups`, `custom-rules` |
 | `tenant/airs-red-teaming` | AIRS red teaming | `adapters`, `targets`, `custom-prompt-sets` |
 | `tenant/browser` | Prisma Access Browser | `user-groups`, `tags`, `applications`, `application-groups`, `device-groups`, `cloud-storage`, `sign-in-policy`, `security-policy`, `access-and-data-policy`, `customization-policy` |
-| `tenant/tls-protect` | TLS Protect Cloud | `tags`, `issuer-policies` |
+| `tenant/tls-protect` | TLS Protect Cloud | `tags`, `issuer-policies`, `tag-values`, `issuing-templates`, `request-approval-rules`, `revocation-approval-rules`, `auto-renewal`, `expiration-notifications`, `updates-config` |
 | `tenant/sdwan` | Prisma SD-WAN | 55 tenant-scoped families, among them the policy sets and policy set stacks, prefixes, zones, contexts, IPFIX, DNS service, path groups, WAN networks, VRF contexts, probes, service labels, endpoints, and binding maps, and `sites`; the rules of the network, priority, NAT, security, and performance policy sets (`networkpolicyrules`, `prioritypolicyrules`, `natpolicyrules`, `ngfwsecuritypolicyrules`, `perfmgmtpolicyrules`); and the rule order of the NAT, security, and performance sets (`natpolicyset-order`, `ngfwsecuritypolicyset-order`, `perfmgmtpolicyset-order`) |
 
 What differs from the products above:
@@ -183,7 +183,8 @@ What differs from the products above:
   exported and compared and never written. The lab tenant's only source is
   `Predefined`; what type a source someone made has was not seen.
 - The ZTNA Connector and the compliance frameworks need `region` in the
-  config file (see [Setup](../README.md#setup)).
+  config file (see [Setup](../README.md#setup)). scmuggler does not look it
+  up; the Aggregate Monitoring APIs list the tenant hierarchy with it.
 - Where a listing names another object by its id, a snapshot holds that
   object's name, and an import puts the id of the target tenant back. A
   resolver connection source names its profile this way, an agentless
@@ -200,8 +201,39 @@ What differs from the products above:
   FQDN lists, subnets, and security policy rules; ZTNA connectors, which are
   deployed virtual machines; red teaming targets, which hold credentials,
   and adapters; browser applications, cloud storage integrations, and the
-  rules and sections of the four browser policies; the two TLS Protect Cloud
+  rules and sections of the four browser policies; the nine TLS Protect Cloud
   collections; and SD-WAN sites. The plan prints a `?` line with the reason.
+- Of TLS Protect Cloud a snapshot holds config without the ids of accounts,
+  workspaces, applications, teams, and people. An approval rule therefore
+  has its name, type, priority, and thresholds, and not its approvers,
+  conditions, or exceptions, and the expiration notifications have no
+  additional recipients. The three settings objects (`auto-renewal`,
+  `expiration-notifications`, `updates-config`) are one item each, named
+  `settings`.
+- A Prisma Access Browser snapshot is the draft configuration, which all
+  admins of the tenant share, so it may hold another admin's edits that
+  were never published. The service account needs the role Super User or
+  View-Only Administrator; the guide of that API says that any other gets
+  HTTP 403 for every call, and that the API allows 600 requests a minute and
+  then blocks for one to two minutes without a `Retry-After`, which is
+  longer than scmuggler waits.
+- An application of the browser's catalog keeps only its name, type,
+  classification, and tags in a snapshot, because the catalog changes on
+  its own. An application group whose applications are all of the catalog
+  is never written: the product manages two such groups itself and no field
+  tells them apart from one you made. A tag that an application carries is
+  not deleted (the plan fails and names the application), and a tag under a
+  new name is a delete and a create, which takes it off its applications.
+- Of the ZTNA Connector: an application whose `spec` names another FQDN is
+  not updated, because the update request cannot change it. A plan with
+  more than one application delete gets a `?` line, because the admin guide
+  asks for 30 seconds between two deletes and scmuggler does not wait. A
+  wildcard that is created or deleted gets a `?` line, because that can set
+  off a commit on the Prisma Access side.
+- Of Secure Agentless Access: the subdomain of a web application is kept as
+  `assigned_subdomain` and sent as `subdomain`, on the reading that they are
+  one value. An update of an application that a group lists gets a `?` line,
+  because the request holds no group list and may take it out of its groups.
 - A browser policy is exported as the ordered list of its rules and sections
   without the scope and controls of each rule, and a red teaming adapter
   without its script. Those are only in the answers by id, which scmuggler

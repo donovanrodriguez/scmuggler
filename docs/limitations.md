@@ -26,6 +26,16 @@ mislead.
   the lab tenant (47 of those added first, and 28 of the 47 settings,
   deployment, and mobile agent collections added last), so their content was
   checked against the API spec only.
+- The ZTNA Connector, Prisma Access Browser, Secure Agentless Access, and TLS
+  Protect Cloud will not be licensed on the lab tenant, so nothing of their
+  writes was ever sent. Their rules follow the specs and the vendor's
+  guides. Known gaps: scmuggler sends two ZTNA application deletes without
+  the 30 seconds the admin guide asks for (the plan says so); it cannot wait
+  out the browser's rate limit of 600 requests a minute; it never updates
+  the members of a browser user group and never renames a browser tag; it
+  never writes a browser application group that holds only catalog
+  applications, also one you made; and TLS Protect Cloud is export and diff
+  only, without approvers, conditions, recipients, and every other id.
 - A Cloud NGFW managed by Strata Cloud Manager is covered through the same
   API as an NGFW folder and was never run against a tenant. Its API spec has
   66 of the 157 collections; a folder that holds a Cloud NGFW may refuse the

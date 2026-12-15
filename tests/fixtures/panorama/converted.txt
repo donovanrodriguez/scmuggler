@@ -226,8 +226,7 @@
         - critical
         - high
       threat_name: any
-    - action: {}
-      category: any
+    - category: any
       name: Default-Low
       packet_capture: disable
       severity:
@@ -255,8 +254,7 @@
       threat_name: any
       vendor_id:
         - any
-    - action: {}
-      category: any
+    - category: any
       cve:
         - any
       host: any
@@ -1103,8 +1101,7 @@
         - critical
         - high
       threat_name: any
-    - action: {}
-      category: any
+    - category: any
       name: Default-Low
       packet_capture: disable
       severity:
@@ -1132,8 +1129,7 @@
       threat_name: any
       vendor_id:
         - any
-    - action: {}
-      category: any
+    - category: any
       cve:
         - any
       host: any
@@ -2365,8 +2361,7 @@
         - critical
         - high
       threat_name: any
-    - action: {}
-      category: any
+    - category: any
       name: Default-Low
       packet_capture: disable
       severity:
@@ -2394,8 +2389,7 @@
       threat_name: any
       vendor_id:
         - any
-    - action: {}
-      category: any
+    - category: any
       cve:
         - any
       host: any

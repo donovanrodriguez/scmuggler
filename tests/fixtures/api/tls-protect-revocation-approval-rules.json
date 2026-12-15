@@ -1,0 +1,40 @@
+{
+  "approvalRules": [
+    {
+      "approvers": [
+        {
+          "id": "00000000-0000-4000-8000-00000000052d",
+          "type": "USER"
+        }
+      ],
+      "atLeast": 1,
+      "autoRejectionThreshold": 7,
+      "creationDate": "2026-01-01T00:00:00Z",
+      "finalApprover": {
+        "id": "00000000-0000-4000-8000-00000000052e",
+        "type": "USER"
+      },
+      "id": "00000000-0000-4000-8000-000000000531",
+      "modificationDate": "2026-01-01T00:00:00Z",
+      "name": "example-revocation-rule",
+      "priority": 1,
+      "type": "AT_LEAST",
+      "conditions": {
+        "certificateAuthorityAccountIds": [
+          "00000000-0000-4000-8000-000000000522"
+        ]
+      },
+      "exceptions": {
+        "applicationIds": [
+          "00000000-0000-4000-8000-00000000052a"
+        ],
+        "requestors": [
+          {
+            "id": "00000000-0000-4000-8000-00000000052c",
+            "type": "USER"
+          }
+        ]
+      }
+    }
+  ]
+}

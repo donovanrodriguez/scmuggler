@@ -1,0 +1,136 @@
+{
+  "certificateIssuingTemplates": [
+    {
+      "certificateAuthority": "BUILTIN",
+      "certificateAuthorityAccountId": "00000000-0000-4000-8000-000000000522",
+      "certificateAuthorityProductOptionId": "00000000-0000-4000-8000-000000000523",
+      "companyId": "00000000-0000-4000-8000-000000000501",
+      "consumerTsgIds": [
+        "00000000-0000-4000-8000-000000000524"
+      ],
+      "consumerWorkspaceIds": [
+        "00000000-0000-4000-8000-000000000525"
+      ],
+      "creationDate": "2026-01-01T00:00:00Z",
+      "csrUploadAllowed": true,
+      "customExtendedKeyUsageOidValues": [
+        "1.3.6.1.5.5.7.3.1"
+      ],
+      "description": "example-description",
+      "driverGeneratedCsr": false,
+      "driverId": "00000000-0000-4000-8000-000000000526",
+      "driverIds": [
+        "00000000-0000-4000-8000-000000000526"
+      ],
+      "everyoneIsConsumer": true,
+      "extendedKeyUsageValues": [
+        "serverAuth"
+      ],
+      "id": "00000000-0000-4000-8000-000000000527",
+      "keyAlgorithmTypes": [
+        {
+          "keyType": "RSA"
+        }
+      ],
+      "keyGeneratedByVenafiAllowed": true,
+      "keyPairId": "00000000-0000-4000-8000-000000000528",
+      "keyReuse": false,
+      "keyTypes": [
+        {
+          "keyType": "RSA"
+        }
+      ],
+      "keyUsageValues": [
+        "digitalSignature"
+      ],
+      "locationId": "00000000-0000-4000-8000-000000000529",
+      "modificationDate": "2026-01-01T00:00:00Z",
+      "name": "example-issuing-template",
+      "priority": 1,
+      "product": {
+        "certificateAuthority": "BUILTIN",
+        "certificateType": "SSL",
+        "hashAlgorithm": "SHA256",
+        "productName": "example-productName",
+        "productTypes": [
+          "SSL"
+        ],
+        "validityPeriod": "P90D"
+      },
+      "reason": "example-reason",
+      "recommendedSettings": {
+        "key": {
+          "curve": "P256",
+          "length": 2048,
+          "type": "RSA"
+        },
+        "keyGeneratedBy": "example-keyGeneratedBy",
+        "recommendedKeyType": {
+          "keyType": "RSA"
+        },
+        "sanRegexes": [
+          ".*"
+        ],
+        "subjectCNRegexes": [
+          ".*"
+        ],
+        "subjectCValue": "US",
+        "subjectLValue": "example-subjectLValue",
+        "subjectOUValue": "example-subjectOUValue",
+        "subjectOValue": "example-subjectOValue",
+        "subjectSTValue": "example-subjectSTValue"
+      },
+      "referencingApplicationIds": [
+        "00000000-0000-4000-8000-00000000052a"
+      ],
+      "resourceConsumerTeamIds": [
+        "00000000-0000-4000-8000-00000000052b"
+      ],
+      "resourceConsumerUserIds": [
+        "00000000-0000-4000-8000-00000000052c"
+      ],
+      "sanDnsNameRegexes": [
+        ".*\\.example\\.com"
+      ],
+      "sanIpAddressRegexes": [
+        ".*"
+      ],
+      "sanRegexes": [
+        ".*"
+      ],
+      "sanRfc822NameRegexes": [
+        ".*"
+      ],
+      "sanUniformResourceIdentifierRegexes": [
+        ".*"
+      ],
+      "sanUpnRegexes": [
+        ".*"
+      ],
+      "shareWithAll": false,
+      "status": "AVAILABLE",
+      "subjectCNRegexes": [
+        ".*"
+      ],
+      "subjectCValues": [
+        "US"
+      ],
+      "subjectLRegexes": [
+        ".*"
+      ],
+      "subjectORegexes": [
+        ".*"
+      ],
+      "subjectOURegexes": [
+        ".*"
+      ],
+      "subjectSTRegexes": [
+        ".*"
+      ],
+      "systemGenerated": false,
+      "trackingData": {
+        "certificateAuthority": "example-certificateAuthority"
+      }
+    }
+  ]
+}

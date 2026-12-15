@@ -64,12 +64,12 @@
           "type": "IGNORED"
         }
       },
-      "shareWithAll": true,
+      "shareWithAll": false,
       "sharedWithSubTsgIds": [
-        "example-sharedWithSubTsgIds"
+        "00000000-0000-4000-8000-000000000525"
       ],
       "sharedWithWorkspaceIds": [
-        "example-sharedWithWorkspaceIds"
+        "00000000-0000-4000-8000-000000000525"
       ],
       "subject": {
         "commonName": {
@@ -142,72 +142,11 @@
       "validityPeriod": "example-validityPeriod",
       "configurations": [
         {
-          "advancedSettings": {
-            "enableIssuanceAuditLog": true,
-            "includeRawCertDataInAuditLog": true,
-            "requireFIPSCompliantBuild": true
-          },
-          "clientAuthentication": {
-            "audience": "example-audience",
-            "clients": [
-              {
-                "allowedPolicyIds": [],
-                "issuer": "example-issuer",
-                "jwksUri": "example-jwksUri",
-                "name": "example-name",
-                "subjects": []
-              }
-            ],
-            "type": "JWT_STANDARD_CLAIMS"
-          },
-          "clientAuthorization": {
-            "customClaimsAliases": {
-              "allowAllPolicies": "example-allowAllPolicies",
-              "allowedPolicies": "example-allowedPolicies",
-              "configuration": "example-configuration"
-            }
-          },
-          "cloudProviders": {
-            "aws": {
-              "accountIds": [
-                "example-accountIds"
-              ],
-              "regions": [
-                "us-east-1"
-              ]
-            },
-            "azure": {
-              "subscriptionIds": [
-                "00000000-0000-4000-8000-000000000506"
-              ]
-            },
-            "google": {
-              "projectIdentifiers": [
-                "example-projectIdentifiers"
-              ],
-              "regions": [
-                "asia-east1"
-              ]
-            }
-          },
-          "controllerAllowedPolicyIds": [
-            "00000000-0000-4000-8000-000000000507"
-          ],
-          "issuerKind": "DISTRIBUTED_ISSUER",
-          "longLivedCertCount": 1,
-          "minTlsVersion": "TLS12",
-          "policyIds": [
-            "00000000-0000-4000-8000-000000000508"
-          ],
-          "serviceAccountIds": [
-            "00000000-0000-4000-8000-000000000509"
-          ],
-          "shortLivedCertCount": 1,
-          "totalCertCount": 1,
-          "ultraShortLivedCertCount": 1,
-          "unixSocketAllowedPolicyIds": [
-            "00000000-0000-4000-8000-00000000050a"
-          ]
+          "companyId": "00000000-0000-4000-8000-000000000501",
+          "id": "00000000-0000-4000-8000-000000000533",
+          "issuerKind": "example-issuerKind",
+          "name": "example-configuration",
+          "workspaceId": "00000000-0000-4000-8000-000000000525"
         }
       ]
     }

@@ -249,6 +249,9 @@ pub struct Within {
 /// What stands for the parent's id in the paths of a `Within` collection.
 pub const PARENT: &str = "{parent}";
 
+/// The name a tenant-level settings object gets (`Paging::Object`).
+pub const SINGLE_NAME: &str = "settings";
+
 /// The key `TenantCollection::own_tenant` writes for an object that
 /// belongs to another tenant service group, with that group's id.
 pub const INHERITED_FROM: &str = "inherited_from";
@@ -440,6 +443,68 @@ pub struct TenantCollection {
     /// because it lists objects of a collection that comes before it and
     /// must not leave out one that still exists.
     pub after_deletes: bool,
+    /// Paths of values an update cannot change, written like a `refs` path
+    /// (an array on the way adds no part), because the update request
+    /// marks them read-only inside a key it does send (the `fqdn` of each
+    /// `spec` entry of a ZTNA application). A difference at one of them
+    /// gets a note, and no update of the object is planned.
+    pub update_fixed: &'static [&'static str],
+    /// What a plan with more than one delete of this collection is told,
+    /// once (the vendor's guide asks for time between two deletes).
+    pub many_deletes: &'static str,
+    /// What a create or a delete of an object of this collection sets off
+    /// elsewhere; a planned one gets a note with it.
+    pub side_effect: &'static str,
+    /// What a plan that both creates and deletes objects of this
+    /// collection is told, once: an object under a new name is a delete
+    /// and a create, and what that costs.
+    pub no_rename: &'static str,
+    /// An object is never written when everything it holds under a key is
+    /// an object of another collection with a given value (see
+    /// `MemberLock`).
+    pub member_lock: Option<MemberLock>,
+    /// The only keys kept of an item whose `key` holds one of `values`
+    /// (see `KeepBy`); every other item keeps what `keep` says.
+    pub keep_by: Option<KeepBy>,
+    /// Keys a write sends under another name than a listing gives them: a
+    /// path to the listed key and the name the request has for it. The
+    /// snapshot holds the listed name.
+    pub send_as: &'static [(&'static str, &'static str)],
+    /// An update of an object that an object of another collection lists
+    /// gets a note (see `Membership`).
+    pub membership: Option<Membership>,
+}
+
+/// A lock that depends on what an object holds: an object whose `key` is a
+/// list of names of objects of `of`, all of which have one of `values`
+/// under `field`, is never created, changed, or deleted. An empty list
+/// locks nothing, and neither does a name `of` does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberLock {
+    pub key: &'static str,
+    pub of: &'static str,
+    pub field: &'static str,
+    pub values: &'static [&'static str],
+    /// Why such an object is not written; part of the note.
+    pub why: &'static str,
+}
+
+/// Items that keep fewer keys than the rest of their collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepBy {
+    pub key: &'static str,
+    pub values: &'static [&'static str],
+    pub keep: &'static [&'static str],
+}
+
+/// A collection whose objects list objects of this one by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Membership {
+    /// The collection that lists them, and the key of the list.
+    pub by: &'static str,
+    pub key: &'static str,
+    /// What an update of a listed object may do; part of the note.
+    pub note: &'static str,
 }
 
 /// The method an update is sent with.
@@ -513,6 +578,11 @@ pub enum Paging {
     /// and a `next_query` that is not empty says more exist: both are
     /// errors, because scmuggler sends no query that pages.
     Whole,
+    /// One request whose answer is one JSON object, which is the only item
+    /// (a settings object of the tenant). The item gets the name
+    /// `SINGLE_NAME` under the collection's `name_key`, because it has
+    /// none; an empty object means the tenant has no such settings.
+    Object,
     /// `limit` and, after the first page, `cursor` in the query. The
     /// answer holds `pageInfo: {hasNextPage, cursor}`, and paging goes on
     /// with that cursor while `hasNextPage` is true.
@@ -551,6 +621,10 @@ pub struct TenantApi {
     /// product the tenant lacks). Every API that no tenant was seen to
     /// answer and every API with a session call is asked this way.
     pub asked_once: bool,
+    /// What else a refusal of the first listing can mean, besides a tenant
+    /// without the product (a role the service account lacks). The
+    /// warning about that refusal ends with it.
+    pub refusal_hint: &'static str,
     /// A request header that must carry the tenant's region, which only
     /// the config file knows (`region` of the tenant). Without it the API
     /// is not asked and counts as not available.
@@ -630,6 +704,14 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     lookup: false,
     view_of: None,
     after_deletes: false,
+    update_fixed: &[],
+    many_deletes: "",
+    side_effect: "",
+    no_rename: "",
+    member_lock: None,
+    keep_by: None,
+    send_as: &[],
+    membership: None,
 };
 
 /// A collection that is exported and compared and never written.
@@ -665,6 +747,7 @@ pub static AIRS: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::OffsetWithTotalItems,
@@ -751,6 +834,7 @@ pub static SETUP: TenantApi = TenantApi {
     absent_when: &[],
     unseen: false,
     asked_once: false,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::OffsetWithTotal,
@@ -987,6 +1071,7 @@ pub static DLP: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::SpringPage,
@@ -1258,6 +1343,7 @@ pub static IOT: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::Single {
@@ -1434,6 +1520,7 @@ pub static LOG_FORWARDING: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::Single {
@@ -1510,6 +1597,7 @@ pub static POSTURE: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::OffsetWithTotal,
@@ -1567,6 +1655,7 @@ pub static IAM: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::Single {
@@ -1675,6 +1764,7 @@ pub static ADNS: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: true,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::Offset { limit: "limit" },
@@ -1889,9 +1979,13 @@ const SAA_POLICY_KEYS: &[&str] = &[
 ];
 
 /// Secure Agentless Access (`scm/config/secure_agentless_access/
-/// saa-apis.yaml`). The lab tenant answered HTTP 404, so every shape is
-/// from the spec alone. The spec lists the `x-panw-region` header as
-/// optional here, and scmuggler does not send it.
+/// saa-apis.yaml`). The lab tenant answered in part on 2026-12-15: the
+/// application profiles (one) and the application policies (none) were
+/// listed, and `applications` and `application-groups` answered HTTP 404.
+/// No item of the two that matter most was seen, and no write was sent, so
+/// the API stays `unseen` and every write shape is from the spec. The spec
+/// lists the `x-panw-region` header as optional here, and scmuggler does
+/// not send it.
 pub static SAA: TenantApi = TenantApi {
     name: "agentless-access",
     title: "Secure Agentless Access",
@@ -1900,6 +1994,7 @@ pub static SAA: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::Offset { limit: "limit" },
@@ -1933,9 +2028,22 @@ pub static SAA: TenantApi = TenantApi {
                 "ssh_settings.has_credentials",
                 "vnc_settings.has_credentials",
                 "webapp_settings.access_domains.fqdn_id",
-                "webapp_settings.access_domains.assigned_subdomain",
                 "webapp_settings.access_domains.generated_cname",
             ],
+            // A listing gives the subdomain of a web application as
+            // `assigned_subdomain` (read-only) and a request takes
+            // `subdomain`. They are taken to be one value; no tenant showed
+            // it.
+            send_as: &[(
+                "webapp_settings.access_domains.assigned_subdomain",
+                "subdomain",
+            )],
+            membership: Some(Membership {
+                by: "application-groups",
+                key: "app_ids",
+                note: "the update request holds no `app_group_ids`, which the request schema \
+                       has, so the update may take the application out of its groups",
+            }),
             keep: Some(SAA_APP_KEYS),
             // A listing never holds these; `has_credentials` says which exist.
             secrets: &[
@@ -2067,6 +2175,7 @@ pub static COMPLIANCE: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: true,
+    refusal_hint: "",
     region_header: Some("X-PANW-Region"),
     session_path: None,
     paging: Paging::Single {
@@ -2181,8 +2290,9 @@ const ZTNA_WILDCARD_CHANGES: &[&str] = &[
 ];
 
 /// The ZTNA Connector (`access/ztna/latest_ztna_connector-v1.1.yaml`). The
-/// lab tenant answered HTTP 424 to a request without the `x-panw-region`
-/// header, which the docs say this API requires, so nothing here was seen.
+/// lab tenant answered HTTP 424 without the `x-panw-region` header, which
+/// the docs say this API requires, and HTTP 424 with it ("tenant not
+/// found"), so nothing here was seen.
 /// A connector is a deployed virtual machine and is exported and compared
 /// only; its tokens and addresses are left out.
 pub static ZTNA: TenantApi = TenantApi {
@@ -2193,6 +2303,7 @@ pub static ZTNA: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    refusal_hint: "",
     region_header: Some("x-panw-region"),
     session_path: None,
     paging: Paging::Offset { limit: "limit" },
@@ -2237,6 +2348,13 @@ pub static ZTNA: TenantApi = TenantApi {
             refs: ZTNA_BY_GROUP,
             opens: "what the connectors of its groups make reachable",
             sends: Some(ZTNA_APP_KEYS),
+            // The update request marks the `fqdn` of a `spec` entry
+            // read-only (`fqdn_rule-existing`), as it does a wildcard's.
+            update_fixed: &["spec.fqdn"],
+            many_deletes: "the admin guide of the ZTNA Connector says to space each delete at \
+                           least 30 seconds apart and that deletes without that spacing may \
+                           behave unexpectedly; scmuggler sends them one right after the \
+                           other, so apply them in separate runs or delete by hand",
             create_path: ZTNA_APPS,
             update_path: ZTNA_APPS,
             delete_path: ZTNA_APPS,
@@ -2268,6 +2386,9 @@ pub static ZTNA: TenantApi = TenantApi {
             opens: "what the connectors of its groups make reachable",
             sends: Some(ZTNA_WILDCARD_KEYS),
             update_sends: Some(ZTNA_WILDCARD_CHANGES),
+            side_effect: "can set off a commit on the Prisma Access side (mobile users or \
+                          remote networks) that adds or removes DNS proxy forwarding rules; the \
+                          admin guide says so for the UI, and the API is taken to do the same",
             create_path: ZTNA_WILDCARDS,
             update_path: ZTNA_WILDCARDS,
             delete_path: ZTNA_WILDCARDS,
@@ -2315,6 +2436,7 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::Skip,
@@ -2396,6 +2518,7 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::Skip,
@@ -2508,6 +2631,9 @@ pub static BROWSER: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    refusal_hint: "The guide of this API says that only the roles Super User and View-Only \
+                   Administrator work for it, and that a service account without one of them \
+                   gets HTTP 403 for every call.",
     region_header: None,
     session_path: None,
     paging: Paging::Cursor,
@@ -2526,8 +2652,8 @@ pub static BROWSER: TenantApi = TenantApi {
             create_path: BROWSER_USER_GROUPS,
             changes: false,
             deletes: false,
-            reason: "a snapshot does not hold the members of a group, which are people, and \
-                     an update replaces them",
+            reason: "an update takes a name and add and remove actions for single users, and a \
+                     snapshot does not hold the members of a group, who are people",
             noun: "user group",
             ..UNDER_DATA
         },
@@ -2542,7 +2668,10 @@ pub static BROWSER: TenantApi = TenantApi {
             create_path: BROWSER_TAGS,
             delete_path: BROWSER_TAGS,
             changes: false,
-            reason: "an application tag is only its name",
+            reason: "an application tag is only its name, and scmuggler does not send the \
+                     rename request",
+            no_rename: "a tag under another name is a delete and a create, which takes the \
+                        tag off the applications that carry it",
             noun: "application tag",
             ..UNDER_DATA
         },
@@ -2566,7 +2695,23 @@ pub static BROWSER: TenantApi = TenantApi {
                 "address",
                 "protocol",
                 "port",
+                "rdsGatewayHostname",
+                "bypassRdsGatewayForLocalAddresses",
+                "catalog_name",
+                "tenant_condition_key",
+                "executables",
             ]),
+            // The catalog is the vendor's directory of applications, which
+            // changes on its own: an entry keeps only what a tenant sets on
+            // it and what a group needs to name it.
+            keep_by: Some(KeepBy {
+                key: "type",
+                values: &["catalog", "localdesktopcatalog"],
+                keep: &["name", "type", "classification", "tags"],
+            }),
+            // A tag that an application carries cannot be deleted (HTTP 409
+            // per the guide).
+            names: &[("tags", "tags")],
             reason: "an application is written through a path that names its type, with a \
                      request schema for each type, which scmuggler does not build",
             noun: "application",
@@ -2589,6 +2734,18 @@ pub static BROWSER: TenantApi = TenantApi {
             update_path: BROWSER_APP_GROUPS,
             delete_path: BROWSER_APP_GROUPS,
             update_verb: Verb::Patch,
+            // The product ships two groups it manages itself, of catalog
+            // applications, whose membership cannot be edited (guide). No
+            // field marks them, so this rule stands in for one.
+            member_lock: Some(MemberLock {
+                key: "applications",
+                of: "applications",
+                field: "type",
+                values: &["catalog"],
+                why: "every application it holds is of the browser's catalog, as in the two \
+                      groups the product manages itself, which no field tells apart from a \
+                      group someone made, so scmuggler never writes such a group",
+            }),
             noun: "application group",
             ..UNDER_DATA
         },
@@ -2665,12 +2822,57 @@ pub static BROWSER: TenantApi = TenantApi {
     ],
 };
 
+/// The keys kept of a certificate issuing template.
+const TLS_TEMPLATE_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "certificateAuthority",
+    "csrUploadAllowed",
+    "driverGeneratedCsr",
+    "customExtendedKeyUsageOidValues",
+    "extendedKeyUsageValues",
+    "keyAlgorithmTypes",
+    "keyGeneratedByVenafiAllowed",
+    "keyReuse",
+    "keyTypes",
+    "keyUsageValues",
+    "priority",
+    "product",
+    "recommendedSettings",
+    "sanDnsNameRegexes",
+    "sanIpAddressRegexes",
+    "sanRegexes",
+    "sanRfc822NameRegexes",
+    "sanUniformResourceIdentifierRegexes",
+    "sanUpnRegexes",
+    "subjectCNRegexes",
+    "subjectCValues",
+    "subjectLRegexes",
+    "subjectORegexes",
+    "subjectOURegexes",
+    "subjectSTRegexes",
+    "shareWithAll",
+    "everyoneIsConsumer",
+    "systemGenerated",
+];
+
+/// The keys kept of an approval rule.
+const TLS_APPROVAL_KEYS: &[&str] = &[
+    "name",
+    "type",
+    "priority",
+    "atLeast",
+    "autoApproveOnRenew",
+    "autoRejectionThreshold",
+];
+
 const TLS_UNBUILT: &str = "the write requests of TLS Protect Cloud are not built, because no \
                            tenant was seen to answer this API";
 
 /// TLS Protect Cloud (`scm/config/ngts/tlsprotect-cloud.yaml`). The lab
-/// tenant answered HTTP 503 with a body that is no JSON. Only two
-/// listings whose answer the spec gives as a list are read, and nothing is
+/// tenant answered HTTP 503 with a body that is no JSON. The listings read
+/// are config that holds no secret, each with an allowlist that leaves out
+/// the ids of accounts, workspaces, applications, and people; nothing is
 /// written. Credentials, service accounts, sub CA providers (an HSM pin),
 /// and the issuer configurations that name them are not read.
 pub static TLS_PROTECT: TenantApi = TenantApi {
@@ -2681,6 +2883,7 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    refusal_hint: "",
     region_header: None,
     session_path: None,
     paging: Paging::Single {
@@ -2721,9 +2924,131 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
                 "sans",
                 "subject",
                 "validityPeriod",
+                "shareWithAll",
             ]),
             reason: TLS_UNBUILT,
             noun: "issuer policy",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "tag-values",
+            list_path: "/ngts/v1/tags/values",
+            list_key: "values",
+            paging: Some(Paging::Single {
+                size: None,
+                count: Some("count"),
+            }),
+            name_key: "value",
+            // Two tags may have a value of one name.
+            key_also: &["tagId"],
+            strip: &["id", "companyId"],
+            keep: Some(&["value", "tagId"]),
+            refs: &[IdRef::id("", "tagId", "tags")],
+            reason: TLS_UNBUILT,
+            noun: "tag value",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "issuing-templates",
+            list_path: "/ngts/v1/certificateissuingtemplates",
+            list_key: "certificateIssuingTemplates",
+            strip: &["id", "companyId", "creationDate", "modificationDate"],
+            // Without the ids of accounts, drivers, key pairs, locations,
+            // workspaces, applications, teams, and users, and without the
+            // state the server reports (`status`, `reason`, `trackingData`).
+            keep: Some(TLS_TEMPLATE_KEYS),
+            reason: TLS_UNBUILT,
+            noun: "certificate issuing template",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "request-approval-rules",
+            list_path: "/ngts/v1/certificaterequests/approvalrules",
+            list_key: "approvalRules",
+            strip: &["id", "creationDate", "modificationDate"],
+            // The approvers, the final approver, the conditions, and the
+            // exceptions of a rule are ids of people, teams, applications,
+            // accounts, and workspaces, and are left out.
+            keep: Some(TLS_APPROVAL_KEYS),
+            reason: TLS_UNBUILT,
+            noun: "certificate request approval rule",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "revocation-approval-rules",
+            list_path: "/ngts/v1/certificates/revocations/approvalrules",
+            list_key: "approvalRules",
+            strip: &["id", "creationDate", "modificationDate"],
+            keep: Some(TLS_APPROVAL_KEYS),
+            reason: TLS_UNBUILT,
+            noun: "certificate revocation approval rule",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "auto-renewal",
+            list_path: "/ngts/v1/autorenewal/tenantconfiguration",
+            paging: Some(Paging::Object),
+            strip: &["id"],
+            keep: Some(&[
+                "name",
+                "defaultIssuingTemplateId",
+                "renewalActions",
+                "renewalWindow",
+            ]),
+            refs: &[IdRef::id(
+                "",
+                "defaultIssuingTemplateId",
+                "issuing-templates",
+            )],
+            reason: TLS_UNBUILT,
+            noun: "auto-renewal configuration",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "expiration-notifications",
+            list_path: "/ngts/v1/expirationnotifications/tenantconfiguration",
+            paging: Some(Paging::Object),
+            // `additionalRecipients` are ids of users and teams.
+            keep: Some(&[
+                "name",
+                "channels",
+                "enabled",
+                "fallbackToPKIAdmin",
+                "includeCertificateDetails",
+                "personas",
+            ]),
+            reason: TLS_UNBUILT,
+            noun: "expiration notification configuration",
+            creates: false,
+            changes: false,
+            deletes: false,
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "updates-config",
+            list_path: "/ngts/v1/updatesconfig",
+            paging: Some(Paging::Object),
+            keep: Some(&["name", "updateConfigSchedulerPattern"]),
+            reason: TLS_UNBUILT,
+            noun: "update schedule",
             creates: false,
             changes: false,
             deletes: false,
@@ -3467,6 +3792,15 @@ impl TenantCollection {
                 if let Some(keep) = self.keep {
                     fields.retain(|key, _| keep.contains(&key.as_str()));
                 }
+                if let Some(by) = self.keep_by {
+                    let fewer = fields
+                        .get(by.key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|found| by.values.contains(&found));
+                    if fewer {
+                        fields.retain(|key, _| by.keep.contains(&key.as_str()));
+                    }
+                }
             }
             for path in self.strip.iter().filter(|key| key.contains('.')) {
                 remove_at(item, &parts(path));
@@ -3589,7 +3923,57 @@ impl TenantCollection {
                 Ok(())
             })?;
         }
+        // A key the request names differently goes under that name.
+        for (path, name) in self.send_as {
+            let path = parts(path);
+            if let Some((last, above)) = path.split_last() {
+                each_mut(&mut body, above, &mut |holder| {
+                    if let Some(value) = holder.remove(*last) {
+                        holder.insert(name.to_string(), value);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         Ok(body)
+    }
+
+    /// The paths of `update_fixed` at which `a` and `b` differ.
+    pub fn fixed_differences(&self, a: &Value, b: &Value) -> Vec<&'static str> {
+        let at = |v: &Value, path: &str| -> Vec<Value> {
+            let path = parts(path);
+            let Some((last, above)) = path.split_last() else {
+                return Vec::new();
+            };
+            let mut holders = Vec::new();
+            each(v, above, &mut holders);
+            let found = holders.iter().map(|h| h.get(last).cloned());
+            found.map(|v| v.unwrap_or(Value::Null)).collect()
+        };
+        self.update_fixed
+            .iter()
+            .copied()
+            .filter(|path| at(a, path) != at(b, path))
+            .collect()
+    }
+
+    /// True when `v` is never written because of what it holds (see
+    /// `member_lock`). `field_of` gives the value an object of a collection
+    /// has under a field, by the object's name.
+    pub fn locked_by_members(
+        &self,
+        v: &Value,
+        field_of: &dyn Fn(&str, &str, &str) -> Option<String>,
+    ) -> bool {
+        let Some(lock) = self.member_lock else {
+            return false;
+        };
+        let members = swap_values(RefForm::Id, v.get(lock.key));
+        !members.is_empty()
+            && members.iter().all(|name| {
+                field_of(lock.of, name, lock.field)
+                    .is_some_and(|found| lock.values.contains(&found.as_str()))
+            })
     }
 }
 
@@ -4142,6 +4526,13 @@ mod tests {
     fn raw(api: &str, name: &str) -> Vec<Value> {
         let c = product(api, name);
         let mut body = json::parse(fixtures::body(api, name)).unwrap();
+        // A settings object is the one item, under the name the client
+        // gives it.
+        if c.paging == Some(Paging::Object) {
+            let fields = body.as_object_mut().unwrap();
+            fields.insert(c.name_key.to_string(), Value::from(SINGLE_NAME));
+            return vec![body];
+        }
         let mut items = match (&mut body, c.list_key) {
             (Value::Array(items), _) => std::mem::take(items),
             (other, key) => match other.get_mut(key).map(Value::take) {
@@ -5040,6 +5431,25 @@ mod tests {
                     ("browser", "customization-policy", false, false, false),
                     ("tls-protect", "tags", false, false, false),
                     ("tls-protect", "issuer-policies", false, false, false),
+                    ("tls-protect", "tag-values", false, false, false),
+                    ("tls-protect", "issuing-templates", false, false, false),
+                    ("tls-protect", "request-approval-rules", false, false, false),
+                    (
+                        "tls-protect",
+                        "revocation-approval-rules",
+                        false,
+                        false,
+                        false
+                    ),
+                    ("tls-protect", "auto-renewal", false, false, false),
+                    (
+                        "tls-protect",
+                        "expiration-notifications",
+                        false,
+                        false,
+                        false
+                    ),
+                    ("tls-protect", "updates-config", false, false, false),
                     ("sdwan", "networkcontexts", true, true, true),
                     ("sdwan", "securityzones", true, true, true),
                     ("sdwan", "natzones", true, true, true),
@@ -6204,6 +6614,327 @@ mod tests {
         assert!(sources.usable_id("7"));
     }
 
+    /// The documentation review of the four products the lab will not have
+    /// (ZTNA Connector, Prisma Access Browser, Secure Agentless Access, TLS
+    /// Protect Cloud): what the specs and guides said that the registry now
+    /// holds as data.
+    mod docs_review {
+        use super::item_27::exported;
+        use super::*;
+
+        fn keys(v: &Value) -> Vec<&str> {
+            v.as_object().unwrap().keys().map(String::as_str).collect()
+        }
+
+        /// The update request of a ZTNA application marks the `fqdn` of
+        /// each `spec` entry read-only, so a change there is found, and a
+        /// change of a port next to it is not one.
+        #[test]
+        fn the_fqdn_of_a_ztna_application_is_fixed_and_its_notes_are_data() {
+            let apps = product("ztna-connector", "applications");
+            assert_eq!(apps.update_fixed, ["spec.fqdn"]);
+            let app = |fqdn: &str, port: &str| {
+                json!({"name": "a",
+                "spec": [{"fqdn": fqdn, "tcp_port": port}, {"fqdn": "two.example.com"}]})
+            };
+            let same =
+                apps.fixed_differences(&app("a.example.com", "443"), &app("a.example.com", "8443"));
+            assert!(same.is_empty());
+            assert_eq!(
+                apps.fixed_differences(&app("a.example.com", "443"), &app("b.example.com", "443")),
+                ["spec.fqdn"]
+            );
+            let fewer = json!({"name": "a", "spec": [{"fqdn": "a.example.com"}]});
+            assert_eq!(
+                apps.fixed_differences(&app("a.example.com", "443"), &fewer),
+                ["spec.fqdn"]
+            );
+            assert!(apps.many_deletes.contains("at least 30 seconds apart"));
+            let wildcards = product("ztna-connector", "wildcards");
+            assert!(wildcards
+                .side_effect
+                .contains("commit on the Prisma Access side"));
+            assert!(wildcards.update_sends.is_some_and(|k| !k.contains(&"fqdn")));
+            // No other collection got one of these by accident.
+            let with: Vec<(&str, &str)> = TENANT_APIS
+                .iter()
+                .flat_map(|a| a.collections.iter().map(move |c| (a.name, c)))
+                .filter(|(_, c)| {
+                    !c.update_fixed.is_empty()
+                        || !c.many_deletes.is_empty()
+                        || !c.side_effect.is_empty()
+                        || !c.no_rename.is_empty()
+                        || c.member_lock.is_some()
+                        || c.keep_by.is_some()
+                        || !c.send_as.is_empty()
+                        || c.membership.is_some()
+                })
+                .map(|(a, c)| (a, c.name))
+                .collect();
+            assert_eq!(
+                with,
+                [
+                    ("agentless-access", "applications"),
+                    ("ztna-connector", "applications"),
+                    ("ztna-connector", "wildcards"),
+                    ("browser", "tags"),
+                    ("browser", "applications"),
+                    ("browser", "application-groups"),
+                ]
+            );
+        }
+
+        /// An application of the browser's catalog keeps only what a
+        /// tenant sets on it; every other type keeps its config, and a tag
+        /// an application carries is a name of the tags collection.
+        #[test]
+        fn a_catalog_application_keeps_four_keys_and_the_others_keep_their_config() {
+            let apps = exported("browser", "applications");
+            let by_name = |name: &str| apps.iter().find(|a| a["name"] == name).unwrap();
+            assert_eq!(
+                by_name("example-catalog-app"),
+                &json!({"name": "example-catalog-app", "type": "catalog",
+                    "classification": "Sanctioned", "tags": ["example-app-tag"]})
+            );
+            assert_eq!(
+                keys(by_name("example-desktop-catalog-app")),
+                ["classification", "name", "tags", "type"]
+            );
+            let desktop = by_name("example-desktop-app");
+            assert_eq!(desktop["executables"][0]["processName"], "example.exe");
+            assert!(desktop.get("description").is_some());
+            let custom = by_name("example-custom-app");
+            assert!(custom.get("urls").is_some() && custom.get("description").is_some());
+            let c = product("browser", "applications");
+            for key in [
+                "rdsGatewayHostname",
+                "bypassRdsGatewayForLocalAddresses",
+                "catalog_name",
+                "tenant_condition_key",
+                "executables",
+            ] {
+                assert!(c.keep.unwrap().contains(&key), "{key}");
+            }
+            assert_eq!(c.names, [("tags", "tags")]);
+            assert_eq!(
+                c.named(by_name("example-catalog-app")),
+                [("tags", "tags", "example-app-tag")]
+            );
+            assert!(!c.creates && !c.changes && !c.deletes);
+            // A group names a catalog application like any other.
+            let groups = exported("browser", "application-groups");
+            let catalog = groups.iter().find(|g| g["name"] == "example-catalog-group");
+            assert_eq!(
+                catalog.unwrap()["applications"],
+                json!(["example-catalog-app"])
+            );
+        }
+
+        /// A group whose applications are all of the catalog is never
+        /// written; one with any other application, or with none, is.
+        #[test]
+        fn a_group_of_only_catalog_applications_is_locked_by_what_it_holds() {
+            let groups = product("browser", "application-groups");
+            let lock = groups.member_lock.unwrap();
+            assert_eq!(
+                (lock.key, lock.of, lock.field),
+                ("applications", "applications", "type")
+            );
+            assert_eq!(lock.values, ["catalog"]);
+            let kind = |_: &str, name: &str, field: &str| -> Option<String> {
+                assert_eq!(field, "type");
+                match name {
+                    "docs" | "mail" => Some("catalog".to_string()),
+                    "wiki" => Some("custom".to_string()),
+                    "notes" => Some("localdesktopcatalog".to_string()),
+                    _ => None,
+                }
+            };
+            let group = |members: Value| json!({"name": "g", "applications": members});
+            assert!(groups.locked_by_members(&group(json!(["docs", "mail"])), &kind));
+            assert!(groups.locked_by_members(&group(json!(["docs"])), &kind));
+            for open in [
+                json!(["docs", "wiki"]),
+                json!(["docs", "unknown"]),
+                json!(["notes"]),
+                json!([]),
+                Value::Null,
+            ] {
+                assert!(
+                    !groups.locked_by_members(&group(open.clone()), &kind),
+                    "{open}"
+                );
+            }
+            assert!(
+                !groups.is_locked(&group(json!(["docs"]))),
+                "no field marks it"
+            );
+            let users = product("browser", "user-groups");
+            assert!(!users.locked_by_members(&group(json!(["docs"])), &kind));
+            assert!(users
+                .reason
+                .contains("add and remove actions for single users"));
+            assert!(!users.changes && users.creates);
+            let tags = product("browser", "tags");
+            assert!(!tags.changes && tags.no_rename.contains("a delete and a create"));
+            let hinted: Vec<&str> = TENANT_APIS
+                .iter()
+                .filter(|a| !a.refusal_hint.is_empty())
+                .map(|a| a.name)
+                .collect();
+            assert_eq!(hinted, ["browser"]);
+            assert!(BROWSER
+                .refusal_hint
+                .contains("Super User and View-Only Administrator"));
+        }
+
+        /// The subdomain of an agentless web application is kept as the
+        /// listing names it and sent as the request names it.
+        #[test]
+        fn an_agentless_subdomain_is_kept_and_sent_under_the_request_name() {
+            let apps = exported("agentless-access", "applications");
+            let web = apps
+                .iter()
+                .find(|a| a["name"] == "example-web-app")
+                .unwrap();
+            let domain = &web["webapp_settings"]["access_domains"][0];
+            assert_eq!(domain["assigned_subdomain"], "example-assigned-subdomain");
+            assert!(domain.get("fqdn_id").is_none() && domain.get("generated_cname").is_none());
+            let c = product("agentless-access", "applications");
+            let body = c.write_body(&c.sent(web), &|_, _| None).unwrap();
+            let sent = &body["webapp_settings"]["access_domains"][0];
+            assert_eq!(sent["subdomain"], "example-assigned-subdomain");
+            assert!(sent.get("assigned_subdomain").is_none());
+            assert_eq!(sent["custom_domain"], "example-custom-domain");
+            // An update body goes the same way.
+            let update = c.fill_refs(c.sent_for(true, web), &|_, _| None).unwrap();
+            assert_eq!(update, body);
+            let m = c.membership.unwrap();
+            assert_eq!((m.by, m.key), ("application-groups", "app_ids"));
+            assert!(SAA.unseen, "seen in part only");
+        }
+
+        /// The TLS Protect Cloud listings the review found to be lists or
+        /// settings objects: what a snapshot keeps of each, without an id
+        /// of an account, a workspace, an application, or a person.
+        #[test]
+        fn the_tls_protect_collections_keep_config_and_no_id() {
+            let names: Vec<&str> = TLS_PROTECT.collections.iter().map(|c| c.name).collect();
+            assert_eq!(
+                names,
+                [
+                    "tags",
+                    "issuer-policies",
+                    "tag-values",
+                    "issuing-templates",
+                    "request-approval-rules",
+                    "revocation-approval-rules",
+                    "auto-renewal",
+                    "expiration-notifications",
+                    "updates-config",
+                ]
+            );
+            for c in TLS_PROTECT.collections {
+                assert!(!c.creates && !c.changes && !c.deletes, "{}", c.name);
+                assert!(
+                    c.create_path.is_empty() && c.update_path.is_empty(),
+                    "{}",
+                    c.name
+                );
+                assert!(c.keep.is_some() && !c.reason.is_empty(), "{}", c.name);
+            }
+            let policy = &exported("tls-protect", "issuer-policies")[0];
+            assert_eq!(policy["shareWithAll"], json!(false));
+            for gone in [
+                "sharedWithSubTsgIds",
+                "sharedWithWorkspaceIds",
+                "configurations",
+            ] {
+                assert!(policy.get(gone).is_none(), "{gone}");
+            }
+            assert_eq!(
+                exported("tls-protect", "tag-values"),
+                [
+                    json!({"value": "example-value", "tagId": "example-reserved-tag"}),
+                    json!({"value": "example-value", "tagId": "example-tls-tag"}),
+                ]
+            );
+            let values = product("tls-protect", "tag-values");
+            assert_eq!(
+                values
+                    .key_of(&json!({"value": "v", "tagId": "t"}))
+                    .as_deref(),
+                Some("v (t)")
+            );
+            let template = &exported("tls-protect", "issuing-templates")[0];
+            assert_eq!(template["name"], "example-issuing-template");
+            assert_eq!(template["product"]["validityPeriod"], "P90D");
+            assert_eq!(
+                template["recommendedSettings"]["key"]["length"],
+                json!(2048)
+            );
+            for gone in [
+                "certificateAuthorityAccountId",
+                "certificateAuthorityProductOptionId",
+                "consumerTsgIds",
+                "consumerWorkspaceIds",
+                "driverId",
+                "driverIds",
+                "keyPairId",
+                "locationId",
+                "referencingApplicationIds",
+                "resourceConsumerTeamIds",
+                "resourceConsumerUserIds",
+                "status",
+                "reason",
+                "trackingData",
+                "id",
+                "companyId",
+            ] {
+                assert!(template.get(gone).is_none(), "{gone}");
+            }
+            assert_eq!(
+                exported("tls-protect", "request-approval-rules"),
+                [
+                    json!({"name": "example-request-rule", "type": "AT_LEAST", "priority": 1,
+                    "atLeast": 1, "autoApproveOnRenew": true, "autoRejectionThreshold": 7})
+                ]
+            );
+            assert_eq!(
+                exported("tls-protect", "revocation-approval-rules"),
+                [
+                    json!({"name": "example-revocation-rule", "type": "AT_LEAST", "priority": 1,
+                    "atLeast": 1, "autoRejectionThreshold": 7})
+                ]
+            );
+            // A settings object is one item named `settings`.
+            assert_eq!(
+                exported("tls-protect", "auto-renewal"),
+                [
+                    json!({"name": "settings", "defaultIssuingTemplateId": "example-issuing-template",
+                    "renewalActions": {"provision": true, "renew": true},
+                    "renewalWindow": {"days": 30}})
+                ]
+            );
+            assert_eq!(
+                exported("tls-protect", "expiration-notifications"),
+                [
+                    json!({"name": "settings", "channels": ["EMAIL"], "enabled": true,
+                    "fallbackToPKIAdmin": true, "includeCertificateDetails": false,
+                    "personas": ["OWNER"]})
+                ]
+            );
+            assert_eq!(
+                exported("tls-protect", "updates-config"),
+                [json!({"name": "settings",
+                    "updateConfigSchedulerPattern": {"type": "DAILY", "time": "02:00"}})]
+            );
+            for name in ["auto-renewal", "expiration-notifications", "updates-config"] {
+                assert_eq!(product("tls-protect", name).paging, Some(Paging::Object));
+            }
+        }
+    }
+
     /// Item 28: collections whose objects belong to objects of another
     /// collection (the rules of the Prisma SD-WAN policy sets), references
     /// into more than one collection, collections read only for names, and
@@ -6764,6 +7495,13 @@ pub mod fixtures {
         fx!("browser", "customization-policy"),
         fx!("tls-protect", "tags"),
         fx!("tls-protect", "issuer-policies"),
+        fx!("tls-protect", "tag-values"),
+        fx!("tls-protect", "issuing-templates"),
+        fx!("tls-protect", "request-approval-rules"),
+        fx!("tls-protect", "revocation-approval-rules"),
+        fx!("tls-protect", "auto-renewal"),
+        fx!("tls-protect", "expiration-notifications"),
+        fx!("tls-protect", "updates-config"),
         fx!("sdwan", "networkcontexts"),
         fx!("sdwan", "securityzones"),
         fx!("sdwan", "natzones"),

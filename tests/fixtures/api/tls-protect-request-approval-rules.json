@@ -1,0 +1,53 @@
+{
+  "approvalRules": [
+    {
+      "approvers": [
+        {
+          "id": "00000000-0000-4000-8000-00000000052d",
+          "type": "USER"
+        }
+      ],
+      "atLeast": 1,
+      "autoRejectionThreshold": 7,
+      "creationDate": "2026-01-01T00:00:00Z",
+      "finalApprover": {
+        "id": "00000000-0000-4000-8000-00000000052e",
+        "type": "USER"
+      },
+      "id": "00000000-0000-4000-8000-000000000530",
+      "modificationDate": "2026-01-01T00:00:00Z",
+      "name": "example-request-rule",
+      "priority": 1,
+      "type": "AT_LEAST",
+      "autoApproveOnRenew": true,
+      "conditions": {
+        "applicationIds": [
+          "00000000-0000-4000-8000-00000000052a"
+        ],
+        "certificateAuthorityAccountIds": [
+          "00000000-0000-4000-8000-000000000522"
+        ],
+        "certificateIssuingTemplateIds": [
+          "00000000-0000-4000-8000-000000000527"
+        ],
+        "workspaceIds": [
+          "00000000-0000-4000-8000-000000000525"
+        ]
+      },
+      "exceptions": {
+        "applicationIds": [
+          "00000000-0000-4000-8000-00000000052a"
+        ],
+        "requestors": [
+          {
+            "id": "00000000-0000-4000-8000-00000000052c",
+            "type": "USER"
+          }
+        ],
+        "workspaceIds": [
+          "00000000-0000-4000-8000-000000000525"
+        ]
+      }
+    }
+  ]
+}

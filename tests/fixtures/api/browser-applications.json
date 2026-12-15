@@ -60,6 +60,89 @@
       "cidrs": [
         "198.51.100.0/24"
       ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000420",
+      "name": "example-catalog-app",
+      "description": "from the vendor's catalog",
+      "type": "catalog",
+      "category": "example-category",
+      "classification": "Sanctioned",
+      "tags": [
+        {
+          "id": "00000000-0000-4000-8000-000000000403",
+          "name": "example-app-tag"
+        }
+      ],
+      "metadata": {
+        "createdTime": "2026-01-01T00:00:00Z",
+        "lastUpdatedTime": "2026-01-01T00:00:00Z",
+        "createdBy": "example-createdBy",
+        "lastUpdatedBy": "example-lastUpdatedBy",
+        "configurationVersion": {
+          "id": "00000000-0000-4000-8000-000000000406",
+          "status": "active",
+          "number": 1
+        }
+      },
+      "urls": [
+        "https://catalog.example.com"
+      ],
+      "iconId": "00000000-0000-4000-8000-000000000407",
+      "catalog_name": "example-catalog-name",
+      "tenant_condition_key": "example-tenant-condition-key"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000421",
+      "name": "example-desktop-catalog-app",
+      "description": "from the vendor's catalog",
+      "type": "localdesktopcatalog",
+      "category": "example-category",
+      "classification": "Tolerated",
+      "tags": [],
+      "metadata": {
+        "createdTime": "2026-01-01T00:00:00Z",
+        "lastUpdatedTime": "2026-01-01T00:00:00Z",
+        "createdBy": "example-createdBy",
+        "lastUpdatedBy": "example-lastUpdatedBy",
+        "configurationVersion": {
+          "id": "00000000-0000-4000-8000-000000000406",
+          "status": "active",
+          "number": 1
+        }
+      },
+      "executables": [
+        {
+          "platform": "windows",
+          "processName": "example.exe"
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000422",
+      "name": "example-desktop-app",
+      "description": "example-description",
+      "type": "localdesktopcustom",
+      "category": "example-category",
+      "classification": "Sanctioned",
+      "tags": [],
+      "metadata": {
+        "createdTime": "2026-01-01T00:00:00Z",
+        "lastUpdatedTime": "2026-01-01T00:00:00Z",
+        "createdBy": "example-createdBy",
+        "lastUpdatedBy": "example-lastUpdatedBy",
+        "configurationVersion": {
+          "id": "00000000-0000-4000-8000-000000000406",
+          "status": "active",
+          "number": 1
+        }
+      },
+      "executables": [
+        {
+          "platform": "windows",
+          "processName": "example.exe"
+        }
+      ]
     }
   ],
   "metadata": {

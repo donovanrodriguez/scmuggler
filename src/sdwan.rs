@@ -51,6 +51,7 @@ pub static SDWAN: TenantApi = TenantApi {
     absent_when: &[400, 403, 404],
     unseen: false,
     asked_once: true,
+    refusal_hint: "",
     region_header: None,
     // The docs say every other call answers 403 until this one was made
     // with the access token.

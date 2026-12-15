@@ -1,0 +1,11 @@
+{
+  "defaultIssuingTemplateId": "00000000-0000-4000-8000-000000000527",
+  "id": "00000000-0000-4000-8000-000000000532",
+  "renewalActions": {
+    "provision": true,
+    "renew": true
+  },
+  "renewalWindow": {
+    "days": 30
+  }
+}

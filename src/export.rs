@@ -1261,7 +1261,11 @@ fn pull_tenant(
                             }
                             _ => "",
                         };
-                        warn(warnings, format!("warning: {e}{down}"));
+                        let hint = match (at, api.refusal_hint) {
+                            (0, hint) if !hint.is_empty() => format!(" {hint}"),
+                            _ => String::new(),
+                        };
+                        warn(warnings, format!("warning: {e}{down}{hint}"));
                     }
                     entry.unavailable.push(c.name.to_string());
                 }
@@ -7828,7 +7832,9 @@ mod tests {
             assert!(warning.contains("No tenant was seen to answer the TLS Protect Cloud API"));
             assert!(!warning.contains("sign in"), "{warning}");
             let entry = entry(&pulled.manifest, "tls-protect");
-            assert_eq!(entry.unavailable, ["tags", "issuer-policies"]);
+            assert_eq!(entry.unavailable, entry.collections);
+            assert_eq!(entry.unavailable.len(), 9);
+            assert_eq!(t.api_requests("tls-protect").len(), 1);
         }
 
         /// An answer that is no listing for a collection the snapshot in
@@ -8102,6 +8108,81 @@ mod tests {
                     pulled.tenant_warnings
                 );
             }
+        }
+
+        /// Documentation review: the browser's guide says a service account
+        /// without one of two roles gets HTTP 403 for every call, so the
+        /// warning about a refused first listing says so. The text is data
+        /// of the API, and no other API has one.
+        #[test]
+        fn a_refused_browser_listing_names_the_roles_the_guide_asks_for() {
+            let (mut client, t) = tenant(Some("americas"));
+            t.respond_api("browser", 403, "insufficient permission")
+                .respond_api("agentless-access", 403, "no");
+            let pulled = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
+            let of = |path: &str| -> &String {
+                let start = format!("warning: GET {path}: HTTP 403:");
+                let found = pulled
+                    .tenant_warnings
+                    .iter()
+                    .find(|w| w.starts_with(&start));
+                found.unwrap_or_else(|| panic!("{:?}", pulled.tenant_warnings))
+            };
+            let browser = of("/seb-api/v1/user-groups");
+            assert!(
+                browser.ends_with(
+                    "The guide of this API says that only the roles Super User and View-Only \
+                     Administrator work for it, and that a service account without one of them \
+                     gets HTTP 403 for every call."
+                ),
+                "{browser}"
+            );
+            let other = of("/secure-agentless-access/v1/application-profiles");
+            assert!(!other.contains("Super User"), "{other}");
+            assert_eq!(t.api_requests("browser").len(), 1);
+        }
+
+        /// Documentation review: the settings objects and wrapped lists of
+        /// TLS Protect Cloud are exported from the fixtures, a settings
+        /// object as one item, and the default template by its name.
+        #[test]
+        fn the_tls_protect_settings_and_lists_are_exported() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            let out = scratch("docs-review-tls");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let file = |name: &str| read(&out.join(format!("tenant/tls-protect/{name}.yaml")));
+            assert_eq!(
+                file("auto-renewal"),
+                "- defaultIssuingTemplateId: example-issuing-template\n  name: settings\n  \
+                 renewalActions:\n    provision: true\n    renew: true\n  renewalWindow:\n    \
+                 days: 30\n"
+            );
+            assert_eq!(
+                file("tag-values"),
+                "- tagId: example-reserved-tag\n  value: example-value\n- tagId: \
+                 example-tls-tag\n  value: example-value\n"
+            );
+            assert!(file("issuer-policies").contains("  shareWithAll: false\n"));
+            for name in [
+                "issuing-templates",
+                "request-approval-rules",
+                "expiration-notifications",
+            ] {
+                let text = file(name);
+                assert!(!text.contains("00000000-0000-4000-8000"), "{name}: {text}");
+                for gone in ["approvers", "additionalRecipients", "Ids:", "Id:"] {
+                    assert!(!text.contains(gone), "{gone} in {name}: {text}");
+                }
+            }
+            assert_eq!(t.api_requests("tls-protect").len(), 9);
         }
 
         #[test]

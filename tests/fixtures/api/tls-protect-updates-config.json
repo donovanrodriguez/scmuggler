@@ -1,0 +1,6 @@
+{
+  "updateConfigSchedulerPattern": {
+    "type": "DAILY",
+    "time": "02:00"
+  }
+}

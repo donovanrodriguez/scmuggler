@@ -1783,8 +1783,8 @@ const NOT_CONVERTED: &[(&[&str], &str)] = &[
 const LEFT_OUT_REASONS: &[(&str, &str)] = &[
     (
         "rules/action/default",
-        "the API refuses a rule action `default` and lists one as `action: {}` (seen \
-         live), so the rule keeps an empty action and a create of its profile fails",
+        "the API takes the default action of a rule as a rule without `action` (seen \
+         live), so the rule is written without one",
     ),
     (
         "virus",
@@ -2418,6 +2418,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
     }
     rename_interfaces(&containers, &mut own, &mut report);
     link_profiles(&containers, &mut own, &mut report);
+    drop_default_actions(&mut own);
     for (at, container) in containers.iter().enumerate() {
         let defined = defined_names(&containers, &own, at);
         for c in &held {
@@ -3733,6 +3734,42 @@ fn seen_name<'d>(
         .flat_map(|i| defined[i].iter())
         .find(|(from, _)| from == old)
         .map(|(_, to)| to)
+}
+
+/// The collections whose rules take the default action as a missing
+/// `action` key.
+const DEFAULT_ACTION_PROFILES: &[&str] =
+    &["anti-spyware-profiles", "vulnerability-protection-profiles"];
+
+/// Removes the empty `action` that a Panorama rule action `default` leaves
+/// behind. Seen live on 2026-12-15 for both profile kinds: a create with
+/// `action: {}` or `action: {default: {}}` in a rule answers HTTP 400
+/// (`is missing 'action'`), and a create of the rule without `action` is
+/// stored and means the default action.
+fn drop_default_actions(own: &mut [BTreeMap<&'static str, Vec<Value>>]) {
+    for folder in own.iter_mut() {
+        for name in DEFAULT_ACTION_PROFILES {
+            for profile in folder.get_mut(name).into_iter().flatten() {
+                let Some(Value::Array(rules)) =
+                    profile.as_object_mut().and_then(|p| p.get_mut("rules"))
+                else {
+                    continue;
+                };
+                for rule in rules.iter_mut() {
+                    let Some(fields) = rule.as_object_mut() else {
+                        continue;
+                    };
+                    if fields
+                        .get("action")
+                        .and_then(Value::as_object)
+                        .is_some_and(|a| a.is_empty())
+                    {
+                        fields.remove("action");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Links profiles the way an SCM profile group names them. A group's
@@ -5601,7 +5638,7 @@ mod tests {
                 {"action": {"reset_both": {}}, "category": "any", "name": "Block-Critical",
                  "packet_capture": "single-packet", "severity": ["critical", "high"],
                  "threat_name": "any"},
-                {"action": {}, "category": "any", "name": "Default-Low",
+                {"category": "any", "name": "Default-Low",
                  "packet_capture": "disable", "severity": ["low"], "threat_name": "any"}
             ])
         );
@@ -5762,7 +5799,7 @@ mod tests {
              it, so its config has no folder\n",
             "not converted: mgt-config (Panorama administrators and their password hashes)\n",
             "left out: anti-spyware-profiles: field `rules/action/default` (1), because the API \
-             refuses",
+             takes the default action",
             "left out: certificates: field `private-key` (2), because a private key never goes \
              into a snapshot\n",
             "left out: decryption-profiles: field `ssh-proxy` (2), because SCM has no field",
@@ -7223,7 +7260,8 @@ mod tests {
         let vp = f(shared, "vulnerability-protection-profiles", "Mixed-VP");
         assert_eq!(vp["rules"][0]["action"], json!({"alert": {}}));
         assert_eq!(vp["rules"][0]["host"], json!("client"));
-        assert_eq!(vp["rules"][1]["action"], json!({}));
+        // The default action is a rule without `action` (seen live).
+        assert!(vp["rules"][1].get("action").is_none());
         assert_eq!(
             vp["threat_exception"],
             json!([{"action": {"alert": {}}, "exempt_ip": [{"name": "192.0.2.50"}],
@@ -8349,6 +8387,36 @@ mod tests {
                     (text("name"), text("parent"))
                 })
                 .collect()
+        }
+
+        /// Seen live on 2026-12-15: the default action of a profile rule is
+        /// a rule without `action`; an empty `action` is refused.
+        #[test]
+        fn a_rule_with_the_default_action_has_no_action_key() {
+            let c = converted();
+            let mut rules = 0;
+            let mut without = 0;
+            for name in DEFAULT_ACTION_PROFILES {
+                for (_, collection, items) in &c.files {
+                    if collection != name {
+                        continue;
+                    }
+                    for rule in items.iter().filter_map(|p| p["rules"].as_array()).flatten() {
+                        rules += 1;
+                        match rule.get("action") {
+                            None => without += 1,
+                            Some(a) => assert!(
+                                a.as_object().is_some_and(|a| !a.is_empty()),
+                                "{name}: {rule:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+            assert!(
+                rules > 0 && without > 0,
+                "{rules} rules, {without} without an action"
+            );
         }
 
         /// Seen live on 2026-12-15: an import reads every collection the
