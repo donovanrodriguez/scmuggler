@@ -208,5 +208,4 @@ cargo fmt --check
 The tests open no network connection and need no tenant. About 80 of them
 run export, diff, and import against a model of the API with generated
 rules and objects; they take most of the test time (about 100 s of CPU time,
-spread over the test threads). `CLAUDE.md` holds the architecture, the API
-facts that were verified, and the roadmap.
+spread over the test threads).

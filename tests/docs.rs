@@ -28,6 +28,17 @@ fn read(relative: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
+/// `CLAUDE.md`, the maintainer's notebook. It is not in the repository
+/// (`.gitignore`), so a clone has none, and the checks that read it only
+/// run where the file is.
+fn claude_md() -> Option<String> {
+    let text = std::fs::read_to_string(root().join("CLAUDE.md")).ok();
+    if text.is_none() {
+        eprintln!("CLAUDE.md is not here; the checks that read it are skipped");
+    }
+    text
+}
+
 /// The user docs as paths relative to the repo root: `README.md` and every
 /// Markdown file directly under `docs/`, in name order.
 fn doc_files() -> Vec<String> {
@@ -190,13 +201,15 @@ fn the_docs_hold_no_em_dash() {
     let mut files = doc_files();
     files.extend(
         [
-            "CLAUDE.md",
             "config.example.toml",
             "tests/fixtures/README.md",
             "tests/fixtures/api/README.md",
         ]
         .map(str::to_string),
     );
+    if claude_md().is_some() {
+        files.push("CLAUDE.md".to_string());
+    }
     for file in &files {
         let text = read(file);
         let lines: Vec<usize> = text
@@ -357,7 +370,7 @@ fn rust_files(dir: &Path) -> Vec<String> {
 
 #[test]
 fn claude_md_names_every_source_and_test_file() {
-    let text = read("CLAUDE.md");
+    let Some(text) = claude_md() else { return };
     let mut missing = Vec::new();
     for dir in ["src", "tests"] {
         for name in rust_files(&root().join(dir)) {
@@ -375,7 +388,7 @@ fn claude_md_names_every_source_and_test_file() {
 
 #[test]
 fn every_roadmap_item_in_claude_md_has_a_status() {
-    let text = read("CLAUDE.md");
+    let Some(text) = claude_md() else { return };
     let roadmap = text
         .split("\n## Roadmap\n")
         .nth(1)
@@ -610,7 +623,7 @@ fn the_registry_table_in_claude_md_matches_the_source() {
         "found only {} collections",
         source.len()
     );
-    let text = read("CLAUDE.md");
+    let Some(text) = claude_md() else { return };
     let mut table: Vec<(String, String)> = Vec::new();
     let mut columns: Vec<(String, String, String)> = Vec::new();
     for line in text.lines() {
