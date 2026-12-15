@@ -2771,6 +2771,85 @@ mod places {
         ));
     }
 
+    /// Two virtual routers that name each other through a static route
+    /// (seen live on 2026-12-15). The model refuses a create that names a
+    /// router it does not hold and the delete of a router another one
+    /// names, as the lab tenant did, so the plan creates one router
+    /// without the route and adds it with an update, and takes the route
+    /// out again before it deletes the two.
+    #[test]
+    fn two_routers_that_name_each_other_are_created_and_deleted_in_two_phases() {
+        let router = |name: &str, next: &str| {
+            json!({"name": name, "routing_table": {"ip": {"static_route": [
+                {"name": "default", "destination": "0.0.0.0/0",
+                 "nexthop": {"ip_address": "192.0.2.1"}},
+                {"name": "across", "destination": "10.0.0.0/8",
+                 "nexthop": {"next_vr": next}},
+            ]}}})
+        };
+        let source = tiny();
+        put(
+            &source,
+            "virtual-routers",
+            mid(),
+            router("vr-east", "vr-west"),
+        );
+        put(
+            &source,
+            "virtual-routers",
+            mid(),
+            router("vr-west", "vr-east"),
+        );
+        let target = tiny();
+        target.know(["vr-east".to_string(), "vr-west".to_string()]);
+
+        let dir = Scratch::new("permute-router-loop");
+        export_to(&source, &dir);
+        let run = import_into(&target, &dir, true);
+        if run.result.is_err() {
+            failed("router-loop", "the import failed", &run);
+        }
+        let next_vr = "routing_table.ip.static_route.nexthop.next_vr entries that name vr-west";
+        assert_eq!(
+            ops(&run),
+            [
+                format!("create Mid/virtual-routers/vr-east (without {next_vr}; completed below)"),
+                "create Mid/virtual-routers/vr-west".to_string(),
+                format!("update Mid/virtual-routers/vr-east (adds the {next_vr})"),
+            ]
+        );
+        assert_eq!(run.notes().len(), 1, "{:#?}", run.notes());
+        check_writes(&target);
+        let text = diff_of(&dir, &target);
+        assert!(text.ends_with("\nno differences\n"), "{}", brief(&text));
+        let again = import_into(&target, &dir, false);
+        assert_eq!(
+            again.summary(),
+            "nothing to do: the tenant matches the snapshot"
+        );
+
+        // The empty snapshot takes both away again.
+        let empty = Scratch::new("permute-router-loop-empty");
+        export_to(&tiny(), &empty);
+        let run = import_into(&target, &empty, true);
+        if run.result.is_err() {
+            failed("router-loop", "the delete failed", &run);
+        }
+        assert_eq!(
+            ops(&run),
+            [
+                "update Mid/virtual-routers/vr-east",
+                "delete Mid/virtual-routers/vr-west",
+                "delete Mid/virtual-routers/vr-east",
+            ]
+        );
+        check_writes(&target);
+        assert!(
+            target.objects().iter().all(|o| o.marker),
+            "objects are left"
+        );
+    }
+
     /// A rule that changes its rulebase, in every rulebase and both ways.
     /// The model refuses a create under the name of a rule of the other
     /// rulebase, as the lab tenant did.

@@ -70,6 +70,10 @@ An apply works like this:
   check the tenant), or `UNREAD` (applied, but the answer could not be read),
   then gives the counts and one `not sent:` line per remaining operation.
 - Nothing is rolled back. Run the import again and it plans what is left.
+- An object that a plan creates in two steps (a router that names another
+  router of the same plan) lacks some entries between its create and the
+  update that adds them. When a run stops there, the report names the
+  object and what it lacks.
 - scmuggler never pushes config. The changes are candidate config until you
   review and push them in SCM.
 - AI Security changes are the exception: that API has no candidate config,

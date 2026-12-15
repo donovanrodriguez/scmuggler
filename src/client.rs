@@ -67,6 +67,15 @@ pub struct Reference {
     /// no order that satisfies both, so a loop made of these references
     /// alone does not fail an import plan.
     pub peer: bool,
+    /// True when the API takes the object without the entry that holds
+    /// this reference and takes the entry in a later update (seen live for
+    /// a static route of a virtual router that names another router). When
+    /// creates name each other in a loop through such a reference,
+    /// `import` creates one object without those entries and completes it
+    /// with an update once the object it names exists. The entry is the
+    /// innermost array member on the path, or the field itself when the
+    /// path has no array.
+    pub deferrable: bool,
 }
 
 /// How a GET of a collection answers.
@@ -218,6 +227,13 @@ pub struct Collection {
     /// (seen live for `outbound_routes_for_services` of the BGP routing
     /// settings). A write without the key stores the empty array.
     pub unsent_when_empty: &'static [&'static str],
+    /// Top-level keys whose value only one object of the collection may
+    /// hold along a folder's line: the API refuses a create whose value an
+    /// object of a folder above already has (seen live for `default_value`
+    /// of an ethernet interface, the port, HTTP 400 `is already in use`).
+    /// `import` plans no create whose value another object in the tenant's
+    /// listing of the target folder holds.
+    pub unique_in_line: &'static [&'static str],
 }
 
 impl Collection {
@@ -228,6 +244,11 @@ impl Collection {
 
     const fn named_by_server(mut self) -> Self {
         self.server_named = true;
+        self
+    }
+
+    const fn unique_in_line(mut self, keys: &'static [&'static str]) -> Self {
+        self.unique_in_line = keys;
         self
     }
 
@@ -463,6 +484,7 @@ const fn to(field: &'static str, to: &'static [&'static str]) -> Reference {
         field,
         to,
         peer: false,
+        deferrable: false,
     }
 }
 
@@ -471,8 +493,25 @@ const fn peer(field: &'static str, to: &'static [&'static str]) -> Reference {
         field,
         to,
         peer: true,
+        deferrable: false,
     }
 }
+
+/// A reference whose entry a create can leave out and a later update adds
+/// (`Reference::deferrable`).
+const fn later(field: &'static str, to: &'static [&'static str]) -> Reference {
+    Reference {
+        field,
+        to,
+        peer: false,
+        deferrable: true,
+    }
+}
+
+/// The key that holds the port (or the unit) an interface with a variable
+/// name stands for. The spec gives it to the ethernet, aggregate, VLAN,
+/// loopback, and tunnel interfaces ("Default interface assignment").
+const PORT: &[&str] = &["default_value"];
 
 /// Collections whose objects share one set of names in a folder: the API
 /// refuses a create in one under a name the other holds. Seen live on
@@ -793,6 +832,7 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         folders_only: false,
         server_named: false,
         unsent_when_empty: &[],
+        unique_in_line: &[],
     }
 }
 
@@ -1105,12 +1145,14 @@ pub const EXPORT_PATHS: &[Collection] = &[
         "layer3.interface_management_profile",
         &["interface-management-profiles"],
     )])
+    .unique_in_line(PORT)
     .by_listed_folder_name(),
     collection(
         "aggregate-interfaces",
         "/config/network/v1/aggregate-interfaces",
     )
     .secrets(&["layer3.ddns_config.ddns_vendor_config"])
+    .unique_in_line(PORT)
     .by_listed_folder_name(),
     collection(
         "layer2-subinterfaces",
@@ -1125,13 +1167,17 @@ pub const EXPORT_PATHS: &[Collection] = &[
     .by_listed_folder_name(),
     collection("vlan-interfaces", "/config/network/v1/vlan-interfaces")
         .secrets(&["ddns_config.ddns_vendor_config"])
+        .unique_in_line(PORT)
         .by_listed_folder_name(),
     collection(
         "loopback-interfaces",
         "/config/network/v1/loopback-interfaces",
     )
+    .unique_in_line(PORT)
     .by_listed_folder_name(),
-    collection("tunnel-interfaces", "/config/network/v1/tunnel-interfaces").by_listed_folder_name(),
+    collection("tunnel-interfaces", "/config/network/v1/tunnel-interfaces")
+        .unique_in_line(PORT)
+        .by_listed_folder_name(),
     collection("dhcp-interfaces", "/config/network/v1/dhcp-interfaces").by_listed_folder_name(),
     collection("zones", "/config/network/v1/zones")
         .refs(&[
@@ -1224,9 +1270,37 @@ pub const EXPORT_PATHS: &[Collection] = &[
     .by_listed_folder_name(),
     collection("logical-routers", "/config/network/v1/logical-routers")
         .secrets(OSPFV3_KEYS)
+        .refs(&[
+            later(
+                "vrf.routing_table.ip.static_route.nexthop.next_lr",
+                &["logical-routers"],
+            ),
+            later(
+                "vrf.routing_table.ipv6.static_route.nexthop.next_lr",
+                &["logical-routers"],
+            ),
+            later(
+                "vrf.routing_table.ip.static_route.nexthop.next_vr",
+                &["virtual-routers"],
+            ),
+            later(
+                "vrf.routing_table.ipv6.static_route.nexthop.next_vr",
+                &["virtual-routers"],
+            ),
+        ])
         .by_listed_folder_name(),
     collection("virtual-routers", "/config/network/v1/virtual-routers")
         .secrets(VIRTUAL_ROUTER_SECRETS)
+        .refs(&[
+            later(
+                "routing_table.ip.static_route.nexthop.next_vr",
+                &["virtual-routers"],
+            ),
+            later(
+                "routing_table.ipv6.static_route.nexthop.next_vr",
+                &["virtual-routers"],
+            ),
+        ])
         .by_listed_folder_name(),
     collection(
         "sdwan-path-quality-profiles",
@@ -6275,6 +6349,36 @@ mod tests {
             ),
             ("ipsec-tunnels", "tunnel_interface", &["tunnel-interfaces"]),
             (
+                "logical-routers",
+                "vrf.routing_table.ip.static_route.nexthop.next_lr",
+                &["logical-routers"],
+            ),
+            (
+                "logical-routers",
+                "vrf.routing_table.ipv6.static_route.nexthop.next_lr",
+                &["logical-routers"],
+            ),
+            (
+                "logical-routers",
+                "vrf.routing_table.ip.static_route.nexthop.next_vr",
+                &["virtual-routers"],
+            ),
+            (
+                "logical-routers",
+                "vrf.routing_table.ipv6.static_route.nexthop.next_vr",
+                &["virtual-routers"],
+            ),
+            (
+                "virtual-routers",
+                "routing_table.ip.static_route.nexthop.next_vr",
+                &["virtual-routers"],
+            ),
+            (
+                "virtual-routers",
+                "routing_table.ipv6.static_route.nexthop.next_vr",
+                &["virtual-routers"],
+            ),
+            (
                 "url-access-profiles",
                 "alert",
                 &["url-categories", "external-dynamic-lists"],
@@ -7835,7 +7939,10 @@ mod tests {
     /// Dependency order: a collection ranks after the ones its objects can
     /// name. `tags` keeps its old place after the first four collections,
     /// and a collection that is read on request ranks last; the import
-    /// planner puts those writes in order by the references themselves.
+    /// planner puts those writes in order by the references themselves. A
+    /// deferrable reference may point at a later collection, because such
+    /// references can form loops that no rank satisfies (a logical router
+    /// may name a virtual router, and a virtual router another one).
     #[test]
     fn a_collection_comes_after_the_collections_it_refers_to() {
         for (rank, c) in all_collections().enumerate() {
@@ -7850,7 +7957,7 @@ mod tests {
                         .unwrap_or_else(|| panic!("{} refers to unknown {target}", c.name));
                     let on_request = ON_REQUEST_PATHS.iter().any(|o| o.name == t.name);
                     assert!(
-                        at <= rank || on_request,
+                        at <= rank || on_request || reference.deferrable,
                         "{} (rank {rank}) refers to {target} (rank {at})",
                         c.name
                     );

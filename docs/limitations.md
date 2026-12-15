@@ -57,6 +57,19 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - Two service connections that name each other as backup are planned with a
   `?` line and in no special order. The lab tenant refused every backup
   value that was tried, so this was never seen to work.
+- Routers that name each other through static routes are created in two
+  steps: one without those routes, then an update that adds them. If the run
+  stops between the two, the tenant holds that router without the routes and
+  the report says so. An ordinary import adds them on its next run. An
+  import of a converted snapshot never updates an object the tenant has, so
+  there the routes have to be added by hand. A loop of deletes cannot be
+  broken when the router holds a secret, and the plan then fails.
+- An interface whose port or unit (`default_value`) the tenant already gave
+  to an interface with another name is not created. The plan prints a `?`
+  line, and zones and routers that name the new interface are refused by
+  the API until the names match. Only the tenant's listing of the target
+  folder is checked, and the rule was seen on a tenant for ethernet
+  interfaces only.
 - The order of agent profiles, tunnel profiles, mobile authentication
   settings, and traffic steering rules is kept and compared, and `import`
   never changes it. That the listing order is the order they are matched in

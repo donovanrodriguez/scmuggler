@@ -3792,7 +3792,9 @@ fn normalize_sinkholes(own: &mut [BTreeMap<&'static str, Vec<Value>>], report: &
                 }
                 Some(other) => {
                     report.not_converted.push(format!(
-                        "dns-security-profiles `{}`: the sinkhole address `{}`, because SCM takes                          only 127.0.0.1 or the Palo Alto Networks sinkhole; the profile uses the                          Palo Alto Networks sinkhole",
+                        "dns-security-profiles `{}`: the sinkhole address `{}`, because SCM takes \
+                         only 127.0.0.1 or the Palo Alto Networks sinkhole; the profile uses the \
+                         Palo Alto Networks sinkhole",
                         printable(&name),
                         printable(other)
                     ));
@@ -3803,7 +3805,8 @@ fn normalize_sinkholes(own: &mut [BTreeMap<&'static str, Vec<Value>>], report: &
                 given("ipv6_address").filter(|v| v != SINKHOLE_V6 && v != "2600:5200::1")
             {
                 report.not_converted.push(format!(
-                    "dns-security-profiles `{}`: the IPv6 sinkhole address `{}`, because SCM                      takes only ::1",
+                    "dns-security-profiles `{}`: the IPv6 sinkhole address `{}`, because SCM \
+                     takes only ::1",
                     printable(&name),
                     printable(&other)
                 ));
@@ -4004,7 +4007,9 @@ fn substitute_predefined_profiles(
                     replaced += 1;
                     spyware_replaced |= *member == "spyware";
                     report.not_converted.push(format!(
-                        "profile-groups `{}` of folder `{}`: `{member}` named the PAN-OS                          predefined profile `{}`, which SCM does not have; it names the SCM                          predefined profile `{SCM_PREDEFINED}` now",
+                        "profile-groups `{}` of folder `{}`: `{member}` named the PAN-OS \
+                         predefined profile `{}`, which SCM does not have; it names the SCM \
+                         predefined profile `{SCM_PREDEFINED}` now",
                         printable(&group_name),
                         printable(&containers[at].folder),
                         printable(&name)
@@ -4021,7 +4026,10 @@ fn substitute_predefined_profiles(
     }
     if replaced > 0 {
         report.notes.push(format!(
-            "{replaced} profile group member(s) named a predefined PAN-OS profile (`default`,              `strict`, a predefined file blocking profile), which SCM does not have; each names              the SCM predefined profile `{SCM_PREDEFINED}` now, which can block more than the              PAN-OS profile did (--verbose lists them)"
+            "{replaced} profile group member(s) named a predefined PAN-OS profile (`default`, \
+             `strict`, a predefined file blocking profile), which SCM does not have; each names \
+             the SCM predefined profile `{SCM_PREDEFINED}` now, which can block more than the \
+             PAN-OS profile did (--verbose lists them)"
         ));
     }
 }
@@ -8618,13 +8626,33 @@ mod tests {
                 lines.iter().all(|l| !l.contains("gives no converted DNS")),
                 "{lines:?}"
             );
+            let notes: Vec<&String> = c
+                .report
+                .notes
+                .iter()
+                .filter(|n| n.starts_with("3 profile"))
+                .collect();
             assert_eq!(
-                c.report
-                    .notes
-                    .iter()
-                    .filter(|n| n.starts_with("3 profile"))
-                    .count(),
-                1
+                notes,
+                [
+                    "3 profile group member(s) named a predefined PAN-OS profile (`default`, \
+                     `strict`, a predefined file blocking profile), which SCM does not have; \
+                     each names the SCM predefined profile `best-practice` now, which can block \
+                     more than the PAN-OS profile did (--verbose lists them)"
+                ]
+            );
+            assert!(
+                lines.iter().any(|l| l
+                    == "profile-groups `G` of folder `ngfw-shared`: `spyware` named the PAN-OS \
+                        predefined profile `strict`, which SCM does not have; it names the SCM \
+                        predefined profile `best-practice` now"),
+                "{lines:?}"
+            );
+            let all = c.report.notes.iter().chain(lines);
+            assert!(
+                all.clone().all(|l| !l.contains("  ")),
+                "{:?}",
+                all.collect::<Vec<_>>()
             );
 
             // A profile of that name that the config defines is kept.

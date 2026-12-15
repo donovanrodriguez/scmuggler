@@ -475,9 +475,32 @@ no folder)`.
 Two service connections can name each other as backup. No order of their
 creates or deletes satisfies both references, so the plan keeps them in the
 usual order and prints a `?` line that names the pair. The tenant may refuse
-the first request, and then the backup has to be set by hand. A loop of any
-other kind, such as two address groups that contain each other, fails the
-plan.
+the first request, and then the backup has to be set by hand.
+
+Two virtual routers can name each other through the next hop of a static
+route, and the API refuses the create of a router that names one the tenant
+does not have yet. The plan breaks such a loop in two steps. It creates one
+router without those routes and says so on the line, creates the other, and
+then completes the first with an update:
+
+```text
+create Branch/virtual-routers/a (without routing_table.ip.static_route.nexthop.next_vr entries that name b; completed below)
+create Branch/virtual-routers/b
+update Branch/virtual-routers/a (adds the routing_table.ip.static_route.nexthop.next_vr entries that name b)
+```
+
+A `?` line names the loop. The same is done for logical routers. When both
+routers are deleted, the plan first updates one of them to a form without
+those routes, because the API refuses the delete of a router that another
+one names. A loop of any other kind, such as two address groups that contain
+each other, fails the plan.
+
+An interface with a variable name stands for a port or unit in its
+`default_value`, and the API takes each value once along a folder's line.
+When the tenant's listing of the target folder already holds an interface
+with that value under another name, the create is not planned, and a `?`
+line names the tenant's interface, its folder, and the value. Whatever names
+the new interface is refused by the API until the names are reconciled.
 
 `--collection NAME` (repeatable) plans operations only for the named
 collections. The tenant is still read for every collection the snapshot
