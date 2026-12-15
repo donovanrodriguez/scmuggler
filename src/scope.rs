@@ -1158,8 +1158,9 @@ pub static DLP: TenantApi = TenantApi {
             list_key: "content",
             strip: DLP_STRIP,
             id_shape: IdShape::Token,
-            // The serial number of a device is no config to copy.
-            secrets: &["serial_number"],
+            // The serial number of a peripheral is exported: it is what the
+            // rule matches, and the user decided on 2026-12-15 that it is
+            // config to copy and no secret.
             keep: Some(PERIPHERAL_KEYS),
             sends: Some(PERIPHERAL_KEYS),
             create_path: PERIPHERALS,
@@ -4278,7 +4279,6 @@ mod tests {
         assert_eq!(
             checked,
             [
-                "peripherals",
                 "syslog-profiles",
                 "https-profiles",
                 "edls",
@@ -4684,15 +4684,17 @@ mod tests {
         assert_eq!(out, [json!({"name": "p", "type": "custom"})]);
     }
 
-    /// A peripheral's serial number and an HTTPS profile's URI are secrets.
+    /// A peripheral's serial number is config and is exported (the user's
+    /// decision of 2026-12-15); an HTTPS profile's URI is a secret.
     #[test]
-    fn a_serial_number_and_a_receiver_uri_are_hidden() {
+    fn a_peripheral_serial_number_is_kept_and_a_receiver_uri_is_hidden() {
         let hidden = crate::snapshot::SECRET_PLACEHOLDER;
         let peripherals = product("dlp", "peripherals");
         let out = peripherals.canonicalize(vec![json!({"id": "1", "name": "u", "type": "usb",
             "serial_number": "SN-1", "ip_address": "192.0.2.1"})]);
-        assert_eq!(out[0]["serial_number"].as_str(), Some(hidden));
+        assert_eq!(out[0]["serial_number"].as_str(), Some("SN-1"));
         assert_eq!(out[0]["ip_address"].as_str(), Some("192.0.2.1"));
+        assert!(!peripherals.has_secret(&out[0]));
         let https = product("log-forwarding", "https-profiles");
         let out = https.canonicalize(vec![json!({"profileId": "x", "destination": {
             "displayName": "d", "uri": "https://u:pw@example.com/f?code=1",

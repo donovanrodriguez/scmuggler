@@ -13,7 +13,7 @@
       "model_name": "example-model",
       "name": "example-usb",
       "product_id": "0001",
-      "serial_number": "example-secret-value",
+      "serial_number": "EXAMPLE-USB-0001",
       "type": "usb",
       "vendor_id": "0002",
       "version": 1

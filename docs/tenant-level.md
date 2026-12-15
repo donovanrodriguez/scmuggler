@@ -111,9 +111,9 @@ snapshot from a version before them gets one `? tenant <product>` line.
   deleted.
 - The tokens and passwords of log forwarding profiles are replaced by
   `<secret not exported>`, and a profile that holds one is never written.
-- A DLP peripheral with a serial number is never written, and the URI of an
-  HTTPS log forwarding profile is hidden like a token, so an HTTPS profile
-  is never written either.
+- The serial number of a DLP peripheral is exported and written like the
+  rest of the rule. The URI of an HTTPS log forwarding profile is hidden
+  like a token, so an HTTPS profile is never written.
 - Custom roles are created and updated and never deleted. A role that
   belongs to another tenant service group (an ancestor) is shown with
   `inherited_from` and never written. A role that grants `iam` permissions

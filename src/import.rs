@@ -17897,10 +17897,10 @@ mod tests {
             assert!(writes(&t, "iam").is_empty());
         }
 
-        /// A peripheral with a serial number is never written, and a data
-        /// pattern that a data profile names by id is not deleted.
+        /// A peripheral with a serial number is written like any other
+        /// (its serial number is exported since 2026-12-15).
         #[test]
-        fn a_peripheral_with_a_serial_number_is_never_written() {
+        fn a_peripheral_with_a_serial_number_is_written() {
             let base = Scratch::new("item26-dlp-serial");
             let snapshot: Vec<Edit> = vec![(
                 "peripherals",
@@ -17908,13 +17908,17 @@ mod tests {
             )];
             let snap = exported(&base, "dlp", &snapshot, "tsg-src");
             let (importer, t) = lab("dlp", &[]);
+            t.respond_api("dlp", 200, r#"{"id": "1"}"#);
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
             result.unwrap();
             assert!(
-                out.contains("? tenant dlp/peripherals/example-usb: it holds a secret"),
+                out.contains("update tenant dlp/peripherals/example-usb\n"),
                 "{out}"
             );
-            assert!(writes(&t, "dlp").is_empty());
+            assert!(!out.contains("it holds a secret"), "{out}");
+            let sent = writes(&t, "dlp");
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0].2["serial_number"], "EXAMPLE-USB-0001");
         }
 
         #[test]
