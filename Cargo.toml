@@ -2,6 +2,7 @@
 name = "scmuggler"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Smuggles Palo Alto Strata Cloud Manager configs across tenant borders. Export, diff, import."
 license = "MIT"
 

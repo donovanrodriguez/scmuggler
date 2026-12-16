@@ -26,9 +26,9 @@ and custom topics (see [Tenant-level config](docs/tenant-level.md)).
 
 scmuggler is built from source with Cargo. You need:
 
-- a Rust toolchain with Cargo, for example from <https://rustup.rs>. It was
-  built and tested with Rust 1.100 on Linux; the oldest Rust version that
-  works was not determined.
+- a Rust toolchain with Cargo, for example from <https://rustup.rs>. Rust 1.88
+  is the oldest version that works (the dependencies need it); the tests
+  pass with 1.88 and with 1.100 on Linux.
 - a C compiler (`gcc` or `clang`), because the TLS library's cryptography
   (aws-lc-rs) is compiled from C. On Linux with GCC it builds without CMake
   and without other system libraries.
@@ -36,7 +36,7 @@ scmuggler is built from source with Cargo. You need:
   dependencies.
 
 ```
-git clone <repository URL>
+git clone https://github.com/donovanrodriguez/scmuggler.git
 cd scmuggler
 cargo build --release          # the binary is target/release/scmuggler
 ./target/release/scmuggler --version

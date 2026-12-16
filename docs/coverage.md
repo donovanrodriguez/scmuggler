@@ -4,16 +4,6 @@ This page says what scmuggler reads and writes, how far each area and each
 command was checked against a real tenant, what each round of live tests
 covered, and which parts of `import --apply` were never tried.
 
-## Status
-
-scmuggler is at version 0.1.0 and in early development. It handles 157 kinds
-of config (see [Collections](collections.md)), among them every rulebase of the config
-API, the device settings, the Prisma Access deployment, the mobile agent
-config, and variables. It reads them for folders and for snippets, and it
-also handles the folder tree, the snippet definitions, and the labels (see
-[Folder and snippet definitions](collections.md#folder-and-snippet-definitions)). Devices are not handled. The table under
-[Commands](#commands) says how far each command has been tested.
-
 ## Areas
 
 What scmuggler reads and writes, and how far each part was checked against
