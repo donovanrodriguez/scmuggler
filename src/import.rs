@@ -13212,6 +13212,41 @@ mod tests {
             );
         }
 
+        /// Seen live on 2026-12-16: the create of a member port whose
+        /// `aggregate_group` names an aggregate interface the tenant does
+        /// not hold yet is refused (HTTP 400, `is not a valid reference`).
+        /// The ethernet interfaces rank before the aggregate ones, so the
+        /// reference alone puts the aggregate interface first, and its
+        /// delete after the delete of its member.
+        #[test]
+        fn an_aggregate_interface_is_created_before_its_member_and_deleted_after_it() {
+            let e = "ethernet-interfaces";
+            let a = "aggregate-interfaces";
+            let member = json!({"id": (id(1)), "name": "$ethernet1_21", "folder": F,
+                "default_value": "ethernet1/21", "aggregate_group": "$ae1"});
+            let group = json!({"id": (id(2)), "name": "$ae1", "folder": F,
+                "default_value": "ae1", "layer3": {}});
+            let full: Files = vec![(F, e, vec![member]), (F, a, vec![group])];
+            let empty: Files = vec![(F, e, vec![]), (F, a, vec![])];
+            let plan = planned(&live(&[F], empty.clone()), &snap(&[F], full.clone()));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/aggregate-interfaces/$ae1",
+                    "create Branch/ethernet-interfaces/$ethernet1_21",
+                ]
+            );
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+            let plan = planned(&live(&[F], full), &snap(&[F], empty));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "delete Branch/ethernet-interfaces/$ethernet1_21",
+                    "delete Branch/aggregate-interfaces/$ae1",
+                ]
+            );
+        }
+
         /// Review: the port check looks at the tenant's listing as it is
         /// now. When the holder of the port is an object this same plan
         /// deletes (the snapshot renamed the interface), the create is left

@@ -829,8 +829,8 @@ a variable name cannot hold becomes `_`, so `ethernet1/1` is `$ethernet1_1`.
 A subinterface is named after its parent (`$ethernet1_2.10`). Every zone,
 router, tunnel, and rule that names the interface uses the new name. A lab
 tenant refused an ethernet interface under its PAN-OS name and stores its own
-this way; the aggregate and subinterface names follow the same rule and were
-not checked. An antivirus profile becomes a
+this way, and it accepted an aggregate interface and subinterfaces under
+names of the same rule. An antivirus profile becomes a
 WildFire and antivirus profile of its name (its decoder actions have no SCM
 field; when a WildFire analysis profile of the same name exists, the two
 become one profile and the WildFire profile wins a field both set), and a profile group that names only an antivirus profile names that

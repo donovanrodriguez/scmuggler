@@ -2931,6 +2931,88 @@ mod places {
         assert_eq!(again.notes().len(), 4, "{:#?}", again.notes());
     }
 
+    /// An aggregate interface with a member port, a layer 3 subinterface
+    /// of the aggregate, and a zone that names the subinterface (seen live
+    /// on 2026-12-16: the member's create is refused until the aggregate
+    /// interface exists). The model refuses a create that names an
+    /// interface it does not hold and the delete of one that is still
+    /// named, so the apply and the delete must each send the aggregate
+    /// interface on the right side of its member.
+    #[test]
+    fn an_aggregate_interface_with_a_member_is_applied_and_deleted_without_a_refusal() {
+        let e = "ethernet-interfaces";
+        let source = tiny();
+        put(
+            &source,
+            e,
+            mid(),
+            json!({"name": "$ethernet1_21", "default_value": "ethernet1/21",
+                   "aggregate_group": "$ae1"}),
+        );
+        put(
+            &source,
+            "aggregate-interfaces",
+            mid(),
+            json!({"name": "$ae1", "default_value": "ae1", "layer3": {}}),
+        );
+        put(
+            &source,
+            "layer3-subinterfaces",
+            mid(),
+            json!({"name": "$ae1.40", "parent_interface": "$ae1", "tag": 40}),
+        );
+        put(
+            &source,
+            "zones",
+            mid(),
+            json!({"name": "lag", "network": {"layer3": ["$ae1.40"]}}),
+        );
+        let target = tiny();
+        let names = ["$ethernet1_21", "$ae1", "$ae1.40", "lag"];
+        target.know(names.iter().map(|n| n.to_string()));
+
+        let dir = Scratch::new("permute-aggregate-member");
+        export_to(&source, &dir);
+        let run = import_into(&target, &dir, true);
+        if run.result.is_err() {
+            failed("aggregate-member", "the import failed", &run);
+        }
+        assert_eq!(
+            ops(&run),
+            [
+                "create Mid/aggregate-interfaces/$ae1",
+                "create Mid/ethernet-interfaces/$ethernet1_21",
+                "create Mid/layer3-subinterfaces/$ae1.40",
+                "create Mid/zones/lag",
+            ]
+        );
+        assert!(run.notes().is_empty(), "{:#?}", run.notes());
+        check_writes(&target);
+        let text = diff_of(&dir, &target);
+        assert!(text.ends_with("\nno differences\n"), "{}", brief(&text));
+
+        let empty = Scratch::new("permute-aggregate-member-empty");
+        export_to(&tiny(), &empty);
+        let run = import_into(&target, &empty, true);
+        if run.result.is_err() {
+            failed("aggregate-member", "the delete failed", &run);
+        }
+        assert_eq!(
+            ops(&run),
+            [
+                "delete Mid/zones/lag",
+                "delete Mid/layer3-subinterfaces/$ae1.40",
+                "delete Mid/ethernet-interfaces/$ethernet1_21",
+                "delete Mid/aggregate-interfaces/$ae1",
+            ]
+        );
+        check_writes(&target);
+        assert!(
+            target.objects().iter().all(|o| o.marker),
+            "objects are left"
+        );
+    }
+
     /// Test review of 2026-12-15: reference loops of other shapes than
     /// one pair, through the model tenant, which refuses a create that
     /// names a router it does not hold and the delete of a router that is

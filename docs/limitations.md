@@ -19,8 +19,9 @@ mislead.
   folders that define its parent interface together with the zones and
   routers that name it; a rule in the folder above that names such a zone
   then names a zone its folder does not list. Aggregate interfaces, their
-  subinterfaces, and layer 2 subinterfaces follow the same rules and were
-  never checked. An import of a converted snapshot only creates, so it
+  layer 3 subinterfaces, and layer 2 subinterfaces of ethernet interfaces
+  follow the same rules, and a lab tenant accepted them; a layer 2
+  subinterface of an aggregate interface was never checked. An import of a converted snapshot only creates, so it
   never brings an existing object of the same name in line with Panorama.
 - `convert --device-group` converts the device groups above a selected one
   and `shared` in full, so an import of the result also creates their
@@ -112,7 +113,7 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   left out of the plan too, with its own `?` line, and so is a rule that
   names such a zone. A name that an expression holds, or a field `import`
   does not follow (the interface of an LLDP profile, the OSPFv3 areas of a
-  logical router, the aggregate group of an ethernet interface), is not
+  logical router), is not
   seen, and the API refuses that object. Only the tenant's listing of the
   target folder is checked (for a new folder, the listing of the folder
   above it), and the rule was seen on a tenant for ethernet interfaces
@@ -123,9 +124,10 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - When an update is left out because it would name an interface that is not
   created, the object keeps what it names now. If the plan also deletes an
   object it still names, the plan fails and names the referrer.
-- A member of an aggregate interface is created before the aggregate
-  interface it names, because of the order of the collections, and whether
-  the API takes that was never seen.
+- A member of an aggregate interface is created after the aggregate
+  interface it names and deleted before it, because a lab tenant refused a
+  member port whose aggregate interface did not exist yet. The new order was
+  tested against the model tenant only.
 - The order of agent profiles, tunnel profiles, mobile authentication
   settings, and traffic steering rules is kept and compared, and `import`
   never changes it. That the listing order is the order they are matched in

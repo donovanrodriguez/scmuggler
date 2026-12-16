@@ -1155,10 +1155,17 @@ pub const EXPORT_PATHS: &[Collection] = &[
         "layer3.pppoe.password",
         "layer3.ddns_config.ddns_vendor_config",
     ])
-    .refs(&[to(
-        "layer3.interface_management_profile",
-        &["interface-management-profiles"],
-    )])
+    .refs(&[
+        to(
+            "layer3.interface_management_profile",
+            &["interface-management-profiles"],
+        ),
+        // Seen live on 2026-12-16: the create of a member port is refused
+        // while the aggregate interface it names does not exist. The
+        // aggregate interfaces rank after this collection, and the import
+        // planner orders the two writes by the reference.
+        to("aggregate_group", &["aggregate-interfaces"]),
+    ])
     .unique_in_line(PORT)
     .by_listed_folder_name(),
     collection(
@@ -6610,6 +6617,11 @@ mod tests {
                 "layer3.interface_management_profile",
                 &["interface-management-profiles"],
             ),
+            (
+                "ethernet-interfaces",
+                "aggregate_group",
+                &["aggregate-interfaces"],
+            ),
             ("layer2-subinterfaces", "parent_interface", parents),
             ("layer3-subinterfaces", "parent_interface", parents),
             ("dhcp-interfaces", "name", any_interface),
@@ -8335,9 +8347,13 @@ mod tests {
     /// planner puts those writes in order by the references themselves. A
     /// deferrable reference may point at a later collection, because such
     /// references can form loops that no rank satisfies (a logical router
-    /// may name a virtual router, and a virtual router another one).
+    /// may name a virtual router, and a virtual router another one). The
+    /// member port of an aggregate interface is the one other exception:
+    /// the reference was found live after the ranks were in snapshots and
+    /// plans, and the planner orders by the reference as it does for tags.
     #[test]
     fn a_collection_comes_after_the_collections_it_refers_to() {
+        const OUT_OF_RANK: &[(&str, &str)] = &[("ethernet-interfaces", "aggregate_group")];
         for (rank, c) in all_collections().enumerate() {
             for reference in c.refs {
                 assert!(
@@ -8350,7 +8366,10 @@ mod tests {
                         .unwrap_or_else(|| panic!("{} refers to unknown {target}", c.name));
                     let on_request = ON_REQUEST_PATHS.iter().any(|o| o.name == t.name);
                     assert!(
-                        at <= rank || on_request || reference.deferrable,
+                        at <= rank
+                            || on_request
+                            || reference.deferrable
+                            || OUT_OF_RANK.contains(&(c.name, reference.field)),
                         "{} (rank {rank}) refers to {target} (rank {at})",
                         c.name
                     );
