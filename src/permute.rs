@@ -111,6 +111,7 @@ fn import_with(sim: &Sim, from: &Path, apply: bool, snippets: &[String]) -> Impo
         map_folders: &[],
         collections: &[],
         snippets,
+        with_predefined: false,
     };
     let mode = match apply {
         true => Mode::Apply(Consent::Yes),
@@ -1012,6 +1013,7 @@ fn check_deletes_of(name: &str, sim: &Sim, variant: &dyn Fn(&Collection, &str) -
         only_snippets: Vec::new(),
         parents: std::collections::BTreeMap::new(),
         exact_folders: false,
+        predefined: true,
     };
     let read_for = |purpose: Purpose| {
         export::pull(&mut sim.client(), TSG, &[], &wanted, purpose).expect("the pull works")
@@ -1917,6 +1919,7 @@ fn reorder(
         only_snippets: Vec::new(),
         parents: std::collections::BTreeMap::new(),
         exact_folders: false,
+        predefined: true,
     };
     let source = ordered_world(collection, base, wanted);
     let target = ordered_world(collection, base, present);
@@ -4247,5 +4250,417 @@ mod folder_children {
         );
         assert!(!run.out.contains("new-in-side"), "{}", run.out);
         assert_eq!(diff_folder(&dir, &target, false), [""; 0]);
+    }
+}
+
+/// Roadmap item 32: what SCM ships with is left out by default. The tenant
+/// has a predefined snippet attached to the root, with objects and a rule,
+/// next to a custom snippet and objects of its own that name the shipped
+/// ones.
+mod predefined {
+    use super::*;
+
+    const SHIPPED: &str = "shipped";
+
+    fn put(sim: &Sim, collection: &str, home: Home, value: Value) {
+        sim.know([value["name"].as_str().unwrap().to_string()]);
+        sim.seed(collection, home, &value);
+    }
+
+    fn rule(name: &str, sources: &[&str]) -> Value {
+        let base = security_rules("r", &["inh"], 0).remove(0);
+        named(&with(&base, "source", strs(sources)), name)
+    }
+
+    /// The folders, both snippets, and what the vendor's snippet holds.
+    fn stock() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All"), ("Leaf", "Mid")]);
+        sim.add_predefined_snippet(SHIPPED);
+        sim.add_snippet(SNIPPET);
+        sim.attach("All", SHIPPED);
+        sim.attach("Mid", SNIPPET);
+        let shipped = || Home::snippet(SHIPPED);
+        put(&sim, "tags", shipped(), json!({"name": "shipped-tag"}));
+        put(
+            &sim,
+            "addresses",
+            shipped(),
+            json!({"name": "shipped-addr", "fqdn": "vendor.example"}),
+        );
+        sim.seed(
+            "security-rules",
+            shipped(),
+            &rule("shipped-rule", &["shipped-addr"]),
+        );
+        sim
+    }
+
+    /// `stock` with the tenant's own config: an address that carries the
+    /// shipped tag, a rule that names the shipped address and the own one,
+    /// and an address in the custom snippet.
+    fn world() -> Sim {
+        let sim = stock();
+        let mid = || Home::folder("Mid");
+        put(
+            &sim,
+            "addresses",
+            mid(),
+            json!({"name": "own", "fqdn": "own.example", "tag": ["shipped-tag"]}),
+        );
+        sim.seed(
+            "security-rules",
+            mid(),
+            &rule("own-rule", &["shipped-addr", "own"]),
+        );
+        put(
+            &sim,
+            "addresses",
+            Home::snippet(SNIPPET),
+            json!({"name": "in-snip", "fqdn": "snip.example"}),
+        );
+        sim
+    }
+
+    fn export_default(sim: &Sim, out: &Path) {
+        let mut client = sim.client();
+        export::export_default(&mut client, TSG, out, &[], &[], &[]).expect("the export works");
+    }
+
+    fn text(files: &BTreeMap<String, Vec<u8>>, path: &str) -> String {
+        let bytes = files
+            .get(path)
+            .unwrap_or_else(|| panic!("no {path} in {:#?}", files.keys()));
+        String::from_utf8(bytes.clone()).unwrap()
+    }
+
+    /// `diff <dir> tenant:x` as the command runs it by default, or with
+    /// `--with-predefined`.
+    fn diff_as(dir: &Path, sim: &Sim, with_predefined: bool) -> Vec<String> {
+        let limits = diff::Limits {
+            leave_out_predefined: !with_predefined,
+            ..diff::Limits::default()
+        };
+        let mut out = Vec::new();
+        let dir = dir.to_str().unwrap();
+        diff::run_limited(dir, "tenant:x", limits, &mut connect_to(sim), &mut out)
+            .expect("the diff works");
+        let text = String::from_utf8(out).unwrap();
+        text.lines().skip(2).map(str::to_string).collect()
+    }
+
+    fn import_as(sim: &Sim, from: &Path, apply: bool, with_predefined: bool) -> Imported {
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined,
+        };
+        let mode = match apply {
+            true => Mode::Apply(Consent::Yes),
+            false => Mode::DryRun,
+        };
+        let result = import::run_for(
+            "x",
+            from.to_str().unwrap(),
+            &limits,
+            mode,
+            &mut connect_to(sim),
+            &mut out,
+            &mut notices,
+        );
+        Imported {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            notices: String::from_utf8(notices).unwrap(),
+        }
+    }
+
+    fn asked_for(sim: &Sim, what: &str) -> usize {
+        sim.asked().iter().filter(|url| url.contains(what)).count()
+    }
+
+    #[test]
+    fn a_default_export_holds_no_shipped_snippet_and_none_of_its_objects() {
+        let source = world();
+        let dir = Scratch::new("permute-predefined-export");
+        export_default(&source, &dir);
+        let files = files_of(&dir);
+        // The shipped snippet was not asked for anything and has no
+        // directory; the custom one has.
+        assert_eq!(asked_for(&source, "snippet=shipped"), 0);
+        assert!(asked_for(&source, "snippet=snip") > 0);
+        assert!(
+            !files.keys().any(|p| p.starts_with("snippets/shipped/")),
+            "{:#?}",
+            files.keys()
+        );
+        assert!(files.contains_key("snippets/snip/addresses.yaml"));
+        // No folder file holds a copy of a shipped object, in any folder.
+        for (path, bytes) in &files {
+            let body = String::from_utf8(bytes.clone()).unwrap();
+            if path != "manifest.yaml" && !path.starts_with("tenant/") {
+                assert!(!body.contains("snippet: shipped"), "{path}:\n{body}");
+                assert!(!body.contains("shipped-tag\n  snippet"), "{path}:\n{body}");
+            }
+        }
+        let addresses = text(&files, "Mid/addresses.yaml");
+        assert!(!addresses.contains("name: shipped-addr"), "{addresses}");
+        assert!(addresses.contains("name: own\n"), "{addresses}");
+        // The copy a folder lists of a custom snippet's object stays.
+        assert!(addresses.contains("name: in-snip\n"), "{addresses}");
+        assert!(!text(&files, "All/tags.yaml").contains("shipped-tag"));
+        // The marker of the shipped snippet stays where the rules sit, and
+        // the rule still names the shipped address.
+        let rules = text(&files, "Mid/security-rules.yaml");
+        assert!(rules.contains("name: shipped\n"), "{rules}");
+        assert!(rules.contains("- shipped-addr\n"), "{rules}");
+        // Which snippet is attached where is the tenant's own config.
+        let manifest = snapshot::read_manifest(&dir).unwrap();
+        assert_eq!(manifest.without_predefined, Some(vec![SHIPPED.to_string()]));
+        let data = manifest.snippets.expect("snippet data");
+        assert_eq!(data.attached["All"], [SHIPPED]);
+        let held: Vec<&str> = data.exported.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(held, [SNIPPET]);
+        let folders = text(&files, "tenant/setup/folders.yaml");
+        assert!(
+            folders.contains("  snippets:\n    - shipped\n"),
+            "{folders}"
+        );
+        assert!(folders.contains("name: All\n"), "{folders}");
+        let definitions = text(&files, "tenant/setup/snippets.yaml");
+        assert!(definitions.contains("name: snip\n"), "{definitions}");
+        assert!(!definitions.contains("shipped"), "{definitions}");
+    }
+
+    #[test]
+    fn the_flag_keeps_everything_and_the_default_reads_fewer_listings() {
+        let source = world();
+        let (kept, left) = (
+            Scratch::new("permute-predefined-kept"),
+            Scratch::new("permute-predefined-left"),
+        );
+        export_to(&source, &kept);
+        let full = source.asked().len();
+        let files = files_of(&kept);
+        assert!(text(&files, "snippets/shipped/addresses.yaml").contains("shipped-addr"));
+        assert!(text(&files, "Mid/addresses.yaml").contains("name: shipped-addr"));
+        assert!(text(&files, "tenant/setup/snippets.yaml").contains("name: shipped"));
+        let manifest = snapshot::read_manifest(&kept).unwrap();
+        assert_eq!(manifest.without_predefined, None);
+
+        let again = source.fork();
+        export_default(&again, &left);
+        let fewer = again.asked().len();
+        let per_snippet =
+            client::snippet_collections(&client::default_collections().collect::<Vec<_>>()).len();
+        assert_eq!(full - fewer, per_snippet, "{full} against {fewer}");
+    }
+
+    #[test]
+    fn two_default_exports_of_one_state_are_the_same_bytes() {
+        let source = world();
+        let (one, two) = (
+            Scratch::new("permute-predefined-one"),
+            Scratch::new("permute-predefined-two"),
+        );
+        export_default(&source, &one);
+        export_default(&source.fork(), &two);
+        assert_eq!(files_of(&one), files_of(&two));
+    }
+
+    /// The three references into shipped content: a rule that names an
+    /// address of the predefined snippet, an object that carries its tag,
+    /// and both next to a custom snippet. The model refuses a create that
+    /// names an object its place cannot see, so the plan must resolve them
+    /// in the tenant's full listings and say nothing about them.
+    #[test]
+    fn a_default_snapshot_goes_into_a_tenant_that_has_only_the_shipped_content() {
+        let source = world();
+        let dir = Scratch::new("permute-predefined-import");
+        export_default(&source, &dir);
+        let target = stock();
+        target.know(["own", "in-snip"].map(str::to_string));
+        let plan = import_as(&target, &dir, false, false);
+        assert_eq!(plan.notes(), [""; 0], "{}", plan.out);
+        let run = import_as(&target, &dir, true, false);
+        if run.result.is_err() {
+            failed("predefined-import", "the import failed", &run);
+        }
+        assert_eq!(run.notes(), [""; 0], "{}", run.out);
+        assert!(!run.out.contains("shipped-rule"), "{}", run.out);
+        assert!(!run.out.contains("delete "), "{}", run.out);
+        check_writes(&target);
+        // The tenant was never asked for the shipped snippet.
+        assert_eq!(asked_for(&target, "snippet=shipped"), 0);
+        assert_eq!(diff_as(&dir, &target, false), ["no differences"]);
+        let again = import_as(&target, &dir, false, false);
+        assert!(
+            again.summary().starts_with("nothing to do"),
+            "{}",
+            again.out
+        );
+        // Its export is the snapshot, byte for byte.
+        let back = Scratch::new("permute-predefined-back");
+        export_default(&target.fork(), &back);
+        assert_eq!(files_of(&back), files_of(&dir));
+    }
+
+    #[test]
+    fn a_diff_with_a_default_snapshot_shows_the_tenants_own_changes_and_nothing_shipped() {
+        let source = world();
+        let dir = Scratch::new("permute-predefined-diff");
+        export_default(&source, &dir);
+        assert_eq!(diff_as(&dir, &source.fork(), false), ["no differences"]);
+        // The vendor changes its snippet, and the tenant gets an address.
+        let later = source.fork();
+        put(
+            &later,
+            "addresses",
+            Home::snippet(SHIPPED),
+            json!({"name": "shipped-later", "fqdn": "later.example"}),
+        );
+        put(
+            &later,
+            "addresses",
+            Home::folder("Leaf"),
+            json!({"name": "new", "fqdn": "new.example"}),
+        );
+        assert_eq!(
+            diff_as(&dir, &later.fork(), false),
+            ["A Leaf/addresses/new"]
+        );
+        // With the flag the tenant is read in full, and what the snapshot
+        // left out is one line and never an add.
+        let shown = diff_as(&dir, &later.fork(), true);
+        assert_eq!(shown.len(), 2, "{shown:#?}");
+        assert_eq!(shown[0], "A Leaf/addresses/new");
+        assert!(
+            shown[1].starts_with("? predefined content: ")
+                && shown[1].contains("1 predefined snippet(s)"),
+            "{shown:#?}"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_with_predefined_content_is_compared_with_a_tenant_read_in_full() {
+        let source = world();
+        let dir = Scratch::new("permute-predefined-kept-diff");
+        export_to(&source, &dir);
+        let tenant = source.fork();
+        assert_eq!(diff_as(&dir, &tenant, false), ["no differences"]);
+        assert!(asked_for(&tenant, "snippet=shipped") > 0);
+    }
+
+    /// The delete check still works on the tenant's own objects: the
+    /// snapshot lacks an address that a rule it holds still names.
+    #[test]
+    fn a_delete_of_an_own_object_that_an_own_rule_names_is_still_refused() {
+        let source = world();
+        let dir = Scratch::new("permute-predefined-delete");
+        export_default(&source, &dir);
+        for folder in ["Mid", "Leaf"] {
+            let path = dir.join(folder).join("addresses.yaml");
+            let kept: Vec<Value> =
+                snapshot::read_collection_if_present(&dir.join(folder), "addresses")
+                    .unwrap()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|v| v["name"] != "own")
+                    .collect();
+            std::fs::write(&path, crate::yaml::emit(&Value::Array(kept))).unwrap();
+        }
+        let run = import_as(&source.fork(), &dir, false, false);
+        let error = format!("{:#}", run.result.expect_err("the plan must fail"));
+        assert!(
+            error.contains("own") && error.contains("own-rule"),
+            "{error}"
+        );
+    }
+
+    /// A plan with a delete says that the rules of the predefined snippets
+    /// were not read, and with the flag they are read.
+    #[test]
+    fn a_plan_with_a_delete_says_that_the_shipped_rules_were_not_read() {
+        let source = world();
+        let dir = Scratch::new("permute-predefined-unread");
+        export_default(&source, &dir);
+        let target = source.fork();
+        put(
+            &target,
+            "addresses",
+            Home::folder("Leaf"),
+            json!({"name": "extra", "fqdn": "extra.example"}),
+        );
+        let run = import_as(&target, &dir, false, false);
+        run.result.as_ref().expect("the plan works");
+        assert!(
+            run.out.contains("delete Leaf/addresses/extra"),
+            "{}",
+            run.out
+        );
+        let notes = run.notes();
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        assert!(
+            notes[0].starts_with("? predefined snippets shipped: ")
+                && notes[0].contains("--with-predefined"),
+            "{notes:#?}"
+        );
+        assert_eq!(asked_for(&target, "snippet=shipped"), 0);
+
+        let target = target.fork();
+        let run = import_as(&target, &dir, false, true);
+        run.result.as_ref().expect("the plan works");
+        assert!(asked_for(&target, "snippet=shipped") > 0);
+        assert!(
+            run.out.contains("delete Leaf/addresses/extra"),
+            "{}",
+            run.out
+        );
+        let notes = run.notes();
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        assert!(notes[0].starts_with("? predefined content: "), "{notes:#?}");
+        assert!(!run.out.contains("shipped-rule"), "{}", run.out);
+        assert!(!run.out.contains("shipped-addr\n"), "{}", run.out);
+    }
+
+    /// The port check reads the tenant's full listing: an interface of the
+    /// predefined snippet holds the port the snapshot's interface wants.
+    #[test]
+    fn a_port_that_an_interface_of_a_shipped_snippet_holds_is_still_seen() {
+        let ethernet =
+            |name: &str, port: &str| json!({"name": name, "default_value": port, "layer3": {}});
+        let e = "ethernet-interfaces";
+        let source = stock();
+        put(
+            &source,
+            e,
+            Home::folder("Mid"),
+            ethernet("$mine", "ethernet1/1"),
+        );
+        let dir = Scratch::new("permute-predefined-port");
+        export_default(&source, &dir);
+        let target = stock();
+        put(
+            &target,
+            e,
+            Home::snippet(SHIPPED),
+            ethernet("$eth-shipped", "ethernet1/1"),
+        );
+        target.know(["$mine".to_string()]);
+        let run = import_as(&target, &dir, false, false);
+        run.result.as_ref().expect("the plan works");
+        assert!(
+            !run.out.contains("create Mid/ethernet-interfaces"),
+            "{}",
+            run.out
+        );
+        let notes = run.notes();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("$eth-shipped") && n.contains("ethernet1/1")),
+            "{notes:#?}"
+        );
     }
 }

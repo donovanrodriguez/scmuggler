@@ -1,0 +1,7 @@
+- color: Red
+  folder: All
+  name: own
+- color: Blue
+  folder: All
+  name: custom-copy
+  snippet: mine

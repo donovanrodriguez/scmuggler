@@ -76,6 +76,7 @@ scmuggler export --tenant prod --out ./snapshots/prod-shared --folder Shared --f
 scmuggler export --tenant prod --out ./snapshots/prod-objects --collection addresses --collection tags
 scmuggler export --tenant prod --out ./snapshots/prod --collection default --collection applications
 scmuggler export --tenant prod --out ./snapshots/branch-defaults --snippet branch-defaults
+scmuggler export --tenant prod --out ./snapshots/prod-full --with-predefined
 scmuggler export --tenant prod --out ./snapshots/prod --jobs 2
 ```
 
@@ -254,6 +255,66 @@ Exporting into a directory that already holds a snapshot follows these rules:
   does not remove it, so delete it by hand. The `.gitignore` of this
   repository covers `*.partial-*/` and `*.old-*/`.
 
+### Predefined content
+
+An export leaves out what SCM ships with, because none of it can be written
+through the API and it is the larger part of a tenant (on the lab tenant
+1,563 of the 2,482 object copies in the folder files, and almost all of the
+1,263 DLP objects). `--with-predefined` exports it as well, which is what
+every version before this default did.
+
+```
+scmuggler export --tenant prod --out ./snapshots/prod
+scmuggler export --tenant prod --out ./snapshots/prod-full --with-predefined
+```
+
+Left out by default:
+
+- Every snippet that the tenant's snippet definitions mark as predefined or
+  read-only (any `type` other than `custom`, and `predefined-snippet`). It is
+  not read at all, which saves 121 list requests for each such snippet, and
+  it has no directory.
+- In the file of a folder, every object whose `snippet` field names such a
+  snippet, or is `predefined` or `predefined-snippet` (the entries of the
+  predefined catalogs).
+- At the tenant level, every object that scmuggler never writes because the
+  API marks it as predefined, default, read-only, or managed elsewhere:
+  predefined DLP patterns and profiles, predefined posture checks, the
+  compliance frameworks of Palo Alto Networks, Prisma SD-WAN objects with a
+  default flag, the rules and the rule order of a default-rule policy set,
+  the definitions of the locked snippets, and so on.
+
+Kept in every export:
+
+- The objects of a custom snippet, also the copies a folder lists of them.
+- The snippet markers in the rulebases, also those of a predefined snippet,
+  because a marker says where the rules of that snippet sit among the
+  folder's own rules.
+- Which snippets are attached to which folder (`attached_snippets` in the
+  manifest and `snippets` in each folder definition), predefined ones
+  included.
+- Every folder definition, also those of the root and the other folders
+  SCM comes with, because every other folder hangs from them.
+
+The manifest records the mode (`predefined: left_out`) and the names of the
+snippets that were left out (`predefined_snippets`). A scmuggler from before
+this key refuses to read such a snapshot, because it would report every
+predefined object of the other side of a `diff` as added or deleted.
+
+An export without the flag never takes predefined content out of a snapshot
+that holds it. When `--out` holds a snapshot that was written with
+`--with-predefined` or by an earlier version, the export stops before the
+tenant is read and says to pass `--with-predefined` or to export to another
+directory. The other direction is allowed: an export with the flag replaces
+a snapshot that was written without the content.
+
+`--snippet` with the name of a predefined or read-only snippet is an error
+that says to add `--with-predefined`.
+
+An export limited with `--folder` or `--collection` reads the tenant's
+snippets listing as well (one more request), because that listing says which
+snippets are predefined.
+
 ### Export single snippets
 
 `--snippet NAME` (repeatable) exports the named snippets: every collection a
@@ -277,7 +338,9 @@ those of the named snippets alone.
 
 A name that is no snippet of the tenant is an error that lists the tenant's
 snippets, before any collection is requested. A predefined or read-only
-snippet can be named and exported; `import` never writes into one.
+snippet can be named and exported only together with `--with-predefined`
+(see [Predefined content](#predefined-content)); `import` never writes into
+one.
 `--snippet` next to a `--collection` selection of which a snippet holds
 nothing (`--collection remote-networks`) is an error before a connection is
 made.
@@ -298,6 +361,7 @@ scmuggler diff tenant:prod tenant:lab --folder "Public Cloud"
 scmuggler diff ./snapshots/prod tenant:prod --folder Shared --folder All --no-children
 scmuggler diff ./snapshots/prod tenant:prod --collection security-rules --collection profile-groups
 scmuggler diff ./snapshots/prod tenant:lab --snippet branch-defaults
+scmuggler diff tenant:prod tenant:lab --with-predefined
 scmuggler diff tenant:prod tenant:lab --jobs 2
 ```
 
@@ -376,6 +440,24 @@ reads only those. A snippet that the tenant side looked for and does not
 have is a real difference, so its objects and its definition are printed as
 added or deleted.
 
+What SCM ships with ([Predefined content](#predefined-content)) is compared
+only when both sides hold it. A tenant side is read as the snapshot on the
+other side was written: without that content when the snapshot left it out,
+and in full when the snapshot holds it. Two tenant sides are compared
+without it. `--with-predefined` reads every tenant side in full, so
+`diff tenant:prod tenant:lab --with-predefined` also compares the predefined
+snippets and the locked tenant-level objects of the two tenants. When one
+side left the content out and the other holds it, it is taken out of the
+comparison on both sides and the report gets one line, such as
+
+```
+? predefined content: ./snapshots/prod leaves out what SCM ships with, so the 2 object(s) of predefined snippets in folders, 1 predefined snippet(s), and 2 locked tenant-level object(s) that ./snapshots/prod-full holds are not compared (export with --with-predefined to compare them)
+```
+
+No predefined object is ever printed as added or deleted because one side
+left it out, and a difference in the tenant's own config is printed as
+always.
+
 `diff` never compares data that one side does not have. Each such case gives
 one line that starts with `?` and names the side without the data, and its
 objects are not shown as added or deleted:
@@ -384,6 +466,7 @@ objects are not shown as added or deleted:
 - a folder the API refused entirely (`skipped_folders`)
 - a folder that an export with `--folder` left out
 - a snippet that an export with `--snippet` did not name
+- what SCM ships with, when one side left it out (one line for all of it)
 - a folder missing from a snapshot written before folder discovery, which
   holds only `Shared`
 - a collection file missing from a snapshot whose manifest has no
@@ -464,6 +547,7 @@ scmuggler import --tenant lab --from ./snapshots/prod --apply
 scmuggler import --tenant lab --from ./snapshots/prod --apply --yes
 scmuggler import --tenant lab --from ./snapshots/prod --collection tags --collection addresses
 scmuggler import --tenant lab --from ./snapshots/prod --snippet branch-defaults
+scmuggler import --tenant lab --from ./snapshots/prod --with-predefined
 scmuggler import --tenant lab --from ./snapshots/prod --jobs 2
 ```
 
@@ -664,6 +748,21 @@ snapshot does not hold is an error before a connection is made. With
 named snippets, and a snippet definition is written only when the names
 cover the default set. `--map-folder` has no effect on what is planned for
 a snippet.
+
+The tenant is read as the snapshot was written. For a snapshot without
+[predefined content](#predefined-content) the predefined and read-only
+snippets of the tenant are not read, and nothing SCM ships with is compared,
+planned, or noted. The folder listings of the tenant are still read in
+full, so an own object that names an object of a predefined snippet (an
+address, a tag, a zone) resolves as before, and an interface of a predefined
+snippet still counts for the check of taken ports. The rules of the
+predefined snippets are the one thing the delete check then lacks: when the
+plan deletes something, one `?` line names the attached predefined snippets
+whose rules were not read. `--with-predefined` reads the tenant in full, so
+those rules are checked; the plan then has one `?` line that says the
+snapshot holds no predefined content, and still no operation for any of it.
+A snapshot that holds predefined content is always imported against a
+tenant read in full, as before.
 
 `--apply` prints the same plan, asks `Apply these N operation(s) to
 tenant:<name> (tsg <id>)? [y/N]`, and sends the operations after a `y` or

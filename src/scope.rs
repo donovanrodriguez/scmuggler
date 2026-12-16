@@ -26,7 +26,7 @@
 //! and a live check on 2026-12-06; see "AI Security API facts" in CLAUDE.md.
 
 use crate::json::{self, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A place inside an object that names an object of another collection of
 /// the same API and carries that object's server id next to the name. The
@@ -3634,6 +3634,30 @@ impl TenantCollection {
             Lock::Empty(key) => text(key).is_none_or(str::is_empty),
             Lock::Flag(key) => !matches!(v.get(key), None | Some(Value::Null | Value::Bool(false))),
         })
+    }
+
+    /// True when `v` is content SCM ships with, which a snapshot leaves
+    /// out by default: an item the `locked` rules lock, or an item of a
+    /// collection below a parent (`within`) whose parent is locked
+    /// (`locked_parents`, from `locked_names` of the parent's listing; the
+    /// rules of a default-rule policy set). The folder definitions are
+    /// never such content: the locked folders are the tree every other
+    /// folder hangs from.
+    pub fn ships(&self, v: &Value, locked_parents: &BTreeSet<String>) -> bool {
+        if self.is_folders {
+            return false;
+        }
+        let parent = self.within.and_then(|within| v.get(within.key)?.as_str());
+        self.is_locked(v) || parent.is_some_and(|name| locked_parents.contains(name))
+    }
+
+    /// The names of the locked items of `items`, as an item of a collection
+    /// below this one names its parent.
+    pub fn locked_names(&self, items: &[Value]) -> BTreeSet<String> {
+        let locked = items.iter().filter(|v| self.is_locked(v));
+        locked
+            .filter_map(|v| self.name_of(v).map(str::to_string))
+            .collect()
     }
 
     /// The keys a write sends of `v`: `update_sends` for an update when it

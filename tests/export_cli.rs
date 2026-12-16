@@ -301,3 +301,71 @@ fn a_snippet_flag_without_a_value_is_a_usage_error() {
         assert_eq!(out.status.code(), Some(2), "{command:?}");
     }
 }
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        match entry.file_type().unwrap().is_dir() {
+            true => copy_dir(&entry.path(), &target),
+            false => {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+}
+
+/// An export leaves out what SCM ships with unless `--with-predefined` is
+/// given, and it never takes that content out of a snapshot that holds it:
+/// the refusal comes before the secret is read. With the flag, and into a
+/// snapshot that was written without the content, the command gets as far
+/// as the secret.
+#[test]
+fn an_export_without_the_flag_refuses_a_snapshot_that_holds_predefined_content() {
+    let dir = scratch("with-predefined");
+    let config = CONFIG.replace("tsg_id = \"1\"", "tsg_id = \"2222222222\"");
+    std::fs::write(dir.join("config.toml"), config).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let (kept, left) = (dir.join("kept"), dir.join("left"));
+    copy_dir(&fixtures.join("snap_predefined_kept"), &kept);
+    copy_dir(&fixtures.join("snap_predefined_left"), &left);
+    let export = |out: &Path, flag: &[&str]| {
+        let mut args = vec!["export", "--tenant", "lab", "--out", out.to_str().unwrap()];
+        args.extend(flag);
+        let out = run(&dir, &args);
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let err = export(&kept, &[]);
+    assert!(
+        err.contains("holds the predefined content")
+            && err.contains("--with-predefined")
+            && err.contains("another directory"),
+        "{err}"
+    );
+    assert!(!err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+    assert!(kept.join("snippets/default/tags.yaml").is_file());
+    for (out, flag) in [
+        (&kept, &["--with-predefined"][..]),
+        (&left, &[][..]),
+        (&left, &["--with-predefined"][..]),
+        (&dir.join("new"), &[][..]),
+    ] {
+        let err = export(out, flag);
+        assert!(err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+        assert!(!err.contains("--with-predefined"), "{err}");
+    }
+}
+
+#[test]
+fn help_describes_the_predefined_flag() {
+    for command in ["export", "diff", "import"] {
+        let dir = scratch("with-predefined-help");
+        let out = run(&dir, &[command, "--help"]);
+        assert!(out.status.success());
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert!(help.contains("--with-predefined"), "{command}: {help}");
+        assert!(help.contains("SCM ships with"), "{command}: {help}");
+    }
+}

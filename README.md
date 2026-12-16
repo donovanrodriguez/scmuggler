@@ -99,6 +99,12 @@ scmuggler import --tenant lab --from ./snapshots/prod --apply  # print the plan,
 scmuggler convert --from panorama-running.xml --out ./pano-snapshot  # Panorama XML to a snapshot
 ```
 
+An export leaves out what SCM ships with (predefined and read-only snippets
+and their objects, predefined DLP patterns, posture checks, and the like),
+which cannot be written through the API. `scmuggler export --tenant prod
+--out ./snapshots/prod-full --with-predefined` keeps it; see
+[Predefined content](docs/commands.md#predefined-content).
+
 A `diff` prints one line per added (`A`), modified (`M`), and deleted (`D`)
 object, with a unified diff for a modified one:
 

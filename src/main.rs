@@ -118,6 +118,13 @@ enum Command {
         /// folders are exported as well. The name must match exactly
         #[arg(long = "snippet", value_name = "NAME")]
         snippets: Vec<String>,
+        /// Also export what SCM ships with: the predefined and read-only
+        /// snippets, their objects in the folder listings, and the locked
+        /// tenant-level objects (predefined DLP patterns, posture checks,
+        /// and the like). Without it they are left out, and the snapshot
+        /// says so
+        #[arg(long)]
+        with_predefined: bool,
         /// List requests sent at the same time while a folder is read, from
         /// 1 to 8. Each of them goes over a connection that stays open for
         /// the list requests of that folder
@@ -157,6 +164,12 @@ enum Command {
         /// other snippet and, without --folder, no folder
         #[arg(long = "snippet", value_name = "NAME")]
         snippets: Vec<String>,
+        /// Read a tenant side with what SCM ships with (predefined and
+        /// read-only snippets, locked tenant-level objects). Without it a
+        /// tenant side is read as the snapshot on the other side was
+        /// written, and two tenants are compared without that content
+        #[arg(long)]
+        with_predefined: bool,
         /// List requests sent at the same time while a folder is read, from
         /// 1 to 8. Each of them goes over a connection that stays open for
         /// the list requests of that folder
@@ -188,6 +201,12 @@ enum Command {
         /// check needs them. No folder, label, or other snippet is written
         #[arg(long = "snippet", value_name = "NAME")]
         snippets: Vec<String>,
+        /// Read the tenant with what SCM ships with also when the snapshot
+        /// left that content out, so the rules of the predefined snippets
+        /// are read for the delete check. Without it the tenant is read as
+        /// the snapshot was written. Predefined content is never written
+        #[arg(long)]
+        with_predefined: bool,
         /// Send the plan to the tenant after printing it. Asks for a `y` when
         /// run in a terminal; anywhere else it also needs --yes. Stops at
         /// the first operation that fails and reports what was applied.
@@ -304,6 +323,7 @@ fn main() -> ExitCode {
         no_children,
         collections,
         snippets,
+        with_predefined,
         jobs,
     } = &cli.command
     {
@@ -312,6 +332,7 @@ fn main() -> ExitCode {
             exact: *no_children,
             collections,
             snippets,
+            leave_out_predefined: !*with_predefined,
         };
         return diff_status(a, b, limits, (*jobs).into(), &load);
     }
@@ -414,6 +435,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             no_children,
             collections,
             snippets,
+            with_predefined,
             jobs,
         } => export::run(
             &load()?,
@@ -421,7 +443,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             &out,
             (&folders, no_children),
             &collections,
-            &snippets,
+            (&snippets, with_predefined),
             jobs.into(),
         ),
         Command::Diff { .. } => unreachable!("diff is handled in main"),
@@ -456,6 +478,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             map_folders,
             collections,
             snippets,
+            with_predefined,
             apply,
             yes,
             jobs,
@@ -481,6 +504,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
                     map_folders: &map_folders,
                     collections: &collections,
                     snippets: &snippets,
+                    with_predefined,
                 },
                 mode,
                 &mut connect,

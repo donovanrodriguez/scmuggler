@@ -15,7 +15,7 @@ use crate::folders;
 use crate::json::{self, Value};
 use crate::linediff;
 use crate::scope::{self, TenantApi, TenantCollection};
-use crate::snapshot::{self, FolderEntry, Manifest, ObjectKey, SnippetEntry};
+use crate::snapshot::{self, FolderEntry, Manifest, ObjectKey, Shipped, SnippetEntry};
 use crate::text::printable;
 use crate::yaml;
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,6 +62,11 @@ pub struct Limits<'a> {
     pub exact: bool,
     pub collections: &'a [String],
     pub snippets: &'a [String],
+    /// Read a tenant side without what SCM ships with, when every snapshot
+    /// directory of the diff left that content out too (the default of the
+    /// command; `--with-predefined` clears it). A snapshot that holds
+    /// predefined content is always compared with a tenant read in full.
+    pub leave_out_predefined: bool,
 }
 
 /// As `run`, with the comparison limited to the collections `collections`
@@ -83,6 +88,7 @@ pub fn run_in(
         exact: false,
         collections,
         snippets: only_snippets,
+        leave_out_predefined: false,
     };
     run_limited(a, b, limits, connect, out)
 }
@@ -235,6 +241,12 @@ pub fn run_limited(
         parents: std::collections::BTreeMap::new(),
         // The folders a snapshot is limited to are read as they are named.
         exact_folders: !with_children,
+        // A tenant side follows the snapshot it is compared with.
+        predefined: !limits.leave_out_predefined
+            || sides
+                .iter()
+                .flatten()
+                .any(|s| s.manifest.without_predefined.is_none()),
     }
     .with_snippets(&limited);
     for ((slot, client), arg) in sides.iter_mut().zip(clients).zip([a, b]) {
@@ -992,6 +1004,7 @@ impl Snapshot {
         folder: &str,
         c: &Collection,
         flag_markers: bool,
+        shipped: Option<(&Shipped, &mut LeftOut)>,
         warnings: &mut Vec<String>,
     ) -> Result<Have> {
         let Some(entry) = self.manifest.folder(folder) else {
@@ -1009,7 +1022,7 @@ impl Snapshot {
         if !self.manifest.may_hold(c.name) {
             return Ok(Have::Not(NoData::NotExported));
         }
-        let Some(items) = self.items(entry, c.name)? else {
+        let Some(mut items) = self.items(entry, c.name)? else {
             if self.manifest.collections.is_empty() {
                 return Ok(Have::Not(NoData::NoFile));
             }
@@ -1021,6 +1034,11 @@ impl Snapshot {
                 printable(folder)
             );
         };
+        if let Some((shipped, left_out)) = shipped {
+            let all = items.len();
+            items.retain(|item| !shipped.folder_item(item));
+            left_out.folder_objects += all - items.len();
+        }
         let place = Place {
             folder: folder.to_string(),
             collection: c.name,
@@ -1120,6 +1138,61 @@ impl Snapshot {
             ));
         }
         Ok(loaded)
+    }
+}
+
+/// What a comparison left out of one side because the other side holds no
+/// predefined content.
+#[derive(Debug, Default)]
+struct LeftOut {
+    /// Objects of predefined snippets in the listings of folders.
+    folder_objects: usize,
+    /// Predefined snippets the side holds.
+    snippets: BTreeSet<String>,
+    /// Locked tenant-level objects.
+    tenant_objects: usize,
+}
+
+impl Snapshot {
+    /// What counts as shipped content in a comparison of `a` and `b`, or
+    /// `None` when both sides hold that content and it is compared. The
+    /// locked snippets are the ones either manifest recorded when it left
+    /// them out and the ones the snippet definitions of either side lock.
+    fn shipped_between(a: &Snapshot, b: &Snapshot) -> Result<Option<Shipped>> {
+        let left_out = |s: &Snapshot| s.manifest.without_predefined.is_some();
+        if !left_out(a) && !left_out(b) {
+            return Ok(None);
+        }
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for side in [a, b] {
+            names.extend(side.manifest.without_predefined.iter().flatten().cloned());
+            let defined = side.snippet_definitions()?.unwrap_or_default();
+            names.extend(Shipped::locked_snippets(&defined));
+        }
+        Ok(Some(Shipped::with(names)))
+    }
+
+    /// `items` of the tenant-level collection `c` without the shipped
+    /// ones, which are counted in `left_out`.
+    fn without_shipped(
+        &self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        mut items: Vec<Value>,
+        left_out: &mut LeftOut,
+    ) -> Result<Vec<Value>> {
+        let parent = c.within.and_then(|within| api.collection(within.parent));
+        let locked_parents = match parent {
+            Some(parent) => {
+                let listed = self.tenant_listing(api, parent)?.unwrap_or_default();
+                parent.locked_names(&listed)
+            }
+            None => BTreeSet::new(),
+        };
+        let all = items.len();
+        items.retain(|item| !c.ships(item, &locked_parents));
+        left_out.tenant_objects += all - items.len();
+        Ok(items)
     }
 }
 
@@ -1341,6 +1414,46 @@ pub fn not_served(collection: &str) -> String {
     )
 }
 
+/// The text of a `?` line for `Item::PredefinedNotCompared`, with its
+/// subject; `None` for any other item.
+pub fn predefined_not_compared<'a>(
+    item: &Item,
+    shown: &dyn Fn(&Which) -> &'a str,
+) -> Option<String> {
+    let Item::PredefinedNotCompared {
+        side,
+        folder_objects,
+        snippets,
+        tenant_objects,
+    } = item
+    else {
+        return None;
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if *folder_objects > 0 {
+        parts.push(format!(
+            "{folder_objects} object(s) of predefined snippets in folders"
+        ));
+    }
+    if *snippets > 0 {
+        parts.push(format!("{snippets} predefined snippet(s)"));
+    }
+    if *tenant_objects > 0 {
+        parts.push(format!("{tenant_objects} locked tenant-level object(s)"));
+    }
+    let list = match parts.as_slice() {
+        [one] => one.clone(),
+        [first, second] => format!("{first} and {second}"),
+        _ => format!("{}, {}, and {}", parts[0], parts[1], parts[2]),
+    };
+    Some(format!(
+        "predefined content: {} leaves out what SCM ships with, so the {list} that {} holds \
+         are not compared (export with --with-predefined to compare them)",
+        shown(side),
+        shown(&other_side(*side))
+    ))
+}
+
 /// The error for `--snippet` next to a `--collection` selection of which a
 /// snippet holds nothing.
 pub const NO_SNIPPET_COLLECTION: &str =
@@ -1381,6 +1494,17 @@ pub enum Item {
         api: String,
         collection: Option<&'static str>,
         why: Why,
+    },
+    /// `side` left out what SCM ships with and the other side holds it, so
+    /// that content is not compared: how many objects of predefined
+    /// snippets in folder listings, how many predefined snippets, and how
+    /// many locked tenant-level objects the other side holds in the scope
+    /// of the comparison.
+    PredefinedNotCompared {
+        side: Which,
+        folder_objects: usize,
+        snippets: usize,
+        tenant_objects: usize,
     },
     FolderOnlyIn {
         folder: String,
@@ -1438,6 +1562,7 @@ impl Report {
                         | Item::NotServed { .. }
                         | Item::SnippetNotCompared { .. }
                         | Item::TenantNotCompared { .. }
+                        | Item::PredefinedNotCompared { .. }
                 )
             })
             .count()
@@ -1537,6 +1662,10 @@ pub fn compare_selected(
     };
     let mut items = Vec::new();
     let mut warnings = Vec::new();
+    // When a side left out what SCM ships with, that content is taken out
+    // of both sides, so it is never an add or a delete.
+    let shipped = Snapshot::shipped_between(a, b)?;
+    let mut left_out = [LeftOut::default(), LeftOut::default()];
     if !whole {
         for c in in_scope {
             if !man_a.may_hold(c.name) && !man_b.may_hold(c.name) {
@@ -1596,8 +1725,21 @@ pub fn compare_selected(
                     });
                 }
             };
-            let have_a = a.have(folder, c, flag_markers, &mut warnings)?;
-            let have_b = b.have(folder, c, flag_markers, &mut warnings)?;
+            let [out_a, out_b] = &mut left_out;
+            let have_a = a.have(
+                folder,
+                c,
+                flag_markers,
+                shipped.as_ref().map(|s| (s, out_a)),
+                &mut warnings,
+            )?;
+            let have_b = b.have(
+                folder,
+                c,
+                flag_markers,
+                shipped.as_ref().map(|s| (s, out_b)),
+                &mut warnings,
+            )?;
             // A bound collection of a renamed folder is not compared. Data
             // that either side holds of it must not vanish without a line.
             let moved = match (&have_a, &have_b) {
@@ -1671,6 +1813,7 @@ pub fn compare_selected(
             !only.is_empty(),
             chosen.as_ref(),
             &of_snippets,
+            shipped.as_ref().map(|s| (s, &mut left_out)),
             &mut items,
             &mut warnings,
         )?;
@@ -1678,11 +1821,31 @@ pub fn compare_selected(
     // Tenant-level config belongs to no folder and no collection, so a
     // comparison limited to some of either leaves it out. A selection of
     // snippets takes the definitions of those snippets along.
+    let tenant_shipped = shipped.is_some().then_some(&mut left_out);
     match &chosen {
-        Some(names) if whole => compare_definitions(a, b, names, &mut items, &mut warnings)?,
+        Some(names) if whole => {
+            compare_definitions(a, b, names, tenant_shipped, &mut items, &mut warnings)?
+        }
         Some(_) => {}
-        None if only.is_empty() && whole => compare_tenant(a, b, &mut items, &mut warnings)?,
+        None if only.is_empty() && whole => {
+            compare_tenant(a, b, tenant_shipped, &mut items, &mut warnings)?
+        }
         None => {}
+    }
+    // What was taken out of a side that holds predefined content gets one
+    // line. A side that left it out itself (a tenant read that way keeps
+    // the full listings in memory) gets none.
+    for (side, other, out) in [(Which::A, b, &left_out[1]), (Which::B, a, &left_out[0])] {
+        let holder_kept = other.manifest.without_predefined.is_none();
+        let n = out.folder_objects + out.snippets.len() + out.tenant_objects;
+        if holder_kept && n > 0 {
+            items.push(Item::PredefinedNotCompared {
+                side,
+                folder_objects: out.folder_objects,
+                snippets: out.snippets.len(),
+                tenant_objects: out.tenant_objects,
+            });
+        }
     }
     let converted = |m: &Manifest| m.converted_from.is_some();
     match (converted(man_a), converted(man_b)) {
@@ -1764,6 +1927,7 @@ fn compare_snippets(
     marked_only: bool,
     chosen: Option<&BTreeSet<String>>,
     of_snippets: &[&'static Collection],
+    mut shipped: Option<(&Shipped, &mut [LeftOut; 2])>,
     items: &mut Vec<Item>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
@@ -1865,7 +2029,22 @@ fn compare_snippets(
             collection: None,
             why,
         };
-        let (rules_a, rules_b) = match (a.snippet_state(&name)?, b.snippet_state(&name)?) {
+        let states = (a.snippet_state(&name)?, b.snippet_state(&name)?);
+        // A snippet SCM ships with is not compared when a side left that
+        // content out: the side that holds it is counted.
+        if let Some((_, left_out)) = shipped.as_mut().filter(|(s, _)| s.snippet(&name)) {
+            let held = [
+                matches!(states.0, SnippetState::Held(_)),
+                matches!(states.1, SnippetState::Held(_)),
+            ];
+            for (out, _) in left_out.iter_mut().zip(held).filter(|(_, held)| *held) {
+                out.snippets.insert(name.clone());
+            }
+            if held.contains(&true) {
+                continue;
+            }
+        }
+        let (rules_a, rules_b) = match states {
             (SnippetState::Held(rules_a), SnippetState::Held(rules_b)) => (rules_a, rules_b),
             (SnippetState::Held(_), SnippetState::Skipped) => {
                 items.push(not_compared(Why::SnippetSkipped(Which::B)));
@@ -1936,6 +2115,7 @@ fn compare_definitions(
     a: &Snapshot,
     b: &Snapshot,
     names: &BTreeSet<String>,
+    shipped: Option<&mut [LeftOut; 2]>,
     items: &mut Vec<Item>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
@@ -1982,8 +2162,13 @@ fn compare_definitions(
         collection: c.name,
         scope: Scope::Tenant,
     };
-    let la = a.load(selected(items_a), &place, false, warnings)?;
-    let lb = b.load(selected(items_b), &place, false, warnings)?;
+    let (mut items_a, mut items_b) = (selected(items_a), selected(items_b));
+    if let Some([out_a, out_b]) = shipped {
+        items_a = a.without_shipped(api, c, items_a, out_a)?;
+        items_b = b.without_shipped(api, c, items_b, out_b)?;
+    }
+    let la = a.load(items_a, &place, false, warnings)?;
+    let lb = b.load(items_b, &place, false, warnings)?;
     diff_collection(&place, &la, &lb, (false, false), items);
     Ok(())
 }
@@ -1997,6 +2182,7 @@ fn compare_definitions(
 fn compare_tenant(
     a: &Snapshot,
     b: &Snapshot,
+    mut shipped: Option<&mut [LeftOut; 2]>,
     items: &mut Vec<Item>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
@@ -2076,6 +2262,13 @@ fn compare_tenant(
                     let keep = |found: Vec<Value>| found.into_iter().filter(covered).collect();
                     (keep(items_a), keep(items_b))
                 }
+            };
+            let (items_a, items_b) = match shipped.as_mut() {
+                None => (items_a, items_b),
+                Some([out_a, out_b]) => (
+                    a.without_shipped(api, c, items_a, out_a)?,
+                    b.without_shipped(api, c, items_b, out_b)?,
+                ),
             };
             let la = a.load(items_a, &place, false, warnings)?;
             let lb = b.load(items_b, &place, false, warnings)?;
@@ -2676,6 +2869,10 @@ pub fn render(report: &Report) -> String {
             }
             Item::NotHeld { collection } => {
                 out.push_str(&format!("? {collection}: {NOT_HELD}\n"));
+            }
+            Item::PredefinedNotCompared { .. } => {
+                let line = predefined_not_compared(item, &shown).unwrap_or_default();
+                out.push_str(&format!("? {line}\n"));
             }
             Item::NotServed { collection } => {
                 out.push_str(&format!("? {collection}: {}\n", not_served(collection)));
@@ -3299,6 +3496,7 @@ mod tests {
             tenant: None,
             converted_from: None,
             snippet_filter: Vec::new(),
+            without_predefined: None,
         };
         Snapshot::pulled(
             shown,
@@ -5315,6 +5513,7 @@ mod tests {
                 tenant: None,
                 converted_from: None,
                 snippet_filter: Vec::new(),
+                without_predefined: None,
             };
             let mut files: Vec<(String, &'static str, Vec<Value>)> = EXPORT_PATHS
                 .iter()
@@ -5556,6 +5755,7 @@ mod tests {
                 tenant: None,
                 converted_from: None,
                 snippet_filter: Vec::new(),
+                without_predefined: None,
             };
             Snapshot::pulled(
                 shown,
@@ -7294,6 +7494,120 @@ mod tests {
     }
 
     /// Item 28: the rules of the Prisma SD-WAN policy sets.
+    /// Roadmap item 32: what SCM ships with is not compared when a side
+    /// left it out, here at the tenant level and through the command.
+    mod predefined {
+        use super::*;
+        use crate::scope::fixtures;
+
+        /// A tenant whose NAT zone is a default one, which locks it, with
+        /// the description `zone`.
+        fn tenant(zone: &'static str) -> ScmClient {
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let (client, t) = tenant.client(&["Shared"]);
+            for (api, c, body) in fixtures::PRODUCTS {
+                let body = match (*api, *c) {
+                    ("sdwan", "natzones") => {
+                        let locked = body.replace(
+                            "\"default_for_public_interfaces\": false",
+                            "\"default_for_public_interfaces\": true",
+                        );
+                        assert_ne!(&locked, body);
+                        let described = locked.replace("example-description", zone);
+                        assert_ne!(described, locked);
+                        described
+                    }
+                    _ => body.to_string(),
+                };
+                t.respond_api(api, 200, &body);
+            }
+            client.with_region(Some("americas".to_string()))
+        }
+
+        fn diff_as(
+            a: &str,
+            b: &str,
+            with_predefined: bool,
+            clients: Vec<(&'static str, ScmClient)>,
+        ) -> (bool, Vec<String>) {
+            let mut clients = clients;
+            let mut connect = |name: &str| -> Result<(ScmClient, String)> {
+                let at = clients
+                    .iter()
+                    .position(|(n, _)| *n == name)
+                    .unwrap_or_else(|| panic!("no client for {name}"));
+                Ok((clients.remove(at).1, "tsg-lab".to_string()))
+            };
+            let limits = Limits {
+                leave_out_predefined: !with_predefined,
+                ..Limits::default()
+            };
+            let mut out = Vec::new();
+            let clean = run_limited(a, b, limits, &mut connect, &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            (clean, text.lines().skip(2).map(str::to_string).collect())
+        }
+
+        /// Two tenants that differ only in a locked object: by default it
+        /// is left out of both, and with the flag it is compared.
+        #[test]
+        fn two_tenants_are_compared_without_their_locked_objects_unless_the_flag_is_given() {
+            let sides = || vec![("one", tenant("first")), ("two", tenant("second"))];
+            let (clean, lines) = diff_as("tenant:one", "tenant:two", false, sides());
+            assert!(clean, "{lines:#?}");
+            assert_eq!(lines, ["no differences"]);
+            let (clean, lines) = diff_as("tenant:one", "tenant:two", true, sides());
+            assert!(!clean);
+            assert_eq!(
+                lines[0], "M tenant sdwan/natzones/example-natzones",
+                "{lines:#?}"
+            );
+        }
+
+        /// A snapshot without predefined content against its tenant: the
+        /// tenant is read the same way by default. With the flag it is read
+        /// in full, and the locked objects it holds are one `?` line.
+        #[test]
+        fn a_tenant_side_follows_the_snapshot_and_the_flag_reads_it_in_full() {
+            let base = scratch("predefined-tenant-side");
+            let snap = base.join("snap");
+            let mut exporter = tenant("first");
+            export::export_default(&mut exporter, "tsg-lab", &snap, &[], &[], &[]).unwrap();
+            let side = snap.to_str().unwrap();
+            let (clean, lines) =
+                diff_as(side, "tenant:lab", false, vec![("lab", tenant("second"))]);
+            assert!(clean, "{lines:#?}");
+            let (clean, lines) = diff_as(side, "tenant:lab", true, vec![("lab", tenant("second"))]);
+            assert!(!clean);
+            assert_eq!(lines.len(), 2, "{lines:#?}");
+            assert!(
+                lines[0].starts_with("? predefined content: ")
+                    && lines[0].contains("locked tenant-level object(s) that tenant:lab holds")
+                    && !lines[0].contains("in folders")
+                    && !lines[0].contains("predefined snippet(s)"),
+                "{lines:#?}"
+            );
+            assert_eq!(
+                lines[1],
+                "no differences in what was compared; 1 marked `?` not compared"
+            );
+
+            // A snapshot with the content is compared with the tenant in
+            // full, whatever the flag says.
+            let kept = base.join("kept");
+            let mut exporter = tenant("first");
+            export::export(&mut exporter, "tsg-lab", &kept, &[]).unwrap();
+            let side = kept.to_str().unwrap();
+            for flag in [false, true] {
+                let (_, lines) = diff_as(side, "tenant:lab", flag, vec![("lab", tenant("second"))]);
+                assert_eq!(
+                    lines[0], "M tenant sdwan/natzones/example-natzones",
+                    "{lines:#?}"
+                );
+            }
+        }
+    }
+
     mod item_28 {
         use super::*;
         use crate::scope::fixtures;

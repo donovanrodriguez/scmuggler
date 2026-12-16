@@ -272,3 +272,33 @@ fn a_snippet_the_snapshot_holds_gets_as_far_as_the_config() {
         "{stderr}"
     );
 }
+
+/// `--with-predefined` is a flag of `import`: with a snapshot the command
+/// gets as far as the config file, with and without it, and the snapshot
+/// that left predefined content out opens like any other.
+#[test]
+fn the_predefined_flag_gets_as_far_as_the_config() {
+    for snap in ["snap_predefined_left", "snap_predefined_kept"] {
+        let snap = fixture(snap);
+        for flag in [&[][..], &["--with-predefined"][..]] {
+            let mut args = vec!["--tenant", "lab", "--from", snap.to_str().unwrap()];
+            args.extend(flag);
+            let stderr = failure(&import(&args));
+            assert!(
+                stderr.contains("cannot read config file") && stderr.contains("config.toml"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("predefined"), "{stderr}");
+        }
+    }
+    // The control: a flag that does not exist is a usage error.
+    let snap = fixture("snap_predefined_left");
+    let out = import(&[
+        "--tenant",
+        "lab",
+        "--from",
+        snap.to_str().unwrap(),
+        "--with-predefine",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+}

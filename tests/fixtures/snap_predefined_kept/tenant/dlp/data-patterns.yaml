@@ -1,0 +1,4 @@
+- name: Credit Card
+  type: predefined
+- name: mine
+  type: custom

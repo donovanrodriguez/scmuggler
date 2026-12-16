@@ -2619,6 +2619,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         }]),
         converted_from: Some(SOURCE.to_string()),
         snippet_filter: Vec::new(),
+        without_predefined: None,
     };
     not_converted_outside(root, &mut report);
     Ok(Converted {
@@ -7219,6 +7220,7 @@ mod tests {
             map_folders: &[],
             collections: &[],
             snippets: &[],
+            with_predefined: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -7256,6 +7258,7 @@ mod tests {
             map_folders: &[],
             collections: &[],
             snippets: &[],
+            with_predefined: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -7545,6 +7548,7 @@ mod tests {
             only_snippets: Vec::new(),
             parents: std::collections::BTreeMap::new(),
             exact_folders: false,
+            predefined: true,
         };
         let only = vec!["ngfw-shared".to_string()];
         let pulled = export::pull(&mut sim.client(), "t", &only, &wanted, Purpose::Diff).unwrap();
@@ -7699,6 +7703,7 @@ mod tests {
             map_folders: &[],
             collections: &[],
             snippets: &[],
+            with_predefined: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -8671,6 +8676,7 @@ mod tests {
             tenant: Some(entries),
             converted_from: None,
             snippet_filter: Vec::new(),
+            without_predefined: None,
         };
         let pulled = Pulled {
             manifest,
@@ -8767,6 +8773,7 @@ mod tests {
             map_folders: &[],
             collections: &[],
             snippets: &[],
+            with_predefined: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -8849,6 +8856,7 @@ mod tests {
             map_folders: &[],
             collections: &[],
             snippets: &[],
+            with_predefined: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -10568,6 +10576,7 @@ mod review25 {
             map_folders: &[],
             collections: &[],
             snippets: &[],
+            with_predefined: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -11996,6 +12005,7 @@ mod sec_review_1215 {
             map_folders: &[],
             collections: &[],
             snippets: &[],
+            with_predefined: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(

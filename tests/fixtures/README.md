@@ -34,3 +34,13 @@ to a scratch directory by `tests/diff_cli.rs` and have no fixture here.
 `snap_snippet_whole` holds the same snippet next to a folder, a second
 snippet, a label, and the definitions of both snippets, so a `diff` of the
 two shows that nothing outside `mine` is compared.
+
+`snap_predefined_kept` holds what SCM ships with next to the tenant's own
+config: a predefined snippet `default` with a tag, the copy of that tag and a
+predefined catalog entry in the listing of `All`, the definition of that
+snippet, and a predefined DLP data pattern. `snap_predefined_left` is the
+same tenant as an export writes it by default: without those five things,
+with `predefined: left_out`, the name of the locked snippet under
+`predefined_snippets`, and the `tenant` entry `Without_Predefined`. Both
+keep the custom snippet `mine`, its copy in `All`, the own tag, the custom
+pattern, and the folder definitions.

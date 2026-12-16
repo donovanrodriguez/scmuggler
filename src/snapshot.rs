@@ -224,6 +224,60 @@ pub const CONVERTED_MARKER: &str = "Converted_From_Panorama";
 /// tenant, or a snapshot without folders as a tenant without folders.
 pub const SNIPPET_MARKER: &str = "Limited_To_Snippets";
 
+/// The `api` of the `tenant` entry that every manifest with `predefined:
+/// left_out` holds. As the two markers above, it is no plain name, so a
+/// scmuggler that does not know the key refuses the manifest: it would
+/// report every predefined object the other side of a diff holds as added
+/// or deleted (seen with the binary of the commit before this key).
+pub const PREDEFINED_MARKER: &str = "Without_Predefined";
+
+/// The value of the manifest key `predefined` in a snapshot that leaves
+/// out what SCM ships with. The key has no other value.
+pub const PREDEFINED_LEFT_OUT: &str = "left_out";
+
+/// What counts as content SCM ships with, for a snapshot that leaves it
+/// out and for a comparison with such a snapshot. In a folder's listing it
+/// is an item whose `snippet` field names a locked snippet (the snippet
+/// definitions say which are locked) or one of `client::LOCKED_SNIPPETS`,
+/// the two names the predefined catalogs carry. A snippet marker has no
+/// `snippet` field, so it is never one. At the tenant level it is what
+/// `scope::TenantCollection::ships` says.
+#[derive(Debug, Clone, Default)]
+pub struct Shipped {
+    snippets: BTreeSet<String>,
+}
+
+impl Shipped {
+    /// With the locked snippets `names` holds next to the two fixed ones.
+    pub fn with(names: impl IntoIterator<Item = String>) -> Self {
+        let fixed = crate::client::LOCKED_SNIPPETS.iter().map(|n| n.to_string());
+        Shipped {
+            snippets: fixed.chain(names).collect(),
+        }
+    }
+
+    /// True when the snippet `name` is one SCM ships with.
+    pub fn snippet(&self, name: &str) -> bool {
+        self.snippets.contains(name)
+    }
+
+    /// True when `item` of a folder's listing comes from such a snippet.
+    pub fn folder_item(&self, item: &Value) -> bool {
+        let snippet = item.get("snippet").and_then(Value::as_str);
+        snippet.is_some_and(|name| self.snippet(name))
+    }
+
+    /// The locked snippets a tenant's snippet definitions name, sorted.
+    pub fn locked_snippets(definitions: &[Value]) -> Vec<String> {
+        let Some(c) = crate::scope::SETUP.collection(crate::scope::SETUP_SNIPPETS) else {
+            return Vec::new();
+        };
+        let locked = definitions.iter().filter(|d| c.holds(d) && c.is_locked(d));
+        let names: BTreeSet<&str> = locked.filter_map(|d| c.name_of(d)).collect();
+        names.into_iter().map(str::to_string).collect()
+    }
+}
+
 /// Keys a snippet marker can carry in a raw listing. `id` and `position`
 /// are stripped before a snapshot is written. `policy_type` was seen on
 /// security rule markers, `snippet_ref` on SD-WAN ones, and `loc` and
@@ -318,6 +372,15 @@ pub struct Manifest {
     /// which says nothing about the tenant. With an empty `filter` it holds
     /// no folder either.
     pub snippet_filter: Vec<String>,
+    /// `Some` for a snapshot that leaves out what SCM ships with (the
+    /// default of an export; see `Shipped`), with the names of the locked
+    /// snippets the tenant had when it was read, sorted. Such a snapshot
+    /// holds no object of those snippets, no directory for them, and no
+    /// locked tenant-level object but the folder definitions, which says
+    /// nothing about the tenant. `None` for a snapshot that holds that
+    /// content: one written with `--with-predefined`, by a version from
+    /// before the key, or by `convert`.
+    pub without_predefined: Option<Vec<String>>,
 }
 
 impl Manifest {
@@ -382,6 +445,11 @@ impl Manifest {
         if !self.snippet_filter.is_empty() {
             markers.push(marker(SNIPPET_MARKER));
         }
+        if let Some(locked) = &self.without_predefined {
+            m.insert("predefined".into(), PREDEFINED_LEFT_OUT.into());
+            m.insert("predefined_snippets".into(), strings(locked));
+            markers.push(marker(PREDEFINED_MARKER));
+        }
         let tenant: Option<Vec<TenantEntry>> = match (&self.tenant, markers.is_empty()) {
             (t, true) => t.clone(),
             (Some(t), false) => Some(t.iter().cloned().chain(markers).collect()),
@@ -417,8 +485,32 @@ impl Manifest {
             .get("folders")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|e| e.as_str().is_some()));
-        let (tenant, marked, limited) = tenant_from(v)?;
+        let (tenant, [marked, limited, without]) = tenant_from(v)?;
+        let without_predefined = match (v.get("predefined"), v.get("predefined_snippets")) {
+            (None, None) => None,
+            (None, Some(_)) => bail!(
+                "the manifest has `predefined_snippets` and lacks `predefined`, so it cannot be \
+                 told whether the snapshot leaves predefined content out; export again"
+            ),
+            (Some(mode), names) => {
+                if mode.as_str() != Some(PREDEFINED_LEFT_OUT) {
+                    bail!(
+                        "\"predefined\" has a value this version of scmuggler does not know \
+                         (it knows `{PREDEFINED_LEFT_OUT}`)"
+                    );
+                }
+                let names = names.context(
+                    "the manifest has `predefined` and lacks the list `predefined_snippets`; \
+                     export again",
+                )?;
+                Some(
+                    string_list(names)
+                        .context("\"predefined_snippets\" is not a list of strings")?,
+                )
+            }
+        };
         let m = Manifest {
+            without_predefined,
             snippet_filter: match v.get("snippet_filter") {
                 None => Vec::new(),
                 Some(list) => {
@@ -501,6 +593,19 @@ impl Manifest {
             ),
             _ => {}
         }
+        match (m.without_predefined.is_some(), without) {
+            (true, false) => bail!(
+                "the manifest has `predefined` and lacks the `tenant` entry \
+                 `{PREDEFINED_MARKER}` that every export without predefined content writes; \
+                 export again"
+            ),
+            (false, true) => bail!(
+                "the manifest has the `tenant` entry `{PREDEFINED_MARKER}` and lacks \
+                 `predefined`, so it cannot be told whether the snapshot leaves predefined \
+                 content out; export again"
+            ),
+            _ => {}
+        }
         check_folders(&m.folders)?;
         check_snippets(&m)?;
         check_tenant(&m)?;
@@ -556,11 +661,12 @@ impl Manifest {
 /// strings `collections`, and an optional list of strings `unavailable`.
 /// The marker entry of a converted snapshot (`CONVERTED_MARKER`) is taken
 /// out and reported as the second value, and the one of an export limited
-/// with `--snippet` (`SNIPPET_MARKER`) as the third; a list that held only
-/// markers reads as no `tenant` key.
-fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, bool, bool)> {
+/// with `--snippet` (`SNIPPET_MARKER`) and the one of an export without
+/// predefined content (`PREDEFINED_MARKER`) after it, in the order of
+/// `MARKERS`; a list that held only markers reads as no `tenant` key.
+fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 3])> {
     let Some(list) = v.get("tenant") else {
-        return Ok((None, false, false));
+        return Ok((None, [false; 3]));
     };
     let shape = "a mapping with a string \"api\", a list of strings \"collections\", and, when \
                  present, a list of strings \"unavailable\"";
@@ -581,11 +687,8 @@ fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, bool, bool)> {
         })();
         found.push(entry.with_context(|| format!("tenant[{i}] is not {shape}"))?);
     }
-    let mut seen = [false, false];
-    for (marker, seen) in [CONVERTED_MARKER, SNIPPET_MARKER]
-        .into_iter()
-        .zip(&mut seen)
-    {
+    let mut seen = [false; 3];
+    for (marker, seen) in MARKERS.into_iter().zip(&mut seen) {
         let marked = found.iter().filter(|e| e.api == marker).count();
         if marked > 1 {
             bail!("the `tenant` entry `{marker}` appears more than once");
@@ -598,13 +701,16 @@ fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, bool, bool)> {
         }
         *seen = marked == 1;
     }
-    let [marked, limited] = seen;
-    found.retain(|e| e.api != CONVERTED_MARKER && e.api != SNIPPET_MARKER);
-    match found.is_empty() && (marked || limited) {
-        true => Ok((None, marked, limited)),
-        false => Ok((Some(found), marked, limited)),
+    found.retain(|e| !MARKERS.contains(&e.api.as_str()));
+    match found.is_empty() && seen.contains(&true) {
+        true => Ok((None, seen)),
+        false => Ok((Some(found), seen)),
     }
 }
+
+/// The `tenant` entries that are no API: each marks a manifest key that an
+/// older reader must not ignore.
+const MARKERS: [&str; 3] = [CONVERTED_MARKER, SNIPPET_MARKER, PREDEFINED_MARKER];
 
 /// An API's name becomes a directory name under `tenant/`, so it may hold
 /// only lower-case ASCII letters, digits, and `-`, which is what every name
@@ -2212,6 +2318,7 @@ mod tests {
             tenant: None,
             converted_from: None,
             snippet_filter: Vec::new(),
+            without_predefined: None,
         };
         write_manifest(&dir, &m).unwrap();
         let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
@@ -2377,6 +2484,7 @@ mod tests {
             tenant: None,
             converted_from: None,
             snippet_filter: Vec::new(),
+            without_predefined: None,
         };
         let dir = scratch_dir("manifest");
         write_manifest(&dir, &m).unwrap();
@@ -3114,6 +3222,7 @@ mod tests {
             tenant: None,
             converted_from: None,
             snippet_filter: Vec::new(),
+            without_predefined: None,
         }
     }
 
@@ -3298,6 +3407,78 @@ mod tests {
         assert!(both.contains(CONVERTED_MARKER) && both.contains(SNIPPET_MARKER));
         let back = Manifest::from_value(&yaml::parse(&both).unwrap()).unwrap();
         assert_eq!(back, m);
+    }
+
+    /// A snapshot without predefined content says so in `predefined` and
+    /// names the locked snippets it left out. The marker entry makes a
+    /// reader from before the key refuse the manifest: it would report the
+    /// predefined objects of the other side as added or deleted.
+    #[test]
+    fn a_manifest_without_predefined_content_round_trips_with_its_key_and_marker() {
+        let mut m = manifest_with_folders(&["Shared"]);
+        let text = yaml::emit(&m.to_value());
+        assert!(!text.contains("predefined"), "{text}");
+        assert!(!text.contains(PREDEFINED_MARKER), "{text}");
+        assert_eq!(
+            Manifest::from_value(&yaml::parse(&text).unwrap())
+                .unwrap()
+                .without_predefined,
+            None
+        );
+        m.without_predefined = Some(vec!["default".into(), "office365".into()]);
+        let text = yaml::emit(&m.to_value());
+        let key = "predefined: left_out\npredefined_snippets:\n  - default\n  - office365\n";
+        let marker = format!("  - api: {PREDEFINED_MARKER}\n    collections: []\n");
+        assert!(text.contains(key), "{text}");
+        assert!(text.contains(&marker), "{text}");
+        let back = Manifest::from_value(&yaml::parse(&text).unwrap()).unwrap();
+        assert_eq!(back, m);
+        // A manifest whose only `tenant` entry is the marker holds no
+        // tenant-level data, as an export limited with --folder.
+        assert_eq!(back.tenant, None);
+        // What a reader without the special case does with the marker.
+        let mut old = m.clone();
+        old.without_predefined = None;
+        old.tenant = Some(vec![TenantEntry {
+            api: PREDEFINED_MARKER.into(),
+            collections: Vec::new(),
+            unavailable: Vec::new(),
+        }]);
+        let e = check_tenant(&old).unwrap_err();
+        assert!(e.to_string().contains("not a plain name"), "{e}");
+        // The key without the marker, the marker without the key, a value
+        // this version does not know, and the key without its list.
+        let parse = |text: &str| Manifest::from_value(&yaml::parse(text).unwrap());
+        let e = parse(&text.replace(&format!("tenant:\n{marker}"), "")).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("has `predefined` and lacks"),
+            "{e:#}"
+        );
+        let e = parse(&text.replace(key, "")).unwrap_err();
+        assert!(format!("{e:#}").contains("lacks `predefined`"), "{e:#}");
+        let e = parse(&text.replace("predefined: left_out", "predefined: kept")).unwrap_err();
+        assert!(format!("{e:#}").contains("does not know"), "{e:#}");
+        let e = parse(&text.replace("predefined: left_out\n", "")).unwrap_err();
+        assert!(format!("{e:#}").contains("lacks `predefined`"), "{e:#}");
+        let no_list = text.replace("predefined_snippets:\n  - default\n  - office365\n", "");
+        let e = parse(&no_list).unwrap_err();
+        assert!(format!("{e:#}").contains("predefined_snippets"), "{e:#}");
+        // An empty list is a tenant without a locked snippet.
+        m.without_predefined = Some(Vec::new());
+        let text = yaml::emit(&m.to_value());
+        assert!(text.contains("predefined_snippets: []\n"), "{text}");
+        assert_eq!(parse(&text).unwrap(), m);
+        // With tenant-level data and the other markers.
+        m.tenant = Some(vec![TenantEntry {
+            api: "setup".into(),
+            collections: vec!["snippets".into()],
+            unavailable: Vec::new(),
+        }]);
+        m.snippet_filter = vec!["branch".into()];
+        m.snippets = Some(Snippets::default());
+        let all = yaml::emit(&m.to_value());
+        assert!(all.contains(SNIPPET_MARKER) && all.contains(PREDEFINED_MARKER));
+        assert_eq!(parse(&all).unwrap(), m);
     }
 
     #[test]

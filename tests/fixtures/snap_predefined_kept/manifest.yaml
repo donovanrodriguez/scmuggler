@@ -1,0 +1,29 @@
+attached_snippets:
+  - folder: All
+    snippets:
+      - default
+      - mine
+collections:
+  - tags
+exported_at: "2026-12-16T00:00:00Z"
+folders:
+  - dir: All
+    name: All
+snippet_collections:
+  - tags
+snippets:
+  - dir: default
+    name: default
+  - dir: mine
+    name: mine
+tenant:
+  - api: setup
+    collections:
+      - labels
+      - snippets
+      - folders
+  - api: dlp
+    collections:
+      - data-patterns
+tool_version: "0.1.0"
+tsg_id: "2222222222"

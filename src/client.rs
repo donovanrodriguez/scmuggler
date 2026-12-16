@@ -4666,7 +4666,7 @@ fn write_body(collection: &Collection, folder: &str, object: &Value) -> Result<V
 /// The snippets that hold the predefined objects: `predefined-snippet` is
 /// in the snippets listing, and `predefined` is the `snippet` value of the
 /// objects every snippet's listing repeats (seen live). No write names one.
-const LOCKED_SNIPPETS: &[&str] = &[crate::scope::PREDEFINED_SNIPPET, "predefined"];
+pub const LOCKED_SNIPPETS: &[&str] = &[crate::scope::PREDEFINED_SNIPPET, "predefined"];
 
 /// As `write_body`, for a folder or a snippet. For a snippet the body
 /// carries `snippet` in place of `folder`; an object that names a folder,

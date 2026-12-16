@@ -29,6 +29,11 @@ API specs and tested without a tenant.
 | Secure Agentless Access | Yes | In part | In part, read-only: profiles and policies listed, applications and groups HTTP 404; writes spec only |
 | Panorama conversion (`convert`) | Converts a Panorama XML to a snapshot | Creates only | Two Panorama configs converted and applied in full to test folders, then removed; see the table under [Commands](#commands) |
 
+By default a snapshot holds none of what SCM ships with in these areas (the
+predefined and read-only snippets with their objects, and the locked
+tenant-level objects); `--with-predefined` exports it, and `import` never
+writes it either way. See [Predefined content](commands.md#predefined-content).
+
 Not covered: devices and config of a single device, device onboarding,
 pushes, IAM service accounts and access policies, Prisma SD-WAN config
 below a device (an element), and the SP interconnect API of the multitenant
@@ -43,6 +48,7 @@ portal.
 | `diff` | Yes, read-only | Snapshot against tenant and tenant against itself |
 | `import` (dry run) | Yes, read-only | Sends list requests only |
 | `--snippet` on `export`, `diff`, and `import` | No | Built on 2026-12-16 and tested against the fake transport and the model tenant only |
+| Leaving out predefined content (the default) and `--with-predefined` on `export`, `diff`, and `import` | No | Built on 2026-12-16 and tested against the fake transport and the model tenant only. The numbers in [Predefined content](commands.md#predefined-content) are counts from a snapshot of the lab tenant that holds the content |
 | `import --apply` | Yes, on test objects in one lab tenant, in every area of the config API | Creates, updates, moves, and deletes were applied and removed again. See the list under [Live test rounds](#live-test-rounds) for what was not tried |
 | `convert` | Needs no tenant | Two Panorama configs (PAN-OS 11.2) were converted and applied in full to test folders of the lab tenant on 2026-12-15 through `import --apply`: 240 and 345 objects with their rule order, interfaces, zones, routers, and device settings. The test folders were deleted afterwards and a diff against the export taken before showed no differences. The interfaces were moved to free ports by hand, because the lab's own folders hold the ports the configs use. The default layout, with `shared` in the folder `All` and the device groups below `ngfw-shared`, was applied with the first config on 2026-12-16 (239 creates, 116 of them in `All`) and removed again, with the same clean diff. A conversion of one leaf device group (`--device-group`) was applied on 2026-12-16 with 162 creates and one router update, and after the leaf folder was deleted a conversion with `--device-group-only` created that folder and its 23 objects and nothing else. A selection of several device groups was not applied. The first config was also applied with its own ports, which the lab already uses: the interfaces and what names them were left out with notes, and the other 192 objects applied without a refusal |
 | Other tenant-level products | Yes, in part | Enterprise DLP, Device Security, log forwarding, posture checks, and custom roles are built from the API specs. On 2026-12-15 a data pattern, a peripheral, a Device Security group and site, a posture check, and a custom role were created and removed again in the lab tenant through `import --apply`. On 2026-12-16 a DLP endpoint policy was created, updated, and removed the same way. Other updates, log forwarding, data profiles, subnets, and segments were never written to a tenant |

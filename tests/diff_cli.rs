@@ -2716,3 +2716,199 @@ fn a_folder_diff_without_a_tree_says_that_only_the_named_folders_are_compared() 
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(!stderr.contains("note:"), "{stderr}");
 }
+
+/// The lines of `diff <a> <b>` below the header, and the exit status.
+fn body_of(a: &Path, b: &Path, flags: &[&str]) -> (Vec<String>, Option<i32>) {
+    let out = scmuggler()
+        .args(["diff"])
+        .arg(a)
+        .arg(b)
+        .args(flags)
+        .output()
+        .expect("run scmuggler");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines = text.lines().skip(2).map(str::to_string).collect();
+    (lines, out.status.code())
+}
+
+const PREDEFINED_LINE: &str =
+    " leaves out what SCM ships with, so the 2 object(s) of predefined snippets in folders, 1 \
+     predefined snippet(s), and 2 locked tenant-level object(s) that ";
+
+/// `snap_predefined_left` is `snap_predefined_kept` without what SCM
+/// ships with. The predefined objects of the second are never an add or a
+/// delete: they are one `?` line, in either direction, with or without the
+/// flag, which changes only how a tenant side is read.
+#[test]
+fn a_snapshot_without_predefined_content_gets_one_line_and_no_adds_or_deletes() {
+    let (left, kept) = (
+        fixture("snap_predefined_left"),
+        fixture("snap_predefined_kept"),
+    );
+    for flags in [&[][..], &["--with-predefined"][..]] {
+        for (a, b) in [(&left, &kept), (&kept, &left)] {
+            let (lines, status) = body_of(a, b, flags);
+            assert_eq!(status, Some(1));
+            assert_eq!(lines.len(), 2, "{lines:#?}");
+            assert!(
+                lines[0].starts_with("? predefined content: ")
+                    && lines[0].contains(PREDEFINED_LINE)
+                    && lines[0].contains("snap_predefined_left leaves out")
+                    && lines[0].contains("snap_predefined_kept holds"),
+                "{lines:#?}"
+            );
+            assert_eq!(
+                lines[1],
+                "no differences in what was compared; 1 marked `?` not compared"
+            );
+        }
+    }
+    // Two snapshots without the content have nothing to say about it, and
+    // two with it are compared in full, as before.
+    assert_eq!(
+        body_of(&left, &left, &[]),
+        (vec!["no differences".to_string()], Some(0))
+    );
+    assert_eq!(
+        body_of(&kept, &kept, &[]),
+        (vec!["no differences".to_string()], Some(0))
+    );
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        match entry.file_type().unwrap().is_dir() {
+            true => copy_dir(&entry.path(), &target),
+            false => {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+}
+
+fn scratch_copy(fixture_name: &str, name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("diff-cli")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&fixture(fixture_name), &dir);
+    dir
+}
+
+/// A change of the tenant's own config still shows next to that line: an
+/// own tag, an object of a custom snippet, and a custom DLP pattern.
+#[test]
+fn own_changes_show_next_to_the_line_about_predefined_content() {
+    let kept = scratch_copy("snap_predefined_kept", "predefined-kept-changed");
+    let edit = |path: &str, from: &str, to: &str| {
+        let path = kept.join(path);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{text}");
+        std::fs::write(&path, text.replace(from, to)).unwrap();
+    };
+    edit("All/tags.yaml", "- color: Red\n", "- color: Green\n");
+    edit(
+        "snippets/mine/tags.yaml",
+        "- color: Blue\n",
+        "- color: Gray\n",
+    );
+    edit(
+        "tenant/dlp/data-patterns.yaml",
+        "- name: mine\n",
+        "- name: mine\n  note: changed\n",
+    );
+    // And a change in what SCM ships with, which is not compared.
+    edit(
+        "snippets/default/tags.yaml",
+        "- color: Blue\n",
+        "- color: Black\n",
+    );
+    let (lines, status) = body_of(&fixture("snap_predefined_left"), &kept, &[]);
+    assert_eq!(status, Some(1));
+    let changed: Vec<&str> = lines
+        .iter()
+        .filter(|l| !l.starts_with(' ') && !l.starts_with("? "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        changed[..3],
+        [
+            "M All/tags/own",
+            "M snippet mine/tags/custom-copy",
+            "M tenant dlp/data-patterns/mine",
+        ],
+        "{lines:#?}"
+    );
+    assert_eq!(lines.iter().filter(|l| l.starts_with("? ")).count(), 1);
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("A ") || l.starts_with("D ")),
+        "{lines:#?}"
+    );
+}
+
+/// The snapshot that holds predefined content has no snippet definitions
+/// (as an export limited with `--folder`). The names the other snapshot
+/// recorded when it left the locked snippets out still say which objects
+/// are shipped, so none of them is a delete.
+#[test]
+fn the_recorded_snippet_names_cover_a_side_without_snippet_definitions() {
+    let kept = scratch_copy("snap_predefined_kept", "predefined-kept-limited");
+    std::fs::remove_dir_all(kept.join("tenant")).unwrap();
+    let manifest = std::fs::read_to_string(kept.join("manifest.yaml")).unwrap();
+    let (head, tail) = manifest.split_once("tenant:\n").unwrap();
+    let tail = tail.split_once("tool_version").unwrap().1;
+    std::fs::write(
+        kept.join("manifest.yaml"),
+        format!("{head}filter:\n  - All\ntool_version{tail}"),
+    )
+    .unwrap();
+    let (lines, status) = body_of(&fixture("snap_predefined_left"), &kept, &[]);
+    assert_eq!(status, Some(1));
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("A ") || l.starts_with("D ")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("? predefined content: ")
+            && l.contains("2 object(s) of predefined snippets in folders")
+            && l.contains("1 predefined snippet(s)")),
+        "{lines:#?}"
+    );
+}
+
+/// A manifest with the key and without its marker entry, or the reverse,
+/// is refused, so a hand-edited snapshot cannot be read in the wrong mode.
+#[test]
+fn the_predefined_key_and_its_marker_must_come_together() {
+    for (name, from, to, expected) in [
+        (
+            "predefined-no-marker",
+            "  - api: Without_Predefined\n    collections: []\n",
+            "",
+            "has `predefined` and lacks the `tenant` entry `Without_Predefined`",
+        ),
+        (
+            "predefined-no-key",
+            "predefined: left_out\npredefined_snippets:\n  - default\n",
+            "",
+            "has the `tenant` entry `Without_Predefined` and lacks `predefined`",
+        ),
+    ] {
+        let dir = scratch_copy("snap_predefined_left", name);
+        let manifest = std::fs::read_to_string(dir.join("manifest.yaml")).unwrap();
+        assert!(manifest.contains(from), "{manifest}");
+        std::fs::write(dir.join("manifest.yaml"), manifest.replace(from, to)).unwrap();
+        let out = run_diff(&dir, &fixture("snap_predefined_kept"));
+        assert!(errored(&out));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(out.stdout.is_empty());
+    }
+}

@@ -1157,6 +1157,17 @@ impl Sim {
         state.snippets.push(Defined { id, value });
     }
 
+    /// Defines a snippet SCM ships with, which the snippets listing shows
+    /// with `type: predefined` (27 of the 30 snippets of the lab tenant).
+    pub fn add_predefined_snippet(&self, name: &str) {
+        let mut state = self.state.borrow_mut();
+        let id = state.new_id();
+        let mut value = Map::new();
+        value.insert("name".to_string(), Value::from(name));
+        value.insert("type".to_string(), Value::from("predefined"));
+        state.snippets.push(Defined { id, value });
+    }
+
     /// Defines a label, as the labels listing shows one.
     pub fn add_label(&self, name: &str) {
         let mut state = self.state.borrow_mut();

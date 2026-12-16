@@ -1,0 +1,6 @@
+- description: ""
+  name: default
+  type: predefined
+- description: ""
+  enable_prefix: false
+  name: mine

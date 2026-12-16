@@ -23,13 +23,14 @@ pub fn run(
     out: &str,
     (only, exact): (&[String], bool),
     collections: &[String],
-    snippets: &[String],
+    (snippets, with_predefined): (&[String], bool),
     jobs: usize,
 ) -> Result<()> {
     let tenant = cfg.tenant(tenant_name)?;
     let wanted = Wanted::for_export(client::select_collections(collections).map_err(Error::msg)?)
         .with_snippets(snippets)
-        .without_children(exact);
+        .without_children(exact)
+        .with_predefined(with_predefined);
     run_with(Path::new(out), &tenant.tsg_id, only, &wanted, || {
         Ok(ScmClient::connect(tenant)?.with_jobs(jobs))
     })?;
@@ -56,6 +57,7 @@ fn run_with(
     }
     let out = &resolve_out(out)?;
     let previous = ensure_replaceable(out, tsg_id)?;
+    ensure_predefined_kept(previous.as_ref(), wanted)?;
     let staging = Staging::create(out)?;
     let mut client = connect()?;
     export_into(&mut client, tsg_id, out, only, wanted, previous, staging).map(|_ids| ())
@@ -245,10 +247,38 @@ pub fn export_with(
     collections: &[&str],
     snippets: &[&str],
 ) -> Result<IdMap> {
+    export_as(client, tsg_id, out, only, collections, snippets, true)
+}
+
+/// As `export_with`, without what SCM ships with, which is what the command
+/// does unless `--with-predefined` is given.
+#[cfg(test)]
+pub fn export_default(
+    client: &mut ScmClient,
+    tsg_id: &str,
+    out: &Path,
+    only: &[String],
+    collections: &[&str],
+    snippets: &[&str],
+) -> Result<IdMap> {
+    export_as(client, tsg_id, out, only, collections, snippets, false)
+}
+
+#[cfg(test)]
+fn export_as(
+    client: &mut ScmClient,
+    tsg_id: &str,
+    out: &Path,
+    only: &[String],
+    collections: &[&str],
+    snippets: &[&str],
+    predefined: bool,
+) -> Result<IdMap> {
     let names: Vec<String> = collections.iter().map(|c| c.to_string()).collect();
     let snippets: Vec<String> = snippets.iter().map(|c| c.to_string()).collect();
     let wanted = Wanted::for_export(client::select_collections(&names).map_err(Error::msg)?)
-        .with_snippets(&snippets);
+        .with_snippets(&snippets)
+        .with_predefined(predefined);
     let out = &resolve_out(out)?;
     let previous = ensure_replaceable(out, tsg_id)?;
     let staging = Staging::create(out)?;
@@ -412,6 +442,24 @@ fn owned_tenant_dirs(m: &Manifest) -> impl Iterator<Item = &str> {
     entries.filter(|t| t.has_dir()).map(|t| t.api.as_str())
 }
 
+/// An export without predefined content never takes that content out of a
+/// snapshot that holds it: `previous` was written with `--with-predefined`
+/// or by a version from before the default. The other direction widens the
+/// snapshot and is allowed.
+fn ensure_predefined_kept(previous: Option<&Manifest>, wanted: &Wanted) -> Result<()> {
+    if let (false, Some(p)) = (wanted.predefined, previous) {
+        if p.without_predefined.is_none() {
+            bail!(
+                "the snapshot in --out holds the predefined content that SCM ships with (it was \
+                 written with --with-predefined or by an earlier version of scmuggler), and this \
+                 export leaves that content out, so it would be removed from --out; pass \
+                 --with-predefined to keep it, or export to another directory"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Folder names come from the API. Each one is printed through
 /// `text::printable` and gets its directory name from `folders::dir_names`,
 /// so no name can leave the snapshot directory or share a directory with
@@ -508,9 +556,23 @@ pub struct Wanted {
     /// it an export and a diff side also read every folder below a named
     /// one. An import pull reads those folders either way.
     pub exact_folders: bool,
+    /// Keep what SCM ships with (`--with-predefined`). Without it the pull
+    /// reads no locked snippet, a `--snippet` name that is one is an error,
+    /// the manifest says that predefined content was left out, and an
+    /// export writes its files without it (`snapshot::Shipped`,
+    /// `scope::TenantCollection::ships`). A pull for `diff` or `import`
+    /// keeps the full listings in memory for the reference checks; the
+    /// comparison leaves the predefined content out.
+    pub predefined: bool,
 }
 
 impl Wanted {
+    /// Leaves out what SCM ships with, unless `keep` is set.
+    pub fn with_predefined(mut self, keep: bool) -> Self {
+        self.predefined = keep;
+        self
+    }
+
     /// Limited to the snippets `names` holds, each once.
     pub fn with_snippets(mut self, names: &[String]) -> Self {
         let unique: BTreeSet<&String> = names.iter().collect();
@@ -537,6 +599,7 @@ impl Wanted {
             only_snippets: Vec::new(),
             parents: BTreeMap::new(),
             exact_folders: false,
+            predefined: true,
         }
     }
 }
@@ -670,6 +733,8 @@ pub fn pull(
         Purpose::Diff | Purpose::Import => (None, true, "reading", "this tenant side"),
     };
     let descend = matches!(purpose, Purpose::Import);
+    let leave_out = !wanted.predefined;
+    ensure_predefined_kept(previous, wanted)?;
     let listing = client.list_folders().context("list the tenant's folders")?;
     let found = folders::discover(&listing)?;
     for kind in &found.unknown_types {
@@ -805,6 +870,18 @@ pub fn pull(
                 }
             }
         }
+        // Naming a snippet SCM ships with asks for predefined content.
+        let shipped = snapshot::Shipped::with(snapshot::Shipped::locked_snippets(&raw));
+        if let (true, Some(name)) = (
+            leave_out,
+            wanted.only_snippets.iter().find(|n| shipped.snippet(n)),
+        ) {
+            bail!(
+                "--snippet `{}` names a predefined or read-only snippet, and predefined content \
+                 is left out; add --with-predefined to read it",
+                text::printable(name)
+            );
+        }
         definitions = Some(raw);
     }
     let filter: Vec<String> = match only {
@@ -920,6 +997,34 @@ pub fn pull(
             listed_ahead.insert((scope::SETUP.name, c.name), raw);
         }
     }
+    // What SCM ships with, when this pull leaves it out: the snippet
+    // definitions say which snippets are locked. A pull that reads them for
+    // no other reason lists them here.
+    let locked_snippets: Option<Vec<String>> = match (leave_out, &definitions) {
+        (false, _) => None,
+        (true, Some(raw)) => Some(snapshot::Shipped::locked_snippets(raw)),
+        (true, None) => match scope::SETUP.collection(scope::SETUP_SNIPPETS) {
+            None => Some(Vec::new()),
+            Some(c) => {
+                let ahead = listed_ahead.get(&(scope::SETUP.name, c.name));
+                Some(match ahead {
+                    Some(raw) => snapshot::Shipped::locked_snippets(raw),
+                    None => {
+                        let raw = client
+                            .list_tenant(&scope::SETUP, c)
+                            .with_context(|| format!("list the tenant's {}", c.name))?;
+                        snapshot::Shipped::locked_snippets(&raw)
+                    }
+                })
+            }
+        },
+    };
+    let shipped = locked_snippets
+        .as_ref()
+        .map(|names| snapshot::Shipped::with(names.iter().cloned()));
+    // An export writes its files without that content. A pull for a diff or
+    // an import keeps it in memory, where the reference checks read it.
+    let unwritten = shipped.as_ref().filter(|_| !lenient);
     // Config name of each folder by the name the folders listing gives it.
     let config_names: BTreeMap<&str, &str> = found
         .folders
@@ -1017,10 +1122,11 @@ pub fn pull(
                         false => ids.record(c.name, name, &items),
                     }
                     let inferred = inferred_rules(&items, inferred, &is_marker);
-                    (
-                        snapshot::canonicalize(items, c),
-                        position_warning(c.name, &shown, inferred),
-                    )
+                    let mut items = snapshot::canonicalize(items, c);
+                    if let Some(shipped) = unwritten {
+                        items.retain(|item| !shipped.folder_item(item));
+                    }
+                    (items, position_warning(c.name, &shown, inferred))
                 }
                 Ok(Err(e)) => {
                     eprintln!("failed");
@@ -1148,6 +1254,10 @@ pub fn pull(
         }
     }
     wanted.remove("");
+    // A snippet SCM ships with is not read at all.
+    if let Some(shipped) = &shipped {
+        wanted.retain(|name| !shipped.snippet(name));
+    }
     // A snippet that an earlier export read because `--snippet` named it
     // (a predefined or read-only one that is attached to no folder is read
     // for no other reason) and that this export does not read would lose
@@ -1301,6 +1411,7 @@ pub fn pull(
             &mut ids,
             &mut tenant_warnings,
             &mut refused_parents,
+            unwritten.is_some(),
         )?),
         // The definitions of the named snippets, and nothing else of the
         // tenant level.
@@ -1335,6 +1446,7 @@ pub fn pull(
             tenant,
             converted_from: None,
             snippet_filter: only_snippets.clone(),
+            without_predefined: locked_snippets,
         },
         files,
         ids,
@@ -1505,9 +1617,13 @@ fn pull_tenant(
     ids: &mut IdMap,
     warnings: &mut Vec<String>,
     refused: &mut Vec<RefusedParents>,
+    without_shipped: bool,
 ) -> Result<Vec<TenantEntry>> {
     let mut entries = Vec::new();
     for api in scope::TENANT_APIS {
+        // The locked objects of each collection read so far, by collection:
+        // an object below one of them is shipped content too.
+        let mut locked: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         let mut entry = TenantEntry {
             api: api.name.to_string(),
             collections: Vec::new(),
@@ -1701,7 +1817,14 @@ fn pull_tenant(
                             bail!("{}: {msg}", what());
                         }
                     };
-                    let items = c.canonicalize(current);
+                    let mut items = c.canonicalize(current);
+                    locked.insert(c.name, c.locked_names(&items));
+                    if without_shipped {
+                        let none = BTreeSet::new();
+                        let parents = c.within.and_then(|w| locked.get(w.parent));
+                        let parents = parents.unwrap_or(&none);
+                        items.retain(|item| !c.ships(item, parents));
+                    }
                     eprintln!("{}", items.len());
                     files.push((dir.clone(), c.name, items));
                 }
@@ -4082,6 +4205,7 @@ mod tests {
             tenant: None,
             converted_from: None,
             snippet_filter: Vec::new(),
+            without_predefined: None,
         };
         assert_eq!(
             folders_left_out(&previous, &strings(&["leaf", "new"])),
@@ -5756,6 +5880,7 @@ mod tests {
                     only_snippets: Vec::new(),
                     parents: BTreeMap::new(),
                     exact_folders: false,
+                    predefined: true,
                 };
                 let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
                 assert_eq!(pulled.manifest.tenant.is_some(), tenant_level);
@@ -6087,6 +6212,7 @@ mod tests {
             tenant: None,
             converted_from: None,
             snippet_filter: Vec::new(),
+            without_predefined: None,
         };
         let pick = |names: &[&str]| -> Vec<&'static Collection> {
             client::select_collections(&strings(names)).unwrap()
@@ -6846,6 +6972,7 @@ mod tests {
                 only_snippets: Vec::new(),
                 parents: BTreeMap::new(),
                 exact_folders: false,
+                predefined: true,
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let (mut client, t) = client_for(&listing, all);
@@ -6874,6 +7001,7 @@ mod tests {
                 only_snippets: Vec::new(),
                 parents: BTreeMap::new(),
                 exact_folders: false,
+                predefined: true,
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let got = pull(&mut client_for(&listing, all).0, "0", &[], &only, EXPORT).unwrap();
@@ -7307,6 +7435,7 @@ mod tests {
                 only_snippets: Vec::new(),
                 parents: BTreeMap::new(),
                 exact_folders: false,
+                predefined: true,
             };
             let got = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
             assert!(t.shaped_requests().is_empty());
@@ -8433,6 +8562,7 @@ mod tests {
                 only_snippets: strings(&["branch"]),
                 parents: BTreeMap::new(),
                 exact_folders: false,
+                predefined: true,
             };
             let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Import).unwrap();
             assert_eq!(folders_requested(&t), ["Mid", "Leaf"]);
@@ -8471,6 +8601,7 @@ mod tests {
                 only_snippets: strings(&["branch"]),
                 parents: BTreeMap::new(),
                 exact_folders: false,
+                predefined: true,
             };
             let only = strings(&["Side"]);
             let pulled = pull(&mut client, "0", &only, &wanted, Purpose::Import).unwrap();
@@ -8502,6 +8633,387 @@ mod tests {
             let m = &pulled.manifest;
             assert_eq!(m.snippet_filter, ["branch"]);
             assert!(m.folders.is_empty() && m.filter.is_empty() && m.skipped_folders.is_empty());
+        }
+    }
+
+    /// Roadmap item 32: what SCM ships with is left out unless
+    /// `--with-predefined` is given.
+    mod predefined {
+        use super::*;
+        use crate::scope::fixtures;
+
+        const UUID_A: &str = "00000000-0000-4000-8000-00000000000a";
+        const UUID_B: &str = "00000000-0000-4000-8000-00000000000b";
+        const UUID_C: &str = "00000000-0000-4000-8000-00000000000c";
+
+        fn read(path: &Path) -> String {
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+
+        /// Two custom snippets and a read-only one.
+        fn definitions() -> String {
+            page(vec![
+                json!({"id": UUID_A, "name": "branch", "description": "one", "enable_prefix": false}),
+                json!({"id": UUID_B, "name": "hub", "description": "two", "enable_prefix": false}),
+                json!({"id": UUID_C, "name": "locked", "type": "readonly"}),
+            ])
+            .1
+        }
+
+        /// A tenant with the root folder, which has a custom and a
+        /// read-only snippet attached, and empty listings everywhere.
+        fn tenant() -> (ScmClient, FakeTransport) {
+            let (client, t) = unasked();
+            // The labels, then the snippet definitions.
+            t.respond_setup(200, &page(Vec::new()).1);
+            t.respond_setup(200, &definitions());
+            (client, t)
+        }
+
+        /// As `tenant`, for an export of snippets, which reads the
+        /// definitions and no label.
+        fn of_snippets() -> (ScmClient, FakeTransport) {
+            let (client, t) = unasked();
+            t.respond_setup(200, &definitions());
+            (client, t)
+        }
+
+        fn unasked() -> (ScmClient, FakeTransport) {
+            let listing = json!({"data": [
+                {"name": "All", "parent": "", "type": "container",
+                 "snippets": ["branch", "locked"]},
+            ], "total": 1})
+            .to_string();
+            let answers = (0..600).map(|_| page(Vec::new())).collect();
+            client_for(&listing, answers)
+        }
+
+        fn snippets_asked(t: &FakeTransport) -> BTreeSet<String> {
+            t.snippet_requests()
+                .iter()
+                .chain(&t.requests())
+                .filter_map(|r| {
+                    let after = r.url.split_once("snippet=")?.1;
+                    Some(after.split('&').next()?.to_string())
+                })
+                .collect()
+        }
+
+        fn names(of: &[&str]) -> BTreeSet<String> {
+            of.iter().map(|n| n.to_string()).collect()
+        }
+
+        /// Every file below `dir` with its bytes.
+        fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+            let mut found = BTreeMap::new();
+            let mut left = vec![dir.to_path_buf()];
+            while let Some(at) = left.pop() {
+                for entry in std::fs::read_dir(&at).unwrap() {
+                    let path = entry.unwrap().path();
+                    match path.is_dir() {
+                        true => left.push(path),
+                        false => {
+                            let bytes = std::fs::read(&path).unwrap();
+                            found.insert(path, bytes);
+                        }
+                    }
+                }
+            }
+            found
+        }
+
+        #[test]
+        fn a_locked_snippet_is_asked_for_nothing_and_has_no_directory() {
+            let out = scratch("predefined-snippet-unread");
+            let (mut client, t) = tenant();
+            export_default(&mut client, "0", &out, &[], &[], &[]).unwrap();
+            assert_eq!(snippets_asked(&t), names(&["branch", "hub"]));
+            assert_eq!(top_level(&out.join("snippets")), ["branch", "hub"]);
+            let m = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(m.without_predefined, Some(strings(&["locked"])));
+            let data = m.snippets.unwrap();
+            assert_eq!(data.attached["All"], ["branch", "locked"]);
+            assert!(data.entry("locked").is_none() && data.skipped.is_empty());
+            // The definition of the locked snippet is left out, and the
+            // folder still says that it has the snippet attached.
+            let defined = read(&out.join("tenant/setup/snippets.yaml"));
+            assert!(defined.contains("name: branch\n") && defined.contains("name: hub\n"));
+            assert!(!defined.contains("locked"), "{defined}");
+            let folders = read(&out.join("tenant/setup/folders.yaml"));
+            assert!(
+                folders.contains("  snippets:\n    - branch\n    - locked\n"),
+                "{folders}"
+            );
+            let text = read(&out.join("manifest.yaml"));
+            assert!(
+                text.contains("predefined: left_out\npredefined_snippets:\n  - locked\n"),
+                "{text}"
+            );
+            assert!(text.contains(snapshot::PREDEFINED_MARKER), "{text}");
+
+            // With the flag the snippet is read like any attached one.
+            let kept = scratch("predefined-snippet-read");
+            let (mut client, t) = tenant();
+            export(&mut client, "0", &kept, &[]).unwrap();
+            assert_eq!(snippets_asked(&t), names(&["branch", "hub", "locked"]));
+            assert_eq!(
+                top_level(&kept.join("snippets")),
+                ["branch", "hub", "locked"]
+            );
+            let m = snapshot::read_manifest(&kept).unwrap();
+            assert_eq!(m.without_predefined, None);
+            let text = read(&kept.join("manifest.yaml"));
+            assert!(!text.contains("predefined"), "{text}");
+            assert!(!text.contains(snapshot::PREDEFINED_MARKER), "{text}");
+            assert!(read(&kept.join("tenant/setup/snippets.yaml")).contains("name: locked\n"));
+        }
+
+        #[test]
+        fn naming_a_locked_snippet_needs_the_flag() {
+            let out = scratch("predefined-snippet-named");
+            let (mut client, t) = of_snippets();
+            let e = export_default(&mut client, "0", &out, &[], &[], &["locked"]).unwrap_err();
+            let text = format!("{e:#}");
+            assert!(
+                text.contains("`locked`") && text.contains("--with-predefined"),
+                "{text}"
+            );
+            assert_eq!(snippets_asked(&t), BTreeSet::new());
+            assert!(!out.exists());
+            // A custom one is exported as before, and so is the locked one
+            // with the flag.
+            let (mut client, t) = of_snippets();
+            export_default(&mut client, "0", &out, &[], &[], &["branch"]).unwrap();
+            assert_eq!(snippets_asked(&t), names(&["branch"]));
+            let kept = scratch("predefined-snippet-named-kept");
+            let (mut client, t) = of_snippets();
+            export_with(&mut client, "0", &kept, &[], &[], &["locked"]).unwrap();
+            assert_eq!(snippets_asked(&t), names(&["locked"]));
+        }
+
+        /// A client whose folder `Shared` lists `items` for every
+        /// collection, and whose snippet definitions are `definitions`.
+        fn shared_with(items: &[Value]) -> (ScmClient, FakeTransport) {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond(200, &folder_listing(&[("Shared", "")]));
+            for c in EXPORT_PATHS {
+                let mut data = items.to_vec();
+                if rulebase(c) == Some("post") {
+                    for item in &mut data {
+                        let fields = item.as_object_mut().unwrap();
+                        fields.insert("position".to_string(), Value::from("post"));
+                    }
+                }
+                let total = data.len();
+                t.respond(200, &json!({"data": data, "total": total}).to_string());
+            }
+            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            (client, t)
+        }
+
+        fn listed() -> Vec<Value> {
+            vec![
+                json!({"name": "own", "folder": "Shared", "action": "allow"}),
+                json!({"name": "copy", "folder": "Shared", "snippet": "branch",
+                       "action": "allow"}),
+                json!({"name": "shipped", "folder": "Shared", "snippet": "locked",
+                       "action": "allow"}),
+                json!({"name": "list", "snippet": "predefined", "action": "allow"}),
+                json!({"name": "catalog", "folder": "Shared",
+                       "snippet": "predefined-snippet", "action": "allow"}),
+            ]
+        }
+
+        /// An export limited with `--folder` reads no tenant-level config,
+        /// so it lists the snippet definitions for this alone.
+        #[test]
+        fn a_folder_file_holds_no_object_of_a_locked_snippet_or_of_a_predefined_catalog() {
+            let out = scratch("predefined-folder-file");
+            let (mut client, t) = shared_with(&listed());
+            t.respond_setup(200, &definitions());
+            export_default(&mut client, "0", &out, &strings(&["Shared"]), &[], &[]).unwrap();
+            assert_eq!(t.setup_requests().len(), 1);
+            assert!(t.setup_requests()[0]
+                .url
+                .contains("/config/setup/v1/snippets"));
+            for c in EXPORT_PATHS {
+                let items = snapshot::read_collection(&out.join("Shared"), c.name).unwrap();
+                let held: BTreeSet<&str> =
+                    items.iter().filter_map(|i| i["name"].as_str()).collect();
+                assert_eq!(held, BTreeSet::from(["copy", "own"]), "{}", c.name);
+                assert_eq!(items.len(), 2, "{}", c.name);
+            }
+            let m = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(m.without_predefined, Some(strings(&["locked"])));
+            assert_eq!(m.tenant, None);
+            assert!(!out.join("tenant").exists());
+
+            // With the flag nothing is listed for it and every item stays
+            // (but the catalog entries a collection always leaves out).
+            let kept = scratch("predefined-folder-file-kept");
+            let (mut client, t) = shared_with(&listed());
+            export(&mut client, "0", &kept, &strings(&["Shared"])).unwrap();
+            assert_eq!(t.setup_requests().len(), 0);
+            let items = snapshot::read_collection(&kept.join("Shared"), "addresses").unwrap();
+            assert_eq!(items.len(), 5);
+        }
+
+        /// A pull for `diff` or `import` keeps the full listings in
+        /// memory, for the reference checks and the port check, and says
+        /// in its manifest that predefined content is left out.
+        #[test]
+        fn a_pull_for_an_import_keeps_the_full_listings_in_memory() {
+            let (mut client, t) = shared_with(&listed());
+            t.respond_setup(200, &definitions());
+            let wanted = Wanted::for_export(EXPORT_PATHS.iter().collect()).with_predefined(false);
+            let only = strings(&["Shared"]);
+            let pulled = pull(&mut client, "0", &only, &wanted, Purpose::Import).unwrap();
+            assert_eq!(
+                pulled.manifest.without_predefined,
+                Some(strings(&["locked"]))
+            );
+            let (_, _, items) = pulled
+                .files
+                .iter()
+                .find(|(dir, c, _)| dir == "Shared" && *c == "addresses")
+                .unwrap();
+            assert_eq!(items.len(), 5);
+        }
+
+        fn products() -> (ScmClient, FakeTransport) {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond(200, &folder_listing(&[("Shared", "")]));
+            for c in EXPORT_PATHS {
+                t.respond(200, &one_rule_or_object(c, "a"));
+            }
+            fixtures::queue_all(&t);
+            let client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()))
+                .with_region(Some("americas".to_string()));
+            (client, t)
+        }
+
+        /// The locked objects of each tenant-level file of `out`, as
+        /// `api/collection/name`, with the objects below a locked parent.
+        fn locked_in(out: &Path) -> Vec<String> {
+            let mut found = Vec::new();
+            for api in scope::TENANT_APIS {
+                let dir = out.join(snapshot::tenant_dir(api.name));
+                let mut locked: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+                for c in api.collections.iter().filter(|c| !c.lookup) {
+                    let Some(items) = snapshot::read_collection_if_present(&dir, c.name).unwrap()
+                    else {
+                        continue;
+                    };
+                    locked.insert(c.name, c.locked_names(&items));
+                    let none = BTreeSet::new();
+                    let parents = c.within.and_then(|w| locked.get(w.parent)).unwrap_or(&none);
+                    for item in items.iter().filter(|i| c.ships(i, parents)) {
+                        let name = c.key_of(item).unwrap_or_default();
+                        found.push(format!("{}/{}/{name}", api.name, c.name));
+                    }
+                }
+            }
+            found
+        }
+
+        #[test]
+        fn a_tenant_level_file_holds_no_locked_object_and_the_folder_definitions_stay() {
+            let kept = scratch("predefined-tenant-kept");
+            let (mut client, _) = products();
+            export(&mut client, "0", &kept, &[]).unwrap();
+            let shipped = locked_in(&kept);
+            // The fixtures hold locked objects of several products, so the
+            // check below is about something.
+            for api in ["dlp", "posture", "compliance", "sdwan"] {
+                assert!(
+                    shipped.iter().any(|s| s.starts_with(&format!("{api}/"))),
+                    "no locked fixture object of {api}: {shipped:#?}"
+                );
+            }
+
+            let out = scratch("predefined-tenant-left");
+            let (mut client, _) = products();
+            export_default(&mut client, "0", &out, &[], &[], &[]).unwrap();
+            assert_eq!(locked_in(&out), [""; 0]);
+            // Every file is still there, and an object that is not locked
+            // is in it as before.
+            let (mut files_kept, mut files_left) = (0, 0);
+            for api in scope::TENANT_APIS {
+                let dir = snapshot::tenant_dir(api.name);
+                let mut locked: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+                for c in api.collections.iter().filter(|c| !c.lookup) {
+                    let before =
+                        snapshot::read_collection_if_present(&kept.join(&dir), c.name).unwrap();
+                    let after =
+                        snapshot::read_collection_if_present(&out.join(&dir), c.name).unwrap();
+                    assert_eq!(before.is_some(), after.is_some(), "{}/{}", api.name, c.name);
+                    let (Some(before), Some(after)) = (before, after) else {
+                        continue;
+                    };
+                    files_kept += 1;
+                    files_left += 1;
+                    locked.insert(c.name, c.locked_names(&before));
+                    let none = BTreeSet::new();
+                    let parents = c.within.and_then(|w| locked.get(w.parent)).unwrap_or(&none);
+                    let own: Vec<Value> = before
+                        .into_iter()
+                        .filter(|i| !c.ships(i, parents))
+                        .collect();
+                    assert_eq!(after, own, "{}/{}", api.name, c.name);
+                }
+            }
+            assert!(files_kept > 50 && files_kept == files_left);
+            // The locked folders are the tree the others hang from.
+            assert_eq!(
+                read(&out.join("tenant/setup/folders.yaml")),
+                read(&kept.join("tenant/setup/folders.yaml"))
+            );
+            let m = snapshot::read_manifest(&out).unwrap();
+            let k = snapshot::read_manifest(&kept).unwrap();
+            assert_eq!(m.tenant, k.tenant);
+        }
+
+        #[test]
+        fn a_default_export_never_takes_predefined_content_out_of_a_snapshot() {
+            let out = scratch("predefined-never-narrows");
+            let (mut client, _) = tenant();
+            export(&mut client, "0", &out, &[]).unwrap();
+            let before = tree(&out);
+            let (mut client, t) = tenant();
+            let e = export_default(&mut client, "0", &out, &[], &[], &[]).unwrap_err();
+            let text = format!("{e:#}");
+            assert!(
+                text.contains("--with-predefined") && text.contains("another directory"),
+                "{text}"
+            );
+            // It stops before the first request.
+            assert_eq!(t.all_requests().len(), 0, "{:?}", t.all_requests());
+            assert_eq!(tree(&out), before);
+
+            // The other direction widens the snapshot and is allowed.
+            let left = scratch("predefined-widens");
+            let (mut client, _) = tenant();
+            export_default(&mut client, "0", &left, &[], &[], &[]).unwrap();
+            assert_eq!(top_level(&left.join("snippets")), ["branch", "hub"]);
+            let (mut client, _) = tenant();
+            export(&mut client, "0", &left, &[]).unwrap();
+            assert_eq!(
+                top_level(&left.join("snippets")),
+                ["branch", "hub", "locked"]
+            );
+            assert_eq!(
+                snapshot::read_manifest(&left).unwrap().without_predefined,
+                None
+            );
+            // And a default export replaces a default one.
+            let again = scratch("predefined-again");
+            let (mut client, _) = tenant();
+            export_default(&mut client, "0", &again, &[], &[], &[]).unwrap();
+            let (mut client, _) = tenant();
+            export_default(&mut client, "0", &again, &[], &[], &[]).unwrap();
+            assert_eq!(top_level(&again.join("snippets")), ["branch", "hub"]);
         }
     }
 

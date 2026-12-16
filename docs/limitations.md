@@ -23,6 +23,43 @@ mislead.
   follow the same rules, and a lab tenant accepted them; a layer 2
   subinterface of an aggregate interface was never checked. An import of a converted snapshot only creates, so it
   never brings an existing object of the same name in line with Panorama.
+- What an export leaves out by default is what the API marks: a snippet
+  whose definition says it is predefined or read-only, an object whose
+  `snippet` field names such a snippet, and a tenant-level object that a
+  lock flag of its API marks (predefined, default, read-only, managed by a
+  parent). Shipped objects that carry no such mark stay in a snapshot and
+  are compared and planned like the tenant's own: the stock IPsec profiles,
+  service endpoints, service labels, and path groups of Prisma SD-WAN, the
+  labels a tenant comes with, and any object that SCM defines directly in
+  a default folder without a snippet. The reverse also holds: an object with
+  a lock flag is left out even when someone set that flag (a Prisma SD-WAN
+  NAT zone that was made the default for public interfaces), and a
+  read-only snippet is left out although another tenant of yours may be
+  its owner. `--with-predefined` exports all of it.
+- With a snapshot that leaves predefined content out, `import` does not read
+  the predefined and read-only snippets of the tenant. Their objects are in
+  the folder listings, which are read, but their rules are not, so a delete
+  of an own object that only a rule of such a snippet names is planned; the
+  plan says so in one `?` line when it deletes something, and
+  `--with-predefined` reads those rules. The plan also has no note any more
+  for an own object that names a predefined object the target tenant lacks
+  (a snippet that is not attached there), because the snapshot does not hold
+  the predefined object to compare with; the API refuses such a write.
+- A `diff` of a snapshot without predefined content against one with it
+  says how much was left out of the comparison in one `?` line and exits
+  with 1, also when nothing else differs. Which snippets count as predefined
+  comes from the names the first snapshot recorded and from the snippet
+  definitions either side holds. A snippet that is predefined only in the
+  tenant of a snapshot that holds no snippet definitions (an export limited
+  with `--folder`, compared across tenants) is not known to be one, and its
+  objects are printed as differences.
+- A scmuggler from before the `predefined` key refuses a snapshot that was
+  written without predefined content, and an export without
+  `--with-predefined` refuses to replace a snapshot that holds the content.
+  A snapshot directory that an earlier version wrote therefore needs
+  `--with-predefined` or a new directory for its next export.
+- An export limited with `--folder` or `--collection` sends one more
+  request, for the snippets listing, unless `--with-predefined` is given.
 - `convert --device-group` converts the device groups above a selected one
   and `shared` in full, so an import of the result also creates their
   objects and rules. With `--device-group-only` they are left out, and the

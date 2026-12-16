@@ -1,0 +1,8 @@
+- description: ""
+  labels: []
+  name: All
+  parent: ""
+  snippets:
+    - default
+    - mine
+  type: container

@@ -1223,6 +1223,9 @@ fn plan_pass(
                     diff::why_not_compared(why, &shown)
                 ));
             }
+            Item::PredefinedNotCompared { .. } => {
+                notes.extend(diff::predefined_not_compared(item, &shown));
+            }
             Item::OrderChanged { place, .. } if place.scope == diff::Scope::Snippet => {
                 if written_snippet(&place.folder) {
                     reordered.push((snippet_key(&place.folder), place.collection));
@@ -2197,6 +2200,34 @@ fn plan_pass(
             notes.push(format!(
                 "snippets {listed}: {} was read only for the snippets this import is limited \
                  to, {unchecked}",
+                live.shown()
+            ));
+        }
+        // A tenant side that left out what SCM ships with did not read the
+        // predefined snippets, so their rules were not looked at. Their
+        // other objects are in the folder listings and were checked.
+        let unread: BTreeSet<&str> = data
+            .into_iter()
+            .flat_map(|s| {
+                let attached = s.attached.values().flatten();
+                attached.filter(|n| s.entry(n).is_none() && !s.skipped.contains(n))
+            })
+            .filter(|n| {
+                let left_out = live.manifest().without_predefined.as_ref();
+                left_out.is_some_and(|locked| locked.contains(n))
+            })
+            .map(String::as_str)
+            .collect();
+        if !unread.is_empty() {
+            let names: Vec<String> = unread.iter().map(|n| printable(n)).collect();
+            let listed = match names.len() {
+                0..=5 => names.join(", "),
+                n => format!("{}, and {} more", names[..3].join(", "), n - 3),
+            };
+            notes.push(format!(
+                "predefined snippets {listed}: {} was read without what SCM ships with, so the \
+                 rules of these snippets were not read and references from them to the \
+                 object(s) to delete were not checked (--with-predefined reads them)",
                 live.shown()
             ));
         }
@@ -5445,6 +5476,10 @@ pub struct Limits<'a> {
     pub map_folders: &'a [String],
     pub collections: &'a [String],
     pub snippets: &'a [String],
+    /// Read the tenant with what SCM ships with also when the snapshot
+    /// left that content out (`--with-predefined`). Without it the tenant
+    /// is read as the snapshot was written.
+    pub with_predefined: bool,
 }
 
 /// As `run_for` without `--collection`.
@@ -5462,6 +5497,7 @@ pub fn run(
         map_folders,
         collections: &[],
         snippets: &[],
+        with_predefined: false,
     };
     run_for(tenant_name, from, &limits, mode, connect, out, notices)
 }
@@ -5534,6 +5570,7 @@ pub fn run_for(
         only_snippets: Vec::new(),
         parents: defined_parents(&snap)?,
         exact_folders: false,
+        predefined: limits.with_predefined || snap.manifest().without_predefined.is_none(),
     }
     .with_snippets(limited);
     let (mut client, tsg_id) = connect(tenant_name)?;
@@ -5671,6 +5708,7 @@ mod tests {
             tenant: None,
             converted_from: None,
             snippet_filter: Vec::new(),
+            without_predefined: None,
         }
     }
 
@@ -13188,6 +13226,7 @@ mod tests {
             let manifest = Manifest {
                 converted_from: Some("panorama".to_string()),
                 snippet_filter: Vec::new(),
+                without_predefined: None,
                 ..manifest("tsg-src", &[F])
             };
             side_with("snap", manifest, files).0
@@ -14167,6 +14206,7 @@ mod tests {
             let manifest = Manifest {
                 converted_from: Some("panorama".to_string()),
                 snippet_filter: Vec::new(),
+                without_predefined: None,
                 ..manifest("tsg-src", &["All", F])
             };
             let wanted = side_with("snap", manifest, wanted).0;
@@ -14747,6 +14787,7 @@ mod tests {
                 map_folders: &[],
                 collections: &collections,
                 snippets: &[],
+                with_predefined: false,
             };
             let (mut out, mut notices) = (Vec::new(), Vec::new());
             let result = run_for(
@@ -23384,6 +23425,146 @@ mod tests {
 
     /// Item 28: the rules of the Prisma SD-WAN policy sets, through the
     /// fake transport.
+    /// Roadmap item 32: a snapshot without what SCM ships with, at the
+    /// tenant level. The tenant side is read the same way and keeps its
+    /// full listings, so a name of a locked object still resolves.
+    mod predefined {
+        use super::item_26::{queue, set, Edit};
+        use super::*;
+
+        fn lab(edits: &[Edit]) -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            queue(&t, "sdwan", edits, "tsg-lab");
+            (client, t)
+        }
+
+        fn exported(base: &Scratch, edits: &[Edit], predefined: bool) -> std::path::PathBuf {
+            let dir = base.join("snap");
+            let (mut exporter, _) = lab(edits);
+            match predefined {
+                true => export::export(&mut exporter, "tsg-lab", &dir, &[]),
+                false => export::export_default(&mut exporter, "tsg-lab", &dir, &[], &[], &[]),
+            }
+            .unwrap();
+            dir
+        }
+
+        fn with(name: &'static str, key: &'static str, value: Value) -> Edit {
+            (
+                name,
+                Box::new(move |items| set(&mut items[0], key, value.clone())),
+            )
+        }
+
+        fn file(snap: &Path, collection: &str) -> String {
+            let path = snap.join("tenant/sdwan").join(format!("{collection}.yaml"));
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+
+        const NAT_RULE: &str =
+            "tenant sdwan/natpolicyrules/example-natpolicyrules (example-natpolicysets)";
+
+        /// The NAT zone is a default one (locked), so the snapshot leaves
+        /// it out, and the tenant's own NAT rule names it. An update of
+        /// that rule finds the zone in the tenant and gets no note.
+        #[test]
+        fn a_rule_that_names_a_locked_zone_is_planned_without_a_note() {
+            let base = Scratch::new("predefined-zone");
+            let locked = || with("natzones", "default_for_public_interfaces", json!(true));
+            let snap = exported(&base, &[locked()], false);
+            assert_eq!(file(&snap, "natzones"), "[]\n");
+            assert!(
+                file(&snap, "natpolicyrules").contains("source_zone_id: example-natzones\n"),
+                "{}",
+                file(&snap, "natpolicyrules")
+            );
+
+            // The same tenant: nothing to do, and no word about the zone.
+            let (importer, _) = lab(&[locked()]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains("nothing to do: the tenant matches the snapshot\n"),
+                "{out}"
+            );
+            assert!(!out.contains("\n? "), "{out}");
+
+            // The tenant's rule differs: one update, which names the zone
+            // the tenant holds, and no note.
+            let tenant = [
+                locked(),
+                with("natpolicyrules", "description", json!("other")),
+            ];
+            let (importer, _) = lab(&tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            result.unwrap();
+            assert!(out.contains(&format!("update {NAT_RULE}\n")), "{out}");
+            assert!(!out.contains("\n? "), "{out}");
+            assert!(!out.contains("natzones"), "{out}");
+            assert!(out.contains("plan: 0 to create, 1 to update"), "{out}");
+        }
+
+        /// A default-rule policy set is locked: the set, its rules, and its
+        /// order are left out of the snapshot, and a difference in them is
+        /// neither planned nor noted. A snapshot with predefined content
+        /// gets the notes it got before.
+        #[test]
+        fn the_rules_and_the_order_of_a_locked_set_are_left_out_and_not_planned() {
+            let locked = || {
+                [
+                    with(
+                        "ngfwsecuritypolicysets",
+                        "defaultrule_policyset",
+                        json!(true),
+                    ),
+                    with(
+                        "ngfwsecuritypolicyset-order",
+                        "defaultrule_policyset",
+                        json!(true),
+                    ),
+                ]
+            };
+            let differs = || {
+                let [a, b] = locked();
+                [
+                    a,
+                    b,
+                    with("ngfwsecuritypolicyrules", "description", json!("other")),
+                ]
+            };
+            let base = Scratch::new("predefined-set");
+            let snap = exported(&base, &locked(), false);
+            for collection in [
+                "ngfwsecuritypolicysets",
+                "ngfwsecuritypolicyrules",
+                "ngfwsecuritypolicyset-order",
+            ] {
+                assert_eq!(file(&snap, collection), "[]\n", "{collection}");
+            }
+            let (importer, _) = lab(&differs());
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains("nothing to do: the tenant matches the snapshot\n"),
+                "{out}"
+            );
+            assert!(!out.contains("\n? "), "{out}");
+
+            // The control: with the content in the snapshot, the rule of
+            // the locked set is compared and noted.
+            let base = Scratch::new("predefined-set-kept");
+            let kept = exported(&base, &locked(), true);
+            assert!(file(&kept, "ngfwsecuritypolicyrules").contains("name: "));
+            let (importer, _) = lab(&differs());
+            let (result, out, _) = run_with(&kept, &[], false, Some(importer));
+            result.unwrap();
+            assert!(
+                out.contains("? tenant sdwan/ngfwsecuritypolicyrules/"),
+                "{out}"
+            );
+        }
+    }
+
     mod item_28 {
         use super::item_26::{listings, named, queue, set, writes_after, Edit};
         use super::*;
