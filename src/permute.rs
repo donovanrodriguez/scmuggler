@@ -58,12 +58,18 @@ fn export_to(sim: &Sim, out: &Path) {
 
 /// The output of `diff <dir> tenant:x`, where the tenant is `sim`.
 fn diff_of(dir: &Path, sim: &Sim) -> String {
+    diff_with(dir, sim, &[])
+}
+
+/// As `diff_of`, with `--snippet` for each name in `snippets`.
+fn diff_with(dir: &Path, sim: &Sim, snippets: &[String]) -> String {
     let mut out = Vec::new();
     let result = diff::run_in(
         dir.to_str().unwrap(),
         "tenant:x",
         &[],
         &[],
+        snippets,
         &mut connect_to(sim),
         &mut out,
     );
@@ -95,10 +101,16 @@ impl Imported {
 /// Runs `import --tenant x --from <dir>`, with `--apply --yes` when
 /// `apply` is set.
 fn import_into(sim: &Sim, from: &Path, apply: bool) -> Imported {
+    import_with(sim, from, apply, &[])
+}
+
+/// As `import_into`, with `--snippet` for each name in `snippets`.
+fn import_with(sim: &Sim, from: &Path, apply: bool, snippets: &[String]) -> Imported {
     let (mut out, mut notices) = (Vec::new(), Vec::new());
     let limits = Limits {
         map_folders: &[],
         collections: &[],
+        snippets,
     };
     let mode = match apply {
         true => Mode::Apply(Consent::Yes),
@@ -997,6 +1009,7 @@ fn check_deletes_of(name: &str, sim: &Sim, variant: &dyn Fn(&Collection, &str) -
         tenant_level: true,
         snippets: None,
         tenant_with_folders: false,
+        only_snippets: Vec::new(),
     };
     let read_for = |purpose: Purpose| {
         export::pull(&mut sim.client(), TSG, &[], &wanted, purpose).expect("the pull works")
@@ -1899,6 +1912,7 @@ fn reorder(
         tenant_level: false,
         snippets: None,
         tenant_with_folders: false,
+        only_snippets: Vec::new(),
     };
     let source = ordered_world(collection, base, wanted);
     let target = ordered_world(collection, base, present);
@@ -3756,5 +3770,226 @@ mod item_22 {
             .unwrap();
         let name = listed[0]["name"].as_str().unwrap();
         assert!(name.starts_with("UserAuth_"), "{name}");
+    }
+}
+
+/// `--snippet` on `export`, `diff`, and `import` against the model tenant.
+mod snippet_selection {
+    use super::*;
+
+    const OTHER: &str = "other";
+
+    fn addr(name: &str) -> Value {
+        json!({"name": name, "fqdn": "host.example"})
+    }
+
+    fn put(sim: &Sim, collection: &str, home: Home, value: Value) {
+        sim.know([value["name"].as_str().unwrap().to_string()]);
+        sim.seed(collection, home, &value);
+    }
+
+    fn rule(name: &str, source: &str) -> Value {
+        let base = security_rules("r", &["inh"], 0).remove(0);
+        named(&with(&base, "source", strs(&[source])), name)
+    }
+
+    /// Two custom snippets, one attached to `Mid`, each with an address
+    /// and a rule that names it, and a folder with an address of its own.
+    fn world() -> Sim {
+        let sim = Sim::new(&[
+            ("All", ""),
+            ("Mid", "All"),
+            ("Leaf", "Mid"),
+            ("Side", "All"),
+        ]);
+        sim.add_snippet(SNIPPET);
+        sim.add_snippet(OTHER);
+        sim.attach("Mid", SNIPPET);
+        put(&sim, "addresses", Home::snippet(SNIPPET), addr("in-snip"));
+        sim.seed(
+            "security-rules",
+            Home::snippet(SNIPPET),
+            &rule("snip-rule", "in-snip"),
+        );
+        put(&sim, "addresses", Home::snippet(OTHER), addr("in-other"));
+        put(&sim, "addresses", Home::folder("Mid"), addr("in-mid"));
+        sim
+    }
+
+    fn names(snippets: &[&str]) -> Vec<String> {
+        snippets.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn export_snippets(sim: &Sim, out: &Path, snippets: &[&str]) {
+        let mut client = sim.client();
+        export::export_with(&mut client, TSG, out, &[], &[], snippets).expect("the export works");
+    }
+
+    /// The objects of a tenant that are no markers, as `home/name`.
+    fn held(sim: &Sim) -> Vec<String> {
+        let mut found: Vec<String> = sim
+            .objects()
+            .iter()
+            .filter(|o| !o.marker)
+            .map(|o| format!("{:?}/{}", o.home, o.name()))
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn asked_for(sim: &Sim, what: &str) -> Vec<String> {
+        let asked = sim.asked();
+        asked.into_iter().filter(|url| url.contains(what)).collect()
+    }
+
+    #[test]
+    fn an_export_of_one_snippet_holds_that_snippet_and_its_definition_and_nothing_else() {
+        let source = world();
+        let dir = Scratch::new("permute-snippet-export");
+        export_snippets(&source, &dir, &[SNIPPET]);
+        let files = files_of(&dir);
+        let paths: Vec<&str> = files.keys().map(String::as_str).collect();
+        assert!(
+            paths.iter().all(|p| *p == "manifest.yaml"
+                || p.starts_with("snippets/snip/")
+                || *p == "tenant/setup/snippets.yaml"),
+            "{paths:#?}"
+        );
+        assert!(
+            paths.contains(&"snippets/snip/addresses.yaml"),
+            "{paths:#?}"
+        );
+        let definitions = String::from_utf8(files["tenant/setup/snippets.yaml"].clone()).unwrap();
+        assert!(definitions.contains("name: snip\n"), "{definitions}");
+        assert!(!definitions.contains(OTHER), "{definitions}");
+        // No folder was asked for a collection, and no other snippet.
+        assert_eq!(asked_for(&source, "folder="), Vec::<String>::new());
+        assert_eq!(asked_for(&source, "snippet=other"), Vec::<String>::new());
+        assert_eq!(asked_for(&source, "/labels"), Vec::<String>::new());
+        let manifest = crate::snapshot::read_manifest(&dir).unwrap();
+        assert_eq!(manifest.snippet_filter, [SNIPPET]);
+        assert!(manifest.folders.is_empty() && manifest.filter.is_empty());
+    }
+
+    #[test]
+    fn a_snippet_goes_into_a_tenant_that_lacks_it_and_the_rest_of_that_tenant_stays() {
+        let source = world();
+        let dir = Scratch::new("permute-snippet-carry");
+        export_snippets(&source, &dir, &[SNIPPET]);
+        let target = source.bare();
+        target.add_snippet("theirs");
+        put(&target, "addresses", Home::snippet("theirs"), addr("kept"));
+        put(&target, "addresses", Home::folder("All"), addr("kept-too"));
+        let run = import_with(&target, &dir, true, &[]);
+        if run.result.is_err() {
+            failed("snippet-carry", "the import failed", &run);
+        }
+        check_writes(&target);
+        assert_eq!(
+            held(&target),
+            [
+                "Folder(\"All\")/kept-too",
+                "Snippet(\"snip\")/in-snip",
+                "Snippet(\"snip\")/snip-rule",
+                "Snippet(\"theirs\")/kept",
+            ]
+        );
+        assert!(
+            run.out.contains("create tenant setup/snippets/snip"),
+            "{}",
+            run.out
+        );
+        assert!(!run.out.contains("delete "), "{}", run.out);
+        assert_eq!(asked_for(&target, "snippet=theirs"), Vec::<String>::new());
+        let text = diff_of(&dir, &target);
+        assert!(text.ends_with("\nno differences\n"), "{}", brief(&text));
+        let again = import_with(&target, &dir, false, &[]);
+        assert!(
+            again.summary().starts_with("nothing to do"),
+            "{}",
+            again.out
+        );
+    }
+
+    #[test]
+    fn one_snippet_of_a_full_snapshot_is_imported_alone() {
+        let source = world();
+        let dir = Scratch::new("permute-snippet-of-full");
+        export_to(&source, &dir);
+        let target = source.emptied();
+        put(&target, "addresses", Home::snippet(SNIPPET), addr("stale"));
+        put(&target, "addresses", Home::snippet(OTHER), addr("theirs"));
+        put(&target, "addresses", Home::folder("Mid"), addr("local"));
+        let run = import_with(&target, &dir, true, &names(&[SNIPPET]));
+        if run.result.is_err() {
+            failed("snippet-of-full", "the import failed", &run);
+        }
+        check_writes(&target);
+        assert_eq!(
+            held(&target),
+            [
+                "Folder(\"Mid\")/local",
+                "Snippet(\"other\")/theirs",
+                "Snippet(\"snip\")/in-snip",
+                "Snippet(\"snip\")/snip-rule",
+            ]
+        );
+        assert_eq!(asked_for(&target, "snippet=other"), Vec::<String>::new());
+        // The folders that list the snippet's objects were read for the
+        // reference check, and the folder next to them was not.
+        assert!(!asked_for(&target, "folder=Mid").is_empty());
+        assert!(!asked_for(&target, "folder=Leaf").is_empty());
+        assert_eq!(asked_for(&target, "folder=Side"), Vec::<String>::new());
+        assert_eq!(asked_for(&target, "folder=All"), Vec::<String>::new());
+        let text = diff_with(&dir, &target, &names(&[SNIPPET]));
+        assert!(text.ends_with("\nno differences\n"), "{}", brief(&text));
+    }
+
+    #[test]
+    fn a_delete_in_a_snippet_is_refused_while_a_folder_object_names_the_object() {
+        let source = world();
+        let dir = Scratch::new("permute-snippet-referrer");
+        export_snippets(&source, &dir, &[SNIPPET]);
+        let target = source.fork();
+        put(
+            &target,
+            "addresses",
+            Home::snippet(SNIPPET),
+            addr("still-used"),
+        );
+        target.seed(
+            "security-rules",
+            Home::folder("Leaf"),
+            &rule("leaf-rule", "still-used"),
+        );
+        let run = import_with(&target, &dir, true, &[]);
+        let error = format!("{:?}", run.result.as_ref().expect_err("the plan fails"));
+        assert!(error.contains("still-used"), "{error}");
+        assert!(error.contains("leaf-rule"), "{error}");
+        assert!(target.written().is_empty(), "{:#?}", target.written());
+    }
+
+    #[test]
+    fn a_diff_limited_to_a_snippet_reads_and_reports_that_snippet_alone() {
+        let source = world();
+        let dir = Scratch::new("permute-snippet-diff");
+        export_to(&source, &dir);
+        let target = source.fork();
+        put(&target, "addresses", Home::snippet(SNIPPET), addr("added"));
+        put(&target, "addresses", Home::snippet(OTHER), addr("unseen"));
+        put(
+            &target,
+            "addresses",
+            Home::folder("Mid"),
+            addr("unseen-too"),
+        );
+        let text = diff_with(&dir, &target, &names(&[SNIPPET]));
+        let changes: Vec<&str> = text
+            .lines()
+            .filter(|l| ["A ", "D ", "M ", "? "].iter().any(|p| l.starts_with(p)))
+            .collect();
+        assert_eq!(changes, ["A snippet snip/addresses/added"], "{text}");
+        assert_eq!(asked_for(&target, "folder="), Vec::<String>::new());
+        assert_eq!(asked_for(&target, "snippet=other"), Vec::<String>::new());
     }
 }

@@ -74,6 +74,7 @@ scmuggler export --tenant prod --out ./snapshots/prod
 scmuggler export --tenant prod --out ./snapshots/prod-shared --folder Shared --folder "Mobile Users"
 scmuggler export --tenant prod --out ./snapshots/prod-objects --collection addresses --collection tags
 scmuggler export --tenant prod --out ./snapshots/prod --collection default --collection applications
+scmuggler export --tenant prod --out ./snapshots/branch-defaults --snippet branch-defaults
 scmuggler export --tenant prod --out ./snapshots/prod --jobs 2
 ```
 
@@ -212,6 +213,11 @@ Exporting into a directory that already holds a snapshot follows these rules:
   folders you did not name, the export stops before it requests any
   collection and names them. Export to another directory, or name every
   folder the snapshot should keep.
+- An export with `--snippet` does not narrow a snapshot either. It stops
+  before it requests any collection when the directory holds a folder, a
+  snippet an earlier `--snippet` named, or tenant-level config that the new
+  export would not write, and names what it would remove. An export of the same or of more snippets
+  replaces an earlier one.
 - A directory that holds a snapshot of another tenant (a different `tsg_id`
   in its manifest) is not replaced, and neither is a directory that is not a
   snapshot.
@@ -234,6 +240,38 @@ Exporting into a directory that already holds a snapshot follows these rules:
   does not remove it, so delete it by hand. The `.gitignore` of this
   repository covers `*.partial-*/` and `*.old-*/`.
 
+### Export single snippets
+
+`--snippet NAME` (repeatable) exports the named snippets: every collection a
+snippet holds (or the ones `--collection` names among them) and the
+definition of each named snippet, which lets an import create the snippet in
+a tenant that lacks it. Without `--folder` nothing else is exported: no
+folder, no label, no folder definition, and no other tenant-level config.
+The tenant is asked for its folders listing, its snippets listing, and the
+collections of the named snippets, which is 121 list requests for each
+snippet with the default collections.
+
+```
+scmuggler export --tenant prod --out ./snapshots/two-snippets --snippet branch-defaults --snippet guest-wifi
+scmuggler export --tenant prod --out ./snapshots/branch --folder Branch --snippet branch-defaults
+```
+
+With `--folder`, the named folders are exported as before, with the
+snippets that are attached to them or to a folder above them, and the named
+snippets are added. The snippet definitions in such a snapshot are still
+those of the named snippets alone.
+
+A name that is no snippet of the tenant is an error that lists the tenant's
+snippets, before any collection is requested. A predefined or read-only
+snippet can be named and exported; `import` never writes into one.
+`--snippet` next to a `--collection` selection of which a snippet holds
+nothing (`--collection remote-networks`) is an error before a connection is
+made.
+
+The manifest records the names under `snippet_filter`. A scmuggler from
+before this flag refuses to read such a snapshot, because it would take the
+few definitions in it for all the snippets of the tenant.
+
 ## diff
 
 Compares two sides. Each side is a snapshot directory or `tenant:<name>`, a
@@ -244,6 +282,7 @@ scmuggler diff ./snapshots/prod ./snapshots/lab
 scmuggler diff ./snapshots/prod tenant:prod
 scmuggler diff tenant:prod tenant:lab --folder Shared --folder All
 scmuggler diff ./snapshots/prod tenant:prod --collection security-rules --collection profile-groups
+scmuggler diff ./snapshots/prod tenant:lab --snippet branch-defaults
 scmuggler diff tenant:prod tenant:lab --jobs 2
 ```
 
@@ -291,6 +330,24 @@ with `tenant:` can be given as `./tenant:x`.
 `--folder` (repeatable) limits the comparison to the named folders, with the
 names as the snapshot manifests or the tenant record them.
 
+`--snippet NAME` (repeatable) limits the comparison to the named snippets:
+their objects, their rules, and their definitions. A tenant side then reads
+those snippets and no folder. Folders are compared only when `--folder`
+names them too, and then the snippets that follow those folders are compared
+as well. Nothing else of the tenant level is compared, and what the
+selection leaves out gets no line. With `--collection`, only the named
+collections are compared inside the snippets, and the definitions are left
+out unless the names cover the default set. A named snippet that neither
+side holds gets a `?` line, so a comparison of nothing does not read as
+`no differences`.
+
+A snapshot that was exported with `--snippet` and without `--folder` sets
+the same scope by itself: a `diff` of it against a tenant or another
+snapshot compares the snippets it names and nothing else, and a tenant side
+reads only those. A snippet that the tenant side looked for and does not
+have is a real difference, so its objects and its definition are printed as
+added or deleted.
+
 `diff` never compares data that one side does not have. Each such case gives
 one line that starts with `?` and names the side without the data, and its
 objects are not shown as added or deleted:
@@ -298,6 +355,7 @@ objects are not shown as added or deleted:
 - a collection the API refused for a folder (`unavailable` in the manifest)
 - a folder the API refused entirely (`skipped_folders`)
 - a folder that an export with `--folder` left out
+- a snippet that an export with `--snippet` did not name
 - a folder missing from a snapshot written before folder discovery, which
   holds only `Shared`
 - a collection file missing from a snapshot whose manifest has no
@@ -377,6 +435,7 @@ scmuggler import --tenant lab --from ./snapshots/prod --map-folder "Prod FW=Lab 
 scmuggler import --tenant lab --from ./snapshots/prod --apply
 scmuggler import --tenant lab --from ./snapshots/prod --apply --yes
 scmuggler import --tenant lab --from ./snapshots/prod --collection tags --collection addresses
+scmuggler import --tenant lab --from ./snapshots/prod --snippet branch-defaults
 scmuggler import --tenant lab --from ./snapshots/prod --jobs 2
 ```
 
@@ -554,6 +613,30 @@ so that a delete of an object a child folder still uses is refused. Such an
 import does not read the snippet definitions, so it writes into no snippet
 and creates no folder.
 
+`--snippet NAME` (repeatable) plans operations only for the named snippets
+of the snapshot: their objects, their rules, and their definitions. It
+takes one snippet out of a snapshot of everything, and a snapshot that was
+exported with `--snippet` alone is imported in that scope without the flag.
+A custom snippet the tenant lacks is created from the snapshot's definition
+and then filled. No folder, no label, and no other snippet is created or
+changed, and no snippet is attached to or detached from a folder; attach a
+new snippet in SCM, or with an import of the folder definitions. A
+predefined or read-only snippet gets a `?` line for its differences and no
+operation.
+
+Such an import reads the tenant's snippets listing, the named snippets, and
+the folders the named snippets are attached to in the tenant with every
+folder below those, because an object there can name an object of the
+snippet and the delete check needs it. It reads no other snippet. When the
+plan deletes something and another snippet is attached to one of those
+folders, a `?` line names the snippets whose references were not checked;
+the API refuses a delete of an object that is still named. A name the
+snapshot does not hold is an error before a connection is made. With
+`--collection`, operations are planned for the named collections inside the
+named snippets, and a snippet definition is written only when the names
+cover the default set. `--map-folder` has no effect on what is planned for
+a snippet.
+
 `--apply` prints the same plan, asks `Apply these N operation(s) to
 tenant:<name> (tsg <id>)? [y/N]`, and sends the operations after a `y` or
 `yes`. The question is asked only when stdin, stdout, and stderr are all a
@@ -599,6 +682,13 @@ are the template stacks and templates that only they reference:
 ```bash
 scmuggler convert --from panorama-running.xml --out ./pano-east --device-group DG-EAST
 ```
+
+A device group above a selected one is converted for what the selected
+folders see of it. The template objects that only the firewalls assigned
+directly to such a device group get are left out, because those firewalls
+are not selected: the group gets no `-firewalls` folder ("Templates"
+below), and a `note:` line counts the objects and says to name the device
+group with `--device-group` to convert them.
 
 The folder list says what each folder is, and a `note:` line names the
 folders that are converted only because a selected device group is below

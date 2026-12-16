@@ -800,15 +800,31 @@ pub fn plan(live: &Snapshot, snap: &Snapshot, ids: &IdMap, tree: &Tree) -> Resul
     plan_in(live, snap, ids, tree, None)
 }
 
-/// As `plan`, with operations only for `collections` when it is given
-/// (`--collection`). The reference checks still read every collection the
-/// tenant side holds.
+/// As `plan_for` without a selection of snippets.
+#[cfg(test)]
 pub fn plan_in(
     live: &Snapshot,
     snap: &Snapshot,
     ids: &IdMap,
     tree: &Tree,
     collections: Option<&[&'static Collection]>,
+) -> Result<Plan> {
+    plan_for(live, snap, ids, tree, collections, &[])
+}
+
+/// As `plan`, with operations only for `collections` when it is given
+/// (`--collection`). The reference checks still read every collection the
+/// tenant side holds. When `snippets` holds a name (`--snippet`), or the
+/// snapshot holds snippets and no folder, operations are planned only for
+/// those snippets and their definitions (`diff::compare_selected`); the
+/// folders the tenant side holds serve the reference checks alone.
+pub fn plan_for(
+    live: &Snapshot,
+    snap: &Snapshot,
+    ids: &IdMap,
+    tree: &Tree,
+    collections: Option<&[&'static Collection]>,
+    snippets: &[String],
 ) -> Result<Plan> {
     // A rule that changes its rulebase is deleted right before it is
     // created again. When that create may be refused, the pair is held
@@ -819,7 +835,7 @@ pub fn plan_in(
     // in turn. Each pass only adds to what is held back, so the loop ends.
     let mut held_back = HeldBack::default();
     loop {
-        let (plan, risky) = plan_pass(live, snap, ids, tree, collections, &held_back)?;
+        let (plan, risky) = plan_pass(live, snap, ids, tree, collections, snippets, &held_back)?;
         let before = held_back.len();
         held_back.extend(risky);
         if held_back.len() == before {
@@ -883,6 +899,7 @@ fn plan_pass(
     ids: &IdMap,
     tree: &Tree,
     collections: Option<&[&'static Collection]>,
+    snippets: &[String],
     held_back: &HeldBack,
 ) -> Result<(Plan, HeldBack)> {
     let mut risky = HeldBack::default();
@@ -902,7 +919,7 @@ fn plan_pass(
     let whole = collections.is_none_or(client::covers_default);
     // The collections of a snippet that are compared and planned.
     let of_snippets: Vec<&'static Collection> = client::snippet_collections(&in_scope);
-    let mut report = diff::compare_scoped(live, snap, &[], &in_scope, whole)?;
+    let mut report = diff::compare_selected(live, snap, &[], snippets, &in_scope, whole)?;
     // A converted snapshot only creates: an object the tenant already holds
     // with other content is not updated, because a whole-object PUT would
     // drop every field the converted config does not have. It gets one note
@@ -2102,6 +2119,31 @@ fn plan_pass(
             notes.push(format!(
                 "snippet {}: {} did not list it, {unchecked}",
                 printable(snippet),
+                live.shown()
+            ));
+        }
+        // A tenant side that was read for some snippets alone holds no other
+        // snippet, and an object of one that a folder has attached next to
+        // them can name an object to delete.
+        let data = live.manifest().snippets.as_ref();
+        let unread: BTreeSet<&str> = data
+            .filter(|_| !live.manifest().snippet_filter.is_empty())
+            .into_iter()
+            .flat_map(|s| {
+                let attached = s.attached.values().flatten();
+                attached.filter(|n| s.entry(n).is_none() && !s.skipped.contains(n))
+            })
+            .map(String::as_str)
+            .collect();
+        if !unread.is_empty() {
+            let names: Vec<String> = unread.iter().map(|n| printable(n)).collect();
+            let listed = match names.len() {
+                0..=5 => names.join(", "),
+                n => format!("{}, and {} more", names[..3].join(", "), n - 3),
+            };
+            notes.push(format!(
+                "snippets {listed}: {} was read only for the snippets this import is limited \
+                 to, {unchecked}",
                 live.shown()
             ));
         }
@@ -5263,10 +5305,11 @@ fn collections_to_read(
 }
 
 /// What narrows or renames the scope of an import: the `--map-folder`
-/// values and the `--collection` names.
+/// values, the `--collection` names, and the `--snippet` names.
 pub struct Limits<'a> {
     pub map_folders: &'a [String],
     pub collections: &'a [String],
+    pub snippets: &'a [String],
 }
 
 /// As `run_for` without `--collection`.
@@ -5283,6 +5326,7 @@ pub fn run(
     let limits = Limits {
         map_folders,
         collections: &[],
+        snippets: &[],
     };
     run_for(tenant_name, from, &limits, mode, connect, out, notices)
 }
@@ -5314,6 +5358,36 @@ pub fn run_for(
         names => Some(client::select_collections(names).map_err(crate::error::Error::msg)?),
     };
     let snap = Snapshot::open(Path::new(from))?.renamed(&renames)?;
+    if let (false, Some(named)) = (limits.snippets.is_empty(), &named) {
+        if client::snippet_collections(named).is_empty() {
+            bail!("{}", diff::NO_SNIPPET_COLLECTION);
+        }
+    }
+    let held_snippets = snap.manifest().snippets.iter().flat_map(|s| &s.exported);
+    let held_snippets: Vec<&str> = held_snippets.map(|e| e.name.as_str()).collect();
+    if let Some(unknown) = limits
+        .snippets
+        .iter()
+        .find(|name| !held_snippets.contains(&name.as_str()))
+    {
+        let all: Vec<String> = held_snippets.iter().map(|n| printable(n)).collect();
+        bail!(
+            "--snippet `{}` is not a snippet that {} holds; names are case-sensitive. \
+             Snippets: {}",
+            printable(unknown),
+            snap.shown(),
+            match all.is_empty() {
+                true => "(none)".to_string(),
+                false => all.join(", "),
+            }
+        );
+    }
+    // The tenant is read for the snippets that were named, or else for the
+    // ones the snapshot is limited to.
+    let limited: &[String] = match limits.snippets {
+        [] => &snap.manifest().snippet_filter,
+        named => named,
+    };
     // The tenant is read for every collection the snapshot holds, also
     // with `--collection`, because an object of another collection can
     // refer to one the plan deletes.
@@ -5322,12 +5396,17 @@ pub fn run_for(
         tenant_level: named.as_deref().is_none_or(client::covers_default),
         snippets: None,
         tenant_with_folders: snap.limited_with_tenant(),
-    };
+        only_snippets: Vec::new(),
+    }
+    .with_snippets(limited);
     let (mut client, tsg_id) = connect(tenant_name)?;
-    let wanted = snap
-        .limited_to()
-        .map(|(_, folders)| folders)
-        .unwrap_or_default();
+    // With `--snippet` the folders are chosen by the pull: the ones that
+    // list the objects of the named snippets.
+    let wanted = match limits.snippets {
+        [] => snap.limited_to().map(|(_, folders)| folders),
+        _ => None,
+    }
+    .unwrap_or_default();
     let mut pulled = export::pull(&mut client, &tsg_id, &wanted, &reading, Purpose::Import)
         .with_context(|| format!("read tenant {}", printable(tenant_name)))?;
     let ids = std::mem::take(&mut pulled.ids);
@@ -5343,7 +5422,7 @@ pub fn run_for(
         })
         .collect();
     let snap = snap.with_listed_definitions(&listed)?;
-    let plan = plan_in(&live, &snap, &ids, &tree, named.as_deref())?;
+    let plan = plan_for(&live, &snap, &ids, &tree, named.as_deref(), limits.snippets)?;
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
     }
@@ -5453,6 +5532,7 @@ mod tests {
             snippets: None,
             tenant: None,
             converted_from: None,
+            snippet_filter: Vec::new(),
         }
     }
 
@@ -12968,6 +13048,7 @@ mod tests {
         fn converted(files: Files) -> Snapshot {
             let manifest = Manifest {
                 converted_from: Some("panorama".to_string()),
+                snippet_filter: Vec::new(),
                 ..manifest("tsg-src", &[F])
             };
             side_with("snap", manifest, files).0
@@ -13895,6 +13976,7 @@ mod tests {
             ));
             let manifest = Manifest {
                 converted_from: Some("panorama".to_string()),
+                snippet_filter: Vec::new(),
                 ..manifest("tsg-src", &["All", F])
             };
             let wanted = side_with("snap", manifest, wanted).0;
@@ -14005,6 +14087,7 @@ mod tests {
             let limits = Limits {
                 map_folders: &[],
                 collections: &collections,
+                snippets: &[],
             };
             let (mut out, mut notices) = (Vec::new(), Vec::new());
             let result = run_for(
@@ -17718,6 +17801,12 @@ mod tests {
             unavailable: Vec<(&'static str, &'static str)>,
             /// Collections the side holds next to the default ones.
             on_request: Vec<&'static str>,
+            /// The snippets the side is limited to (`snippet_filter`): it
+            /// then defines only these, and holds no other tenant-level data.
+            limited_to: Vec<&'static str>,
+            /// With `limited_to`, the side holds no folder, as an export
+            /// with `--snippet` alone does.
+            no_folders: bool,
         }
 
         type Files2 = Vec<(&'static str, Vec<Value>)>;
@@ -17739,8 +17828,12 @@ mod tests {
 
         impl Side {
             fn build(&self, shown: &str, tsg: &str) -> (Snapshot, IdMap) {
-                let names: Vec<&str> = self.folders.iter().map(|(n, _)| *n).collect();
+                let names: Vec<&str> = match self.no_folders {
+                    true => Vec::new(),
+                    false => self.folders.iter().map(|(n, _)| *n).collect(),
+                };
                 let mut m = manifest(tsg, &names);
+                m.snippet_filter = self.limited_to.iter().map(|n| n.to_string()).collect();
                 for (folder, collection) in &self.unavailable {
                     let entry = m.folders.iter_mut().find(|e| e.name == *folder);
                     entry.unwrap().unavailable.push(collection.to_string());
@@ -17825,11 +17918,21 @@ mod tests {
                         })
                         .collect();
                     let api = &scope::SETUP;
-                    let raw = [
+                    let mut raw = vec![
                         ("labels", self.labels.clone()),
                         ("snippets", definitions.clone()),
                         ("folders", folders),
                     ];
+                    if !self.limited_to.is_empty() {
+                        raw.retain(|(name, _)| *name == "snippets");
+                        let named = |v: &Value| {
+                            let name = v.get("name").and_then(Value::as_str);
+                            name.is_some_and(|n| self.limited_to.contains(&n))
+                        };
+                        raw[0].1.retain(named);
+                    }
+                    let listed_collections: Vec<String> =
+                        raw.iter().map(|(name, _)| name.to_string()).collect();
                     for (name, items) in raw {
                         let c = api.collection(name).unwrap();
                         for listed in items.iter().filter_map(|i| c.listed(i)) {
@@ -17840,7 +17943,7 @@ mod tests {
                     }
                     m.tenant = Some(vec![TenantEntry {
                         api: api.name.to_string(),
-                        collections: api.collections.iter().map(|c| c.name.to_string()).collect(),
+                        collections: listed_collections,
                         unavailable: Vec::new(),
                     }]);
                 }
@@ -19562,6 +19665,218 @@ mod tests {
                 "{:?}",
                 plan.notes
             );
+        }
+
+        /// `--snippet`, and a snapshot that `export --snippet` wrote.
+        mod snippet_selection {
+            use super::*;
+
+            fn other_tag(n: u32, name: &str) -> Value {
+                json!({"id": (id(n)), "name": name, "snippet": "theirs", "color": "Red"})
+            }
+
+            fn folder_tag(n: u32, name: &str) -> Value {
+                json!({"id": (id(n)), "name": name, "folder": "Shared", "color": "Red"})
+            }
+
+            /// A tenant with the snippet `mine`, a second custom snippet,
+            /// a label, and a tag in `Shared`.
+            fn tenant() -> Side {
+                let mut live = base();
+                live.definitions = Some(vec![
+                    custom(50, "mine"),
+                    custom(52, "theirs"),
+                    predefined(51, "best-practice"),
+                ]);
+                live.labels = vec![json!({"id": (id(60)), "name": "site"})];
+                live.files = vec![("Shared", "tags", vec![folder_tag(10, "local")])];
+                live.snippets = vec![
+                    (
+                        "mine",
+                        vec![(
+                            "tags",
+                            vec![snippet_tag(1, "kept", "Red"), snippet_tag(2, "gone", "Red")],
+                        )],
+                    ),
+                    ("theirs", vec![("tags", vec![other_tag(3, "untouched")])]),
+                ];
+                live
+            }
+
+            /// What another tenant holds of `mine`, and nothing the first
+            /// tenant holds outside it.
+            fn source() -> Side {
+                let mut snap = base();
+                snap.definitions = Some(vec![custom(50, "mine")]);
+                snap.snippets = vec![(
+                    "mine",
+                    vec![(
+                        "tags",
+                        vec![snippet_tag(1, "kept", "Blue"), snippet_tag(4, "new", "Red")],
+                    )],
+                )];
+                snap
+            }
+
+            const WANTED: [&str; 3] = [
+                "update snippet mine/tags/kept",
+                "create snippet mine/tags/new",
+                "delete snippet mine/tags/gone",
+            ];
+
+            fn selected(live: &Side, snap: &Side, snippets: &[&str]) -> Plan {
+                let (tenant, ids) = live.build("tenant:lab", "tsg-lab");
+                let (wanted, _) = snap.build("snap", "tsg-src");
+                let names: Vec<String> = snippets.iter().map(|s| s.to_string()).collect();
+                plan_for(&tenant, &wanted, &ids, &live.tree(), None, &names).unwrap()
+            }
+
+            /// Without the selection the same two sides give operations
+            /// outside the snippet, which is what the selection leaves out.
+            #[test]
+            fn a_named_snippet_of_a_whole_snapshot_is_planned_alone() {
+                let (live, snap) = (tenant(), source());
+                let whole = lines(&planned(&live, &snap));
+                assert!(
+                    whole.contains(&"delete Shared/tags/local".to_string()),
+                    "{whole:#?}"
+                );
+                let plan = selected(&live, &snap, &["mine"]);
+                assert_eq!(lines(&plan), WANTED);
+                assert!(plan.notes.is_empty(), "{:#?}", plan.notes);
+            }
+
+            /// The snapshot holds one snippet and no folder. What the
+            /// tenant holds elsewhere is not in it, and is not deleted.
+            #[test]
+            fn a_snapshot_of_one_snippet_plans_nothing_outside_that_snippet() {
+                let mut live = tenant();
+                live.limited_to = vec!["mine"];
+                live.snippets.truncate(1);
+                let mut snap = source();
+                snap.limited_to = vec!["mine"];
+                snap.no_folders = true;
+                let plan = planned(&live, &snap);
+                assert_eq!(lines(&plan), WANTED);
+                assert!(plan.notes.is_empty(), "{:#?}", plan.notes);
+                // The same against a tenant side that was read whole.
+                let plan = planned(&tenant(), &snap);
+                assert_eq!(lines(&plan), WANTED);
+            }
+
+            /// An export of folders and a named snippet holds both, and a
+            /// tenant side read for it holds folders next to its
+            /// `snippet_filter`: the folders are still compared.
+            #[test]
+            fn a_snapshot_of_folders_and_a_snippet_is_planned_in_both() {
+                let mut live = tenant();
+                live.limited_to = vec!["mine"];
+                live.snippets.truncate(1);
+                let mut snap = source();
+                snap.limited_to = vec!["mine"];
+                snap.files = vec![("Shared", "tags", vec![folder_tag(12, "wanted")])];
+                let plan = planned(&live, &snap);
+                let found = lines(&plan);
+                assert!(
+                    found.contains(&"create Shared/tags/wanted".to_string()),
+                    "{found:#?}"
+                );
+                assert!(
+                    found.contains(&"create snippet mine/tags/new".to_string()),
+                    "{found:#?}"
+                );
+            }
+
+            #[test]
+            fn a_snippet_the_tenant_lacks_is_created_with_its_objects() {
+                let mut live = tenant();
+                live.limited_to = vec!["mine"];
+                live.definitions = Some(vec![custom(52, "theirs")]);
+                live.attached = Vec::new();
+                live.snippets = Vec::new();
+                let mut snap = source();
+                snap.limited_to = vec!["mine"];
+                snap.no_folders = true;
+                let plan = planned(&live, &snap);
+                assert_eq!(
+                    lines(&plan),
+                    [
+                        "create tenant setup/snippets/mine",
+                        "create snippet mine/tags/kept",
+                        "create snippet mine/tags/new",
+                    ]
+                );
+            }
+
+            #[test]
+            fn a_predefined_snippet_that_was_named_is_noted_and_never_written() {
+                let tag = |n: u32, color: &str| json!({"id": (id(n)), "name": "t", "snippet": "best-practice", "color": color});
+                let mut live = tenant();
+                live.limited_to = vec!["best-practice"];
+                live.snippets = vec![("best-practice", vec![("tags", vec![tag(1, "Red")])])];
+                let mut snap = source();
+                snap.definitions = Some(vec![predefined(51, "best-practice")]);
+                snap.limited_to = vec!["best-practice"];
+                snap.no_folders = true;
+                snap.snippets = vec![("best-practice", vec![("tags", vec![tag(1, "Blue")])])];
+                let plan = planned(&live, &snap);
+                assert!(plan.ops.is_empty(), "{:#?}", lines(&plan));
+                assert_eq!(plan.notes.len(), 1, "{:#?}", plan.notes);
+                assert!(
+                    plan.notes[0].starts_with("snippet best-practice/tags: 1 difference(s)"),
+                    "{:#?}",
+                    plan.notes
+                );
+            }
+
+            /// The tenant side of such an import holds no other snippet, so
+            /// a plan with a delete says which snippets were not checked.
+            #[test]
+            fn a_delete_notes_the_attached_snippets_that_were_not_read() {
+                let mut live = tenant();
+                live.limited_to = vec!["mine"];
+                live.snippets.truncate(1);
+                live.attached = vec![("All", vec!["mine", "theirs"])];
+                let mut snap = source();
+                snap.limited_to = vec!["mine"];
+                snap.no_folders = true;
+                let plan = planned(&live, &snap);
+                assert_eq!(lines(&plan), WANTED);
+                assert_eq!(plan.notes.len(), 1, "{:#?}", plan.notes);
+                assert_eq!(
+                    plan.notes[0],
+                    "snippets theirs: tenant:lab was read only for the snippets this import is \
+                     limited to, so references from it to the 1 object(s) to delete were not \
+                     checked"
+                );
+            }
+
+            /// A folder object that names an object the plan deletes in the
+            /// snippet refuses the delete, as in an import of everything.
+            #[test]
+            fn a_folder_object_that_names_a_deleted_snippet_object_refuses_the_plan() {
+                let mut live = tenant();
+                live.limited_to = vec!["mine"];
+                live.snippets.truncate(1);
+                let carrier = json!({"id": (id(11)), "name": "host", "folder": "Shared",
+                                     "fqdn": "a.example.com", "tag": ["gone"]});
+                // A folder lists the objects of a snippet attached above it.
+                let copy = json!({"id": (id(2)), "name": "gone", "folder": "All",
+                                  "snippet": "mine", "color": "Red"});
+                live.files = vec![
+                    ("All", "tags", vec![copy.clone()]),
+                    ("Shared", "tags", vec![copy]),
+                    ("Shared", "addresses", vec![carrier]),
+                ];
+                let mut snap = source();
+                snap.limited_to = vec!["mine"];
+                snap.no_folders = true;
+                let text = refused(&live, &snap);
+                assert!(
+                    text.contains("gone") && text.contains("Shared/addresses/host"),
+                    "{text}"
+                );
+            }
         }
     }
 

@@ -1,0 +1,22 @@
+attached_snippets: []
+collections:
+  - tags
+exported_at: "2026-12-16T00:00:00Z"
+folders:
+  - dir: Shared
+    name: Shared
+snippet_collections:
+  - tags
+snippets:
+  - dir: mine
+    name: mine
+  - dir: other
+    name: other
+tenant:
+  - api: setup
+    collections:
+      - labels
+      - snippets
+      - folders
+tool_version: "0.1.0"
+tsg_id: "2222222222"

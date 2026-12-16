@@ -164,6 +164,8 @@ struct State {
     /// in a string of another object.
     universe: BTreeSet<String>,
     written: Vec<Written>,
+    /// The URL of every list and read request the model received.
+    asked: Vec<String>,
     /// Names whose create the model refuses (`Sim::refuse_creates_of`).
     refused: BTreeSet<String>,
 }
@@ -1100,6 +1102,9 @@ impl Transport for Sim {
     fn send(&self, req: &Request) -> Result<Response, HttpError> {
         let mut state = self.state.borrow_mut();
         let response = state.respond(req);
+        if req.method == Method::Get && req.url.starts_with(API) {
+            state.asked.push(req.url.clone());
+        }
         if req.method != Method::Get && req.url.starts_with(API) {
             let body = match req.body.is_empty() {
                 true => None,
@@ -1237,6 +1242,7 @@ impl Sim {
         let mut state = self.state.borrow().clone();
         state.objects.retain(|o| o.marker);
         state.written.clear();
+        state.asked.clear();
         Sim {
             state: Rc::new(RefCell::new(state)),
         }
@@ -1253,6 +1259,7 @@ impl Sim {
         state.labels.clear();
         state.objects.clear();
         state.written.clear();
+        state.asked.clear();
         Sim {
             state: Rc::new(RefCell::new(state)),
         }
@@ -1281,6 +1288,7 @@ impl Sim {
     pub fn fork(&self) -> Sim {
         let mut state = self.state.borrow().clone();
         state.written.clear();
+        state.asked.clear();
         Sim {
             state: Rc::new(RefCell::new(state)),
         }
@@ -1297,6 +1305,11 @@ impl Sim {
     /// Changes the stored objects in place.
     pub fn edit(&self, change: impl FnOnce(&mut Vec<Obj>)) {
         change(&mut self.state.borrow_mut().objects);
+    }
+
+    /// The URLs of the list and read requests the model received.
+    pub fn asked(&self) -> Vec<String> {
+        self.state.borrow().asked.clone()
     }
 
     pub fn written(&self) -> Vec<Written> {

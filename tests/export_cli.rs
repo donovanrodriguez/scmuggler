@@ -174,3 +174,68 @@ fn jobs_outside_one_to_eight_is_a_usage_error() {
         }
     }
 }
+
+#[test]
+fn a_snippet_flag_with_collections_no_snippet_holds_fails_before_a_connection() {
+    let dir = scratch("snippet-collection");
+    let out_dir = dir.join("snap");
+    let out = run(
+        &dir,
+        &[
+            "export",
+            "--tenant",
+            "lab",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--snippet",
+            "branch",
+            "--collection",
+            "remote-networks",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("none of the collections named with --collection exists in a snippet"),
+        "{err}"
+    );
+    assert!(!err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+    assert!(!out_dir.exists());
+}
+
+#[test]
+fn a_repeated_snippet_flag_gets_as_far_as_the_secret() {
+    let dir = scratch("snippet-repeat");
+    let out_dir = dir.join("snap");
+    let out = run(
+        &dir,
+        &[
+            "export",
+            "--tenant",
+            "lab",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--snippet",
+            "branch",
+            "--snippet",
+            "hub",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+    assert!(!out_dir.exists());
+}
+
+#[test]
+fn a_snippet_flag_without_a_value_is_a_usage_error() {
+    let dir = scratch("snippet-no-value");
+    for command in [
+        &["export", "--tenant", "lab", "--snippet"][..],
+        &["diff", "a", "b", "--snippet"][..],
+        &["import", "--tenant", "lab", "--from", "a", "--snippet"][..],
+    ] {
+        let out = run(&dir, command);
+        assert_eq!(out.status.code(), Some(2), "{command:?}");
+    }
+}

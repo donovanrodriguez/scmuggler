@@ -27,7 +27,10 @@ mislead.
   objects and rules. With `--device-group-only` they are left out, and the
   `needed:` lines list what the selected objects name there by the fields
   scmuggler follows as references; a name in an expression or in a field it
-  does not follow is not listed.
+  does not follow is not listed. A device group that is converted only
+  because a selected one is below it gets no `-firewalls` folder: the
+  template objects that only its own firewalls get are left out, with a
+  `note:` line that counts them.
 - The 157 collections under [Collections](collections.md), the folder, snippet, and label
   definitions, the two AI Security collections, and the 19 collections under
   [Other tenant-level products](tenant-level.md#other-tenant-level-products) are handled. Not handled:
@@ -159,11 +162,31 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   one `?` line for each folder and collection the older one lacks; use
   `--collection` to compare what both have.
 - AI Security: see the limits at the end of [AI Security](tenant-level.md#ai-security).
-- A predefined snippet is exported only when it is attached to an exported
-  folder or to a folder above it. There is no flag that selects snippets;
-  they follow the folders. An export of the whole tenant reads every snippet
-  you made, with 121 list requests for each, so a tenant with many custom
-  snippets takes long to export.
+- Without `--snippet`, a predefined snippet is exported only when it is
+  attached to an exported folder or to a folder above it, and an export of
+  the whole tenant reads every snippet you made, with 121 list requests for
+  each, so a tenant with many custom snippets takes long to export.
+  `--snippet` reads only the snippets it names.
+- `--snippet` was built against the fake transport and the model tenant and
+  never ran against a real tenant.
+- An import limited to snippets (`--snippet`, or a snapshot that
+  `export --snippet` wrote) reads the folders the named snippets are
+  attached to in the tenant and every folder below them, for every
+  collection the snapshot holds. For a snippet that is attached to `All`
+  that is every folder of the tenant. It reads no other snippet, so a
+  delete in a named snippet is not checked against the objects of another
+  snippet that is attached to the same folders; the plan says so, and the
+  API refuses the delete of an object that is still named.
+- Such an import creates a snippet with the labels its definition names. It
+  does not read the tenant's labels, so a label the tenant lacks makes the
+  API refuse that create, and the plan does not say so beforehand.
+- Such an import never attaches a snippet it created to a folder.
+- A snapshot of folders and named snippets (`--folder` with `--snippet`)
+  holds the definitions of the named snippets only, so an import of it
+  writes into those snippets and into no other snippet of its folders.
+- A scmuggler from before `--snippet` refuses a snapshot that was exported
+  with it. A version from before tenant-level config was exported does not
+  know the guard and was not tried with such a snapshot.
 - In a plan the changes to folder definitions come before the deletes of
   folder objects. When one plan detaches a snippet from a folder and deletes
   the objects of that folder that name the snippet's objects, the detach is

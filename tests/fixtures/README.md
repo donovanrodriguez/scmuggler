@@ -28,3 +28,9 @@ emitter cannot produce a duplicate key.
 Cases that need only one small `Shared/tags.yaml` (a missing folder directory,
 non-object items, number spellings, control characters in names) are written
 to a scratch directory by `tests/diff_cli.rs` and have no fixture here.
+
+`snap_snippet_part` is what `export --snippet mine` writes: the snippet
+`mine` with one tag, its definition, `snippet_filter`, and no folder.
+`snap_snippet_whole` holds the same snippet next to a folder, a second
+snippet, a label, and the definitions of both snippets, so a `diff` of the
+two shows that nothing outside `mine` is compared.

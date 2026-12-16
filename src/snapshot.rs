@@ -217,6 +217,13 @@ impl TenantEntry {
 /// `converted_from` turns on. The entry has no collections.
 pub const CONVERTED_MARKER: &str = "Converted_From_Panorama";
 
+/// The `api` of the `tenant` entry that every manifest with a
+/// `snippet_filter` holds. As `CONVERTED_MARKER`, it is no plain name, so a
+/// scmuggler that does not know `snippet_filter` refuses the manifest and
+/// cannot read the definitions of a few snippets as those of the whole
+/// tenant, or a snapshot without folders as a tenant without folders.
+pub const SNIPPET_MARKER: &str = "Limited_To_Snippets";
+
 /// Keys a snippet marker can carry in a raw listing. `id` and `position`
 /// are stripped before a snapshot is written. `policy_type` was seen on
 /// security rule markers, `snippet_ref` on SD-WAN ones, and `loc` and
@@ -305,6 +312,12 @@ pub struct Manifest {
     /// and `import` never deletes and never updates a tenant-level object.
     /// `None` for an export.
     pub converted_from: Option<String>,
+    /// The snippets an export was limited to with `--snippet`; empty for an
+    /// export without it. Such a snapshot holds the definitions of these
+    /// snippets alone, so a snippet it does not name was not looked for,
+    /// which says nothing about the tenant. With an empty `filter` it holds
+    /// no folder either.
+    pub snippet_filter: Vec<String>,
 }
 
 impl Manifest {
@@ -354,15 +367,25 @@ impl Manifest {
                 m.insert("snippet_collections".into(), strings(&snippets.collections));
             }
         }
-        let marker = TenantEntry {
-            api: CONVERTED_MARKER.to_string(),
+        if !self.snippet_filter.is_empty() {
+            m.insert("snippet_filter".into(), strings(&self.snippet_filter));
+        }
+        let marker = |api: &str| TenantEntry {
+            api: api.to_string(),
             collections: Vec::new(),
             unavailable: Vec::new(),
         };
-        let tenant: Option<Vec<TenantEntry>> = match (&self.tenant, &self.converted_from) {
-            (Some(t), Some(_)) => Some(t.iter().cloned().chain([marker]).collect()),
-            (None, Some(_)) => Some(vec![marker]),
-            (t, None) => t.clone(),
+        let mut markers = Vec::new();
+        if self.converted_from.is_some() {
+            markers.push(marker(CONVERTED_MARKER));
+        }
+        if !self.snippet_filter.is_empty() {
+            markers.push(marker(SNIPPET_MARKER));
+        }
+        let tenant: Option<Vec<TenantEntry>> = match (&self.tenant, markers.is_empty()) {
+            (t, true) => t.clone(),
+            (Some(t), false) => Some(t.iter().cloned().chain(markers).collect()),
+            (None, false) => Some(markers),
         };
         if let Some(tenant) = &tenant {
             let entries = tenant.iter().map(|t| {
@@ -394,8 +417,14 @@ impl Manifest {
             .get("folders")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|e| e.as_str().is_some()));
-        let (tenant, marked) = tenant_from(v)?;
+        let (tenant, marked, limited) = tenant_from(v)?;
         let m = Manifest {
+            snippet_filter: match v.get("snippet_filter") {
+                None => Vec::new(),
+                Some(list) => {
+                    string_list(list).context("\"snippet_filter\" is not a list of strings")?
+                }
+            },
             snippets: snippets_from(v)?,
             tenant,
             converted_from: match v.get("converted_from") {
@@ -456,6 +485,22 @@ impl Manifest {
             ),
             _ => {}
         }
+        if v.get("snippet_filter").is_some() && m.snippet_filter.is_empty() {
+            bail!("\"snippet_filter\" names no snippet");
+        }
+        match (!m.snippet_filter.is_empty(), limited) {
+            (true, false) => bail!(
+                "the manifest has `snippet_filter` and lacks the `tenant` entry \
+                 `{SNIPPET_MARKER}` that every export limited with --snippet writes; export \
+                 again"
+            ),
+            (false, true) => bail!(
+                "the manifest has the `tenant` entry `{SNIPPET_MARKER}` and lacks \
+                 `snippet_filter`, so it cannot be told which snippets it is limited to; export \
+                 again"
+            ),
+            _ => {}
+        }
         check_folders(&m.folders)?;
         check_snippets(&m)?;
         check_tenant(&m)?;
@@ -510,11 +555,12 @@ impl Manifest {
 /// Reads `tenant`: a list of mappings with a string `api`, a list of
 /// strings `collections`, and an optional list of strings `unavailable`.
 /// The marker entry of a converted snapshot (`CONVERTED_MARKER`) is taken
-/// out and reported as the second value; a list that held only the marker
-/// reads as no `tenant` key.
-fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, bool)> {
+/// out and reported as the second value, and the one of an export limited
+/// with `--snippet` (`SNIPPET_MARKER`) as the third; a list that held only
+/// markers reads as no `tenant` key.
+fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, bool, bool)> {
     let Some(list) = v.get("tenant") else {
-        return Ok((None, false));
+        return Ok((None, false, false));
     };
     let shape = "a mapping with a string \"api\", a list of strings \"collections\", and, when \
                  present, a list of strings \"unavailable\"";
@@ -535,20 +581,28 @@ fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, bool)> {
         })();
         found.push(entry.with_context(|| format!("tenant[{i}] is not {shape}"))?);
     }
-    let marked = found.iter().filter(|e| e.api == CONVERTED_MARKER).count();
-    if marked > 1 {
-        bail!("the `tenant` entry `{CONVERTED_MARKER}` appears more than once");
+    let mut seen = [false, false];
+    for (marker, seen) in [CONVERTED_MARKER, SNIPPET_MARKER]
+        .into_iter()
+        .zip(&mut seen)
+    {
+        let marked = found.iter().filter(|e| e.api == marker).count();
+        if marked > 1 {
+            bail!("the `tenant` entry `{marker}` appears more than once");
+        }
+        if found
+            .iter()
+            .any(|e| e.api == marker && !(e.collections.is_empty() && e.unavailable.is_empty()))
+        {
+            bail!("the `tenant` entry `{marker}` lists collections, which it never has");
+        }
+        *seen = marked == 1;
     }
-    if found.iter().any(|e| {
-        e.api == CONVERTED_MARKER && !(e.collections.is_empty() && e.unavailable.is_empty())
-    }) {
-        bail!("the `tenant` entry `{CONVERTED_MARKER}` lists collections, which it never has");
-    }
-    let had = found.len();
-    found.retain(|e| e.api != CONVERTED_MARKER);
-    match (marked == 1, had == 1) {
-        (true, true) => Ok((None, true)),
-        (marked, _) => Ok((Some(found), marked)),
+    let [marked, limited] = seen;
+    found.retain(|e| e.api != CONVERTED_MARKER && e.api != SNIPPET_MARKER);
+    match found.is_empty() && (marked || limited) {
+        true => Ok((None, marked, limited)),
+        false => Ok((Some(found), marked, limited)),
     }
 }
 
@@ -2157,6 +2211,7 @@ mod tests {
             snippets: None,
             tenant: None,
             converted_from: None,
+            snippet_filter: Vec::new(),
         };
         write_manifest(&dir, &m).unwrap();
         let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
@@ -2321,6 +2376,7 @@ mod tests {
             snippets: None,
             tenant: None,
             converted_from: None,
+            snippet_filter: Vec::new(),
         };
         let dir = scratch_dir("manifest");
         write_manifest(&dir, &m).unwrap();
@@ -3057,6 +3113,7 @@ mod tests {
             snippets: None,
             tenant: None,
             converted_from: None,
+            snippet_filter: Vec::new(),
         }
     }
 
@@ -3128,6 +3185,84 @@ mod tests {
             &format!("  - api: {CONVERTED_MARKER}\n    collections:\n      - x\n"),
         );
         assert!(Manifest::from_value(&yaml::parse(&full).unwrap()).is_err());
+    }
+
+    /// An export limited with `--snippet` records the names and carries a
+    /// marker entry that a reader from before `snippet_filter` refuses, so
+    /// that reader cannot take the few definitions for the whole tenant's.
+    #[test]
+    fn a_snippet_filter_round_trips_with_a_marker_that_an_older_reader_refuses() {
+        let mut m = manifest_with_folders(&[]);
+        let text = yaml::emit(&m.to_value());
+        assert!(!text.contains("snippet_filter"), "{text}");
+        assert!(!text.contains(SNIPPET_MARKER), "{text}");
+        m.snippet_filter = vec!["branch".into(), "hub".into()];
+        m.snippets = Some(Snippets {
+            exported: vec![SnippetEntry {
+                name: "branch".into(),
+                dir: "branch".into(),
+            }],
+            collections: vec!["tags".into(), "security-rules".into()],
+            ..Snippets::default()
+        });
+        m.tenant = Some(vec![TenantEntry {
+            api: "setup".into(),
+            collections: vec!["snippets".into()],
+            unavailable: Vec::new(),
+        }]);
+        let text = yaml::emit(&m.to_value());
+        assert!(
+            text.contains("snippet_filter:\n  - branch\n  - hub\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("  - api: {SNIPPET_MARKER}\n    collections: []\n")),
+            "{text}"
+        );
+        let back = Manifest::from_value(&yaml::parse(&text).unwrap()).unwrap();
+        assert_eq!(back, m);
+        // What a reader without the special case does with the marker.
+        let mut old = m.clone();
+        old.snippet_filter.clear();
+        old.tenant.as_mut().unwrap().push(TenantEntry {
+            api: SNIPPET_MARKER.into(),
+            collections: Vec::new(),
+            unavailable: Vec::new(),
+        });
+        let e = check_tenant(&old).unwrap_err();
+        assert!(e.to_string().contains("not a plain name"), "{e}");
+        // The key without the marker, the marker without the key, and a
+        // key that names nothing.
+        let no_marker = text.replace(
+            &format!("  - api: {SNIPPET_MARKER}\n    collections: []\n"),
+            "",
+        );
+        let e = Manifest::from_value(&yaml::parse(&no_marker).unwrap()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("has `snippet_filter` and lacks"),
+            "{e:#}"
+        );
+        let no_key = text.replace("snippet_filter:\n  - branch\n  - hub\n", "");
+        let e = Manifest::from_value(&yaml::parse(&no_key).unwrap()).unwrap_err();
+        assert!(format!("{e:#}").contains("lacks `snippet_filter`"), "{e:#}");
+        let empty = text.replace(
+            "snippet_filter:\n  - branch\n  - hub\n",
+            "snippet_filter: []\n",
+        );
+        let e = Manifest::from_value(&yaml::parse(&empty).unwrap()).unwrap_err();
+        assert!(format!("{e:#}").contains("names no snippet"), "{e:#}");
+        let bad = text.replace(
+            "snippet_filter:\n  - branch\n  - hub\n",
+            "snippet_filter: x\n",
+        );
+        let e = Manifest::from_value(&yaml::parse(&bad).unwrap()).unwrap_err();
+        assert!(format!("{e:#}").contains("\"snippet_filter\""), "{e:#}");
+        // A converted and limited manifest carries both markers.
+        m.converted_from = Some("panorama".into());
+        let both = yaml::emit(&m.to_value());
+        assert!(both.contains(CONVERTED_MARKER) && both.contains(SNIPPET_MARKER));
+        let back = Manifest::from_value(&yaml::parse(&both).unwrap()).unwrap();
+        assert_eq!(back, m);
     }
 
     #[test]

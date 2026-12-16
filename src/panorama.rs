@@ -2618,6 +2618,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
             unavailable: Vec::new(),
         }]),
         converted_from: Some(SOURCE.to_string()),
+        snippet_filter: Vec::new(),
     };
     not_converted_outside(root, &mut report);
     Ok(Converted {
@@ -3327,7 +3328,10 @@ impl<'a> Templates<'a> {
 /// with the same content. Every other object goes, as copies, to the
 /// topmost folders below it that neither hold template config nor have a
 /// folder below them that does, and one line counts them for the folder
-/// (whose own firewalls do not get them). Then an object a folder above
+/// (whose own firewalls do not get them). When there is no such folder they
+/// go to a new folder for the group's own firewalls, unless the group is
+/// converted only because a selected one is below it (`ROLE_ABOVE`): then
+/// they are left out with a note. Then an object a folder above
 /// already holds with the same content is dropped, because the folder lists
 /// it as a copy. A stack or template no device group references is
 /// reported.
@@ -3462,8 +3466,26 @@ fn template_items(
         if moved == 0 {
             continue;
         }
-        let whereto = match targets.is_empty() {
-            true => {
+        // A group that is converted only because a selected one is below it
+        // (`--device-group`) gets no folder for its own firewalls: they are
+        // not selected, and no selected folder sees that folder.
+        let above_only = report.roles.get(&containers[f].folder).copied() == Some(ROLE_ABOVE);
+        let whereto = match (targets.is_empty(), above_only) {
+            (true, true) => {
+                let group = printable(&containers[f].folder);
+                report.notes.push(format!(
+                    "{moved} template object(s) of folder `{group}` are left out: only the \
+                     firewalls assigned directly to that device group get them, and the device \
+                     group is converted only because a selected one is below it \
+                     (--device-group); name it with --device-group to get them in the folder \
+                     `{}`",
+                    printable(&firewalls_folder(&containers[f].folder, &taken))
+                ));
+                "no folder below it is free of template config, and the device group's own \
+                 firewalls are not selected, so they are left out (--device-group)"
+                    .to_string()
+            }
+            (true, false) => {
                 let name = firewalls_folder(&containers[f].folder, &taken);
                 taken.insert(name.clone());
                 for list in own_firewalls.values_mut() {
@@ -3481,7 +3503,7 @@ fn template_items(
                 extra.push((f, name, own_firewalls));
                 line
             }
-            false => {
+            (false, _) => {
                 let names: Vec<String> = targets
                     .iter()
                     .map(|&e| format!("`{}`", printable(&containers[e].folder)))
@@ -7196,6 +7218,7 @@ mod tests {
         let limits = Limits {
             map_folders: &[],
             collections: &[],
+            snippets: &[],
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -7232,6 +7255,7 @@ mod tests {
         let limits = Limits {
             map_folders: &[],
             collections: &[],
+            snippets: &[],
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -7518,6 +7542,7 @@ mod tests {
             tenant_level: true,
             snippets: None,
             tenant_with_folders: true,
+            only_snippets: Vec::new(),
         };
         let only = vec!["ngfw-shared".to_string()];
         let pulled = export::pull(&mut sim.client(), "t", &only, &wanted, Purpose::Diff).unwrap();
@@ -7671,6 +7696,7 @@ mod tests {
         let limits = Limits {
             map_folders: &[],
             collections: &[],
+            snippets: &[],
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -8099,6 +8125,7 @@ mod tests {
         diff::run_in(
             dir.to_str().unwrap(),
             "tenant:lab",
+            &[],
             &[],
             &[],
             &mut connect,
@@ -8641,6 +8668,7 @@ mod tests {
             }),
             tenant: Some(entries),
             converted_from: None,
+            snippet_filter: Vec::new(),
         };
         let pulled = Pulled {
             manifest,
@@ -8748,6 +8776,7 @@ mod tests {
         let limits = Limits {
             map_folders: &[],
             collections: &[],
+            snippets: &[],
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -8788,6 +8817,7 @@ mod tests {
         diff::run_in(
             dir.to_str().unwrap(),
             "tenant:lab",
+            &[],
             &[],
             &[],
             &mut connect,
@@ -11334,22 +11364,17 @@ mod selection29 {
             [
                 ("All", Some(ROLE_ABOVE)),
                 ("DG-P", Some(ROLE_ABOVE)),
-                ("DG-P-firewalls", Some(ROLE_ABOVE)),
                 ("DG-A", Some(ROLE_ABOVE)),
                 ("DG-A1", Some(ROLE_SELECTED)),
             ]
         );
         assert_eq!(c.report.left_out_groups, 2);
-        assert_eq!(
-            c.manifest.filter,
-            ["All", "DG-P", "DG-P-firewalls", "DG-A", "DG-A1"]
-        );
-        assert_eq!(defined(&c), ["DG-A", "DG-A1", "DG-P", "DG-P-firewalls"]);
+        assert_eq!(c.manifest.filter, ["All", "DG-P", "DG-A", "DG-A1"]);
+        assert_eq!(defined(&c), ["DG-A", "DG-A1", "DG-P"]);
         // The groups above are converted in full, with their templates.
         assert_eq!(own(&c, "All", "addresses"), ["addr-shared"]);
         assert_eq!(own(&c, "DG-P", "addresses"), ["addr-DG-P"]);
         assert_eq!(own(&c, "DG-A", "security-rules"), ["R"]);
-        assert_eq!(own(&c, "DG-P-firewalls", "variables"), ["$v-T-P"]);
         assert_eq!(own(&c, "DG-A1", "variables"), ["$v-T-A1"]);
         // Nothing of the groups left out, and no line that calls their
         // templates unreferenced.
@@ -11372,7 +11397,106 @@ mod selection29 {
                  (--device-group-only leaves their content out)",
                 "2 device group(s) and 3 template stack(s) or template(s) that only left-out \
                  device groups reference are left out (--device-group)",
+                "2 template object(s) of folder `DG-P` are left out: only the firewalls \
+                 assigned directly to that device group get them, and the device group is \
+                 converted only because a selected one is below it (--device-group); name it \
+                 with --device-group to get them in the folder `DG-P-firewalls`",
             ]
+        );
+    }
+
+    /// The template objects that cannot stay in the folder of DG-P belong
+    /// to the firewalls assigned directly to DG-P. When DG-P is converted
+    /// only because a selected group is below it, those firewalls are not
+    /// selected: the objects get no folder and are counted in a note.
+    #[test]
+    fn a_group_that_is_only_above_a_selected_one_gets_no_firewalls_folder() {
+        let whole = convert(&tree(), &defaults()).unwrap();
+        let lost = own(&whole, "DG-P-firewalls", "variables");
+        assert_eq!(lost, ["$v-T-P"]);
+        for names in [&["DG-A1"][..], &["DG-A"][..], &["DG-B", "DG-X"][..]] {
+            let c = convert(&tree(), &only(names)).unwrap();
+            let listed: Vec<&str> = folders(&c).iter().map(|(f, _)| *f).collect();
+            assert!(!listed.contains(&"DG-P-firewalls"), "{names:?}: {listed:?}");
+            assert!(!c.manifest.filter.iter().any(|f| f.contains("firewalls")));
+            assert!(!defined(&c).iter().any(|f| f.contains("firewalls")));
+            let all = c.files.iter().flat_map(|(_, _, items)| items.iter());
+            let text: String = all.map(Value::to_string).collect();
+            assert!(
+                !text.contains("firewalls") && !text.contains("$v-T-P"),
+                "{text}"
+            );
+            let note = "2 template object(s) of folder `DG-P` are left out: only the firewalls \
+                        assigned directly to that device group get them, and the device group \
+                        is converted only because a selected one is below it (--device-group); \
+                        name it with --device-group to get them in the folder `DG-P-firewalls`";
+            assert!(
+                c.report.notes.iter().any(|n| n == note),
+                "{names:?}: {:#?}",
+                c.report.notes
+            );
+            let shown = c.report.render(false);
+            assert!(shown.contains(&format!("note: {note}\n")), "{shown}");
+            let placed = &c.report.placed;
+            assert_eq!(placed.len(), 1, "{placed:#?}");
+            assert!(
+                placed[0].starts_with("2 template object(s) of folder `DG-P` are not placed in it")
+                    && placed[0].ends_with("so they are left out (--device-group)"),
+                "{placed:#?}"
+            );
+        }
+        // What stays in the folder of the group above is still converted,
+        // and the selected folder keeps its own template config.
+        let c = convert(&tree(), &only(&["DG-A1"])).unwrap();
+        assert_eq!(own(&c, "DG-P", "addresses"), ["addr-DG-P"]);
+        assert_eq!(own(&c, "DG-A1", "variables"), ["$v-T-A1"]);
+        // A selected group keeps the folder for its own firewalls.
+        let c = convert(&tree(), &only(&["DG-P"])).unwrap();
+        assert_eq!(own(&c, "DG-P-firewalls", "variables"), ["$v-T-P"]);
+        assert!(c
+            .report
+            .notes
+            .iter()
+            .all(|n| !n.contains("are left out: only")));
+    }
+
+    /// A selected rule that names a zone which only the firewalls of a
+    /// group above would get is told so, with or without that folder.
+    #[test]
+    fn a_selected_rule_that_names_a_zone_of_the_left_out_firewalls_gets_a_needed_line() {
+        let zone = "<vsys><entry name='vsys1'><zone><entry name='Z-P'><network><layer3/>\
+                    </network></entry></zone></entry></vsys>";
+        let with_zone = template("T-P").replace(
+            "<network><interface>",
+            &format!("{zone}<network><interface>"),
+        );
+        let rule = "<pre-rulebase><security><rules><entry name='R1'><from><member>Z-P</member>\
+                    </from><to><member>any</member></to><source><member>any</member></source>\
+                    <destination><member>any</member></destination><application>\
+                    <member>any</member></application><service><member>any</member></service>\
+                    <action>allow</action></entry></rules></security></pre-rulebase>";
+        let groups: String = [group("DG-P", "T-P", ""), group("DG-A1", "T-A1", rule)].concat();
+        let root = xml::parse(&format!(
+            "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+             {groups}</device-group><template>{with_zone}{}</template></entry></devices>\
+             <readonly><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG-P'/><entry name='DG-A1'><parent-dg>DG-P</parent-dg></entry>\
+             </device-group></entry></devices></readonly></config>",
+            template("T-A1")
+        ))
+        .unwrap();
+        let whole = convert(&root, &defaults()).unwrap();
+        assert_eq!(own(&whole, "DG-P-firewalls", "zones"), ["Z-P"]);
+        let c = convert(&root, &only(&["DG-A1"])).unwrap();
+        let all = c.files.iter().flat_map(|(_, _, items)| items.iter());
+        assert!(all.filter(|v| v["name"] == json!("Z-P")).count() == 0);
+        let text = c.report.render(false);
+        assert!(
+            text.contains(
+                "needed: security-rules name the zones `Z-P`, which the conversion \
+                           does not define"
+            ),
+            "{text}"
         );
     }
 
@@ -11384,7 +11508,6 @@ mod selection29 {
             [
                 ("All", Some(ROLE_ABOVE)),
                 ("DG-P", Some(ROLE_ABOVE)),
-                ("DG-P-firewalls", Some(ROLE_ABOVE)),
                 ("DG-A", Some(ROLE_SELECTED)),
                 ("DG-A1", Some(ROLE_SELECTED)),
             ]
@@ -11400,7 +11523,6 @@ mod selection29 {
             [
                 ("All", Some(ROLE_ABOVE)),
                 ("DG-P", Some(ROLE_ABOVE)),
-                ("DG-P-firewalls", Some(ROLE_ABOVE)),
                 ("DG-X", Some(ROLE_SELECTED)),
                 ("DG-B", Some(ROLE_SELECTED)),
             ]
@@ -11455,7 +11577,6 @@ mod selection29 {
             [
                 ("All", Some(ROLE_ABOVE)),
                 ("pan-DG-P", Some(ROLE_ABOVE)),
-                ("pan-DG-P-firewalls", Some(ROLE_ABOVE)),
                 ("pan-DG-A", Some(ROLE_ABOVE)),
                 ("Leaf", Some(ROLE_SELECTED)),
             ]
@@ -11685,6 +11806,7 @@ mod sec_review_1215 {
         let limits = Limits {
             map_folders: &[],
             collections: &[],
+            snippets: &[],
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(

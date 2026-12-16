@@ -2558,3 +2558,78 @@ fn a_diff_limited_to_variables_reports_only_a_changed_variable() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// A snapshot that `export --snippet` wrote holds one snippet and no
+/// folder. What the other side holds outside that snippet is not compared
+/// and is no difference.
+#[test]
+fn a_snapshot_of_one_snippet_is_compared_in_that_snippet_alone() {
+    assert_eq!(
+        diff("snap_snippet_part", "snap_snippet_whole")
+            .lines()
+            .skip(2)
+            .collect::<Vec<_>>(),
+        ["no differences"]
+    );
+    assert_eq!(
+        diff("snap_snippet_whole", "snap_snippet_part")
+            .lines()
+            .skip(2)
+            .collect::<Vec<_>>(),
+        ["no differences"]
+    );
+}
+
+#[test]
+fn a_snippet_flag_limits_the_comparison_and_never_ends_clean_on_nothing() {
+    // Two whole snapshots compared in one snippet: the folder, the label,
+    // and the other snippet of the second are left out.
+    let out = diff_with(
+        &fixture("snap_snippet_whole"),
+        &fixture("snap_snippet_whole"),
+        &["--snippet", "mine"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    // A snippet the first side was not exported for.
+    let out = diff_with(
+        &fixture("snap_snippet_part"),
+        &fixture("snap_snippet_whole"),
+        &["--snippet", "other"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("? snippet other: not exported to ")
+            && text.contains("(that export was limited with --snippet to other snippets)"),
+        "{text}"
+    );
+    assert!(!text.contains("\nA ") && !text.contains("\nD "), "{text}");
+    // A snippet neither side holds.
+    let out = diff_with(
+        &fixture("snap_snippet_whole"),
+        &fixture("snap_snippet_whole"),
+        &["--snippet", "nope"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("? snippet nope: neither side holds this snippet, not compared\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_snippet_flag_with_collections_no_snippet_holds_is_an_error() {
+    let out = diff_with(
+        &fixture("snap_snippet_whole"),
+        &fixture("snap_snippet_whole"),
+        &["--snippet", "mine", "--collection", "remote-networks"],
+    );
+    assert!(errored(&out));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("none of the collections named with --collection exists in a snippet"),
+        "{err}"
+    );
+    assert!(out.stdout.is_empty());
+}

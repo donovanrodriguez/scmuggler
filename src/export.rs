@@ -22,10 +22,12 @@ pub fn run(
     out: &str,
     only: &[String],
     collections: &[String],
+    snippets: &[String],
     jobs: usize,
 ) -> Result<()> {
     let tenant = cfg.tenant(tenant_name)?;
-    let wanted = Wanted::for_export(client::select_collections(collections).map_err(Error::msg)?);
+    let wanted = Wanted::for_export(client::select_collections(collections).map_err(Error::msg)?)
+        .with_snippets(snippets);
     run_with(Path::new(out), &tenant.tsg_id, only, &wanted, || {
         Ok(ScmClient::connect(tenant)?.with_jobs(jobs))
     })?;
@@ -43,6 +45,13 @@ fn run_with(
     wanted: &Wanted,
     connect: impl FnOnce() -> Result<ScmClient>,
 ) -> Result<()> {
+    let in_snippets = client::snippet_collections(&wanted.collections);
+    if !wanted.only_snippets.is_empty() && in_snippets.is_empty() {
+        bail!(
+            "--snippet was given, and none of the collections named with --collection exists in \
+             a snippet, so there is nothing to export"
+        );
+    }
     let out = &resolve_out(out)?;
     let previous = ensure_replaceable(out, tsg_id)?;
     let staging = Staging::create(out)?;
@@ -192,8 +201,23 @@ pub fn export_of(
     only: &[String],
     collections: &[&str],
 ) -> Result<IdMap> {
+    export_with(client, tsg_id, out, only, collections, &[])
+}
+
+/// As `export_of`, limited to the snippets `--snippet` would name.
+#[cfg(test)]
+pub fn export_with(
+    client: &mut ScmClient,
+    tsg_id: &str,
+    out: &Path,
+    only: &[String],
+    collections: &[&str],
+    snippets: &[&str],
+) -> Result<IdMap> {
     let names: Vec<String> = collections.iter().map(|c| c.to_string()).collect();
-    let wanted = Wanted::for_export(client::select_collections(&names).map_err(Error::msg)?);
+    let snippets: Vec<String> = snippets.iter().map(|c| c.to_string()).collect();
+    let wanted = Wanted::for_export(client::select_collections(&names).map_err(Error::msg)?)
+        .with_snippets(&snippets);
     let out = &resolve_out(out)?;
     let previous = ensure_replaceable(out, tsg_id)?;
     let staging = Staging::create(out)?;
@@ -436,9 +460,22 @@ pub struct Wanted {
     /// and still holds tenant-level files (a converted one, see
     /// `panorama.rs`), so its folder definitions are compared.
     pub tenant_with_folders: bool,
+    /// The snippets `--snippet` names. When it holds a name, the pull reads
+    /// these snippets and their definitions and no other tenant-level
+    /// config, and, when no folder is named either, no folder (an import
+    /// reads the folders these snippets are attached to and the folders
+    /// below them, for its reference check).
+    pub only_snippets: Vec<String>,
 }
 
 impl Wanted {
+    /// Limited to the snippets `names` holds, each once.
+    pub fn with_snippets(mut self, names: &[String]) -> Self {
+        let unique: BTreeSet<&String> = names.iter().collect();
+        self.only_snippets = unique.into_iter().cloned().collect();
+        self
+    }
+
     /// For an export: tenant-level config belongs to a selection that is no
     /// narrower than the default one.
     pub fn for_export(collections: Vec<&'static Collection>) -> Self {
@@ -448,6 +485,7 @@ impl Wanted {
             tenant_level,
             snippets: None,
             tenant_with_folders: false,
+            only_snippets: Vec::new(),
         }
     }
 }
@@ -607,14 +645,57 @@ pub fn pull(
     } else {
         folders::select(&found.folders, only)?
     };
-    let selected = match descend {
-        true => folders::with_descendants(&found.folders, &selected),
-        false => selected,
+    // With `--snippet` and no folder named, no folder is read. An import
+    // still reads the folders that list the objects of the named snippets,
+    // because an object there can refer to one of them.
+    let by_snippet = !wanted.only_snippets.is_empty();
+    let snippets_alone = by_snippet && only.is_empty();
+    let selected = match (snippets_alone, descend) {
+        (true, false) => Vec::new(),
+        (true, true) => {
+            let attached_to: Vec<folders::Folder> = found
+                .folders
+                .iter()
+                .filter(|f| f.snippets.iter().any(|s| wanted.only_snippets.contains(s)))
+                .cloned()
+                .collect();
+            folders::with_descendants(&found.folders, &attached_to)
+        }
+        (false, true) => folders::with_descendants(&found.folders, &selected),
+        (false, false) => selected,
     };
     // An empty listing says nothing about the folders a diff asks for, so
     // it is refused whatever the purpose.
-    if found.folders.is_empty() || (selected.is_empty() && !lenient) {
+    if found.folders.is_empty() || (selected.is_empty() && !lenient && !snippets_alone) {
         bail!("the tenant's folder listing has no container or cloud folder to export");
+    }
+    // The snippets the tenant has, for the names `--snippet` gave. An
+    // export fails on a name that is no snippet; a diff or an import leaves
+    // it out, and its side then says that the tenant has no such snippet.
+    let mut definitions: Option<Vec<Value>> = None;
+    let mut named_snippets: Vec<String> = Vec::new();
+    if let (true, Some(c)) = (by_snippet, scope::SETUP.collection(scope::SETUP_SNIPPETS)) {
+        let mut raw = client
+            .list_tenant(&scope::SETUP, c)
+            .with_context(|| format!("list the tenant's {}", c.name))?;
+        raw.retain(|item| c.holds(item));
+        let known: BTreeSet<&str> = raw.iter().filter_map(|item| c.name_of(item)).collect();
+        for name in &wanted.only_snippets {
+            match known.contains(name.as_str()) {
+                true => named_snippets.push(name.clone()),
+                false if lenient => {}
+                false => {
+                    let all: Vec<String> = known.iter().map(|n| text::printable(n)).collect();
+                    bail!(
+                        "--snippet `{}` is not a snippet of this tenant; names are \
+                         case-sensitive. Snippets: {}",
+                        text::printable(name),
+                        all.join(", ")
+                    );
+                }
+            }
+        }
+        definitions = Some(raw);
     }
     let filter: Vec<String> = match only {
         [] => Vec::new(),
@@ -633,6 +714,18 @@ pub fn pull(
             );
         }
         let dropped = folders_left_out(previous, &filter);
+        if by_snippet && !dropped.is_empty() {
+            bail!(
+                "the snapshot in --out also holds {}, and an export limited with --snippet \
+                 would remove {}; export to another directory{}",
+                quoted(&dropped),
+                if dropped.len() == 1 { "it" } else { "them" },
+                match filter.is_empty() {
+                    true => ", or name the folders to keep with --folder",
+                    false => ", or name every folder to keep with --folder",
+                }
+            );
+        }
         if !filter.is_empty() && !dropped.is_empty() {
             let known: Vec<String> = found.folders.iter().map(|f| f.name.clone()).collect();
             bail!(
@@ -644,7 +737,38 @@ pub fn pull(
             );
         }
         let held: Vec<&str> = owned_tenant_dirs(previous).collect();
-        if !whole && !held.is_empty() {
+        if by_snippet && previous.snippet_filter.is_empty() && !held.is_empty() {
+            bail!(
+                "the snapshot in --out also holds tenant-level config ({}), which an export \
+                 limited with --snippet does not read and would remove; export to another \
+                 directory, or export without --snippet",
+                held.join(", ")
+            );
+        }
+        // The previous snapshot holds the definition of each snippet it
+        // was limited to, and this one writes the definitions it names.
+        if by_snippet {
+            let unnamed: Vec<String> = previous
+                .snippet_filter
+                .iter()
+                .filter(|n| !wanted.only_snippets.contains(n))
+                .cloned()
+                .collect();
+            if !unnamed.is_empty() {
+                bail!(
+                    "the snapshot in --out was limited with --snippet to {}, which this export \
+                     does not name, so {} would be removed; export to another directory, or \
+                     name every snippet to keep with --snippet",
+                    quoted(&unnamed),
+                    if unnamed.len() == 1 {
+                        "its definition"
+                    } else {
+                        "their definitions"
+                    }
+                );
+            }
+        }
+        if !by_snippet && !whole && !held.is_empty() {
             bail!(
                 "the snapshot in --out also holds tenant-level config ({}), which an export \
                  limited with --collection does not read and would remove; export to another \
@@ -653,7 +777,7 @@ pub fn pull(
                 client::DEFAULT_SET
             );
         }
-        if !filter.is_empty() && !held.is_empty() {
+        if !by_snippet && !filter.is_empty() && !held.is_empty() {
             bail!(
                 "the snapshot in --out also holds tenant-level config ({}), which an export \
                  limited with --folder does not read and would remove; export to another \
@@ -666,7 +790,7 @@ pub fn pull(
     // The setup API says which snippets the tenant has. Its listings are
     // read here and written with the other tenant-level config below.
     let mut listed_ahead: Listings = BTreeMap::new();
-    let read_tenant = whole && (only.is_empty() || wanted.tenant_with_folders);
+    let read_tenant = whole && !by_snippet && (only.is_empty() || wanted.tenant_with_folders);
     if read_tenant {
         for c in scope::SETUP.collections {
             let raw = match c.list_path == client::FOLDERS_PATH {
@@ -849,7 +973,7 @@ pub fn pull(
             unavailable,
         });
     }
-    if asked == 0 && !lenient {
+    if asked == 0 && !lenient && !snippets_alone {
         let bound: Vec<String> = collections.iter().map(|c| bound_note(c)).collect();
         bail!(
             "none of the folders of this export has any of the selected collections, so \
@@ -857,11 +981,17 @@ pub fn pull(
             bound.join(", ")
         );
     }
-    if asked > 0 && answered == 0 && (!lenient || only.is_empty()) {
+    if asked > 0 && answered == 0 && (!lenient || only.is_empty()) && !by_snippet {
         bail!("the API lists no collection for any of the tenant's folders");
     }
+    // An export of snippets alone holds no folder, so it does not record
+    // which folder has which snippet attached either.
+    let recorded = match snippets_alone && !lenient {
+        true => BTreeMap::new(),
+        false => attached,
+    };
     let mut snippets = Snippets {
-        attached,
+        attached: recorded,
         collections: match snippet_collections.as_slice() {
             [only] if only.name == client::SNIPPET_SECURITY_RULES => Vec::new(),
             held => held.iter().map(|c| c.name.to_string()).collect(),
@@ -873,16 +1003,23 @@ pub fn pull(
     // A pull of the whole tenant also reads every snippet that is not
     // predefined or read-only, attached or not.
     let tree = folders::Tree::of(&found.folders);
-    let mut wanted = marked;
-    for entry in entries.iter().filter(|_| with_snippets) {
+    let only_snippets = &wanted.only_snippets;
+    let mut wanted = match snippets_alone {
+        true => BTreeSet::new(),
+        false => marked,
+    };
+    for entry in entries.iter().filter(|_| with_snippets && !snippets_alone) {
         for folder in tree.lineage(&entry.name) {
             wanted.extend(snippets.attached.get(folder).into_iter().flatten().cloned());
         }
     }
+    if with_snippets {
+        wanted.extend(named_snippets.iter().cloned());
+    }
     // Only a pull of every folder reads the snippets attached to none: one
     // limited to some folders (the tenant side of a converted snapshot reads
     // the tenant level too) reads the snippets of those folders alone.
-    if with_snippets && only.is_empty() {
+    if with_snippets && only.is_empty() && !by_snippet {
         if let Some(c) = scope::SETUP.collection(scope::SETUP_SNIPPETS) {
             let listed = listed_ahead.get(&(scope::SETUP.name, c.name));
             let custom = listed
@@ -990,8 +1127,8 @@ pub fn pull(
     // to some folders leaves it out.
     let mut tenant_warnings: Vec<String> = Vec::new();
     let mut refused_parents: Vec<RefusedParents> = Vec::new();
-    let tenant = match read_tenant {
-        true => Some(pull_tenant(
+    let tenant = match (read_tenant, definitions) {
+        (true, _) => Some(pull_tenant(
             client,
             tsg_id,
             verb,
@@ -1002,7 +1139,16 @@ pub fn pull(
             &mut tenant_warnings,
             &mut refused_parents,
         )?),
-        false => None,
+        // The definitions of the named snippets, and nothing else of the
+        // tenant level.
+        (false, Some(raw)) => Some(vec![named_definitions(
+            raw,
+            only_snippets,
+            tsg_id,
+            &mut files,
+            &mut ids,
+        )?]),
+        (false, None) => None,
     };
     let names = |ordered_only: bool| -> Vec<String> {
         collections
@@ -1025,6 +1171,7 @@ pub fn pull(
             snippets: with_snippets.then_some(snippets),
             tenant,
             converted_from: None,
+            snippet_filter: only_snippets.clone(),
         },
         files,
         ids,
@@ -1032,6 +1179,44 @@ pub fn pull(
         warnings,
         tenant_warnings,
         refused_parents,
+    })
+}
+
+/// The definitions of the snippets `names` holds, from the raw listing of
+/// the tenant's snippets, as the one file a pull limited with `--snippet`
+/// has of the tenant level. The ids of those definitions go into `ids`.
+fn named_definitions(
+    mut raw: Vec<Value>,
+    names: &[String],
+    tsg: &str,
+    files: &mut Vec<(String, &'static str, Vec<Value>)>,
+    ids: &mut IdMap,
+) -> Result<TenantEntry> {
+    let api = &scope::SETUP;
+    let c = api
+        .collection(scope::SETUP_SNIPPETS)
+        .context("the setup API has no snippet definitions")?;
+    raw.retain(|item| {
+        c.name_of(item)
+            .is_some_and(|n| names.iter().any(|w| w == n))
+    });
+    c.own_tenant(&mut raw, tsg);
+    for listed in raw.iter().filter_map(|item| c.listed(item)) {
+        ids.record_tenant(api.name, c.name, listed);
+    }
+    let current = c
+        .current(raw)
+        .map_err(|msg| format!("the listing of tenant {}/{}: {msg}", api.name, c.name))
+        .map_err(Error::msg)?;
+    files.push((
+        snapshot::tenant_dir(api.name),
+        c.name,
+        c.canonicalize(current),
+    ));
+    Ok(TenantEntry {
+        api: api.name.to_string(),
+        collections: vec![c.name.to_string()],
+        unavailable: Vec::new(),
     })
 }
 
@@ -3472,6 +3657,7 @@ mod tests {
             snippets: None,
             tenant: None,
             converted_from: None,
+            snippet_filter: Vec::new(),
         };
         assert_eq!(
             folders_left_out(&previous, &strings(&["leaf", "new"])),
@@ -5143,6 +5329,7 @@ mod tests {
                     tenant_level,
                     snippets: None,
                     tenant_with_folders: false,
+                    only_snippets: Vec::new(),
                 };
                 let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
                 assert_eq!(pulled.manifest.tenant.is_some(), tenant_level);
@@ -5473,6 +5660,7 @@ mod tests {
             snippets: None,
             tenant: None,
             converted_from: None,
+            snippet_filter: Vec::new(),
         };
         let pick = |names: &[&str]| -> Vec<&'static Collection> {
             client::select_collections(&strings(names)).unwrap()
@@ -6229,6 +6417,7 @@ mod tests {
                 tenant_level: false,
                 snippets: None,
                 tenant_with_folders: false,
+                only_snippets: Vec::new(),
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let (mut client, t) = client_for(&listing, all);
@@ -6254,6 +6443,7 @@ mod tests {
                 tenant_level: false,
                 snippets: None,
                 tenant_with_folders: false,
+                only_snippets: Vec::new(),
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let got = pull(&mut client_for(&listing, all).0, "0", &[], &only, EXPORT).unwrap();
@@ -6684,6 +6874,7 @@ mod tests {
                 tenant_level: false,
                 snippets: None,
                 tenant_with_folders: false,
+                only_snippets: Vec::new(),
             };
             let got = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
             assert!(t.shaped_requests().is_empty());
@@ -7206,6 +7397,420 @@ mod tests {
     }
 
     /// The product APIs of item 26 in an export.
+    mod snippet_selection {
+        use super::*;
+
+        const UUID_A: &str = "00000000-0000-4000-8000-00000000000a";
+        const UUID_B: &str = "00000000-0000-4000-8000-00000000000b";
+        const UUID_C: &str = "00000000-0000-4000-8000-00000000000c";
+
+        fn read(path: &Path) -> String {
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+
+        /// Two custom snippets and a read-only one.
+        fn definitions() -> String {
+            page(vec![
+                json!({"id": UUID_A, "name": "branch", "description": "one", "enable_prefix": false}),
+                json!({"id": UUID_B, "name": "hub", "description": "two", "enable_prefix": false}),
+                json!({"id": UUID_C, "name": "locked", "type": "readonly"}),
+            ])
+            .1
+        }
+
+        /// The rule listings of `count` snippets, which are empty.
+        fn rule_pages(count: usize) -> Vec<(u16, String)> {
+            (0..count * (other_rulebases() + 1))
+                .map(|_| page(Vec::new()))
+                .collect()
+        }
+
+        fn limited(
+            listing: &str,
+            answers: Vec<(u16, String)>,
+            address: Option<&str>,
+        ) -> (ScmClient, FakeTransport) {
+            let (client, t) = client_for(listing, answers);
+            t.respond_setup(200, &definitions());
+            if let Some(snippet) = address {
+                t.respond_snippet(
+                    "addresses",
+                    200,
+                    &page(vec![
+                        json!({"id": UUID_A, "name": "own", "snippet": snippet, "fqdn": "a.example.com"}),
+                        json!({"name": "everywhere", "snippet": "predefined", "fqdn": "b.example.com"}),
+                    ])
+                    .1,
+                );
+            }
+            (client, t)
+        }
+
+        fn snippets_asked(t: &FakeTransport) -> BTreeSet<String> {
+            t.snippet_requests()
+                .iter()
+                .chain(&t.requests())
+                .filter_map(|r| {
+                    let after = r.url.split_once("snippet=")?.1;
+                    Some(after.split('&').next()?.to_string())
+                })
+                .collect()
+        }
+
+        #[test]
+        fn an_export_of_a_snippet_reads_that_snippet_and_its_definition_and_no_folder() {
+            let out = scratch("snippet-alone");
+            let listing = json!({"data": [
+                {"name": "All", "parent": "", "type": "container", "snippets": ["branch", "hub"]},
+                {"name": "Shared", "parent": "All", "type": "container"},
+            ], "total": 2})
+            .to_string();
+            let (mut client, t) = limited(&listing, rule_pages(1), Some("branch"));
+
+            let ids = export_with(&mut client, "0", &out, &[], &[], &["branch"]).unwrap();
+
+            assert_eq!(top_level(&out), ["manifest.yaml", "snippets", "tenant"]);
+            assert_eq!(top_level(&out.join("snippets")), ["branch"]);
+            assert_eq!(
+                read(&out.join("snippets/branch/addresses.yaml")),
+                "- fqdn: a.example.com\n  name: own\n  snippet: branch\n"
+            );
+            assert_eq!(top_level(&out.join("tenant")), ["setup"]);
+            assert_eq!(top_level(&out.join("tenant/setup")), ["snippets.yaml"]);
+            assert_eq!(
+                read(&out.join("tenant/setup/snippets.yaml")),
+                "- description: one\n  enable_prefix: false\n  name: branch\n"
+            );
+            assert_eq!(snippets_asked(&t), BTreeSet::from(["branch".to_string()]));
+            assert!(
+                t.all_requests().iter().all(|r| !r.url.contains("folder=")),
+                "a folder was asked for a collection"
+            );
+            // One request of the setup API: the snippet definitions.
+            assert_eq!(t.setup_requests().len(), 1);
+            assert!(t.setup_requests()[0].url.contains("/snippets"));
+            let m = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(m.snippet_filter, ["branch"]);
+            assert!(m.folders.is_empty() && m.filter.is_empty());
+            let entry = m
+                .tenant_entry("setup")
+                .expect("the definitions are recorded");
+            assert_eq!(entry.collections, ["snippets"]);
+            assert_eq!(m.tenant.as_ref().unwrap().len(), 1);
+            let held = m.snippets.as_ref().expect("the snapshot has snippet data");
+            assert!(held.attached.is_empty(), "{:?}", held.attached);
+            assert_eq!(held.exported.len(), 1);
+            assert_eq!(ids.revisions("setup", "snippets", "branch")[0].id, UUID_A);
+            assert!(ids.revisions("setup", "snippets", "hub").is_empty());
+            let text = read(&out.join("manifest.yaml"));
+            assert!(text.contains("snippet_filter:\n  - branch\n"), "{text}");
+            assert!(text.contains(snapshot::SNIPPET_MARKER), "{text}");
+        }
+
+        #[test]
+        fn a_read_only_snippet_can_be_exported_by_name() {
+            let out = scratch("snippet-locked");
+            let listing = folder_listing(&[("All", "")]);
+            let (mut client, t) = limited(&listing, rule_pages(1), None);
+            export_with(&mut client, "0", &out, &[], &[], &["locked"]).unwrap();
+            assert_eq!(top_level(&out.join("snippets")), ["locked"]);
+            assert_eq!(
+                read(&out.join("tenant/setup/snippets.yaml")),
+                "- name: locked\n  type: readonly\n"
+            );
+            assert_eq!(snippets_asked(&t), BTreeSet::from(["locked".to_string()]));
+        }
+
+        #[test]
+        fn a_name_that_is_no_snippet_fails_before_any_collection_request_and_lists_the_snippets() {
+            let out = scratch("snippet-unknown");
+            let listing = folder_listing(&[("All", "")]);
+            let (mut client, t) = limited(&listing, Vec::new(), None);
+            let err = export_with(&mut client, "0", &out, &[], &[], &["Branch\u{1b}"]).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("--snippet `Branch\\u{1b}` is not a snippet of this tenant"),
+                "{text}"
+            );
+            assert!(text.contains("Snippets: branch, hub, locked"), "{text}");
+            assert!(!out.exists());
+            // The token, the folders listing, and the definitions.
+            assert_eq!(t.all_requests().len(), 3);
+        }
+
+        #[test]
+        fn a_selection_of_collections_that_no_snippet_holds_fails_before_a_connection() {
+            let out = scratch("snippet-no-collection");
+            let wanted = Wanted::for_export(
+                client::select_collections(&strings(&["remote-networks"])).unwrap(),
+            )
+            .with_snippets(&strings(&["branch"]));
+            let err = run_with(&out, "0", &[], &wanted, || {
+                panic!("no connection is made");
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("none of the collections named with --collection"),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn a_collection_selection_limits_what_is_read_of_the_snippet() {
+            let out = scratch("snippet-collection");
+            let listing = folder_listing(&[("All", "")]);
+            let (mut client, t) = limited(&listing, Vec::new(), Some("hub"));
+            export_with(&mut client, "0", &out, &[], &["addresses"], &["hub"]).unwrap();
+            assert_eq!(top_level(&out.join("snippets/hub")), ["addresses.yaml"]);
+            assert_eq!(t.snippet_requests().len(), 1);
+            let m = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(m.collections, ["addresses"]);
+            assert_eq!(m.snippets.unwrap().collections, ["addresses"]);
+            // The definition comes along, so an import can create the snippet.
+            assert!(out.join("tenant/setup/snippets.yaml").exists());
+        }
+
+        #[test]
+        fn with_a_folder_the_named_snippet_is_read_next_to_the_ones_that_follow_the_folder() {
+            let out = scratch("snippet-and-folder");
+            let listing = json!({"data": [
+                {"name": "All", "parent": "", "type": "container", "snippets": ["hub"]},
+                {"name": "Shared", "parent": "All", "type": "container"},
+                {"name": "Other", "parent": "All", "type": "container"},
+            ], "total": 3})
+            .to_string();
+            let mut answers = full_answers(&["x"]);
+            answers.extend(rule_pages(2));
+            let (mut client, t) = limited(&listing, answers, None);
+
+            export_with(
+                &mut client,
+                "0",
+                &out,
+                &strings(&["Shared"]),
+                &[],
+                &["branch"],
+            )
+            .unwrap();
+
+            assert_eq!(folders_requested(&t), ["Shared"]);
+            assert_eq!(top_level(&out.join("snippets")), ["branch", "hub"]);
+            assert_eq!(
+                read(&out.join("tenant/setup/snippets.yaml")),
+                "- description: one\n  enable_prefix: false\n  name: branch\n"
+            );
+            let m = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(m.filter, ["Shared"]);
+            assert_eq!(m.snippet_filter, ["branch"]);
+            let held = m.snippets.unwrap();
+            assert_eq!(held.attached["All"], ["hub"]);
+        }
+
+        /// A snapshot written with one selection and exported again.
+        fn again(
+            name: &str,
+            first: (&[&str], &[&str]),
+            second: (&[&str], &[&str]),
+        ) -> (Result<IdMap>, crate::scratch::Scratch) {
+            let out = scratch(name);
+            let listing = json!({"data": [
+                {"name": "All", "parent": "", "type": "container"},
+                {"name": "Shared", "parent": "All", "type": "container"},
+            ], "total": 2})
+            .to_string();
+            let run = |(folders, snippets): (&[&str], &[&str])| {
+                let mut answers = full_answers(folders);
+                answers.extend(snippet_answers(snippets.len()));
+                let (mut client, t) = client_for(&listing, answers);
+                if !snippets.is_empty() {
+                    t.respond_setup(200, &definitions());
+                } else {
+                    t.respond_setup(200, &page(Vec::new()).1);
+                    t.respond_setup(200, &page(Vec::new()).1);
+                }
+                export_with(&mut client, "0", &out, &strings(folders), &[], snippets)
+            };
+            run(first).expect("the first export works");
+            (run(second), out)
+        }
+
+        fn snippet_answers(count: usize) -> Vec<(u16, String)> {
+            rule_pages(count)
+        }
+
+        #[test]
+        fn an_export_of_a_snippet_never_replaces_a_snapshot_that_holds_more() {
+            // Folders and tenant-level config of an export of everything.
+            let (result, out) = again(
+                "snippet-narrow-full",
+                (&["All", "Shared"], &[]),
+                (&[], &["hub"]),
+            );
+            let text = format!("{:#}", result.unwrap_err());
+            assert!(
+                text.contains("also holds `All`, `Shared`")
+                    && text.contains("an export limited with --snippet would remove them"),
+                "{text}"
+            );
+            assert!(out.join("All").is_dir());
+            // Another snippet of an earlier export of snippets.
+            let (result, out) = again(
+                "snippet-narrow-other",
+                (&[], &["branch", "hub"]),
+                (&[], &["hub"]),
+            );
+            let text = format!("{:#}", result.unwrap_err());
+            assert!(
+                text.contains("was limited with --snippet to `branch`")
+                    && text.contains("name every snippet to keep with --snippet"),
+                "{text}"
+            );
+            assert!(out.join("snippets/branch").is_dir());
+            // A folder of an earlier export of a folder and a snippet.
+            let (result, _out) = again(
+                "snippet-narrow-folder",
+                (&["Shared"], &["hub"]),
+                (&[], &["hub"]),
+            );
+            let text = format!("{:#}", result.unwrap_err());
+            assert!(text.contains("also holds `Shared`"), "{text}");
+        }
+
+        #[test]
+        fn an_export_of_a_snippet_never_removes_tenant_level_config() {
+            let out = scratch("snippet-narrow-tenant");
+            let listing = folder_listing(&[("All", "")]);
+            let mut answers = full_answers(&["x"]);
+            answers.extend(rule_pages(2));
+            let (mut client, t) = client_for(&listing, answers);
+            t.respond_setup(200, &page(vec![json!({"id": UUID_A, "name": "site"})]).1);
+            t.respond_setup(200, &definitions());
+            export(&mut client, "0", &out, &[]).unwrap();
+            assert!(out.join("tenant/setup/labels.yaml").exists());
+
+            let mut answers = full_answers(&["x"]);
+            answers.extend(rule_pages(2));
+            let (mut client, t) = limited(&listing, answers, None);
+            let err =
+                export_with(&mut client, "0", &out, &strings(&["All"]), &[], &["hub"]).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("also holds tenant-level config (setup)")
+                    && text.contains("an export limited with --snippet does not read"),
+                "{text}"
+            );
+            assert!(out.join("tenant/setup/labels.yaml").exists());
+            assert!(
+                t.all_requests().iter().all(|r| !r.url.contains("folder=")),
+                "a collection was asked before the refusal"
+            );
+        }
+
+        /// A snippet that follows a folder is still read, but its
+        /// definition is in the snapshot only while it is named.
+        #[test]
+        fn an_export_never_drops_the_definition_of_a_snippet_that_was_named() {
+            let out = scratch("snippet-narrow-definition");
+            let listing = json!({"data": [
+                {"name": "All", "parent": "", "type": "container", "snippets": ["branch"]},
+            ], "total": 1})
+            .to_string();
+            let run = |snippet: &str, count: usize| {
+                let mut answers = full_answers(&["x"]);
+                answers.extend(rule_pages(count));
+                let (mut client, _) = limited(&listing, answers, None);
+                export_with(&mut client, "0", &out, &strings(&["All"]), &[], &[snippet])
+            };
+            run("branch", 1).unwrap();
+            let before = read(&out.join("tenant/setup/snippets.yaml"));
+            let text = format!("{:#}", run("hub", 2).unwrap_err());
+            assert!(
+                text.contains("was limited with --snippet to `branch`")
+                    && text.contains("name every snippet to keep with --snippet"),
+                "{text}"
+            );
+            assert_eq!(read(&out.join("tenant/setup/snippets.yaml")), before);
+        }
+
+        #[test]
+        fn an_export_of_snippets_replaces_one_that_holds_no_more() {
+            let (result, out) = again("snippet-same", (&[], &["hub"]), (&[], &["hub"]));
+            result.unwrap();
+            assert_eq!(top_level(&out.join("snippets")), ["hub"]);
+            let (result, out) = again("snippet-wider", (&[], &["hub"]), (&[], &["branch", "hub"]));
+            result.unwrap();
+            assert_eq!(top_level(&out.join("snippets")), ["branch", "hub"]);
+            assert_eq!(
+                snapshot::read_manifest(&out).unwrap().snippet_filter,
+                ["branch", "hub"]
+            );
+        }
+
+        #[test]
+        fn an_export_limited_with_folder_does_not_replace_an_export_of_snippets() {
+            let (result, out) = again("snippet-then-folder", (&[], &["hub"]), (&["Shared"], &[]));
+            let text = format!("{:#}", result.unwrap_err());
+            assert!(
+                text.contains("also holds tenant-level config (setup)"),
+                "{text}"
+            );
+            assert!(out.join("snippets/hub").is_dir());
+        }
+
+        /// A pull for `diff` or `import` leaves out a name the tenant does
+        /// not have, and its manifest still says that the name was asked.
+        #[test]
+        fn a_tenant_side_without_the_named_snippet_says_that_it_looked() {
+            let listing = folder_listing(&[("All", "")]);
+            let (mut client, t) = limited(&listing, Vec::new(), None);
+            let wanted = Wanted::for_export(client::default_collections().collect())
+                .with_snippets(&strings(&["missing"]));
+            let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
+            assert_eq!(pulled.manifest.snippet_filter, ["missing"]);
+            assert!(pulled.manifest.snippets.unwrap().exported.is_empty());
+            assert!(pulled.manifest.folders.is_empty());
+            assert!(snippets_asked(&t).is_empty());
+            let definitions: Vec<_> = pulled
+                .files
+                .iter()
+                .filter(|(dir, name, _)| dir == "tenant/setup" && *name == "snippets")
+                .collect();
+            assert_eq!(definitions.len(), 1);
+            assert!(definitions[0].2.is_empty());
+        }
+
+        /// An import reads the folders that list the objects of the named
+        /// snippet, for its reference check, and no other snippet.
+        #[test]
+        fn an_import_pull_reads_the_folders_the_snippet_is_attached_to_and_the_ones_below() {
+            let listing = json!({"data": [
+                {"name": "All", "parent": "", "type": "container", "snippets": ["hub"]},
+                {"name": "Mid", "parent": "All", "type": "container", "snippets": ["branch"]},
+                {"name": "Leaf", "parent": "Mid", "type": "container"},
+                {"name": "Side", "parent": "All", "type": "container"},
+            ], "total": 4})
+            .to_string();
+            let mut answers = full_answers(&["m", "l"]);
+            answers.extend(rule_pages(1));
+            let (mut client, t) = limited(&listing, answers, None);
+            let wanted = Wanted {
+                collections: EXPORT_PATHS.iter().collect(),
+                tenant_level: true,
+                snippets: None,
+                tenant_with_folders: false,
+                only_snippets: strings(&["branch"]),
+            };
+            let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Import).unwrap();
+            assert_eq!(folders_requested(&t), ["Mid", "Leaf"]);
+            assert_eq!(snippets_asked(&t), BTreeSet::from(["branch".to_string()]));
+            assert_eq!(t.setup_requests().len(), 1);
+            let held = pulled.manifest.snippets.unwrap();
+            assert_eq!(held.attached["Mid"], ["branch"]);
+            assert_eq!(held.exported.len(), 1);
+        }
+    }
+
     mod item_26 {
         use super::*;
         use crate::scope::fixtures;

@@ -169,3 +169,60 @@ fn an_unknown_collection_name_fails_before_the_snapshot_is_opened() {
     assert!(stderr.contains("`nosuch` is not a collection"), "{stderr}");
     assert!(!stderr.contains("/nonexistent"), "{stderr}");
 }
+
+#[test]
+fn a_snippet_the_snapshot_lacks_is_refused_before_the_config_is_read() {
+    let snap = fixture("snap_snippet_whole");
+    let out = import(&[
+        "--tenant",
+        "lab",
+        "--from",
+        snap.to_str().unwrap(),
+        "--snippet",
+        "nope",
+    ]);
+    let stderr = failure(&out);
+    assert!(
+        stderr.contains("--snippet `nope` is not a snippet that"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Snippets: mine, other"), "{stderr}");
+    assert!(!stderr.contains("config"), "{stderr}");
+}
+
+#[test]
+fn a_snippet_flag_with_collections_no_snippet_holds_is_refused() {
+    let snap = fixture("snap_snippet_whole");
+    let out = import(&[
+        "--tenant",
+        "lab",
+        "--from",
+        snap.to_str().unwrap(),
+        "--snippet",
+        "mine",
+        "--collection",
+        "remote-networks",
+    ]);
+    let stderr = failure(&out);
+    assert!(
+        stderr.contains("none of the collections named with --collection exists in a snippet"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_snippet_the_snapshot_holds_gets_as_far_as_the_config() {
+    for snap in ["snap_snippet_whole", "snap_snippet_part"] {
+        let snap = fixture(snap);
+        let out = import(&[
+            "--tenant",
+            "lab",
+            "--from",
+            snap.to_str().unwrap(),
+            "--snippet",
+            "mine",
+        ]);
+        let stderr = failure(&out);
+        assert!(stderr.contains("config"), "{stderr}");
+    }
+}

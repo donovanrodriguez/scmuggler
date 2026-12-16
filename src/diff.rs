@@ -49,16 +49,19 @@ pub fn run(
     connect: &mut Connect,
     out: &mut dyn Write,
 ) -> Result<bool> {
-    run_in(a, b, only, &[], connect, out)
+    run_in(a, b, only, &[], &[], connect, out)
 }
 
 /// As `run`, with the comparison limited to the collections `collections`
-/// names (`--collection`) when it is not empty.
+/// names (`--collection`) when it is not empty, and to the snippets
+/// `snippets` names (`--snippet`) and the folders of `only` when that is not
+/// empty.
 pub fn run_in(
     a: &str,
     b: &str,
     only: &[String],
     collections: &[String],
+    only_snippets: &[String],
     connect: &mut Connect,
     out: &mut dyn Write,
 ) -> Result<bool> {
@@ -66,6 +69,11 @@ pub fn run_in(
         [] => None,
         names => Some(client::select_collections(names).map_err(crate::error::Error::msg)?),
     };
+    if let (false, Some(named)) = (only_snippets.is_empty(), &named) {
+        if client::snippet_collections(named).is_empty() {
+            bail!("{NO_SNIPPET_COLLECTION}");
+        }
+    }
     // Directories are opened first, so a bad path costs no token request.
     let mut sides: [Option<Snapshot>; 2] = [None, None];
     for (slot, arg) in sides.iter_mut().zip([a, b]) {
@@ -85,11 +93,35 @@ pub fn run_in(
         }
     }
     let scope = match only {
-        [] if clients.iter().any(Option::is_some) => {
+        [] if clients.iter().any(Option::is_some) && only_snippets.is_empty() => {
             sides.iter().flatten().find_map(Snapshot::limited_to)
         }
         _ => None,
     };
+    // A tenant side reads the snippets that were named, or else the ones a
+    // snapshot on the other side is limited to.
+    let limited: Vec<String> = match only_snippets {
+        [] => {
+            let held = sides.iter().flatten();
+            held.flat_map(|s| s.manifest.snippet_filter.iter().cloned())
+                .collect()
+        }
+        named => named.to_vec(),
+    };
+    let alone = sides.iter().flatten().find(|s| s.snippets_alone());
+    if let (Some(side), [], [], true) = (
+        alone,
+        only_snippets,
+        only,
+        clients.iter().any(Option::is_some),
+    ) {
+        let names: Vec<String> = limited.iter().map(|n| printable(n)).collect();
+        eprintln!(
+            "note: {} holds only the snippet(s) {}, so nothing else is read from the tenant",
+            side.shown,
+            names.join(", ")
+        );
+    }
     if let Some((shown, folders)) = &scope {
         let names: Vec<String> = folders.iter().map(|f| printable(f)).collect();
         eprintln!(
@@ -149,7 +181,9 @@ pub fn run_in(
         collections: to_read,
         snippets,
         tenant_with_folders: sides.iter().flatten().any(Snapshot::limited_with_tenant),
-    };
+        only_snippets: Vec::new(),
+    }
+    .with_snippets(&limited);
     for ((slot, client), arg) in sides.iter_mut().zip(clients).zip([a, b]) {
         if let Some((name, (mut client, tsg_id))) = client {
             let pulled = export::pull(&mut client, &tsg_id, wanted, &reading, Purpose::Diff)
@@ -160,7 +194,7 @@ pub fn run_in(
     let [Some(a), Some(b)] = sides else {
         unreachable!("both sides were opened above");
     };
-    let report = compare_in(&a, &b, only, named.as_deref())?;
+    let report = compare_with(&a, &b, only, only_snippets, named.as_deref())?;
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -250,6 +284,24 @@ impl Snapshot {
     pub fn limited_with_tenant(&self) -> bool {
         let m = &self.manifest;
         m.converted_from.is_some() && !m.filter.is_empty() && m.tenant.is_some()
+    }
+
+    /// True for a side that holds snippets and no folder: an export
+    /// limited with `--snippet` and not with `--folder`, or a tenant that
+    /// was read for such a comparison.
+    pub fn snippets_alone(&self) -> bool {
+        let m = &self.manifest;
+        !m.snippet_filter.is_empty()
+            && m.filter.is_empty()
+            && m.folders.is_empty()
+            && m.skipped_folders.is_empty()
+    }
+
+    /// False when this side was limited with `--snippet` to other snippets
+    /// than `name`, so it says nothing about that one.
+    pub fn covers_snippet(&self, name: &str) -> bool {
+        let limit = &self.manifest.snippet_filter;
+        limit.is_empty() || limit.iter().any(|n| n == name)
     }
 
     pub fn limited_to(&self) -> Option<(String, Vec<String>)> {
@@ -628,6 +680,9 @@ impl Snapshot {
     /// True when this side's tenant has no snippet called `name`: the side
     /// holds the snippet definitions, and none has that name.
     fn lacks_snippet(&self, name: &str) -> Result<bool> {
+        if !self.covers_snippet(name) {
+            return Ok(false);
+        }
         let Some(defined) = self.snippet_definitions()? else {
             return Ok(false);
         };
@@ -728,6 +783,8 @@ impl Snapshot {
     fn why_absent(&self, folder: &str) -> Absent {
         if self.manifest.skipped_folders.iter().any(|s| s == folder) {
             Absent::Skipped
+        } else if self.snippets_alone() {
+            Absent::SnippetsAlone
         } else if !self.manifest.filter.is_empty() {
             Absent::NotSelected
         } else if self.manifest.before_discovery {
@@ -904,6 +961,8 @@ enum Absent {
     Skipped,
     /// The export was limited with `--folder` to other folders.
     NotSelected,
+    /// The export was limited with `--snippet` and holds no folder.
+    SnippetsAlone,
     /// The snapshot was written before item 8, when an export covered only
     /// the folders its manifest lists.
     BeforeDiscovery,
@@ -1020,6 +1079,9 @@ pub struct Position {
 pub enum Why {
     FolderSkipped(Which),
     FolderNotSelected(Which),
+    /// The side holds snippets and no folder (an export limited with
+    /// `--snippet` alone).
+    FolderInNoSnippetExport(Which),
     FolderBeforeDiscovery(Which),
     Collection(NoData, Which),
     /// The side does not record rule order; `None` when neither does.
@@ -1036,6 +1098,11 @@ pub enum Why {
     SnippetNotHeld(Which),
     /// The side's export recorded the snippet under `skipped_snippets`.
     SnippetSkipped(Which),
+    /// The side was limited with `--snippet` to other snippets.
+    SnippetNotSelected(Which),
+    /// A snippet that was named with `--snippet` and that neither side
+    /// holds.
+    SnippetOnNeitherSide,
     /// The side holds snippet rules, but none of this rule collection: it
     /// was written before item 18, or its export did not read that
     /// rulebase.
@@ -1082,6 +1149,12 @@ pub fn not_served(collection: &str) -> String {
         bound_folders(bound)
     )
 }
+
+/// The error for `--snippet` next to a `--collection` selection of which a
+/// snippet holds nothing.
+pub const NO_SNIPPET_COLLECTION: &str =
+    "--snippet was given, and none of the collections named with --collection exists in a \
+     snippet, so there is nothing to compare or plan";
 
 /// What a `?` line says about a selected collection neither side holds.
 pub const NOT_HELD: &str = "neither side holds this collection, not compared";
@@ -1197,15 +1270,28 @@ pub fn compare(a: &Snapshot, b: &Snapshot, only: &[String]) -> Result<Report> {
 /// than the default set, as an export decides it. A selected collection
 /// that neither side holds gets one `NotHeld` item, so a narrow comparison
 /// of nothing does not end in `no differences`.
+#[cfg(test)]
 pub fn compare_in(
     a: &Snapshot,
     b: &Snapshot,
     only: &[String],
     collections: Option<&[&'static Collection]>,
 ) -> Result<Report> {
+    compare_with(a, b, only, &[], collections)
+}
+
+/// As `compare_in`, limited to the snippets `snippets` names when it is not
+/// empty (see `compare_selected`).
+pub fn compare_with(
+    a: &Snapshot,
+    b: &Snapshot,
+    only: &[String],
+    snippets: &[String],
+    collections: Option<&[&'static Collection]>,
+) -> Result<Report> {
     let every: Vec<&'static Collection> = client::all_collections().collect();
     let whole = collections.is_none_or(client::covers_default);
-    compare_scoped(a, b, only, collections.unwrap_or(&every), whole)
+    compare_selected(a, b, only, snippets, collections.unwrap_or(&every), whole)
 }
 
 /// Compares the collections `in_scope`, and tenant-level config when
@@ -1213,23 +1299,47 @@ pub fn compare_in(
 /// scope that neither side holds gets a `NotHeld` item. Inside a snippet
 /// the collections of `in_scope` that exist in one are compared
 /// (`client::snippet_collections`).
-pub fn compare_scoped(
+/// With a selection of snippets: when `snippets` holds
+/// a name, or a side holds snippets and no folder (an export limited with
+/// `--snippet` alone, whose names then are the selection), the comparison
+/// covers those snippets, their definitions when `whole` is set, and the
+/// folders `only` names: no folder when `only` is empty, and nothing else
+/// of the tenant level. What the selection leaves out gets no line. A
+/// selected snippet neither side holds gets a `?` line.
+pub fn compare_selected(
     a: &Snapshot,
     b: &Snapshot,
     only: &[String],
+    snippets: &[String],
     in_scope: &[&'static Collection],
     whole: bool,
 ) -> Result<Report> {
     let of_snippets = client::snippet_collections(in_scope);
     let (man_a, man_b) = (&a.manifest, &b.manifest);
-    let folders = folders_to_diff(man_a, man_b, only)?;
+    let implied: BTreeSet<String> = [a, b]
+        .into_iter()
+        .filter(|side| side.snippets_alone())
+        .flat_map(|side| side.manifest.snippet_filter.iter().cloned())
+        .collect();
+    let chosen: Option<BTreeSet<String>> = match (snippets, implied.is_empty()) {
+        ([], true) => None,
+        ([], false) => Some(implied),
+        (named, _) => Some(named.iter().cloned().collect()),
+    };
+    let folders = match (&chosen, only) {
+        (Some(_), []) => Vec::new(),
+        _ => folders_to_diff(man_a, man_b, only)?,
+    };
     let mut items = Vec::new();
     let mut warnings = Vec::new();
     if !whole {
         for c in in_scope {
             if !man_a.may_hold(c.name) && !man_b.may_hold(c.name) {
                 items.push(Item::NotHeld { collection: c.name });
-            } else if !c.bound_to.is_empty() && !folders.iter().any(|f| c.serves(f)) {
+            } else if !c.bound_to.is_empty()
+                && !folders.iter().any(|f| c.serves(f))
+                && (chosen.is_none() || of_snippets.is_empty())
+            {
                 items.push(Item::NotServed { collection: c.name });
             }
         }
@@ -1248,6 +1358,7 @@ pub fn compare_scoped(
             let why = match lacks.why_absent(folder) {
                 Absent::Skipped => Some(Why::FolderSkipped(lacks_side)),
                 Absent::NotSelected => Some(Why::FolderNotSelected(lacks_side)),
+                Absent::SnippetsAlone => Some(Why::FolderInNoSnippetExport(lacks_side)),
                 Absent::BeforeDiscovery => Some(Why::FolderBeforeDiscovery(lacks_side)),
                 Absent::NotInTenant => None,
             };
@@ -1353,15 +1464,20 @@ pub fn compare_scoped(
             b,
             &folders,
             !only.is_empty(),
+            chosen.as_ref(),
             &of_snippets,
             &mut items,
             &mut warnings,
         )?;
     }
     // Tenant-level config belongs to no folder and no collection, so a
-    // comparison limited to some of either leaves it out.
-    if only.is_empty() && whole {
-        compare_tenant(a, b, &mut items, &mut warnings)?;
+    // comparison limited to some of either leaves it out. A selection of
+    // snippets takes the definitions of those snippets along.
+    match &chosen {
+        Some(names) if whole => compare_definitions(a, b, names, &mut items, &mut warnings)?,
+        Some(_) => {}
+        None if only.is_empty() && whole => compare_tenant(a, b, &mut items, &mut warnings)?,
+        None => {}
     }
     let converted = |m: &Manifest| m.converted_from.is_some();
     match (converted(man_a), converted(man_b)) {
@@ -1435,20 +1551,39 @@ fn only_converted(items: Vec<Item>, conv: Which) -> Vec<Item> {
 /// deleted: a side written before snippet rules were exported gets one
 /// `SnippetNotCompared` item for all of them, and a snippet one side holds
 /// and the other skipped or does not name gets one of its own.
+#[allow(clippy::too_many_arguments)]
 fn compare_snippets(
     a: &Snapshot,
     b: &Snapshot,
     folders: &[&str],
     marked_only: bool,
+    chosen: Option<&BTreeSet<String>>,
     of_snippets: &[&'static Collection],
     items: &mut Vec<Item>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
-    let mut names = a.snippets_in_scope(folders, marked_only)?;
-    names.extend(b.snippets_in_scope(folders, marked_only)?);
+    // With a selection, the snippets that follow the compared folders and
+    // the selected ones; without folders, the selected ones alone.
+    let mut names = match (chosen, folders) {
+        (Some(_), []) => BTreeSet::new(),
+        _ => {
+            let mut names = a.snippets_in_scope(folders, marked_only)?;
+            names.extend(b.snippets_in_scope(folders, marked_only)?);
+            names
+        }
+    };
+    names.extend(chosen.into_iter().flatten().cloned());
+    let on_neither_side = |name: &String| Item::SnippetNotCompared {
+        snippet: Some(name.clone()),
+        collection: None,
+        why: Why::SnippetOnNeitherSide,
+    };
     let lacking = match (&a.manifest.snippets, &b.manifest.snippets) {
         (Some(_), Some(_)) => None,
-        (None, None) => return Ok(()),
+        (None, None) => {
+            items.extend(chosen.into_iter().flatten().map(on_neither_side));
+            return Ok(());
+        }
         (None, Some(_)) => Some(Which::A),
         (Some(_), None) => Some(Which::B),
     };
@@ -1544,14 +1679,25 @@ fn compare_snippets(
                 (SnippetRules::new(), rules)
             }
             (SnippetState::Held(_), SnippetState::Absent) => {
-                items.push(not_compared(Why::SnippetNotHeld(Which::B)));
+                items.push(not_compared(match b.covers_snippet(&name) {
+                    true => Why::SnippetNotHeld(Which::B),
+                    false => Why::SnippetNotSelected(Which::B),
+                }));
                 continue;
             }
             (SnippetState::Absent, SnippetState::Held(_)) => {
-                items.push(not_compared(Why::SnippetNotHeld(Which::A)));
+                items.push(not_compared(match a.covers_snippet(&name) {
+                    true => Why::SnippetNotHeld(Which::A),
+                    false => Why::SnippetNotSelected(Which::A),
+                }));
                 continue;
             }
-            _ => continue,
+            _ => {
+                if chosen.is_some_and(|names| names.contains(&name)) {
+                    items.push(on_neither_side(&name));
+                }
+                continue;
+            }
         };
         let of = |rules: &SnippetRules, c: &Collection| -> Vec<Value> {
             let found = rules.iter().find(|(held, _)| held.name == c.name);
@@ -1574,6 +1720,66 @@ fn compare_snippets(
             diff_order(&place, &la, &lb, items);
         }
     }
+    Ok(())
+}
+
+/// Compares the definitions of the snippets `names` holds, which is the
+/// tenant-level part of a comparison limited to some snippets. A side
+/// without the definitions gets one `?` line when the other side defines
+/// one of those snippets.
+fn compare_definitions(
+    a: &Snapshot,
+    b: &Snapshot,
+    names: &BTreeSet<String>,
+    items: &mut Vec<Item>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let api = &scope::SETUP;
+    let Some(c) = api.collection(scope::SETUP_SNIPPETS) else {
+        return Ok(());
+    };
+    let selected = |found: Vec<Value>| -> Vec<Value> {
+        let named = |v: &Value| {
+            c.name_of(v)
+                .is_some_and(|n| names.contains(n) && a.covers_snippet(n) && b.covers_snippet(n))
+        };
+        found.into_iter().filter(named).collect()
+    };
+    let lack = |have: &TenantHave, side: Which| match have {
+        TenantHave::NoTenantData => (None, Why::TenantNotExported(side)),
+        TenantHave::ApiNotExported => (None, Why::TenantApiNotExported(side)),
+        TenantHave::Not(no) => (Some(c.name), Why::Collection(*no, side)),
+        TenantHave::Items(_) => (Some(c.name), Why::Collection(NoData::NotExported, side)),
+    };
+    let (items_a, items_b) = match (a.tenant_have(api, c)?, b.tenant_have(api, c)?) {
+        (TenantHave::Items(items_a), TenantHave::Items(items_b)) => (items_a, items_b),
+        (have_a, have_b) => {
+            let one_sided = match (have_a, have_b) {
+                (TenantHave::Items(held), other) => Some((held, other, Which::B)),
+                (other, TenantHave::Items(held)) => Some((held, other, Which::A)),
+                _ => None,
+            };
+            if let Some((held, other, side)) = one_sided {
+                if !selected(held).is_empty() {
+                    let (collection, why) = lack(&other, side);
+                    items.push(Item::TenantNotCompared {
+                        api: api.name.to_string(),
+                        collection,
+                        why,
+                    });
+                }
+            }
+            return Ok(());
+        }
+    };
+    let place = Place {
+        folder: api.name.to_string(),
+        collection: c.name,
+        scope: Scope::Tenant,
+    };
+    let la = a.load(selected(items_a), &place, false, warnings)?;
+    let lb = b.load(selected(items_b), &place, false, warnings)?;
+    diff_collection(&place, &la, &lb, (false, false), items);
     Ok(())
 }
 
@@ -1651,6 +1857,20 @@ fn compare_tenant(
                 folder: api.name.to_string(),
                 collection: c.name,
                 scope: Scope::Tenant,
+            };
+            // A side that was limited with `--snippet` defines only the
+            // snippets it names, so no other definition is compared.
+            let definitions = scope::SETUP.collection(scope::SETUP_SNIPPETS);
+            let (items_a, items_b) = match definitions.is_some_and(|d| std::ptr::eq(d, c)) {
+                false => (items_a, items_b),
+                true => {
+                    let covered = |v: &Value| {
+                        c.name_of(v)
+                            .is_none_or(|n| a.covers_snippet(n) && b.covers_snippet(n))
+                    };
+                    let keep = |found: Vec<Value>| found.into_iter().filter(covered).collect();
+                    (keep(items_a), keep(items_b))
+                }
             };
             let la = a.load(items_a, &place, false, warnings)?;
             let lb = b.load(items_b, &place, false, warnings)?;
@@ -2067,6 +2287,11 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
             "not exported to {} (that export was limited with --folder), not compared",
             shown(s)
         ),
+        Why::FolderInNoSnippetExport(s) => format!(
+            "not exported to {} (that export was limited with --snippet and holds no folder), \
+             not compared",
+            shown(s)
+        ),
         Why::FolderBeforeDiscovery(s) => format!(
             "not exported to {} (written before folder discovery, when an export \
                  covered only the folders it lists), not compared",
@@ -2112,6 +2337,12 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
             "not available in {} (the API did not list it), not compared",
             shown(s)
         ),
+        Why::SnippetNotSelected(s) => format!(
+            "not exported to {} (that export was limited with --snippet to other snippets), \
+             not compared",
+            shown(s)
+        ),
+        Why::SnippetOnNeitherSide => "neither side holds this snippet, not compared".to_string(),
         Why::SnippetCollectionNotExported(s) => format!(
             "not exported to {} (its snippets hold no file of this collection), not compared",
             shown(s)
@@ -2846,6 +3077,7 @@ mod tests {
             snippets: None,
             tenant: None,
             converted_from: None,
+            snippet_filter: Vec::new(),
         };
         Snapshot::pulled(
             shown,
@@ -4386,7 +4618,7 @@ mod tests {
             };
             let collections: Vec<String> = collections.iter().map(|c| c.to_string()).collect();
             let mut out = Vec::new();
-            let result = run_in(a, b, &[], &collections, &mut connect, &mut out);
+            let result = run_in(a, b, &[], &collections, &[], &mut connect, &mut out);
             (result, String::from_utf8(out).unwrap())
         }
 
@@ -4558,6 +4790,7 @@ mod tests {
                 }),
                 tenant: None,
                 converted_from: None,
+                snippet_filter: Vec::new(),
             };
             let mut files: Vec<(String, &'static str, Vec<Value>)> = EXPORT_PATHS
                 .iter()
@@ -4798,6 +5031,7 @@ mod tests {
                 snippets: None,
                 tenant: None,
                 converted_from: None,
+                snippet_filter: Vec::new(),
             };
             Snapshot::pulled(
                 shown,
@@ -5255,6 +5489,263 @@ mod tests {
             assert!(!result.unwrap());
             assert_eq!(lines(&out)[2], "M Service Connections/bgp-routing/settings");
             assert!(!out.contains("tcp-settings"), "{out}");
+        }
+    }
+
+    mod snippet_selection {
+        use super::*;
+        use crate::snapshot::{SnippetEntry, Snippets, TenantEntry};
+
+        fn tag(name: &str, snippet: &str, color: &str) -> Value {
+            json!({"name": name, "snippet": snippet, "color": color})
+        }
+
+        fn definition(name: &str) -> Value {
+            json!({"name": name, "description": "", "enable_prefix": false})
+        }
+
+        /// A side with the folder `Shared` and one tag in it, the snippets
+        /// `held` with their tags, a label, and the definitions `defined`.
+        fn full(shown: &str, held: Vec<(&str, Vec<Value>)>, defined: &[&str]) -> Snapshot {
+            let folder_tag = json!({"name": shown, "folder": "Shared"});
+            let mut snap = memory(shown, vec![folder_tag]);
+            let Source::Memory(files) = &mut snap.source else {
+                panic!("memory builds a snapshot in memory")
+            };
+            let mut data = Snippets {
+                collections: vec!["tags".to_string()],
+                ..Snippets::default()
+            };
+            for (name, tags) in held {
+                data.exported.push(SnippetEntry {
+                    name: name.to_string(),
+                    dir: name.to_string(),
+                });
+                files.insert((snapshot::snippet_dir(name), "tags".to_string()), tags);
+            }
+            snap.manifest.snippets = Some(data);
+            let api = &scope::SETUP;
+            let dir = snapshot::tenant_dir(api.name);
+            let label = json!({"name": shown});
+            files.insert((dir.clone(), "labels".to_string()), vec![label]);
+            let definitions = defined.iter().map(|n| definition(n)).collect();
+            files.insert((dir.clone(), "snippets".to_string()), definitions);
+            files.insert((dir, "folders".to_string()), Vec::new());
+            snap.manifest.tenant = Some(vec![TenantEntry {
+                api: api.name.to_string(),
+                collections: api.collections.iter().map(|c| c.name.to_string()).collect(),
+                unavailable: Vec::new(),
+            }]);
+            snap
+        }
+
+        /// What `export --snippet` writes for `names`: no folder, the
+        /// snippets `held`, and the definitions `defined` among the names.
+        fn limited(
+            shown: &str,
+            names: &[&str],
+            held: Vec<(&str, Vec<Value>)>,
+            defined: &[&str],
+        ) -> Snapshot {
+            let mut snap = full(shown, held, defined);
+            snap.manifest.folders.clear();
+            snap.manifest.snippet_filter = names.iter().map(|n| n.to_string()).collect();
+            let Source::Memory(files) = &mut snap.source else {
+                panic!("memory builds a snapshot in memory")
+            };
+            files.retain(|(dir, name), _| {
+                dir.starts_with("snippets/") || (dir == "tenant/setup" && name == "snippets")
+            });
+            snap.manifest.tenant = Some(vec![TenantEntry {
+                api: scope::SETUP.name.to_string(),
+                collections: vec!["snippets".to_string()],
+                unavailable: Vec::new(),
+            }]);
+            snap
+        }
+
+        fn body(a: &Snapshot, b: &Snapshot, only: &[&str], snippets: &[&str]) -> Vec<String> {
+            let strings = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+            let report = compare_with(a, b, &strings(only), &strings(snippets), None).unwrap();
+            let text = render(&report);
+            text.lines().skip(2).map(str::to_string).collect()
+        }
+
+        /// A snapshot of one snippet says nothing about the folders, the
+        /// other snippets, the labels, or the other definitions of the
+        /// tenant it came from, so none of them is a difference.
+        #[test]
+        fn a_snapshot_of_one_snippet_is_compared_in_that_snippet_alone() {
+            let part = limited(
+                "part",
+                &["mine"],
+                vec![("mine", vec![tag("x", "mine", "Red")])],
+                &["mine"],
+            );
+            let whole = full(
+                "whole",
+                vec![
+                    ("mine", vec![tag("x", "mine", "Blue")]),
+                    ("other", vec![tag("y", "other", "Red")]),
+                ],
+                &["mine", "other"],
+            );
+            let lines = body(&part, &whole, &[], &[]);
+            assert_eq!(lines[0], "M snippet mine/tags/x", "{lines:#?}");
+            let marked: Vec<&String> = lines
+                .iter()
+                .filter(|l| {
+                    ["A ", "D ", "M ", "O ", "? ", "folder "]
+                        .iter()
+                        .any(|p| l.starts_with(p))
+                })
+                .collect();
+            assert_eq!(marked.len(), 1, "{lines:#?}");
+            let lines = body(&whole, &part, &[], &[]);
+            assert_eq!(lines[0], "M snippet mine/tags/x", "{lines:#?}");
+            // Equal in the snippet: nothing to report.
+            let same = full(
+                "same",
+                vec![
+                    ("mine", vec![tag("x", "mine", "Red")]),
+                    ("other", vec![tag("y", "other", "Red")]),
+                ],
+                &["mine", "other"],
+            );
+            assert_eq!(body(&part, &same, &[], &[]), ["no differences"]);
+        }
+
+        /// A side that looked for the snippet and holds its definitions
+        /// without it has no such snippet, which is a real difference.
+        #[test]
+        fn a_snippet_the_other_tenant_lacks_is_compared_with_nothing() {
+            let part = limited(
+                "part",
+                &["mine"],
+                vec![("mine", vec![tag("x", "mine", "Red")])],
+                &["mine"],
+            );
+            let without = limited("tenant:b", &["mine"], Vec::new(), &[]);
+            let lines = body(&without, &part, &[], &[]);
+            assert_eq!(
+                &lines[..2],
+                ["A snippet mine/tags/x", "A tenant setup/snippets/mine"],
+                "{lines:#?}"
+            );
+        }
+
+        /// An export of a folder and a named snippet defines only that
+        /// snippet. The other definitions of a whole export are not
+        /// compared with it, and no other snippet is read as deleted.
+        #[test]
+        fn a_side_limited_to_other_snippets_says_nothing_about_this_one() {
+            let mut part = limited(
+                "part",
+                &["mine"],
+                vec![("mine", vec![tag("x", "mine", "Red")])],
+                &["mine"],
+            );
+            part.manifest.folders.push(FolderEntry::plain("Shared"));
+            part.manifest.filter = vec!["Shared".to_string()];
+            let Source::Memory(files) = &mut part.source else {
+                panic!("memory builds a snapshot in memory")
+            };
+            let folder_tag = json!({"name": "whole", "folder": "Shared"});
+            files.insert(("Shared".to_string(), "tags".to_string()), vec![folder_tag]);
+            assert!(!part.snippets_alone());
+            let whole = full(
+                "whole",
+                vec![
+                    ("mine", vec![tag("x", "mine", "Red")]),
+                    ("other", vec![tag("y", "other", "Red")]),
+                ],
+                &["mine", "other"],
+            );
+            let lines = body(&part, &whole, &[], &[]);
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| !l.starts_with("A ") && !l.starts_with("D ")),
+                "{lines:#?}"
+            );
+            let other = "? snippet other: not exported to part (that export was limited with \
+                         --snippet to other snippets), not compared";
+            assert!(lines.iter().any(|l| l == other), "{lines:#?}");
+        }
+
+        #[test]
+        fn a_named_snippet_limits_a_comparison_of_two_whole_sides() {
+            let side = |shown: &str, color: &str| {
+                full(
+                    shown,
+                    vec![
+                        ("mine", vec![tag("x", "mine", color)]),
+                        ("other", vec![tag("y", "other", color)]),
+                    ],
+                    &["mine", "other"],
+                )
+            };
+            let (a, b) = (side("a", "Red"), side("b", "Blue"));
+            let lines = body(&a, &b, &[], &["mine"]);
+            assert_eq!(lines[0], "M snippet mine/tags/x", "{lines:#?}");
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l.contains("other") || l.contains("Shared") || l.contains("labels")),
+                "{lines:#?}"
+            );
+            // With a folder, that folder is compared too.
+            let lines = body(&a, &b, &["Shared"], &["mine"]);
+            assert!(lines.contains(&"D Shared/tags/a".to_string()), "{lines:#?}");
+            assert!(
+                lines.contains(&"M snippet mine/tags/x".to_string()),
+                "{lines:#?}"
+            );
+            assert!(!lines.iter().any(|l| l.contains("other")), "{lines:#?}");
+        }
+
+        /// Nothing compared is never `no differences`.
+        #[test]
+        fn a_named_snippet_neither_side_holds_gets_a_line() {
+            let side = |shown: &str| full(shown, vec![("mine", Vec::new())], &["mine"]);
+            let (a, b) = (side("a"), side("b"));
+            let strings = vec!["nope\u{1b}".to_string()];
+            let report = compare_with(&a, &b, &[], &strings, None).unwrap();
+            assert!(!report.clean());
+            let text = render(&report);
+            assert!(
+                text.contains(
+                    "? snippet nope\\u{1b}: neither side holds this snippet, not compared\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains("no differences in what was compared"),
+                "{text}"
+            );
+            // Also when neither side has any snippet data.
+            let (a, b) = (memory("a", Vec::new()), memory("b", Vec::new()));
+            let report = compare_with(&a, &b, &[], &["nope".to_string()], None).unwrap();
+            assert_eq!(report.not_compared(), 1, "{:?}", report.items);
+        }
+
+        #[test]
+        fn a_selection_of_collections_no_snippet_holds_is_a_usage_error() {
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                panic!("no connection is made");
+            };
+            let mut out = Vec::new();
+            let err = run_in(
+                "tenant:a",
+                "tenant:b",
+                &[],
+                &["remote-networks".to_string()],
+                &["mine".to_string()],
+                &mut connect,
+                &mut out,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(NO_SNIPPET_COLLECTION), "{err}");
         }
     }
 

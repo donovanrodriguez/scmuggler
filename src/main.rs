@@ -108,6 +108,12 @@ enum Command {
         /// table in docs/collections.md)
         #[arg(long = "collection", value_name = "NAME")]
         collections: Vec<String>,
+        /// Export this snippet (repeatable): its objects, its rules, and
+        /// its definition. Without --folder nothing else is exported, no
+        /// folder and no other tenant-level config; with --folder the named
+        /// folders are exported as well. The name must match exactly
+        #[arg(long = "snippet", value_name = "NAME")]
+        snippets: Vec<String>,
         /// List requests sent at the same time while a folder is read, from
         /// 1 to 8. Each of them goes over a connection that stays open for
         /// the list requests of that folder
@@ -136,6 +142,11 @@ enum Command {
         /// the snapshot on the other side holds
         #[arg(long = "collection", value_name = "NAME")]
         collections: Vec<String>,
+        /// Compare only this snippet (repeatable) and its definition, and
+        /// the folders --folder names, if any. A tenant side then reads no
+        /// other snippet and, without --folder, no folder
+        #[arg(long = "snippet", value_name = "NAME")]
+        snippets: Vec<String>,
         /// List requests sent at the same time while a folder is read, from
         /// 1 to 8. Each of them goes over a connection that stays open for
         /// the list requests of that folder
@@ -160,6 +171,13 @@ enum Command {
         /// because the reference check needs them
         #[arg(long = "collection", value_name = "NAME")]
         collections: Vec<String>,
+        /// Plan operations only for this snippet of the snapshot
+        /// (repeatable): its objects, its rules, and its definition. The
+        /// tenant is read for these snippets and for the folders they are
+        /// attached to and the folders below those, because the reference
+        /// check needs them. No folder, label, or other snippet is written
+        #[arg(long = "snippet", value_name = "NAME")]
+        snippets: Vec<String>,
         /// Send the plan to the tenant after printing it. Asks for a `y` when
         /// run in a terminal; anywhere else it also needs --yes. Stops at
         /// the first operation that fails and reports what was applied.
@@ -274,10 +292,16 @@ fn main() -> ExitCode {
         b,
         folders,
         collections,
+        snippets,
         jobs,
     } = &cli.command
     {
-        return diff_status(a, b, folders, collections, (*jobs).into(), &load);
+        let limits = (
+            folders.as_slice(),
+            collections.as_slice(),
+            snippets.as_slice(),
+        );
+        return diff_status(a, b, limits, (*jobs).into(), &load);
     }
     match run(cli.command, &load) {
         Ok(()) => ExitCode::SUCCESS,
@@ -306,8 +330,7 @@ fn trace_values_warning(file: Option<&std::path::Path>) -> String {
 fn diff_status(
     a: &str,
     b: &str,
-    folders: &[String],
-    collections: &[String],
+    (folders, collections, snippets): (&[String], &[String], &[String]),
     jobs: usize,
     load: &dyn Fn() -> Result<Config>,
 ) -> ExitCode {
@@ -318,7 +341,7 @@ fn diff_status(
         Ok((client, tenant.tsg_id.clone()))
     };
     let out = &mut std::io::stdout().lock();
-    match diff::run_in(a, b, folders, collections, &mut connect, out) {
+    match diff::run_in(a, b, folders, collections, snippets, &mut connect, out) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(EXIT_DIFFERENT),
         Err(e) => {
@@ -377,8 +400,17 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             out,
             folders,
             collections,
+            snippets,
             jobs,
-        } => export::run(&load()?, &tenant, &out, &folders, &collections, jobs.into()),
+        } => export::run(
+            &load()?,
+            &tenant,
+            &out,
+            &folders,
+            &collections,
+            &snippets,
+            jobs.into(),
+        ),
         Command::Diff { .. } => unreachable!("diff is handled in main"),
         Command::Convert {
             from,
@@ -410,6 +442,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             from,
             map_folders,
             collections,
+            snippets,
             apply,
             yes,
             jobs,
@@ -434,6 +467,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
                 &import::Limits {
                     map_folders: &map_folders,
                     collections: &collections,
+                    snippets: &snippets,
                 },
                 mode,
                 &mut connect,

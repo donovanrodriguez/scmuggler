@@ -1,0 +1,6 @@
+- description: ""
+  enable_prefix: false
+  name: mine
+- description: ""
+  enable_prefix: false
+  name: other

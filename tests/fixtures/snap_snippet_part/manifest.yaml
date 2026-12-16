@@ -1,0 +1,20 @@
+attached_snippets: []
+collections:
+  - tags
+exported_at: "2026-12-16T00:00:00Z"
+folders: []
+snippet_collections:
+  - tags
+snippet_filter:
+  - mine
+snippets:
+  - dir: mine
+    name: mine
+tenant:
+  - api: setup
+    collections:
+      - snippets
+  - api: Limited_To_Snippets
+    collections: []
+tool_version: "0.1.0"
+tsg_id: "1111111111"
