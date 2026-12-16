@@ -8,7 +8,8 @@
 //! [tenants.prod]
 //! tsg_id = "1234567890"
 //! client_id = "svc-scmuggler@1234567890.iam.panserviceaccount.com"
-//! client_secret_env = "SCMUGGLER_PROD_SECRET"   # read from env, not stored here
+//! client_secret_env = "SCMUGGLER_PROD_SECRET"   # read from env, not stored here;
+//!                                              # optional, this name is the default
 //!
 //! [tenants.lab]
 //! tsg_id = "0987654321"
@@ -114,13 +115,30 @@ impl Config {
             let tenant = Tenant {
                 tsg_id: field("tsg_id")?,
                 client_id: field("client_id")?,
-                client_secret_env: field("client_secret_env")?,
+                client_secret_env: match fields.get("client_secret_env") {
+                    Some(_) => field("client_secret_env")?,
+                    None => default_secret_env(name),
+                },
                 region,
             };
             tenants.insert(name.clone(), tenant);
         }
         Ok(Config { tenants })
     }
+}
+
+/// The variable a tenant's client secret is read from when its table has no
+/// `client_secret_env`: `SCMUGGLER_<NAME>_SECRET`, with the tenant name in
+/// upper case and `_` for every character that is no ASCII letter or digit.
+fn default_secret_env(tenant: &str) -> String {
+    let name: String = tenant
+        .chars()
+        .map(|c| match c.is_ascii_alphanumeric() {
+            true => c.to_ascii_uppercase(),
+            false => '_',
+        })
+        .collect();
+    format!("SCMUGGLER_{name}_SECRET")
 }
 
 /// Tenant names and field values are printed by `tenants`, `check`, and in
@@ -190,6 +208,26 @@ fn parse(raw: &str) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tenant_without_client_secret_env_reads_a_variable_named_after_it() {
+        let config = parse(
+            "[tenants.lab]\ntsg_id = \"1\"\nclient_id = \"a\"\n\
+             [tenants.\"us-east.prod 2\"]\ntsg_id = \"2\"\nclient_id = \"b\"\n\
+             [tenants.named]\ntsg_id = \"3\"\nclient_id = \"c\"\nclient_secret_env = \"X\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.tenant("lab").unwrap().client_secret_env,
+            "SCMUGGLER_LAB_SECRET"
+        );
+        assert_eq!(
+            config.tenant("us-east.prod 2").unwrap().client_secret_env,
+            "SCMUGGLER_US_EAST_PROD_2_SECRET"
+        );
+        assert_eq!(config.tenant("named").unwrap().client_secret_env, "X");
+        assert_eq!(default_secret_env("é1"), "SCMUGGLER__1_SECRET");
+    }
 
     fn tenant(tsg_id: &str, client_id: &str, env: &str) -> Tenant {
         Tenant {
@@ -310,10 +348,6 @@ mod tests {
             (
                 "[tenants]\nlab = \"x\"\n",
                 "must be a table, but the one at line 2, column 7 is not",
-            ),
-            (
-                "# c\n[tenants.lab]\ntsg_id = \"1\"\nclient_id = \"a\"\n",
-                "the tenant table at line 2 has no `client_secret_env`",
             ),
             (
                 "[tenants.lab]\nclient_id = \"a\"\nclient_secret_env = \"X\"\n",

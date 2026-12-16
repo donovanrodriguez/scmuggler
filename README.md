@@ -74,8 +74,10 @@ the test suite, which never contacts a tenant.
    tenant hierarchy with its region). Without it those two products are not
    asked and are recorded as not available, with a warning.
 3. Put each client secret into the environment variable that
-   `client_secret_env` names. Secrets never go into the config file or this
-   repository.
+   `client_secret_env` names. The key is optional: without it the variable
+   is `SCMUGGLER_<TENANT>_SECRET`, with the tenant name in upper case and
+   `_` for any character that is no letter or digit (`SCMUGGLER_PROD_SECRET`
+   for `prod`). Secrets never go into the config file or this repository.
 4. Check the credentials with `scmuggler check --tenant prod`.
 
 The config file is read with a small TOML parser. It accepts
