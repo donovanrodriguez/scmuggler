@@ -2912,3 +2912,148 @@ fn the_predefined_key_and_its_marker_must_come_together() {
         assert!(out.stdout.is_empty());
     }
 }
+
+/// Review of item 32. `mine` is a custom snippet with objects in the first
+/// snapshot, and a locked (read-only) snippet of the tenant the second
+/// snapshot was exported from, as a snippet that one tenant shares with
+/// another is. Both snapshots leave predefined content out. The first
+/// side's own snippet and its copies in the folder are taken out of the
+/// comparison, and because that side "left the content out itself", no
+/// `?` line says so: the user's objects of `mine` drop out unseen.
+#[test]
+fn rev32_a_custom_snippet_that_the_other_side_locks_is_not_dropped_without_a_line() {
+    let own = scratch_copy("snap_predefined_left", "rev32-own-snippet");
+    let locked = scratch_copy("snap_predefined_left", "rev32-locked-snippet");
+    let edit = |file: &str, from: &str, to: &str| {
+        let path = locked.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{file}: {text}");
+        std::fs::write(&path, text.replace(from, to)).unwrap();
+    };
+    edit(
+        "manifest.yaml",
+        "predefined_snippets:\n  - default\n",
+        "predefined_snippets:\n  - default\n  - mine\n",
+    );
+    edit(
+        "manifest.yaml",
+        "snippets:\n  - dir: mine\n    name: mine\n",
+        "snippets: []\n",
+    );
+    std::fs::remove_dir_all(locked.join("snippets")).unwrap();
+    edit(
+        "All/tags.yaml",
+        "- color: Blue\n  folder: All\n  name: custom-copy\n  snippet: mine\n",
+        "",
+    );
+    std::fs::write(locked.join("tenant/setup/snippets.yaml"), "[]\n").unwrap();
+
+    let (lines, status) = body_of(&own, &locked, &[]);
+    assert_eq!(status, Some(1), "{lines:#?}");
+    // The object of the user's snippet is either compared or named in a
+    // line that says it was not.
+    let about_objects =
+        |l: &String| l.contains("custom-copy") || (l.starts_with("? ") && l.contains("snippet"));
+    assert!(lines.iter().any(about_objects), "{lines:#?}");
+}
+
+/// Review of item 32. A manifest that lists under `predefined_snippets` a
+/// snippet it holds a directory of contradicts itself (a hand edit, or a
+/// merge of two manifests). It loads, and a real change in that snippet
+/// and in its folder copies then reads as `no differences`.
+#[test]
+fn rev32_a_manifest_that_locks_a_snippet_it_holds_does_not_hide_a_change() {
+    let a = scratch_copy("snap_predefined_left", "rev32-listed-a");
+    let b = scratch_copy("snap_predefined_left", "rev32-listed-b");
+    let edit = |file: &str, from: &str, to: &str| {
+        let path = b.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{file}: {text}");
+        std::fs::write(&path, text.replace(from, to)).unwrap();
+    };
+    edit(
+        "manifest.yaml",
+        "predefined_snippets:\n  - default\n",
+        "predefined_snippets:\n  - default\n  - mine\n",
+    );
+    edit("snippets/mine/tags.yaml", "color: Blue", "color: Green");
+    edit(
+        "All/tags.yaml",
+        "- color: Blue\n  folder: All\n  name: custom-copy",
+        "- color: Green\n  folder: All\n  name: custom-copy",
+    );
+    let out = scmuggler()
+        .args(["diff"])
+        .arg(&a)
+        .arg(&b)
+        .output()
+        .expect("run scmuggler");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    // Either the manifest is refused, or the change is shown or marked.
+    assert!(
+        out.status.code() != Some(0) && !stdout.contains("no differences\n"),
+        "{stdout}{stderr}"
+    );
+}
+
+/// The fix of the review above: the custom snippet that the other side
+/// locks gets a line for its objects and folder copies, and its definition
+/// gets a line of its own, so neither drops out unseen and neither is an
+/// add or a delete.
+#[test]
+fn a_custom_snippet_that_the_other_side_locks_gets_a_line_for_its_objects_and_its_definition() {
+    let own = scratch_copy("snap_predefined_left", "rev32-own-snippet-lines");
+    let locked = scratch_copy("snap_predefined_left", "rev32-locked-snippet-lines");
+    let edit = |file: &str, from: &str, to: &str| {
+        let path = locked.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{file}: {text}");
+        std::fs::write(&path, text.replace(from, to)).unwrap();
+    };
+    edit(
+        "manifest.yaml",
+        "predefined_snippets:\n  - default\n",
+        "predefined_snippets:\n  - default\n  - mine\n",
+    );
+    edit(
+        "manifest.yaml",
+        "snippets:\n  - dir: mine\n    name: mine\n",
+        "snippets: []\n",
+    );
+    std::fs::remove_dir_all(locked.join("snippets")).unwrap();
+    edit(
+        "All/tags.yaml",
+        "- color: Blue\n  folder: All\n  name: custom-copy\n  snippet: mine\n",
+        "",
+    );
+    std::fs::write(locked.join("tenant/setup/snippets.yaml"), "[]\n").unwrap();
+    edit(
+        "tenant/setup/left_out.yaml",
+        "snippets:\n  - default\n",
+        "snippets:\n  - default\n  - mine\n",
+    );
+
+    let (lines, status) = body_of(&own, &locked, &[]);
+    assert_eq!(status, Some(1), "{lines:#?}");
+    let starts = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
+    assert_eq!(starts("? snippet mine: "), 1, "{lines:#?}");
+    assert_eq!(starts("? tenant setup/snippets/mine: "), 1, "{lines:#?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("? snippet mine: ")
+            && l.contains("holds it as a custom snippet")
+            && l.contains("leaves it out as a predefined or read-only snippet")),
+        "{lines:#?}"
+    );
+    assert_eq!(starts("A "), 0, "{lines:#?}");
+    assert_eq!(starts("D "), 0, "{lines:#?}");
+    // Reversed, the lines name the same holder.
+    let (lines, _) = body_of(&locked, &own, &[]);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("? snippet mine: ")
+                && l.contains("rev32-own-snippet-lines holds")),
+        "{lines:#?}"
+    );
+}

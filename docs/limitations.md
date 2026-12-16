@@ -38,13 +38,27 @@ mislead.
   its owner. `--with-predefined` exports all of it.
 - With a snapshot that leaves predefined content out, `import` does not read
   the predefined and read-only snippets of the tenant. Their objects are in
-  the folder listings, which are read, but their rules are not, so a delete
-  of an own object that only a rule of such a snippet names is planned; the
-  plan says so in one `?` line when it deletes something, and
-  `--with-predefined` reads those rules. The plan also has no note any more
+  the folder listings, which are read. When the plan deletes something, the
+  rule collections of the locked snippets attached to the tenant's folders
+  are read too (ten more list requests for each such snippet) and the plan
+  is made again, so a delete that such a rule names is refused as before.
+  A locked snippet the API refuses to list gets the `?` line of a refused
+  snippet. The plan also has no note any more
   for an own object that names a predefined object the target tenant lacks
   (a snippet that is not attached there), because the snapshot does not hold
   the predefined object to compare with; the API refuses such a write.
+- An object that is locked on one side and the side's own on the other (a
+  flag that someone set or cleared, or a snippet that one tenant shares
+  with another, which is read-only there) is not compared: `diff` prints a
+  `?` line for it and `import` neither creates, changes, nor deletes it.
+  A snapshot written by the first version of this default has no
+  `left_out.yaml`, so it does not say which tenant-level objects it left
+  out; no object of that API that only the tenant holds is then planned as
+  a delete, each collection gets a `?` line, and an export into the same
+  directory writes the file.
+- An export without `--with-predefined` stops when the snapshot in `--out`
+  holds a custom snippet that the tenant now lists as predefined or
+  read-only; `--with-predefined` keeps it, or export to another directory.
 - A `diff` of a snapshot without predefined content against one with it
   says how much was left out of the comparison in one `?` line and exits
   with 1, also when nothing else differs. Which snippets count as predefined

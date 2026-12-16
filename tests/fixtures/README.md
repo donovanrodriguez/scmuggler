@@ -41,6 +41,9 @@ predefined catalog entry in the listing of `All`, the definition of that
 snippet, and a predefined DLP data pattern. `snap_predefined_left` is the
 same tenant as an export writes it by default: without those five things,
 with `predefined: left_out`, the name of the locked snippet under
-`predefined_snippets`, and the `tenant` entry `Without_Predefined`. Both
+`predefined_snippets`, the `tenant` entry `Without_Predefined`, and a
+`left_out.yaml` in each tenant-level directory that names the objects of
+each collection it left out (the predefined pattern and the definition of
+`default`). Both
 keep the custom snippet `mine`, its copy in `All`, the own tag, the custom
 pattern, and the folder definitions.

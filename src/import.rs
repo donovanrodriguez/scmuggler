@@ -1226,6 +1226,9 @@ fn plan_pass(
             Item::PredefinedNotCompared { .. } => {
                 notes.extend(diff::predefined_not_compared(item, &shown));
             }
+            Item::ShippedOnOneSide { .. } => {
+                notes.extend(diff::shipped_on_one_side(item, &shown));
+            }
             Item::OrderChanged { place, .. } if place.scope == diff::Scope::Snippet => {
                 if written_snippet(&place.folder) {
                     reordered.push((snippet_key(&place.folder), place.collection));
@@ -3826,7 +3829,11 @@ fn plan_tenant_api(
                 Kind::Create => "create",
                 _ => "update",
             };
-            if c.is_locked(wanted) || change.current.is_some_and(|v| c.is_locked(v)) {
+            // The tenant's copy may be locked although the comparison took
+            // it out as shipped content, so `current` is empty for it.
+            let locked_here = locked.get(c.name).is_some_and(|n| n.contains(change.name));
+            if c.is_locked(wanted) || change.current.is_some_and(|v| c.is_locked(v)) || locked_here
+            {
                 notes.push(format!(
                     "{label}: a predefined or default {}, which scmuggler never {}; not planned",
                     c.noun,
@@ -5585,7 +5592,7 @@ pub fn run_for(
         .with_context(|| format!("read tenant {}", printable(tenant_name)))?;
     let ids = std::mem::take(&mut pulled.ids);
     let tree = std::mem::take(&mut pulled.tree);
-    let live = Snapshot::pulled(&format!("tenant:{tenant_name}"), pulled)
+    let mut live = Snapshot::pulled(&format!("tenant:{tenant_name}"), pulled)
         .asked_for_folders(!wanted.is_empty());
     let snap = snap.with_config_names(&listed_names(&renames, live.manifest()))?;
     // A target given by its config name is defined under its listed name.
@@ -5597,7 +5604,26 @@ pub fn run_for(
         })
         .collect();
     let snap = snap.with_listed_definitions(&listed)?;
-    let plan = plan_for(&live, &snap, &ids, &tree, named.as_deref(), limits.snippets)?;
+    let mut plan = plan_for(&live, &snap, &ids, &tree, named.as_deref(), limits.snippets)?;
+    // A plan that deletes something checks the references from the rules
+    // of the locked snippets too, which a tenant read without predefined
+    // content did not read: they are read now and the plan is made again.
+    let deletes = plan.ops.iter().any(|op| matches!(op, Op::Delete { .. }));
+    let unread = unread_locked_snippets(live.manifest());
+    if deletes && !unread.is_empty() {
+        let rulebases: Vec<&'static Collection> = client::snippet_collections(&reading.collections)
+            .into_iter()
+            .filter(|c| c.rulebase().is_some())
+            .collect();
+        let mut read = Vec::new();
+        for name in unread {
+            let rules = export::read_snippet_rules(&mut client, &name, &rulebases)
+                .with_context(|| format!("read tenant {}", printable(tenant_name)))?;
+            read.push((name, rules));
+        }
+        live = live.with_snippet_rules(read);
+        plan = plan_for(&live, &snap, &ids, &tree, named.as_deref(), limits.snippets)?;
+    }
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
     }
@@ -5647,6 +5673,18 @@ pub fn run_for(
             plan.ops.len().saturating_sub(failure.index + 1)
         ),
     }
+}
+
+/// The locked snippets that a tenant read without predefined content has
+/// attached to a folder and did not read (nor was refused), sorted.
+fn unread_locked_snippets(tenant: &Manifest) -> Vec<String> {
+    let (Some(data), Some(locked)) = (&tenant.snippets, &tenant.without_predefined) else {
+        return Vec::new();
+    };
+    let attached = data.attached.values().flatten();
+    let unread = attached.filter(|n| data.entry(n).is_none() && !data.skipped.contains(n));
+    let names: BTreeSet<&String> = unread.filter(|n| locked.contains(n)).collect();
+    names.into_iter().cloned().collect()
 }
 
 /// Renames for the `--map-folder` targets that are the name the tenant's
@@ -5777,6 +5815,7 @@ mod tests {
             warnings: Vec::new(),
             tenant_warnings: Vec::new(),
             refused_parents: Vec::new(),
+            left_out: Default::default(),
         };
         (Snapshot::pulled(shown, pulled), ids)
     }
@@ -5851,6 +5890,7 @@ mod tests {
                 warnings: Vec::new(),
                 tenant_warnings: Vec::new(),
                 refused_parents: Vec::new(),
+                left_out: Default::default(),
             },
         )
     }
@@ -18657,6 +18697,7 @@ mod tests {
                     warnings: Vec::new(),
                     tenant_warnings: Vec::new(),
                     refused_parents: Vec::new(),
+                    left_out: Default::default(),
                 };
                 (Snapshot::pulled(shown, pulled), ids)
             }
@@ -23560,6 +23601,151 @@ mod tests {
             result.unwrap();
             assert!(
                 out.contains("? tenant sdwan/ngfwsecuritypolicyrules/"),
+                "{out}"
+            );
+        }
+    }
+
+    /// Review of item 32.
+    mod rev32 {
+        use super::item_26::{queue, set, Edit};
+        use super::*;
+
+        fn lab(edits: &[Edit]) -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            queue(&t, "sdwan", edits, "tsg-lab");
+            (client, t)
+        }
+
+        fn with(name: &'static str, key: &'static str, value: Value) -> Edit {
+            (
+                name,
+                Box::new(move |items| set(&mut items[0], key, value.clone())),
+            )
+        }
+
+        /// The snapshot holds a NAT zone as the source tenant's own object
+        /// (no default flag). The target tenant holds a zone of that name
+        /// that is locked. The comparison takes the tenant's zone out as
+        /// shipped content, so the snapshot's zone reads as an object the
+        /// tenant lacks, and the plan creates a zone under a name the
+        /// tenant already has. Before item 32 this was a changed object
+        /// with a locked tenant copy: a note and no operation.
+        #[test]
+        fn rev32_an_object_the_tenant_holds_locked_is_not_planned_as_a_create() {
+            let base = Scratch::new("rev32-locked-create");
+            let dir = base.join("snap");
+            let (mut exporter, _) = lab(&[]);
+            export::export_default(&mut exporter, "tsg-lab", &dir, &[], &[], &[]).unwrap();
+            let zones = std::fs::read_to_string(dir.join("tenant/sdwan/natzones.yaml")).unwrap();
+            assert!(zones.contains("name: example-natzones\n"), "{zones}");
+
+            let locked = with("natzones", "default_for_public_interfaces", json!(true));
+            let (importer, _) = lab(&[locked]);
+            let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+            result.unwrap();
+            assert!(
+                !out.contains("create tenant sdwan/natzones/example-natzones"),
+                "{out}"
+            );
+            assert!(
+                out.contains("? tenant sdwan/natzones/example-natzones"),
+                "{out}"
+            );
+        }
+
+        /// The reverse. The snapshot was written while the object was
+        /// locked (a default flag that a user can set, or an object that is
+        /// parent-managed in the tenant the snapshot came from), so the
+        /// snapshot left it out. The tenant holds it unlocked. What the
+        /// snapshot did not keep must never be a planned delete; before
+        /// item 32 this pair was a changed object with a locked side, which
+        /// gets a note and no operation.
+        #[test]
+        fn rev32_an_object_the_snapshot_left_out_as_locked_is_not_planned_as_a_delete() {
+            let base = Scratch::new("rev32-locked-delete");
+            let dir = base.join("snap");
+            // Nothing names the endpoint in either tenant state.
+            let unnamed = || -> Edit { ("servicebindingmaps", Box::new(|items| items.clear())) };
+            let locked = || with("serviceendpoints", "is_sase", json!(true));
+            let (mut exporter, _) = lab(&[locked(), unnamed()]);
+            export::export_default(&mut exporter, "tsg-lab", &dir, &[], &[], &[]).unwrap();
+            let file =
+                std::fs::read_to_string(dir.join("tenant/sdwan/serviceendpoints.yaml")).unwrap();
+            assert_eq!(file, "[]\n");
+
+            let unlocked = with("serviceendpoints", "is_sase", json!(false));
+            let (importer, _) = lab(&[unlocked, unnamed()]);
+            let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+            let out = match result {
+                Ok(()) => out,
+                Err(e) => format!("{out}\nerror: {e:#}"),
+            };
+            assert!(
+                !out.contains("delete tenant sdwan/serviceendpoints/"),
+                "{out}"
+            );
+            assert!(!out.contains("cannot delete"), "{out}");
+        }
+
+        /// The fix of the review: the snapshot records in
+        /// `tenant/<api>/left_out.yaml` which objects it left out. Without
+        /// that file (a snapshot of the first version of item 32, or one
+        /// that lost it), no object of that API that only the tenant holds
+        /// is planned as a delete, and one line per collection says why.
+        #[test]
+        fn a_snapshot_without_its_left_out_list_plans_no_delete_of_that_api() {
+            let base = Scratch::new("rev32-left-out-missing");
+            let dir = base.join("snap");
+            let unnamed = || -> Edit { ("servicebindingmaps", Box::new(|items| items.clear())) };
+            let locked = || with("serviceendpoints", "is_sase", json!(true));
+            let (mut exporter, _) = lab(&[locked(), unnamed()]);
+            export::export_default(&mut exporter, "tsg-lab", &dir, &[], &[], &[]).unwrap();
+            let list = dir.join("tenant/sdwan/left_out.yaml");
+            let text = std::fs::read_to_string(&list).unwrap();
+            assert!(
+                text.contains("serviceendpoints:\n  - example-serviceendpoints\n"),
+                "{text}"
+            );
+            assert!(text.contains("natzones: []\n"), "{text}");
+            // A snapshot that keeps predefined content records nothing.
+            let kept = base.join("kept");
+            let (mut exporter, _) = lab(&[locked(), unnamed()]);
+            export::export(&mut exporter, "tsg-lab", &kept, &[]).unwrap();
+            assert!(!kept.join("tenant/sdwan/left_out.yaml").exists());
+            assert!(kept.join("tenant/sdwan/serviceendpoints.yaml").exists());
+
+            std::fs::remove_file(&list).unwrap();
+            let unlocked = with("serviceendpoints", "is_sase", json!(false));
+            let (importer, _) = lab(&[unlocked, unnamed()]);
+            let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+            result.unwrap();
+            assert!(!out.contains("delete tenant sdwan/"), "{out}");
+            let line = out
+                .lines()
+                .find(|l| l.starts_with("? tenant sdwan/serviceendpoints: "))
+                .unwrap_or_else(|| panic!("{out}"));
+            assert!(
+                line.contains("does not record which objects of this collection")
+                    && line.contains("(it has no file tenant/sdwan/left_out.yaml)")
+                    && line.contains("the 1 object(s) that only tenant:lab holds"),
+                "{line}"
+            );
+            assert_eq!(
+                out.lines().filter(|l| l.starts_with("? ")).count(),
+                1,
+                "{out}"
+            );
+
+            // An unreadable list is read the same way.
+            std::fs::write(&list, "- not a mapping\n").unwrap();
+            let unlocked = with("serviceendpoints", "is_sase", json!(false));
+            let (importer, _) = lab(&[unlocked, unnamed()]);
+            let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+            result.unwrap();
+            assert!(!out.contains("delete tenant sdwan/"), "{out}");
+            assert!(
+                out.contains("does not record which objects of this collection"),
                 "{out}"
             );
         }

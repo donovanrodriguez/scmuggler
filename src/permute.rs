@@ -979,6 +979,7 @@ fn copy_of(manifest: &snapshot::Manifest, files: &[(String, &'static str, Vec<Va
         warnings: Vec::new(),
         tenant_warnings: Vec::new(),
         refused_parents: Vec::new(),
+        left_out: Default::default(),
     }
 }
 
@@ -4578,13 +4579,22 @@ mod predefined {
         );
     }
 
-    /// A plan with a delete says that the rules of the predefined snippets
-    /// were not read, and with the flag they are read.
+    /// A plan with a delete reads the rule collections of the predefined
+    /// snippets attached to the tenant's folders, and no other collection
+    /// of them, so their rules are referrers in the delete check. A plan
+    /// without a delete reads nothing of them. With the flag they are read
+    /// with every collection, as before. (Until the review of item 32 the
+    /// rules were not read and the plan had a note that said so.)
     #[test]
-    fn a_plan_with_a_delete_says_that_the_shipped_rules_were_not_read() {
+    fn a_plan_with_a_delete_reads_the_rules_of_the_shipped_snippets() {
         let source = world();
         let dir = Scratch::new("permute-predefined-unread");
         export_default(&source, &dir);
+        let unchanged = source.fork();
+        let run = import_as(&unchanged, &dir, false, false);
+        run.result.as_ref().expect("the plan works");
+        assert_eq!(asked_for(&unchanged, "snippet=shipped"), 0);
+
         let target = source.fork();
         put(
             &target,
@@ -4600,18 +4610,19 @@ mod predefined {
             run.out
         );
         let notes = run.notes();
-        assert_eq!(notes.len(), 1, "{notes:#?}");
-        assert!(
-            notes[0].starts_with("? predefined snippets shipped: ")
-                && notes[0].contains("--with-predefined"),
-            "{notes:#?}"
-        );
-        assert_eq!(asked_for(&target, "snippet=shipped"), 0);
+        assert!(notes.is_empty(), "{notes:#?}");
+        let rulebases = client::snippet_collections(&client::select_collections(&[]).unwrap())
+            .into_iter()
+            .filter(|c| c.rulebase().is_some())
+            .count();
+        assert_eq!(rulebases, 10);
+        assert_eq!(asked_for(&target, "snippet=shipped"), rulebases);
+        assert!(!run.out.contains("shipped-rule"), "{}", run.out);
 
         let target = target.fork();
         let run = import_as(&target, &dir, false, true);
         run.result.as_ref().expect("the plan works");
-        assert!(asked_for(&target, "snippet=shipped") > 0);
+        assert!(asked_for(&target, "snippet=shipped") > rulebases);
         assert!(
             run.out.contains("delete Leaf/addresses/extra"),
             "{}",
@@ -4662,5 +4673,77 @@ mod predefined {
                 .any(|n| n.contains("$eth-shipped") && n.contains("ethernet1/1")),
             "{notes:#?}"
         );
+    }
+
+    /// Review of item 32. The snippet is the source tenant's own, and the
+    /// target tenant lists a snippet of that name as predefined (a snippet
+    /// one tenant shares with another is read-only there). The comparison
+    /// takes the snippet out as shipped content and takes the target's
+    /// locked definition out too, so the snapshot's definition reads as a
+    /// snippet the tenant lacks: the plan creates a snippet under a name
+    /// the tenant has, and no line says that the snapshot's objects of it
+    /// were not compared.
+    #[test]
+    fn rev32_a_snippet_that_is_read_only_in_the_target_is_noted_and_not_created() {
+        let source = world();
+        let dir = Scratch::new("permute-rev32-shared-snippet");
+        export_default(&source, &dir);
+        let files = files_of(&dir);
+        assert!(
+            text(&files, &format!("snippets/{SNIPPET}/addresses.yaml")).contains("in-snip"),
+            "the snapshot holds the custom snippet"
+        );
+
+        let target = Sim::new(&[("All", ""), ("Mid", "All"), ("Leaf", "Mid")]);
+        target.add_predefined_snippet(SHIPPED);
+        target.add_predefined_snippet(SNIPPET);
+        target.attach("All", SHIPPED);
+        target.attach("Mid", SNIPPET);
+        let run = import_as(&target, &dir, false, false);
+        let out = match &run.result {
+            Ok(()) => run.out.clone(),
+            Err(e) => format!("{}\nerror: {e:#}", run.out),
+        };
+        assert!(
+            !out.contains(&format!("create tenant setup/snippets/{SNIPPET}")),
+            "{out}"
+        );
+        let notes = run.notes();
+        assert!(
+            notes.iter().any(|n| n.contains(SNIPPET)),
+            "no note about the snippet: {notes:#?}\n{out}"
+        );
+    }
+
+    /// Review of item 32: a delete that only a rule of a predefined snippet
+    /// names is refused, as it was before item 32, also without
+    /// `--with-predefined`: a plan with a delete reads the rules of the
+    /// locked snippets. (The reviewer's `rev32_ok_` test pinned that the
+    /// delete was planned with a note; this test replaces it.)
+    #[test]
+    fn rev32_a_delete_that_only_a_shipped_rule_names_is_refused() {
+        let source = world();
+        let dir = Scratch::new("permute-rev32-shipped-referrer");
+        export_default(&source, &dir);
+        let target = source.fork();
+        put(
+            &target,
+            "addresses",
+            Home::folder("All"),
+            json!({"name": "extra", "fqdn": "extra.example"}),
+        );
+        target.seed(
+            "security-rules",
+            Home::snippet(SHIPPED),
+            &rule("shipped-uses-extra", &["extra"]),
+        );
+        for with_predefined in [false, true] {
+            let run = import_as(&target.fork(), &dir, false, with_predefined);
+            let error = format!("{:#}", run.result.expect_err("the plan must fail"));
+            assert!(
+                error.contains("extra") && error.contains("shipped-uses-extra"),
+                "{error}"
+            );
+        }
     }
 }

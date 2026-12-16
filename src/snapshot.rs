@@ -256,6 +256,11 @@ impl Shipped {
         }
     }
 
+    /// The names of the snippets that count as shipped, sorted.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.snippets.iter().map(String::as_str)
+    }
+
     /// True when the snippet `name` is one SCM ships with.
     pub fn snippet(&self, name: &str) -> bool {
         self.snippets.contains(name)
@@ -853,6 +858,22 @@ fn check_snippets(m: &Manifest) -> Result<()> {
             }
         }
     }
+    // A snippet the manifest says it left out as predefined content cannot
+    // be one whose objects it holds: a comparison would take that
+    // snippet's objects and folder copies out, and a real change in them
+    // would read as no difference.
+    let locked = m.without_predefined.iter().flatten();
+    if let Some(i) = snippets
+        .exported
+        .iter()
+        .position(|e| locked.clone().any(|n| *n == e.name))
+    {
+        bail!(
+            "snippets[{i}] is also listed under `predefined_snippets`, which names the snippets \
+             this snapshot left out; a snapshot cannot hold a snippet it left out, so export it \
+             again"
+        );
+    }
     if !snippets.exported.is_empty() {
         if let Some(i) = m
             .folders
@@ -1390,6 +1411,70 @@ fn shown(path: impl AsRef<Path>) -> String {
 
 fn collection_path(dir: &Path, name: &str) -> std::path::PathBuf {
     dir.join(format!("{name}.yaml"))
+}
+
+/// The file in a tenant-level API's directory that names, for a snapshot
+/// that leaves out what SCM ships with (`Manifest::without_predefined`),
+/// the objects of each collection of that API it left out: a mapping from
+/// a collection name to the sorted keys (`TenantCollection::key_of`) of
+/// those objects, the objects below a locked parent included. Every
+/// collection the API was read for is in it, also with an empty list. A
+/// test pins that no `TenantCollection` is called `left_out`, so the file
+/// never takes the place of a collection file.
+pub const LEFT_OUT_FILE: &str = "left_out";
+
+/// The keys of the left-out objects of one API, by collection.
+pub type LeftOutKeys = BTreeMap<String, Vec<String>>;
+
+/// Writes `tenant/<api>/left_out.yaml` into `dir`, the API's directory.
+pub fn write_left_out(dir: &Path, keys: &LeftOutKeys) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = collection_path(dir, LEFT_OUT_FILE);
+    let map: BTreeMap<String, Value> = keys
+        .iter()
+        .map(|(c, names)| {
+            let mut sorted: Vec<&String> = names.iter().collect();
+            sorted.sort();
+            sorted.dedup();
+            let list = sorted
+                .into_iter()
+                .map(|n| Value::from(n.as_str()))
+                .collect();
+            (c.clone(), Value::Array(list))
+        })
+        .collect();
+    let out = yaml::emit(&Value::Object(map));
+    std::fs::write(&path, out).with_context(|| format!("write {}", shown(&path)))
+}
+
+/// Reads the left-out keys of one API from `dir`, its directory: `None`
+/// when the file is missing. A file that is no mapping of collection names
+/// to lists of strings is an error.
+pub fn read_left_out(dir: &Path) -> Result<Option<BTreeMap<String, BTreeSet<String>>>> {
+    let path = collection_path(dir, LEFT_OUT_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", shown(&path))),
+    };
+    let parsed = yaml::parse(&raw).with_context(|| format!("parse {}", shown(&path)))?;
+    let Value::Object(map) = parsed else {
+        bail!(
+            "parse {}: expected a mapping of collection names to lists of keys",
+            shown(&path)
+        );
+    };
+    let mut found = BTreeMap::new();
+    for (collection, keys) in map {
+        let keys = string_list(&keys).with_context(|| {
+            format!(
+                "parse {}: the entry of a collection is not a list of strings",
+                shown(&path)
+            )
+        })?;
+        found.insert(collection, keys.into_iter().collect());
+    }
+    Ok(Some(found))
 }
 
 pub fn write_collection(dir: &Path, name: &str, items: &[Value]) -> Result<()> {
@@ -3479,6 +3564,82 @@ mod tests {
         let all = yaml::emit(&m.to_value());
         assert!(all.contains(SNIPPET_MARKER) && all.contains(PREDEFINED_MARKER));
         assert_eq!(parse(&all).unwrap(), m);
+    }
+
+    /// Review of item 32: the keys of the tenant-level objects a snapshot
+    /// left out round-trip through `left_out.yaml`, a missing file is
+    /// `None`, and a file of another shape is an error. No collection of
+    /// any tenant-level API has the file's name.
+    #[test]
+    fn the_left_out_keys_round_trip_and_a_missing_file_is_none() {
+        let dir = scratch_dir("left-out");
+        assert_eq!(read_left_out(&dir).unwrap(), None);
+        let mut keys = LeftOutKeys::new();
+        keys.insert("zones".into(), vec!["b".into(), "a".into(), "a".into()]);
+        keys.insert("rules".into(), Vec::new());
+        write_left_out(&dir, &keys).unwrap();
+        let text = std::fs::read_to_string(dir.join("left_out.yaml")).unwrap();
+        assert_eq!(text, "rules: []\nzones:\n  - a\n  - b\n");
+        let back = read_left_out(&dir).unwrap().unwrap();
+        assert_eq!(back["zones"], ["a", "b"].map(String::from).into());
+        assert!(back["rules"].is_empty());
+        std::fs::write(dir.join("left_out.yaml"), "- a\n").unwrap();
+        assert!(read_left_out(&dir).is_err());
+        std::fs::write(dir.join("left_out.yaml"), "zones:\n  - a: 1\n").unwrap();
+        assert!(read_left_out(&dir).is_err());
+        for api in crate::scope::TENANT_APIS {
+            for c in api.collections {
+                assert_ne!(c.name, LEFT_OUT_FILE, "{}", api.name);
+            }
+        }
+    }
+
+    /// Review of item 32 (**live**, a read-only export of the lab tenant on
+    /// 2026-12-16): a folder's own object that overrides an object of the
+    /// predefined catalog carries `override_loc: predefined-snippet` and
+    /// `override_type: snippet` and no `snippet` field. It is the user's
+    /// object and is kept. A copy of a locked snippet's object that
+    /// overrides a predefined one carries `snippet` too and is left out.
+    #[test]
+    fn a_folder_object_that_overrides_a_predefined_one_is_kept() {
+        let shipped = Shipped::with(["default".to_string()]);
+        let own = crate::json::json!({
+            "name": "tag", "folder": "All",
+            "override_loc": "predefined-snippet", "override_type": "snippet"
+        });
+        assert!(!shipped.folder_item(&own));
+        let above = crate::json::json!({
+            "name": "tag", "folder": "Branch",
+            "override_loc": "All", "override_type": "container"
+        });
+        assert!(!shipped.folder_item(&above));
+        let copy = crate::json::json!({
+            "name": "tag", "folder": "All", "snippet": "default",
+            "override_loc": "predefined-snippet", "override_type": "snippet"
+        });
+        assert!(shipped.folder_item(&copy));
+    }
+
+    /// Review of item 32: a manifest that lists a snippet it holds under
+    /// `predefined_snippets` is refused, on read and on write.
+    #[test]
+    fn a_manifest_that_left_out_a_snippet_it_holds_is_refused() {
+        let mut m = manifest_with_folders(&["Shared"]);
+        m.snippets = Some(Snippets {
+            exported: vec![SnippetEntry {
+                name: "mine".into(),
+                dir: "mine".into(),
+            }],
+            ..Snippets::default()
+        });
+        m.without_predefined = Some(vec!["default".into()]);
+        let text = yaml::emit(&m.to_value());
+        assert!(Manifest::from_value(&yaml::parse(&text).unwrap()).is_ok());
+        m.without_predefined = Some(vec!["default".into(), "mine".into()]);
+        let text = yaml::emit(&m.to_value());
+        let e = Manifest::from_value(&yaml::parse(&text).unwrap()).unwrap_err();
+        assert!(format!("{e:#}").contains("predefined_snippets"), "{e:#}");
+        assert!(write_manifest(&scratch_dir("locked-held"), &m).is_err());
     }
 
     #[test]

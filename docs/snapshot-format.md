@@ -15,6 +15,25 @@ and `tenant/setup/folders.yaml` for the labels, the snippet definitions, and
 the folder tree, and one directory per product under [Other
 tenant-level products](tenant-level.md#other-tenant-level-products) (`tenant/dlp`, `tenant/iot`, `tenant/log-forwarding`,
 `tenant/posture`, `tenant/iam`).
+A snapshot that leaves out what SCM ships with (the default of an export)
+also has a file `left_out.yaml` in each of those directories. It maps every
+collection of that API the export read to the sorted keys of the objects it
+left out there, the objects below a locked parent included, and holds an
+empty list for a collection that lost none:
+
+```yaml
+natzones:
+  - example-natzone
+serviceendpoints: []
+```
+
+A comparison takes an object of the other side whose key is in that list out
+of the comparison and prints a `?` line for it, so an object that is locked in
+one tenant and not in the other is never an add or a delete. When the file is
+missing or cannot be read (a snapshot written by the first version of this
+default, or one that lost the file), no object of that API that only the other
+side holds is compared, and one `?` line per collection says so; an import
+then plans no delete there. Export the snapshot again to get the file.
 The same tenant state always gives the same bytes, so you can commit a
 snapshot to git and read config history with `git diff`. Only `exported_at`
 in the manifest changes between two exports of an unchanged tenant.
@@ -75,8 +94,8 @@ tsg_id: "1234567890"
 | `skipped_folders` | Folders the API refused every collection for. They have no directory |
 | `filter` | The names of every folder an export with `--folder` covered, parents first: the named folders and, unless `--no-children` was given, the folders below them. A folder among them that the API refused is also under `skipped_folders`. It is absent after an export of every folder |
 | `snippet_filter` | The snippet names of an export that used `--snippet`, sorted. It is absent otherwise. Such a snapshot holds the definitions of these snippets alone (`tenant/setup/snippets.yaml`, and a `tenant` entry for `setup` with the one collection `snippets`), and without `filter` it holds no folder (`folders: []`) and an empty `attached_snippets`. Its `tenant` list also holds the entry `Limited_To_Snippets` with no collections, which makes a scmuggler from before this key refuse the manifest; a manifest with one of the two and not the other does not load |
-| `predefined` | `left_out` in a snapshot that leaves out what SCM ships with, which is what an export writes unless `--with-predefined` is given (see [Predefined content](commands.md#predefined-content)). It is absent in a snapshot that holds that content: one written with the flag, by a version from before the key, or by `convert`. A snapshot with the key holds no directory for a predefined or read-only snippet, no object of such a snippet or of a predefined catalog in a folder file, and no locked tenant-level object; it still holds the snippet markers, `attached_snippets`, and every folder definition. Its `tenant` list also holds the entry `Without_Predefined` with no collections, which makes a scmuggler from before this key refuse the manifest; a manifest with one of the two and not the other does not load |
-| `predefined_snippets` | Written next to `predefined`: the names of the predefined and read-only snippets the tenant had when it was exported, sorted (an empty list when it had none). `diff` uses the names to tell the shipped objects in the other snapshot's folder files from the tenant's own, also when that snapshot holds no snippet definitions |
+| `predefined` | `left_out` in a snapshot that leaves out what SCM ships with, which is what an export writes unless `--with-predefined` is given (see [Predefined content](commands.md#predefined-content)). It is absent in a snapshot that holds that content: one written with the flag, by a version from before the key, or by `convert`. With the key, each tenant-level directory has a `left_out.yaml` that names the locked objects left out (see above). A snapshot with the key holds no directory for a predefined or read-only snippet, no object of such a snippet or of a predefined catalog in a folder file, and no locked tenant-level object; it still holds the snippet markers, `attached_snippets`, and every folder definition. Its `tenant` list also holds the entry `Without_Predefined` with no collections, which makes a scmuggler from before this key refuse the manifest; a manifest with one of the two and not the other does not load |
+| `predefined_snippets` | Written next to `predefined`: the names of the predefined and read-only snippets the tenant had when it was exported, sorted (an empty list when it had none). `diff` uses the names to tell the shipped objects in the other snapshot's folder files from the tenant's own, also when that snapshot holds no snippet definitions. A manifest that lists a snippet here and under `snippets` too does not load |
 | `attached_snippets` | The snippets attached to each folder of the tenant, sorted by name, for every folder that has one, exported or not. `diff` and `import` use it to tell a snippet marker from a rule. A snapshot written before snippet rules were exported has no such key |
 | `snippets` | One entry per snippet the snapshot holds, with its `name` and its directory under `snippets/` |
 | `skipped_snippets` | Snippets the export wanted and the API refused to list. They have no directory |

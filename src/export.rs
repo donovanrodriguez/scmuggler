@@ -515,6 +515,9 @@ fn write_snapshot(
             );
         }
     }
+    for (api, keys) in &pulled.left_out {
+        snapshot::write_left_out(&out.join(snapshot::tenant_dir(api)), keys)?;
+    }
     snapshot::write_manifest(out, &pulled.manifest)?;
     if let Some(w) = id_warning(pulled.ids.ambiguous()) {
         eprintln!("{w}");
@@ -626,6 +629,12 @@ pub struct Pulled {
     /// The objects that did not answer the listing of a collection below
     /// them, while others did (see `RefusedParents`).
     pub refused_parents: Vec<RefusedParents>,
+    /// For an export without predefined content, the keys of the
+    /// tenant-level objects it left out, by API and collection, with an
+    /// entry for every collection the API was read for. `export` writes
+    /// them to `tenant/<api>/left_out.yaml` (`snapshot::LEFT_OUT_FILE`).
+    /// Empty for every other pull.
+    pub left_out: BTreeMap<String, snapshot::LeftOutKeys>,
 }
 
 /// The parents that answered the listing of a tenant-level collection
@@ -1258,6 +1267,30 @@ pub fn pull(
     if let Some(shipped) = &shipped {
         wanted.retain(|name| !shipped.snippet(name));
     }
+    // A snippet the snapshot in --out holds as a custom one that the
+    // tenant now locks (its type changed, or it is shared from another
+    // tenant) would lose its directory. An export never drops exported
+    // config without a word, so it stops.
+    let held_before = previous
+        .filter(|_| !lenient)
+        .and_then(|p| p.snippets.as_ref());
+    if let (Some(held), Some(shipped)) = (held_before, &shipped) {
+        let turned: Vec<String> = held
+            .exported
+            .iter()
+            .filter(|e| shipped.snippet(&e.name))
+            .map(|e| text::printable(&e.name))
+            .collect();
+        if !turned.is_empty() {
+            bail!(
+                "the snapshot in --out holds snippet(s) `{}`, which the tenant now lists as \
+                 predefined or read-only, so this export would leave them out and their files \
+                 would go; the previous snapshot is unchanged. Pass --with-predefined to keep \
+                 them, or export to another directory",
+                turned.join("`, `")
+            );
+        }
+    }
     // A snippet that an earlier export read because `--snippet` named it
     // (a predefined or read-only one that is attached to no folder is read
     // for no other reason) and that this export does not read would lose
@@ -1400,6 +1433,7 @@ pub fn pull(
     // to some folders leaves it out.
     let mut tenant_warnings: Vec<String> = Vec::new();
     let mut refused_parents: Vec<RefusedParents> = Vec::new();
+    let mut left_out: BTreeMap<String, snapshot::LeftOutKeys> = BTreeMap::new();
     let tenant = match (read_tenant, definitions) {
         (true, _) => Some(pull_tenant(
             client,
@@ -1411,7 +1445,7 @@ pub fn pull(
             &mut ids,
             &mut tenant_warnings,
             &mut refused_parents,
-            unwritten.is_some(),
+            unwritten.is_some().then_some(&mut left_out),
         )?),
         // The definitions of the named snippets, and nothing else of the
         // tenant level.
@@ -1431,6 +1465,17 @@ pub fn pull(
             .map(|c| c.name.to_string())
             .collect()
     };
+    // Every collection an export without predefined content read gets an
+    // entry, also an empty one: a snapshot that records nothing for a
+    // collection is read as one that does not say what it left out.
+    if unwritten.is_some() {
+        for entry in tenant.iter().flatten().filter(|t| t.has_dir()) {
+            let keys = left_out.entry(entry.api.clone()).or_default();
+            for c in entry.collections.iter().filter(|c| entry.holds(c)) {
+                keys.entry(c.clone()).or_default();
+            }
+        }
+    }
     Ok(Pulled {
         manifest: Manifest {
             tsg_id: tsg_id.to_string(),
@@ -1454,7 +1499,47 @@ pub fn pull(
         warnings,
         tenant_warnings,
         refused_parents,
+        left_out,
     })
+}
+
+/// The rule files of one snippet, by rule collection.
+pub type RuleFiles = Vec<(&'static str, Vec<Value>)>;
+
+/// The rule files of the snippet `name` for the rule collections of
+/// `collections`, canonicalized as a pull writes them and holding only the
+/// rules the snippet itself defines, or `None` when the API refuses the
+/// snippet. An import that left out predefined content reads the rules of
+/// the locked snippets this way when its plan deletes something, because
+/// those rules can name an object to delete.
+pub fn read_snippet_rules(
+    client: &mut ScmClient,
+    name: &str,
+    collections: &[&'static Collection],
+) -> Result<Option<RuleFiles>> {
+    let shown = text::printable(name);
+    let mut read = Vec::new();
+    for c in collections.iter().filter(|c| c.rulebase().is_some()) {
+        eprint!("reading snippet {shown}/{} ... ", c.name);
+        match client.list_in(c, Container::Snippet(name)) {
+            Ok(mut items) => {
+                items.retain(|i| i.get("snippet").and_then(Value::as_str) == Some(name));
+                let items = snapshot::canonicalize(items, c);
+                eprintln!("{}", items.len());
+                read.push((c.name, items));
+            }
+            Err(e @ ClientError::SnippetUnavailable { .. }) => {
+                eprintln!("not available");
+                eprintln!("warning: {e}");
+                return Ok(None);
+            }
+            Err(e) => {
+                eprintln!("failed");
+                return Err(e).with_context(|| format!("read snippet `{shown}`"));
+            }
+        }
+    }
+    Ok(Some(read))
 }
 
 /// The definitions of the snippets `names` holds, from the raw listing of
@@ -1617,7 +1702,7 @@ fn pull_tenant(
     ids: &mut IdMap,
     warnings: &mut Vec<String>,
     refused: &mut Vec<RefusedParents>,
-    without_shipped: bool,
+    mut left_out: Option<&mut BTreeMap<String, snapshot::LeftOutKeys>>,
 ) -> Result<Vec<TenantEntry>> {
     let mut entries = Vec::new();
     for api in scope::TENANT_APIS {
@@ -1819,11 +1904,16 @@ fn pull_tenant(
                     };
                     let mut items = c.canonicalize(current);
                     locked.insert(c.name, c.locked_names(&items));
-                    if without_shipped {
+                    if let Some(left_out) = left_out.as_deref_mut() {
                         let none = BTreeSet::new();
                         let parents = c.within.and_then(|w| locked.get(w.parent));
                         let parents = parents.unwrap_or(&none);
-                        items.retain(|item| !c.ships(item, parents));
+                        let (shipped, kept): (Vec<Value>, Vec<Value>) =
+                            items.into_iter().partition(|item| c.ships(item, parents));
+                        items = kept;
+                        let keys = left_out.entry(api.name.to_string()).or_default();
+                        let keys = keys.entry(c.name.to_string()).or_default();
+                        keys.extend(shipped.iter().filter_map(|item| c.key_of(item)));
                     }
                     eprintln!("{}", items.len());
                     files.push((dir.clone(), c.name, items));
@@ -9014,6 +9104,48 @@ mod tests {
             let (mut client, _) = tenant();
             export_default(&mut client, "0", &again, &[], &[], &[]).unwrap();
             assert_eq!(top_level(&again.join("snippets")), ["branch", "hub"]);
+        }
+
+        /// Review of item 32. The snapshot in `--out` holds the snippet
+        /// `locked` as a custom one, with its directory. The tenant now
+        /// lists it as read-only (a type the listing changed, or a tenant
+        /// that got the snippet shared). A default export takes the
+        /// directory away without an error and without a warning, where
+        /// every other way of losing exported config stops the export or
+        /// warns.
+        #[test]
+        fn rev32_a_snippet_that_turned_read_only_does_not_lose_its_directory_without_a_word() {
+            let out = scratch("rev32-snippet-turned-locked");
+            let (mut client, t) = unasked();
+            t.respond_setup(200, &page(Vec::new()).1);
+            let custom = page(vec![
+                json!({"id": UUID_A, "name": "branch", "description": "one", "enable_prefix": false}),
+                json!({"id": UUID_C, "name": "locked", "description": "mine", "enable_prefix": false}),
+            ])
+            .1;
+            t.respond_setup(200, &custom);
+            export_default(&mut client, "0", &out, &[], &[], &[]).unwrap();
+            assert_eq!(top_level(&out.join("snippets")), ["branch", "locked"]);
+
+            let (mut client, _) = tenant();
+            let wanted =
+                Wanted::for_export(client::select_collections(&[]).unwrap()).with_predefined(false);
+            let previous = snapshot::read_manifest(&out).unwrap();
+            let staging = Staging::create(&out).unwrap();
+            let result = export_into(
+                &mut client,
+                "0",
+                &out,
+                &[],
+                &wanted,
+                Some(previous),
+                staging,
+            );
+            let dropped = !out.join("snippets/locked").exists();
+            assert!(
+                result.is_err() || !dropped,
+                "the directory of the snippet is gone and the export said nothing"
+            );
         }
     }
 

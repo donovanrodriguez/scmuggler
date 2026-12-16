@@ -456,7 +456,14 @@ comparison on both sides and the report gets one line, such as
 
 No predefined object is ever printed as added or deleted because one side
 left it out, and a difference in the tenant's own config is printed as
-always.
+always. An object that one side holds as its own and the other side left
+out as locked (a lock flag that differs between the tenants, or a snippet
+that is custom on one side and read-only on the other) is not compared
+either, and gets a `?` line of its own, such as
+
+```
+? snippet branch: ./snapshots/prod holds it as a custom snippet, and ./snapshots/lab leaves it out as a predefined or read-only snippet, so its objects and their copies in folders are not compared
+```
 
 `diff` never compares data that one side does not have. Each such case gives
 one line that starts with `?` and names the side without the data, and its
@@ -466,7 +473,8 @@ objects are not shown as added or deleted:
 - a folder the API refused entirely (`skipped_folders`)
 - a folder that an export with `--folder` left out
 - a snippet that an export with `--snippet` did not name
-- what SCM ships with, when one side left it out (one line for all of it)
+- what SCM ships with, when one side left it out (one line for all of it,
+  and one line for each object or snippet that is locked on one side only)
 - a folder missing from a snapshot written before folder discovery, which
   holds only `Shared`
 - a collection file missing from a snapshot whose manifest has no
@@ -756,10 +764,15 @@ planned, or noted. The folder listings of the tenant are still read in
 full, so an own object that names an object of a predefined snippet (an
 address, a tag, a zone) resolves as before, and an interface of a predefined
 snippet still counts for the check of taken ports. The rules of the
-predefined snippets are the one thing the delete check then lacks: when the
-plan deletes something, one `?` line names the attached predefined snippets
-whose rules were not read. `--with-predefined` reads the tenant in full, so
-those rules are checked; the plan then has one `?` line that says the
+predefined snippets are not read either, so when the plan deletes
+something, the import reads the rule collections of the predefined snippets
+attached to the tenant's folders (ten list requests for each) and makes the
+plan again with those rules as referrers: a delete that one of them names is
+refused, as with `--with-predefined`. An object that is locked in one tenant
+and not in the other (a flag someone set or cleared, or a snippet that is
+custom in the snapshot's tenant and read-only in the target) is neither
+created, changed, nor deleted, and gets a `?` line. `--with-predefined`
+reads the tenant in full; the plan then has one `?` line that says the
 snapshot holds no predefined content, and still no operation for any of it.
 A snapshot that holds predefined content is always imported against a
 tenant read in full, as before.

@@ -377,6 +377,23 @@ pub struct Snapshot {
     /// Which folder is below which in the tenant this side was read from.
     /// A snapshot directory has no such tree of its own (`folder_tree`).
     tree: Option<folders::Tree>,
+    /// What this side recorded of the tenant-level objects it left out as
+    /// predefined content, by API (`snapshot::LEFT_OUT_FILE`). An API it
+    /// has no entry for left nothing out: a side that holds predefined
+    /// content, or a tenant read into memory, which keeps its listings
+    /// whole.
+    left_out: BTreeMap<String, Recorded>,
+}
+
+/// The keys of the tenant-level objects of one API a side left out, by
+/// collection, or why they are not known: a snapshot whose `left_out.yaml`
+/// is missing or unreadable, such as one written by the first version of
+/// item 32. A comparison then compares no object of that API that only
+/// the other side holds.
+#[derive(Debug, Clone)]
+enum Recorded {
+    Known(BTreeMap<String, BTreeSet<String>>),
+    Unknown(String),
 }
 
 enum Source {
@@ -424,6 +441,21 @@ impl Snapshot {
                 );
             }
         }
+        let mut left_out = BTreeMap::new();
+        let entries = manifest.tenant.iter().flatten().filter(|t| t.has_dir());
+        for entry in entries.filter(|_| manifest.without_predefined.is_some()) {
+            let dir = snapshot::tenant_dir(&entry.api);
+            let recorded = match snapshot::read_left_out(&root.join(&dir)) {
+                Ok(Some(keys)) => Recorded::Known(keys),
+                Ok(None) => Recorded::Unknown(format!(
+                    "it has no file {}/{}.yaml",
+                    printable(&dir),
+                    snapshot::LEFT_OUT_FILE
+                )),
+                Err(e) => Recorded::Unknown(format!("{e:#}")),
+            };
+            left_out.insert(entry.api.clone(), recorded);
+        }
         Ok(Snapshot {
             shown,
             manifest,
@@ -431,6 +463,7 @@ impl Snapshot {
             renamed: BTreeMap::new(),
             asked_folders: false,
             tree: None,
+            left_out,
         })
     }
 
@@ -516,7 +549,15 @@ impl Snapshot {
 
     /// A tenant's config as `export::pull` returned it.
     pub fn pulled(shown: &str, pulled: Pulled) -> Self {
+        let left_out = pulled.left_out.into_iter().map(|(api, keys)| {
+            let keys = keys
+                .into_iter()
+                .map(|(c, names)| (c, names.into_iter().collect()))
+                .collect();
+            (api, Recorded::Known(keys))
+        });
         Snapshot {
+            left_out: left_out.collect(),
             tree: Some(pulled.tree),
             renamed: BTreeMap::new(),
             asked_folders: false,
@@ -530,6 +571,42 @@ impl Snapshot {
                     .collect(),
             ),
         }
+    }
+
+    /// This tenant side with the rule files of snippets it did not read
+    /// because they are locked (`export::read_snippet_rules`): each name
+    /// with its rule files becomes a snippet this side holds, with an empty
+    /// file for every other collection its snippets hold, and a name the
+    /// API refused (`None`) is recorded as skipped. Only a side read into
+    /// memory takes them; a snapshot directory is returned as it is.
+    pub fn with_snippet_rules(
+        mut self,
+        read: Vec<(String, Option<crate::export::RuleFiles>)>,
+    ) -> Snapshot {
+        let held = self.snippet_collections();
+        let (Source::Memory(files), Some(data)) = (&mut self.source, &mut self.manifest.snippets)
+        else {
+            return self;
+        };
+        for (i, (name, rules)) in read.into_iter().enumerate() {
+            if data.entry(&name).is_some() || data.skipped.contains(&name) {
+                continue;
+            }
+            let Some(rules) = rules else {
+                data.skipped.push(name);
+                continue;
+            };
+            // `#` is in no directory name an export writes, so the key is
+            // apart from every other snippet's.
+            let dir = format!("#predefined-{i}");
+            for c in &held {
+                let found = rules.iter().find(|(n, _)| *n == c.name);
+                let items = found.map(|(_, items)| items.clone()).unwrap_or_default();
+                files.insert((snapshot::snippet_dir(&dir), c.name.to_string()), items);
+            }
+            data.exported.push(SnippetEntry { name, dir });
+        }
+        self
     }
 
     /// Marks a tenant side that `export::pull` read for named folders
@@ -794,6 +871,7 @@ impl Snapshot {
             // The tree has the names from before the renames; only `diff`
             // reads it, and it renames nothing.
             tree: None,
+            left_out: self.left_out,
         })
     }
 
@@ -1035,9 +1113,22 @@ impl Snapshot {
             );
         };
         if let Some((shipped, left_out)) = shipped {
-            let all = items.len();
-            items.retain(|item| !shipped.folder_item(item));
-            left_out.folder_objects += all - items.len();
+            // An object of a snippet this side itself counts as shipped is
+            // counted; one of a snippet only the other side locks is the
+            // user's, and the snippet gets a line of its own.
+            items.retain(|item| {
+                if !shipped.folder_item(item) {
+                    return true;
+                }
+                match left_out.own.folder_item(item) {
+                    true => left_out.folder_objects += 1,
+                    false => {
+                        let name = item.get("snippet").and_then(Value::as_str);
+                        left_out.foreign.extend(name.map(str::to_string));
+                    }
+                }
+                false
+            });
         }
         let place = Place {
             folder: folder.to_string(),
@@ -1151,6 +1242,13 @@ struct LeftOut {
     snippets: BTreeSet<String>,
     /// Locked tenant-level objects.
     tenant_objects: usize,
+    /// The snippets this side itself counts as shipped: the ones its
+    /// manifest left out, the ones its own definitions lock, and the fixed
+    /// names.
+    own: Shipped,
+    /// Snippets whose objects or folder copies this side holds as its own
+    /// and that only the other side counts as shipped. Each gets a line.
+    foreign: BTreeSet<String>,
 }
 
 impl Snapshot {
@@ -1158,42 +1256,168 @@ impl Snapshot {
     /// `None` when both sides hold that content and it is compared. The
     /// locked snippets are the ones either manifest recorded when it left
     /// them out and the ones the snippet definitions of either side lock.
-    fn shipped_between(a: &Snapshot, b: &Snapshot) -> Result<Option<Shipped>> {
+    /// Each side's `LeftOut` starts with the snippets that side itself
+    /// counts as shipped.
+    fn shipped_between(a: &Snapshot, b: &Snapshot) -> Result<Option<(Shipped, [LeftOut; 2])>> {
         let left_out = |s: &Snapshot| s.manifest.without_predefined.is_some();
         if !left_out(a) && !left_out(b) {
             return Ok(None);
         }
-        let mut names: BTreeSet<String> = BTreeSet::new();
-        for side in [a, b] {
-            names.extend(side.manifest.without_predefined.iter().flatten().cloned());
-            let defined = side.snippet_definitions()?.unwrap_or_default();
-            names.extend(Shipped::locked_snippets(&defined));
-        }
-        Ok(Some(Shipped::with(names)))
+        // `None` for a side that cannot say which snippets it counts as
+        // shipped: it holds predefined content and no snippet definitions
+        // (an export limited with --folder, or an older one). Such a side
+        // is taken to agree with the other.
+        let own = |side: &Snapshot| -> Result<Option<BTreeSet<String>>> {
+            let recorded = side.manifest.without_predefined.as_ref();
+            let defined = side.snippet_definitions()?;
+            if recorded.is_none() && defined.is_none() {
+                return Ok(None);
+            }
+            let mut names: BTreeSet<String> = recorded.into_iter().flatten().cloned().collect();
+            names.extend(Shipped::locked_snippets(&defined.unwrap_or_default()));
+            Ok(Some(names))
+        };
+        let (own_a, own_b) = (own(a)?, own(b)?);
+        let names: BTreeSet<String> = own_a.iter().chain(&own_b).flatten().cloned().collect();
+        let side = |own: Option<BTreeSet<String>>| LeftOut {
+            own: Shipped::with(own.unwrap_or_else(|| names.clone())),
+            ..LeftOut::default()
+        };
+        Ok(Some((
+            Shipped::with(names.clone()),
+            [side(own_a), side(own_b)],
+        )))
     }
 
-    /// `items` of the tenant-level collection `c` without the shipped
-    /// ones, which are counted in `left_out`.
-    fn without_shipped(
+    /// The keys this side recorded of the objects of the tenant-level
+    /// collection `collection` of `api` it left out, or why they are not
+    /// known. A side with no entry for the API left nothing out of it.
+    fn recorded(
+        &self,
+        api: &str,
+        collection: &str,
+    ) -> std::result::Result<BTreeSet<String>, String> {
+        match self.left_out.get(api) {
+            None => Ok(BTreeSet::new()),
+            Some(Recorded::Unknown(why)) => Err(why.clone()),
+            Some(Recorded::Known(keys)) => keys.get(collection).cloned().ok_or_else(|| {
+                format!(
+                    "its {}/{}.yaml has no entry for this collection",
+                    snapshot::tenant_dir(api),
+                    snapshot::LEFT_OUT_FILE
+                )
+            }),
+        }
+    }
+
+    /// The names of the locked objects of `parent` this side lists.
+    fn locked_parents(
         &self,
         api: &TenantApi,
-        c: &TenantCollection,
-        mut items: Vec<Value>,
-        left_out: &mut LeftOut,
-    ) -> Result<Vec<Value>> {
-        let parent = c.within.and_then(|within| api.collection(within.parent));
-        let locked_parents = match parent {
-            Some(parent) => {
-                let listed = self.tenant_listing(api, parent)?.unwrap_or_default();
-                parent.locked_names(&listed)
-            }
-            None => BTreeSet::new(),
-        };
-        let all = items.len();
-        items.retain(|item| !c.ships(item, &locked_parents));
-        left_out.tenant_objects += all - items.len();
-        Ok(items)
+        parent: &TenantCollection,
+    ) -> Result<BTreeSet<String>> {
+        let listed = self.tenant_listing(api, parent)?.unwrap_or_default();
+        Ok(parent.locked_names(&listed))
     }
+}
+
+/// `items_a` and `items_b`, the objects of the tenant-level collection `c`
+/// on the two sides, without what either side left out or holds as
+/// shipped content. An object a side ships itself is counted in its
+/// `LeftOut`. An object a side holds as its own whose key the other side
+/// left out, or holds locked, or that belongs to a parent the other side
+/// left out or locks, is not compared and gets a line of its own: the lock
+/// differs between the sides, and comparing it would make it an add or a
+/// delete. When a side does not record what it left out of `c` (`Recorded::
+/// Unknown`), no object that only the other side holds is compared, and
+/// one line says so.
+#[allow(clippy::too_many_arguments)]
+fn split_shipped(
+    a: &Snapshot,
+    b: &Snapshot,
+    api: &TenantApi,
+    c: &TenantCollection,
+    items: [Vec<Value>; 2],
+    shipped: &Shipped,
+    left_out: &mut [LeftOut; 2],
+    report: &mut Vec<Item>,
+) -> Result<[Vec<Value>; 2]> {
+    let sides = [a, b];
+    let parent = c.within.and_then(|within| api.collection(within.parent));
+    let mut locked_parents: [BTreeSet<String>; 2] = Default::default();
+    if let Some(parent) = parent {
+        for (side, set) in sides.iter().zip(&mut locked_parents) {
+            *set = side.locked_parents(api, parent)?;
+        }
+    }
+    let recorded = [a.recorded(api.name, c.name), b.recorded(api.name, c.name)];
+    // The keys and parents no side compares.
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for ((held, parents), rec) in items.iter().zip(&locked_parents).zip(&recorded) {
+        let own = held.iter().filter(|v| c.ships(v, parents));
+        keys.extend(own.filter_map(|v| c.key_of(v)));
+        keys.extend(rec.iter().flatten().cloned());
+    }
+    let definitions = scope::SETUP.collection(scope::SETUP_SNIPPETS);
+    if definitions.is_some_and(|d| std::ptr::eq(d, c)) {
+        keys.extend(shipped.names().map(str::to_string));
+    }
+    let mut parents: BTreeSet<String> = locked_parents.iter().flatten().cloned().collect();
+    if let Some(parent) = parent {
+        for side in sides {
+            parents.extend(side.recorded(api.name, parent.name).unwrap_or_default());
+        }
+    }
+    let held_keys: [BTreeSet<String>; 2] = [0, 1].map(|i| {
+        let named = items[i].iter().filter_map(|v| c.key_of(v));
+        named.collect()
+    });
+    let subject = |key: &str| {
+        format!(
+            "{}/{}",
+            tenant_subject(api.name, Some(c.name)),
+            printable(key)
+        )
+    };
+    let [items_a, items_b] = items;
+    let mut kept: [Vec<Value>; 2] = [Vec::new(), Vec::new()];
+    for (i, held) in [items_a, items_b].into_iter().enumerate() {
+        let (side, other) = ([Which::A, Which::B][i], 1 - i);
+        let mut unrecorded = 0;
+        for v in held {
+            if c.ships(&v, &locked_parents[i]) {
+                left_out[i].tenant_objects += 1;
+                continue;
+            }
+            let key = c.key_of(&v);
+            let below = c.within.and_then(|within| v.get(within.key)?.as_str());
+            let named_out = key.as_ref().is_some_and(|k| keys.contains(k));
+            if named_out || below.is_some_and(|p| parents.contains(p)) {
+                report.push(Item::ShippedOnOneSide {
+                    subject: subject(key.as_deref().unwrap_or("?")),
+                    why: OneSided::Locked { holder: side },
+                });
+                continue;
+            }
+            let only_here = key.as_ref().is_some_and(|k| !held_keys[other].contains(k));
+            if recorded[other].is_err() && only_here {
+                unrecorded += 1;
+                continue;
+            }
+            kept[i].push(v);
+        }
+        if let (Err(why), true) = (&recorded[other], unrecorded > 0) {
+            report.push(Item::ShippedOnOneSide {
+                subject: tenant_subject(api.name, Some(c.name)),
+                why: OneSided::Unrecorded {
+                    side: [Which::A, Which::B][other],
+                    count: unrecorded,
+                    why: why.clone(),
+                },
+            });
+        }
+    }
+    Ok(kept)
 }
 
 /// What a side holds for one collection of a tenant-level API.
@@ -1454,6 +1678,58 @@ pub fn predefined_not_compared<'a>(
     ))
 }
 
+/// Why content is in an `Item::ShippedOnOneSide`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OneSided {
+    /// `holder` holds the tenant-level object as its own, and the other
+    /// side left it out or holds it locked (or locks its parent).
+    Locked { holder: Which },
+    /// `side` left out predefined content and does not record which
+    /// objects of the collection (`why`), so the `count` objects only the
+    /// other side holds are not compared.
+    Unrecorded {
+        side: Which,
+        count: usize,
+        why: String,
+    },
+    /// `holder` holds the snippet, or copies of its objects in folders, as
+    /// a custom snippet, and the other side counts it as predefined or
+    /// read-only.
+    Snippet { holder: Which },
+}
+
+/// The text of a `?` line for `Item::ShippedOnOneSide`, with its subject;
+/// `None` for any other item.
+pub fn shipped_on_one_side<'a>(item: &Item, shown: &dyn Fn(&Which) -> &'a str) -> Option<String> {
+    let Item::ShippedOnOneSide { subject, why } = item else {
+        return None;
+    };
+    Some(match why {
+        OneSided::Locked { holder } => format!(
+            "{subject}: {} holds it as its own object, and {} left it out as content SCM ships \
+             with (it is predefined or locked there, or belongs to an object that is), so it is \
+             not compared",
+            shown(holder),
+            shown(&other_side(*holder))
+        ),
+        OneSided::Unrecorded { side, count, why } => format!(
+            "{subject}: {} left out what SCM ships with and does not record which objects of \
+             this collection it left out ({}), so the {count} object(s) that only {} holds are \
+             not compared; export {} again",
+            shown(side),
+            printable(why),
+            shown(&other_side(*side)),
+            shown(side)
+        ),
+        OneSided::Snippet { holder } => format!(
+            "{subject}: {} holds it as a custom snippet, and {} leaves it out as a predefined \
+             or read-only snippet, so its objects and their copies in folders are not compared",
+            shown(holder),
+            shown(&other_side(*holder))
+        ),
+    })
+}
+
 /// The error for `--snippet` next to a `--collection` selection of which a
 /// snippet holds nothing.
 pub const NO_SNIPPET_COLLECTION: &str =
@@ -1505,6 +1781,14 @@ pub enum Item {
         folder_objects: usize,
         snippets: usize,
         tenant_objects: usize,
+    },
+    /// Content that one side counts as shipped and the other side holds as
+    /// its own, or that a side does not record leaving out, so it is not
+    /// compared. `subject` is what the line names (`tenant <api>/<c>/<key>`,
+    /// `tenant <api>/<c>`, or `snippet <name>`), already escaped.
+    ShippedOnOneSide {
+        subject: String,
+        why: OneSided,
     },
     FolderOnlyIn {
         folder: String,
@@ -1563,6 +1847,7 @@ impl Report {
                         | Item::SnippetNotCompared { .. }
                         | Item::TenantNotCompared { .. }
                         | Item::PredefinedNotCompared { .. }
+                        | Item::ShippedOnOneSide { .. }
                 )
             })
             .count()
@@ -1664,8 +1949,10 @@ pub fn compare_selected(
     let mut warnings = Vec::new();
     // When a side left out what SCM ships with, that content is taken out
     // of both sides, so it is never an add or a delete.
-    let shipped = Snapshot::shipped_between(a, b)?;
-    let mut left_out = [LeftOut::default(), LeftOut::default()];
+    let (shipped, mut left_out) = match Snapshot::shipped_between(a, b)? {
+        Some((shipped, left_out)) => (Some(shipped), left_out),
+        None => (None, [LeftOut::default(), LeftOut::default()]),
+    };
     if !whole {
         for c in in_scope {
             if !man_a.may_hold(c.name) && !man_b.may_hold(c.name) {
@@ -1821,7 +2108,7 @@ pub fn compare_selected(
     // Tenant-level config belongs to no folder and no collection, so a
     // comparison limited to some of either leaves it out. A selection of
     // snippets takes the definitions of those snippets along.
-    let tenant_shipped = shipped.is_some().then_some(&mut left_out);
+    let tenant_shipped = shipped.as_ref().map(|s| (s, &mut left_out));
     match &chosen {
         Some(names) if whole => {
             compare_definitions(a, b, names, tenant_shipped, &mut items, &mut warnings)?
@@ -1835,6 +2122,16 @@ pub fn compare_selected(
     // What was taken out of a side that holds predefined content gets one
     // line. A side that left it out itself (a tenant read that way keeps
     // the full listings in memory) gets none.
+    // A snippet a side holds as its own and only the other side counts as
+    // shipped gets a line whatever the sides hold.
+    for (side, out) in [(Which::A, &left_out[0]), (Which::B, &left_out[1])] {
+        for name in &out.foreign {
+            items.push(Item::ShippedOnOneSide {
+                subject: format!("snippet {}", printable(name)),
+                why: OneSided::Snippet { holder: side },
+            });
+        }
+    }
     for (side, other, out) in [(Which::A, b, &left_out[1]), (Which::B, a, &left_out[0])] {
         let holder_kept = other.manifest.without_predefined.is_none();
         let n = out.folder_objects + out.snippets.len() + out.tenant_objects;
@@ -2038,7 +2335,10 @@ fn compare_snippets(
                 matches!(states.1, SnippetState::Held(_)),
             ];
             for (out, _) in left_out.iter_mut().zip(held).filter(|(_, held)| *held) {
-                out.snippets.insert(name.clone());
+                match out.own.snippet(&name) {
+                    true => out.snippets.insert(name.clone()),
+                    false => out.foreign.insert(name.clone()),
+                };
             }
             if held.contains(&true) {
                 continue;
@@ -2115,7 +2415,7 @@ fn compare_definitions(
     a: &Snapshot,
     b: &Snapshot,
     names: &BTreeSet<String>,
-    shipped: Option<&mut [LeftOut; 2]>,
+    shipped: Option<(&Shipped, &mut [LeftOut; 2])>,
     items: &mut Vec<Item>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
@@ -2163,9 +2463,9 @@ fn compare_definitions(
         scope: Scope::Tenant,
     };
     let (mut items_a, mut items_b) = (selected(items_a), selected(items_b));
-    if let Some([out_a, out_b]) = shipped {
-        items_a = a.without_shipped(api, c, items_a, out_a)?;
-        items_b = b.without_shipped(api, c, items_b, out_b)?;
+    if let Some((shipped, left_out)) = shipped {
+        [items_a, items_b] =
+            split_shipped(a, b, api, c, [items_a, items_b], shipped, left_out, items)?;
     }
     let la = a.load(items_a, &place, false, warnings)?;
     let lb = b.load(items_b, &place, false, warnings)?;
@@ -2182,7 +2482,7 @@ fn compare_definitions(
 fn compare_tenant(
     a: &Snapshot,
     b: &Snapshot,
-    mut shipped: Option<&mut [LeftOut; 2]>,
+    mut shipped: Option<(&Shipped, &mut [LeftOut; 2])>,
     items: &mut Vec<Item>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
@@ -2265,10 +2565,11 @@ fn compare_tenant(
             };
             let (items_a, items_b) = match shipped.as_mut() {
                 None => (items_a, items_b),
-                Some([out_a, out_b]) => (
-                    a.without_shipped(api, c, items_a, out_a)?,
-                    b.without_shipped(api, c, items_b, out_b)?,
-                ),
+                Some((shipped, left_out)) => {
+                    let [items_a, items_b] =
+                        split_shipped(a, b, api, c, [items_a, items_b], shipped, left_out, items)?;
+                    (items_a, items_b)
+                }
             };
             let la = a.load(items_a, &place, false, warnings)?;
             let lb = b.load(items_b, &place, false, warnings)?;
@@ -2872,6 +3173,10 @@ pub fn render(report: &Report) -> String {
             }
             Item::PredefinedNotCompared { .. } => {
                 let line = predefined_not_compared(item, &shown).unwrap_or_default();
+                out.push_str(&format!("? {line}\n"));
+            }
+            Item::ShippedOnOneSide { .. } => {
+                let line = shipped_on_one_side(item, &shown).unwrap_or_default();
                 out.push_str(&format!("? {line}\n"));
             }
             Item::NotServed { collection } => {
@@ -3508,6 +3813,7 @@ mod tests {
                 warnings: Vec::new(),
                 tenant_warnings: Vec::new(),
                 refused_parents: Vec::new(),
+                left_out: Default::default(),
             },
         )
     }
@@ -5534,6 +5840,7 @@ mod tests {
                     warnings: Vec::new(),
                     tenant_warnings: Vec::new(),
                     refused_parents: Vec::new(),
+                    left_out: Default::default(),
                 },
             )
         }
@@ -5767,6 +6074,7 @@ mod tests {
                     warnings: Vec::new(),
                     tenant_warnings: Vec::new(),
                     refused_parents: Vec::new(),
+                    left_out: Default::default(),
                 },
             )
         }

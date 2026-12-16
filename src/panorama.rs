@@ -8686,6 +8686,7 @@ mod tests {
             warnings: Vec::new(),
             tenant_warnings: Vec::new(),
             refused_parents: Vec::new(),
+            left_out: Default::default(),
         };
         (Snapshot::pulled("tenant:lab", pulled), ids)
     }
