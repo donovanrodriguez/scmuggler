@@ -4051,6 +4051,86 @@ mod snippet_selection {
         assert!(target.written().is_empty(), "{:#?}", target.written());
     }
 
+    /// A snapshot of one snippet tells the tenant side of a `diff` what to
+    /// read: that snippet and its definition, and nothing else.
+    #[test]
+    fn mut30_a_diff_against_a_snapshot_of_one_snippet_reads_that_snippet_alone() {
+        let source = world();
+        let dir = Scratch::new("permute-mut30-snippet-diff-part");
+        export_snippets(&source, &dir, &[SNIPPET]);
+        let target = source.fork();
+        put(&target, "addresses", Home::snippet(OTHER), addr("unseen"));
+        put(
+            &target,
+            "addresses",
+            Home::folder("Mid"),
+            addr("unseen-too"),
+        );
+        let text = diff_of(&dir, &target);
+        assert!(text.ends_with("\nno differences\n"), "{}", brief(&text));
+        assert_eq!(asked_for(&target, "folder="), Vec::<String>::new());
+        assert_eq!(asked_for(&target, "snippet=other"), Vec::<String>::new());
+        assert_eq!(asked_for(&target, "/labels"), Vec::<String>::new());
+        assert!(!asked_for(&target, "snippet=snip").is_empty());
+    }
+
+    /// `--snippet` wins over the folders a snapshot is limited to: the
+    /// tenant side reads no folder for a comparison of a snippet.
+    #[test]
+    fn mut30_a_diff_of_a_snippet_reads_no_folder_of_a_snapshot_limited_to_folders() {
+        let source = world();
+        let dir = Scratch::new("permute-mut30-snippet-diff-folder");
+        let mut client = source.client();
+        export::export_with(&mut client, TSG, &dir, &names(&["Mid"]), &[], &[])
+            .expect("the export works");
+        let target = source.fork();
+        put(&target, "addresses", Home::folder("Mid"), addr("unseen"));
+        let text = diff_with(&dir, &target, &names(&[SNIPPET]));
+        // The snapshot of a folder holds the snippet and not its definition.
+        let changes: Vec<&str> = text
+            .lines()
+            .filter(|l| ["A ", "D ", "M ", "? "].iter().any(|p| l.starts_with(p)))
+            .collect();
+        assert_eq!(changes.len(), 1, "{text}");
+        assert!(
+            changes[0].starts_with("? tenant setup: not exported to "),
+            "{text}"
+        );
+        assert_eq!(asked_for(&target, "folder="), Vec::<String>::new());
+        assert!(!asked_for(&target, "snippet=snip").is_empty());
+    }
+
+    /// With `--snippet` the tenant is read where the snippet is attached,
+    /// whatever folders the snapshot is limited to: a rule there that names
+    /// an object to delete must refuse the plan.
+    #[test]
+    fn mut30_a_named_snippet_is_checked_in_its_folders_and_not_in_the_folders_of_the_snapshot() {
+        let source = world();
+        let dir = Scratch::new("permute-mut30-snippet-import-folder");
+        let mut client = source.client();
+        export::export_with(&mut client, TSG, &dir, &names(&["Side"]), &[], &[SNIPPET])
+            .expect("the export works");
+        let target = source.fork();
+        put(
+            &target,
+            "addresses",
+            Home::snippet(SNIPPET),
+            addr("still-used"),
+        );
+        target.seed(
+            "security-rules",
+            Home::folder("Leaf"),
+            &rule("leaf-rule", "still-used"),
+        );
+        let run = import_with(&target, &dir, false, &names(&[SNIPPET]));
+        let error = format!("{:?}", run.result.as_ref().expect_err("the plan fails"));
+        assert!(error.contains("still-used"), "{error}");
+        assert!(error.contains("leaf-rule"), "{error}");
+        assert!(!asked_for(&target, "folder=Mid").is_empty());
+        assert!(!asked_for(&target, "folder=Leaf").is_empty());
+        assert_eq!(asked_for(&target, "folder=Side"), Vec::<String>::new());
+    }
+
     #[test]
     fn a_diff_limited_to_a_snippet_reads_and_reports_that_snippet_alone() {
         let source = world();

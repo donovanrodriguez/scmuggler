@@ -1277,6 +1277,10 @@ fn plan_pass(
     // The objects left where they are because they change between two
     // collections that share their names, by label, each with the reason.
     let mut left_in_place: BTreeMap<String, String> = BTreeMap::new();
+    // The objects whose update is left out because it names an object this
+    // plan does not create, each with the reason. Such an object keeps
+    // naming what it names in the tenant, which can block a delete.
+    let mut not_updated: BTreeMap<String, String> = BTreeMap::new();
     // The places of a collection whose new entries the server names where
     // the snapshot holds an entry the tenant lacks. `diff` has paired the
     // entries that differ only in their name already, so an entry the
@@ -1760,6 +1764,8 @@ fn plan_pass(
             ));
             if kind == Kind::Create {
                 not_created.insert(this, names);
+            } else {
+                not_updated.insert(label.clone(), format!("{names} ({})", d.cause));
             }
             continue;
         }
@@ -2122,6 +2128,34 @@ fn plan_pass(
                 live.shown()
             ));
         }
+        // A folder that has a snippet attached lists the snippet's objects,
+        // so an object of it, or of a folder below it, can name one the
+        // plan deletes in that snippet. The import pull reads such a
+        // folder; this is the second line for a side that lacks one.
+        let mut gone_in: BTreeMap<&str, usize> = BTreeMap::new();
+        for p in pending.iter().filter(|p| p.kind == Kind::Delete) {
+            if let Some(snippet) = snippet_of(&at_of(&p.op).folder) {
+                *gone_in.entry(snippet).or_default() += 1;
+            }
+        }
+        let m = live.manifest();
+        for (folder, names) in m.snippets.iter().flat_map(|s| &s.attached) {
+            if m.folder(folder).is_some() || m.skipped_folders.contains(folder) {
+                continue;
+            }
+            for (snippet, count) in &gone_in {
+                if names.iter().any(|n| n == snippet) {
+                    notes.push(format!(
+                        "{}: {} did not read this folder, which has snippet {} attached, so \
+                         references from it and from the folders below it to the {count} \
+                         object(s) to delete in that snippet were not checked",
+                        printable(folder),
+                        live.shown(),
+                        printable(snippet)
+                    ));
+                }
+            }
+        }
         // A tenant side that was read for some snippets alone holds no other
         // snippet, and an object of one that a folder has attached next to
         // them can name an object to delete.
@@ -2408,7 +2442,16 @@ fn plan_pass(
                 .to
                 .iter()
                 .any(|t| !named(&after_names, &at.folder, t, name).is_empty());
-            if in_snapshot && tenant_read && !resolves {
+            // The named object is one this plan decided not to create.
+            // The tenant would refuse this write, so the next pass leaves
+            // it out as well. That holds also where the tenant did not list
+            // one of the collections the reference can name: the name is
+            // the one of the object that was left out, and no listing that
+            // was read resolves it.
+            let cause = not_created.iter().find(|((home, collection, held), _)| {
+                held == name && reference.to.contains(collection) && can_name(&at.folder, home)
+            });
+            if in_snapshot && (tenant_read || cause.is_some()) && !resolves {
                 let twin = collection_named(at.collection).1.other_rulebase();
                 let leaves = twin.filter(|twin| {
                     p.kind == Kind::Create
@@ -2420,12 +2463,6 @@ fn plan_pass(
                         format!("`{}` names `{}`", reference.field, printable(name)),
                     );
                 }
-                // The named object is one this plan decided not to create.
-                // The tenant would refuse this write, so the next pass
-                // leaves it out as well.
-                let cause = not_created.iter().find(|((home, collection, held), _)| {
-                    held == name && reference.to.contains(collection) && can_name(&at.folder, home)
-                });
                 if let Some((_, cause)) = cause.filter(|_| leaves.is_none()) {
                     risky
                         .dependents
@@ -3346,6 +3383,14 @@ fn plan_pass(
                 problem.push_str(&format!(
                     ". {label} {why}: delete {label} in the tenant by hand and run the import \
                      again"
+                ));
+            }
+        }
+        for (label, why) in &not_updated {
+            if problem.contains(&format!("{label} (")) {
+                problem.push_str(&format!(
+                    ". {label} stays as the tenant has it, because the update of it is not \
+                     planned: {why}. Settle that first and run the import again"
                 ));
             }
         }
@@ -4311,6 +4356,7 @@ fn plan_tenant_api(
     }
 
     // Deletes, the last collection first.
+    let first_delete = plan.deletes.len();
     let deleting: BTreeSet<(&'static str, &str)> = changes
         .iter()
         .filter(|ch| ch.kind == Kind::Delete)
@@ -4576,6 +4622,54 @@ fn plan_tenant_api(
             ));
         }
     }
+
+    // A view whose lists keep the objects they name from being deleted
+    // (`blocks_deletes`). An update of such a view is among the writes, so
+    // it is sent before the deletes. A view that goes with its object has
+    // no update: when the plan deletes objects its lists name, one update
+    // takes those names out, right before the deletes of this API.
+    let planned: BTreeSet<(&'static str, String)> = plan.deletes[first_delete..]
+        .iter()
+        .map(at_of)
+        .map(|at| (at.collection, at.name.clone()))
+        .collect();
+    let mut releases: Vec<Op> = Vec::new();
+    for change in changes.iter().filter(|ch| ch.kind == Kind::Delete) {
+        let c = change.c;
+        let (true, Some(_), Some(current)) = (c.blocks_deletes, c.view_of, change.current) else {
+            continue;
+        };
+        let old = c.sent_for(true, &c.canonical_one(current.clone()));
+        let gone = |r: &'static scope::IdRef, name: &str| {
+            r.targets()
+                .any(|t| planned.contains(&(t, name.to_string())))
+        };
+        let Some(body) = c.without_listed(&old, &gone) else {
+            continue;
+        };
+        let label = label(c, change.name);
+        let latest = ids.revisions(api.name, c.name, change.name).last();
+        let Some(id) = latest.map(|l| &l.id).filter(|id| c.usable_id(id)) else {
+            problems.push(format!(
+                "cannot update {label}: the tenant listed no usable id for it, and its lists \
+                 name objects this plan deletes"
+            ));
+            continue;
+        };
+        plan.info.push(format!(
+            "{label}: it is updated before the deletes although it goes with its {}: the API \
+             refuses the delete of an object that this list names (seen live), so the names \
+             of the objects this plan deletes are taken out of it first",
+            c.view_of.unwrap_or_default()
+        ));
+        releases.push(Op::Update {
+            at: at(c, change, None),
+            id: id.clone(),
+            before: old,
+            body,
+        });
+    }
+    plan.deletes.splice(first_delete..first_delete, releases);
     Ok(())
 }
 
@@ -5411,7 +5505,8 @@ pub fn run_for(
         .with_context(|| format!("read tenant {}", printable(tenant_name)))?;
     let ids = std::mem::take(&mut pulled.ids);
     let tree = std::mem::take(&mut pulled.tree);
-    let live = Snapshot::pulled(&format!("tenant:{tenant_name}"), pulled);
+    let live = Snapshot::pulled(&format!("tenant:{tenant_name}"), pulled)
+        .asked_for_folders(!wanted.is_empty());
     let snap = snap.with_config_names(&listed_names(&renames, live.manifest()))?;
     // A target given by its config name is defined under its listed name.
     let listed: Vec<(String, String)> = renames
@@ -13272,6 +13367,15 @@ mod tests {
                  takes its place: {lines:?}; notes: {:?}",
                 plan.notes
             );
+            // Neither is a safe answer only when the plan says why: a plan
+            // that does nothing for the port without a word passes the
+            // comparison above too.
+            assert!(
+                deletes || plan.notes.iter().any(|n| n.contains("$new")),
+                "the plan leaves the port as it is and no note names `$new`: {lines:?}; \
+                 notes: {:?}",
+                plan.notes
+            );
         }
 
         /// The holder of a port that this plan deletes is deleted right
@@ -13840,6 +13944,13 @@ mod tests {
                 "{:?}",
                 brief(&plan)
             );
+            // No move is anchored after the rule that is not created: such
+            // a line names the rule only at its end.
+            let moves: Vec<String> = brief(&plan)
+                .into_iter()
+                .filter(|l| l.starts_with("move "))
+                .collect();
+            assert_eq!(moves, ["move Branch/security-rules/within top"]);
             let has = |start: &str, part: &str| {
                 plan.notes
                     .iter()
@@ -14062,6 +14173,475 @@ mod tests {
                 "{:?}",
                 plan.notes
             );
+        }
+
+        fn zones() -> (&'static str, &'static str, Vec<Value>) {
+            (
+                F,
+                "zones",
+                vec![
+                    zone(4, "untrust", &["$ethernet1_1"]),
+                    zone(5, "trust", &["$ethernet1_2"]),
+                ],
+            )
+        }
+
+        /// Review of item 30. In a rulebase with a move request the rule
+        /// that is left out anchors no move: the rule after it goes below
+        /// the rule before it.
+        #[test]
+        fn rev30_ok_a_rule_left_out_of_a_movable_rulebase_anchors_no_move() {
+            let mut wanted = interfaces();
+            wanted.push(zones());
+            wanted.push((
+                F,
+                "security-rules",
+                vec![
+                    between(6, "a", "trust", "trust"),
+                    between(7, "b", "trust", "untrust"),
+                    between(8, "c", "trust", "trust"),
+                ],
+            ));
+            let plan = planned(&live(&["All", F], tenant()), &snap(&["All", F], wanted));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/ethernet-interfaces/$ethernet1_2",
+                    "create Branch/zones/trust",
+                    "create Branch/security-rules/a",
+                    "create Branch/security-rules/c",
+                    "move Branch/security-rules/a top",
+                    "move Branch/security-rules/c after a",
+                ]
+            );
+        }
+
+        /// Review of item 30. A rule that changes its rulebase and names a
+        /// zone that is left out is neither deleted nor created.
+        #[test]
+        fn rev30_ok_a_rulebase_change_that_names_what_was_left_out_keeps_the_rule() {
+            let mut tenant = tenant();
+            tenant.push((F, "zones", vec![zone(5, "trust", &[])]));
+            tenant.push((
+                F,
+                "security-rules-post",
+                vec![between(6, "r", "trust", "trust")],
+            ));
+            let mut wanted = interfaces();
+            wanted.push((
+                F,
+                "zones",
+                vec![zone(4, "untrust", &["$ethernet1_1"]), zone(5, "trust", &[])],
+            ));
+            wanted.push((
+                F,
+                "security-rules",
+                vec![between(6, "r", "trust", "untrust")],
+            ));
+            let plan = planned(&live(&["All", F], tenant), &snap(&["All", F], wanted));
+            assert_eq!(
+                brief(&plan),
+                ["create Branch/ethernet-interfaces/$ethernet1_2"]
+            );
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.ends_with("Neither the delete nor the create is planned")),
+                "{:#?}",
+                plan.notes
+            );
+        }
+
+        /// Review of item 30. Two routers that name each other, one of
+        /// which names the interface that is not created: neither is
+        /// created, and no reduced create or completing update is left.
+        #[test]
+        fn rev30_ok_a_loop_that_names_what_was_left_out_is_left_out_whole() {
+            let router = |n: u32, name: &str, next: &str, interface: Option<&str>| {
+                let mut v = json!({"id": (id(100 + n)), "name": name, "folder": F,
+                    "routing_table": {"ip": {"static_route": [
+                        {"name": "d", "destination": "0.0.0.0/0",
+                         "nexthop": {"next_vr": next}}]}}});
+                if let Some(i) = interface {
+                    let fields = v.as_object_mut().unwrap();
+                    fields.insert("interface".into(), strings(&[i]));
+                }
+                v
+            };
+            let mut wanted = interfaces();
+            wanted.push((
+                F,
+                "virtual-routers",
+                vec![
+                    router(1, "a", "b", None),
+                    router(2, "b", "a", Some("$ethernet1_1")),
+                ],
+            ));
+            let plan = planned(&live(&["All", F], tenant()), &snap(&["All", F], wanted));
+            assert_eq!(
+                brief(&plan),
+                ["create Branch/ethernet-interfaces/$ethernet1_2"]
+            );
+            assert_eq!(plan.notes.len(), 3, "{:#?}", plan.notes);
+        }
+
+        /// Review of item 30. The cascade needs the tenant's listing of
+        /// every collection the reference can name (seven for an
+        /// interface). Where the tenant did not list one of them for the
+        /// folder (here `vlan-interfaces`), the zone that names the
+        /// interface on the taken port stays in the plan without a note of
+        /// its own, although the note of the interface says that what
+        /// names it is left out. The API then refuses the create (seen
+        /// live on 2026-12-15) and the run stops there.
+        #[test]
+        fn rev30_a_zone_is_left_out_also_where_one_interface_collection_was_not_listed() {
+            let mut wanted = interfaces();
+            wanted.push(zones());
+            let mut m = manifest("tsg-lab", &["All", F]);
+            m.folders[1].unavailable.push("vlan-interfaces".to_string());
+            let live = side_with("tenant:lab", m, tenant());
+            let plan = planned(&live, &snap(&["All", F], wanted));
+            let lines = brief(&plan);
+            let noted = plan
+                .notes
+                .iter()
+                .any(|n| n.starts_with("Branch/zones/untrust: "));
+            assert!(
+                !lines.contains(&"create Branch/zones/untrust".to_string()) || noted,
+                "the zone that names the interface that is not created is sent without a                  note: {lines:#?}\n{:#?}",
+                plan.notes
+            );
+        }
+
+        /// Review of item 30. The zone `untrust` names `$old` in the
+        /// tenant and the interface on the taken port in the snapshot,
+        /// which holds no `$old`. The update of the zone is left out by
+        /// the cascade, so the zone keeps naming `$old` and the delete of
+        /// `$old` fails the whole plan. A failed plan prints no notes, so
+        /// the problem line is all the user sees: it must say that the
+        /// zone stays as it is because of the port, and not tell the user
+        /// to `remove the reference in the snapshot's source`, which holds
+        /// no such reference.
+        #[test]
+        fn rev30_a_plan_that_fails_on_an_update_the_cascade_left_out_says_why() {
+            let mut tenant = tenant();
+            tenant[1].2.push(ethernet(7, "$old", F, "ethernet1/3"));
+            tenant.push((F, "zones", vec![zone(4, "untrust", &["$old"])]));
+            let mut wanted = interfaces();
+            wanted.push((F, "zones", vec![zone(4, "untrust", &["$ethernet1_1"])]));
+            let text = refused(&live(&["All", F], tenant), &snap(&["All", F], wanted));
+            assert!(
+                text.contains("cannot delete Branch/ethernet-interfaces/$old"),
+                "{text}"
+            );
+            assert!(
+                text.contains("$ethernet1_1") || text.contains("ethernet1/1"),
+                "the problem does not say that the update of the zone was left out because                  of the taken port: {text}"
+            );
+        }
+    }
+
+    /// Tests of the mutation review of item 30: the cascade of the port
+    /// check and the swap block.
+    mod mut30_held_back {
+        use super::*;
+
+        const F: &str = "Branch";
+        const E: &str = "ethernet-interfaces";
+
+        fn ethernet(n: u32, name: &str, folder: &str, port: &str) -> Value {
+            json!({"id": (id(n)), "name": name, "folder": folder, "default_value": port,
+                   "layer3": {}})
+        }
+
+        fn zone(n: u32, name: &str, folder: &str, interfaces: &[&str]) -> Value {
+            json!({"id": (id(n)), "name": name, "folder": folder,
+                   "network": {"layer3": (strings(interfaces))}})
+        }
+
+        fn between(n: u32, name: &str, from: &str, to: &str) -> Value {
+            with(rule(n, name, F), json!({"from": [from], "to": [to]}))
+        }
+
+        /// The tenant: `All` defines an interface on port 1, which `Branch`
+        /// lists, plus what `more` adds.
+        fn tenant(more: Files) -> Files {
+            let theirs = ethernet(1, "$eth-internet", "All", "ethernet1/1");
+            let mut files: Files = vec![("All", E, vec![theirs.clone()]), (F, E, vec![theirs])];
+            for (folder, collection, items) in more {
+                match files
+                    .iter_mut()
+                    .find(|(f, c, _)| *f == folder && *c == collection)
+                {
+                    Some(held) => held.2.extend(items),
+                    None => files.push((folder, collection, items)),
+                }
+            }
+            files
+        }
+
+        /// The interface of `Branch` that is not created, because the
+        /// tenant's interface holds its port.
+        fn taken() -> Value {
+            ethernet(2, "$ethernet1_1", F, "ethernet1/1")
+        }
+
+        fn left_out(plan: &Plan, label: &str) -> bool {
+            plan.notes
+                .iter()
+                .any(|n| n.starts_with(label) && n.ends_with("is not planned either"))
+        }
+
+        /// The moves of a rulebase are computed without the rule that was
+        /// left out: no move names it, and none is anchored on it.
+        #[test]
+        fn mut30_the_moves_of_a_rulebase_leave_out_a_rule_that_is_not_created() {
+            let wanted = tenant(vec![
+                (
+                    F,
+                    E,
+                    vec![taken(), ethernet(3, "$ethernet1_2", F, "ethernet1/2")],
+                ),
+                (
+                    F,
+                    "zones",
+                    vec![
+                        zone(4, "untrust", F, &["$ethernet1_1"]),
+                        zone(5, "trust", F, &["$ethernet1_2"]),
+                    ],
+                ),
+                (
+                    F,
+                    "security-rules",
+                    vec![
+                        between(8, "out", "trust", "untrust"),
+                        between(9, "within", "trust", "trust"),
+                        between(10, "also", "trust", "trust"),
+                    ],
+                ),
+            ]);
+            let plan = planned(
+                &live(&["All", F], tenant(Vec::new())),
+                &snap(&["All", F], wanted),
+            );
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/ethernet-interfaces/$ethernet1_2",
+                    "create Branch/zones/trust",
+                    "create Branch/security-rules/also",
+                    "create Branch/security-rules/within",
+                    "move Branch/security-rules/within top",
+                    "move Branch/security-rules/also after within",
+                ]
+            );
+            assert!(left_out(&plan, "Branch/security-rules/out: "));
+        }
+
+        /// The cause of a write that is left out is an object of a
+        /// collection its field can name. A certificate is never written,
+        /// so a profile that names one the tenant lacks keeps its place in
+        /// the plan with the older note, also when an interface of the
+        /// same name is not created because its port is taken.
+        #[test]
+        fn mut30_only_an_object_the_field_can_name_is_the_cause() {
+            let named_alike = ethernet(2, "same-name", F, "ethernet1/1");
+            let wanted = tenant(vec![
+                (F, E, vec![named_alike]),
+                (
+                    F,
+                    "certificates",
+                    vec![json!({"id": (id(7)), "name": "same-name", "folder": F})],
+                ),
+                (
+                    F,
+                    "tls-service-profiles",
+                    vec![json!({"id": (id(8)), "name": "tls", "folder": F,
+                                "certificate": "same-name"})],
+                ),
+            ]);
+            let plan = planned(
+                &live(&["All", F], tenant(Vec::new())),
+                &snap(&["All", F], wanted),
+            );
+            assert_eq!(brief(&plan), ["create Branch/tls-service-profiles/tls"]);
+            assert!(!left_out(&plan, "Branch/tls-service-profiles/tls: "));
+            assert!(
+                plan.notes.iter().any(|n| n.starts_with(
+                    "Branch/tls-service-profiles/tls: its `certificate` names `same-name`, which \
+                     the tenant will not have after this plan"
+                ) && n
+                    .ends_with("the create stays in the plan, and the tenant may refuse it")),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// An object that is not created in one folder is no cause for a
+        /// write in a folder beside it, which cannot name it.
+        #[test]
+        fn mut30_an_object_left_out_in_a_sibling_folder_is_no_cause() {
+            let theirs = ethernet(1, "$eth-internet", "All", "ethernet1/1");
+            let everywhere = |more: Vec<Value>| -> Vec<Value> {
+                let mut all = vec![theirs.clone()];
+                all.extend(more);
+                all
+            };
+            let tenant: Files = vec![
+                ("All", E, everywhere(Vec::new())),
+                ("A", E, everywhere(Vec::new())),
+                ("B", E, everywhere(Vec::new())),
+            ];
+            let secret = with(
+                ethernet(3, "$dup", "B", "ethernet1/4"),
+                json!({"layer3": {"pppoe": {"password": "x"}}}),
+            );
+            let wanted: Files = vec![
+                ("All", E, everywhere(Vec::new())),
+                (
+                    "A",
+                    E,
+                    everywhere(vec![ethernet(2, "$dup", "A", "ethernet1/1")]),
+                ),
+                ("B", E, everywhere(vec![secret])),
+                ("B", "zones", vec![zone(4, "dsl", "B", &["$dup"])]),
+            ];
+            let tree = siblings(&["A", "B"]);
+            let plan = planned_in(
+                &live(&["All", "A", "B"], tenant),
+                &snap(&["All", "A", "B"], wanted),
+                &tree,
+            );
+            assert_eq!(brief(&plan), ["create B/zones/dsl"]);
+            assert!(!left_out(&plan, "B/zones/dsl: "), "{:?}", plan.notes);
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.starts_with("A/ethernet-interfaces/$dup: the tenant's")),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        const GAP: &str = "so that object is deleted right before this one is created";
+
+        /// The swap is blocked only by an update that can name the holder:
+        /// an update in a folder beside it names its own object of that
+        /// name.
+        #[test]
+        fn mut30_an_update_in_a_sibling_folder_does_not_block_the_swap() {
+            let zone_in_b = |user_id: bool| {
+                with(
+                    zone(4, "zb", "B", &["$old"]),
+                    json!({"enable_user_identification": user_id}),
+                )
+            };
+            let tenant: Files = vec![
+                ("A", E, vec![ethernet(1, "$old", "A", "ethernet1/1")]),
+                ("B", E, vec![ethernet(5, "$old", "B", "ethernet1/2")]),
+                ("B", "zones", vec![zone_in_b(false)]),
+            ];
+            let wanted: Files = vec![
+                ("A", E, vec![ethernet(2, "$new", "A", "ethernet1/1")]),
+                ("B", E, vec![ethernet(5, "$old", "B", "ethernet1/2")]),
+                ("B", "zones", vec![zone_in_b(true)]),
+            ];
+            let tree = siblings(&["A", "B"]);
+            let plan = planned_in(
+                &live(&["All", "A", "B"], tenant),
+                &snap(&["All", "A", "B"], wanted),
+                &tree,
+            );
+            assert_eq!(
+                brief(&plan),
+                [
+                    "delete A/ethernet-interfaces/$old",
+                    "create A/ethernet-interfaces/$new",
+                    "update B/zones/zb",
+                ]
+            );
+            assert!(
+                plan.notes.iter().any(|n| n.contains(GAP)),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// Nor by an update whose field names an object of another
+        /// collection that has the holder's name.
+        #[test]
+        fn mut30_an_update_that_names_another_collection_does_not_block_the_swap() {
+            let group = |description: &str| {
+                json!({"id": (id(6)), "name": "g", "folder": F, "static": ["same-name"],
+                       "description": description})
+            };
+            let host = address(5, "same-name", F, "10.0.0.1");
+            let tenant: Files = vec![
+                (F, E, vec![ethernet(1, "same-name", F, "ethernet1/1")]),
+                (F, "addresses", vec![host.clone()]),
+                (F, "address-groups", vec![group("before")]),
+            ];
+            let wanted: Files = vec![
+                (F, E, vec![ethernet(2, "$new", F, "ethernet1/1")]),
+                (F, "addresses", vec![host]),
+                (F, "address-groups", vec![group("after")]),
+            ];
+            let plan = planned(&live(&[F], tenant), &snap(&[F], wanted));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "update Branch/address-groups/g",
+                    "delete Branch/ethernet-interfaces/same-name",
+                    "create Branch/ethernet-interfaces/$new",
+                ]
+            );
+            assert!(
+                plan.notes.iter().any(|n| n.contains(GAP)),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// The cascade leaves out the update of a zone, so the zone keeps
+        /// naming the interface the snapshot dropped, and the delete of that
+        /// interface is refused. A failed plan prints no notes, so the
+        /// problem line is all the user sees: it must say that the zone is
+        /// left as it is because of the port, and not tell the user to
+        /// remove a reference the snapshot does not hold.
+        #[test]
+        fn mut30_bug_a_delete_that_a_left_out_update_blocks_says_why() {
+            let tenant = tenant(vec![
+                (F, E, vec![ethernet(6, "$old", F, "ethernet1/3")]),
+                (F, "zones", vec![zone(4, "untrust", F, &["$old"])]),
+            ]);
+            let wanted = self::tenant(vec![
+                (F, E, vec![taken()]),
+                (F, "zones", vec![zone(4, "untrust", F, &["$ethernet1_1"])]),
+            ]);
+            let live = live(&["All", F], tenant);
+            let wanted = snap(&["All", F], wanted);
+            match plan(&live.0, &wanted, &live.1, &chain(&live.0)) {
+                // Either the delete is left out with the update that would
+                // have freed it, and a note says so,
+                Ok(plan) => {
+                    assert!(
+                        !brief(&plan).iter().any(|l| l.ends_with("/$old")),
+                        "{:?}",
+                        brief(&plan)
+                    );
+                    assert!(
+                        plan.notes.iter().any(|n| n.contains("$old")),
+                        "{:?}",
+                        plan.notes
+                    );
+                }
+                // or the plan fails and names the interface that is not
+                // created as the reason.
+                Err(e) => {
+                    let text = format!("{e:#}");
+                    assert!(text.contains("$ethernet1_1"), "{text}");
+                }
+            }
         }
     }
 
@@ -17842,6 +18422,8 @@ mod tests {
             /// With `limited_to`, the side holds no folder, as an export
             /// with `--snippet` alone does.
             no_folders: bool,
+            /// Attached snippets the side was refused (`skipped_snippets`).
+            skipped: Vec<&'static str>,
         }
 
         type Files2 = Vec<(&'static str, Vec<Value>)>;
@@ -17893,7 +18475,7 @@ mod tests {
                             dir: n.to_string(),
                         })
                         .collect(),
-                    skipped: Vec::new(),
+                    skipped: self.skipped.iter().map(|n| n.to_string()).collect(),
                     collections: held.iter().map(|c| c.name.to_string()).collect(),
                 });
                 let mut ids = IdMap::default();
@@ -19886,6 +20468,134 @@ mod tests {
                 );
             }
 
+            /// A snapshot of a folder and a named snippet also holds the
+            /// snippets that follow the folder, without their definitions.
+            /// The tenant side read for it holds no definition of them
+            /// either, so nothing is written into such a snippet, with a
+            /// note, and it is not taken for a snippet the tenant lacks.
+            #[test]
+            fn mut30_a_snippet_that_follows_a_folder_is_noted_next_to_a_named_one() {
+                let tag = |n: u32, name: &str, color: &str| json!({"id": (id(n)), "name": name, "snippet": "theirs", "color": color});
+                let mut live = tenant();
+                live.limited_to = vec!["mine"];
+                live.attached = vec![("All", vec!["theirs"])];
+                live.snippets[1].1 = vec![(
+                    "tags",
+                    vec![tag(3, "untouched", "Red"), tag(5, "extra", "Red")],
+                )];
+                let mut snap = source();
+                snap.limited_to = vec!["mine"];
+                snap.attached = vec![("All", vec!["theirs"])];
+                snap.files = vec![("Shared", "tags", vec![folder_tag(10, "local")])];
+                snap.snippets.push((
+                    "theirs",
+                    vec![(
+                        "tags",
+                        vec![tag(3, "untouched", "Blue"), tag(6, "added", "Red")],
+                    )],
+                ));
+                let plan = planned(&live, &snap);
+                assert_eq!(lines(&plan), WANTED);
+                assert_eq!(plan.notes.len(), 1, "{:#?}", plan.notes);
+                assert!(
+                    plan.notes[0].starts_with("snippet theirs/tags: 3 difference(s)")
+                        && plan.notes[0].contains("whose definition it read from the tenant"),
+                    "{:#?}",
+                    plan.notes
+                );
+            }
+
+            /// A snippet the tenant refused to list has its own note, and
+            /// is not named again among the ones that were not read.
+            #[test]
+            fn mut30_a_refused_snippet_is_not_listed_among_the_ones_not_read() {
+                let mut live = tenant();
+                live.limited_to = vec!["mine"];
+                live.snippets.truncate(1);
+                live.attached = vec![("All", vec!["mine", "theirs", "refused"])];
+                live.skipped = vec!["refused"];
+                let mut snap = source();
+                snap.limited_to = vec!["mine"];
+                snap.no_folders = true;
+                let plan = planned(&live, &snap);
+                assert_eq!(lines(&plan), WANTED);
+                let about = |start: &str| -> Vec<&String> {
+                    plan.notes.iter().filter(|n| n.starts_with(start)).collect()
+                };
+                assert_eq!(
+                    about("snippet refused: tenant:lab did not list it").len(),
+                    1
+                );
+                assert_eq!(
+                    about("snippets "),
+                    [
+                        "snippets theirs: tenant:lab was read only for the snippets this import \
+                         is limited to, so references from it to the 1 object(s) to delete were \
+                         not checked"
+                    ],
+                    "{:#?}",
+                    plan.notes
+                );
+                assert_eq!(plan.notes.len(), 2, "{:#?}", plan.notes);
+            }
+
+            /// Up to five snippets that were not read are named; of more,
+            /// three are named and the rest is counted.
+            #[test]
+            fn mut30_many_snippets_that_were_not_read_are_named_in_short() {
+                let note = |others: &[&'static str]| -> String {
+                    let mut live = tenant();
+                    live.limited_to = vec!["mine"];
+                    live.snippets.truncate(1);
+                    let mut all = vec!["mine"];
+                    all.extend(others);
+                    live.attached = vec![("All", all)];
+                    let mut snap = source();
+                    snap.limited_to = vec!["mine"];
+                    snap.no_folders = true;
+                    let plan = planned(&live, &snap);
+                    assert_eq!(plan.notes.len(), 1, "{:#?}", plan.notes);
+                    plan.notes[0].clone()
+                };
+                let five = note(&["s1", "s2", "s3", "s4", "s5"]);
+                assert!(
+                    five.starts_with("snippets s1, s2, s3, s4, s5: tenant:lab was read only"),
+                    "{five}"
+                );
+                let six = note(&["s1", "s2", "s3", "s4", "s5", "s6"]);
+                assert!(
+                    six.starts_with("snippets s1, s2, s3, and 3 more: tenant:lab was read only"),
+                    "{six}"
+                );
+            }
+
+            /// `--collection` leaves the tenant level out, the definition of
+            /// a named snippet included. A snippet the tenant lacks is then
+            /// not created, and nothing is written into it.
+            #[test]
+            fn mut30_a_collection_selection_creates_no_snippet_the_tenant_lacks() {
+                let mut live = tenant();
+                live.limited_to = vec!["mine"];
+                live.definitions = Some(vec![custom(52, "theirs")]);
+                live.attached = Vec::new();
+                live.snippets = Vec::new();
+                let snap = source();
+                let (tenant, ids) = live.build("tenant:lab", "tsg-lab");
+                let (wanted, _) = snap.build("snap", "tsg-src");
+                let tags = client::select_collections(&["tags".to_string()]).unwrap();
+                let names = ["mine".to_string()];
+                let plan =
+                    plan_for(&tenant, &wanted, &ids, &live.tree(), Some(&tags), &names).unwrap();
+                assert!(plan.ops.is_empty(), "{:#?}", lines(&plan));
+                assert_eq!(plan.notes.len(), 1, "{:#?}", plan.notes);
+                assert!(
+                    plan.notes[0].starts_with("snippet mine/tags: 2 difference(s)")
+                        && plan.notes[0].ends_with("so nothing is planned for them"),
+                    "{:#?}",
+                    plan.notes
+                );
+            }
+
             /// A folder object that names an object the plan deletes in the
             /// snippet refuses the delete, as in an import of everything.
             #[test]
@@ -19910,6 +20620,44 @@ mod tests {
                 assert!(
                     text.contains("gone") && text.contains("Shared/addresses/host"),
                     "{text}"
+                );
+            }
+
+            /// Review of item 30. A snapshot of `export --folder Shared
+            /// --snippet mine`, imported without a flag: the tenant is read
+            /// for `Shared` and for `mine` (pinned in `export.rs` by
+            /// `rev30_an_import_pull_of_folders_and_a_snippet_reads_where_the_snippet_is_attached`).
+            /// The tenant has `mine` attached to `Other`, which was not
+            /// read, so an object of `Other` can name the tag the plan
+            /// deletes in the snippet. The delete is planned, and nothing
+            /// says that references from `Other` were not checked.
+            #[test]
+            fn rev30_a_delete_in_a_snippet_attached_to_a_folder_that_was_not_read_is_noted() {
+                let mut live = tenant();
+                live.limited_to = vec!["mine"];
+                live.snippets.truncate(1);
+                live.attached = vec![("Other", vec!["mine"])];
+                let mut snap = source();
+                snap.limited_to = vec!["mine"];
+                snap.attached = Vec::new();
+                snap.files = vec![("Shared", "tags", vec![folder_tag(10, "local")])];
+                let (tenant, ids) = live.build("tenant:lab", "tsg-lab");
+                let (wanted, _) = snap.build("snap", "tsg-src");
+                assert!(tenant.manifest().folder("Other").is_none());
+                let result = plan(&tenant, &wanted, &ids, &live.tree());
+                let Ok(plan) = result else {
+                    return; // A refusal is a safe answer too.
+                };
+                let found = lines(&plan);
+                assert!(
+                    found.contains(&"delete snippet mine/tags/gone".to_string()),
+                    "{found:#?}"
+                );
+                assert!(
+                    plan.notes.iter().any(|n| n.contains("Other")),
+                    "the delete in snippet `mine` is planned, and no note says that the folder \
+                     `Other`, which has the snippet attached, was not read: {:#?}",
+                    plan.notes
                 );
             }
         }
@@ -22813,10 +23561,12 @@ mod tests {
             assert!(sent[1].2.get("destination_zone_policyrule_order").is_none());
         }
 
-        /// A rule the snapshot lacks is deleted at the path of its set, and
-        /// the order of the set is written after that delete.
+        /// A NAT rule that the order of its set names cannot be deleted
+        /// (seen live on 2026-12-16: HTTP 400 `NAT_RULE_IN_USE`), so the
+        /// order of the set is written before the delete of a rule the
+        /// snapshot lacks.
         #[test]
-        fn a_rule_is_deleted_before_the_order_of_its_set_is_written() {
+        fn the_order_of_a_nat_set_is_written_before_a_rule_it_names_is_deleted() {
             let base = Scratch::new("item28-delete-rule");
             let snapshot: Vec<Edit> = vec![
                 clear("natpolicyrules"),
@@ -22828,16 +23578,16 @@ mod tests {
                 "destination_zone_policyrule_order": [RULE],
                 "source_zone_policyrule_order": [RULE]})
             .to_string();
-            t.respond_api("sdwan", 200, "{}")
+            t.respond_api("sdwan", 200, &stored)
                 .respond_api("sdwan", 200, &stored)
-                .respond_api("sdwan", 200, &stored);
+                .respond_api("sdwan", 200, "{}");
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
             assert!(result.is_ok(), "{result:?}\n{out}");
             let delete = out.find(&format!("delete {NAT_RULE}\n")).expect("a delete");
             let order = out
                 .find(&format!("update {NAT_ORDER}\n"))
                 .expect("an update");
-            assert!(delete < order, "{out}");
+            assert!(order < delete, "{out}");
             has(
                 &out,
                 &["plan: 0 to create, 1 to update, 0 to move, 1 to delete\n"],
@@ -22846,18 +23596,41 @@ mod tests {
             assert_eq!(
                 lines(&sent),
                 [
-                    format!("DELETE {SETS}/{SET}/natpolicyrules/{RULE}"),
                     format!("GET {SETS}/{SET}"),
                     format!("PUT {SETS}/{SET}"),
+                    format!("DELETE {SETS}/{SET}/natpolicyrules/{RULE}"),
                 ]
             );
-            assert_eq!(sent[2].2["source_zone_policyrule_order"], json!([]));
+            assert_eq!(sent[1].2["source_zone_policyrule_order"], json!([]));
         }
 
-        /// A set the snapshot lacks goes after its rules, and its order
-        /// gets no line of its own.
+        /// The control: a security policy set took the delete of a rule
+        /// its order named (seen live on 2026-12-15), so its order is
+        /// still written after the deletes.
         #[test]
-        fn the_rules_of_a_deleted_set_are_deleted_before_the_set() {
+        fn the_order_of_a_security_set_is_still_written_after_the_deletes() {
+            let base = Scratch::new("item28-delete-security-rule");
+            let snapshot: Vec<Edit> = vec![
+                clear("ngfwsecuritypolicyrules"),
+                with("ngfwsecuritypolicyset-order", "policyrule_order", json!([])),
+            ];
+            let snap = exported(&base, &snapshot);
+            let (importer, _) = lab(&[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let rule = "delete tenant sdwan/ngfwsecuritypolicyrules/";
+            let order = "update tenant sdwan/ngfwsecuritypolicyset-order/";
+            let (delete, update) = (out.find(rule).expect("a delete"), out.find(order));
+            assert!(delete < update.expect("an update"), "{out}");
+        }
+
+        /// A set the snapshot lacks goes after its rules. Its order names
+        /// those rules, and the API refuses the delete of a NAT rule that
+        /// the order names, so the lists are emptied with an update of the
+        /// set before the first delete (`null`, the value the lab tenant
+        /// took), and a note says why a set that goes is updated first.
+        #[test]
+        fn the_order_of_a_deleted_nat_set_is_emptied_before_its_rules_are_deleted() {
             let base = Scratch::new("item28-delete-set");
             let snapshot: Vec<Edit> = vec![
                 clear("natpolicysets"),
@@ -22871,22 +23644,80 @@ mod tests {
                 with("sites", "nat_policysetstack_id", Value::Null),
             ];
             let (importer, t) = lab(&tenant);
-            t.respond_api("sdwan", 200, "{}")
+            let stored = json!({"id": SET, "_etag": 5, "name": "example-natpolicysets",
+                "description": "kept",
+                "destination_zone_policyrule_order": [RULE],
+                "source_zone_policyrule_order": [RULE]})
+            .to_string();
+            t.respond_api("sdwan", 200, &stored)
+                .respond_api("sdwan", 200, &stored)
+                .respond_api("sdwan", 200, "{}")
                 .respond_api("sdwan", 200, "{}");
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
             assert!(result.is_ok(), "{result:?}\n{out}");
             has(
                 &out,
-                &["plan: 0 to create, 0 to update, 0 to move, 2 to delete\n"],
+                &[
+                    "plan: 0 to create, 1 to update, 0 to move, 2 to delete\n",
+                    &format!("update {NAT_ORDER}\n"),
+                    "the API refuses the delete of an object that this list names",
+                ],
             );
-            assert!(!out.contains("natpolicyset-order"), "{out}");
+            let order = out.find(&format!("update {NAT_ORDER}\n")).unwrap();
+            let delete = out.find(&format!("delete {NAT_RULE}\n")).expect("a delete");
+            assert!(order < delete, "{out}");
+            let sent = sent(&t, &tenant);
             assert_eq!(
-                lines(&sent(&t, &tenant)),
+                lines(&sent),
                 [
+                    format!("GET {SETS}/{SET}"),
+                    format!("PUT {SETS}/{SET}"),
                     format!("DELETE {SETS}/{SET}/natpolicyrules/{RULE}"),
                     format!("DELETE {SETS}/{SET}"),
                 ]
             );
+            let put = &sent[1].2;
+            assert_eq!(put["destination_zone_policyrule_order"], Value::Null);
+            assert_eq!(put["source_zone_policyrule_order"], Value::Null);
+            assert!(put
+                .as_object()
+                .unwrap()
+                .contains_key("source_zone_policyrule_order"));
+            // The rest of the stored set goes back as it was read.
+            assert_eq!(put["description"], json!("kept"));
+        }
+
+        /// A set that goes while the plan cannot delete it (a stack that
+        /// stays names it) fails the plan, and nothing is sent: no update
+        /// empties the order of a set that stays.
+        #[test]
+        fn the_order_of_a_set_that_cannot_be_deleted_is_not_emptied() {
+            let base = Scratch::new("item28-delete-set-refused");
+            let snapshot: Vec<Edit> = vec![clear("natpolicysets"), clear("natpolicyset-order")];
+            let snap = exported(&base, &snapshot);
+            let (importer, t) = lab(&[]);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_err(), "{out}");
+            assert!(sent(&t, &[]).is_empty());
+        }
+
+        /// A snapshot that lacks a rule and whose order still names it is
+        /// inconsistent: the delete is refused by the planner, because the
+        /// order that stays names the rule.
+        #[test]
+        fn a_nat_rule_that_the_order_of_the_snapshot_still_names_is_not_deleted() {
+            let base = Scratch::new("item28-delete-rule-still-named");
+            let snap = exported(&base, &[]);
+            let rules = snap.join("tenant/sdwan/natpolicyrules.yaml");
+            std::fs::write(&rules, "[]\n").unwrap();
+            let (importer, t) = lab(&[]);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            let e = format!("{:#}", result.expect_err(&out));
+            assert!(
+                e.contains("cannot delete") && e.contains("natpolicyset-order"),
+                "{e}"
+            );
+            assert!(sent(&t, &[]).is_empty());
         }
 
         /// A changed rule is read at the path of its set and sent back

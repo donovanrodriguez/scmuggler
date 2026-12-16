@@ -20,7 +20,11 @@
 //! and names (`lookup`), and the ids of devices and directory users are
 //! under `id_keys`. The rule order of a NAT, security, or performance
 //! policy set is a second view of the set's listing (`view_of`), written
-//! after the rules exist.
+//! after the rules exist. The NAT set refuses the delete of a rule its
+//! order names (seen live on 2026-12-16), so its order is written before
+//! the deletes of a plan (`blocks_deletes`); the security set took such a
+//! delete, and its order and the performance set's, which was not seen
+//! either way, are written after them (`after_deletes`).
 //!
 //! The config below a site (`/sites/{parent}/<family>`, item 28) is read
 //! and never written, like the sites themselves: WAN interfaces, LAN
@@ -866,7 +870,7 @@ pub static SDWAN: TenantApi = TenantApi {
             refs: &[IdRef::id("", "destination_zone_policyrule_order", "natpolicyrules"), IdRef::id("", "source_zone_policyrule_order", "natpolicyrules")],
             update_path: "/sdwan/v2.0/api/natpolicysets",
             view_of: Some("natpolicysets"),
-            after_deletes: true,
+            blocks_deletes: true,
             creates: false,
             deletes: false,
             whole_schema: false,

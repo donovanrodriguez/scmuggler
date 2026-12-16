@@ -493,6 +493,36 @@ mod tests {
         }
     }
 
+    /// Every value of a repeated `--snippet` reaches the command, in the
+    /// order given. The CLI tests end before a connection and cannot see
+    /// the names.
+    #[test]
+    fn a_repeated_snippet_flag_keeps_every_name_for_each_command() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let all = ["scmuggler"].iter().chain(args).chain(&[
+                "--snippet",
+                "branch",
+                "--snippet",
+                "hub",
+            ]);
+            Cli::try_parse_from(all).unwrap().command
+        };
+        let names = |command: Command| match command {
+            Command::Export { snippets, .. }
+            | Command::Diff { snippets, .. }
+            | Command::Import { snippets, .. } => snippets,
+            _ => panic!("a command without --snippet"),
+        };
+        for args in [
+            &["export", "--tenant", "lab"][..],
+            &["diff", "a", "b"][..],
+            &["import", "--tenant", "lab", "--from", "a"][..],
+        ] {
+            assert_eq!(names(parse(args)), ["branch", "hub"], "{args:?}");
+        }
+    }
+
     #[test]
     fn apply_without_yes_asks_at_a_terminal_and_is_refused_elsewhere() {
         assert_eq!(mode_name(true, false, true), "ask");

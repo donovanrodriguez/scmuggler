@@ -224,7 +224,33 @@ fn a_repeated_snippet_flag_gets_as_far_as_the_secret() {
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+    // Neither value was taken for a usage error or for another argument.
+    assert!(
+        !err.contains("--snippet") && !err.contains("Usage") && !err.contains("unexpected"),
+        "{err}"
+    );
     assert!(!out_dir.exists());
+    // The control: both values reach the export. With a collection that no
+    // snippet holds, the same two flags end before the secret is read, and
+    // without them that selection gets as far as the secret. That every
+    // repeated value arrives is pinned by the parser test in `src/main.rs`.
+    let limited = |snippets: &[&str]| {
+        let mut args = vec!["export", "--tenant", "lab", "--out"];
+        args.push(out_dir.to_str().unwrap());
+        args.extend(["--collection", "remote-networks"]);
+        args.extend(snippets);
+        let out = run(&dir, &args);
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let err = limited(&["--snippet", "branch", "--snippet", "hub"]);
+    assert!(
+        err.contains("none of the collections named with --collection exists in a snippet")
+            && !err.contains("SCMUGGLER_TEST_UNSET_SECRET"),
+        "{err}"
+    );
+    let err = limited(&[]);
+    assert!(err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
 }
 
 #[test]

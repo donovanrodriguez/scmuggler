@@ -661,6 +661,21 @@ pub fn pull(
                 .collect();
             folders::with_descendants(&found.folders, &attached_to)
         }
+        // Named folders next to named snippets: the plan writes into the
+        // snippets too, so the folders that list their objects are read as
+        // for an import of the snippets alone.
+        (false, true) if by_snippet => {
+            let wanted: Vec<folders::Folder> = found
+                .folders
+                .iter()
+                .filter(|f| {
+                    selected.iter().any(|s| s.name == f.name)
+                        || f.snippets.iter().any(|s| wanted.only_snippets.contains(s))
+                })
+                .cloned()
+                .collect();
+            folders::with_descendants(&found.folders, &wanted)
+        }
         (false, true) => folders::with_descendants(&found.folders, &selected),
         (false, false) => selected,
     };
@@ -1030,6 +1045,51 @@ pub fn pull(
         }
     }
     wanted.remove("");
+    // A snippet that an earlier export read because `--snippet` named it
+    // (a predefined or read-only one that is attached to no folder is read
+    // for no other reason) and that this export does not read would lose
+    // its directory. An export never drops exported config without a word:
+    // it stops while the tenant still has the snippet, and warns when the
+    // tenant's listing no longer holds it.
+    let named_before = previous.filter(|p| !lenient && !by_snippet && !p.snippet_filter.is_empty());
+    if let Some(p) = named_before {
+        let held = |n: &&String| p.snippets.as_ref().is_some_and(|s| s.entry(n).is_some());
+        let dropped: Vec<&String> = p
+            .snippet_filter
+            .iter()
+            .filter(held)
+            .filter(|n| !wanted.contains(*n))
+            .collect();
+        let listed = scope::SETUP
+            .collection(scope::SETUP_SNIPPETS)
+            .and_then(|c| Some((c, listed_ahead.get(&(scope::SETUP.name, c.name))?)));
+        let gone = |name: &str| {
+            listed.is_some_and(|(c, items)| !items.iter().any(|i| c.name_of(i) == Some(name)))
+        };
+        let (gone, still): (Vec<&String>, Vec<&String>) =
+            dropped.into_iter().partition(|n| gone(n));
+        if !still.is_empty() {
+            let names: Vec<String> = still.iter().map(|n| text::printable(n)).collect();
+            bail!(
+                "the snapshot in --out holds snippet(s) `{}`, which an earlier export read \
+                 because --snippet named them, and this export would not read them (they are \
+                 attached to none of its folders and are predefined or read-only), so their \
+                 files would go; the previous snapshot is unchanged. Name them with --snippet, \
+                 or export to another directory",
+                names.join("`, `")
+            );
+        }
+        for name in gone {
+            warn(
+                &mut warnings,
+                format!(
+                    "snippet `{}` of the snapshot in --out is no longer in the tenant's \
+                     snippets, so its files are dropped",
+                    text::printable(name)
+                ),
+            );
+        }
+    }
     let mut snippet_dirs: BTreeMap<String, &str> = BTreeMap::new();
     for (index, name) in wanted.iter().enumerate() {
         let shown = text::printable(name);
@@ -7758,6 +7818,205 @@ mod tests {
             assert!(out.join("snippets/hub").is_dir());
         }
 
+        /// The names are kept once each and in one order, whatever order
+        /// they were given in.
+        #[test]
+        fn mut30_a_snippet_named_twice_is_exported_and_recorded_once() {
+            let out = scratch("mut30-snippet-twice");
+            let listing = folder_listing(&[("All", "")]);
+            let (mut client, t) = limited(&listing, rule_pages(2), None);
+            export_with(&mut client, "0", &out, &[], &[], &["hub", "branch", "hub"]).unwrap();
+            let m = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(m.snippet_filter, ["branch", "hub"]);
+            assert_eq!(top_level(&out.join("snippets")), ["branch", "hub"]);
+            assert_eq!(
+                snippets_asked(&t),
+                BTreeSet::from(["branch".to_string(), "hub".to_string()])
+            );
+        }
+
+        /// The folders an import reads next to a snippet serve its
+        /// reference check alone. When the API refuses all of them, the
+        /// snippet is still read and the pull does not fail.
+        #[test]
+        fn mut30_an_import_pull_goes_on_when_the_folders_of_the_snippet_are_refused() {
+            let listing = json!({"data": [
+                {"name": "only", "parent": "", "type": "container", "snippets": ["branch"]},
+            ], "total": 1})
+            .to_string();
+            let mut answers: Vec<(u16, String)> = EXPORT_PATHS
+                .iter()
+                .map(|_| (400, FOLDER_MISSING.to_string()))
+                .collect();
+            answers.extend(rule_pages(1));
+            let (mut client, t) = limited(&listing, answers, None);
+            client::queue_shaped(&t, "only", Some(FOLDER_MISSING));
+            let wanted = Wanted::for_export(client::default_collections().collect())
+                .with_snippets(&strings(&["branch"]));
+            let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Import).unwrap();
+            assert_eq!(pulled.manifest.skipped_folders, ["only"]);
+            assert!(pulled.manifest.folders.is_empty());
+            assert_eq!(snippets_asked(&t), BTreeSet::from(["branch".to_string()]));
+            assert_eq!(pulled.manifest.snippets.unwrap().exported.len(), 1);
+        }
+
+        /// A marker in a rulebase of a folder that an import reads for its
+        /// reference check does not make the pull read the snippet the
+        /// marker stands for.
+        #[test]
+        fn mut30_an_import_pull_does_not_follow_the_markers_of_other_snippets() {
+            let listing = json!({"data": [
+                {"name": "All", "parent": "", "type": "container", "snippets": ["hub"]},
+                {"name": "Mid", "parent": "All", "type": "container", "snippets": ["branch"]},
+            ], "total": 2})
+            .to_string();
+            let mut answers = folder_answers(
+                vec![marker(1, "hub", "All"), rule(1, "a", "Mid")],
+                Vec::new(),
+            );
+            answers.extend(rule_pages(1));
+            let (mut client, t) = limited(&listing, answers, None);
+            let wanted = Wanted::for_export(client::default_collections().collect())
+                .with_snippets(&strings(&["branch"]));
+            let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Import).unwrap();
+            assert_eq!(folders_requested(&t), ["Mid"]);
+            assert_eq!(snippets_asked(&t), BTreeSet::from(["branch".to_string()]));
+            let held = pulled.manifest.snippets.unwrap();
+            assert_eq!(held.exported.len(), 1);
+            assert_eq!(held.attached["All"], ["hub"]);
+        }
+
+        /// The refusal to drop a folder says how to keep it: by naming
+        /// folders at all, or by naming every one of them.
+        #[test]
+        fn mut30_the_refusal_to_drop_a_folder_says_which_folders_to_name() {
+            let (result, _out) = again(
+                "mut30-narrow-advice-none",
+                (&["Shared"], &["hub"]),
+                (&[], &["hub"]),
+            );
+            let text = format!("{:#}", result.unwrap_err());
+            assert!(
+                text.contains(
+                    "an export limited with --snippet would remove it; export to another \
+                     directory, or name the folders to keep with --folder"
+                ),
+                "{text}"
+            );
+            let (result, out) = again(
+                "mut30-narrow-advice-some",
+                (&["All", "Shared"], &["hub"]),
+                (&["Shared"], &["hub"]),
+            );
+            let text = format!("{:#}", result.unwrap_err());
+            assert!(
+                text.contains("also holds `All`")
+                    && text.contains("or name every folder to keep with --folder"),
+                "{text}"
+            );
+            assert!(out.join("All").is_dir());
+        }
+
+        /// A read-only snippet that is attached to no folder is read only
+        /// when `--snippet` names it. An export of everything into the
+        /// snapshot that holds it does not read it, so its directory goes.
+        /// Every other narrowing of a snapshot is refused or at least named
+        /// in a warning; this one happens without a word. The test accepts
+        /// a refusal or a snapshot that still holds the snippet.
+        #[test]
+        fn mut30_bug_an_export_of_everything_drops_a_named_read_only_snippet_without_a_word() {
+            let out = scratch("mut30-whole-over-snippet");
+            let listing = folder_listing(&[("All", "")]);
+            let (mut client, _) = limited(&listing, rule_pages(1), None);
+            export_with(&mut client, "0", &out, &[], &[], &["locked"]).unwrap();
+            assert_eq!(top_level(&out.join("snippets")), ["locked"]);
+
+            let mut answers = full_answers(&["x"]);
+            answers.extend(rule_pages(2));
+            let (mut client, t) = client_for(&listing, answers);
+            t.respond_setup(200, &page(Vec::new()).1);
+            t.respond_setup(200, &definitions());
+            let result = export(&mut client, "0", &out, &[]);
+            let kept = top_level(&out.join("snippets")).contains(&"locked".to_string());
+            assert!(
+                result.is_err() || kept,
+                "the export of everything removed snippets/locked: {:?}",
+                top_level(&out.join("snippets"))
+            );
+        }
+
+        /// The refusal of that export says what to do and leaves the
+        /// snapshot as it was, and an export of everything goes through,
+        /// with a warning, once the tenant no longer lists the snippet.
+        #[test]
+        fn an_export_of_everything_says_how_to_keep_a_named_snippet_or_warns_when_it_is_gone() {
+            let out = scratch("whole-over-snippet-advice");
+            let listing = folder_listing(&[("All", "")]);
+            let (mut client, _) = limited(&listing, rule_pages(1), None);
+            export_with(&mut client, "0", &out, &[], &[], &["locked"]).unwrap();
+            let before = std::fs::read_to_string(out.join("manifest.yaml")).unwrap();
+
+            let mut answers = full_answers(&["x"]);
+            answers.extend(rule_pages(2));
+            let (mut client, t) = client_for(&listing, answers);
+            t.respond_setup(200, &page(Vec::new()).1);
+            t.respond_setup(200, &definitions());
+            let e = format!("{:#}", export(&mut client, "0", &out, &[]).unwrap_err());
+            assert!(
+                e.contains("holds snippet(s) `locked`")
+                    && e.contains("Name them with --snippet, or export to another directory"),
+                "{e}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(out.join("manifest.yaml")).unwrap(),
+                before
+            );
+            assert_eq!(top_level(&out.join("snippets")), ["locked"]);
+
+            let mut answers = full_answers(&["x"]);
+            answers.extend(rule_pages(2));
+            let (mut client, t) = client_for(&listing, answers);
+            t.respond_setup(200, &page(Vec::new()).1);
+            let without_locked = page(vec![
+                json!({"id": UUID_A, "name": "branch", "description": "one", "enable_prefix": false}),
+                json!({"id": UUID_B, "name": "hub", "description": "two", "enable_prefix": false}),
+            ])
+            .1;
+            t.respond_setup(200, &without_locked);
+            export(&mut client, "0", &out, &[]).unwrap();
+            assert_eq!(top_level(&out.join("snippets")), ["branch", "hub"]);
+        }
+
+        /// The same selection again replaces the snapshot: the checks for
+        /// an export limited with `--folder` or `--collection`, which refuse
+        /// a snapshot with tenant-level files, do not apply to one that
+        /// writes the definitions it replaces.
+        #[test]
+        fn mut30_the_same_selection_of_a_folder_and_a_snippet_can_be_exported_again() {
+            let (result, out) = again(
+                "mut30-folder-and-snippet-again",
+                (&["Shared"], &["hub"]),
+                (&["Shared"], &["hub"]),
+            );
+            result.unwrap();
+            let m = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(m.filter, ["Shared"]);
+            assert_eq!(m.snippet_filter, ["hub"]);
+            assert!(out.join("tenant/setup/snippets.yaml").exists());
+        }
+
+        #[test]
+        fn mut30_the_same_selection_of_a_collection_and_a_snippet_can_be_exported_again() {
+            let out = scratch("mut30-collection-and-snippet-again");
+            let listing = folder_listing(&[("All", "")]);
+            for _ in 0..2 {
+                let (mut client, _) = limited(&listing, Vec::new(), Some("hub"));
+                export_with(&mut client, "0", &out, &[], &["addresses"], &["hub"]).unwrap();
+            }
+            assert_eq!(top_level(&out.join("snippets/hub")), ["addresses.yaml"]);
+            assert!(out.join("tenant/setup/snippets.yaml").exists());
+        }
+
         /// A pull for `diff` or `import` leaves out a name the tenant does
         /// not have, and its manifest still says that the name was asked.
         #[test]
@@ -7808,6 +8067,65 @@ mod tests {
             let held = pulled.manifest.snippets.unwrap();
             assert_eq!(held.attached["Mid"], ["branch"]);
             assert_eq!(held.exported.len(), 1);
+        }
+
+        /// Review of item 30. A snapshot of `export --folder Side --snippet
+        /// branch` is imported without a flag: the tenant is read for
+        /// `Side` (the snapshot's `filter`) and for `branch` (its
+        /// `snippet_filter`), and the planner compares and writes `branch`,
+        /// deletes included. The tenant has `branch` attached to `Mid`, so
+        /// an object of `Mid` or `Leaf` can name an object of `branch` that
+        /// the plan deletes. The pull must read those folders, as it does
+        /// for an import of the snippet alone.
+        #[test]
+        fn rev30_an_import_pull_of_folders_and_a_snippet_reads_where_the_snippet_is_attached() {
+            let listing = json!({"data": [
+                {"name": "All", "parent": "", "type": "container"},
+                {"name": "Mid", "parent": "All", "type": "container", "snippets": ["branch"]},
+                {"name": "Leaf", "parent": "Mid", "type": "container"},
+                {"name": "Side", "parent": "All", "type": "container"},
+            ], "total": 4})
+            .to_string();
+            // Empty pages serve folder listings and rule listings alike.
+            let answers = (0..2000).map(|_| page(Vec::new())).collect();
+            let (mut client, t) = limited(&listing, answers, None);
+            let wanted = Wanted {
+                collections: EXPORT_PATHS.iter().collect(),
+                tenant_level: true,
+                snippets: None,
+                tenant_with_folders: false,
+                only_snippets: strings(&["branch"]),
+            };
+            let only = strings(&["Side"]);
+            let pulled = pull(&mut client, "0", &only, &wanted, Purpose::Import).unwrap();
+            // The snippet is read and its definition is held, so the
+            // planner writes into it.
+            assert_eq!(snippets_asked(&t), BTreeSet::from(["branch".to_string()]));
+            assert!(pulled.manifest.tenant_entry("setup").is_some());
+            let read = folders_requested(&t);
+            assert!(
+                read.contains(&"Mid".to_string()) && read.contains(&"Leaf".to_string()),
+                "the folders that list the objects of `branch` were not read for the reference \
+                 check: {read:?}"
+            );
+        }
+
+        /// Review of item 30. The tenant side of a `diff` or an import of a
+        /// snapshot of `--folder Gone --snippet branch`, when the tenant
+        /// lists no folder `Gone`: the side holds no folder and no
+        /// `filter`, so it looks like an export of snippets alone.
+        #[test]
+        fn rev30_ok_a_tenant_side_without_the_named_folder_holds_snippets_and_no_folder() {
+            let listing = folder_listing(&[("All", "")]);
+            let answers = (0..500).map(|_| page(Vec::new())).collect();
+            let (mut client, _) = limited(&listing, answers, None);
+            let wanted = Wanted::for_export(client::default_collections().collect())
+                .with_snippets(&strings(&["branch"]));
+            let only = strings(&["Gone"]);
+            let pulled = pull(&mut client, "0", &only, &wanted, Purpose::Diff).unwrap();
+            let m = &pulled.manifest;
+            assert_eq!(m.snippet_filter, ["branch"]);
+            assert!(m.folders.is_empty() && m.filter.is_empty() && m.skipped_folders.is_empty());
         }
     }
 

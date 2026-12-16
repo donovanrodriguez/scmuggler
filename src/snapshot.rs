@@ -3187,6 +3187,41 @@ mod tests {
         assert!(Manifest::from_value(&yaml::parse(&full).unwrap()).is_err());
     }
 
+    /// The marker of an export limited with `--snippet` is one entry
+    /// without collections, as the marker of a converted snapshot is.
+    #[test]
+    fn mut30_the_snippet_marker_appears_once_and_lists_nothing() {
+        let mut m = manifest_with_folders(&[]);
+        m.snippet_filter = vec!["branch".into()];
+        let text = yaml::emit(&m.to_value());
+        let entry = format!("  - api: {SNIPPET_MARKER}\n    collections: []\n");
+        assert!(text.contains(&entry), "{text}");
+        // A manifest whose `tenant` holds the marker alone has no
+        // tenant-level data.
+        let back = Manifest::from_value(&yaml::parse(&text).unwrap()).unwrap();
+        assert_eq!(back.tenant, None);
+        assert_eq!(back, m);
+        let twice = text.replace(&entry, &format!("{entry}{entry}"));
+        let e = Manifest::from_value(&yaml::parse(&twice).unwrap()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains(&format!(
+                "the `tenant` entry `{SNIPPET_MARKER}` appears more than once"
+            )),
+            "{e:#}"
+        );
+        let listing = text.replace(
+            &entry,
+            &format!("  - api: {SNIPPET_MARKER}\n    collections:\n      - snippets\n"),
+        );
+        let e = Manifest::from_value(&yaml::parse(&listing).unwrap()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains(&format!(
+                "the `tenant` entry `{SNIPPET_MARKER}` lists collections, which it never has"
+            )),
+            "{e:#}"
+        );
+    }
+
     /// An export limited with `--snippet` records the names and carries a
     /// marker entry that a reader from before `snippet_filter` refuses, so
     /// that reader cannot take the few definitions for the whole tenant's.

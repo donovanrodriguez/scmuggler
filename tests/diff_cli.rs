@@ -2584,12 +2584,51 @@ fn a_snapshot_of_one_snippet_is_compared_in_that_snippet_alone() {
 fn a_snippet_flag_limits_the_comparison_and_never_ends_clean_on_nothing() {
     // Two whole snapshots compared in one snippet: the folder, the label,
     // and the other snippet of the second are left out.
-    let out = diff_with(
-        &fixture("snap_snippet_whole"),
-        &fixture("snap_snippet_whole"),
-        &["--snippet", "mine"],
+    // The second differs from the first in the folder and in the snippet
+    // `other`, and not in `mine`.
+    let changed = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("diff-cli")
+        .join("snippet-flag-changed");
+    let _ = std::fs::remove_dir_all(&changed);
+    let whole = fixture("snap_snippet_whole");
+    for file in [
+        "manifest.yaml",
+        "Shared/tags.yaml",
+        "snippets/mine/tags.yaml",
+        "snippets/other/tags.yaml",
+        "tenant/setup/snippets.yaml",
+        "tenant/setup/labels.yaml",
+        "tenant/setup/folders.yaml",
+    ] {
+        let to = changed.join(file);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        let text = std::fs::read_to_string(whole.join(file)).unwrap();
+        let text = match file {
+            "Shared/tags.yaml" | "snippets/other/tags.yaml" => text.replace("Red", "Blue"),
+            _ => text,
+        };
+        std::fs::write(to, text).unwrap();
+    }
+    let out = diff_with(&whole, &changed, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("M Shared/tags/local") && text.contains("M snippet other/tags/why"),
+        "{text}"
     );
-    assert_eq!(out.status.code(), Some(0));
+    let out = diff_with(&whole, &changed, &["--snippet", "mine"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8(out.stdout).unwrap().ends_with(
+        "no differences
+"
+    ));
+    let out = diff_with(&whole, &changed, &["--snippet", "other"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("M snippet other/tags/why") && !text.contains("Shared"),
+        "{text}"
+    );
     // A snippet the first side was not exported for.
     let out = diff_with(
         &fixture("snap_snippet_part"),

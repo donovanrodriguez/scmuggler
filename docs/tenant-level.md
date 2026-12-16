@@ -284,8 +284,13 @@ What differs from the products above:
   the snapshot. An export sends one more request for each policy set.
 - The rule order of a NAT, security, or performance policy set is a file of
   its own (`natpolicyset-order` and the like) that lists the rules of each
-  set from top to bottom. An import writes it after every other operation,
-  with one update of the set. Network and priority rules carry their place
+  set from top to bottom. An import writes it with one update of the set.
+  For a security or performance set that update comes after every other
+  operation. For a NAT set it comes before the deletes, because the API
+  refuses the delete of a NAT rule that the order of its set names (seen on
+  a lab tenant on 2026-12-16). When a NAT set goes with its rules, the plan
+  first empties the order lists of the set with one update and prints a
+  `note:` line that says why. Network and priority rules carry their place
   in `order_number`.
 - Never written: the rules and the rule order of a default-rule policy set.
   A rule that names devices or directory users by id is written only into
@@ -293,7 +298,9 @@ What differs from the products above:
   could not name (two application definitions or two prefix filters share
   the name, or the catalog was not served) holds the id in the snapshot and
   is not written. The plan prints a `?` line for each.
-- The writes of SD-WAN policy rules and of the rule order follow the spec and
+- Network, security, and NAT rules and the rule order of a security and of
+  a NAT set were created, updated, and deleted on a lab tenant. Performance
+  and priority rules and the order of a performance set follow the spec and
   were never sent to a tenant.
 - The config below an SD-WAN site is read and compared and never written,
   like the sites themselves: `import` prints a `?` line for a difference.

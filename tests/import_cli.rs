@@ -190,6 +190,27 @@ fn a_snippet_the_snapshot_lacks_is_refused_before_the_config_is_read() {
     assert!(!stderr.contains("config"), "{stderr}");
 }
 
+/// A snapshot without any snippet says so, in place of an empty list.
+#[test]
+fn mut30_a_snippet_named_for_a_snapshot_without_snippets_is_refused() {
+    let snap = fixture("snap_a");
+    let out = import(&[
+        "--tenant",
+        "lab",
+        "--from",
+        snap.to_str().unwrap(),
+        "--snippet",
+        "mine",
+    ]);
+    let stderr = failure(&out);
+    assert!(
+        stderr.contains("--snippet `mine` is not a snippet that"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Snippets: (none)"), "{stderr}");
+    assert!(!stderr.contains("config"), "{stderr}");
+}
+
 #[test]
 fn a_snippet_flag_with_collections_no_snippet_holds_is_refused() {
     let snap = fixture("snap_snippet_whole");
@@ -223,6 +244,31 @@ fn a_snippet_the_snapshot_holds_gets_as_far_as_the_config() {
             "mine",
         ]);
         let stderr = failure(&out);
-        assert!(stderr.contains("config"), "{stderr}");
+        // The error is the missing config file and not a refusal of the
+        // name, which would come first and names the flag.
+        assert!(
+            stderr.contains("cannot read config file") && stderr.contains("config.toml"),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("--snippet") && !stderr.contains("is not a snippet"),
+            "{stderr}"
+        );
     }
+    // The control: with a name the snapshot of one snippet lacks, the same
+    // command ends at the name and never asks for the config.
+    let snap = fixture("snap_snippet_part");
+    let out = import(&[
+        "--tenant",
+        "lab",
+        "--from",
+        snap.to_str().unwrap(),
+        "--snippet",
+        "other",
+    ]);
+    let stderr = failure(&out);
+    assert!(
+        stderr.contains("--snippet `other` is not a snippet that") && !stderr.contains("config"),
+        "{stderr}"
+    );
 }

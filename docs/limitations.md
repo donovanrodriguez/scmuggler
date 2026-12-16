@@ -31,7 +31,8 @@ mislead.
   does not follow is not listed. A device group that is converted only
   because a selected one is below it gets no `-firewalls` folder: the
   template objects that only its own firewalls get are left out, with a
-  `note:` line that counts them.
+  `note:` line that counts them. One leaf device group was imported into a
+  lab tenant both ways; a selection of several device groups was not.
 - The 157 collections under [Collections](collections.md), the folder, snippet, and label
   definitions, the two AI Security collections, and the 19 collections under
   [Other tenant-level products](tenant-level.md#other-tenant-level-products) are handled. Not handled:
@@ -58,6 +59,14 @@ mislead.
   of config for every site, one request each, so a tenant with S sites
   costs up to 21 x S requests more, and each policy set, security group,
   custom rule, and prompt set costs one request for what belongs to it.
+- The rule order of an SD-WAN NAT policy set is written before the deletes
+  of a plan, because the API refuses the delete of a NAT rule that the
+  order names. A NAT set that goes with its rules gets one update first
+  that empties its order, so a run that stops right after that update
+  leaves the set with its rules and without an order. Whether a
+  performance policy set refuses such a delete was not seen; its order is
+  written after the deletes, as for a security set, which took the delete.
+  Performance and priority rules were never written to a tenant.
   The requests go out several at a time (`--jobs`). When the first three
   sites all refuse a kind of config, the others are not asked for it, so a
   kind the tenant does not serve costs three requests. A site that refuses
@@ -185,7 +194,14 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - Such an import never attaches a snippet it created to a folder.
 - A snapshot of folders and named snippets (`--folder` with `--snippet`)
   holds the definitions of the named snippets only, so an import of it
-  writes into those snippets and into no other snippet of its folders.
+  writes into those snippets and into no other snippet of its folders. That
+  import also reads the folders the named snippets are attached to in the
+  tenant and every folder below them, for the check of its deletes.
+- An export without `--snippet` reads a predefined or read-only snippet
+  only when it is attached to one of the exported folders. When the
+  snapshot in `--out` holds such a snippet because an earlier export named
+  it with `--snippet`, the export stops and says to name the snippet again
+  or to use another directory, as long as the tenant still has it.
 - A scmuggler from before `--snippet` refuses a snapshot that was exported
   with it. A version from before tenant-level config was exported does not
   know the guard and was not tried with such a snapshot.

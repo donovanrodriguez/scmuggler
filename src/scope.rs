@@ -459,6 +459,14 @@ pub struct TenantCollection {
     /// because it lists objects of a collection that comes before it and
     /// must not leave out one that still exists.
     pub after_deletes: bool,
+    /// The API refuses the delete of an object that a list of this view
+    /// names (seen live for the rules of a NAT policy set). An update of
+    /// such a view is sent with the other writes, so before every delete,
+    /// and when the plan deletes an object the tenant's list names and
+    /// holds no update of the view (the viewed object goes too), an update
+    /// that takes those names out of the lists is sent right before the
+    /// deletes. Never set together with `after_deletes`.
+    pub blocks_deletes: bool,
     /// Paths of values an update cannot change, written like a `refs` path
     /// (an array on the way adds no part), because the update request
     /// marks them read-only inside a key it does send (the `fqdn` of each
@@ -741,6 +749,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     lookup: false,
     view_of: None,
     after_deletes: false,
+    blocks_deletes: false,
     update_fixed: &[],
     many_deletes: "",
     side_effect: "",
@@ -4044,6 +4053,39 @@ impl TenantCollection {
     }
 
     /// The names `v` refers to, each with the reference that holds it.
+    /// `v` without the names `gone` accepts in the top-level lists of
+    /// names this collection's references hold (`RefForm::Id` with an empty
+    /// path, the form of a view's lists). A list that loses its last name
+    /// becomes `null`, the value a tenant was seen to take for an order
+    /// with nothing in it. `None` when no list holds such a name.
+    pub fn without_listed(
+        &self,
+        v: &Value,
+        gone: &dyn Fn(&'static IdRef, &str) -> bool,
+    ) -> Option<Value> {
+        let mut out = v.clone();
+        let mut changed = false;
+        let fields = out.as_object_mut()?;
+        for reference in self.refs {
+            if reference.form != RefForm::Id || !reference.path.is_empty() {
+                continue;
+            }
+            let Some(Value::Array(list)) = fields.get_mut(reference.id_key) else {
+                continue;
+            };
+            let before = list.len();
+            list.retain(|n| !n.as_str().is_some_and(|n| gone(reference, n)));
+            if list.len() == before {
+                continue;
+            }
+            changed = true;
+            if list.is_empty() {
+                fields.insert(reference.id_key.to_string(), Value::Null);
+            }
+        }
+        changed.then_some(out)
+    }
+
     pub fn referenced<'v>(&self, v: &'v Value) -> Vec<(&'static IdRef, &'v str)> {
         let mut out = Vec::new();
         for reference in self.refs {
@@ -8191,8 +8233,19 @@ mod tests {
                 assert_eq!(view.update_path, viewed.update_path, "{name}");
                 assert!(view.create_path.is_empty() && view.delete_path.is_empty());
                 assert!(!view.creates && view.changes && !view.deletes, "{name}");
+                // The NAT set refuses the delete of a rule its order names
+                // (seen live), so its order is written before the deletes.
+                // The security set took such a delete, and the performance
+                // set was not seen either way; both keep the late update.
+                assert_eq!(view.blocks_deletes, name == "natpolicyset-order", "{name}");
+                // The lists of a view are top-level lists of names, the
+                // form `without_listed` takes names out of.
+                assert!(view
+                    .refs
+                    .iter()
+                    .all(|r| r.path.is_empty() && r.form == RefForm::Id));
                 assert!(
-                    view.after_deletes && view.body_etag == Some("_etag"),
+                    view.after_deletes != view.blocks_deletes && view.body_etag == Some("_etag"),
                     "{name}"
                 );
                 assert_eq!(
