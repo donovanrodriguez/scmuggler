@@ -7544,6 +7544,7 @@ mod tests {
             tenant_with_folders: true,
             only_snippets: Vec::new(),
             parents: std::collections::BTreeMap::new(),
+            exact_folders: false,
         };
         let only = vec!["ngfw-shared".to_string()];
         let pulled = export::pull(&mut sim.client(), "t", &only, &wanted, Purpose::Diff).unwrap();

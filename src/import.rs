@@ -5533,6 +5533,7 @@ pub fn run_for(
         tenant_with_folders: snap.limited_with_tenant(),
         only_snippets: Vec::new(),
         parents: defined_parents(&snap)?,
+        exact_folders: false,
     }
     .with_snippets(limited);
     let (mut client, tsg_id) = connect(tenant_name)?;
@@ -9437,12 +9438,13 @@ mod tests {
     fn snapshot_of_shared_only(base: &Scratch, items: &Files) -> std::path::PathBuf {
         let snap_dir = base.join("snap");
         let (mut exporter, _) = client_reading(TREE, &["Shared"], items);
-        export::export(&mut exporter, "tsg-lab", &snap_dir, &["Shared".to_string()]).unwrap();
+        export::export_exact(&mut exporter, "tsg-lab", &snap_dir, &["Shared".to_string()]).unwrap();
         snap_dir
     }
 
-    /// `--folder` does not include child folders, but a rule in a child can
-    /// name an object of the imported folder, so the children are read too.
+    /// An export with `--no-children` leaves the child folders out, but a
+    /// rule in a child can name an object of the imported folder, so the
+    /// children are read too.
     #[test]
     fn a_filtered_import_reads_descendant_folders_and_refuses_a_delete_they_refer_to() {
         let base = Scratch::new("import-descendants");

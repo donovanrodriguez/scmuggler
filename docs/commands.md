@@ -71,7 +71,8 @@ directory is `./snapshot`.
 
 ```
 scmuggler export --tenant prod --out ./snapshots/prod
-scmuggler export --tenant prod --out ./snapshots/prod-shared --folder Shared --folder "Mobile Users"
+scmuggler export --tenant prod --out ./snapshots/prod-cloud --folder "Public Cloud"
+scmuggler export --tenant prod --out ./snapshots/prod-shared --folder Shared --folder "Mobile Users" --no-children
 scmuggler export --tenant prod --out ./snapshots/prod-objects --collection addresses --collection tags
 scmuggler export --tenant prod --out ./snapshots/prod --collection default --collection applications
 scmuggler export --tenant prod --out ./snapshots/branch-defaults --snippet branch-defaults
@@ -79,9 +80,12 @@ scmuggler export --tenant prod --out ./snapshots/prod --jobs 2
 ```
 
 Without `--folder`, every container and cloud folder is exported, parents
-before children. With `--folder` (repeatable), only the named folders are
-exported. The name must match exactly, including letter case, and child
-folders are not included.
+before children. With `--folder` (repeatable), the named folders and every
+folder below them are exported: the second example above exports
+`Public Cloud` and each folder under it in the tenant's tree. The name must
+match exactly, including letter case. With `--no-children`, which is accepted
+only together with `--folder`, the named folders alone are exported, as in
+the third example.
 
 Without `--collection`, 155 collections are exported;
 [Collections](collections.md) lists them. 130 of them are read for every folder, and 24 exist
@@ -188,7 +192,9 @@ warning with the server's answer, leaves those files out, and records them in
 the manifest. When the snapshot in `--out` has a file for a collection that
 the API refuses now, the export stops and keeps the snapshot, because a
 passing failure looks the same. A folder you name
-with `--folder` that has nothing to export is an error. Any other failure
+with `--folder` that has nothing to export is an error. A folder below a
+named one that has nothing to export is skipped with a warning and recorded
+in the manifest, as in an export of every folder. Any other failure
 stops the export and leaves the previous snapshot as it was.
 
 Exporting into a directory that already holds a snapshot follows these rules:
@@ -210,9 +216,17 @@ Exporting into a directory that already holds a snapshot follows these rules:
   snapshot holds a collection you did not name, the export stops before it
   requests any collection and names it.
 - An export with `--folder` does not narrow a snapshot. If the directory holds
-  folders you did not name, the export stops before it requests any
-  collection and names them. Export to another directory, or name every
-  folder the snapshot should keep.
+  folders that are neither named nor below a named folder, the export stops
+  before it requests any collection and names them. Export to another
+  directory, or name every folder the snapshot should keep. The same
+  `--folder` again widens the snapshot when the tenant has a new folder below
+  the named one, and so does `--folder` into a snapshot that an earlier
+  version or `--no-children` wrote with the named folder alone.
+- A folder of the snapshot that the tenant no longer lists is removed with a
+  warning by an export with `--folder`, as by an export of every folder,
+  provided every other folder of the snapshot is exported again. With
+  `--no-children` the export stops in that case and names the folder,
+  because a list of exact names cannot say that the folder was meant to go.
 - An export with `--snippet` does not narrow a snapshot either. It stops
   before it requests any collection when the directory holds a folder, a
   snippet an earlier `--snippet` named, or tenant-level config that the new
@@ -280,7 +294,8 @@ tenant from the config file.
 ```
 scmuggler diff ./snapshots/prod ./snapshots/lab
 scmuggler diff ./snapshots/prod tenant:prod
-scmuggler diff tenant:prod tenant:lab --folder Shared --folder All
+scmuggler diff tenant:prod tenant:lab --folder "Public Cloud"
+scmuggler diff ./snapshots/prod tenant:prod --folder Shared --folder All --no-children
 scmuggler diff ./snapshots/prod tenant:prod --collection security-rules --collection profile-groups
 scmuggler diff ./snapshots/prod tenant:lab --snippet branch-defaults
 scmuggler diff tenant:prod tenant:lab --jobs 2
@@ -327,8 +342,21 @@ file is read only when a side names a tenant, so two snapshot directories can
 be compared on a machine that has no config. A directory whose name starts
 with `tenant:` can be given as `./tenant:x`.
 
-`--folder` (repeatable) limits the comparison to the named folders, with the
-names as the snapshot manifests or the tenant record them.
+`--folder` (repeatable) limits the comparison to the named folders and the
+folders below them, with the names as the snapshot manifests or the tenant
+record them. Which folders are below a named one comes from the folder tree
+of a tenant side and from the folder definitions of a snapshot side
+(`tenant/setup/folders.yaml`, which a snapshot holds when it was exported
+without `--folder`, `--snippet`, or a narrow `--collection` list). A tenant
+side reads the named folders, the folders below them in its own tree, and
+the folders a snapshot on the other side has below them. When neither side
+has a tree, as with two snapshots that were exported with `--folder`, a note
+on stderr says so and only the named folders are compared; name the others
+with `--folder` too. A folder below that one side lacks gets the line it
+gets in a diff of every folder. With two tenant sides, a folder that is
+below the named one in one tenant and somewhere else in the other is not
+compared, and a note on stderr names it. `--no-children`, accepted only
+together with `--folder`, compares the named folders alone.
 
 `--snippet NAME` (repeatable) limits the comparison to the named snippets:
 their objects, their rules, and their definitions. A tenant side then reads

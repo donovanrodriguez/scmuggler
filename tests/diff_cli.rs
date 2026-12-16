@@ -2672,3 +2672,47 @@ fn a_snippet_flag_with_collections_no_snippet_holds_is_an_error() {
     );
     assert!(out.stdout.is_empty());
 }
+
+/// `--no-children` narrows `--folder`, so alone it is a usage error.
+#[test]
+fn no_children_without_a_folder_is_a_usage_error() {
+    let a = scratch_snapshot("no-children-usage", Some("[]\n"));
+    let out = diff_with(&a, &a, &["--no-children"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--folder <NAME>"), "{stderr}");
+    assert!(stderr.contains("Usage"), "{stderr}");
+}
+
+/// Snapshots without folder definitions do not say which folder is below
+/// which: `--folder` compares the named folder and says so on stderr, and
+/// `--no-children` asks for nothing more and gets no note.
+#[test]
+fn a_folder_diff_without_a_tree_says_that_only_the_named_folders_are_compared() {
+    let a = multi_folder_snapshot(
+        "no-tree-a",
+        &listed(&["All", "Shared"]),
+        &[("All", "[]\n"), ("Shared", "- name: one\n")],
+    );
+    let b = multi_folder_snapshot(
+        "no-tree-b",
+        &listed(&["All", "Shared"]),
+        &[("All", "[]\n"), ("Shared", "[]\n")],
+    );
+    let out = diff_with(&a, &b, &["--folder", "All"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        stderr
+            .matches("note: neither side records which folder is below which")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stdout_of(&out).ends_with("no differences\n"));
+
+    let out = diff_with(&a, &b, &["--folder", "All", "--no-children"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("note:"), "{stderr}");
+}

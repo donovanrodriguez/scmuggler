@@ -284,6 +284,16 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   changes its rulebase and its folder at once is created first and deleted
   last, and whether the API accepts that was not tried.
 - `import` has no `--folder` flag. Its scope is the snapshot's.
+- `diff --folder` finds the folders below a named one in the tree of a
+  tenant side or in the folder definitions of a snapshot. Two snapshots that
+  were both exported with `--folder` hold no definitions, so only the named
+  folders are compared, with a note on stderr; name the folders below with
+  `--folder` as well. With two tenant sides, a folder that is below the named
+  one in one tenant and elsewhere in the other is left out with a note.
+- An export with `--folder` drops the directory of a folder the tenant no
+  longer lists, with a warning. A manifest does not record the folder tree,
+  so this also holds for a folder that was named in an earlier export and
+  was not below the folders named now.
 - There is no rollback and no resume after a failed apply.
 - scmuggler never pushes config in SCM.
 - Rate limits of the API were not observed, also not with four requests at a

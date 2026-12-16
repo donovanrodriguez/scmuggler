@@ -202,8 +202,10 @@ pub fn discover(items: &[Value]) -> Result<Discovery> {
     })
 }
 
-/// The folders to export: all of `found` when `wanted` is empty, otherwise
-/// the ones `wanted` names, still in discovery order. A folder can be named
+/// All of `found` when `wanted` is empty, otherwise exactly the folders
+/// `wanted` names, still in discovery order; `with_descendants` adds the
+/// folders below them, which `export` and `diff` do unless `--no-children`
+/// is given. A folder can be named
 /// by its listed name too (`Prisma Access` for `Shared`). A name that matches
 /// nothing is an error that lists the names that exist.
 pub fn select(found: &[Folder], wanted: &[String]) -> Result<Vec<Folder>> {
@@ -277,6 +279,38 @@ impl Tree {
             path.push(&folder.name);
         }
         Tree { parents }
+    }
+
+    /// A tree from `(folder, parent)` pairs; a pair with an empty parent
+    /// adds nothing.
+    pub fn from_parents<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Tree {
+        Tree {
+            parents: pairs
+                .into_iter()
+                .filter(|(name, parent)| !parent.is_empty() && name != parent)
+                .map(|(name, parent)| (name.to_string(), parent.to_string()))
+                .collect(),
+        }
+    }
+
+    /// True when the tree has a folder of this name with a parent or with
+    /// a folder below it. A root without children is not known to a tree.
+    pub fn holds(&self, name: &str) -> bool {
+        self.parents.contains_key(name) || self.parents.values().any(|p| p == name)
+    }
+
+    /// Every folder that is below one of `names`, sorted by name. The
+    /// named folders themselves are in the result only when they are below
+    /// another named one.
+    pub fn below(&self, names: &[String]) -> Vec<String> {
+        self.parents
+            .keys()
+            .filter(|folder| {
+                let line = self.lineage(folder);
+                line[1..].iter().any(|up| names.iter().any(|n| n == up))
+            })
+            .cloned()
+            .collect()
     }
 
     /// This tree with the folder `name` added below `parent`.
@@ -801,6 +835,40 @@ mod tests {
         assert_eq!(below(&["A2", "Root2"]), ["A2", "Root2"]);
         assert_eq!(below(&["All"]).len(), 7);
         assert_eq!(below(&[]), [""; 0]);
+    }
+
+    #[test]
+    fn a_tree_names_the_folders_below_the_named_ones() {
+        let tree = Tree::from_parents([
+            ("A", "All"),
+            ("A1", "A"),
+            ("A1x", "A1"),
+            ("B", "All"),
+            ("Root", ""),
+            ("Self", "Self"),
+        ]);
+        let names = |n: &[&str]| -> Vec<String> { n.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(tree.below(&names(&["A"])), ["A1", "A1x"]);
+        assert_eq!(tree.below(&names(&["A1", "B"])), ["A1x"]);
+        assert_eq!(tree.below(&names(&["A", "A1"])), ["A1", "A1x"]);
+        assert_eq!(tree.below(&names(&["All"])), ["A", "A1", "A1x", "B"]);
+        assert_eq!(tree.below(&names(&["A1x", "Nowhere"])), [""; 0]);
+        assert_eq!(tree.below(&[]), [""; 0]);
+        assert!(tree.holds("All") && tree.holds("A1x"));
+        assert!(!tree.holds("Root") && !tree.holds("Self") && !tree.holds("Nowhere"));
+    }
+
+    #[test]
+    fn a_listed_name_selects_the_folder_and_its_descendants_come_along() {
+        let mut all = found(&["All", "Shared", "Mobile Users", "ngfw"]);
+        all[1].listed_as = Some(SHARED_LISTED_AS.to_string());
+        (all[1].depth, all[2].depth, all[3].depth) = (1, 2, 1);
+        let named = select(&all, &[SHARED_LISTED_AS.to_string()]).unwrap();
+        let names: Vec<String> = with_descendants(&all, &named)
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, ["Shared", "Mobile Users"]);
     }
 
     fn selected(all: &[&str], wanted: &[&str]) -> Result<Vec<String>> {

@@ -72,6 +72,42 @@ fn a_folder_flag_without_a_value_is_a_usage_error() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// `--no-children` narrows `--folder`, so alone it is a usage error; with
+/// a folder the command gets as far as the check of `--out`.
+#[test]
+fn no_children_needs_a_folder_flag() {
+    let dir = scratch("no-children");
+    let out = run(&dir, &["export", "--tenant", "lab", "--no-children"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--folder <NAME>"), "{stderr}");
+    assert!(stderr.contains("--no-children"), "{stderr}");
+
+    let out_dir = dir.join("not-a-snapshot");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("keep.txt"), "mine").unwrap();
+    let args = [
+        "export",
+        "--tenant",
+        "lab",
+        "--folder",
+        "All",
+        "--no-children",
+    ];
+    let out = run(
+        &dir,
+        &[&args[..], &["--out", out_dir.to_str().unwrap()]].concat(),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not a snapshot"), "{stderr}");
+
+    let help = run(&dir, &["export", "--help"]);
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--no-children"), "{text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn help_describes_the_folder_flag_and_the_folders_command() {
     let dir = scratch("help");

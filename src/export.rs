@@ -14,20 +14,22 @@ use crate::text;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Exports the folders named in `only`, or every config folder of the tenant
+/// Exports the folders named in `only` and every folder below them (with
+/// `exact`, the named folders alone), or every config folder of the tenant
 /// when `only` is empty.
 pub fn run(
     cfg: &Config,
     tenant_name: &str,
     out: &str,
-    only: &[String],
+    (only, exact): (&[String], bool),
     collections: &[String],
     snippets: &[String],
     jobs: usize,
 ) -> Result<()> {
     let tenant = cfg.tenant(tenant_name)?;
     let wanted = Wanted::for_export(client::select_collections(collections).map_err(Error::msg)?)
-        .with_snippets(snippets);
+        .with_snippets(snippets)
+        .without_children(exact);
     run_with(Path::new(out), &tenant.tsg_id, only, &wanted, || {
         Ok(ScmClient::connect(tenant)?.with_jobs(jobs))
     })?;
@@ -190,6 +192,35 @@ fn resolve_out(out: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 pub fn export(client: &mut ScmClient, tsg_id: &str, out: &Path, only: &[String]) -> Result<IdMap> {
     export_of(client, tsg_id, out, only, &[])
+}
+
+/// As `export`, for exactly the folders `only` names (`--no-children`).
+#[cfg(test)]
+pub fn export_exact(
+    client: &mut ScmClient,
+    tsg_id: &str,
+    out: &Path,
+    only: &[String],
+) -> Result<IdMap> {
+    export_exact_of(client, tsg_id, out, only, &[])
+}
+
+/// As `export_exact`, limited to the collections `--collection` would name.
+#[cfg(test)]
+pub fn export_exact_of(
+    client: &mut ScmClient,
+    tsg_id: &str,
+    out: &Path,
+    only: &[String],
+    collections: &[&str],
+) -> Result<IdMap> {
+    let names: Vec<String> = collections.iter().map(|c| c.to_string()).collect();
+    let wanted = Wanted::for_export(client::select_collections(&names).map_err(Error::msg)?)
+        .without_children(true);
+    let out = &resolve_out(out)?;
+    let previous = ensure_replaceable(out, tsg_id)?;
+    let staging = Staging::create(out)?;
+    export_into(client, tsg_id, out, only, &wanted, previous, staging)
 }
 
 /// As `export`, limited to the collections `--collection` would name.
@@ -473,6 +504,10 @@ pub struct Wanted {
     /// such a name, by these parents, that the tenant has: that folder
     /// alone, without the folders below it.
     pub parents: BTreeMap<String, String>,
+    /// Read exactly the folders that are named (`--no-children`). Without
+    /// it an export and a diff side also read every folder below a named
+    /// one. An import pull reads those folders either way.
+    pub exact_folders: bool,
 }
 
 impl Wanted {
@@ -480,6 +515,13 @@ impl Wanted {
     pub fn with_snippets(mut self, names: &[String]) -> Self {
         let unique: BTreeSet<&String> = names.iter().collect();
         self.only_snippets = unique.into_iter().cloned().collect();
+        self
+    }
+
+    /// With `exact`, only the named folders are read and not the folders
+    /// below them.
+    pub fn without_children(mut self, exact: bool) -> Self {
+        self.exact_folders = exact;
         self
     }
 
@@ -494,6 +536,7 @@ impl Wanted {
             tenant_with_folders: false,
             only_snippets: Vec::new(),
             parents: BTreeMap::new(),
+            exact_folders: false,
         }
     }
 }
@@ -653,6 +696,14 @@ pub fn pull(
     } else {
         folders::select(&found.folders, only)?
     };
+    // The folders that were named, which may not be refused as a whole.
+    // The folders below them come along unless only the named ones are
+    // wanted, and those are handled as in a pull of every folder.
+    let named: BTreeSet<String> = match only {
+        [] => BTreeSet::new(),
+        _ => selected.iter().map(|f| f.name.clone()).collect(),
+    };
+    let children = !wanted.exact_folders;
     // With `--snippet` and no folder named, no folder is read. An import
     // still reads the folders that list the objects of the named snippets,
     // because an object there can refer to one of them.
@@ -685,6 +736,9 @@ pub fn pull(
             folders::with_descendants(&found.folders, &wanted)
         }
         (false, true) => folders::with_descendants(&found.folders, &selected),
+        (false, false) if children && !only.is_empty() => {
+            folders::with_descendants(&found.folders, &selected)
+        }
         (false, false) => selected,
     };
     // A named folder the tenant lacks: the first folder above it that the
@@ -769,7 +823,15 @@ pub fn pull(
                 client::DEFAULT_SET
             );
         }
-        let dropped = folders_left_out(previous, &filter);
+        let mut dropped = folders_left_out(previous, &filter);
+        // A selection with the folders below follows the tenant's tree as
+        // an export of every folder does: a folder the tenant no longer
+        // lists cannot be named any more, so it goes with the warning
+        // `write_snapshot` prints. One that is still listed stops the
+        // export below.
+        if children && !filter.is_empty() {
+            dropped.retain(|d| found.folders.iter().any(|f| f.name == *d));
+        }
         if by_snippet && !dropped.is_empty() {
             bail!(
                 "the snapshot in --out also holds {}, and an export limited with --snippet \
@@ -1004,7 +1066,7 @@ pub fn pull(
             files.push((dir.clone(), c.name, items));
         }
         if unavailable.len() == served.len() {
-            if !only.is_empty() && !lenient {
+            if named.contains(name) && !lenient {
                 bail!(
                     "folder `{shown}` was named with --folder, but the API lists no \
                      collection for it"
@@ -3470,7 +3532,7 @@ mod tests {
         export(&mut full, "0", &out, &[]).unwrap();
         let (mut client, _) = client_for(&folder_listing(&[("All", "")]), Vec::new());
 
-        let err = export(&mut client, "0", &out, &strings(&["All"])).unwrap_err();
+        let err = export_exact(&mut client, "0", &out, &strings(&["All"])).unwrap_err();
 
         let text = format!("{err:#}");
         assert!(text.contains("also holds `Gone`"), "{text}");
@@ -3666,7 +3728,7 @@ mod tests {
         let out = scratch("filter");
         let (mut client, t) = client_for(&folder_listing(TREE), full_answers(&["All", "leaf"]));
 
-        export(&mut client, "0", &out, &strings(&["leaf", "All", "leaf"])).unwrap();
+        export_exact(&mut client, "0", &out, &strings(&["leaf", "All", "leaf"])).unwrap();
 
         assert_eq!(folders_requested(&t), ["All", "leaf"]);
         assert_eq!(t.requests().len(), 2 + 2 * EXPORT_PATHS.len());
@@ -3680,6 +3742,267 @@ mod tests {
         std::fs::remove_dir_all(&out).unwrap();
     }
 
+    /// Item 31: a named folder brings the folders below it.
+    mod children {
+        use super::*;
+
+        const DEEP: &[(&str, &str)] = &[
+            ("All", ""),
+            ("Cloud", "All"),
+            ("AWS", "Cloud"),
+            ("aws-east", "AWS"),
+            ("GCP", "Cloud"),
+            ("Other", "All"),
+        ];
+
+        fn filter_of(out: &Path) -> Vec<String> {
+            snapshot::read_manifest(out).unwrap().filter
+        }
+
+        #[test]
+        fn a_named_folder_brings_every_folder_below_it() {
+            let out = scratch("children-default");
+            let order = ["Cloud", "AWS", "aws-east", "GCP"];
+            let (mut client, t) = client_for(&folder_listing(DEEP), full_answers(&order));
+
+            export(&mut client, "0", &out, &strings(&["Cloud"])).unwrap();
+
+            assert_eq!(folders_requested(&t), order);
+            assert_eq!(filter_of(&out), order);
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            let expected: Vec<FolderEntry> = order.iter().map(|f| FolderEntry::plain(f)).collect();
+            assert_eq!(manifest.folders, expected);
+            assert!(manifest.tenant.is_none());
+            assert_eq!(
+                top_level(&out),
+                ["AWS", "Cloud", "GCP", "aws-east", "manifest.yaml"]
+            );
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+
+        #[test]
+        fn a_child_that_is_named_too_is_read_once() {
+            let out = scratch("children-twice");
+            let order = ["AWS", "aws-east", "Other"];
+            let (mut client, t) = client_for(&folder_listing(DEEP), full_answers(&order));
+
+            let named = strings(&["aws-east", "Other", "AWS"]);
+            export(&mut client, "0", &out, &named).unwrap();
+
+            assert_eq!(folders_requested(&t), order);
+            assert_eq!(t.requests().len(), 2 + 3 * EXPORT_PATHS.len());
+            assert_eq!(filter_of(&out), order);
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+
+        #[test]
+        fn without_children_only_the_named_folder_is_exported() {
+            let out = scratch("children-exact");
+            let (mut client, t) = client_for(&folder_listing(DEEP), full_answers(&["Cloud"]));
+
+            export_exact(&mut client, "0", &out, &strings(&["Cloud"])).unwrap();
+
+            assert_eq!(folders_requested(&t), ["Cloud"]);
+            assert_eq!(filter_of(&out), ["Cloud"]);
+            assert_eq!(top_level(&out), ["Cloud", "manifest.yaml"]);
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+
+        #[test]
+        fn the_listed_name_of_a_folder_brings_its_children_too() {
+            let out = scratch("children-listed");
+            let listing = folder_listing(&[
+                ("All", ""),
+                ("Prisma Access", "All"),
+                ("Mobile Users", "Prisma Access"),
+                ("ngfw", "All"),
+            ]);
+            let order = ["Shared", "Mobile Users"];
+            let (mut client, t) = client_for(&listing, full_answers(&order));
+
+            export(&mut client, "0", &out, &strings(&["Prisma Access"])).unwrap();
+
+            assert_eq!(folders_requested(&t), order);
+            assert_eq!(filter_of(&out), order);
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+
+        fn refusals() -> Vec<(u16, String)> {
+            let refused = EXPORT_PATHS
+                .iter()
+                .map(|_| (400, FOLDER_MISSING.to_string()));
+            refused.collect()
+        }
+
+        #[test]
+        fn a_refused_child_that_was_not_named_is_skipped_with_a_record() {
+            let out = scratch("children-refused");
+            let mut answers = full_answers(&["Cloud"]);
+            answers.extend(refusals());
+            answers.extend(full_answers(&["aws-east", "GCP"]));
+            let (mut client, t) = client_for(&folder_listing(DEEP), answers);
+            client::queue_shaped(&t, "Cloud", None);
+            client::queue_shaped(&t, "AWS", Some(FOLDER_MISSING));
+
+            export(&mut client, "0", &out, &strings(&["Cloud"])).unwrap();
+
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(manifest.skipped_folders, ["AWS"]);
+            let names: Vec<&str> = manifest.folders.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["Cloud", "aws-east", "GCP"]);
+            assert_eq!(manifest.filter, ["Cloud", "AWS", "aws-east", "GCP"]);
+            assert!(!out.join("AWS").exists());
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+
+        #[test]
+        fn a_refused_folder_that_was_named_is_an_error_also_below_another_named_one() {
+            let base = scratch("children-refused-named");
+            let out = base.join("snap");
+            for named in [strings(&["Cloud", "AWS"]), strings(&["AWS"])] {
+                let mut answers = match named.len() {
+                    2 => full_answers(&["Cloud"]),
+                    _ => Vec::new(),
+                };
+                answers.extend(refusals());
+                let (mut client, t) = client_for(&folder_listing(DEEP), answers);
+                if named.len() == 2 {
+                    client::queue_shaped(&t, "Cloud", None);
+                }
+                client::queue_shaped(&t, "AWS", Some(FOLDER_MISSING));
+
+                let err = export(&mut client, "0", &out, &named).unwrap_err();
+
+                let text = format!("{err:#}");
+                assert!(text.contains("`AWS` was named with --folder"), "{text}");
+                assert!(top_level(&base).is_empty());
+            }
+            let listing = folder_listing(&[("All", ""), ("Prisma Access", "All")]);
+            let (mut client, t) = client_for(&listing, refusals());
+            client::queue_shaped(&t, "Shared", Some(FOLDER_MISSING));
+            let err = export(&mut client, "0", &out, &strings(&["Prisma Access"])).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("`Shared` was named with --folder"), "{text}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn a_snapshot_of_the_named_folder_alone_is_widened_to_its_children() {
+            let out = scratch("children-widen");
+            let (mut a, _) = client_for(&folder_listing(DEEP), full_answers(&["Cloud"]));
+            export_exact(&mut a, "0", &out, &strings(&["Cloud"])).unwrap();
+            let order = ["Cloud", "AWS", "aws-east", "GCP"];
+            let (mut b, _) = client_for(&folder_listing(DEEP), full_answers(&order));
+
+            export(&mut b, "0", &out, &strings(&["Cloud"])).unwrap();
+
+            assert_eq!(filter_of(&out), order);
+            assert!(out.join("aws-east/tags.yaml").is_file());
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+
+        #[test]
+        fn a_child_added_in_the_tenant_widens_the_snapshot() {
+            let out = scratch("children-added");
+            let before = &DEEP[..5];
+            let order = ["Cloud", "AWS", "aws-east", "GCP"];
+            let (mut a, _) = client_for(&folder_listing(before), full_answers(&order));
+            export(&mut a, "0", &out, &strings(&["Cloud"])).unwrap();
+            let mut after = before.to_vec();
+            after.push(("Azure", "Cloud"));
+            let order = ["Cloud", "AWS", "aws-east", "Azure", "GCP"];
+            let (mut b, _) = client_for(&folder_listing(&after), full_answers(&order));
+
+            export(&mut b, "0", &out, &strings(&["Cloud"])).unwrap();
+
+            assert_eq!(filter_of(&out), order);
+            assert!(out.join("Azure").is_dir());
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+
+        #[test]
+        fn a_child_that_is_gone_from_the_tenant_is_dropped_from_the_snapshot() {
+            let out = scratch("children-gone");
+            let order = ["Cloud", "AWS", "aws-east", "GCP"];
+            let (mut a, _) = client_for(&folder_listing(DEEP), full_answers(&order));
+            export(&mut a, "0", &out, &strings(&["Cloud"])).unwrap();
+            let after = [("All", ""), ("Cloud", "All"), ("AWS", "Cloud")];
+            let left = ["Cloud", "AWS"];
+            let (mut b, _) = client_for(&folder_listing(&after), full_answers(&left));
+
+            export(&mut b, "0", &out, &strings(&["Cloud"])).unwrap();
+
+            assert_eq!(filter_of(&out), left);
+            assert_eq!(top_level(&out), ["AWS", "Cloud", "manifest.yaml"]);
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+
+        /// A folder that left the subtree and is still in the tenant can be
+        /// named, so the export does not drop it on its own.
+        #[test]
+        fn a_child_that_moved_out_of_the_named_folder_is_not_dropped() {
+            let base = scratch("children-moved");
+            let out = base.join("snap");
+            let order = ["Cloud", "AWS", "aws-east", "GCP"];
+            let (mut a, _) = client_for(&folder_listing(DEEP), full_answers(&order));
+            export(&mut a, "0", &out, &strings(&["Cloud"])).unwrap();
+            let mut after = DEEP.to_vec();
+            after[4] = ("GCP", "Other");
+            after.truncate(5);
+            after.push(("Other", "All"));
+            let (mut b, t) = client_for(&folder_listing(&after), Vec::new());
+
+            let err = export(&mut b, "0", &out, &strings(&["Cloud"])).unwrap_err();
+
+            let text = format!("{err:#}");
+            assert!(text.contains("also holds `GCP`"), "{text}");
+            assert!(text.contains("name every folder"), "{text}");
+            assert_eq!(t.all_requests().len(), 2, "token and folders listing only");
+            assert!(out.join("GCP").is_dir());
+            assert_eq!(filter_of(&out), order);
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+
+        /// One folder is gone and another was left out: the export stops,
+        /// because the second one is still in the tenant.
+        #[test]
+        fn a_gone_child_does_not_excuse_a_folder_that_was_left_out() {
+            let base = scratch("children-gone-and-left");
+            let out = base.join("snap");
+            let order = ["Cloud", "AWS", "aws-east", "GCP", "Other"];
+            let (mut a, _) = client_for(&folder_listing(DEEP), full_answers(&order));
+            export(&mut a, "0", &out, &strings(&["Cloud", "Other"])).unwrap();
+            let after = [("All", ""), ("Cloud", "All"), ("Other", "All")];
+            let (mut b, _) = client_for(&folder_listing(&after), Vec::new());
+
+            let err = export(&mut b, "0", &out, &strings(&["Cloud"])).unwrap_err();
+
+            let text = format!("{err:#}");
+            assert!(text.contains("also holds `Other`"), "{text}");
+            assert!(!text.contains("`AWS`") && !text.contains("`GCP`"), "{text}");
+            assert!(out.join("AWS").is_dir());
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn a_tenant_side_of_a_diff_reads_the_children_unless_told_not_to() {
+            for (exact, order) in [
+                (false, vec!["Cloud", "AWS", "aws-east", "GCP"]),
+                (true, vec!["Cloud"]),
+            ] {
+                let (mut client, t) = client_for(&folder_listing(DEEP), full_answers(&order));
+                let wanted = Wanted::for_export(client::default_collections().collect())
+                    .without_children(exact);
+                let only = strings(&["Cloud", "Nowhere"]);
+
+                let pulled = pull(&mut client, "0", &only, &wanted, Purpose::Diff).unwrap();
+
+                assert_eq!(folders_requested(&t), order);
+                assert!(pulled.manifest.filter.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn a_filtered_export_does_not_narrow_a_wider_snapshot() {
         let base = scratch("filter-narrow");
@@ -3690,7 +4013,7 @@ mod tests {
         let before = top_level(&out);
         let (mut client, t) = client_for(&folder_listing(TREE), full_answers(&["All", "leaf"]));
 
-        let err = export(&mut client, "0", &out, &strings(&["leaf", "All"])).unwrap_err();
+        let err = export_exact(&mut client, "0", &out, &strings(&["leaf", "All"])).unwrap_err();
 
         let text = format!("{err:#}");
         assert!(text.contains("`Alpha`, `Mobile Users`"), "{text}");
@@ -3708,11 +4031,11 @@ mod tests {
         let out = scratch("filter-again");
         let first = strings(&["All"]);
         let (mut a, _) = client_for(&folder_listing(TREE), full_answers(&["All"]));
-        export(&mut a, "0", &out, &first).unwrap();
+        export_exact(&mut a, "0", &out, &first).unwrap();
         let wider = strings(&["All", "leaf"]);
         let (mut b, _) = client_for(&folder_listing(TREE), full_answers(&["All", "leaf"]));
 
-        export(&mut b, "0", &out, &wider).unwrap();
+        export_exact(&mut b, "0", &out, &wider).unwrap();
 
         assert_eq!(top_level(&out), ["All", "leaf", "manifest.yaml"]);
         assert_eq!(snapshot::read_manifest(&out).unwrap().filter, wider);
@@ -3723,7 +4046,7 @@ mod tests {
     fn an_export_of_every_folder_records_no_filter_and_may_drop_folders() {
         let out = scratch("filter-none");
         let (mut a, _) = client_for(&folder_listing(TREE), full_answers(&["All"]));
-        export(&mut a, "0", &out, &strings(&["All"])).unwrap();
+        export_exact(&mut a, "0", &out, &strings(&["All"])).unwrap();
         let listing = folder_listing(&[("Other", "")]);
         let (mut b, _) = client_for(&listing, full_answers(&["Other"]));
 
@@ -5432,6 +5755,7 @@ mod tests {
                     tenant_with_folders: false,
                     only_snippets: Vec::new(),
                     parents: BTreeMap::new(),
+                    exact_folders: false,
                 };
                 let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
                 assert_eq!(pulled.manifest.tenant.is_some(), tenant_level);
@@ -6521,6 +6845,7 @@ mod tests {
                 tenant_with_folders: false,
                 only_snippets: Vec::new(),
                 parents: BTreeMap::new(),
+                exact_folders: false,
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let (mut client, t) = client_for(&listing, all);
@@ -6548,6 +6873,7 @@ mod tests {
                 tenant_with_folders: false,
                 only_snippets: Vec::new(),
                 parents: BTreeMap::new(),
+                exact_folders: false,
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let got = pull(&mut client_for(&listing, all).0, "0", &[], &only, EXPORT).unwrap();
@@ -6925,7 +7251,7 @@ mod tests {
                 let (mut client, t) = client_for(&listing, Vec::new());
                 let only: Vec<String> = only.iter().map(|o| o.to_string()).collect();
                 let selected = ["remote-networks", "bgp-routing"];
-                let err = export_of(&mut client, "0", &out, &only, &selected).unwrap_err();
+                let err = export_exact_of(&mut client, "0", &out, &only, &selected).unwrap_err();
                 assert_eq!(
                     err.to_string(),
                     "none of the folders of this export has any of the selected collections, so \
@@ -6980,6 +7306,7 @@ mod tests {
                 tenant_with_folders: false,
                 only_snippets: Vec::new(),
                 parents: BTreeMap::new(),
+                exact_folders: false,
             };
             let got = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
             assert!(t.shaped_requests().is_empty());
@@ -8105,6 +8432,7 @@ mod tests {
                 tenant_with_folders: false,
                 only_snippets: strings(&["branch"]),
                 parents: BTreeMap::new(),
+                exact_folders: false,
             };
             let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Import).unwrap();
             assert_eq!(folders_requested(&t), ["Mid", "Leaf"]);
@@ -8142,6 +8470,7 @@ mod tests {
                 tenant_with_folders: false,
                 only_snippets: strings(&["branch"]),
                 parents: BTreeMap::new(),
+                exact_folders: false,
             };
             let only = strings(&["Side"]);
             let pulled = pull(&mut client, "0", &only, &wanted, Purpose::Import).unwrap();

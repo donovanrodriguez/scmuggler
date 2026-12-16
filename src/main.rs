@@ -94,11 +94,15 @@ enum Command {
         /// Output snapshot directory (created if missing)
         #[arg(long, default_value = "./snapshot")]
         out: String,
-        /// Export only this folder (repeatable). The name must match exactly;
-        /// child folders are not included. Without it, every folder the
-        /// tenant lists is exported. `scmuggler folders` shows the names
+        /// Export only this folder and every folder below it (repeatable).
+        /// The name must match exactly. Without it, every folder the tenant
+        /// lists is exported. `scmuggler folders` shows the names
         #[arg(long = "folder", value_name = "NAME")]
         folders: Vec<String>,
+        /// Export only the folders --folder names, without the folders
+        /// below them
+        #[arg(long, requires = "folders")]
+        no_children: bool,
         /// Export only this collection (repeatable), named as its snapshot
         /// file without `.yaml`. `default` stands for every collection an
         /// export reads without this flag, so `--collection default
@@ -132,11 +136,17 @@ enum Command {
         a: String,
         /// Right side: snapshot directory or tenant:<name>
         b: String,
-        /// Compare only this folder (repeatable), named as in the snapshot
-        /// manifests or the tenant. Without it, every folder either side
+        /// Compare only this folder and the folders below it (repeatable),
+        /// named as in the snapshot manifests or the tenant. The folders
+        /// below come from a tenant side or from a snapshot that was
+        /// exported without --folder. Without it, every folder either side
         /// lists is compared
         #[arg(long = "folder", value_name = "NAME")]
         folders: Vec<String>,
+        /// Compare only the folders --folder names, without the folders
+        /// below them
+        #[arg(long, requires = "folders")]
+        no_children: bool,
         /// Compare only this collection (repeatable); a tenant side then
         /// reads no other. Without it, a tenant side reads the collections
         /// the snapshot on the other side holds
@@ -291,16 +301,18 @@ fn main() -> ExitCode {
         a,
         b,
         folders,
+        no_children,
         collections,
         snippets,
         jobs,
     } = &cli.command
     {
-        let limits = (
-            folders.as_slice(),
-            collections.as_slice(),
-            snippets.as_slice(),
-        );
+        let limits = diff::Limits {
+            folders,
+            exact: *no_children,
+            collections,
+            snippets,
+        };
         return diff_status(a, b, limits, (*jobs).into(), &load);
     }
     match run(cli.command, &load) {
@@ -330,7 +342,7 @@ fn trace_values_warning(file: Option<&std::path::Path>) -> String {
 fn diff_status(
     a: &str,
     b: &str,
-    (folders, collections, snippets): (&[String], &[String], &[String]),
+    limits: diff::Limits,
     jobs: usize,
     load: &dyn Fn() -> Result<Config>,
 ) -> ExitCode {
@@ -341,7 +353,7 @@ fn diff_status(
         Ok((client, tenant.tsg_id.clone()))
     };
     let out = &mut std::io::stdout().lock();
-    match diff::run_in(a, b, folders, collections, snippets, &mut connect, out) {
+    match diff::run_limited(a, b, limits, &mut connect, out) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(EXIT_DIFFERENT),
         Err(e) => {
@@ -399,6 +411,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             tenant,
             out,
             folders,
+            no_children,
             collections,
             snippets,
             jobs,
@@ -406,7 +419,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             &load()?,
             &tenant,
             &out,
-            &folders,
+            (&folders, no_children),
             &collections,
             &snippets,
             jobs.into(),

@@ -11,6 +11,7 @@
 use crate::client::{self, Collection, ScmClient, EXPORT_PATHS};
 use crate::error::{bail, Context, Result};
 use crate::export::{self, Pulled, Purpose};
+use crate::folders;
 use crate::json::{self, Value};
 use crate::linediff;
 use crate::scope::{self, TenantApi, TenantCollection};
@@ -52,10 +53,22 @@ pub fn run(
     run_in(a, b, only, &[], &[], connect, out)
 }
 
+/// What `--folder`, `--no-children`, `--collection`, and `--snippet` limit
+/// a diff to.
+#[derive(Clone, Copy, Default)]
+pub struct Limits<'a> {
+    pub folders: &'a [String],
+    /// Compare exactly the named folders and not the folders below them.
+    pub exact: bool,
+    pub collections: &'a [String],
+    pub snippets: &'a [String],
+}
+
 /// As `run`, with the comparison limited to the collections `collections`
 /// names (`--collection`) when it is not empty, and to the snippets
 /// `snippets` names (`--snippet`) and the folders of `only` when that is not
 /// empty.
+#[cfg(test)]
 pub fn run_in(
     a: &str,
     b: &str,
@@ -65,6 +78,28 @@ pub fn run_in(
     connect: &mut Connect,
     out: &mut dyn Write,
 ) -> Result<bool> {
+    let limits = Limits {
+        folders: only,
+        exact: false,
+        collections,
+        snippets: only_snippets,
+    };
+    run_limited(a, b, limits, connect, out)
+}
+
+/// As `run_in`. Unless `limits.exact` is set, a named folder brings every
+/// folder below it: in the tree of a tenant side, and in the folder
+/// definitions of a snapshot side that holds them. When no side says which
+/// folder is below which, one note on stderr says so and the named folders
+/// alone are compared.
+pub fn run_limited(
+    a: &str,
+    b: &str,
+    limits: Limits,
+    connect: &mut Connect,
+    out: &mut dyn Write,
+) -> Result<bool> {
+    let (only, collections, only_snippets) = (limits.folders, limits.collections, limits.snippets);
     let named = match collections {
         [] => None,
         names => Some(client::select_collections(names).map_err(crate::error::Error::msg)?),
@@ -129,7 +164,22 @@ pub fn run_in(
             names.join(", ")
         );
     }
-    let wanted = scope.as_ref().map_or(only, |(_, folders)| folders);
+    // The folders below the named ones, as far as the snapshot sides say:
+    // a tenant side is asked for them by name, and adds the folders its
+    // own tree has below any of them.
+    let with_children = !only.is_empty() && !limits.exact;
+    let mut asked: Vec<String> = only.to_vec();
+    if with_children {
+        let held: Vec<&Snapshot> = sides.iter().flatten().collect();
+        for name in children_of(&held, only)? {
+            if !asked.contains(&name) {
+                asked.push(name);
+            }
+        }
+    }
+    let wanted = scope
+        .as_ref()
+        .map_or(asked.as_slice(), |(_, folders)| folders);
     // A tenant side reads the collections that were named, or else the ones
     // a snapshot on the other side holds, so an older snapshot is compared
     // without reading what it never had.
@@ -183,6 +233,8 @@ pub fn run_in(
         tenant_with_folders: sides.iter().flatten().any(Snapshot::limited_with_tenant),
         only_snippets: Vec::new(),
         parents: std::collections::BTreeMap::new(),
+        // The folders a snapshot is limited to are read as they are named.
+        exact_folders: !with_children,
     }
     .with_snippets(&limited);
     for ((slot, client), arg) in sides.iter_mut().zip(clients).zip([a, b]) {
@@ -196,7 +248,17 @@ pub fn run_in(
     let [Some(a), Some(b)] = sides else {
         unreachable!("both sides were opened above");
     };
-    let report = compare_with(&a, &b, only, only_snippets, named.as_deref())?;
+    let compared = match with_children {
+        true => {
+            let (compared, notes) = with_folders_below(&a, &b, only)?;
+            for note in notes {
+                eprintln!("note: {note}");
+            }
+            compared
+        }
+        false => only.to_vec(),
+    };
+    let report = compare_with(&a, &b, &compared, only_snippets, named.as_deref())?;
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -208,6 +270,81 @@ pub fn run_in(
         _ => {}
     }
     Ok(report.clean())
+}
+
+/// `name` as the manifests of `sides` call the folder: the config name of
+/// a folder that one of them lists under `name` (`Prisma Access`).
+fn config_name(sides: &[&Snapshot], name: &str) -> String {
+    let entries = sides.iter().flat_map(|s| &s.manifest.folders);
+    let listed = entries.clone().any(|e| e.name == name);
+    let by_listed_name = entries
+        .filter(|_| !listed)
+        .find(|e| e.listed_as.as_deref() == Some(name));
+    by_listed_name.map_or(name, |e| &e.name).to_string()
+}
+
+/// The folders below the folders `named`, by every tree the sides offer,
+/// sorted by name.
+fn children_of(sides: &[&Snapshot], named: &[String]) -> Result<BTreeSet<String>> {
+    let named: Vec<String> = named.iter().map(|n| config_name(sides, n)).collect();
+    let mut below = BTreeSet::new();
+    for side in sides {
+        if let Some(tree) = side.folder_tree()? {
+            below.extend(tree.below(&named));
+        }
+    }
+    Ok(below)
+}
+
+/// The folders `--folder` named and, after them, every folder below one of
+/// them that a side lists. A folder below that no side lists (one the API
+/// refused on both sides, or one a limited snapshot left out) has nothing
+/// to compare and gets no line, as in a diff of every folder. When neither
+/// side says which folder is below which, a note says that only the named
+/// folders are compared. Returns the folders and the notes for stderr.
+fn with_folders_below(
+    a: &Snapshot,
+    b: &Snapshot,
+    named: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    let sides = [a, b];
+    let trees = [a.folder_tree()?, b.folder_tree()?];
+    let mut notes = Vec::new();
+    if trees.iter().all(Option::is_none) {
+        let note = "neither side records which folder is below which (a snapshot holds that \
+                    only when it was exported without --folder), so only the named folders are \
+                    compared and not the folders below them; name those with --folder too";
+        notes.push(note.to_string());
+        return Ok((named.to_vec(), notes));
+    }
+    let mut compared = named.to_vec();
+    for name in children_of(&sides, named)? {
+        let listed = |s: &&Snapshot| s.manifest.folder(&name).is_some();
+        if compared.contains(&name) || !sides.iter().any(listed) {
+            continue;
+        }
+        // A tenant side read the folders below the named ones in its own
+        // tree. A folder it has somewhere else was not read, so nothing
+        // can be said about it.
+        let unread = sides.iter().zip(&trees).find(|(side, tree)| {
+            side.asked_folders
+                && !listed(side)
+                && !side.manifest.skipped_folders.contains(&name)
+                && tree.as_ref().is_some_and(|t| t.holds(&name))
+        });
+        if let Some((side, _)) = unread {
+            notes.push(format!(
+                "folder `{}` is below a named folder on the other side and somewhere \
+                 else in {}, where it was not read; it is not compared. Name it with --folder \
+                 to compare it",
+                printable(&name),
+                side.shown
+            ));
+            continue;
+        }
+        compared.push(name);
+    }
+    Ok((compared, notes))
 }
 
 /// One side of a diff: a manifest and the collections it describes.
@@ -225,6 +362,9 @@ pub struct Snapshot {
     /// can hold no folder, when the tenant lists none of them, and is still
     /// no side of snippets alone: a folder it lacks is not in the tenant.
     asked_folders: bool,
+    /// Which folder is below which in the tenant this side was read from.
+    /// A snapshot directory has no such tree of its own (`folder_tree`).
+    tree: Option<folders::Tree>,
 }
 
 enum Source {
@@ -278,6 +418,7 @@ impl Snapshot {
             source: Source::Dir(root.to_path_buf()),
             renamed: BTreeMap::new(),
             asked_folders: false,
+            tree: None,
         })
     }
 
@@ -313,6 +454,34 @@ impl Snapshot {
         limit.is_empty() || limit.iter().any(|n| n == name)
     }
 
+    /// Which folder is below which on this side: the tree of the tenant
+    /// for a side that was read from one, and for a snapshot the tree its
+    /// folder definitions (`tenant/setup/folders.yaml`) give, with the
+    /// config names of the folders. `None` for a snapshot without the
+    /// definitions (one limited with `--folder`, `--collection`, or
+    /// `--snippet`, or from before they were exported).
+    pub fn folder_tree(&self) -> Result<Option<folders::Tree>> {
+        if self.tree.is_some() {
+            return Ok(self.tree.clone());
+        }
+        let Some(c) = scope::SETUP.collections.iter().find(|c| c.is_folders) else {
+            return Ok(None);
+        };
+        let Some(defined) = self.tenant_listing(&scope::SETUP, c)? else {
+            return Ok(None);
+        };
+        let name_of = |item: &Value, key: &str| -> Option<String> {
+            let listed = item.get(key)?.as_str()?;
+            Some(config_name(&[self], listed))
+        };
+        let pairs: Vec<(String, String)> = defined
+            .iter()
+            .filter_map(|item| Some((name_of(item, "name")?, name_of(item, "parent")?)))
+            .collect();
+        let pairs = pairs.iter().map(|(n, p)| (n.as_str(), p.as_str()));
+        Ok(Some(folders::Tree::from_parents(pairs)))
+    }
+
     pub fn limited_to(&self) -> Option<(String, Vec<String>)> {
         let m = &self.manifest;
         let folders = if !m.filter.is_empty() {
@@ -336,6 +505,7 @@ impl Snapshot {
     /// A tenant's config as `export::pull` returned it.
     pub fn pulled(shown: &str, pulled: Pulled) -> Self {
         Snapshot {
+            tree: Some(pulled.tree),
             renamed: BTreeMap::new(),
             asked_folders: false,
             shown: printable(shown),
@@ -609,6 +779,9 @@ impl Snapshot {
             source: Source::Memory(files),
             renamed,
             asked_folders: self.asked_folders,
+            // The tree has the names from before the renames; only `diff`
+            // reads it, and it renames nothing.
+            tree: None,
         })
     }
 
@@ -2685,6 +2858,17 @@ mod tests {
         only: &[&str],
         clients: Vec<(&str, ScmClient)>,
     ) -> (Result<bool>, String) {
+        run_as(a, b, only, false, clients)
+    }
+
+    /// As `run_with`; with `exact`, as `--no-children` runs it.
+    fn run_as(
+        a: &str,
+        b: &str,
+        only: &[&str],
+        exact: bool,
+        clients: Vec<(&str, ScmClient)>,
+    ) -> (Result<bool>, String) {
         let mut clients: Vec<(String, Option<ScmClient>)> = clients
             .into_iter()
             .map(|(n, c)| (n.to_string(), Some(c)))
@@ -2698,7 +2882,12 @@ mod tests {
         };
         let only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
         let mut out = Vec::new();
-        let result = run(a, b, &only, &mut connect, &mut out);
+        let limits = Limits {
+            folders: &only,
+            exact,
+            ..Limits::default()
+        };
+        let result = run_limited(a, b, limits, &mut connect, &mut out);
         (result, String::from_utf8(out).unwrap())
     }
 
@@ -3455,10 +3644,11 @@ mod tests {
         export::export(&mut exporter, "tsg-lab", &snap, &["Shared".to_string()]).unwrap();
 
         let (client, t) = tenant.client(&["All"]);
-        let (result, out) = run_with(
+        let (result, out) = run_as(
             snap.to_str().unwrap(),
             "tenant:lab",
             &["All"],
+            true,
             vec![("lab", client)],
         );
         assert!(!result.unwrap(), "{out}");
@@ -3472,6 +3662,308 @@ mod tests {
         assert_eq!(t.requests().len(), 2 + EXPORT_PATHS.len());
         let asked = &t.requests()[2].url;
         assert!(asked.contains("folder=All"), "{asked}");
+    }
+
+    /// Item 31: a folder named with `--folder` brings the folders below it.
+    mod children {
+        use super::*;
+
+        fn tag(name: &str, folder: &str) -> Value {
+            json!({"name": name, "folder": folder})
+        }
+
+        /// `All` with `Mid` and `Other` below it and `Leaf` below `Mid`,
+        /// each with one tag of its own. `leaf_tag` names the tag of `Leaf`.
+        fn deep(leaf_tag: &str) -> Tenant {
+            Tenant {
+                folders: vec![
+                    ("All", ""),
+                    ("Mid", "All"),
+                    ("Leaf", "Mid"),
+                    ("Other", "All"),
+                ],
+                items: vec![
+                    ("Mid", "tags", vec![tag("mid", "Mid")]),
+                    ("Leaf", "tags", vec![tag(leaf_tag, "Leaf")]),
+                    ("Other", "tags", vec![tag("other", "Other")]),
+                ],
+                refused: Vec::new(),
+            }
+        }
+
+        const EVERY: &[&str] = &["All", "Mid", "Leaf", "Other"];
+
+        /// A snapshot of every folder of `tenant`, so with its definitions.
+        fn whole(tenant: &Tenant, dir: &Path) -> String {
+            let (mut exporter, _) = tenant.client(EVERY);
+            export::export(&mut exporter, "tsg-lab", dir, &[]).unwrap();
+            dir.to_str().unwrap().to_string()
+        }
+
+        /// A snapshot of the named folders alone, so without definitions.
+        fn limited(tenant: &Tenant, dir: &Path, folders: &[&str]) -> String {
+            let (mut exporter, _) = tenant.client(folders);
+            let only: Vec<String> = folders.iter().map(|f| f.to_string()).collect();
+            export::export_exact(&mut exporter, "tsg-lab", dir, &only).unwrap();
+            dir.to_str().unwrap().to_string()
+        }
+
+        fn folders_asked(t: &FakeTransport) -> Vec<String> {
+            let mut asked: Vec<String> = Vec::new();
+            for r in t.requests() {
+                let Some(rest) = r.url.split("?folder=").nth(1) else {
+                    continue;
+                };
+                let name = rest.split('&').next().unwrap().replace("%20", " ");
+                if asked.last() != Some(&name) {
+                    asked.push(name);
+                }
+            }
+            asked
+        }
+
+        #[test]
+        fn a_tenant_side_is_read_and_compared_for_the_folders_below_the_named_one() {
+            let base = scratch("children-tenant");
+            let snap = limited(&deep("old"), &base.join("snap"), &["Mid", "Leaf"]);
+            let now = deep("new");
+            for (a, b) in [(snap.as_str(), "tenant:lab"), ("tenant:lab", snap.as_str())] {
+                let (client, t) = now.client(&["Mid", "Leaf"]);
+
+                let (result, out) = run_with(a, b, &["Mid"], vec![("lab", client)]);
+
+                assert!(!result.unwrap(), "{out}");
+                assert_eq!(folders_asked(&t), ["Mid", "Leaf"]);
+                assert!(out.contains(" Leaf/tags/new"), "{out}");
+                assert!(out.contains(" Leaf/tags/old"), "{out}");
+                assert!(!out.contains("Other") && !out.contains("All/"), "{out}");
+            }
+        }
+
+        #[test]
+        fn without_children_the_named_folder_alone_is_read_and_compared() {
+            let base = scratch("children-exact");
+            let snap = limited(&deep("old"), &base.join("snap"), &["Mid", "Leaf"]);
+            let now = deep("new");
+            let (client, t) = now.client(&["Mid"]);
+
+            let (result, out) = run_as(&snap, "tenant:lab", &["Mid"], true, vec![("lab", client)]);
+
+            assert!(result.unwrap(), "{out}");
+            assert_eq!(folders_asked(&t), ["Mid"]);
+            assert_eq!(lines(&out)[2..], ["no differences"]);
+        }
+
+        /// Two snapshots of whole tenants hold the folder definitions,
+        /// which say what is below the named folder.
+        #[test]
+        fn two_snapshots_with_folder_definitions_compare_the_folders_below() {
+            let base = scratch("children-definitions");
+            let a = whole(&deep("old"), &base.join("a"));
+            let b = whole(&deep("new"), &base.join("b"));
+
+            let (result, out) = run_with(&a, &b, &["Mid"], Vec::new());
+
+            assert!(!result.unwrap(), "{out}");
+            assert!(out.contains("D Leaf/tags/old"), "{out}");
+            assert!(out.contains("A Leaf/tags/new"), "{out}");
+            assert!(!out.contains("Other"), "{out}");
+
+            let (result, out) = run_as(&a, &b, &["Mid"], true, Vec::new());
+            assert!(result.unwrap(), "{out}");
+        }
+
+        /// One side with definitions is enough, and the other side says
+        /// why it lacks a folder below.
+        #[test]
+        fn the_definitions_of_one_snapshot_give_the_folders_below() {
+            let base = scratch("children-one-tree");
+            let a = whole(&deep("x"), &base.join("a"));
+            let b = limited(&deep("x"), &base.join("b"), &["Mid"]);
+
+            let (result, out) = run_with(&a, &b, &["Mid"], Vec::new());
+
+            assert!(!result.unwrap(), "{out}");
+            let body = &lines(&out)[2..];
+            assert_eq!(body.len(), 2, "{out}");
+            assert!(body[0].starts_with("? Leaf: not exported to "), "{out}");
+        }
+
+        /// Snapshots limited with `--folder` hold no definitions: the named
+        /// folders alone are compared, and a note says so.
+        #[test]
+        fn without_a_tree_the_named_folders_are_compared_and_a_note_says_so() {
+            let base = scratch("children-no-tree");
+            let a = limited(&deep("old"), &base.join("a"), &["Mid", "Leaf"]);
+            let b = limited(&deep("new"), &base.join("b"), &["Mid", "Leaf"]);
+            let (a, b) = (Snapshot::open(Path::new(&a)), Snapshot::open(Path::new(&b)));
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert!(a.folder_tree().unwrap().is_none());
+
+            let named = vec!["Mid".to_string()];
+            let (compared, notes) = with_folders_below(&a, &b, &named).unwrap();
+
+            assert_eq!(compared, ["Mid"]);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(
+                notes[0].starts_with("neither side records which folder is below which"),
+                "{notes:?}"
+            );
+            assert!(notes[0].contains("only the named folders"), "{notes:?}");
+        }
+
+        #[test]
+        fn a_snapshot_tree_and_no_note_when_a_side_holds_definitions() {
+            let base = scratch("children-tree-note");
+            let a = whole(&deep("x"), &base.join("a"));
+            let a = Snapshot::open(Path::new(&a)).unwrap();
+            let tree = a.folder_tree().unwrap().unwrap();
+            assert_eq!(tree.lineage("Leaf"), ["Leaf", "Mid", "All"]);
+
+            let named = vec!["All".to_string()];
+            let (compared, notes) = with_folders_below(&a, &a, &named).unwrap();
+
+            assert_eq!(compared, ["All", "Leaf", "Mid", "Other"]);
+            assert!(notes.is_empty(), "{notes:?}");
+        }
+
+        /// The folder the listing calls `Prisma Access` is defined under
+        /// that name and compared as `Shared`; both names select it and
+        /// what is below it.
+        #[test]
+        fn the_listed_name_brings_the_children_from_definitions_and_from_a_tenant() {
+            let tenant = |leaf: &str| Tenant {
+                folders: vec![
+                    ("All", ""),
+                    ("Prisma Access", "All"),
+                    ("Mobile", "Prisma Access"),
+                ],
+                items: vec![("Mobile", "tags", vec![tag(leaf, "Mobile")])],
+                refused: Vec::new(),
+            };
+            let base = scratch("children-listed");
+            let (mut exporter, _) = tenant("old").client(&["All", "Shared", "Mobile"]);
+            let a = base.join("a");
+            export::export(&mut exporter, "tsg-lab", &a, &[]).unwrap();
+            let (mut exporter, _) = tenant("new").client(&["All", "Shared", "Mobile"]);
+            let b = base.join("b");
+            export::export(&mut exporter, "tsg-lab", &b, &[]).unwrap();
+            let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+
+            for name in ["Prisma Access", "Shared"] {
+                let (result, out) = run_with(a, b, &[name], Vec::new());
+                assert!(!result.unwrap(), "{out}");
+                assert!(out.contains("D Mobile/tags/old"), "{name}: {out}");
+
+                let (client, t) = tenant("new").client(&["Shared", "Mobile"]);
+                let (result, out) = run_with(a, "tenant:lab", &[name], vec![("lab", client)]);
+                assert!(!result.unwrap(), "{out}");
+                assert!(out.contains("D Mobile/tags/old"), "{name}: {out}");
+                assert_eq!(t.requests().len(), 2 + 2 * EXPORT_PATHS.len());
+            }
+        }
+
+        /// A folder the snapshot has below the named one is asked of the
+        /// tenant by name, also where the tenant has it somewhere else.
+        #[test]
+        fn a_tenant_is_asked_for_the_folders_a_snapshot_has_below_the_named_one() {
+            let base = scratch("children-snapshot-tree");
+            let snap = whole(&deep("x"), &base.join("snap"));
+            let moved = Tenant {
+                folders: vec![
+                    ("All", ""),
+                    ("Leaf", "All"),
+                    ("Mid", "All"),
+                    ("Other", "All"),
+                ],
+                ..deep("x")
+            };
+            let (client, t) = moved.client(&["Leaf", "Mid"]);
+
+            let (result, out) = run_with(&snap, "tenant:lab", &["Mid"], vec![("lab", client)]);
+
+            assert!(result.unwrap(), "{out}");
+            assert_eq!(folders_asked(&t), ["Leaf", "Mid"]);
+        }
+
+        /// Two tenants: a folder that is below the named one in the first
+        /// and elsewhere in the second was not read there, so it is not
+        /// reported as missing from the second.
+        #[test]
+        fn a_folder_a_tenant_has_elsewhere_and_did_not_read_is_not_compared() {
+            let one = deep("x");
+            let other = Tenant {
+                folders: vec![
+                    ("All", ""),
+                    ("Leaf", "All"),
+                    ("Mid", "All"),
+                    ("Other", "All"),
+                ],
+                ..deep("x")
+            };
+            let (first, _) = one.client(&["Mid", "Leaf"]);
+            let (second, t) = other.client(&["Mid"]);
+
+            let clients = vec![("one", first), ("two", second)];
+            let (result, out) = run_with("tenant:one", "tenant:two", &["Mid"], clients);
+
+            assert!(result.unwrap(), "{out}");
+            assert_eq!(folders_asked(&t), ["Mid"]);
+            assert!(!out.contains("Leaf"), "{out}");
+        }
+
+        /// A folder below that the API refuses on the tenant side is
+        /// skipped there, as in a diff of every folder, and is no error.
+        #[test]
+        fn a_refused_folder_below_the_named_one_is_no_error() {
+            let base = scratch("children-refused");
+            let mut refusing = deep("x");
+            refusing.refused = EXPORT_PATHS
+                .iter()
+                .chain(client::SHAPED_PATHS)
+                .map(|c| ("Leaf", c.name))
+                .collect();
+            let snap = limited(&deep("x"), &base.join("snap"), &["Mid", "Leaf"]);
+            let (client, _) = refusing.client(&["Mid", "Leaf"]);
+
+            let (result, out) = run_with(&snap, "tenant:lab", &["Mid"], vec![("lab", client)]);
+
+            assert!(!result.unwrap(), "{out}");
+            let body = &lines(&out)[2..];
+            assert_eq!(body.len(), 2, "{out}");
+            assert!(body[0].starts_with("? Leaf: "), "{out}");
+
+            // Refused on both sides: nothing to compare, and no line.
+            let (one, _) = refusing.client(&["Mid", "Leaf"]);
+            let (two, _) = refusing.client(&["Mid", "Leaf"]);
+            let clients = vec![("one", one), ("two", two)];
+            let (result, out) = run_with("tenant:one", "tenant:two", &["Mid"], clients);
+            assert!(result.unwrap(), "{out}");
+        }
+
+        /// The folders a limited snapshot holds are read as they are
+        /// named: a folder below one of them is not in that snapshot.
+        #[test]
+        fn the_scope_of_a_limited_snapshot_brings_no_children() {
+            let base = scratch("children-scope");
+            let snap = limited(&deep("x"), &base.join("snap"), &["Mid"]);
+            let (client, t) = deep("x").client(&["Mid"]);
+
+            let (result, out) = run_with(&snap, "tenant:lab", &[], vec![("lab", client)]);
+
+            assert!(result.unwrap(), "{out}");
+            assert_eq!(folders_asked(&t), ["Mid"]);
+        }
+
+        #[test]
+        fn a_name_on_neither_side_is_still_an_error() {
+            let base = scratch("children-unknown");
+            let a = whole(&deep("x"), &base.join("a"));
+            let (result, out) = run_with(&a, &a, &["Nowhere"], Vec::new());
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("--folder `Nowhere` is on neither side"), "{e}");
+            assert_eq!(out, "");
+        }
     }
 
     /// The manifest an export writes lists its collections, so a collection

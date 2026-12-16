@@ -1011,6 +1011,7 @@ fn check_deletes_of(name: &str, sim: &Sim, variant: &dyn Fn(&Collection, &str) -
         tenant_with_folders: false,
         only_snippets: Vec::new(),
         parents: std::collections::BTreeMap::new(),
+        exact_folders: false,
     };
     let read_for = |purpose: Purpose| {
         export::pull(&mut sim.client(), TSG, &[], &wanted, purpose).expect("the pull works")
@@ -1915,6 +1916,7 @@ fn reorder(
         tenant_with_folders: false,
         only_snippets: Vec::new(),
         parents: std::collections::BTreeMap::new(),
+        exact_folders: false,
     };
     let source = ordered_world(collection, base, wanted);
     let target = ordered_world(collection, base, present);
@@ -4155,5 +4157,95 @@ mod snippet_selection {
         assert_eq!(changes, ["A snippet snip/addresses/added"], "{text}");
         assert_eq!(asked_for(&target, "folder="), Vec::<String>::new());
         assert_eq!(asked_for(&target, "snippet=other"), Vec::<String>::new());
+    }
+}
+
+/// Item 31: `--folder` brings the folders below the named one, through the
+/// model tenant.
+mod folder_children {
+    use super::*;
+
+    fn addr(name: &str) -> Value {
+        json!({"name": name, "fqdn": "host.example"})
+    }
+
+    fn put(sim: &Sim, folder: &str, name: &str) {
+        sim.know([name.to_string()]);
+        sim.seed("addresses", Home::folder(folder), &addr(name));
+    }
+
+    fn tenant() -> Sim {
+        let sim = Sim::new(&[
+            ("All", ""),
+            ("Mid", "All"),
+            ("Leaf", "Mid"),
+            ("Side", "All"),
+        ]);
+        put(&sim, "Mid", "in-mid");
+        put(&sim, "Leaf", "in-leaf");
+        put(&sim, "Side", "in-side");
+        sim
+    }
+
+    fn diff_folder(dir: &Path, sim: &Sim, exact: bool) -> Vec<String> {
+        let folders = ["Mid".to_string()];
+        let limits = diff::Limits {
+            folders: &folders,
+            exact,
+            ..diff::Limits::default()
+        };
+        let mut out = Vec::new();
+        let dir = dir.to_str().unwrap();
+        diff::run_limited(dir, "tenant:x", limits, &mut connect_to(sim), &mut out)
+            .expect("the diff works");
+        let text = String::from_utf8(out).unwrap();
+        let changed = |l: &&str| ["A ", "D ", "M ", "? "].iter().any(|p| l.starts_with(p));
+        text.lines().filter(changed).map(str::to_string).collect()
+    }
+
+    #[test]
+    fn an_export_of_a_folder_holds_the_folders_below_and_imports_in_that_scope() {
+        let source = tenant();
+        let dir = Scratch::new("permute-folder-children");
+        let mut client = source.client();
+        export::export_with(&mut client, TSG, &dir, &["Mid".to_string()], &[], &[])
+            .expect("the export works");
+        let files = files_of(&dir);
+        assert!(files.contains_key("Mid/addresses.yaml"));
+        assert!(files.contains_key("Leaf/addresses.yaml"));
+        assert!(!files
+            .keys()
+            .any(|p| p.starts_with("Side/") || p.starts_with("All/")));
+        let manifest = String::from_utf8_lossy(&files["manifest.yaml"]).into_owned();
+        assert!(
+            manifest.contains("filter:\n  - Mid\n  - Leaf\n"),
+            "{manifest}"
+        );
+
+        // The same tenant: nothing differs, with and without the children.
+        assert_eq!(diff_folder(&dir, &source, false), [""; 0]);
+        assert_eq!(diff_folder(&dir, &source, true), [""; 0]);
+
+        // A change below the named folder shows unless only it is compared.
+        let target = source.fork();
+        put(&target, "Leaf", "new-in-leaf");
+        put(&target, "Side", "new-in-side");
+        assert_eq!(
+            diff_folder(&dir, &target, false),
+            ["A Leaf/addresses/new-in-leaf"]
+        );
+        assert_eq!(diff_folder(&dir, &target, true), [""; 0]);
+
+        // An import works in the folders of the filter, as before: it
+        // deletes what `Leaf` holds beyond the snapshot and leaves `Side`.
+        let run = import_into(&target, &dir, true);
+        run.result.as_ref().expect("the import works");
+        assert!(
+            run.out.contains("delete Leaf/addresses/new-in-leaf"),
+            "{}",
+            run.out
+        );
+        assert!(!run.out.contains("new-in-side"), "{}", run.out);
+        assert_eq!(diff_folder(&dir, &target, false), [""; 0]);
     }
 }
