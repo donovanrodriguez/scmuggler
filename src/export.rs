@@ -466,6 +466,13 @@ pub struct Wanted {
     /// reads the folders these snippets are attached to and the folders
     /// below them, for its reference check).
     pub only_snippets: Vec<String>,
+    /// The parent the snapshot of an import gives each folder it defines.
+    /// A named folder the tenant lacks is one the plan may create, and it
+    /// starts with what the folder above it lists (a port that is taken
+    /// there). An import pull therefore also reads the first folder above
+    /// such a name, by these parents, that the tenant has: that folder
+    /// alone, without the folders below it.
+    pub parents: BTreeMap<String, String>,
 }
 
 impl Wanted {
@@ -486,6 +493,7 @@ impl Wanted {
             snippets: None,
             tenant_with_folders: false,
             only_snippets: Vec::new(),
+            parents: BTreeMap::new(),
         }
     }
 }
@@ -678,6 +686,39 @@ pub fn pull(
         }
         (false, true) => folders::with_descendants(&found.folders, &selected),
         (false, false) => selected,
+    };
+    // A named folder the tenant lacks: the first folder above it that the
+    // tenant has, by the parents the snapshot gives.
+    let mut above: BTreeSet<&str> = BTreeSet::new();
+    let known = |name: &str| {
+        found
+            .folders
+            .iter()
+            .find(|f| f.name == name || f.listed_as.as_deref() == Some(name))
+    };
+    for name in only.iter().filter(|_| descend) {
+        let mut at = name.as_str();
+        let mut steps = 0;
+        while known(at).is_none() && steps <= wanted.parents.len() {
+            let Some(parent) = wanted.parents.get(at) else {
+                break;
+            };
+            (at, steps) = (parent.as_str(), steps + 1);
+        }
+        if let (Some(folder), true) = (known(at), steps > 0) {
+            above.insert(folder.name.as_str());
+        }
+    }
+    let selected: Vec<folders::Folder> = match above.is_empty() {
+        true => selected,
+        false => found
+            .folders
+            .iter()
+            .filter(|f| {
+                above.contains(f.name.as_str()) || selected.iter().any(|s| s.name == f.name)
+            })
+            .cloned()
+            .collect(),
     };
     // An empty listing says nothing about the folders a diff asks for, so
     // it is refused whatever the purpose.
@@ -5390,6 +5431,7 @@ mod tests {
                     snippets: None,
                     tenant_with_folders: false,
                     only_snippets: Vec::new(),
+                    parents: BTreeMap::new(),
                 };
                 let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
                 assert_eq!(pulled.manifest.tenant.is_some(), tenant_level);
@@ -6478,6 +6520,7 @@ mod tests {
                 snippets: None,
                 tenant_with_folders: false,
                 only_snippets: Vec::new(),
+                parents: BTreeMap::new(),
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let (mut client, t) = client_for(&listing, all);
@@ -6504,6 +6547,7 @@ mod tests {
                 snippets: None,
                 tenant_with_folders: false,
                 only_snippets: Vec::new(),
+                parents: BTreeMap::new(),
             };
             let all = vec![page(Vec::new()), page(Vec::new()), page(Vec::new())];
             let got = pull(&mut client_for(&listing, all).0, "0", &[], &only, EXPORT).unwrap();
@@ -6935,6 +6979,7 @@ mod tests {
                 snippets: None,
                 tenant_with_folders: false,
                 only_snippets: Vec::new(),
+                parents: BTreeMap::new(),
             };
             let got = pull(&mut client, "0", &[], &wanted, Purpose::Diff).unwrap();
             assert!(t.shaped_requests().is_empty());
@@ -8059,6 +8104,7 @@ mod tests {
                 snippets: None,
                 tenant_with_folders: false,
                 only_snippets: strings(&["branch"]),
+                parents: BTreeMap::new(),
             };
             let pulled = pull(&mut client, "0", &[], &wanted, Purpose::Import).unwrap();
             assert_eq!(folders_requested(&t), ["Mid", "Leaf"]);
@@ -8095,6 +8141,7 @@ mod tests {
                 snippets: None,
                 tenant_with_folders: false,
                 only_snippets: strings(&["branch"]),
+                parents: BTreeMap::new(),
             };
             let only = strings(&["Side"]);
             let pulled = pull(&mut client, "0", &only, &wanted, Purpose::Import).unwrap();

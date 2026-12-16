@@ -1010,6 +1010,7 @@ fn check_deletes_of(name: &str, sim: &Sim, variant: &dyn Fn(&Collection, &str) -
         snippets: None,
         tenant_with_folders: false,
         only_snippets: Vec::new(),
+        parents: std::collections::BTreeMap::new(),
     };
     let read_for = |purpose: Purpose| {
         export::pull(&mut sim.client(), TSG, &[], &wanted, purpose).expect("the pull works")
@@ -1913,6 +1914,7 @@ fn reorder(
         snippets: None,
         tenant_with_folders: false,
         only_snippets: Vec::new(),
+        parents: std::collections::BTreeMap::new(),
     };
     let source = ordered_world(collection, base, wanted);
     let target = ordered_world(collection, base, present);

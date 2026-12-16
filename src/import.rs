@@ -1849,7 +1849,26 @@ fn plan_pass(
                         {
                             listed_in = parent.clone();
                         }
-                        listing_of(live, &listed_in, c.name)?.unwrap_or_default()
+                        // The import pull reads that folder. A side that
+                        // lacks its listing cannot say whether the value is
+                        // taken, and the create must not pass as checked.
+                        let listing = listing_of(live, &listed_in, c.name)?;
+                        // A snippet has no line above it, and one the
+                        // plan creates holds nothing.
+                        if listing.is_none() && snippet_of(&listed_in).is_none() {
+                            note_once(format!(
+                                "{}/{}: {} holds no listing of it, so whether an object there \
+                                 already holds the `{}` of a {} this plan creates below it was \
+                                 not checked (the API takes that value once along a folder's \
+                                 line); the creates stay planned",
+                                shown_container(&listed_in),
+                                c.name,
+                                live.shown(),
+                                c.unique_in_line.join("`, `"),
+                                c.name
+                            ));
+                        }
+                        listing.unwrap_or_default()
                     }
                 };
                 let mut swapped: Option<(String, String)> = None;
@@ -5067,6 +5086,28 @@ fn send_tenant(
     }
 }
 
+/// The parent of each folder the snapshot defines (`tenant/setup`). The
+/// import pull follows them from a folder the tenant lacks to the first
+/// folder above it that the tenant has (`export::Wanted::parents`).
+fn defined_parents(snap: &Snapshot) -> Result<BTreeMap<String, String>> {
+    let mut parents = BTreeMap::new();
+    let folders = scope::SETUP.collections.iter().find(|c| c.is_folders);
+    let Some(c) = folders else {
+        return Ok(parents);
+    };
+    for item in snap.tenant_listing(&scope::SETUP, c)?.unwrap_or_default() {
+        let name = item.get("name").and_then(Value::as_str);
+        let parent = c
+            .parent_key
+            .and_then(|k| item.get(k))
+            .and_then(Value::as_str);
+        if let (Some(name), Some(parent)) = (name, parent) {
+            parents.insert(name.to_string(), parent.to_string());
+        }
+    }
+    Ok(parents)
+}
+
 /// Sends one operation. A move of a created rule, or to below one, takes
 /// that rule's id from `created`, where the answer to its create put it.
 fn send(
@@ -5491,6 +5532,7 @@ pub fn run_for(
         snippets: None,
         tenant_with_folders: snap.limited_with_tenant(),
         only_snippets: Vec::new(),
+        parents: defined_parents(&snap)?,
     }
     .with_snippets(limited);
     let (mut client, tsg_id) = connect(tenant_name)?;
@@ -20221,6 +20263,37 @@ mod tests {
                     .any(|n| n.contains("holds the `default_value` `tunnel.1`")),
                 "{:?}",
                 plan.notes
+            );
+        }
+
+        /// The second line of the fix of 2026-12-16: a tenant side that
+        /// holds no listing of the folder above a new one cannot say
+        /// whether the port is taken, and the plan says so.
+        #[test]
+        fn a_port_check_without_the_listing_of_the_folder_above_is_noted() {
+            let t = "tunnel-interfaces";
+            let mut live = base();
+            live.unavailable.push(("Shared", t));
+            let mut snap = base();
+            snap.folders.push(("New", "Shared"));
+            snap.files.push((
+                "New",
+                t,
+                vec![json!({"id": (id(2)), "name": "$tunnel_1", "folder": "New",
+                            "default_value": "tunnel.1"})],
+            ));
+            let plan = planned(&live, &snap);
+            assert!(
+                plan.notes.iter().any(|n| n
+                    .starts_with("Shared/tunnel-interfaces: tenant:lab holds no listing")
+                    && n.contains("was not checked")),
+                "{:#?}",
+                plan.notes
+            );
+            assert!(
+                lines(&plan).contains(&"create New/tunnel-interfaces/$tunnel_1".to_string()),
+                "{:?}",
+                lines(&plan)
             );
         }
 

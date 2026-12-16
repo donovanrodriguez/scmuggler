@@ -7543,6 +7543,7 @@ mod tests {
             snippets: None,
             tenant_with_folders: true,
             only_snippets: Vec::new(),
+            parents: std::collections::BTreeMap::new(),
         };
         let only = vec!["ngfw-shared".to_string()];
         let pulled = export::pull(&mut sim.client(), "t", &only, &wanted, Purpose::Diff).unwrap();
@@ -8734,6 +8735,76 @@ mod tests {
             !text.contains("\ndelete ") && !text.contains("\nupdate "),
             "{text}"
         );
+    }
+
+    /// Seen in a live dry run on 2026-12-16: with the shared folder of the
+    /// conversion defined below a tenant folder (`--shared-parent`), the
+    /// import read none of the tenant's folders, because none of the
+    /// converted ones exists yet. The port check then had no listing of
+    /// the folder above the new ones, and every interface on a port that
+    /// folder holds was planned. The pull reads the first tenant folder
+    /// above the folders the snapshot is limited to, so the interfaces two
+    /// new folders down are left out, with what names them (three and four
+    /// down: `review25::a_port_taken_above_is_seen_three_and_four_new_folders_down`).
+    #[test]
+    fn a_port_taken_above_a_new_shared_folder_holds_back_the_interfaces_far_below() {
+        let base = Scratch::new("convert-port-deep");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All")]);
+        sim.seed(
+            "ethernet-interfaces",
+            Home::folder("ngfw-shared"),
+            &json!({"name": "$eth-internet", "default_value": "ethernet1/1", "layer3": {}}),
+        );
+        let opts = Options {
+            shared_folder: "T-shared".to_string(),
+            shared_parent: Some("ngfw-shared".to_string()),
+            ..Options::default()
+        };
+        let dir = written(&base, &opts);
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+        };
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        let result = import::run_for(
+            "lab",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let out = String::from_utf8(out).unwrap();
+        result.unwrap_or_else(|e| panic!("{e:?}\n{out}"));
+        assert!(
+            out.contains("create tenant setup/folders/T-shared\n"),
+            "{out}"
+        );
+        // Of the fixture only `DG-BRANCH` defines interfaces; `DG-STORE`
+        // lists copies of them.
+        {
+            let folder = "DG-BRANCH";
+            let on_port = format!("create {folder}/ethernet-interfaces/$ethernet1_1\n");
+            assert!(!out.contains(&on_port), "{out}");
+            let free = format!("create {folder}/ethernet-interfaces/$ethernet1_2\n");
+            assert!(out.contains(&free), "{out}");
+            let note = format!(
+                "? {folder}/ethernet-interfaces/$ethernet1_1: the tenant's \
+                 ethernet-interfaces/$eth-internet (folder ngfw-shared) holds the \
+                 `default_value` `ethernet1/1`"
+            );
+            assert!(out.contains(&note), "{out}");
+        }
+        // What names the interface that is not created is left out too.
+        assert!(
+            out.lines().any(|l| l.starts_with("? ")
+                && l.contains("names `$ethernet1_1`, which this plan does not create")),
+            "{out}"
+        );
+        assert!(sim.written().is_empty());
     }
 
     /// The same, end to end: `import --apply --yes` of a conversion into a
@@ -10412,6 +10483,123 @@ mod review25 {
             1,
             "ethernet1/1 in several routers: {holding:?}"
         );
+    }
+
+    /// The chain of the live dry run of 2026-12-16: the tenant folder
+    /// `ngfw-shared` holds interfaces on two ports, and the conversion
+    /// defines its shared folder below it and three levels of device
+    /// groups below that. The interfaces on those ports sit three and four
+    /// new folders down, and each is left out with the router that names
+    /// it; nothing is sent.
+    #[test]
+    fn a_port_taken_above_is_seen_three_and_four_new_folders_down() {
+        use crate::import::{self, Limits, Mode};
+        use crate::sim::{Home, Sim};
+        let net = |ports: &[&str], v: &str| {
+            let entries: String = ports
+                .iter()
+                .map(|p| format!("<entry name='{p}'><layer3><dhcp-client/></layer3></entry>"))
+                .collect();
+            format!(
+                "<network><interface><ethernet>{entries}</ethernet></interface>\
+                 <virtual-router>{v}</virtual-router></network>"
+            )
+        };
+        let group = |name: &str, template: &str| {
+            format!(
+                "<entry name='{name}'><reference-templates><member>{template}</member>\
+                 </reference-templates></entry>"
+            )
+        };
+        let root = config(
+            &format!(
+                "<entry name='DG-A'/>{}{}",
+                group("DG-B", "T-B"),
+                group("DG-C", "T-C")
+            ),
+            &format!(
+                "{}{}",
+                tmpl(
+                    "T-B",
+                    &net(&["ethernet1/1"], &vr("vr-b", &["ethernet1/1"])),
+                    ""
+                ),
+                tmpl(
+                    "T-C",
+                    &net(
+                        &["ethernet1/1", "ethernet1/2", "ethernet1/3"],
+                        &format!(
+                            "{}{}",
+                            vr("vr-c", &["ethernet1/2"]),
+                            vr("vr-free", &["ethernet1/3"])
+                        )
+                    ),
+                    ""
+                )
+            ),
+            "",
+            "<entry name='DG-A'/><entry name='DG-B'><parent-dg>DG-A</parent-dg></entry>\
+             <entry name='DG-C'><parent-dg>DG-B</parent-dg></entry>",
+        );
+        let opts = Options {
+            shared_folder: "T-shared".to_string(),
+            shared_parent: Some("ngfw-shared".to_string()),
+            ..Options::default()
+        };
+        let c = convert(&root, &opts).unwrap();
+        let base = crate::scratch::Scratch::new("convert-port-chain");
+        let dir = base.join("converted");
+        crate::export::write_built(&dir, &c.manifest, &c.files).unwrap();
+
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All")]);
+        for (name, port) in [
+            ("$eth-internet", "ethernet1/1"),
+            ("$eth-local", "ethernet1/2"),
+        ] {
+            sim.seed(
+                "ethernet-interfaces",
+                Home::folder("ngfw-shared"),
+                &json!({"name": name, "default_value": port, "layer3": {}}),
+            );
+        }
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+        };
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        let result = import::run_for(
+            "lab",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let out = String::from_utf8(out).unwrap();
+        result.unwrap_or_else(|e| panic!("{e:?}\n{out}"));
+        let about: Vec<&str> = out
+            .lines()
+            .filter(|l| {
+                l.contains("ethernet-interfaces/$ethernet") || l.contains("virtual-routers/")
+            })
+            .map(|l| l.split(": ").next().unwrap())
+            .collect();
+        assert_eq!(
+            about,
+            [
+                "create DG-C/ethernet-interfaces/$ethernet1_3",
+                "create DG-C/virtual-routers/vr-free",
+                "? DG-B/ethernet-interfaces/$ethernet1_1",
+                "? DG-B-firewalls/virtual-routers/vr-b",
+                "? DG-C/ethernet-interfaces/$ethernet1_2",
+                "? DG-C/virtual-routers/vr-c",
+            ],
+            "{out}"
+        );
+        assert!(sim.written().is_empty());
     }
 
     /// A stack that overrides an interface's address choice must replace

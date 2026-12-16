@@ -182,6 +182,7 @@ pub fn run_in(
         snippets,
         tenant_with_folders: sides.iter().flatten().any(Snapshot::limited_with_tenant),
         only_snippets: Vec::new(),
+        parents: std::collections::BTreeMap::new(),
     }
     .with_snippets(&limited);
     for ((slot, client), arg) in sides.iter_mut().zip(clients).zip([a, b]) {
