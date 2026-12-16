@@ -555,6 +555,20 @@ const INTERFACE_KINDS: &[&str] = &[
     "tunnel-interfaces",
 ];
 
+/// Every collection that holds interfaces. A zone, a router, a tunnel, or
+/// a settings object names an interface of any of them.
+const ANY_INTERFACE: &[&str] = &[
+    "ethernet-interfaces",
+    "aggregate-interfaces",
+    "layer2-subinterfaces",
+    "layer3-subinterfaces",
+    "vlan-interfaces",
+    "loopback-interfaces",
+    "tunnel-interfaces",
+];
+/// The interfaces a subinterface can sit below.
+const PARENT_INTERFACES: &[&str] = &["ethernet-interfaces", "aggregate-interfaces"];
+
 /// The reference fields of the rulebases other than security rules. The
 /// field names are the spec's, except where "Item 18 API facts" in
 /// CLAUDE.md records another live shape (`from.zone` and `to.zone` of a
@@ -1158,12 +1172,14 @@ pub const EXPORT_PATHS: &[Collection] = &[
         "layer2-subinterfaces",
         "/config/network/v1/layer2-subinterfaces",
     )
+    .refs(&[to("parent_interface", PARENT_INTERFACES)])
     .by_listed_folder_name(),
     collection(
         "layer3-subinterfaces",
         "/config/network/v1/layer3-subinterfaces",
     )
     .secrets(&["ddns_config.ddns_vendor_config"])
+    .refs(&[to("parent_interface", PARENT_INTERFACES)])
     .by_listed_folder_name(),
     collection("vlan-interfaces", "/config/network/v1/vlan-interfaces")
         .secrets(&["ddns_config.ddns_vendor_config"])
@@ -1178,7 +1194,9 @@ pub const EXPORT_PATHS: &[Collection] = &[
     collection("tunnel-interfaces", "/config/network/v1/tunnel-interfaces")
         .unique_in_line(PORT)
         .by_listed_folder_name(),
-    collection("dhcp-interfaces", "/config/network/v1/dhcp-interfaces").by_listed_folder_name(),
+    collection("dhcp-interfaces", "/config/network/v1/dhcp-interfaces")
+        .refs(&[to("name", ANY_INTERFACE)])
+        .by_listed_folder_name(),
     collection("zones", "/config/network/v1/zones")
         .refs(&[
             to(
@@ -1186,6 +1204,10 @@ pub const EXPORT_PATHS: &[Collection] = &[
                 &["zone-protection-profiles"],
             ),
             to("network.log_setting", &["log-forwarding-profiles"]),
+            to("network.layer3", ANY_INTERFACE),
+            to("network.layer2", ANY_INTERFACE),
+            to("network.virtual_wire", ANY_INTERFACE),
+            to("network.tap", ANY_INTERFACE),
         ])
         .by_listed_folder_name(),
     collection(
@@ -1214,14 +1236,22 @@ pub const EXPORT_PATHS: &[Collection] = &[
                 "authentication.certificate.certificate_profile",
                 &["certificate-profiles"],
             ),
+            to("local_address.interface", ANY_INTERFACE),
         ]),
     collection("ipsec-tunnels", "/config/network/v1/ipsec-tunnels").refs(&[
         to("auto_key.ike_gateway.name", &["ike-gateways"]),
         to("auto_key.ipsec_crypto_profile", &["ipsec-crypto-profiles"]),
         to("tunnel_interface", &["tunnel-interfaces"]),
     ]),
-    collection("gre-tunnels", "/config/network/v1/gre-tunnels").by_listed_folder_name(),
-    collection("dns-proxies", "/config/network/v1/dns-proxies").by_listed_folder_name(),
+    collection("gre-tunnels", "/config/network/v1/gre-tunnels")
+        .refs(&[
+            to("tunnel_interface", &["tunnel-interfaces"]),
+            to("local_address.interface", ANY_INTERFACE),
+        ])
+        .by_listed_folder_name(),
+    collection("dns-proxies", "/config/network/v1/dns-proxies")
+        .refs(&[to("interface", ANY_INTERFACE)])
+        .by_listed_folder_name(),
     collection("qos-profiles", "/config/network/v1/qos-profiles"),
     collection(
         "network_packet_broker_profiles",
@@ -1287,6 +1317,23 @@ pub const EXPORT_PATHS: &[Collection] = &[
                 "vrf.routing_table.ipv6.static_route.nexthop.next_vr",
                 &["virtual-routers"],
             ),
+            to("vrf.interface", ANY_INTERFACE),
+            to("vrf.routing_table.ip.static_route.interface", ANY_INTERFACE),
+            to(
+                "vrf.routing_table.ipv6.static_route.interface",
+                ANY_INTERFACE,
+            ),
+            to("vrf.ospf.area.interface.name", ANY_INTERFACE),
+            to("vrf.rip.interface.name", ANY_INTERFACE),
+            to(
+                "vrf.bgp.peer_group.peer.local_address.interface",
+                ANY_INTERFACE,
+            ),
+            to(
+                "vrf.ecmp.algorithm.weighted_round_robin.interface.name",
+                ANY_INTERFACE,
+            ),
+            to("vrf.multicast.static_route.interface", ANY_INTERFACE),
         ])
         .by_listed_folder_name(),
     collection("virtual-routers", "/config/network/v1/virtual-routers")
@@ -1300,6 +1347,21 @@ pub const EXPORT_PATHS: &[Collection] = &[
                 "routing_table.ipv6.static_route.nexthop.next_vr",
                 &["virtual-routers"],
             ),
+            to("interface", ANY_INTERFACE),
+            to("routing_table.ip.static_route.interface", ANY_INTERFACE),
+            to("routing_table.ipv6.static_route.interface", ANY_INTERFACE),
+            to("protocol.ospf.area.interface.name", ANY_INTERFACE),
+            to("protocol.ospfv3.area.interface.name", ANY_INTERFACE),
+            to("protocol.rip.interface.name", ANY_INTERFACE),
+            to(
+                "protocol.bgp.peer_group.peer.local_address.interface",
+                ANY_INTERFACE,
+            ),
+            to(
+                "ecmp.algorithm.weighted_round_robin.interface.name",
+                ANY_INTERFACE,
+            ),
+            to("multicast.interface_group.interface", ANY_INTERFACE),
         ])
         .by_listed_folder_name(),
     collection(
@@ -1570,7 +1632,11 @@ pub const SHAPED_PATHS: &[Collection] = &[
         "motd-banner-settings",
         "/config/device/v1/motd-banner-settings",
     ),
-    device_setting("service-route", "/config/device/v1/service-route"),
+    device_setting("service-route", "/config/device/v1/service-route").refs(&[
+        to("route.service.source.interface", ANY_INTERFACE),
+        to("route.service.source_v6.interface", ANY_INTERFACE),
+        to("route.destination.source.interface", ANY_INTERFACE),
+    ]),
     device_setting("service-settings", "/config/device/v1/service-settings").secrets(NTP_KEYS),
     device_setting("session-settings", "/config/device/v1/session-settings"),
     device_setting("session-timeouts", "/config/device/v1/session-timeouts"),
@@ -6388,6 +6454,16 @@ mod tests {
     /// dropped or changed entry fails here.
     #[test]
     fn the_reference_fields_of_the_registry_are_exactly_these() {
+        let any_interface: &[&str] = &[
+            "ethernet-interfaces",
+            "aggregate-interfaces",
+            "layer2-subinterfaces",
+            "layer3-subinterfaces",
+            "vlan-interfaces",
+            "loopback-interfaces",
+            "tunnel-interfaces",
+        ];
+        let parents: &[&str] = &["ethernet-interfaces", "aggregate-interfaces"];
         let expected: &[(&str, &str, &[&str])] = &[
             ("address-groups", "static", &["addresses", "address-groups"]),
             ("service-groups", "members", &["services", "service-groups"]),
@@ -6534,12 +6610,19 @@ mod tests {
                 "layer3.interface_management_profile",
                 &["interface-management-profiles"],
             ),
+            ("layer2-subinterfaces", "parent_interface", parents),
+            ("layer3-subinterfaces", "parent_interface", parents),
+            ("dhcp-interfaces", "name", any_interface),
             (
                 "zones",
                 "network.zone_protection_profile",
                 &["zone-protection-profiles"],
             ),
             ("zones", "network.log_setting", &["log-forwarding-profiles"]),
+            ("zones", "network.layer3", any_interface),
+            ("zones", "network.layer2", any_interface),
+            ("zones", "network.virtual_wire", any_interface),
+            ("zones", "network.tap", any_interface),
             (
                 "ike-gateways",
                 "protocol.ikev1.ike_crypto_profile",
@@ -6555,6 +6638,7 @@ mod tests {
                 "authentication.certificate.certificate_profile",
                 &["certificate-profiles"],
             ),
+            ("ike-gateways", "local_address.interface", any_interface),
             (
                 "ipsec-tunnels",
                 "auto_key.ike_gateway.name",
@@ -6566,6 +6650,9 @@ mod tests {
                 &["ipsec-crypto-profiles"],
             ),
             ("ipsec-tunnels", "tunnel_interface", &["tunnel-interfaces"]),
+            ("gre-tunnels", "tunnel_interface", &["tunnel-interfaces"]),
+            ("gre-tunnels", "local_address.interface", any_interface),
+            ("dns-proxies", "interface", any_interface),
             (
                 "logical-routers",
                 "vrf.routing_table.ip.static_route.nexthop.next_lr",
@@ -6586,6 +6673,38 @@ mod tests {
                 "vrf.routing_table.ipv6.static_route.nexthop.next_vr",
                 &["virtual-routers"],
             ),
+            ("logical-routers", "vrf.interface", any_interface),
+            (
+                "logical-routers",
+                "vrf.routing_table.ip.static_route.interface",
+                any_interface,
+            ),
+            (
+                "logical-routers",
+                "vrf.routing_table.ipv6.static_route.interface",
+                any_interface,
+            ),
+            (
+                "logical-routers",
+                "vrf.ospf.area.interface.name",
+                any_interface,
+            ),
+            ("logical-routers", "vrf.rip.interface.name", any_interface),
+            (
+                "logical-routers",
+                "vrf.bgp.peer_group.peer.local_address.interface",
+                any_interface,
+            ),
+            (
+                "logical-routers",
+                "vrf.ecmp.algorithm.weighted_round_robin.interface.name",
+                any_interface,
+            ),
+            (
+                "logical-routers",
+                "vrf.multicast.static_route.interface",
+                any_interface,
+            ),
             (
                 "virtual-routers",
                 "routing_table.ip.static_route.nexthop.next_vr",
@@ -6595,6 +6714,47 @@ mod tests {
                 "virtual-routers",
                 "routing_table.ipv6.static_route.nexthop.next_vr",
                 &["virtual-routers"],
+            ),
+            ("virtual-routers", "interface", any_interface),
+            (
+                "virtual-routers",
+                "routing_table.ip.static_route.interface",
+                any_interface,
+            ),
+            (
+                "virtual-routers",
+                "routing_table.ipv6.static_route.interface",
+                any_interface,
+            ),
+            (
+                "virtual-routers",
+                "protocol.ospf.area.interface.name",
+                any_interface,
+            ),
+            (
+                "virtual-routers",
+                "protocol.ospfv3.area.interface.name",
+                any_interface,
+            ),
+            (
+                "virtual-routers",
+                "protocol.rip.interface.name",
+                any_interface,
+            ),
+            (
+                "virtual-routers",
+                "protocol.bgp.peer_group.peer.local_address.interface",
+                any_interface,
+            ),
+            (
+                "virtual-routers",
+                "ecmp.algorithm.weighted_round_robin.interface.name",
+                any_interface,
+            ),
+            (
+                "virtual-routers",
+                "multicast.interface_group.interface",
+                any_interface,
             ),
             (
                 "url-access-profiles",
@@ -7774,6 +7934,21 @@ mod tests {
                 "general-settings",
                 "general.ssl_tls_service_profile",
                 &["tls-service-profiles"],
+            ),
+            (
+                "service-route",
+                "route.service.source.interface",
+                any_interface,
+            ),
+            (
+                "service-route",
+                "route.service.source_v6.interface",
+                any_interface,
+            ),
+            (
+                "service-route",
+                "route.destination.source.interface",
+                any_interface,
             ),
             (
                 "auto-vpn-clusters",

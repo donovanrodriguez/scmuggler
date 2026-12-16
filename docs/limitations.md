@@ -104,13 +104,22 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   broken when the router holds a secret, and the plan then fails.
 - An interface whose port or unit (`default_value`) the tenant already gave
   to an interface with another name is not created. The plan prints a `?`
-  line, and zones and routers that name the new interface are refused by
-  the API until the names match. Only the tenant's listing of the target
-  folder is checked (for a new folder, the listing of the folder above it),
-  and the rule was seen on a tenant for ethernet interfaces only. When the
-  plan itself deletes the interface that holds the port, the delete is sent
-  right before the create; if that delete has to wait for other deletes,
-  neither is planned.
+  line for it. A zone, a router, a tunnel, a subinterface, or any other
+  object that names the new interface through a field `import` follows is
+  left out of the plan too, with its own `?` line, and so is a rule that
+  names such a zone. A name that an expression holds, or a field `import`
+  does not follow (the interface of an LLDP profile, the OSPFv3 areas of a
+  logical router, the aggregate group of an ethernet interface), is not
+  seen, and the API refuses that object. Only the tenant's listing of the
+  target folder is checked (for a new folder, the listing of the folder
+  above it), and the rule was seen on a tenant for ethernet interfaces
+  only. When the plan itself deletes the interface that holds the port, the
+  delete is sent right before the create. If that delete has to wait for
+  other deletes, or an object the plan only updates still names the
+  interface, neither is planned.
+- When an update is left out because it would name an interface that is not
+  created, the object keeps what it names now. If the plan also deletes an
+  object it still names, the plan fails and names the referrer.
 - A member of an aggregate interface is created before the aggregate
   interface it names, because of the order of the collections, and whether
   the API takes that was never seen.

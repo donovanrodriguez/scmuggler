@@ -814,7 +814,10 @@ pub fn plan_in(
     // created again. When that create may be refused, the pair is held
     // back and the plan is computed once more without it, so everything
     // else in the plan is as if the rule had not changed.
-    let mut held_back = HeldBack::new();
+    // The same loop leaves out a write that names an object this plan
+    // does not create because its port is taken, and what names that write
+    // in turn. Each pass only adds to what is held back, so the loop ends.
+    let mut held_back = HeldBack::default();
     loop {
         let (plan, risky) = plan_pass(live, snap, ids, tree, collections, &held_back)?;
         let before = held_back.len();
@@ -825,10 +828,52 @@ pub fn plan_in(
     }
 }
 
-/// The rules whose change of rulebase is not planned, by container key,
-/// the collection the rule would be created in, and name, each with the
-/// reason as a note says it.
-type HeldBack = BTreeMap<(String, &'static str, String), String>;
+/// An object of a container: the container key, the collection, and the
+/// name.
+type Held = (String, &'static str, String);
+
+/// A write that is not planned because it names an object this plan does
+/// not create.
+struct Dependent {
+    /// The reference field and the name it holds.
+    field: &'static str,
+    names: String,
+    /// Why the named object is not created, as a note says it.
+    cause: String,
+}
+
+/// What one pass of the planner found that the next pass must leave out.
+#[derive(Default)]
+struct HeldBack {
+    /// The rules whose change of rulebase is not planned, by the collection
+    /// the rule would be created in, each with the reason as a note says
+    /// it.
+    rules: BTreeMap<Held, String>,
+    /// The creates and updates that name an object this plan does not
+    /// create because another object holds its value
+    /// (`Collection::unique_in_line`), or that name such a write.
+    dependents: BTreeMap<Held, Dependent>,
+    /// The creates whose value an object holds that this plan deletes,
+    /// where that delete cannot be sent right before the create, and those
+    /// objects, which then stay.
+    no_swap: BTreeSet<Held>,
+    kept_holders: BTreeSet<Held>,
+}
+
+impl HeldBack {
+    fn len(&self) -> usize {
+        self.rules.len() + self.dependents.len() + self.no_swap.len() + self.kept_holders.len()
+    }
+
+    fn extend(&mut self, more: HeldBack) {
+        self.rules.extend(more.rules);
+        for (key, dependent) in more.dependents {
+            self.dependents.entry(key).or_insert(dependent);
+        }
+        self.no_swap.extend(more.no_swap);
+        self.kept_holders.extend(more.kept_holders);
+    }
+}
 
 /// One pass of `plan_in`. It also gives the rulebase changes found to be
 /// risky in this pass, which the next pass holds back.
@@ -840,7 +885,11 @@ fn plan_pass(
     collections: Option<&[&'static Collection]>,
     held_back: &HeldBack,
 ) -> Result<(Plan, HeldBack)> {
-    let mut risky = HeldBack::new();
+    let mut risky = HeldBack::default();
+    // The creates of this pass that are not planned because another object
+    // holds their value or because they name such a create, each with the
+    // reason as a note says it. What names one of them is held back.
+    let mut not_created: BTreeMap<Held, String> = BTreeMap::new();
     // The tenant side can hold more collections than the snapshot, read
     // for the reference check; only what the snapshot holds is compared.
     let held = snap.collections();
@@ -1600,7 +1649,7 @@ fn plan_pass(
                 _ => (other.name, c.name),
             };
             let pair = (folder_key.clone(), created_in, name.clone());
-            if let Some(why) = held_back.get(&pair).filter(|_| kind != Kind::Update) {
+            if let Some(why) = held_back.rules.get(&pair).filter(|_| kind != Kind::Update) {
                 note_once(format!(
                     "{}/{created_in}/{}: the tenant holds this rule in {deleted_from}, and it \
                      would be deleted there before it is created here; the create names an \
@@ -1664,6 +1713,39 @@ fn plan_pass(
                 format!("{label}: a write request cannot carry this object ({why}); not planned")
             })
         };
+        let this = (folder_key.clone(), c.name, name.clone());
+        // The holder of a value whose delete an earlier pass could not send
+        // right before the create that needs the value: it stays, and the
+        // note of that create says so.
+        if kind == Kind::Delete && held_back.kept_holders.contains(&this) {
+            continue;
+        }
+        // A write that names an object this plan does not create would be
+        // refused (seen live), so it is left out with it.
+        if let Some(d) = held_back
+            .dependents
+            .get(&this)
+            .filter(|_| kind != Kind::Delete)
+        {
+            let names = format!(
+                "its `{}` names `{}`, which this plan does not create",
+                d.field,
+                printable(&d.names)
+            );
+            note_once(format!(
+                "{label}: {names} ({}); the API refuses a write that names an object the tenant \
+                 does not have, so this {} is not planned either",
+                d.cause,
+                match kind {
+                    Kind::Create => "create",
+                    _ => "update",
+                }
+            ));
+            if kind == Kind::Create {
+                not_created.insert(this, names);
+            }
+            continue;
+        }
         let mut sent_old: Option<Value> = None;
         let mut after_delete: Option<(String, String, String)> = None;
         let (op, value) = match item {
@@ -1748,6 +1830,7 @@ fn plan_pass(
                     }
                 };
                 let mut swapped: Option<(String, String)> = None;
+                let mut holds = String::new();
                 let taken = c.unique_in_line.iter().find_map(|key| {
                     let wanted = value.get(key).and_then(Value::as_str)?;
                     let holder = tenant_listing.iter().find(|v| {
@@ -1772,23 +1855,27 @@ fn plan_pass(
                             swapped = Some((home.to_string(), held_as.clone()));
                         }
                     }
+                    let holder =
+                        format!("the tenant's {}/{} ({place})", c.name, printable(&held_as));
+                    holds = format!("{holder} holds its `{key}` `{}`", printable(wanted));
                     Some(format!(
-                        "{label}: the tenant's {}/{} ({place}) holds the `{key}` `{}`, and the \
-                         API takes that value once along a folder's line (seen live: `is \
-                         already in use`); not planned. What names this object will be refused \
-                         until the names are reconciled: use the tenant's name in the snapshot, \
-                         or rename the tenant's object",
-                        c.name,
-                        printable(&held_as),
+                        "{label}: {holder} holds the `{key}` `{}`, and the API takes that value \
+                         once along a folder's line (seen live: `is already in use`); not \
+                         planned. What names this object through a reference field is left out \
+                         of the plan too, each with its own note. To reconcile the names, use \
+                         the tenant's name in the snapshot, or rename the tenant's object",
                         printable(wanted)
                     ))
                 });
+                let this = (folder_key.clone(), c.name, name.clone());
+                let swapped = swapped.filter(|_| !held_back.no_swap.contains(&this));
                 match (taken, swapped) {
                     (Some(note), Some((home, held_as))) => {
                         after_delete = Some((home, held_as, note));
                     }
                     (Some(note), None) => {
                         note_once(note);
+                        not_created.insert(this, holds);
                         continue;
                     }
                     (None, _) => {}
@@ -2286,10 +2373,26 @@ fn plan_pass(
                         && rule_deletes.contains(&(twin.name, at.folder.as_str(), at.name.as_str()))
                 });
                 if leaves.is_some() {
-                    risky.insert(
+                    risky.rules.insert(
                         (at.folder.clone(), at.collection, at.name.clone()),
                         format!("`{}` names `{}`", reference.field, printable(name)),
                     );
+                }
+                // The named object is one this plan decided not to create.
+                // The tenant would refuse this write, so the next pass
+                // leaves it out as well.
+                let cause = not_created.iter().find(|((home, collection, held), _)| {
+                    held == name && reference.to.contains(collection) && can_name(&at.folder, home)
+                });
+                if let Some((_, cause)) = cause.filter(|_| leaves.is_none()) {
+                    risky
+                        .dependents
+                        .entry((at.folder.clone(), at.collection, at.name.clone()))
+                        .or_insert(Dependent {
+                            field: reference.field,
+                            names: name.to_string(),
+                            cause: cause.clone(),
+                        });
                 }
                 notes.push(format!(
                     "{}: its `{}` names `{}`, which the tenant will not have after this plan \
@@ -3049,7 +3152,19 @@ fn plan_pass(
             let at = at_of(&d.op);
             at.collection == collection && at.folder == *home && at.name == *held_as
         });
-        match old.filter(|&old| delete_deps[old].is_empty()) {
+        // An object that this plan only updates names the holder until
+        // its update, which comes after the create, so the API would
+        // refuse a delete that is sent before the create.
+        let named_until_updated = writes.iter().any(|w| match &w.op {
+            Op::Update { at, before, .. } => {
+                can_name(&at.folder, home)
+                    && references(at.collection, before)
+                        .iter()
+                        .any(|(r, n)| r.to.contains(&collection) && n == held_as)
+            }
+            _ => false,
+        });
+        match old.filter(|&old| delete_deps[old].is_empty() && !named_until_updated) {
             Some(old) => {
                 holder_delete.insert(i, old);
             }
@@ -3057,6 +3172,17 @@ fn plan_pass(
                 notes.push(note.clone());
                 not_swapped.insert(i);
                 kept_holders.extend(old);
+                // The next pass leaves both out from the start, so that
+                // what names the create is left out with it.
+                let at = at_of(&write.op);
+                risky
+                    .no_swap
+                    .insert((at.folder.clone(), at.collection, at.name.clone()));
+                if old.is_some() {
+                    risky
+                        .kept_holders
+                        .insert((home.clone(), at.collection, held_as.clone()));
+                }
             }
         }
     }
@@ -12889,7 +13015,7 @@ mod tests {
 
         /// Seen live for an ethernet port: a port can be assigned once
         /// along a folder's line. What names the interface that is not
-        /// created gets the note about a missing reference and stays.
+        /// created is left out with it (`mod held_back`).
         #[test]
         fn an_interface_whose_port_the_tenant_gave_another_name_is_not_created() {
             let t = "tunnel-interfaces";
@@ -12914,26 +13040,22 @@ mod tests {
                 (F, "ipsec-tunnels", vec![vpn]),
             ];
             let plan = planned(&live(&["All", F], tenant), &snap(&["All", F], wanted));
-            assert_eq!(
-                brief(&plan),
-                [
-                    "create Branch/tunnel-interfaces/$tunnel_2",
-                    "create Branch/ipsec-tunnels/vpn",
-                ]
-            );
+            assert_eq!(brief(&plan), ["create Branch/tunnel-interfaces/$tunnel_2"]);
             assert_eq!(
                 plan.notes,
                 [
                     "Branch/tunnel-interfaces/$tunnel_1: the tenant's \
                      tunnel-interfaces/$tun-hub (folder All) holds the `default_value` \
                      `tunnel.1`, and the API takes that value once along a folder's line (seen \
-                     live: `is already in use`); not planned. What names this object will be \
-                     refused until the names are reconciled: use the tenant's name in the \
-                     snapshot, or rename the tenant's object",
+                     live: `is already in use`); not planned. What names this object through a \
+                     reference field is left out of the plan too, each with its own note. To \
+                     reconcile the names, use the tenant's name in the snapshot, or rename the \
+                     tenant's object",
                     "Branch/ipsec-tunnels/vpn: its `tunnel_interface` names `$tunnel_1`, which \
-                     the tenant will not have after this plan (the snapshot's object of that \
-                     name is not written); the create stays in the plan, and the tenant may \
-                     refuse it",
+                     this plan does not create (the tenant's tunnel-interfaces/$tun-hub (folder \
+                     All) holds its `default_value` `tunnel.1`); the API refuses a write that \
+                     names an object the tenant does not have, so this create is not planned \
+                     either",
                 ]
             );
         }
@@ -13451,6 +13573,375 @@ mod tests {
                      ethernet-interfaces/$from-snippet (snippet branch-ports) holds the \
                      `default_value` `ethernet1/5`"
                 ),
+                "{:?}",
+                plan.notes
+            );
+        }
+    }
+
+    /// The cascade of the port check: what names an interface that is not
+    /// created is left out too, through every registry reference.
+    mod held_back {
+        use super::*;
+
+        const F: &str = "Branch";
+        const E: &str = "ethernet-interfaces";
+
+        fn ethernet(n: u32, name: &str, folder: &str, port: &str) -> Value {
+            json!({"id": (id(n)), "name": name, "folder": folder, "default_value": port,
+                   "layer3": {}})
+        }
+
+        fn zone(n: u32, name: &str, interfaces: &[&str]) -> Value {
+            json!({"id": (id(n)), "name": name, "folder": F,
+                   "network": {"layer3": (strings(interfaces))}})
+        }
+
+        fn between(n: u32, name: &str, from: &str, to: &str) -> Value {
+            with(rule(n, name, F), json!({"from": [from], "to": [to]}))
+        }
+
+        fn nat(n: u32, name: &str, from: &str) -> Value {
+            json!({"id": (id(n)), "name": name, "folder": F, "from": [from], "to": ["trust"],
+                   "source": ["any"], "destination": ["any"], "service": "any"})
+        }
+
+        /// The tenant: `All` defines an interface on port 1, which `Branch`
+        /// lists.
+        fn tenant() -> Files {
+            let theirs = ethernet(1, "$eth-internet", "All", "ethernet1/1");
+            vec![("All", E, vec![theirs.clone()]), (F, E, vec![theirs])]
+        }
+
+        /// The snapshot's interfaces of `Branch`: one on the port the
+        /// tenant's interface holds, and one on a free port.
+        fn interfaces() -> Files {
+            let theirs = ethernet(1, "$eth-internet", "All", "ethernet1/1");
+            vec![
+                ("All", E, vec![theirs.clone()]),
+                (
+                    F,
+                    E,
+                    vec![
+                        theirs,
+                        ethernet(2, "$ethernet1_1", F, "ethernet1/1"),
+                        ethernet(3, "$ethernet1_2", F, "ethernet1/2"),
+                    ],
+                ),
+            ]
+        }
+
+        fn creates(plan: &Plan) -> Vec<String> {
+            let lines = brief(plan);
+            lines
+                .into_iter()
+                .filter(|l| l.starts_with("create "))
+                .collect()
+        }
+
+        const PORT_NOTE: &str = "Branch/ethernet-interfaces/$ethernet1_1: the tenant's \
+             ethernet-interfaces/$eth-internet (folder All) holds the `default_value` \
+             `ethernet1/1`, and the API takes that value once along a folder's line (seen live: \
+             `is already in use`); not planned. What names this object through a reference \
+             field is left out of the plan too, each with its own note. To reconcile the names, \
+             use the tenant's name in the snapshot, or rename the tenant's object";
+
+        #[test]
+        fn a_zone_is_left_out_with_the_interface_it_names() {
+            let mut wanted = interfaces();
+            wanted.push((
+                F,
+                "zones",
+                vec![
+                    zone(4, "untrust", &["$ethernet1_1"]),
+                    zone(5, "trust", &["$ethernet1_2"]),
+                ],
+            ));
+            let plan = planned(&live(&["All", F], tenant()), &snap(&["All", F], wanted));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/ethernet-interfaces/$ethernet1_2",
+                    "create Branch/zones/trust",
+                ]
+            );
+            assert_eq!(
+                plan.notes,
+                [
+                    PORT_NOTE,
+                    "Branch/zones/untrust: its `network.layer3` names `$ethernet1_1`, which this \
+                     plan does not create (the tenant's ethernet-interfaces/$eth-internet (folder \
+                     All) holds its `default_value` `ethernet1/1`); the API refuses a write that \
+                     names an object the tenant does not have, so this create is not planned \
+                     either",
+                ]
+            );
+        }
+
+        /// A router and a rule that name what was left out are left out
+        /// too, and so is a rule that names a zone that was.
+        #[test]
+        fn what_names_an_object_that_was_left_out_is_left_out_in_turn() {
+            let mut wanted = interfaces();
+            wanted.push((
+                F,
+                "zones",
+                vec![
+                    zone(4, "untrust", &["$ethernet1_1"]),
+                    zone(5, "trust", &["$ethernet1_2"]),
+                ],
+            ));
+            wanted.push((
+                F,
+                "virtual-routers",
+                vec![
+                    json!({"id": (id(6)), "name": "vr", "folder": F,
+                           "interface": ["$ethernet1_2", "$ethernet1_1"]}),
+                    json!({"id": (id(7)), "name": "inside", "folder": F,
+                           "interface": ["$ethernet1_2"]}),
+                ],
+            ));
+            wanted.push((
+                F,
+                "security-rules",
+                vec![
+                    between(8, "out", "trust", "untrust"),
+                    between(9, "within", "trust", "trust"),
+                ],
+            ));
+            let plan = planned(&live(&["All", F], tenant()), &snap(&["All", F], wanted));
+            assert_eq!(
+                creates(&plan),
+                [
+                    "create Branch/ethernet-interfaces/$ethernet1_2",
+                    "create Branch/zones/trust",
+                    "create Branch/virtual-routers/inside",
+                    "create Branch/security-rules/within",
+                ]
+            );
+            assert!(
+                !brief(&plan).iter().any(|l| l.contains("/out")),
+                "{:?}",
+                brief(&plan)
+            );
+            let has = |start: &str, part: &str| {
+                plan.notes
+                    .iter()
+                    .any(|n| n.starts_with(start) && n.contains(part))
+            };
+            assert!(
+                has(
+                    "Branch/virtual-routers/vr: its `interface` names `$ethernet1_1`",
+                    "holds its `default_value` `ethernet1/1`"
+                ),
+                "{:?}",
+                plan.notes
+            );
+            assert!(
+                has(
+                    "Branch/security-rules/out: its `to` names `untrust`, which this plan does \
+                     not create (its `network.layer3` names `$ethernet1_1`, which this plan does \
+                     not create)",
+                    "so this create is not planned either"
+                ),
+                "{:?}",
+                plan.notes
+            );
+            assert_eq!(plan.notes.len(), 4, "{:?}", plan.notes);
+        }
+
+        /// In a rulebase without a move request each create waits for the
+        /// one before it; a rule that is left out does not hold the others.
+        #[test]
+        fn a_rule_that_is_left_out_does_not_block_the_rules_after_it() {
+            let mut wanted = interfaces();
+            wanted.push((
+                F,
+                "zones",
+                vec![
+                    zone(4, "untrust", &["$ethernet1_1"]),
+                    zone(5, "trust", &["$ethernet1_2"]),
+                ],
+            ));
+            wanted.push((
+                F,
+                "nat-rules",
+                vec![
+                    nat(6, "c", "trust"),
+                    nat(7, "b", "untrust"),
+                    nat(8, "a", "trust"),
+                ],
+            ));
+            let plan = planned(&live(&["All", F], tenant()), &snap(&["All", F], wanted));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/ethernet-interfaces/$ethernet1_2",
+                    "create Branch/zones/trust",
+                    "create Branch/nat-rules/c",
+                    "create Branch/nat-rules/a",
+                ]
+            );
+            assert_eq!(plan.notes.len(), 3, "{:?}", plan.notes);
+        }
+
+        /// A name that an object of the tenant's listing still answers to
+        /// keeps its referrer in the plan.
+        #[test]
+        fn a_name_that_still_resolves_in_the_tenant_keeps_its_referrer() {
+            let named_alike = ethernet(9, "$ethernet1_1", "All", "ethernet1/5");
+            let mut tenant = tenant();
+            tenant[0].2.push(named_alike.clone());
+            tenant[1].2.push(named_alike.clone());
+            let mut wanted = interfaces();
+            wanted[0].2.push(named_alike.clone());
+            wanted[1].2.push(named_alike);
+            wanted.push((F, "zones", vec![zone(4, "untrust", &["$ethernet1_1"])]));
+            let plan = planned(&live(&["All", F], tenant), &snap(&["All", F], wanted));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/ethernet-interfaces/$ethernet1_2",
+                    "create Branch/zones/untrust",
+                ]
+            );
+            assert_eq!(plan.notes, [PORT_NOTE]);
+        }
+
+        /// Without a port that is taken nothing is left out.
+        #[test]
+        fn a_zone_that_names_only_free_interfaces_stays_planned() {
+            let mut wanted = tenant();
+            wanted[1]
+                .2
+                .push(ethernet(3, "$ethernet1_2", F, "ethernet1/2"));
+            wanted.push((F, "zones", vec![zone(5, "trust", &["$ethernet1_2"])]));
+            let plan = planned(&live(&["All", F], tenant()), &snap(&["All", F], wanted));
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/ethernet-interfaces/$ethernet1_2",
+                    "create Branch/zones/trust",
+                ]
+            );
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        }
+
+        /// An object that is not written for another reason keeps what
+        /// names it in the plan, with the note of before.
+        #[test]
+        fn another_kind_of_missing_reference_keeps_the_write_in_the_plan() {
+            let secret = with(
+                ethernet(2, "$pppoe", F, "ethernet1/3"),
+                json!({"layer3": {"pppoe": {"password": "x"}}}),
+            );
+            let mut wanted = tenant();
+            wanted[1].2.push(secret);
+            wanted.push((F, "zones", vec![zone(4, "dsl", &["$pppoe"])]));
+            let plan = planned(&live(&["All", F], tenant()), &snap(&["All", F], wanted));
+            assert_eq!(brief(&plan), ["create Branch/zones/dsl"]);
+            assert!(
+                plan.notes.iter().any(|n| n.starts_with(
+                    "Branch/zones/dsl: its `network.layer3` names `$pppoe`, which the tenant \
+                     will not have after this plan"
+                ) && n
+                    .ends_with("the create stays in the plan, and the tenant may refuse it")),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// An update that would make an object name what is not created is
+        /// left out as a create is.
+        #[test]
+        fn an_update_that_names_what_was_left_out_is_not_planned() {
+            let mut tenant = tenant();
+            tenant.push((F, "zones", vec![zone(4, "untrust", &[])]));
+            let mut wanted = interfaces();
+            wanted.push((F, "zones", vec![zone(4, "untrust", &["$ethernet1_1"])]));
+            let plan = planned(&live(&["All", F], tenant), &snap(&["All", F], wanted));
+            assert_eq!(
+                brief(&plan),
+                ["create Branch/ethernet-interfaces/$ethernet1_2"]
+            );
+            assert!(
+                plan.notes.iter().any(|n| n.starts_with(
+                    "Branch/zones/untrust: its `network.layer3` names `$ethernet1_1`"
+                ) && n.ends_with("so this update is not planned either")),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// The real use: a converted snapshot, which only creates.
+        #[test]
+        fn a_converted_import_leaves_out_what_names_an_interface_on_a_taken_port() {
+            let mut wanted = interfaces();
+            wanted.push((
+                F,
+                "zones",
+                vec![
+                    zone(4, "untrust", &["$ethernet1_1"]),
+                    zone(5, "trust", &["$ethernet1_2"]),
+                ],
+            ));
+            wanted.push((
+                F,
+                "security-rules",
+                vec![
+                    between(8, "out", "trust", "untrust"),
+                    between(9, "within", "trust", "trust"),
+                ],
+            ));
+            let manifest = Manifest {
+                converted_from: Some("panorama".to_string()),
+                ..manifest("tsg-src", &["All", F])
+            };
+            let wanted = side_with("snap", manifest, wanted).0;
+            let plan = planned(&live(&["All", F], tenant()), &wanted);
+            assert_eq!(
+                creates(&plan),
+                [
+                    "create Branch/ethernet-interfaces/$ethernet1_2",
+                    "create Branch/zones/trust",
+                    "create Branch/security-rules/within",
+                ]
+            );
+            let left: Vec<&String> = plan
+                .notes
+                .iter()
+                .filter(|n| n.ends_with("is not planned either"))
+                .collect();
+            assert_eq!(left.len(), 2, "{:?}", plan.notes);
+        }
+
+        /// The holder of the port is deleted by this plan, but a zone the
+        /// plan only updates names it until then, so the delete cannot go
+        /// before the create. Neither is planned, and the zone is not made
+        /// to name an interface the tenant will not have.
+        #[test]
+        fn a_port_swap_that_a_remaining_referrer_blocks_leaves_the_referrer_alone() {
+            let tenant: Files = vec![
+                (F, E, vec![ethernet(1, "$old", F, "ethernet1/1")]),
+                (F, "zones", vec![zone(4, "untrust", &["$old"])]),
+            ];
+            let wanted: Files = vec![
+                (F, E, vec![ethernet(2, "$new", F, "ethernet1/1")]),
+                (F, "zones", vec![zone(4, "untrust", &["$new"])]),
+            ];
+            let plan = planned(&live(&[F], tenant), &snap(&[F], wanted));
+            assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.starts_with("Branch/ethernet-interfaces/$new: the tenant's")),
+                "{:?}",
+                plan.notes
+            );
+            assert!(
+                plan.notes.iter().any(|n| n
+                    .starts_with("Branch/zones/untrust: its `network.layer3` names")
+                    && n.ends_with("so this update is not planned either")),
                 "{:?}",
                 plan.notes
             );
@@ -19008,6 +19499,66 @@ mod tests {
                 plan.notes
                     .iter()
                     .any(|n| n.contains("holds the `default_value` `tunnel.1`")),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// The live case of the cascade: the folders are new, the port is
+        /// taken above them, and a tunnel of the new folder and a zone of
+        /// the folder below it name the interface that is not created.
+        #[test]
+        fn what_names_an_interface_left_out_of_a_new_folder_is_left_out_too() {
+            let t = "tunnel-interfaces";
+            let theirs = json!({"id": (id(1)), "name": "$tun-hub", "folder": "All",
+                                "default_value": "tunnel.1"});
+            let ours = json!({"id": (id(2)), "name": "$tunnel_1", "folder": "New",
+                              "default_value": "tunnel.1"});
+            let mut live = base();
+            live.files = vec![
+                ("All", t, vec![theirs.clone()]),
+                ("Shared", t, vec![theirs.clone()]),
+            ];
+            let mut snap = live.clone();
+            snap.folders.push(("New", "Shared"));
+            snap.folders.push(("Newer", "New"));
+            snap.files
+                .push(("New", t, vec![theirs.clone(), ours.clone()]));
+            snap.files.push(("Newer", t, vec![theirs, ours]));
+            snap.files.push((
+                "New",
+                "ipsec-tunnels",
+                vec![json!({"id": (id(3)), "name": "vpn", "folder": "New",
+                            "tunnel_interface": "$tunnel_1"})],
+            ));
+            snap.files.push((
+                "Newer",
+                "zones",
+                vec![
+                    json!({"id": (id(4)), "name": "vpn-zone", "folder": "Newer",
+                           "network": {"layer3": ["$tunnel_1"]}}),
+                    json!({"id": (id(5)), "name": "hub-zone", "folder": "Newer",
+                           "network": {"layer3": ["$tun-hub"]}}),
+                ],
+            ));
+            let plan = planned(&live, &snap);
+            assert_eq!(
+                lines(&plan),
+                [
+                    "create tenant setup/folders/New",
+                    "create tenant setup/folders/Newer",
+                    "create Newer/zones/hub-zone",
+                ],
+                "{:?}",
+                plan.notes
+            );
+            let left = |label: &str| {
+                plan.notes.iter().any(|n| {
+                    n.starts_with(label) && n.ends_with("so this create is not planned either")
+                })
+            };
+            assert!(
+                left("New/ipsec-tunnels/vpn: ") && left("Newer/zones/vpn-zone: "),
                 "{:?}",
                 plan.notes
             );

@@ -45,7 +45,10 @@ the addresses, services, zones, and profiles that the rules of every rulebase
 name (the decryption profile of a decryption rule, the DoS protection
 profile of a DoS protection rule, the authentication profile or sequence an
 authentication rule enforces, and the URL categories and applications a web
-security rule allows or blocks, for example), and `tag` on any object. The
+security rule allows or blocks, for example), the interfaces that zones,
+routers, tunnels, subinterfaces, DHCP and DNS proxy settings, and service
+routes name, and `tag` on any object. A delete of an interface that a zone
+or a router still names therefore fails the plan. The
 objects and rules of a snippet count for the folder the snippet is attached
 to and for every folder below it, so a delete of an object that one of them
 names is refused too. A value that starts with `$` counts as a reference to

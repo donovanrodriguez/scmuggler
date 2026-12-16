@@ -499,9 +499,15 @@ An interface with a variable name stands for a port or unit in its
 `default_value`, and the API takes each value once along a folder's line.
 When the tenant's listing of the target folder already holds an interface
 with that value under another name, the create is not planned, and a `?`
-line names the tenant's interface, its folder, and the value. Whatever names
-the new interface is refused by the API until the names are reconciled. For
-a folder the plan creates, the listing of the folder above it is checked.
+line names the tenant's interface, its folder, and the value. The API
+refuses an object that names an interface the tenant does not have, so a
+zone, a router, a tunnel, or a subinterface that names the new interface is
+not planned either, and neither is a rule that names such a zone. Each gets
+a `?` line that names what it depends on. An object whose name for the
+interface still resolves in the tenant stays in the plan. Use the tenant's
+name in the snapshot, or rename the tenant's interface, and run the import
+again. For a folder the plan creates, the listing of the folder above it is
+checked.
 When the same plan deletes the interface that holds the value, that delete
 is sent right before the create, and a `?` line says that the tenant is
 without either if the create fails.

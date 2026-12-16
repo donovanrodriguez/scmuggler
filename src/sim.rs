@@ -18,7 +18,9 @@
 //! PBF rules answer a move with HTTP 500, and DoS protection, SD-WAN, and
 //! packet broker rules with HTTP 404; a PUT replaces the object; a name is
 //! unique over both rulebases of a rule path and over addresses and
-//! address groups (HTTP 400); and the defaults `normalize` adds. From item
+//! address groups (HTTP 400); the port of an ethernet interface
+//! (`default_value`) is taken once along a folder's line (HTTP 400, "Item
+//! 29 facts"); and the defaults `normalize` adds. From item
 //! 22: a bare list and a one-object answer are listed as such; a
 //! collection that is written by name or replaced whole lists no id; a
 //! create by name answers a list that holds the stored object; `PUT` and
@@ -72,6 +74,11 @@ const LABELS: &str = "/config/setup/v1/labels";
 const SERVER_NAMED: &str = "/config/mobile-agent/v1/authentication-settings";
 const ROUTING: &str = "/config/deployment/v1/bgp-routing";
 const ROUTES: &str = "outbound_routes_for_services";
+
+/// The collection whose `default_value` (the port) the lab tenant took
+/// once along a folder's line ("Item 29 facts").
+const PORTED: &str = "/config/network/v1/ethernet-interfaces";
+const PORT: &str = "default_value";
 
 /// The paths whose `:move` request the lab tenant answered with HTTP 500,
 /// and the ones that have no such route (HTTP 404).
@@ -575,6 +582,21 @@ impl State {
         }
         if self.refused.contains(&key) {
             return error(400, "API_I00013", "Your configuration is not valid.");
+        }
+        if let Some(Value::String(port)) = value.get(PORT).filter(|_| path == PORTED) {
+            let held = self.objects.iter().any(|o| {
+                o.path == PORTED
+                    && o.name() != key
+                    && self.sees(&home, o)
+                    && o.value.get(PORT).and_then(Value::as_str) == Some(port)
+            });
+            if held {
+                return error(
+                    400,
+                    "PRISMA_ACCESS_API_I00013",
+                    &format!("default-value '{port}' is already in use"),
+                );
+            }
         }
         if let Some(name) = self.dangling(&home, &value) {
             return error(400, "E003", &format!("'{name}' is not a valid reference"));
@@ -1574,6 +1596,31 @@ mod tests {
                 &json!({"name": "x", "protocol": {"tcp": {"port": "80"}}}),
             )
             .unwrap();
+    }
+
+    /// "Item 29 facts": the create of an ethernet interface on a port that
+    /// an interface of a folder above holds under another name is refused
+    /// with HTTP 400. Another port, and a folder beside it, are free.
+    #[test]
+    fn a_port_is_taken_once_along_a_folders_line() {
+        let sim = tenant();
+        let mut client = sim.client();
+        let e = c("ethernet-interfaces");
+        let on = |name: &str, port: &str| json!({"name": name, "default_value": port});
+        client
+            .create(e, "All", &on("$eth-internet", "ethernet1/1"))
+            .unwrap();
+        let refused = client
+            .create(e, "Mid", &on("$ethernet1_1", "ethernet1/1"))
+            .unwrap_err();
+        assert_eq!(status(refused), 400);
+        client
+            .create(e, "Mid", &on("$ethernet1_2", "ethernet1/2"))
+            .unwrap();
+        client
+            .create(e, "Side", &on("$other", "ethernet1/2"))
+            .unwrap();
+        assert_eq!(sim.objects().len(), 3);
     }
 
     /// "Item 20 API facts": a folder lists the objects of the folders

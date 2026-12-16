@@ -2851,6 +2851,72 @@ mod places {
         );
     }
 
+    /// A port that the tenant gave another name (seen live on 2026-12-15:
+    /// the create is refused). The model refuses that create and every
+    /// create that names an object it does not hold, so the import must
+    /// leave out the interface and what names it, down to the rule that
+    /// names the zone, and apply the rest without a refusal.
+    #[test]
+    fn what_names_an_interface_on_a_taken_port_is_left_out_and_nothing_is_refused() {
+        let ethernet =
+            |name: &str, port: &str| json!({"name": name, "default_value": port, "layer3": {}});
+        let zone =
+            |name: &str, interface: &str| json!({"name": name, "network": {"layer3": [interface]}});
+        let to = |name: &str, zone: &str| with(&rule(name, &["any"]), "to", strs(&[zone]));
+        let e = "ethernet-interfaces";
+        let source = tiny();
+        let all = || Home::folder("All");
+        put(&source, e, all(), ethernet("$eth-internet", "ethernet1/1"));
+        put(&source, e, mid(), ethernet("$ethernet1_1", "ethernet1/1"));
+        put(&source, e, mid(), ethernet("$ethernet1_2", "ethernet1/2"));
+        put(&source, "zones", mid(), zone("untrust", "$ethernet1_1"));
+        put(&source, "zones", mid(), zone("trust", "$ethernet1_2"));
+        put(
+            &source,
+            "virtual-routers",
+            mid(),
+            json!({"name": "vr", "interface": ["$ethernet1_2", "$ethernet1_1"]}),
+        );
+        source.seed("security-rules", mid(), &to("out", "untrust"));
+        source.seed("security-rules", mid(), &to("within", "trust"));
+        let target = tiny();
+        put(&target, e, all(), ethernet("$eth-internet", "ethernet1/1"));
+        let names = ["$ethernet1_1", "$ethernet1_2", "untrust", "trust", "vr"];
+        target.know(names.iter().map(|n| n.to_string()));
+
+        let dir = Scratch::new("permute-port-taken");
+        export_to(&source, &dir);
+        let run = import_into(&target, &dir, true);
+        if run.result.is_err() {
+            failed("port-taken", "the import failed", &run);
+        }
+        let creates: Vec<String> = ops(&run)
+            .into_iter()
+            .filter(|l| l.starts_with("create "))
+            .collect();
+        assert_eq!(
+            creates,
+            [
+                "create Mid/ethernet-interfaces/$ethernet1_2",
+                "create Mid/zones/trust",
+                "create Mid/security-rules/within",
+            ]
+        );
+        assert_eq!(run.notes().len(), 4, "{:#?}", run.notes());
+        check_writes(&target);
+        let held: Vec<String> = target
+            .objects()
+            .iter()
+            .filter(|o| !o.marker)
+            .map(|o| o.name().to_string())
+            .collect();
+        assert_eq!(held, ["$eth-internet", "$ethernet1_2", "trust", "within"]);
+        // A second run plans nothing and says what it leaves out.
+        let again = import_into(&target, &dir, false);
+        assert!(ops(&again).is_empty(), "{:?}", ops(&again));
+        assert_eq!(again.notes().len(), 4, "{:#?}", again.notes());
+    }
+
     /// Test review of 2026-12-15: reference loops of other shapes than
     /// one pair, through the model tenant, which refuses a create that
     /// names a router it does not hold and the delete of a router that is

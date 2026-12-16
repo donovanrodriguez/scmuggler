@@ -3883,6 +3883,8 @@ fn rename_interfaces(
                         .map(|r| r.field),
                 );
             }
+            paths.sort_unstable();
+            paths.dedup();
             for path in paths {
                 let parts: Vec<&str> = path.split('.').collect();
                 list.iter_mut().for_each(|v| rename_at(v, &parts, &renamed));
