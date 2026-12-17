@@ -556,6 +556,7 @@ scmuggler import --tenant lab --from ./snapshots/prod --apply --yes
 scmuggler import --tenant lab --from ./snapshots/prod --collection tags --collection addresses
 scmuggler import --tenant lab --from ./snapshots/prod --snippet branch-defaults
 scmuggler import --tenant lab --from ./snapshots/prod --with-predefined
+scmuggler import --tenant lab --from ./pano-east --override-inherited
 scmuggler import --tenant lab --from ./snapshots/prod --jobs 2
 ```
 
@@ -621,6 +622,32 @@ the plan fails, and the error says which object to delete by hand.
 When a plan attaches a snippet to a folder that has rules, the place of the
 snippet's marker among them is not known in advance. The plan then prints a
 `?` line for that rulebase, and a second import arranges the rules.
+
+For a [converted snapshot](#convert), an object that the tenant already
+lists in the target folder under the same name, defined in a folder above or
+in a snippet, is not created again. With the same content as the converted
+one (compared as a write sends it, without `folder`, `snippet`, and the
+override keys), one `?` line per folder and collection counts such objects
+and names the first three. With other content the create would override the
+tenant's object, so it is not planned either and gets its own `?` line;
+`--override-inherited` plans those creates as before. An object whose name
+the tenant lists in the other collection of a pair that shares names (an
+address against an address group) is never created, flag or not. Rules,
+settings objects, entries the server names, and objects with a value at a
+secret field on either side are not looked at this way. For a folder the
+plan creates, the listing of the nearest folder above it that the tenant
+has is used, and only when the tenant has that folder below the parent the
+conversion gives it. A converted object that names an object of the same
+content resolves to the tenant's object, which is the same. A converted
+object that names, through a reference field, a tag, or a `$` variable, an
+object a folder above holds with other content, or as the other collection
+of the pair, would use the tenant's object in place of the converted one,
+so it is not created either and gets a `?` line of its own; so is what
+names that object in turn. With `--override-inherited` the object of other
+content and its referrers are created; a name the pair's other collection
+holds stays held back. When the tenant object comes from a predefined or
+read-only snippet, the line says that its content can change with content
+updates.
 
 A line that starts with `?` names something the plan leaves out and says why.
 A difference that only shows in the copy of an object that a lower folder
@@ -850,6 +877,38 @@ selected folders list no copies of what was left out:
 scmuggler convert --from panorama-running.xml --out ./pano-east --device-group DG-EAST --device-group-only
 ```
 
+`--shared-needed`, which needs `--device-group` and cannot be given with
+`--device-group-only`, keeps the folders of `shared` and of the device groups
+above the selected ones with their rules, because those rules apply to the
+selected firewalls in Panorama, and of the objects they define themselves
+only the ones that something kept names: the objects, rules, and template
+config of the selected folders, the kept rules, and, in turn, what those
+objects name through their reference fields, tags, and `$` variable names.
+Names that no reference field holds are followed too: the antivirus profile
+of a profile group, the data objects of a data filtering profile, the lists
+of a DNS security profile and the exception list of an anti-spyware profile,
+and the categories of a URL category of type Category Match. A kept dynamic
+address group keeps the tags its filter names and every address and address
+group of the folders above that carries one of them; a filter that cannot be
+read gets a `warning:` line, and nothing more is kept for it. The filters of
+dynamic user groups and the match expressions of HIP profiles are followed
+to the HIP objects and tags of the folders above, and a `note:` line says
+that what they name otherwise may be missing. Template config of the device
+groups above, their settings objects, and the log match lists of `shared`,
+which act by themselves as rules do, are kept whole. The custom threat
+signatures of the folders above are kept whole when a kept object uses a
+security profile of their kind, because profiles use them by severity and
+not by name, and a `note:` line says so. Two selected device groups that use one object
+of `shared` get it once, in the shared folder.
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-east --device-group DG-EAST --shared-needed
+```
+
+The folder list shows such a folder as `above a selected device group,
+needed objects only`, a `note:` line per folder counts the objects kept and
+left out, and `--verbose` lists the names left out per collection.
+
 A rule or other object of a selected device group can name an object that
 only `shared` or a device group above defines. Each such name is listed on a
 `needed:` line with the collection it is in, and the tenant must have it in
@@ -875,6 +934,33 @@ scmuggler convert --from panorama-running.xml --out ./pano-snapshot --shared-fol
 - `--shared-parent` makes the snapshot define the shared folder below that
   parent, so an import creates it. It cannot be used with `All`, which has
   no parent.
+
+The folder of `--map-device-group` can be a path, `A/B/C`: the device
+group's folder is `C`, defined below `B`. Without `--create-parents` the
+snapshot defines only `C`, and `A` and `B` must exist in the tenant. With
+`--create-parents` it also defines `B` below `A` and `A` below the folder
+the top device groups go below, unless `A` is `All`, the shared folder, or
+that folder, which it never defines:
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-east --device-group DG-EAST --map-device-group DG-EAST=Cloud/east --create-parents --shared-needed
+```
+
+A path has at most four elements, each a valid folder name, none empty and
+none twice. Only its first element may be `All`, the shared folder, or the
+device-group parent, and no element above the last may be another folder
+every tenant has or a folder the conversion makes (in any letter case),
+with or without `--create-parents`, because the device group's folder would
+then see that folder's config. A device group below another one takes a path only when
+its next-to-last element is the folder of that device group. The folder
+still sees what `shared` and the device groups above it define, as without
+a path, so with `--shared-folder` set to another folder than `All` the path
+must lie below that folder in the tenant, and a `note:` line says so. In
+the example the shared rules go to `All`; `--shared-folder Cloud` keeps
+them in `Cloud`, which then holds what `shared` defines. `--create-parents`
+without a path in any `--map-device-group` value is an error. An import
+creates the parents before the device group's folder and fails its plan
+when the tenant has one of them below another parent.
 
 The snapshot defines every device-group folder in `tenant/setup/folders.yaml`,
 so an import creates the ones the tenant lacks. A lab tenant accepted folders
@@ -1025,6 +1111,23 @@ The snapshot records `converted_from: panorama` in its manifest, next to a
 `tenant` entry named `Converted_From_Panorama`. A converted snapshot holds
 only what it converted, so `diff` does not compare what only the tenant holds
 and prints one `?` line per folder and collection with a count instead.
+An object only the converted side holds, while the tenant lists an object of
+that name in the folder (or, for a folder the tenant lacks, in the nearest
+folder above it that the tenant has) from a folder above or a snippet, gets
+a line of its own in place of its `A` or `D` line:
+
+```text
+= East/addresses/web: already provided by folder `All` with the same content
+~ East/addresses/db: folder `All` has this object with other content, and creating it here would override it
+```
+
+A `=` line is no difference, and the last line counts it (`no differences
+in what was compared; 1 provided by a folder above`). A `~` line is a
+difference and is followed by the converted objects that name it (`named
+by ...`), which an import holds back too, and by the unified diff of the two
+objects; it also names a tenant object of the other collection of a pair
+that shares names, which the import never creates over. The folder a tenant
+side reads above a folder it lacks serves only this lookup and gets no line.
 `import` of a converted snapshot only creates: it plans creates of the
 converted objects and folders and moves of the rules it creates. An object
 the tenant already has under a converted name, with other content, gets one

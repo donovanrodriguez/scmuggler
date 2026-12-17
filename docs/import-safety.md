@@ -34,6 +34,17 @@ each:
   before snippet rules were exported holds the markers this way). Writing it
   would replace the tenant's rule with an empty one
 
+- for a snapshot made with `convert`, an object that the tenant already
+  lists in the target folder under the same name from a folder above or a
+  snippet. One line per folder and collection counts the ones with the same
+  content, another the ones with other content, which `--override-inherited`
+  creates (each then overrides the tenant's object in its folder), and a
+  third the ones whose name the tenant holds there in the other collection
+  of a pair that shares names, which are never created
+- a converted object that names one of the last two kinds, which would use
+  the tenant's object, and what names such an object in turn, each with its
+  own line
+
 An object that several folders inherit is planned once, in the folder that
 defines it.
 

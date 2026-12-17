@@ -302,3 +302,36 @@ fn the_predefined_flag_gets_as_far_as_the_config() {
     ]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// `--override-inherited` is a flag of `import` (item 33): with a snapshot
+/// the command gets as far as the config file.
+#[test]
+fn the_override_inherited_flag_gets_as_far_as_the_config() {
+    let snap = fixture("snap_predefined_left");
+    let stderr = failure(&import(&[
+        "--tenant",
+        "lab",
+        "--from",
+        snap.to_str().unwrap(),
+        "--override-inherited",
+    ]));
+    assert!(
+        stderr.contains("cannot read config file") && stderr.contains("config.toml"),
+        "{stderr}"
+    );
+}
+
+/// Mutation review of item 33: `main` hands `--override-inherited` to the
+/// import as it was given. The wiring needs a tenant to observe, so this
+/// source scan pins the line, as the scan of the terminal checks does.
+#[test]
+fn mut33_main_passes_override_inherited_to_the_import() {
+    let main =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+    assert!(
+        main.contains(
+            "                    with_predefined,\n                    override_inherited,\n"
+        ),
+        "src/main.rs no longer passes override_inherited into import::Limits"
+    );
+}

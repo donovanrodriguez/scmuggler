@@ -2171,6 +2171,14 @@ pub struct Options {
     /// `--device-group-only`: `shared` and the groups above the selected
     /// ones keep their folders and lose their content.
     pub selected_only: bool,
+    /// `--shared-needed`: `shared` and the groups above the selected ones
+    /// keep their rules and, of the objects they define themselves, only
+    /// the ones something kept names.
+    pub shared_needed: bool,
+    /// `--create-parents`: define every element of a `device_groups` folder
+    /// path but the first one when that one is the root, the shared folder,
+    /// or the device-group parent.
+    pub create_parents: bool,
 }
 
 impl Options {
@@ -2234,6 +2242,9 @@ pub struct Report {
     /// group whose content was left out defines, by the collection of the
     /// object that names them and the collection they are in.
     pub left_out_names: BTreeMap<(&'static str, &'static str), BTreeSet<String>>,
+    /// With `--shared-needed`: the objects of a folder above a selected one
+    /// that nothing kept names, by folder and collection.
+    pub needed_left_out: BTreeMap<(String, &'static str), BTreeSet<String>>,
 }
 
 impl Report {
@@ -2343,6 +2354,17 @@ impl Report {
         for line in &self.not_converted {
             out.push_str(&format!("not converted: {line}\n"));
         }
+        for ((folder, collection), names) in &self.needed_left_out {
+            let names: Vec<String> = names
+                .iter()
+                .map(|n| format!("`{}`", printable(n)))
+                .collect();
+            out.push_str(&format!(
+                "left out: {}/{collection} (--shared-needed): {}\n",
+                printable(folder),
+                names.join(", ")
+            ));
+        }
         for ((collection, path), n) in &self.left_out {
             let why = LEFT_OUT_REASONS
                 .iter()
@@ -2390,6 +2412,9 @@ pub const ROLE_SELECTED: &str = "selected";
 pub const ROLE_ABOVE: &str = "above a selected device group";
 /// Of a folder that `--device-group-only` keeps without its content.
 pub const ROLE_FOLDER_ONLY: &str = "above a selected device group, folder only";
+/// Of a folder that `--shared-needed` keeps with its rules and the objects
+/// something kept names.
+pub const ROLE_NEEDED: &str = "above a selected device group, needed objects only";
 
 /// One container of the config and the folder it becomes.
 struct Container<'a> {
@@ -2436,7 +2461,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         bail!("the config has neither `shared` nor device groups, so this is no Panorama config");
     }
     let mut report = Report::default();
-    let (mut containers, omitted) = containers(root, opts, &mut report)?;
+    let (mut containers, omitted, parents_defined) = containers(root, opts, &mut report)?;
     let held = held_collections();
     let mut files: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
     let variables = variables(root, &containers, &mut report);
@@ -2490,15 +2515,20 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
             );
         }
     }
+    refuse_converted_in_paths(&containers, opts)?;
     let dirs = folders::dir_names(containers.iter().map(|c| c.folder.as_str()))?;
     // Each folder's own items, by collection.
     let mut own: Vec<BTreeMap<&'static str, Vec<Value>>> = Vec::new();
+    // How many items of each collection a container's own Panorama element
+    // gave, which come before the template items in `own`.
+    let mut walked: Vec<BTreeMap<&'static str, usize>> = Vec::new();
     for container in &containers {
         let mut walker = Walker::new(&container.folder, &container.from);
         if let Some(element) = container.element {
             walker.walk(element, &[], None, false, &mut report);
         }
         let mut items = walker.finish();
+        walked.push(items.iter().map(|(c, list)| (*c, list.len())).collect());
         for (collection, list) in templates.get(&container.folder).into_iter().flatten() {
             let mine = items.entry(collection).or_default();
             let taken: HashSet<String> = mine.iter().map(item_key).collect();
@@ -2517,6 +2547,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         }
         own.push(items);
     }
+    keep_needed(&containers, &mut own, &walked, &mut report);
     place_dependents(&containers, &mut own, &mut report);
     rename_interfaces(&containers, &mut own, &mut report);
     link_profiles(&containers, &mut own, &mut report);
@@ -2575,7 +2606,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         .collect();
     files.retain(|(_, name, _)| held.iter().any(|c| c.name == *name));
     note_placement(&containers, &own, opts, &mut report);
-    let definitions = folder_definitions(&containers);
+    let definitions = folder_definitions(&containers, &parents_defined);
     let setup = scope::SETUP
         .collection(scope::SETUP_FOLDERS)
         .expect("the setup API has folders");
@@ -3470,7 +3501,8 @@ fn template_items(
         // A group that is converted only because a selected one is below it
         // (`--device-group`) gets no folder for its own firewalls: they are
         // not selected, and no selected folder sees that folder.
-        let above_only = report.roles.get(&containers[f].folder).copied() == Some(ROLE_ABOVE);
+        let role = report.roles.get(&containers[f].folder).copied();
+        let above_only = role == Some(ROLE_ABOVE) || role == Some(ROLE_NEEDED);
         let whereto = match (targets.is_empty(), above_only) {
             (true, true) => {
                 let group = printable(&containers[f].folder);
@@ -4604,6 +4636,365 @@ fn substitute_predefined_profiles(
     }
 }
 
+/// What an item names, as the collections the name can be in and the name:
+/// its registry reference fields, `tag`, and `$` variable names. An
+/// anti-spyware profile also names the DNS security profile of its name,
+/// which `link_profiles` gives the groups that name the profile.
+fn named_by(collection: &str, item: &Value) -> Vec<(&'static [&'static str], String)> {
+    const TAGS: &[&str] = &["tags"];
+    const DNS: &[&str] = &["dns-security-profiles"];
+    let refs = client::collection_named(collection).map_or(&[][..], |(_, c)| c.refs);
+    let fields = refs.iter().map(|r| (r.field, r.to)).chain([("tag", TAGS)]);
+    let mut out = Vec::new();
+    for (field, to) in fields {
+        let parts: Vec<&str> = field.split('.').collect();
+        let mut names = Vec::new();
+        strings_below(item, &parts, &mut names);
+        out.extend(names.into_iter().map(|n| (to, n.to_string())));
+    }
+    let mut dollars = Vec::new();
+    dollar_strings(item, &mut dollars);
+    out.extend(
+        dollars
+            .into_iter()
+            .map(|n| (VARIABLE_TARGETS, n.to_string())),
+    );
+    if collection == "anti-spyware-profiles" {
+        out.push((DNS, item_key(item)));
+    }
+    for (c, field, to) in EXTRA_NAMES {
+        if *c == collection {
+            let parts: Vec<&str> = field.split('.').collect();
+            let mut names = Vec::new();
+            strings_below(item, &parts, &mut names);
+            out.extend(names.into_iter().map(|n| (*to, n.to_string())));
+        }
+    }
+    out
+}
+
+/// Names that no registry reference covers and that `--shared-needed`
+/// follows: the antivirus profile of a profile group's `virus` member
+/// (`link_profiles` runs later), the data objects of a data filtering
+/// profile, the lists of a DNS security profile and the exception list of
+/// an anti-spyware profile, and the categories of a URL category of type
+/// Category Match (a list of URLs names nothing a folder holds).
+const EXTRA_NAMES: &[(&str, &str, &[&str])] = &[
+    ("profile-groups", "virus", &["wildfire-anti-virus-profiles"]),
+    (
+        "data-filtering-profiles",
+        "rules.data_object",
+        &["data-objects"],
+    ),
+    (
+        "dns-security-profiles",
+        "botnet_domains.lists.name",
+        &["external-dynamic-lists"],
+    ),
+    (
+        "anti-spyware-profiles",
+        "inline_exception_edl_url",
+        &["external-dynamic-lists"],
+    ),
+    ("url-categories", "list", &["url-categories"]),
+];
+
+/// The custom signatures each kind of security profile uses by severity
+/// and not by name, with the profile-group field that names that kind.
+const SIGNATURES: &[(&str, &str, &str)] = &[
+    (
+        "anti-spyware-signatures",
+        "anti-spyware-profiles",
+        "spyware",
+    ),
+    (
+        "vulnerability-protection-signatures",
+        "vulnerability-protection-profiles",
+        "vulnerability",
+    ),
+];
+
+const VARIABLE_TARGETS: &[&str] = &[VARIABLES];
+
+/// The tags a dynamic address group's filter names: quoted (`'a'` or
+/// `"a"`) or bare words between `and`, `or`, `not`, and parentheses.
+/// `None` when the filter cannot be read (an open quote, unbalanced
+/// parentheses, or no tag at all).
+fn filter_tags(filter: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = filter.chars().collect();
+    let (mut at, mut depth, mut tags) = (0, 0i32, Vec::new());
+    while at < chars.len() {
+        match chars[at] {
+            c if c.is_whitespace() => at += 1,
+            '(' => (depth, at) = (depth + 1, at + 1),
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+                at += 1;
+            }
+            quote @ ('\'' | '"') => {
+                let end = chars[at + 1..].iter().position(|c| *c == quote)? + at + 1;
+                tags.push(chars[at + 1..end].iter().collect());
+                at = end + 1;
+            }
+            _ => {
+                let start = at;
+                while at < chars.len()
+                    && !chars[at].is_whitespace()
+                    && !matches!(chars[at], '(' | ')' | '\'' | '"')
+                {
+                    at += 1;
+                }
+                let word: String = chars[start..at].iter().collect();
+                if !["and", "or", "not"].contains(&word.to_ascii_lowercase().as_str()) {
+                    tags.push(word);
+                }
+            }
+        }
+    }
+    (depth == 0 && !tags.is_empty()).then_some(tags)
+}
+
+/// With `--shared-needed`: of the objects the `ROLE_NEEDED` folders define
+/// in their own Panorama element (the first `walked` items of each
+/// collection), keeps the ones that a kept item names, transitively, and
+/// drops the rest. Rules, settings objects, and template items are kept
+/// and are roots, as is everything of the other folders. A name resolves
+/// in the folder of the item that names it or the nearest folder above. A
+/// kept dynamic address group keeps the tags its filter names and every
+/// address and address group of a needed folder in its line that carries
+/// one of them.
+fn keep_needed(
+    containers: &[Container],
+    own: &mut [BTreeMap<&'static str, Vec<Value>>],
+    walked: &[BTreeMap<&'static str, usize>],
+    report: &mut Report,
+) {
+    let needed: Vec<bool> = containers
+        .iter()
+        .map(|c| report.roles.get(&c.folder).copied() == Some(ROLE_NEEDED))
+        .collect();
+    if !needed.contains(&true) {
+        return;
+    }
+    // Rules, settings objects, and log match lists act by themselves.
+    let kept_whole = |c: &str| {
+        c.ends_with("-match-list")
+            || client::collection_named(c).is_none_or(|(_, c)| {
+                c.rulebase().is_some() || c.identity == client::Identity::Single
+            })
+    };
+    let candidate = |i: usize, c: &str, idx: usize| {
+        needed[i] && idx < walked[i].get(c).copied().unwrap_or(0) && !kept_whole(c)
+    };
+    let lines: Vec<Vec<usize>> = (0..containers.len())
+        .map(|i| lineage(containers, i))
+        .collect();
+    let mut by_name: HashMap<(usize, &str, String), usize> = HashMap::new();
+    let mut kept: HashSet<(usize, &'static str, usize)> = HashSet::new();
+    let mut queue: Vec<(usize, &'static str, usize)> = Vec::new();
+    for (i, map) in own.iter().enumerate() {
+        for (c, list) in map {
+            for (idx, item) in list.iter().enumerate() {
+                by_name.entry((i, c, item_key(item))).or_insert(idx);
+                if !candidate(i, c, idx) {
+                    kept.insert((i, c, idx));
+                    queue.push((i, c, idx));
+                }
+            }
+        }
+    }
+    // The addresses and address groups of the needed folders by the tags
+    // they carry, for the filters of dynamic address groups.
+    let mut tagged: HashMap<String, Vec<(usize, &'static str, usize)>> = HashMap::new();
+    for (j, map) in own.iter().enumerate().filter(|(j, _)| needed[*j]) {
+        for (coll, list) in map
+            .iter()
+            .filter(|(c, _)| ["addresses", "address-groups"].contains(c))
+        {
+            for (at, v) in list.iter().enumerate() {
+                let mut carried = Vec::new();
+                strings_below(v, &["tag"], &mut carried);
+                for t in carried {
+                    tagged.entry(t.to_string()).or_default().push((j, coll, at));
+                }
+            }
+        }
+    }
+    let mut dynamic: BTreeSet<String> = BTreeSet::new();
+    let mut unreadable: BTreeSet<String> = BTreeSet::new();
+    let mut unreadable_expressions: BTreeSet<String> = BTreeSet::new();
+    let mut keep = |at: (usize, &'static str, usize), queue: &mut Vec<_>| {
+        if kept.insert(at) {
+            queue.push(at);
+        }
+    };
+    while let Some((i, c, idx)) = queue.pop() {
+        let item = &own[i][c][idx];
+        let mut wanted = named_by(c, item);
+        if c == "address-groups" {
+            if let Some(filter) = item["dynamic"]["filter"].as_str() {
+                match filter_tags(filter) {
+                    Some(tags) => {
+                        dynamic.insert(item_key(item));
+                        for tag in &tags {
+                            wanted.push((&["tags"], tag.clone()));
+                        }
+                        for tag in &tags {
+                            for &at in tagged.get(tag).into_iter().flatten() {
+                                keep(at, &mut queue);
+                            }
+                        }
+                    }
+                    None => {
+                        unreadable.insert(item_key(item));
+                    }
+                }
+            }
+        }
+        // The names in a dynamic user group's filter or a HIP profile's
+        // match that are HIP objects or tags of the folders above.
+        let expression = match c {
+            "dynamic-user-groups" => item["filter"].as_str(),
+            "hip-profiles" => item["match"].as_str(),
+            _ => None,
+        };
+        if let Some(expression) = expression {
+            match filter_tags(expression) {
+                Some(words) => {
+                    for word in words {
+                        wanted.push((&["hip-objects", "tags"], word));
+                    }
+                }
+                None => {
+                    unreadable_expressions.insert(format!("{c} `{}`", printable(&item_key(item))));
+                }
+            }
+        }
+        for (targets, name) in wanted {
+            let found = lines[i].iter().rev().find_map(|&j| {
+                targets.iter().find_map(|t| {
+                    let at = by_name.get(&(j, *t, name.clone()))?;
+                    let (t, _) = own[j].get_key_value(t)?;
+                    Some((j, *t, *at))
+                })
+            });
+            if let Some(at) = found {
+                keep(at, &mut queue);
+            }
+        }
+    }
+    // A custom signature is used by every profile of its kind whose rules
+    // cover its severity, so the signatures of the needed folders stay
+    // whole when a kept object uses a profile of that kind.
+    let mut signatures = 0;
+    for (sigs, profiles, field) in SIGNATURES {
+        let used = kept.iter().any(|(i, c, idx)| {
+            *c == *profiles
+                || (*c == "profile-groups"
+                    && own[*i][*c][*idx][*field]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty()))
+        });
+        if !used {
+            continue;
+        }
+        for (i, map) in own.iter().enumerate() {
+            let Some((sigs, list)) = map.get_key_value(sigs) else {
+                continue;
+            };
+            for idx in 0..list.len() {
+                if candidate(i, sigs, idx) && kept.insert((i, sigs, idx)) {
+                    signatures += 1;
+                }
+            }
+        }
+    }
+    if signatures > 0 {
+        report.notes.push(format!(
+            "--shared-needed keeps the {signatures} custom threat signature(s) of the folders \
+             above, because the kept security profiles use them by severity and not by name"
+        ));
+    }
+    let expressions = kept
+        .iter()
+        .filter(|(i, c, idx)| {
+            let v = &own[*i][*c][*idx];
+            (*c == "dynamic-user-groups" && v.get("filter").is_some())
+                || (*c == "hip-profiles" && v.get("match").is_some())
+        })
+        .count();
+    for (i, container) in containers.iter().enumerate() {
+        if !needed[i] {
+            continue;
+        }
+        let (mut total, mut left) = (0, 0);
+        for (c, list) in own[i].iter_mut() {
+            let mut at = 0;
+            list.retain(|v| {
+                let (idx, drop) = (at, candidate(i, c, at) && !kept.contains(&(i, *c, at)));
+                at += 1;
+                if candidate(i, c, idx) {
+                    total += 1;
+                }
+                if drop {
+                    left += 1;
+                    report
+                        .needed_left_out
+                        .entry((container.folder.clone(), *c))
+                        .or_default()
+                        .insert(item_key(v));
+                }
+                !drop
+            });
+        }
+        if total > 0 {
+            report.notes.push(format!(
+                "--shared-needed: folder `{}` keeps {} of its {total} objects, the ones the \
+                 selected folders and the kept rules name, and leaves out {left} (--verbose \
+                 lists them); its rules are kept",
+                printable(&container.folder),
+                total - left
+            ));
+        }
+    }
+    if !dynamic.is_empty() {
+        let names: Vec<String> = dynamic
+            .iter()
+            .map(|n| format!("`{}`", printable(n)))
+            .collect();
+        report.notes.push(format!(
+            "the dynamic address group(s) {} name their members by tag, so --shared-needed keeps \
+             the tags their filters name and every address and address group of the folders \
+             above that carries one of them",
+            names.join(", ")
+        ));
+    }
+    for name in &unreadable {
+        report.warnings.push(format!(
+            "--shared-needed cannot read the filter of the dynamic address group `{}`, so the \
+             addresses and groups it matches in the folders above may be missing",
+            printable(name)
+        ));
+    }
+    if expressions > 0 {
+        report.notes.push(format!(
+            "--shared-needed follows the filters of dynamic user groups and the match \
+             expressions of HIP profiles only to the HIP objects and tags of the folders above, \
+             so what {expressions} kept object(s) name that way otherwise (users, user groups, \
+             other attributes) may be missing"
+        ));
+    }
+    for name in &unreadable_expressions {
+        report.warnings.push(format!(
+            "--shared-needed cannot read the expression of {name}, so the HIP objects and tags \
+             it names in the folders above may be missing"
+        ));
+    }
+}
+
 /// With `--device-group-only`: records under `Report::left_out_names` every
 /// object that a converted object names through a registry reference (or
 /// as a tag) and that only `omitted` defines, the containers whose content
@@ -4761,11 +5152,45 @@ fn note_placement(
         (parent, Some(above)) if parent == shared && above != DEFAULT_DEVICE_GROUP_PARENT => 2,
         _ => 1,
     };
+    // A device group with a folder path (`--map-device-group FROM=A/B/C`):
+    // the path counts, from the level its first element has at least.
+    let path_of = |c: &Container| -> Option<Vec<&str>> {
+        let name = c.from.strip_prefix("device group ")?;
+        let (_, to) = opts.device_groups.iter().find(|(from, _)| from == name)?;
+        let path: Vec<&str> = to.split('/').collect();
+        (path.len() > 1 && c.parent.as_deref() == Some(shared.as_str())).then_some(path)
+    };
+    for c in containers.iter().skip(1) {
+        let Some(path) = path_of(c) else {
+            continue;
+        };
+        let first = path[0];
+        if *shared != ROOT_FOLDER && !path.contains(&shared.as_str()) {
+            report.notes.push(format!(
+                "device group `{}` goes to `{}`, so in the tenant `{}` must be `{}` or a folder \
+                 below it; otherwise its folder does not see the shared objects",
+                printable(c.from.strip_prefix("device group ").unwrap_or(&c.from)),
+                printable(&path.join("/")),
+                printable(first),
+                printable(shared)
+            ));
+        }
+    }
     let mut level: BTreeMap<&str, usize> = BTreeMap::new();
     let mut deepest: Option<(usize, &str)> = None;
     for c in containers.iter().skip(1) {
         let above = c.below.as_deref().and_then(|p| level.get(p)).copied();
-        let mine = above.unwrap_or(base) + 1;
+        let mine = match path_of(c) {
+            Some(path) => {
+                let first = match path[0] {
+                    DEFAULT_DEVICE_GROUP_PARENT | ROOT_FOLDER => 0,
+                    p if p == group_parent => base,
+                    _ => base.max(1),
+                };
+                first + path.len() - 1
+            }
+            None => above.unwrap_or(base) + 1,
+        };
         level.insert(&c.folder, mine);
         if deepest.is_none_or(|(most, _)| mine > most) {
             deepest = Some((mine, &c.folder));
@@ -4793,8 +5218,15 @@ fn note_placement(
 /// The definitions in `tenant/setup/folders.yaml`: every device group
 /// folder below the tenant folder it belongs under, and the shared folder
 /// when `--shared-parent` names its parent.
-fn folder_definitions(containers: &[Container]) -> Vec<Value> {
+fn folder_definitions(containers: &[Container], parents: &[(String, String)]) -> Vec<Value> {
     let mut out = Vec::new();
+    for (name, parent) in parents {
+        let mut m = json::Map::new();
+        m.insert("name".into(), name.as_str().into());
+        m.insert("parent".into(), parent.as_str().into());
+        m.insert("type".into(), "container".into());
+        out.push(Value::Object(m));
+    }
     for c in containers {
         let Some(parent) = c.below.as_deref() else {
             continue;
@@ -4811,12 +5243,12 @@ fn folder_definitions(containers: &[Container]) -> Vec<Value> {
     out
 }
 
-/// The shared folder and one folder per device group, parents first.
-fn containers<'a>(
-    root: &'a Element,
-    opts: &Options,
-    report: &mut Report,
-) -> Result<(Vec<Container<'a>>, Vec<&'a Element>)> {
+type Placed<'a> = (Vec<Container<'a>>, Vec<&'a Element>, Vec<(String, String)>);
+
+/// The shared folder and one folder per device group, parents first, the
+/// elements whose content `--device-group-only` leaves out, and the
+/// folders `--create-parents` defines with their parents.
+fn containers<'a>(root: &'a Element, opts: &Options, report: &mut Report) -> Result<Placed<'a>> {
     let groups = root.entries(&["devices", "entry", "device-group"]);
     let parents: BTreeMap<&str, &str> = root
         .entries(&["readonly", "devices", "entry", "device-group"])
@@ -4836,9 +5268,11 @@ fn containers<'a>(
             );
         }
     }
+    let group_parent = opts.group_parent().to_string();
+    let paths = folder_paths(opts, &group_parent)?;
     let folder_of = |dg: &str| -> String {
         match opts.device_groups.iter().find(|(from, _)| from == dg) {
-            Some((_, to)) => to.clone(),
+            Some((_, to)) => to.rsplit('/').next().unwrap_or(to).to_string(),
             None => format!("{}{dg}", opts.prefix),
         }
     };
@@ -4850,7 +5284,6 @@ fn containers<'a>(
         below: opts.shared_parent.clone(),
         description: None,
     }];
-    let group_parent = opts.group_parent().to_string();
     // Parents first: a device group comes after the one above it.
     let depth = |dg: &str| -> Result<usize> {
         let (mut at, mut depth) = (dg, 0);
@@ -4926,9 +5359,10 @@ fn containers<'a>(
     let mut omitted: Vec<&'a Element> = Vec::new();
     let mut dropped: Vec<&'a Element> = Vec::new();
     if selecting {
-        let role = match opts.selected_only {
-            true => ROLE_FOLDER_ONLY,
-            false => ROLE_ABOVE,
+        let role = match (opts.selected_only, opts.shared_needed) {
+            (true, _) => ROLE_FOLDER_ONLY,
+            (false, true) => ROLE_NEEDED,
+            (false, false) => ROLE_ABOVE,
         };
         report.roles.insert(opts.shared_folder.clone(), role);
         if opts.selected_only {
@@ -4948,6 +5382,7 @@ fn containers<'a>(
             let role = match (selected.contains(name), folder_only) {
                 (true, _) => ROLE_SELECTED,
                 (false, true) => ROLE_FOLDER_ONLY,
+                (false, false) if opts.shared_needed => ROLE_NEEDED,
                 (false, false) => ROLE_ABOVE,
             };
             report.roles.insert(folder_of(name), role);
@@ -4957,9 +5392,29 @@ fn containers<'a>(
         }
         // A top device group sees the shared folder and is defined below
         // the device-group parent, which may be another folder.
-        let top = (opts.shared_folder.clone(), group_parent.clone());
+        // A folder path puts a folder below its next-to-last element.
+        let path = paths.get(name);
+        let top = match path {
+            Some(path) => (opts.shared_folder.clone(), path[path.len() - 2].to_string()),
+            None => (opts.shared_folder.clone(), group_parent.clone()),
+        };
         let (parent, below) = match parents.get(name) {
-            Some(p) if known.contains(*p) => (folder_of(p), folder_of(p)),
+            Some(p) if known.contains(*p) => {
+                let above = folder_of(p);
+                if let Some(path) = path.filter(|path| path[path.len() - 2] != above) {
+                    bail!(
+                        "device group `{}` is below device group `{}`, whose folder is `{}`, so \
+                         the folder path --map-device-group gives it must end in `{}/<folder>`, \
+                         and `{}` does not",
+                        printable(name),
+                        printable(p),
+                        printable(&above),
+                        printable(&above),
+                        printable(&path.join("/"))
+                    );
+                }
+                (above.clone(), above)
+            }
             Some(p) => {
                 report.not_converted.push(format!(
                     "the parent `{}` of device group `{}` is no device group of this config, \
@@ -5086,6 +5541,54 @@ fn containers<'a>(
             );
         }
     }
+    // The folders --create-parents defines above the device groups' own.
+    let mut defined: Vec<(String, String)> = Vec::new();
+    if opts.create_parents {
+        for (name, path) in &paths {
+            let top = out.iter().any(|c| {
+                c.from == format!("device group {name}")
+                    && c.parent.as_deref() == Some(&opts.shared_folder)
+            });
+            if !top {
+                continue;
+            }
+            for (k, element) in path[..path.len() - 1].iter().enumerate() {
+                let parent = match k {
+                    0 if is_given_folder(element, opts, &group_parent) => continue,
+                    0 => group_parent.clone(),
+                    _ => path[k - 1].to_string(),
+                };
+                if out.iter().any(|c| c.folder.eq_ignore_ascii_case(element)) {
+                    bail!(
+                        "`{}` of the folder path `{}` is also a folder this conversion makes of \
+                         `shared` or a device group",
+                        printable(element),
+                        printable(&path.join("/"))
+                    );
+                }
+                match defined
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(element))
+                {
+                    Some((n, _)) if n != element => bail!(
+                        "the folder paths of --map-device-group name `{}` and `{}`, which differ \
+                         only in letter case",
+                        printable(n),
+                        printable(element)
+                    ),
+                    Some((_, other)) if *other != parent => bail!(
+                        "the folder paths of --map-device-group put `{}` below both `{}` and \
+                         `{}`",
+                        printable(element),
+                        printable(other),
+                        printable(&parent)
+                    ),
+                    Some(_) => {}
+                    None => defined.push((element.to_string(), parent)),
+                }
+            }
+        }
+    }
     if let Some(group) = out.iter().skip(1).find(|c| c.folder == group_parent) {
         bail!(
             "{} would become the folder `{}`, which is the folder the device groups go below, \
@@ -5155,7 +5658,135 @@ fn containers<'a>(
             ));
         }
     }
-    Ok((out, omitted))
+    Ok((out, omitted, defined))
+}
+
+/// Refuses a folder path element above the last that is a folder the
+/// conversion makes (a `-firewalls` folder included), in any letter case:
+/// the device group's folder would be placed below another group's folder
+/// and see its config. The one exception is the next-to-last element of a
+/// child group's path, which must be the folder of its parent group.
+fn refuse_converted_in_paths(containers: &[Container], opts: &Options) -> Result<()> {
+    for c in containers.iter().skip(1) {
+        let Some(name) = c.from.strip_prefix("device group ") else {
+            continue;
+        };
+        let Some((_, to)) = opts.device_groups.iter().find(|(from, _)| from == name) else {
+            continue;
+        };
+        let path: Vec<&str> = to.split('/').collect();
+        let child = c.parent.as_deref() != Some(opts.shared_folder.as_str());
+        let group_parent = opts.group_parent();
+        for (k, element) in path[..path.len() - 1].iter().enumerate() {
+            if k == 0 && is_given_folder(element, opts, group_parent) {
+                continue;
+            }
+            let parent_folder =
+                child && k == path.len() - 2 && c.parent.as_deref() == Some(*element);
+            if parent_folder {
+                continue;
+            }
+            if containers
+                .iter()
+                .any(|o| o.folder.eq_ignore_ascii_case(element))
+            {
+                bail!(
+                    "`{}` of the folder path `{}` is also a folder this conversion makes of \
+                     `shared` or a device group (letter case aside), so device group `{}` would \
+                     be placed below it and see its config",
+                    printable(element),
+                    printable(to),
+                    printable(name)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The root, the shared folder, and the device-group parent: the folders a
+/// conversion places things in without defining them.
+fn is_given_folder(name: &str, opts: &Options, group_parent: &str) -> bool {
+    name == ROOT_FOLDER || name == opts.shared_folder || name == group_parent
+}
+
+/// The folder paths `--map-device-group` gives (`A/B/C`), by device group,
+/// each checked: every element is a folder name, none is empty or named
+/// twice, the path has at most `MAX_FOLDER_LEVELS` elements, and only the
+/// first may be the root, the shared folder, or the device-group parent,
+/// while no element above the last is another folder every tenant has.
+/// `--create-parents` needs a path.
+fn folder_paths<'o>(
+    opts: &'o Options,
+    group_parent: &str,
+) -> Result<BTreeMap<&'o str, Vec<&'o str>>> {
+    let mut paths = BTreeMap::new();
+    for (from, to) in opts.device_groups.iter().filter(|(_, to)| to.contains('/')) {
+        let elements: Vec<&str> = to.split('/').collect();
+        let shown = || format!("{}={}", printable(from), printable(to));
+        if elements.iter().any(|e| e.is_empty()) {
+            bail!(
+                "--map-device-group `{}` has an empty element in its folder path; write a path as \
+                 A/B/C",
+                shown()
+            );
+        }
+        if elements.len() > MAX_FOLDER_LEVELS {
+            bail!(
+                "the folder path of --map-device-group `{}` has {} elements, and SCM was seen to \
+                 take at most {MAX_FOLDER_LEVELS} folder levels below All Firewalls",
+                shown(),
+                elements.len()
+            );
+        }
+        if let Some(bad) = elements.iter().find(|e| !is_folder_name(e)) {
+            bail!(
+                "`{}` of the folder path of --map-device-group `{}` does not match the SCM pattern \
+                 ^[a-zA-Z\\d\\-_\\. ]+$ or is longer than {MAX_FOLDER_NAME} characters",
+                printable(bad),
+                shown()
+            );
+        }
+        for (k, e) in elements.iter().enumerate() {
+            if elements[..k].contains(e) {
+                bail!(
+                    "the folder path of --map-device-group `{}` names `{}` twice",
+                    shown(),
+                    printable(e)
+                );
+            }
+        }
+        for (k, e) in elements[..elements.len() - 1].iter().enumerate() {
+            let given = is_given_folder(e, opts, group_parent);
+            if k > 0 && given {
+                bail!(
+                    "`{}` in the folder path of --map-device-group `{}` is the root, the shared \
+                     folder, or the device-group parent, which only the first element of a path \
+                     may be",
+                    printable(e),
+                    shown()
+                );
+            }
+            let known = WELL_KNOWN_FOLDERS
+                .iter()
+                .find(|w| w.eq_ignore_ascii_case(e));
+            if let (Some(known), false) = (known, given) {
+                bail!(
+                    "`{known}` is a folder every tenant has, so it cannot hold the folder path of \
+                     --map-device-group `{}`",
+                    shown()
+                );
+            }
+        }
+        paths.insert(from.as_str(), elements);
+    }
+    if opts.create_parents && paths.is_empty() {
+        bail!(
+            "--create-parents defines the folders of a --map-device-group folder path (A/B/C), \
+             and no --map-device-group value has one"
+        );
+    }
+    Ok(paths)
 }
 
 /// Converts the elements below one container (or one template root) into
@@ -6992,12 +7623,14 @@ mod tests {
             Ok(_) => panic!("the conversion must fail"),
             Err(e) => format!("{e:#}"),
         };
+        // A `/` makes a folder path since item 33, so another character
+        // stands for a name SCM refuses.
         let e = bad(Options {
-            device_groups: vec![("DG-BRANCH".to_string(), "no/slash".to_string())],
+            device_groups: vec![("DG-BRANCH".to_string(), "no:colon".to_string())],
             ..options()
         });
         assert!(
-            e.contains("`no/slash` (from device group DG-BRANCH)"),
+            e.contains("`no:colon` (from device group DG-BRANCH)"),
             "{e}"
         );
         let e = bad(Options {
@@ -7221,6 +7854,7 @@ mod tests {
             collections: &[],
             snippets: &[],
             with_predefined: false,
+            override_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -7259,6 +7893,7 @@ mod tests {
             collections: &[],
             snippets: &[],
             with_predefined: false,
+            override_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -7704,6 +8339,7 @@ mod tests {
             collections: &[],
             snippets: &[],
             with_predefined: false,
+            override_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -8775,6 +9411,7 @@ mod tests {
             collections: &[],
             snippets: &[],
             with_predefined: false,
+            override_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -8858,6 +9495,7 @@ mod tests {
             collections: &[],
             snippets: &[],
             with_predefined: false,
+            override_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -10578,6 +11216,7 @@ mod review25 {
             collections: &[],
             snippets: &[],
             with_predefined: false,
+            override_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -11901,6 +12540,22 @@ mod selection29 {
             .2;
         assert_eq!(listed.len(), 3, "{listed:?}");
     }
+
+    /// Mutation review of item 33: a group that `--shared-needed` keeps
+    /// only because a selected one is below it gets no folder for its own
+    /// firewalls either.
+    #[test]
+    fn mut33_a_needed_group_gets_no_firewalls_folder() {
+        let opts = Options {
+            shared_needed: true,
+            ..only(&["DG-A1"])
+        };
+        let c = convert(&tree(), &opts).unwrap();
+        assert_eq!(c.report.roles.get("DG-P").copied(), Some(ROLE_NEEDED));
+        let listed: Vec<&str> = folders(&c).iter().map(|(f, _)| *f).collect();
+        assert!(!listed.contains(&"DG-P-firewalls"), "{listed:?}");
+        assert!(!defined(&c).iter().any(|f| f.contains("firewalls")));
+    }
 }
 
 #[cfg(test)]
@@ -12007,6 +12662,7 @@ mod sec_review_1215 {
             collections: &[],
             snippets: &[],
             with_predefined: false,
+            override_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -12737,5 +13393,1974 @@ mod mutation_review29 {
         assert_eq!(group["dns_security"], json!(["Mine"]));
         assert_eq!(group["url_filtering"], json!(["Kept"]));
         assert_eq!(report.not_converted.len(), 1, "{:?}", report.not_converted);
+    }
+}
+
+/// Item 33: a converted object that the tenant already lists in its folder,
+/// defined in a folder above (or a snippet), is not created again.
+#[cfg(test)]
+mod inherited33 {
+    use super::*;
+    use crate::diff;
+    use crate::import::{self, Consent, Limits, Mode};
+    use crate::json::json;
+    use crate::scratch::Scratch;
+    use crate::sim::{Home, Sim};
+
+    const RULE: &str = "<pre-rulebase><security><rules><entry name='R'><from><member>any\
+                        </member></from><to><member>any</member></to><source><member>any\
+                        </member></source><destination><member>any</member></destination>\
+                        <application><member>any</member></application><service><member>any\
+                        </member></service><action>allow</action></entry></rules></security>\
+                        </pre-rulebase>";
+
+    /// One device group with the addresses `X` (as the tenant has it in
+    /// `All`), `Y` (other content than the tenant's), `P` (an address group
+    /// of the tenant has that name), and `Z` (new), a group that names `X`
+    /// and `Z`, and the rule `R`, which the tenant also has in `All`.
+    fn config(addresses: &[&str], more: &str) -> Element {
+        let entries: String = addresses
+            .iter()
+            .map(|n| {
+                format!(
+                    "<entry name='{n}'><fqdn>{}.example.com</fqdn></entry>",
+                    n.to_lowercase()
+                )
+            })
+            .collect();
+        xml::parse(&format!(
+            "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG'><address>{entries}</address>{more}</entry></device-group>\
+             </entry></devices></config>"
+        ))
+        .unwrap()
+    }
+
+    fn full() -> Element {
+        config(
+            &["X", "Y", "Z", "P"],
+            &format!(
+                "<address-group><entry name='G'><static><member>X</member><member>Z</member>\
+                 </static></entry></address-group>{RULE}"
+            ),
+        )
+    }
+
+    fn opts(folder: Option<&str>) -> Options {
+        Options {
+            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            device_groups: folder
+                .map(|f| vec![("DG".to_string(), f.to_string())])
+                .unwrap_or_default(),
+            ..Options::default()
+        }
+    }
+
+    fn tenant(existing: bool) -> Sim {
+        let mut folders = vec![("All", ""), ("ngfw-shared", "All")];
+        if existing {
+            folders.push(("Existing", "ngfw-shared"));
+        }
+        let sim = Sim::new(&folders);
+        let all = || Home::folder("All");
+        sim.seed(
+            "addresses",
+            all(),
+            &json!({"name": "X", "fqdn": "x.example.com"}),
+        );
+        sim.seed(
+            "addresses",
+            all(),
+            &json!({"name": "Y", "fqdn": "other.example.com"}),
+        );
+        sim.seed(
+            "address-groups",
+            all(),
+            &json!({"name": "P", "static": ["X"]}),
+        );
+        sim.seed(
+            "security-rules",
+            all(),
+            &json!({"name": "R", "action": "allow", "from": ["any"], "to": ["any"],
+                    "source": ["any"], "destination": ["any"], "application": ["any"],
+                    "service": ["any"]}),
+        );
+        sim.know(["X", "Y", "Z", "P", "G"].map(str::to_string));
+        sim
+    }
+
+    fn written(base: &Scratch, root: &Element, opts: &Options) -> std::path::PathBuf {
+        let dir = base.join("converted");
+        let c = convert(root, opts).unwrap();
+        crate::export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        dir
+    }
+
+    fn diff_of(sim: &Sim, dir: &std::path::Path) -> (bool, String) {
+        diff_in(sim, dir, &[])
+    }
+
+    fn diff_in(sim: &Sim, dir: &std::path::Path, only: &[String]) -> (bool, String) {
+        let mut out = Vec::new();
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        let same = diff::run_in(
+            dir.to_str().unwrap(),
+            "tenant:lab",
+            only,
+            &[],
+            &[],
+            &mut connect,
+            &mut out,
+        )
+        .unwrap();
+        (same, String::from_utf8(out).unwrap())
+    }
+
+    fn import_of(sim: &Sim, dir: &std::path::Path, mode: Mode, limits: &Limits) -> String {
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        let result = import::run_for(
+            "lab",
+            dir.to_str().unwrap(),
+            limits,
+            mode,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let out = String::from_utf8(out).unwrap();
+        result.unwrap_or_else(|e| panic!("{e:?}\n{out}"));
+        out
+    }
+
+    fn plain() -> Limits<'static> {
+        Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+        }
+    }
+
+    #[test]
+    fn diff_says_which_converted_objects_a_folder_above_provides() {
+        let base = Scratch::new("inherited33-diff");
+        let sim = tenant(true);
+        let dir = written(&base, &full(), &opts(Some("Existing")));
+        let (same, text) = diff_of(&sim, &dir);
+        assert!(!same, "{text}");
+        assert!(
+            text.contains(
+                "= Existing/addresses/X: already provided by folder `All` with the same content\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("D Existing/addresses/X\n"), "{text}");
+        assert!(
+            text.contains(
+                "~ Existing/addresses/Y: folder `All` has this object with other content, and \
+                 creating it here would override it\n"
+            ),
+            "{text}"
+        );
+        // The converted side is the left one.
+        assert!(text.contains("-fqdn: y.example.com"), "{text}");
+        assert!(text.contains("+fqdn: other.example.com"), "{text}");
+        assert!(
+            text.contains(
+                "~ Existing/addresses/P: folder `All` has an object of this name in \
+                 address-groups"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("D Existing/addresses/Z\n"), "{text}");
+        // A rule is never taken for one a folder above provides.
+        assert!(text.contains("D Existing/security-rules/R"), "{text}");
+    }
+
+    #[test]
+    fn an_object_a_folder_above_provides_alone_is_no_difference() {
+        let base = Scratch::new("inherited33-clean");
+        let sim = bare_tenant();
+        sim.seed(
+            "addresses",
+            Home::folder("All"),
+            &json!({"name": "X", "fqdn": "x.example.com"}),
+        );
+        let dir = written(&base, &config(&["X"], ""), &opts(Some("Existing")));
+        // The model tenant's folder definition has an empty description the
+        // conversion lacks, so the comparison is limited to the folder.
+        let (same, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+        assert!(same, "{text}");
+        assert!(
+            text.ends_with(
+                "= Existing/addresses/X: already provided by folder `All` with the same content\n\
+                 no differences in what was compared; 1 provided by a folder above\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_new_folder_is_compared_with_the_folder_above_it_that_the_tenant_has() {
+        let base = Scratch::new("inherited33-new");
+        let sim = tenant(false);
+        let dir = written(&base, &full(), &opts(None));
+        let (_, text) = diff_of(&sim, &dir);
+        assert!(
+            text.contains(
+                "= DG/addresses/X: already provided by folder `All` with the same content\n"
+            ),
+            "{text}"
+        );
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        assert!(!plan.contains("create DG/addresses/X\n"), "{plan}");
+        assert!(plan.contains("create DG/addresses/Z\n"), "{plan}");
+        // The new folder's group names `X`, which the model tenant resolves
+        // in `All`, so every write is taken.
+        import_of(&sim, &dir, Mode::Apply(Consent::Yes), &plain());
+        assert!(sim.written().iter().all(|w| w.status < 300));
+        assert_eq!(sim.objects().iter().filter(|o| o.name() == "X").count(), 1);
+    }
+
+    #[test]
+    fn an_object_a_snippet_provides_is_named_after_the_snippet() {
+        let base = Scratch::new("inherited33-snippet");
+        let sim = tenant(true);
+        sim.add_snippet("custom");
+        sim.attach("ngfw-shared", "custom");
+        sim.seed(
+            "addresses",
+            Home::snippet("custom"),
+            &json!({"name": "S", "fqdn": "s.example.com"}),
+        );
+        let dir = written(&base, &config(&["S"], ""), &opts(Some("Existing")));
+        let (_, text) = diff_of(&sim, &dir);
+        assert!(
+            text.contains(
+                "= Existing/addresses/S: already provided by snippet `custom` with the same \
+                 content\n"
+            ),
+            "{text}"
+        );
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        assert!(!plan.contains("create Existing/addresses/S\n"), "{plan}");
+    }
+
+    #[test]
+    fn an_import_creates_nothing_a_folder_above_provides() {
+        let base = Scratch::new("inherited33-import");
+        let sim = tenant(true);
+        let dir = written(&base, &full(), &opts(Some("Existing")));
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        for name in ["X", "Y", "P"] {
+            assert!(
+                !plan.contains(&format!("create Existing/addresses/{name}\n")),
+                "{plan}"
+            );
+        }
+        assert!(plan.contains("create Existing/addresses/Z\n"), "{plan}");
+        assert!(
+            plan.contains("create Existing/address-groups/G\n"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("create Existing/security-rules/R\n"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains(
+                "? Existing/addresses: 1 object(s) (`X`) that the tenant already lists in this \
+                 folder, defined in a folder above or in a snippet, with the same content; not \
+                 created\n"
+            ),
+            "{plan}"
+        );
+        assert!(
+            plan.contains(
+                "? Existing/addresses: 1 object(s) (`Y`) that the tenant lists in this folder \
+                 from a folder above or a snippet with other content; creating them here would \
+                 override those, so they are not created (--override-inherited creates them), \
+                 and what names them is held back\n"
+            ),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("? Existing/addresses: 1 object(s) (`P`) whose name"),
+            "{plan}"
+        );
+        // `G` names `X`, which the tenant lists: no note about a missing
+        // reference.
+        assert!(!plan.contains("names `X`"), "{plan}");
+        import_of(&sim, &dir, Mode::Apply(Consent::Yes), &plain());
+        for w in sim.written() {
+            let name = w
+                .body
+                .as_ref()
+                .and_then(|b| b["name"].as_str())
+                .unwrap_or("");
+            assert!(
+                !(w.method == crate::http::Method::Post && ["X", "Y", "P"].contains(&name)),
+                "{} {}",
+                w.url,
+                name
+            );
+            assert!(w.status < 300, "{} {} {}", w.url, name, w.status);
+        }
+        let objects = sim.objects();
+        let copies = objects.iter().filter(|o| o.name() == "X").count();
+        assert_eq!(copies, 1);
+    }
+
+    #[test]
+    fn override_inherited_creates_only_what_differs_from_the_folder_above() {
+        let base = Scratch::new("inherited33-override");
+        let sim = tenant(true);
+        let dir = written(&base, &full(), &opts(Some("Existing")));
+        let limits = Limits {
+            override_inherited: true,
+            ..plain()
+        };
+        let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
+        assert!(plan.contains("create Existing/addresses/Y\n"), "{plan}");
+        assert!(!plan.contains("create Existing/addresses/X\n"), "{plan}");
+        assert!(!plan.contains("create Existing/addresses/P\n"), "{plan}");
+        assert!(!plan.contains("(`Y`)"), "{plan}");
+    }
+
+    /// sec33: a converted deny rule names `Y` (the tenant's `All` has `Y`
+    /// with other content) and `P` (an address group of the tenant). Neither
+    /// object is created, while the rule is, so in the tenant the rule
+    /// matches the tenant's objects, not the converted ones: what the
+    /// Panorama rule denied and the tenant's objects lack is no longer
+    /// denied. The plan must say that for the rule, not only for `Y`/`P`.
+    #[test]
+    fn sec33_a_created_rule_that_uses_the_tenants_other_object_is_named_in_a_note() {
+        let base = Scratch::new("sec33-rule-meaning");
+        let sim = tenant(true);
+        let rule = "<pre-rulebase><security><rules><entry name='deny-db'><from><member>any\
+                    </member></from><to><member>any</member></to><source><member>any\
+                    </member></source><destination><member>Y</member><member>P</member>\
+                    </destination><application><member>any</member></application><service>\
+                    <member>any</member></service><action>deny</action></entry></rules>\
+                    </security></pre-rulebase>";
+        let dir = written(&base, &config(&["Y", "P"], rule), &opts(Some("Existing")));
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        // Fix pass (decision 1): a rule that names such an object is held
+        // back with it, where this test first wanted it created.
+        assert!(
+            !plan.contains("create Existing/security-rules/deny-db\n"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains(
+                "? Existing/security-rules/deny-db: its `destination` names `P`, which a folder \
+                 above holds as an object of address-groups; creating this would make it use \
+                 the tenant's object, so this create is not planned either\n"
+            ),
+            "{plan}"
+        );
+        assert!(!plan.contains("create Existing/addresses/Y\n"), "{plan}");
+        let named = plan
+            .lines()
+            .filter(|l| l.starts_with("? "))
+            .any(|l| l.contains("deny-db"));
+        assert!(
+            named,
+            "the rule deny-db is created and will match the tenant's Y and P, which differ \
+             from the converted ones, and no note says so:\n{plan}"
+        );
+    }
+
+    /// sec33: both sides hold the secret placeholder, so an object with a
+    /// secret compares equal whatever the tenant's secret is. A `=` line
+    /// then says "with the same content" for two lists that may log in with
+    /// other credentials; such an object must not be called the same.
+    #[test]
+    fn sec33_an_object_with_a_secret_is_never_called_the_same_content() {
+        let base = Scratch::new("sec33-secret");
+        let sim = tenant(true);
+        sim.seed(
+            "external-dynamic-lists",
+            Home::folder("All"),
+            &json!({"name": "E", "type": {"ip": {"url": "https://e.example.com/l",
+                    "auth": {"username": "u", "password": "tenant-secret"}}}}),
+        );
+        let edl = "<external-list><entry name='E'><type><ip><url>https://e.example.com/l\
+                   </url><auth><username>u</username><password>-AQ==converted</password>\
+                   </auth></ip></type></entry></external-list>";
+        let dir = written(&base, &config(&["Z"], edl), &opts(Some("Existing")));
+        let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+        assert!(
+            text.contains("Existing/external-dynamic-lists/E"),
+            "the list is not compared at all:\n{text}"
+        );
+        assert!(
+            !text.contains("= Existing/external-dynamic-lists/E"),
+            "an object whose secret neither side shows is called the same content:\n{text}"
+        );
+    }
+
+    /// sec33: the provider search reads both listings of the place for every
+    /// object only the converted side holds, and a snapshot directory reads
+    /// its file from disk each time, so a converted folder of a few thousand
+    /// objects costs a few thousand parses of that file.
+    #[test]
+    fn sec33_a_large_converted_folder_is_compared_in_a_few_seconds() {
+        let base = Scratch::new("sec33-scale");
+        let sim = tenant(true);
+        let names: Vec<String> = (0..3000).map(|i| format!("n{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let dir = written(&base, &config(&refs, ""), &opts(Some("Existing")));
+        let started = std::time::Instant::now();
+        let _ = diff_in(&sim, &dir, &["Existing".to_string()]);
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "diff of 3,000 converted objects took {took:?}"
+        );
+    }
+
+    /// A model tenant with the folders `All`, `ngfw-shared`, and `Existing`
+    /// and nothing else (mutation review of item 33).
+    fn bare_tenant() -> Sim {
+        Sim::new(&[
+            ("All", ""),
+            ("ngfw-shared", "All"),
+            ("Existing", "ngfw-shared"),
+        ])
+    }
+
+    /// Mutation review: `override_loc` and `override_type` are no part of
+    /// what a write sends, so a provider that carries them has the same
+    /// content.
+    #[test]
+    fn mut33_a_provider_with_override_keys_has_the_same_content() {
+        let base = Scratch::new("mut33-override-keys");
+        let sim = bare_tenant();
+        sim.seed(
+            "addresses",
+            Home::folder("All"),
+            &json!({"name": "X", "fqdn": "x.example.com",
+                    "override_loc": "predefined-snippet", "override_type": "snippet"}),
+        );
+        let dir = written(&base, &config(&["X"], ""), &opts(Some("Existing")));
+        let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+        assert!(
+            text.contains(
+                "= Existing/addresses/X: already provided by folder `All` with the same content\n"
+            ),
+            "{text}"
+        );
+    }
+
+    /// Mutation review: an address group of the tenant that the folder
+    /// itself defines is no object a folder above provides; the comparison
+    /// shows the address as it did before item 33.
+    #[test]
+    fn mut33_a_partner_defined_in_the_folder_itself_is_no_provider() {
+        let base = Scratch::new("mut33-partner-here");
+        let sim = bare_tenant();
+        sim.seed(
+            "address-groups",
+            Home::folder("Existing"),
+            &json!({"name": "P", "static": ["p.example.com"]}),
+        );
+        let dir = written(&base, &config(&["P"], ""), &opts(Some("Existing")));
+        let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+        assert!(!text.contains("~ Existing/addresses/P"), "{text}");
+        assert!(text.contains("D Existing/addresses/P\n"), "{text}");
+    }
+
+    /// Mutation review: a device group that defines an object `shared` also
+    /// defines overrides it on purpose, so it is created although the tenant
+    /// lists an object of that name from `All`.
+    #[test]
+    fn mut33_an_object_the_device_group_overrides_on_purpose_is_created() {
+        let base = Scratch::new("mut33-own-override");
+        let sim = tenant(true);
+        let root = xml::parse(
+            "<config><shared><address><entry name='X'><fqdn>x.example.com</fqdn></entry>\
+             </address></shared><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG'><address><entry name='X'><fqdn>dg.example.com</fqdn></entry>\
+             </address></entry></device-group></entry></devices></config>",
+        )
+        .unwrap();
+        let dir = written(&base, &root, &opts(Some("Existing")));
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        assert!(plan.contains("create Existing/addresses/X\n"), "{plan}");
+        assert!(!plan.contains("(`X`)"), "{plan}");
+    }
+
+    /// Mutation review: with the tenant on the left the unified diff of a
+    /// `~` line runs from the tenant's object to the converted one.
+    #[test]
+    fn mut33_the_other_diff_direction_shows_the_tenant_first() {
+        let base = Scratch::new("mut33-direction");
+        let sim = tenant(true);
+        let dir = written(&base, &config(&["Y"], ""), &opts(Some("Existing")));
+        let mut out = Vec::new();
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        diff::run_in(
+            "tenant:lab",
+            dir.to_str().unwrap(),
+            &["Existing".to_string()],
+            &[],
+            &[],
+            &mut connect,
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("~ Existing/addresses/Y: folder `All` has this object"),
+            "{text}"
+        );
+        assert!(text.contains("-fqdn: other.example.com"), "{text}");
+        assert!(text.contains("+fqdn: y.example.com"), "{text}");
+    }
+
+    /// Mutation review: the copy a lower folder lists of a provided object
+    /// gets no note of its own.
+    #[test]
+    fn mut33_a_copy_in_a_lower_folder_gets_no_note() {
+        let base = Scratch::new("mut33-copy-note");
+        let sim = tenant(true);
+        let root = xml::parse(
+            "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG'><address><entry name='X'><fqdn>x.example.com</fqdn></entry>\
+             </address></entry><entry name='DG-C'/></device-group></entry></devices>\
+             <readonly><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG'/><entry name='DG-C'><parent-dg>DG</parent-dg></entry>\
+             </device-group></entry></devices></readonly></config>",
+        )
+        .unwrap();
+        let dir = written(&base, &root, &opts(Some("Existing")));
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        assert!(
+            plan.contains("? Existing/addresses: 1 object(s) (`X`) that the tenant already"),
+            "{plan}"
+        );
+        assert!(!plan.contains("? DG-C/addresses:"), "{plan}");
+    }
+
+    /// Mutation review: a note names three objects and counts the rest.
+    #[test]
+    fn mut33_a_note_names_three_objects_and_counts_the_rest() {
+        let base = Scratch::new("mut33-note-names");
+        let sim = bare_tenant();
+        for n in ["A1", "A2", "A3", "A4"] {
+            let fqdn = format!("{}.example.com", n.to_lowercase());
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": n, "fqdn": fqdn}),
+            );
+        }
+        let dir = written(
+            &base,
+            &config(&["A1", "A2", "A3", "A4"], ""),
+            &opts(Some("Existing")),
+        );
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        assert!(
+            plan.contains("? Existing/addresses: 4 object(s) (`A1`, `A2`, `A3`, and 1 more) that"),
+            "{plan}"
+        );
+    }
+
+    fn groups(list: &[(&str, &[&str])]) -> String {
+        let entries: String = list
+            .iter()
+            .map(|(name, members)| {
+                let members: String = members
+                    .iter()
+                    .map(|m| format!("<member>{m}</member>"))
+                    .collect();
+                format!("<entry name='{name}'><static>{members}</static></entry>")
+            })
+            .collect();
+        format!("<address-group>{entries}</address-group>")
+    }
+
+    /// Fix pass (decision 1): what names an object a folder above holds
+    /// with other content, or in the partner collection, is held back with
+    /// it, and so is what names that write. `--override-inherited` creates
+    /// the object of other content and its referrers, not the partner clash.
+    #[test]
+    fn what_names_an_object_a_folder_above_holds_otherwise_is_held_back() {
+        let base = Scratch::new("inherited33-held");
+        let sim = tenant(true);
+        let more = groups(&[
+            ("G1", &["Y"]),
+            ("G2", &["G1"]),
+            ("G3", &["P"]),
+            ("G4", &["Z"]),
+        ]);
+        let dir = written(
+            &base,
+            &config(&["Y", "P", "Z"], &more),
+            &opts(Some("Existing")),
+        );
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        for name in ["G1", "G2", "G3"] {
+            assert!(
+                !plan.contains(&format!("create Existing/address-groups/{name}\n")),
+                "{plan}"
+            );
+        }
+        assert!(
+            plan.contains("create Existing/address-groups/G4\n"),
+            "{plan}"
+        );
+        for line in [
+            "? Existing/address-groups/G1: its `static` names `Y`, which a folder above holds \
+             with other content; creating this would make it use the tenant's object, so this \
+             create is not planned either\n",
+            "? Existing/address-groups/G3: its `static` names `P`, which a folder above holds \
+             as an object of address-groups; creating this would make it use the tenant's \
+             object, so this create is not planned either\n",
+        ] {
+            assert!(plan.contains(line), "missing {line:?} in\n{plan}");
+        }
+        assert!(
+            plan.lines().any(|l| l.starts_with(
+                "? Existing/address-groups/G2: its `static` \
+                names `G1`, which this plan does not create"
+            )),
+            "{plan}"
+        );
+        let limits = Limits {
+            override_inherited: true,
+            ..plain()
+        };
+        let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
+        for name in ["G1", "G2"] {
+            assert!(
+                plan.contains(&format!("create Existing/address-groups/{name}\n")),
+                "{plan}"
+            );
+        }
+        assert!(plan.contains("create Existing/addresses/Y\n"), "{plan}");
+        assert!(
+            !plan.contains("create Existing/address-groups/G3\n"),
+            "{plan}"
+        );
+        // `diff` lists what names the object before an import.
+        let (_, text) = diff_of(&sim, &dir);
+        assert!(
+            text.contains(
+                "  named by `Existing/address-groups/G1`, which an import holds back too\n"
+            ),
+            "{text}"
+        );
+    }
+
+    /// Fix pass (decision 7): an object of a predefined snippet still makes
+    /// a converted one of the same content no create, and the line says
+    /// that it can change with content updates.
+    #[test]
+    fn an_object_a_predefined_snippet_provides_says_it_can_change() {
+        let base = Scratch::new("inherited33-predefined");
+        let sim = bare_tenant();
+        sim.add_predefined_snippet("pre");
+        sim.attach("ngfw-shared", "pre");
+        sim.seed(
+            "addresses",
+            Home::snippet("pre"),
+            &json!({"name": "S", "fqdn": "s.example.com"}),
+        );
+        let dir = written(&base, &config(&["S"], ""), &opts(Some("Existing")));
+        let (_, text) = diff_of(&sim, &dir);
+        assert!(
+            text.contains(
+                "= Existing/addresses/S: already provided by snippet `pre` (predefined; it can \
+                 change with content updates) with the same content\n"
+            ),
+            "{text}"
+        );
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        assert!(!plan.contains("create Existing/addresses/S\n"), "{plan}");
+        assert!(
+            plan.contains(
+                "? Existing/addresses: 1 object(s) (`S`) that the tenant already lists in this \
+                 folder from a predefined or read-only snippet with the same content; not \
+                 created, and that content can change with content updates\n"
+            ),
+            "{plan}"
+        );
+    }
+}
+
+/// Item 33: `--shared-needed` keeps of `shared` and the device groups above
+/// a selected one only the objects that something kept names.
+#[cfg(test)]
+mod needed33 {
+    use super::*;
+    use crate::json::json;
+
+    fn addr(name: &str, tag: &str) -> String {
+        let tag = match tag {
+            "" => String::new(),
+            t => format!("<tag><member>{t}</member></tag>"),
+        };
+        format!("<entry name='{name}'><fqdn>{name}.example.com</fqdn>{tag}</entry>")
+    }
+
+    fn rule(name: &str, sources: &[&str], tag: &str) -> String {
+        let sources: String = sources
+            .iter()
+            .map(|s| format!("<member>{s}</member>"))
+            .collect();
+        let tag = match tag {
+            "" => String::new(),
+            t => format!("<tag><member>{t}</member></tag>"),
+        };
+        format!(
+            "<pre-rulebase><security><rules><entry name='{name}'><from><member>any</member>\
+             </from><to><member>any</member></to><source>{sources}</source><destination>\
+             <member>any</member></destination><application><member>any</member>\
+             </application><service><member>any</member></service><action>allow</action>\
+             {tag}</entry></rules></security></pre-rulebase>"
+        )
+    }
+
+    /// `shared`, DG-P above DG-A and DG-B. DG-A's rule names objects of
+    /// `shared`, of DG-P, and its own; `shared` has a rule of its own, a
+    /// group that names an address, and a dynamic group.
+    fn tree(filter: &str, more_a: &str) -> Element {
+        let shared = format!(
+            "<shared><address>{}{}{}{}{}{}</address><address-group>\
+             <entry name='g-chain'><static><member>a-chain</member></static></entry>\
+             <entry name='g-dyn'><dynamic><filter>{filter}</filter></dynamic></entry>\
+             </address-group><tag><entry name='t-used'/><entry name='t-dyn'/>\
+             <entry name='t-other'/><entry name='t-unused'/></tag>{}</shared>",
+            addr("a-used", ""),
+            addr("a-unused", ""),
+            addr("a-rule", ""),
+            addr("a-dyn", "t-dyn"),
+            addr("a-chain", ""),
+            addr("a-other", "t-other"),
+            rule("SR", &["a-rule"], ""),
+        );
+        let groups = format!(
+            "<entry name='DG-P'><reference-templates><member>T-P</member>\
+             </reference-templates><address>{}{}</address></entry>\
+             <entry name='DG-A'><address>{}</address>{}{more_a}</entry>\
+             <entry name='DG-B'><address>{}</address>{}</entry>",
+            addr("p-used", ""),
+            addr("p-unused", ""),
+            addr("own-a", ""),
+            rule(
+                "R",
+                &["a-used", "p-used", "g-chain", "g-dyn", "own-a"],
+                "t-used"
+            ),
+            addr("own-b", ""),
+            rule("RB", &["a-used", "own-b"], ""),
+        );
+        xml::parse(&format!(
+            "<config>{shared}<devices><entry name='localhost.localdomain'><device-group>\
+             {groups}</device-group><template><entry name='T-P'><config><devices>\
+             <entry name='localhost.localdomain'><network><interface><loopback><units>\
+             <entry name='loopback.1'><comment>p</comment></entry></units></loopback>\
+             </interface></network></entry></devices></config></entry></template></entry>\
+             </devices><readonly><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG-P'/><entry name='DG-A'><parent-dg>DG-P</parent-dg></entry>\
+             <entry name='DG-B'><parent-dg>DG-P</parent-dg></entry></device-group></entry>\
+             </devices></readonly></config>"
+        ))
+        .unwrap()
+    }
+
+    fn needed(groups: &[&str]) -> Options {
+        Options {
+            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            only_groups: groups.iter().map(|g| g.to_string()).collect(),
+            shared_needed: true,
+            ..Options::default()
+        }
+    }
+
+    fn own(c: &Converted, dir: &str, collection: &str) -> Vec<String> {
+        let file = c
+            .files
+            .iter()
+            .find(|(d, n, _)| d == dir && *n == collection);
+        let items = file.map(|(_, _, i)| i.as_slice()).unwrap_or_default();
+        let mut names: Vec<String> = items
+            .iter()
+            .filter(|v| v["folder"] == json!(dir))
+            .map(|v| v["name"].as_str().unwrap_or_default().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn only_what_the_selection_and_the_kept_rules_name_is_kept_above() {
+        let c = convert(&tree("'t-dyn' or t-none", ""), &needed(&["DG-A"])).unwrap();
+        assert_eq!(
+            own(&c, "All", "addresses"),
+            ["a-chain", "a-dyn", "a-rule", "a-used"]
+        );
+        assert_eq!(own(&c, "All", "address-groups"), ["g-chain", "g-dyn"]);
+        assert_eq!(own(&c, "All", "tags"), ["t-dyn", "t-used"]);
+        assert_eq!(own(&c, "All", "security-rules"), ["SR"]);
+        assert_eq!(own(&c, "DG-P", "addresses"), ["p-used"]);
+        // Template config of a group above keeps today's behavior.
+        assert_eq!(own(&c, "DG-P", "loopback-interfaces").len(), 1);
+        assert_eq!(own(&c, "DG-A", "addresses"), ["own-a"]);
+        assert_eq!(c.report.roles.get("All").copied(), Some(ROLE_NEEDED));
+        assert_eq!(c.report.roles.get("DG-P").copied(), Some(ROLE_NEEDED));
+        assert_eq!(c.report.roles.get("DG-A").copied(), Some(ROLE_SELECTED));
+        let text = c.report.render(false);
+        assert!(
+            text.contains("All (from shared, above a selected device group, needed objects only)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: --shared-needed: folder `All` keeps 8 of its 12 objects, the ones the \
+                 selected folders and the kept rules name, and leaves out 4"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("note: --shared-needed: folder `DG-P` keeps 1 of its 2 objects"),
+            "{text}"
+        );
+        assert!(
+            text.contains("note: the dynamic address group(s) `g-dyn`"),
+            "{text}"
+        );
+        assert!(!text.contains("left out: All/addresses"), "{text}");
+        let verbose = c.report.render(true);
+        assert!(
+            verbose.contains("left out: All/addresses (--shared-needed): `a-other`, `a-unused`\n"),
+            "{verbose}"
+        );
+        assert!(
+            verbose.contains("left out: All/tags (--shared-needed): `t-other`, `t-unused`\n"),
+            "{verbose}"
+        );
+    }
+
+    #[test]
+    fn without_the_flag_the_folders_above_are_converted_in_full() {
+        let opts = Options {
+            shared_needed: false,
+            ..needed(&["DG-A"])
+        };
+        let c = convert(&tree("'t-dyn'", ""), &opts).unwrap();
+        assert_eq!(own(&c, "All", "addresses").len(), 6);
+        assert_eq!(own(&c, "DG-P", "addresses").len(), 2);
+        assert_eq!(c.report.roles.get("All").copied(), Some(ROLE_ABOVE));
+    }
+
+    #[test]
+    fn two_selected_groups_get_one_shared_object_once() {
+        let c = convert(&tree("'t-dyn'", ""), &needed(&["DG-A", "DG-B"])).unwrap();
+        assert_eq!(
+            own(&c, "All", "addresses"),
+            ["a-chain", "a-dyn", "a-rule", "a-used"]
+        );
+        let file = c
+            .files
+            .iter()
+            .find(|(d, n, _)| d == "DG-B" && *n == "addresses")
+            .unwrap();
+        let copies = file
+            .2
+            .iter()
+            .filter(|v| v["name"] == json!("a-used"))
+            .count();
+        assert_eq!(copies, 1);
+    }
+
+    #[test]
+    fn a_filter_that_cannot_be_read_gets_a_warning_and_keeps_nothing_more() {
+        let c = convert(&tree("'t-dyn", ""), &needed(&["DG-A"])).unwrap();
+        assert_eq!(own(&c, "All", "addresses"), ["a-chain", "a-rule", "a-used"]);
+        let text = c.report.render(false);
+        assert!(
+            text.contains(
+                "warning: --shared-needed cannot read the filter of the dynamic address group \
+                 `g-dyn`"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_kept_dynamic_user_group_gets_a_note() {
+        // Fix pass: the group sits in `shared`, its filter's tag is kept,
+        // and the note counts the one kept object with an expression.
+        let root = xml::parse(&format!(
+            "<config><shared><tag><entry name='t-user'/><entry name='t-unused'/></tag>\
+             <dynamic-user-group><entry name='dug'><filter>'t-user'</filter></entry>\
+             </dynamic-user-group></shared><devices><entry name='localhost.localdomain'>\
+             <device-group><entry name='DG-A'><address>{}</address><pre-rulebase><security>\
+             <rules><entry name='R'><from><member>any</member></from><to><member>any</member>\
+             </to><source><member>own-a</member></source><source-user><member>dug</member>\
+             </source-user><destination><member>any</member></destination><application>\
+             <member>any</member></application><service><member>any</member></service>\
+             <action>allow</action></entry></rules></security></pre-rulebase></entry>\
+             </device-group></entry></devices></config>",
+            addr("own-a", "")
+        ))
+        .unwrap();
+        let c = convert(&root, &needed(&["DG-A"])).unwrap();
+        assert_eq!(own(&c, "All", "dynamic-user-groups"), ["dug"]);
+        assert_eq!(own(&c, "All", "tags"), ["t-user"]);
+        let text = c.report.render(false);
+        assert!(
+            text.contains(
+                "note: --shared-needed follows the filters of dynamic user groups and the match \
+                 expressions of HIP profiles only to the HIP objects and tags of the folders \
+                 above, so what 1 kept object(s) name that way otherwise"
+            ),
+            "{text}"
+        );
+    }
+
+    /// sec33: a custom threat signature of `shared` is named by nothing,
+    /// yet every anti-spyware profile whose rules cover its severity uses
+    /// it. `--shared-needed` leaves it out, so the selected firewalls stop
+    /// detecting and dropping that threat: the policy gets weaker and no
+    /// create fails. It must be kept (or the conversion must refuse).
+    #[test]
+    fn sec33_shared_needed_keeps_custom_threat_signatures() {
+        let sig = "<threats><spyware><entry name='6900001'><threatname>c2-beacon</threatname>\
+                   <severity>critical</severity><direction>both</direction><default-action>\
+                   <drop/></default-action></entry></spyware><vulnerability><entry \
+                   name='41999'><threatname>vuln-x</threatname><severity>high</severity>\
+                   <direction>client2server</direction><affected-host><server>yes</server>\
+                   </affected-host><default-action><reset-both/></default-action></entry>\
+                   </vulnerability></threats>";
+        let doc = format!(
+            "<config><shared>{sig}</shared><devices><entry name='localhost.localdomain'>\
+             <device-group><entry name='DG-A'><address>{}</address>{}</entry></device-group>\
+             </entry></devices></config>",
+            addr("own-a", ""),
+            rule("R", &["own-a"], "")
+        );
+        let root = xml::parse(&doc).unwrap();
+        // Fix pass: the signatures stay when a kept object uses a profile
+        // of their kind, so the rule names a profile group with both kinds;
+        // without one they are left out.
+        let with_profiles = doc
+            .replace(
+                "</threats>",
+                "</threats><profiles><spyware><entry name='AS'/></spyware><vulnerability>\
+                 <entry name='VP'/></vulnerability></profiles><profile-group><entry name='PG'>\
+                 <spyware><member>AS</member></spyware><vulnerability><member>VP</member>\
+                 </vulnerability></entry></profile-group>",
+            )
+            .replace(
+                "<action>allow</action>",
+                "<action>allow</action><profile-setting><group><member>PG</member></group>\
+                 </profile-setting>",
+            );
+        let bare = convert(&root, &needed(&["DG-A"])).unwrap();
+        let root = xml::parse(&with_profiles).unwrap();
+        let count = |c: &Converted, collection: &str| {
+            c.files
+                .iter()
+                .filter(|(d, n, _)| d == "All" && *n == collection)
+                .map(|(_, _, i)| i.len())
+                .sum::<usize>()
+        };
+        let full = convert(
+            &root,
+            &Options {
+                shared_needed: false,
+                ..needed(&["DG-A"])
+            },
+        )
+        .unwrap();
+        assert_eq!(count(&full, "anti-spyware-signatures"), 1);
+        assert_eq!(count(&full, "vulnerability-protection-signatures"), 1);
+        assert_eq!(count(&bare, "anti-spyware-signatures"), 0);
+        assert_eq!(count(&bare, "vulnerability-protection-signatures"), 0);
+        let c = convert(&root, &needed(&["DG-A"])).unwrap();
+        assert_eq!(
+            count(&c, "anti-spyware-signatures"),
+            1,
+            "{}",
+            c.report.render(true)
+        );
+        assert_eq!(
+            count(&c, "vulnerability-protection-signatures"),
+            1,
+            "{}",
+            c.report.render(true)
+        );
+    }
+
+    /// sec33: each kept dynamic address group walks every address and
+    /// address group of the folders above, so a config with many dynamic
+    /// groups costs groups times addresses.
+    #[test]
+    fn sec33_shared_needed_with_many_dynamic_groups_converts_in_a_few_seconds() {
+        let mut shared = String::from("<shared><address>");
+        for i in 0..20_000 {
+            shared.push_str(&format!(
+                "<entry name='a{i}'><fqdn>h{i}.example.com</fqdn><tag><member>t{}</member>\
+                 </tag></entry>",
+                i % 100
+            ));
+        }
+        shared.push_str("</address><address-group>");
+        for j in 0..2_000 {
+            shared.push_str(&format!(
+                "<entry name='g{j}'><dynamic><filter>'t{}'</filter></dynamic></entry>",
+                j % 100
+            ));
+        }
+        shared.push_str("</address-group></shared>");
+        let members: Vec<String> = (0..2_000).map(|j| format!("g{j}")).collect();
+        let members: Vec<&str> = members.iter().map(String::as_str).collect();
+        let doc = format!(
+            "<config>{shared}<devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG-A'>{}</entry></device-group></entry></devices></config>",
+            rule("R", &members, "")
+        );
+        let root = xml::parse(&doc).unwrap();
+        let started = std::time::Instant::now();
+        convert(&root, &needed(&["DG-A"])).unwrap();
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
+    }
+
+    /// Mutation review: an anti-spyware profile names the DNS security
+    /// profile of its name, and a `$` value names a variable.
+    #[test]
+    fn mut33_a_spyware_profile_names_its_dns_profile_and_a_dollar_value_a_variable() {
+        let named = named_by("anti-spyware-profiles", &json!({"name": "AS"}));
+        assert!(
+            named
+                .iter()
+                .any(|(to, n)| *to == ["dns-security-profiles"] && n == "AS"),
+            "{named:?}"
+        );
+        let named = named_by("addresses", &json!({"name": "a", "fqdn": "$host"}));
+        assert!(
+            named
+                .iter()
+                .any(|(to, n)| *to == [VARIABLES] && n == "$host"),
+            "{named:?}"
+        );
+    }
+
+    /// Mutation review: a tag that only a kept dynamic group's filter names,
+    /// and that no kept address carries, is kept.
+    #[test]
+    fn mut33_a_tag_only_a_filter_names_is_kept() {
+        let c = convert(&tree("'t-dyn' or 't-unused'", ""), &needed(&["DG-A"])).unwrap();
+        assert_eq!(own(&c, "All", "tags"), ["t-dyn", "t-unused", "t-used"]);
+    }
+
+    /// Mutation review: a bare word in a filter is a tag.
+    #[test]
+    fn mut33_a_bare_word_in_a_filter_is_a_tag() {
+        let c = convert(&tree("t-other or 't-dyn'", ""), &needed(&["DG-A"])).unwrap();
+        let addresses = own(&c, "All", "addresses");
+        assert!(addresses.contains(&"a-other".to_string()), "{addresses:?}");
+        assert!(addresses.contains(&"a-dyn".to_string()), "{addresses:?}");
+        assert!(own(&c, "All", "tags").contains(&"t-other".to_string()));
+    }
+
+    /// Mutation review: a filter with an open parenthesis cannot be read.
+    #[test]
+    fn mut33_a_filter_with_an_open_parenthesis_cannot_be_read() {
+        let c = convert(&tree("('t-dyn'", ""), &needed(&["DG-A"])).unwrap();
+        assert_eq!(own(&c, "All", "addresses"), ["a-chain", "a-rule", "a-used"]);
+        assert!(c
+            .report
+            .render(false)
+            .contains("warning: --shared-needed cannot read the filter"));
+    }
+
+    /// Mutation review: a name resolves in the nearest folder above, so of
+    /// two objects of one name only the nearer one is kept.
+    #[test]
+    fn mut33_a_name_keeps_the_nearest_object_of_that_name() {
+        let root = xml::parse(&format!(
+            "<config><shared><address>{}</address></shared><devices>\
+             <entry name='localhost.localdomain'><device-group>\
+             <entry name='DG-P'><address>{}</address></entry>\
+             <entry name='DG-A'>{}</entry></device-group></entry></devices><readonly>\
+             <devices><entry name='localhost.localdomain'><device-group><entry name='DG-P'/>\
+             <entry name='DG-A'><parent-dg>DG-P</parent-dg></entry></device-group></entry>\
+             </devices></readonly></config>",
+            addr("dup", ""),
+            addr("dup", ""),
+            rule("R", &["dup"], "")
+        ))
+        .unwrap();
+        let c = convert(&root, &needed(&["DG-A"])).unwrap();
+        assert_eq!(own(&c, "DG-P", "addresses"), ["dup"]);
+        assert!(own(&c, "All", "addresses").is_empty());
+    }
+
+    /// Mutation review: the note counts every kept object with an
+    /// expression the walk does not follow, HIP profiles included.
+    #[test]
+    fn mut33_the_expression_note_counts_hip_profiles_too() {
+        let more = "<dynamic-user-group><entry name='dug'><filter>'x'</filter></entry>\
+                    </dynamic-user-group><hip-profiles><entry name='hip'>\
+                    <match>\"HIP-X\"</match></entry></hip-profiles>";
+        let c = convert(&tree("'t-dyn'", more), &needed(&["DG-A"])).unwrap();
+        let text = c.report.render(false);
+        assert!(text.contains("so what 2 kept object(s) name"), "{text}");
+    }
+}
+
+/// Item 33: a folder path in `--map-device-group`, and `--create-parents`.
+#[cfg(test)]
+mod paths33 {
+    use super::*;
+    use crate::import::{self, Consent, Limits, Mode};
+    use crate::json::json;
+    use crate::scratch::Scratch;
+    use crate::sim::{Home, Sim};
+
+    /// `shared` with the address `S`, DG-TOP with `X` and `T`, and DG-CHILD
+    /// below DG-TOP.
+    fn tree() -> Element {
+        xml::parse(
+            "<config><shared><address><entry name='S'><fqdn>s.example.com</fqdn></entry>\
+             </address></shared><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG-TOP'><address><entry name='X'><fqdn>x.example.com</fqdn></entry>\
+             <entry name='T'><fqdn>t.example.com</fqdn></entry></address><address-group>\
+             <entry name='G'><static><member>X</member></static></entry></address-group></entry>\
+             <entry name='DG-CHILD'><address><entry name='C'><fqdn>c.example.com</fqdn>\
+             </entry></address></entry></device-group></entry></devices><readonly><devices>\
+             <entry name='localhost.localdomain'><device-group><entry name='DG-TOP'/>\
+             <entry name='DG-CHILD'><parent-dg>DG-TOP</parent-dg></entry></device-group>\
+             </entry></devices></readonly></config>",
+        )
+        .unwrap()
+    }
+
+    fn mapped(maps: &[(&str, &str)], create: bool) -> Options {
+        Options {
+            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            device_groups: maps
+                .iter()
+                .map(|(f, t)| (f.to_string(), t.to_string()))
+                .collect(),
+            create_parents: create,
+            ..Options::default()
+        }
+    }
+
+    fn definitions(c: &Converted) -> Vec<(String, String)> {
+        let setup = c
+            .files
+            .iter()
+            .find(|(d, _, _)| d == "tenant/setup")
+            .unwrap();
+        let mut out: Vec<(String, String)> = setup
+            .2
+            .iter()
+            .map(|v| {
+                (
+                    v["name"].as_str().unwrap().to_string(),
+                    v["parent"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = list
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn failure(opts: &Options) -> String {
+        match convert(&tree(), opts) {
+            Ok(_) => panic!("converted"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    #[test]
+    fn a_path_puts_the_folder_below_its_next_to_last_element() {
+        let c = convert(&tree(), &mapped(&[("DG-TOP", "Cloud-x/aws")], false)).unwrap();
+        assert_eq!(
+            definitions(&c),
+            pairs(&[("aws", "Cloud-x"), ("DG-CHILD", "aws")])
+        );
+        assert_eq!(c.manifest.filter, ["All", "aws", "DG-CHILD"]);
+        // The folder still sees what `shared` defines.
+        let file = c
+            .files
+            .iter()
+            .find(|(d, n, _)| d == "aws" && *n == "addresses");
+        let names: Vec<(&str, &str)> = file
+            .unwrap()
+            .2
+            .iter()
+            .map(|v| (v["name"].as_str().unwrap(), v["folder"].as_str().unwrap()))
+            .collect();
+        assert!(names.contains(&("S", "All")), "{names:?}");
+    }
+
+    #[test]
+    fn create_parents_defines_every_element_but_the_first_that_exists() {
+        let c = convert(&tree(), &mapped(&[("DG-TOP", "Cloud-x/mid/aws")], true)).unwrap();
+        assert_eq!(
+            definitions(&c),
+            pairs(&[
+                ("Cloud-x", "ngfw-shared"),
+                ("mid", "Cloud-x"),
+                ("aws", "mid"),
+                ("DG-CHILD", "aws")
+            ])
+        );
+        for first in ["ngfw-shared", "All"] {
+            let path = format!("{first}/mid/aws");
+            let c = convert(&tree(), &mapped(&[("DG-TOP", path.as_str())], true)).unwrap();
+            assert_eq!(
+                definitions(&c),
+                pairs(&[("mid", first), ("aws", "mid"), ("DG-CHILD", "aws")]),
+                "{first}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_child_group_takes_a_path_only_below_the_folder_of_its_parent() {
+        let maps = [("DG-TOP", "Cloud-x/aws"), ("DG-CHILD", "aws/kid")];
+        let c = convert(&tree(), &mapped(&maps, false)).unwrap();
+        assert_eq!(
+            definitions(&c),
+            pairs(&[("aws", "Cloud-x"), ("kid", "aws")])
+        );
+        let maps = [("DG-CHILD", "Other/kid")];
+        let e = failure(&mapped(&maps, false));
+        assert!(
+            e.contains("device group `DG-CHILD` is below device group `DG-TOP`"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_bad_path_fails_before_anything_is_written() {
+        for (path, says) in [
+            ("Cloud-x//aws", "an empty element"),
+            ("/aws", "an empty element"),
+            ("Cloud-x/", "an empty element"),
+            ("a/b/a", "names `a` twice"),
+            ("a/b/c/d/e", "has 5 elements"),
+            ("Cl@ud/aws", "does not match the SCM pattern"),
+            (
+                "Mobile Users/aws",
+                "`Mobile Users` is a folder every tenant has",
+            ),
+            ("x/ngfw-shared/aws", "only the first element"),
+        ] {
+            let e = failure(&mapped(&[("DG-TOP", path)], true));
+            assert!(e.contains(says), "{path}: {e}");
+        }
+        let e = failure(&mapped(&[("DG-TOP", "aws")], true));
+        assert!(e.contains("--create-parents"), "{e}");
+    }
+
+    #[test]
+    fn the_depth_warning_and_the_parent_note_count_the_path() {
+        let c = convert(&tree(), &mapped(&[("DG-TOP", "a/b/c/aws")], false)).unwrap();
+        let text = c.report.render(false);
+        assert!(
+            text.contains("warning: folder `DG-CHILD` is at level 5 below `ngfw-shared`"),
+            "{text}"
+        );
+        // One element less puts the child at level 4, which SCM takes.
+        let c = convert(&tree(), &mapped(&[("DG-TOP", "a/b/aws")], false)).unwrap();
+        let text = c.report.render(false);
+        assert!(!text.contains("warning: folder"), "{text}");
+        assert!(!text.contains("goes to `a/b/aws`"), "{text}");
+        let opts = Options {
+            shared_folder: "Cloud-x".to_string(),
+            ..mapped(&[("DG-TOP", "Other/aws")], false)
+        };
+        let text = convert(&tree(), &opts).unwrap().report.render(false);
+        assert!(
+            text.contains(
+                "note: device group `DG-TOP` goes to `Other/aws`, so in the tenant `Other` must \
+                 be `Cloud-x` or a folder below it"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_import_creates_the_parents_first_and_leaves_out_what_all_provides() {
+        let base = Scratch::new("paths33-import");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All")]);
+        sim.seed(
+            "addresses",
+            Home::folder("All"),
+            &json!({"name": "X", "fqdn": "x.example.com"}),
+        );
+        let only = Options {
+            only_groups: vec!["DG-TOP".to_string()],
+            ..mapped(&[("DG-TOP", "Cloud-x/aws")], true)
+        };
+        let dir = base.join("converted");
+        let c = convert(&tree(), &only).unwrap();
+        crate::export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+        };
+        let run = |mode: Mode| {
+            let (mut out, mut notices) = (Vec::new(), Vec::new());
+            let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+            let r = import::run_for(
+                "lab",
+                dir.to_str().unwrap(),
+                &limits,
+                mode,
+                &mut connect,
+                &mut out,
+                &mut notices,
+            );
+            let out = String::from_utf8(out).unwrap();
+            r.unwrap_or_else(|e| panic!("{e:?}\n{out}"));
+            out
+        };
+        let plan = run(Mode::DryRun);
+        let parent = plan.find("create tenant setup/folders/Cloud-x\n");
+        let child = plan.find("create tenant setup/folders/aws\n");
+        assert!(parent.is_some() && parent < child, "{plan}");
+        assert!(plan.contains("create aws/addresses/T\n"), "{plan}");
+        assert!(!plan.contains("create aws/addresses/X\n"), "{plan}");
+        // `G` names `X`, which the new folders list from `All`.
+        assert!(plan.contains("create aws/address-groups/G\n"), "{plan}");
+        assert!(!plan.contains("names `X`"), "{plan}");
+        sim.know(["X", "T", "G", "C"].map(str::to_string));
+        run(Mode::Apply(Consent::Yes));
+        assert!(sim.written().iter().all(|w| w.status < 300));
+        let below = sim.folders_seeing(&Home::folder("Cloud-x"));
+        assert!(below.contains(&"aws".to_string()), "{below:?}");
+    }
+
+    /// A port the tenant's `ngfw-shared` holds is seen two folders down from
+    /// a parent that `--create-parents` defines, so the folder below it
+    /// starts from what the tenant lists above.
+    #[test]
+    fn a_port_taken_above_a_created_parent_holds_back_the_interface() {
+        let base = Scratch::new("paths33-port");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All")]);
+        sim.seed(
+            "ethernet-interfaces",
+            Home::folder("ngfw-shared"),
+            &json!({"name": "$eth-internet", "default_value": "ethernet1/1", "layer3": {}}),
+        );
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/panorama/panorama.xml"
+        );
+        let root = xml::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let opts = Options {
+            only_groups: vec!["DG-BRANCH".to_string()],
+            ..mapped(&[("DG-BRANCH", "Cloud-x/BR")], true)
+        };
+        let dir = base.join("converted");
+        let c = convert(&root, &opts).unwrap();
+        crate::export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+        };
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        let r = import::run_for(
+            "lab",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let out = String::from_utf8(out).unwrap();
+        r.unwrap_or_else(|e| panic!("{e:?}\n{out}"));
+        assert!(
+            !out.contains("create BR/ethernet-interfaces/$ethernet1_1\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("? BR/ethernet-interfaces/$ethernet1_1: the tenant's"),
+            "{out}"
+        );
+    }
+
+    /// Mutation review: an element of a path that is also a folder the
+    /// conversion makes is refused when it would be defined.
+    #[test]
+    fn mut33_a_path_element_that_is_a_converted_folder_is_refused() {
+        let e = failure(&mapped(&[("DG-TOP", "DG-CHILD/aws")], true));
+        assert!(
+            e.contains("`DG-CHILD` of the folder path `DG-CHILD/aws` is also a folder"),
+            "{e}"
+        );
+    }
+
+    /// Mutation review: two paths that put one folder below two parents are
+    /// refused.
+    #[test]
+    fn mut33_two_paths_that_disagree_about_a_parent_are_refused() {
+        let root = xml::parse(
+            "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG-A'/><entry name='DG-B'/></device-group></entry></devices>\
+             </config>",
+        )
+        .unwrap();
+        let opts = mapped(&[("DG-A", "a/x/aws"), ("DG-B", "b/x/gcp")], true);
+        let e = match convert(&root, &opts) {
+            Ok(_) => panic!("converted"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(e.contains("put `x` below both"), "{e}");
+    }
+
+    /// Mutation review: `--create-parents` defines the parents of a top
+    /// device group's path only; a child group's path starts at its
+    /// parent's folder, which the conversion defines already.
+    #[test]
+    fn mut33_create_parents_leaves_the_path_of_a_child_group_alone() {
+        let maps = [("DG-TOP", "Cloud-x/aws"), ("DG-CHILD", "aws/kid")];
+        let c = convert(&tree(), &mapped(&maps, true)).unwrap();
+        assert_eq!(
+            definitions(&c),
+            pairs(&[
+                ("Cloud-x", "ngfw-shared"),
+                ("aws", "Cloud-x"),
+                ("kid", "aws")
+            ])
+        );
+    }
+
+    /// Mutation review: a path that starts at `ngfw-shared` or at `All`
+    /// counts from there, so four levels give no depth warning, also when
+    /// the device groups go below another parent, which counts as level 1.
+    #[test]
+    fn mut33_a_path_from_the_device_group_parent_counts_from_it() {
+        for (parent, path) in [(None, "ngfw-shared/b/c/aws"), (Some("Mid"), "All/b/c/aws")] {
+            let opts = Options {
+                device_group_parent: parent.map(str::to_string),
+                ..mapped(&[("DG-TOP", path)], false)
+            };
+            let text = convert(&tree(), &opts).unwrap().report.render(false);
+            assert!(!text.contains("warning: folder"), "{parent:?}: {text}");
+        }
+    }
+
+    /// Mutation review: with the shared folder `All` every folder sees it,
+    /// so a path gets no note about the shared objects.
+    #[test]
+    fn mut33_a_path_below_all_gets_no_shared_note() {
+        let c = convert(&tree(), &mapped(&[("DG-TOP", "Other/aws")], false)).unwrap();
+        let text = c.report.render(false);
+        assert!(!text.contains("goes to `Other/aws`"), "{text}");
+    }
+
+    /// Mutation review: a child group's path is counted below its parent's
+    /// folder, not from the first element of the path.
+    #[test]
+    fn mut33_a_child_path_is_counted_below_its_parent() {
+        let maps = [("DG-TOP", "a/b/c/aws"), ("DG-CHILD", "aws/kid")];
+        let c = convert(&tree(), &mapped(&maps, false)).unwrap();
+        let text = c.report.render(false);
+        assert!(
+            text.contains("warning: folder `kid` is at level 5 below `ngfw-shared`"),
+            "{text}"
+        );
+    }
+}
+
+/// sec33: security review of the folder paths of item 33.
+#[cfg(test)]
+mod sec33_paths {
+    use super::*;
+
+    /// Two top device groups, DG-A and DG-B.
+    fn two() -> Element {
+        xml::parse(
+            "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG-A'><address><entry name='a'><fqdn>a.example.com</fqdn></entry>\
+             </address></entry><entry name='DG-B'><address><entry name='b'><fqdn>\
+             b.example.com</fqdn></entry></address><pre-rulebase><security><rules>\
+             <entry name='b-allow'><from><member>any</member></from><to><member>any</member>\
+             </to><source><member>any</member></source><destination><member>any</member>\
+             </destination><application><member>any</member></application><service>\
+             <member>any</member></service><action>allow</action></entry></rules>\
+             </security></pre-rulebase></entry></device-group></entry></devices></config>",
+        )
+        .unwrap()
+    }
+
+    fn mapped(maps: &[(&str, &str)], create: bool) -> Options {
+        Options {
+            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            device_groups: maps
+                .iter()
+                .map(|(f, t)| (f.to_string(), t.to_string()))
+                .collect(),
+            create_parents: create,
+            ..Options::default()
+        }
+    }
+
+    /// sec33: `--create-parents` refuses a path element that is a folder
+    /// the conversion makes, but a path without the flag takes it: DG-A's
+    /// folder is defined below DG-B's folder, so an import creates it there
+    /// and DG-A's firewalls get DG-B's rules (`b-allow`) and objects.
+    #[test]
+    fn sec33_a_path_through_another_converted_folder_is_refused_without_create_parents() {
+        let opts = mapped(&[("DG-A", "DG-B/aws")], false);
+        match convert(&two(), &opts) {
+            Err(_) => {}
+            Ok(c) => {
+                let setup = c.files.iter().find(|(d, _, _)| d == "tenant/setup");
+                let defs: Vec<String> = setup
+                    .map(|(_, _, i)| i.iter().map(json::to_string).collect())
+                    .unwrap_or_default();
+                panic!(
+                    "DG-A's folder is placed below the folder of the sibling device group \
+                     DG-B: {defs:?}"
+                );
+            }
+        }
+    }
+
+    /// sec33: the same path, imported: the plan creates DG-B and then
+    /// DG-A's folder `aws` below it, so `aws` inherits DG-B's rule.
+    #[test]
+    fn sec33_an_import_never_creates_a_device_group_folder_below_a_sibling_group() {
+        use crate::import::{self, Limits, Mode};
+        use crate::scratch::Scratch;
+        use crate::sim::Sim;
+        let base = Scratch::new("sec33-sibling");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All")]);
+        // Fix pass: the conversion itself refuses this path now, which is
+        // the safe outcome, so a refused conversion passes too.
+        let Ok(c) = convert(&two(), &mapped(&[("DG-A", "DG-B/aws")], false)) else {
+            return;
+        };
+        let dir = base.join("converted");
+        crate::export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+        };
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        let r = import::run_for(
+            "lab",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let out = String::from_utf8(out).unwrap();
+        if r.is_err() {
+            return;
+        }
+        let creates_below_sibling =
+            out.contains("create tenant setup/folders/aws") && out.contains("+parent: DG-B");
+        assert!(!creates_below_sibling, "{out}");
+    }
+
+    /// sec33: the collision check of `--create-parents` compares folder
+    /// names exactly, while snapshot directories may not differ only in
+    /// letter case. `dg-b` is defined as a new empty parent next to the
+    /// converted folder `DG-B`.
+    #[test]
+    fn sec33_a_path_element_that_differs_from_a_converted_folder_only_in_case_is_refused() {
+        let opts = mapped(&[("DG-A", "dg-b/aws")], true);
+        assert!(
+            convert(&two(), &opts).is_err(),
+            "the parent `dg-b` was defined next to the converted folder `DG-B`"
+        );
+    }
+}
+
+/// Review of item 33 (bugs): `--shared-needed` closure and folder paths.
+#[cfg(test)]
+mod rev33_bugs {
+    use super::*;
+    use crate::json::json;
+
+    const ANY: &str = "<from><member>any</member></from><to><member>any</member></to>\
+                       <destination><member>any</member></destination><application>\
+                       <member>any</member></application><service><member>any</member>\
+                       </service><action>allow</action>";
+
+    /// A config with `shared` holding `shared`, DG-P (a group above)
+    /// holding `p`, and DG-A (below DG-P, the selected one) holding `a`.
+    fn config(shared: &str, p: &str, a: &str) -> Element {
+        xml::parse(&format!(
+            "<config><shared>{shared}</shared><devices><entry name='localhost.localdomain'>\
+             <device-group><entry name='DG-P'>{p}</entry><entry name='DG-A'>{a}</entry>\
+             </device-group></entry></devices><readonly><devices>\
+             <entry name='localhost.localdomain'><device-group><entry name='DG-P'/>\
+             <entry name='DG-A'><parent-dg>DG-P</parent-dg></entry></device-group></entry>\
+             </devices></readonly></config>"
+        ))
+        .unwrap()
+    }
+
+    fn rule_with(inner: &str) -> String {
+        format!(
+            "<pre-rulebase><security><rules><entry name='R'>{ANY}{inner}</entry></rules>\
+             </security></pre-rulebase>"
+        )
+    }
+
+    fn rule_source(source: &str) -> String {
+        rule_with(&format!("<source><member>{source}</member></source>"))
+    }
+
+    fn rule_group(group: &str) -> String {
+        rule_with(&format!(
+            "<source><member>any</member></source><profile-setting><group><member>{group}\
+             </member></group></profile-setting>"
+        ))
+    }
+
+    fn needed() -> Options {
+        Options {
+            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            only_groups: vec!["DG-A".to_string()],
+            shared_needed: true,
+            ..Options::default()
+        }
+    }
+
+    fn items<'c>(c: &'c Converted, dir: &str, collection: &str) -> Vec<&'c Value> {
+        c.files
+            .iter()
+            .find(|(d, n, _)| d == dir && *n == collection)
+            .map(|(_, _, i)| i.iter().filter(|v| v["folder"] == json!(dir)).collect())
+            .unwrap_or_default()
+    }
+
+    fn names(c: &Converted, dir: &str, collection: &str) -> Vec<String> {
+        let mut out: Vec<String> = items(c, dir, collection)
+            .iter()
+            .map(|v| item_key(v))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// A profile group that names an antivirus profile under `virus` gets
+    /// it as `virus_and_wildfire_analysis` from `link_profiles`, which runs
+    /// after `keep_needed`; the profile must not be left out.
+    #[test]
+    fn rev33_needed_keeps_the_antivirus_profile_a_profile_group_names() {
+        let shared = "<profiles><virus><entry name='AV'><decoder><entry name='http'>\
+                      <action>reset-both</action></entry></decoder></entry></virus></profiles>\
+                      <profile-group><entry name='PG'><virus><member>AV</member></virus>\
+                      </entry></profile-group>";
+        let c = convert(&config(shared, "", &rule_group("PG")), &needed()).unwrap();
+        let pg = items(&c, "All", "profile-groups");
+        assert_eq!(pg.len(), 1);
+        assert_eq!(pg[0]["virus_and_wildfire_analysis"], json!(["AV"]));
+        assert_eq!(names(&c, "All", "wildfire-anti-virus-profiles"), ["AV"]);
+    }
+
+    /// A data filtering profile names its data objects in `rules.data_object`,
+    /// which is no registry reference; a kept profile needs them.
+    #[test]
+    fn rev33_needed_keeps_the_data_object_a_data_filtering_profile_names() {
+        let shared = "<profiles><data-objects><entry name='DO'><pattern-type><predefined>\
+                      <pattern><entry name='credit-card-numbers'><file-type><member>any\
+                      </member></file-type></entry></pattern></predefined></pattern-type>\
+                      </entry></data-objects><data-filtering><entry name='DF'><rules>\
+                      <entry name='r1'><data-object>DO</data-object><application><member>any\
+                      </member></application><file-type><member>any</member></file-type>\
+                      <direction>both</direction><alert-threshold>1</alert-threshold>\
+                      <block-threshold>5</block-threshold><log-severity>high</log-severity>\
+                      </entry></rules></entry></data-filtering></profiles><profile-group>\
+                      <entry name='PG'><data-filtering><member>DF</member></data-filtering>\
+                      </entry></profile-group>";
+        let c = convert(&config(shared, "", &rule_group("PG")), &needed()).unwrap();
+        assert_eq!(names(&c, "All", "data-filtering-profiles"), ["DF"]);
+        assert_eq!(names(&c, "All", "data-objects"), ["DO"]);
+    }
+
+    /// A DNS security profile (from an anti-spyware profile's
+    /// `botnet-domains`) names external dynamic lists by its `lists` entry
+    /// names; a kept profile needs them.
+    #[test]
+    fn rev33_needed_keeps_the_list_a_dns_security_profile_names() {
+        let shared = "<external-list><entry name='EDL-D'><type><domain><url>\
+                      https://lists.example.com/d.txt</url><recurring><hourly/></recurring>\
+                      </domain></type></entry></external-list><profiles><spyware>\
+                      <entry name='AS'><botnet-domains><lists><entry name='EDL-D'><action>\
+                      <block/></action><packet-capture>disable</packet-capture></entry></lists>\
+                      </botnet-domains></entry></spyware></profiles><profile-group>\
+                      <entry name='PG'><spyware><member>AS</member></spyware></entry>\
+                      </profile-group>";
+        let c = convert(&config(shared, "", &rule_group("PG")), &needed()).unwrap();
+        let dns = items(&c, "All", "dns-security-profiles");
+        assert_eq!(dns.len(), 1, "precondition: the DNS profile is kept");
+        assert_eq!(
+            dns[0]["botnet_domains"]["lists"][0]["name"],
+            json!("EDL-D"),
+            "precondition: the DNS profile lists the EDL"
+        );
+        assert_eq!(names(&c, "All", "external-dynamic-lists"), ["EDL-D"]);
+    }
+
+    /// A dynamic address group of `shared` matches, in the selected folder,
+    /// the tagged addresses of every folder above it, DG-P's too; only the
+    /// line of the group's own folder is searched.
+    #[test]
+    fn rev33_needed_keeps_tagged_addresses_of_a_group_between_shared_and_the_selection() {
+        let shared = "<tag><entry name='t'/></tag><address-group><entry name='g-dyn'>\
+                      <dynamic><filter>'t'</filter></dynamic></entry></address-group>";
+        let p = "<address><entry name='p-dyn'><fqdn>p.example.com</fqdn><tag><member>t\
+                 </member></tag></entry></address>";
+        let c = convert(&config(shared, p, &rule_source("g-dyn")), &needed()).unwrap();
+        assert_eq!(names(&c, "All", "address-groups"), ["g-dyn"]);
+        assert_eq!(names(&c, "DG-P", "addresses"), ["p-dyn"]);
+    }
+
+    /// A log match list acts by itself, as a rule does: nothing names it,
+    /// so `--shared-needed` always leaves out the ones `shared` defines,
+    /// and with them the server profiles only they name.
+    #[test]
+    fn rev33_needed_keeps_the_log_match_lists_of_shared() {
+        let shared = "<log-settings><syslog><entry name='SYS'><server><entry name='s1'>\
+                      <server>192.0.2.80</server></entry></server></entry></syslog><system>\
+                      <match-list><entry name='SYS-CRITICAL'><filter>(severity geq critical)\
+                      </filter><send-syslog><member>SYS</member></send-syslog></entry>\
+                      </match-list></system></log-settings>";
+        let c = convert(&config(shared, "", &rule_source("any")), &needed()).unwrap();
+        assert_eq!(names(&c, "All", "system-match-list"), ["SYS-CRITICAL"]);
+        assert_eq!(names(&c, "All", "syslog-server-profiles"), ["SYS"]);
+    }
+
+    fn two_groups() -> Element {
+        xml::parse(
+            "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG-TOP'/><entry name='DG-CHILD'/></device-group></entry></devices>\
+             <readonly><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG-TOP'/><entry name='DG-CHILD'><parent-dg>DG-TOP</parent-dg>\
+             </entry></device-group></entry></devices></readonly></config>",
+        )
+        .unwrap()
+    }
+
+    fn mapped(to: &str, create: bool) -> Options {
+        Options {
+            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            device_groups: vec![("DG-TOP".to_string(), to.to_string())],
+            create_parents: create,
+            ..Options::default()
+        }
+    }
+
+    /// Without `--create-parents`, a path element is not checked against
+    /// the folders the conversion makes. `DG-TOP=DG-CHILD/top` defines `top`
+    /// below `DG-CHILD` and `DG-CHILD` (below DG-TOP) below `top`: a loop.
+    #[test]
+    fn rev33_a_path_through_a_converted_folder_is_refused_without_create_parents() {
+        match convert(&two_groups(), &mapped("DG-CHILD/top", false)) {
+            Err(_) => {}
+            Ok(c) => {
+                let setup = c
+                    .files
+                    .iter()
+                    .find(|(d, _, _)| d == "tenant/setup")
+                    .unwrap();
+                let defs: Vec<(String, String)> = setup
+                    .2
+                    .iter()
+                    .map(|v| {
+                        (
+                            v["name"].as_str().unwrap().to_string(),
+                            v["parent"].as_str().unwrap().to_string(),
+                        )
+                    })
+                    .collect();
+                panic!("converted with the folder definitions {defs:?}");
+            }
+        }
+    }
+
+    /// With `--create-parents`, the check against converted folders is
+    /// exact: `dg-child` is defined next to the converted `DG-CHILD`.
+    #[test]
+    fn rev33_create_parents_refuses_an_element_that_differs_from_a_converted_folder_in_case() {
+        assert!(
+            convert(&two_groups(), &mapped("dg-child/top", true)).is_err(),
+            "a parent `dg-child` next to the converted folder `DG-CHILD`"
+        );
+    }
+}
+
+/// Review of item 33 (bugs): objects a folder above provides.
+#[cfg(test)]
+mod rev33_provided {
+    use super::*;
+    use crate::diff;
+    use crate::scratch::Scratch;
+    use crate::sim::{Home, Sim};
+
+    fn dg(inner: &str) -> Element {
+        xml::parse(&format!(
+            "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG'>{inner}</entry></device-group></entry></devices></config>"
+        ))
+        .unwrap()
+    }
+
+    fn opts(folder: Option<&str>) -> Options {
+        Options {
+            shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+            device_groups: folder
+                .map(|f| vec![("DG".to_string(), f.to_string())])
+                .unwrap_or_default(),
+            ..Options::default()
+        }
+    }
+
+    fn sim(existing: bool) -> Sim {
+        let mut folders = vec![("All", ""), ("ngfw-shared", "All")];
+        if existing {
+            folders.push(("Existing", "ngfw-shared"));
+        }
+        Sim::new(&folders)
+    }
+
+    fn written(base: &Scratch, root: &Element, opts: &Options) -> std::path::PathBuf {
+        let dir = base.join("converted");
+        let c = convert(root, opts).unwrap();
+        crate::export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        dir
+    }
+
+    fn diff_of(sim: &Sim, dir: &std::path::Path) -> String {
+        let mut out = Vec::new();
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        diff::run_in(
+            dir.to_str().unwrap(),
+            "tenant:lab",
+            &[],
+            &[],
+            &[],
+            &mut connect,
+            &mut out,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// Both sides hold the placeholder at a secret path, so `written_form`
+    /// cannot tell two lists with different passwords apart, and the line
+    /// says `same content`. Before item 33 the import said that the object
+    /// holds a secret and is to be created by hand.
+    #[test]
+    fn rev33_an_object_with_a_secret_is_never_provided_with_the_same_content() {
+        let base = Scratch::new("rev33-secret");
+        let sim = sim(true);
+        let root = dg("<external-list><entry name='E'><type><ip><url>\
+                       https://lists.example.com/e.txt</url><recurring><five-minute/>\
+                       </recurring><auth><username>u</username><password>-AQ==panorama\
+                       </password></auth></ip></type></entry></external-list>");
+        let c = convert(&root, &opts(Some("Existing"))).unwrap();
+        let mut edl = c
+            .files
+            .iter()
+            .find(|(d, n, _)| d == "Existing" && *n == "external-dynamic-lists")
+            .map(|(_, _, i)| i[0].clone())
+            .expect("precondition: the list is converted");
+        let fields = edl.as_object_mut().unwrap();
+        fields.remove("folder");
+        fields
+            .get_mut("type")
+            .and_then(|t| t.get_mut("ip"))
+            .and_then(|t| t.get_mut("auth"))
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("password".into(), "tenant-password".into());
+        sim.seed("external-dynamic-lists", Home::folder("All"), &edl);
+        let dir = written(&base, &root, &opts(Some("Existing")));
+        let text = diff_of(&sim, &dir);
+        assert!(
+            text.contains("Existing/external-dynamic-lists/E"),
+            "precondition: the list is compared\n{text}"
+        );
+        assert!(
+            !text.contains("= Existing/external-dynamic-lists/E"),
+            "a secret that may differ is reported as the same content\n{text}"
+        );
+    }
+
+    /// The tenant side of a diff now reads the first folder above a folder
+    /// the tenant lacks. That folder is in no converted manifest, so it
+    /// gets a `?` line of its own, which a diff without any new flag did
+    /// not print before item 33.
+    #[test]
+    fn rev33_the_folder_read_above_a_new_folder_adds_no_question_line() {
+        let base = Scratch::new("rev33-question");
+        let sim = sim(false);
+        let root = dg("<address><entry name='Z'><fqdn>z.example.com</fqdn></entry></address>");
+        let dir = written(&base, &root, &opts(None));
+        let text = diff_of(&sim, &dir);
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.starts_with("? ") && l.contains("ngfw-shared")),
+            "{text}"
+        );
+    }
+
+    /// `provider` reads the converted folder's file again for every object
+    /// that only the converted side holds, and the tenant listing once
+    /// more, so a large device group is compared in quadratic time.
+    #[test]
+    fn rev33_a_large_device_group_is_compared_in_a_few_seconds() {
+        let base = Scratch::new("rev33-scale");
+        let sim = sim(true);
+        let entries: String = (0..2000)
+            .map(|n| format!("<entry name='a{n}'><fqdn>a{n}.example.com</fqdn></entry>"))
+            .collect();
+        let dir = written(
+            &base,
+            &dg(&format!("<address>{entries}</address>")),
+            &opts(Some("Existing")),
+        );
+        let started = std::time::Instant::now();
+        let text = diff_of(&sim, &dir);
+        let took = started.elapsed();
+        assert!(text.contains("D Existing/addresses/a1999"), "{text}");
+        assert!(took.as_secs() < 20, "the diff took {took:?}");
     }
 }

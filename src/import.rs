@@ -53,7 +53,7 @@ const CONTEXT_LINES: usize = 2;
 
 /// Fields a snapshot keeps that the API's request schema does not have (see
 /// "Strip keys" in CLAUDE.md). They are left out of a write body.
-const NOT_WRITTEN: &[&str] = &["override_loc", "override_type"];
+use diff::NOT_WRITTEN;
 
 /// The folder or snippet a write names. For a folder it is the name in
 /// the planned body, which is the folder's listed name for a collection
@@ -202,7 +202,10 @@ fn strings_at<'v>(value: &'v Value, path: &str, found: &mut Vec<&'v str>) {
 
 /// The names `value`, an object of `collection`, refers to, each with the
 /// reference that holds it: the collection's own `refs` and `tag`.
-fn references<'v>(collection: &str, value: &'v Value) -> Vec<(&'static Reference, &'v str)> {
+pub(crate) fn references<'v>(
+    collection: &str,
+    value: &'v Value,
+) -> Vec<(&'static Reference, &'v str)> {
     let own: &'static [Reference] = match client::collection_named(collection) {
         Some((_, c)) => c.refs,
         None => &[],
@@ -462,6 +465,91 @@ fn body(c: &Collection, value: &Value) -> Value {
     }
     c.drop_refused_empties(&mut body);
     body
+}
+
+/// The names of the provided objects of one place and kind, and the
+/// collections that provide them.
+type ProvidedNames<'a> = (Vec<String>, BTreeSet<&'a str>);
+
+/// One note per folder, collection, and kind for the objects of a
+/// converted snapshot that the tenant already lists in their folder,
+/// defined in a folder above or in a snippet (`Item::Provided`), with the
+/// count and the first names. The copies a lower folder lists get none.
+fn provided_notes(report: &diff::Report, shown: &str) -> Vec<String> {
+    // (folder, collection, kind) to names; kind 0 is the same content, 1
+    // other content, and 2 a name the other collection of a pair holds.
+    let mut found: BTreeMap<(&str, &str, u8), ProvidedNames> = BTreeMap::new();
+    for item in &report.items {
+        let Item::Provided {
+            place,
+            key,
+            by_collection,
+            same,
+            locked,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        if key.object.folder != place.folder || key.object.snippet.is_some() {
+            continue;
+        }
+        let kind = match (*same, *by_collection == place.collection, *locked) {
+            (true, _, false) => 0,
+            (true, _, true) => 3,
+            (false, true, _) => 1,
+            (false, false, _) => 2,
+        };
+        let entry = found
+            .entry((place.folder.as_str(), place.collection, kind))
+            .or_default();
+        entry.0.push(key.object.name.clone().unwrap_or_default());
+        entry.1.insert(by_collection);
+    }
+    let mut notes = Vec::new();
+    for ((folder, collection, kind), (names, partners)) in found {
+        let n = names.len();
+        let mut shown_names: Vec<String> = names
+            .iter()
+            .take(3)
+            .map(|n| format!("`{}`", printable(n)))
+            .collect();
+        if n > 3 {
+            shown_names.push(format!("and {} more", n - 3));
+        }
+        let names = shown_names.join(", ");
+        let subject = format!(
+            "{}/{collection}: {n} object(s) ({names})",
+            printable(folder)
+        );
+        notes.push(match kind {
+            0 => format!(
+                "{subject} that the tenant already lists in this folder, defined in a folder \
+                 above or in a snippet, with the same content; not created"
+            ),
+            1 => format!(
+                "{subject} that the tenant lists in this folder from a folder above or a snippet \
+                 with other content; creating them here would override those, so they are not \
+                 created (--override-inherited creates them), and what names them is held back"
+            ),
+            3 => format!(
+                "{subject} that the tenant already lists in this folder from a predefined or \
+                 read-only snippet with the same content; not created, and that content can \
+                 change with content updates"
+            ),
+            _ => {
+                let partners: Vec<&str> = partners.into_iter().collect();
+                format!(
+                    "{subject} whose name the tenant lists in this folder in {} from a folder \
+                     above or a snippet; the API refuses a name that the other collection holds \
+                     in the same folder, and across folders this was not tried, so {shown} \
+                     gets no create for them, and what names them is held back",
+                    partners.join(", ")
+                )
+            }
+        });
+    }
+    notes
 }
 
 /// For a rule collection, the rulebase it holds and the name of the
@@ -818,6 +906,7 @@ pub fn plan_in(
 /// snapshot holds snippets and no folder, operations are planned only for
 /// those snippets and their definitions (`diff::compare_selected`); the
 /// folders the tenant side holds serve the reference checks alone.
+#[cfg(test)]
 pub fn plan_for(
     live: &Snapshot,
     snap: &Snapshot,
@@ -825,6 +914,21 @@ pub fn plan_for(
     tree: &Tree,
     collections: Option<&[&'static Collection]>,
     snippets: &[String],
+) -> Result<Plan> {
+    plan_with(live, snap, ids, tree, (collections, snippets), false)
+}
+
+/// As `plan_for`. With `override_inherited` (`--override-inherited`), an
+/// object of a converted snapshot that a folder above or a snippet of the
+/// tenant provides with other content is created as before item 33, so it
+/// overrides that object; without it, it gets a note and no create.
+pub fn plan_with(
+    live: &Snapshot,
+    snap: &Snapshot,
+    ids: &IdMap,
+    tree: &Tree,
+    (collections, snippets): (Option<&[&'static Collection]>, &[String]),
+    override_inherited: bool,
 ) -> Result<Plan> {
     // A rule that changes its rulebase is deleted right before it is
     // created again. When that create may be refused, the pair is held
@@ -835,7 +939,8 @@ pub fn plan_for(
     // in turn. Each pass only adds to what is held back, so the loop ends.
     let mut held_back = HeldBack::default();
     loop {
-        let (plan, risky) = plan_pass(live, snap, ids, tree, collections, snippets, &held_back)?;
+        let scope = (collections, snippets, override_inherited);
+        let (plan, risky) = plan_pass(live, snap, ids, tree, scope, &held_back)?;
         let before = held_back.len();
         held_back.extend(risky);
         if held_back.len() == before {
@@ -856,6 +961,10 @@ struct Dependent {
     names: String,
     /// Why the named object is not created, as a note says it.
     cause: String,
+    /// The named object is not created because a folder above holds one of
+    /// its name with other content or in the other collection of a pair
+    /// that shares names: this write would use the tenant's object.
+    shadowed: bool,
 }
 
 /// What one pass of the planner found that the next pass must leave out.
@@ -898,8 +1007,7 @@ fn plan_pass(
     snap: &Snapshot,
     ids: &IdMap,
     tree: &Tree,
-    collections: Option<&[&'static Collection]>,
-    snippets: &[String],
+    (collections, snippets, override_inherited): (Option<&[&'static Collection]>, &[String], bool),
     held_back: &HeldBack,
 ) -> Result<(Plan, HeldBack)> {
     let mut risky = HeldBack::default();
@@ -920,6 +1028,31 @@ fn plan_pass(
     // The collections of a snippet that are compared and planned.
     let of_snippets: Vec<&'static Collection> = client::snippet_collections(&in_scope);
     let mut report = diff::compare_selected(live, snap, &[], snippets, &in_scope, whole)?;
+    // An object a folder above provides with other content overrides that
+    // object when it is created; only `--override-inherited` asks for that.
+    if override_inherited {
+        for item in &mut report.items {
+            if let Item::Provided {
+                place,
+                key,
+                value,
+                by_collection,
+                same: false,
+                ..
+            } = item
+            {
+                if *by_collection == place.collection {
+                    *item = Item::Added {
+                        place: place.clone(),
+                        key: key.clone(),
+                        value: value.clone(),
+                        position: None,
+                    };
+                }
+            }
+        }
+    }
+    let provided_notes = provided_notes(&report, snap.shown());
     // A converted snapshot only creates: an object the tenant already holds
     // with other content is not updated, because a whole-object PUT would
     // drop every field the converted config does not have. It gets one note
@@ -953,6 +1086,7 @@ fn plan_pass(
         Which::B => snap.shown(),
     };
     let mut notes: Vec<String> = left_as_is;
+    notes.extend(provided_notes);
     let mut problems: Vec<String> = Vec::new();
     for side in [live, snap] {
         if side
@@ -1017,11 +1151,16 @@ fn plan_pass(
         folder_definitions.iter().find(named)
     };
     let mut new_folders: Vec<(String, String)> = Vec::new();
+    // A converted snapshot also defines folders it holds no config of (the
+    // parents `convert --create-parents` adds), which pass on what the
+    // tenant lists above them to the converted folders below.
+    let converted = snap.manifest().converted_from.is_some();
     for at in created_in(scope::SETUP_FOLDERS) {
         let parent = definition(&at.name)
             .and_then(|v| v.get("parent"))
             .and_then(Value::as_str);
-        if let (Some(parent), true) = (parent, snap.manifest().folder(&at.name).is_some()) {
+        let held = converted || snap.manifest().folder(&at.name).is_some();
+        if let (Some(parent), true) = (parent, held) {
             new_folders.push((at.name.clone(), config_name(parent)));
         }
     }
@@ -1754,6 +1893,30 @@ fn plan_pass(
             .get(&this)
             .filter(|_| kind != Kind::Delete)
         {
+            if d.shadowed {
+                note_once(format!(
+                    "{label}: its `{}` names `{}`, which {}; creating this would make it use \
+                     the tenant's object, so this {} is not planned either",
+                    d.field,
+                    printable(&d.names),
+                    d.cause,
+                    match kind {
+                        Kind::Create => "create",
+                        _ => "update",
+                    }
+                ));
+                let names = format!(
+                    "its `{}` names `{}`, which {}",
+                    d.field,
+                    printable(&d.names),
+                    d.cause
+                );
+                match kind {
+                    Kind::Create => not_created.insert(this, names),
+                    _ => not_updated.insert(label.clone(), names),
+                };
+                continue;
+            }
             let names = format!(
                 "its `{}` names `{}`, which this plan does not create",
                 d.field,
@@ -2467,9 +2630,57 @@ fn plan_pass(
         .filter(|at| collection_named(at.collection).1.rulebase().is_some())
         .map(|at| (at.collection, at.folder.as_str(), at.name.as_str()))
         .collect();
+    // The objects a converted snapshot holds that are not created because a
+    // folder above holds one of their name with other content, or in the
+    // other collection of a pair that shares names. A write that names one
+    // would use the tenant's object, so it is held back with it.
+    let mut shadowed: BTreeMap<&str, Vec<(&str, &'static str, String)>> = BTreeMap::new();
+    for item in &report.items {
+        let Item::Provided {
+            place,
+            key,
+            by_collection,
+            same: false,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let Some(name) = key.object.name.as_deref() else {
+            continue;
+        };
+        if key.object.folder != place.folder || key.object.snippet.is_some() {
+            continue;
+        }
+        let cause = match *by_collection == place.collection {
+            true => "a folder above holds with other content".to_string(),
+            false => format!("a folder above holds as an object of {by_collection}"),
+        };
+        shadowed
+            .entry(name)
+            .or_default()
+            .push((place.folder.as_str(), place.collection, cause));
+    }
     for p in pending.iter().filter(|p| p.kind != Kind::Delete) {
         let at = at_of(&p.op);
         for (reference, name) in references(at.collection, &p.value) {
+            let shadow = shadowed
+                .get(name)
+                .into_iter()
+                .flatten()
+                .find(|(home, c, _)| reference.to.contains(c) && can_name(&at.folder, home));
+            if let Some((_, _, cause)) = shadow {
+                risky
+                    .dependents
+                    .entry((at.folder.clone(), at.collection, at.name.clone()))
+                    .or_insert(Dependent {
+                        field: reference.field,
+                        names: name.to_string(),
+                        cause: cause.clone(),
+                        shadowed: true,
+                    });
+                continue;
+            }
             let mut in_snapshot = false;
             let mut tenant_read = true;
             // A collection neither side holds (one that is read on request
@@ -2524,6 +2735,7 @@ fn plan_pass(
                             field: reference.field,
                             names: name.to_string(),
                             cause: cause.clone(),
+                            shadowed: false,
                         });
                 }
                 notes.push(format!(
@@ -5124,28 +5336,6 @@ fn send_tenant(
     }
 }
 
-/// The parent of each folder the snapshot defines (`tenant/setup`). The
-/// import pull follows them from a folder the tenant lacks to the first
-/// folder above it that the tenant has (`export::Wanted::parents`).
-fn defined_parents(snap: &Snapshot) -> Result<BTreeMap<String, String>> {
-    let mut parents = BTreeMap::new();
-    let folders = scope::SETUP.collections.iter().find(|c| c.is_folders);
-    let Some(c) = folders else {
-        return Ok(parents);
-    };
-    for item in snap.tenant_listing(&scope::SETUP, c)?.unwrap_or_default() {
-        let name = item.get("name").and_then(Value::as_str);
-        let parent = c
-            .parent_key
-            .and_then(|k| item.get(k))
-            .and_then(Value::as_str);
-        if let (Some(name), Some(parent)) = (name, parent) {
-            parents.insert(name.to_string(), parent.to_string());
-        }
-    }
-    Ok(parents)
-}
-
 /// Sends one operation. A move of a created rule, or to below one, takes
 /// that rule's id from `created`, where the answer to its create put it.
 fn send(
@@ -5487,6 +5677,10 @@ pub struct Limits<'a> {
     /// left that content out (`--with-predefined`). Without it the tenant
     /// is read as the snapshot was written.
     pub with_predefined: bool,
+    /// Create an object of a converted snapshot also when a folder above or
+    /// a snippet of the tenant provides one of its name with other content
+    /// (`--override-inherited`).
+    pub override_inherited: bool,
 }
 
 /// As `run_for` without `--collection`.
@@ -5505,6 +5699,7 @@ pub fn run(
         collections: &[],
         snippets: &[],
         with_predefined: false,
+        override_inherited: false,
     };
     run_for(tenant_name, from, &limits, mode, connect, out, notices)
 }
@@ -5575,7 +5770,7 @@ pub fn run_for(
         snippets: None,
         tenant_with_folders: snap.limited_with_tenant(),
         only_snippets: Vec::new(),
-        parents: defined_parents(&snap)?,
+        parents: snap.defined_parents()?,
         exact_folders: false,
         predefined: limits.with_predefined || snap.manifest().without_predefined.is_none(),
     }
@@ -5604,7 +5799,9 @@ pub fn run_for(
         })
         .collect();
     let snap = snap.with_listed_definitions(&listed)?;
-    let mut plan = plan_for(&live, &snap, &ids, &tree, named.as_deref(), limits.snippets)?;
+    let scope = (named.as_deref(), limits.snippets);
+    let over = limits.override_inherited;
+    let mut plan = plan_with(&live, &snap, &ids, &tree, scope, over)?;
     // A plan that deletes something checks the references from the rules
     // of the locked snippets too, which a tenant read without predefined
     // content did not read: they are read now and the plan is made again.
@@ -5622,7 +5819,7 @@ pub fn run_for(
             read.push((name, rules));
         }
         live = live.with_snippet_rules(read);
-        plan = plan_for(&live, &snap, &ids, &tree, named.as_deref(), limits.snippets)?;
+        plan = plan_with(&live, &snap, &ids, &tree, scope, over)?;
     }
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
@@ -14828,6 +15025,7 @@ mod tests {
                 collections: &collections,
                 snippets: &[],
                 with_predefined: false,
+                override_inherited: false,
             };
             let (mut out, mut notices) = (Vec::new(), Vec::new());
             let result = run_for(

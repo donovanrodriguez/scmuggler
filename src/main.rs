@@ -207,6 +207,13 @@ enum Command {
         /// the snapshot was written. Predefined content is never written
         #[arg(long)]
         with_predefined: bool,
+        /// For a converted snapshot: also create an object that the tenant
+        /// already lists in its folder with other content, defined in a
+        /// folder above or in a snippet, so the new one overrides it.
+        /// Without it such an object gets a note and no create; one with the
+        /// same content is never created
+        #[arg(long)]
+        override_inherited: bool,
         /// Send the plan to the tenant after printing it. Asks for a `y` when
         /// run in a terminal; anywhere else it also needs --yes. Stops at
         /// the first operation that fails and reports what was applied.
@@ -259,9 +266,16 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         device_group_parent: Option<String>,
         /// Put a device group into a folder of another name (repeatable):
-        /// <device group>=<folder>
+        /// <device group>=<folder>. The folder may be a path, A/B/C, which
+        /// puts the folder C below B in the tenant
         #[arg(long = "map-device-group", value_name = "FROM=TO")]
         map_device_groups: Vec<String>,
+        /// Also define the folders of a --map-device-group path above the
+        /// device group's folder, so an import creates them when the tenant
+        /// lacks them. The first one is defined below the device-group
+        /// parent, unless it is the root, the shared folder, or that parent
+        #[arg(long, requires = "map_device_groups")]
+        create_parents: bool,
         /// Put this text in front of the folder name of every device group
         /// that --map-device-group does not name
         #[arg(long, value_name = "TEXT", default_value = "")]
@@ -276,6 +290,12 @@ enum Command {
         /// kept so the selected folders have a place
         #[arg(long, requires = "device_groups")]
         device_group_only: bool,
+        /// With --device-group, keep of `shared` and of the device groups
+        /// above the selected ones their rules and only the objects that the
+        /// selected folders and those rules name, followed through groups,
+        /// profile groups, tags, and the tags of dynamic address groups
+        #[arg(long, requires = "device_groups", conflicts_with = "device_group_only")]
+        shared_needed: bool,
         /// List every part and field of the config that was not converted,
         /// with the reason
         #[arg(long)]
@@ -454,9 +474,11 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             shared_parent,
             device_group_parent,
             map_device_groups,
+            create_parents,
             device_group_prefix,
             device_groups,
             device_group_only,
+            shared_needed,
             verbose,
         } => panorama::run(
             &from,
@@ -469,6 +491,8 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
                 prefix: device_group_prefix,
                 only_groups: device_groups,
                 selected_only: device_group_only,
+                shared_needed,
+                create_parents,
             },
             verbose,
         ),
@@ -479,6 +503,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             collections,
             snippets,
             with_predefined,
+            override_inherited,
             apply,
             yes,
             jobs,
@@ -505,6 +530,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
                     collections: &collections,
                     snippets: &snippets,
                     with_predefined,
+                    override_inherited,
                 },
                 mode,
                 &mut connect,

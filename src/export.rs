@@ -824,7 +824,10 @@ pub fn pull(
             .iter()
             .find(|f| f.name == name || f.listed_as.as_deref() == Some(name))
     };
-    for name in only.iter().filter(|_| descend) {
+    for name in only
+        .iter()
+        .filter(|_| descend || !wanted.parents.is_empty())
+    {
         let mut at = name.as_str();
         let mut steps = 0;
         while known(at).is_none() && steps <= wanted.parents.len() {

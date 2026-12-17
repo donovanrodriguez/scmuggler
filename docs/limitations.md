@@ -84,6 +84,28 @@ mislead.
   template objects that only its own firewalls get are left out, with a
   `note:` line that counts them. One leaf device group was imported into a
   lab tenant both ways; a selection of several device groups was not.
+- `convert --shared-needed` follows the reference fields scmuggler knows,
+  tags, `$` variable names, the tags in the filter of a dynamic address
+  group, a few fields no reference covers, and the HIP objects and tags in
+  the expressions of dynamic user groups and HIP profiles. An object named
+  in another way, or in a field scmuggler does not follow, is left out, and
+  the tenant must have it. A custom threat signature is kept only when a
+  kept object uses a profile of its kind. It was built against unit tests
+  and the model tenant and was never imported into a tenant.
+- An import of a converted snapshot does not create an object that a folder
+  above or a snippet of the tenant provides under the same name. That the
+  API then takes what names that object in the new folder was seen with the
+  model tenant only. That the API refuses an address and an address group of
+  one name in two folders of one line was not tried; such a create is left
+  out to be safe, and so is what names it. What names an object a folder
+  above holds with other content is held back with that object, also when
+  the converted config only meant its own copy. A folder path and
+  `--create-parents` were built against unit tests and the model tenant
+  only.
+- The check of a converted object against the tenant looks at the copy of
+  the place only. A device group that defines an object whose name a folder
+  above it in the conversion also defines counts as overriding it on
+  purpose, and its object is created as before.
 - The 157 collections under [Collections](collections.md), the folder, snippet, and label
   definitions, the two AI Security collections, and the 19 collections under
   [Other tenant-level products](tenant-level.md#other-tenant-level-products) are handled. Not handled:

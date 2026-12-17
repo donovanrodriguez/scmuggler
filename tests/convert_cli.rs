@@ -307,7 +307,8 @@ fn a_bad_device_group_mapping_fails_before_anything_is_written() {
     for (map, expected) in [
         ("DG-BRANCH", "takes FROM=TO with two names"),
         ("NOPE=x", "`NOPE`, which is no device group of this config"),
-        ("DG-BRANCH=bad/name", "do not match the SCM pattern"),
+        // A `/` makes a folder path since item 33.
+        ("DG-BRANCH=bad:name", "do not match the SCM pattern"),
     ] {
         let result = run(&[
             "convert",
@@ -433,4 +434,110 @@ fn a_device_group_can_be_converted_alone() {
         text(&usage.stderr)
     );
     assert!(!out.exists());
+}
+
+/// `--shared-needed` (item 33) keeps of the folders above a selected
+/// device group the objects the selection names. It needs
+/// `--device-group` and is a usage error next to `--device-group-only`.
+#[test]
+fn the_needed_objects_of_shared_can_be_kept_alone() {
+    let base = scratch("needed");
+    let from = fixture();
+    let from = from.to_str().unwrap();
+    let out = base.join("store");
+    let one = run(&[
+        "convert",
+        "--from",
+        from,
+        "--out",
+        out.to_str().unwrap(),
+        "--device-group",
+        "DG-STORE",
+        "--shared-needed",
+    ]);
+    let stderr = text(&one.stderr);
+    assert!(one.status.success(), "{stderr}");
+    for line in [
+        "  All (from shared, above a selected device group, needed objects only)\n",
+        "  DG-BRANCH (from device group DG-BRANCH, above a selected device group, needed \
+         objects only)\n",
+        "note: --shared-needed: folder `All` keeps 30 of its 52 objects, the ones the selected \
+         folders and the kept rules name, and leaves out 22 (--verbose lists them); its rules \
+         are kept\n",
+        "note: --shared-needed: folder `DG-BRANCH` keeps 1 of its 2 objects",
+        "note: --shared-needed keeps the 2 custom threat signature(s) of the folders above",
+    ] {
+        assert!(stderr.contains(line), "missing {line:?} in\n{stderr}");
+    }
+    for args in [
+        &["--shared-needed"][..],
+        &[
+            "--device-group",
+            "DG-STORE",
+            "--device-group-only",
+            "--shared-needed",
+        ][..],
+    ] {
+        let out = base.join("refused");
+        let mut all = vec!["convert", "--from", from, "--out", out.to_str().unwrap()];
+        all.extend(args);
+        let refused = run(&all);
+        assert_eq!(refused.status.code(), Some(2), "{}", text(&refused.stderr));
+        assert!(!out.exists());
+    }
+}
+
+/// A folder path in `--map-device-group` and `--create-parents` (item 33):
+/// the parents are defined in the folder definitions, a bad path fails
+/// before anything is written, and `--create-parents` alone is a usage
+/// error.
+#[test]
+fn a_device_group_can_be_placed_with_a_folder_path() {
+    let base = scratch("paths");
+    let from = fixture();
+    let from = from.to_str().unwrap();
+    let out = base.join("placed");
+    let ok = run(&[
+        "convert",
+        "--from",
+        from,
+        "--out",
+        out.to_str().unwrap(),
+        "--device-group",
+        "DG-BRANCH",
+        "--map-device-group",
+        "DG-BRANCH=Cloud-x/branch",
+        "--create-parents",
+    ]);
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    let folders = std::fs::read_to_string(out.join("tenant/setup/folders.yaml")).unwrap();
+    for line in [
+        "name: Cloud-x\n  parent: ngfw-shared\n",
+        "name: branch\n  parent: Cloud-x\n",
+    ] {
+        assert!(folders.contains(line), "missing {line:?} in\n{folders}");
+    }
+    let bad = base.join("bad");
+    let refused = run(&[
+        "convert",
+        "--from",
+        from,
+        "--out",
+        bad.to_str().unwrap(),
+        "--map-device-group",
+        "DG-BRANCH=Cloud-x//branch",
+    ]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains("an empty element"));
+    assert!(!bad.exists());
+    let usage = run(&[
+        "convert",
+        "--from",
+        from,
+        "--out",
+        bad.to_str().unwrap(),
+        "--create-parents",
+    ]);
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(!bad.exists());
 }

@@ -18,9 +18,10 @@ use crate::scope::{self, TenantApi, TenantCollection};
 use crate::snapshot::{self, FolderEntry, Manifest, ObjectKey, Shipped, SnippetEntry};
 use crate::text::printable;
 use crate::yaml;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Prefix of a side that names a tenant from the config file instead of a
 /// snapshot directory. A directory with such a name can be given as
@@ -232,13 +233,22 @@ pub fn run_limited(
             );
         }
     }
+    let mut parents = BTreeMap::new();
+    for side in sides.iter().flatten() {
+        if side.manifest.converted_from.is_some() {
+            parents.extend(side.defined_parents()?);
+        }
+    }
     let reading = export::Wanted {
         tenant_level: named.as_deref().is_none_or(client::covers_default),
         collections: to_read,
         snippets,
         tenant_with_folders: sides.iter().flatten().any(Snapshot::limited_with_tenant),
         only_snippets: Vec::new(),
-        parents: std::collections::BTreeMap::new(),
+        // A converted snapshot names folders the tenant may lack; the
+        // first folder above each that the tenant has is read too, because
+        // its listing shows what a folder above provides there.
+        parents: parents.clone(),
         // The folders a snapshot is limited to are read as they are named.
         exact_folders: !with_children,
         // A tenant side follows the snapshot it is compared with.
@@ -254,7 +264,11 @@ pub fn run_limited(
             let pulled = export::pull(&mut client, &tsg_id, wanted, &reading, Purpose::Diff)
                 .with_context(|| format!("read tenant {}", printable(name)))?;
             let side = Snapshot::pulled(arg, pulled);
-            *slot = Some(side.asked_for_folders(!wanted.is_empty()));
+            let read_above = above_read(&side, wanted, &parents);
+            *slot = Some(
+                side.asked_for_folders(!wanted.is_empty())
+                    .with_lookup_only(read_above),
+            );
         }
     }
     let [Some(a), Some(b)] = sides else {
@@ -282,6 +296,29 @@ pub fn run_limited(
         _ => {}
     }
     Ok(report.clean())
+}
+
+/// The folders a tenant side holds only because the pull went up from a
+/// named folder it lacks, by `parents`, to the first folder it has.
+fn above_read(
+    side: &Snapshot,
+    wanted: &[String],
+    parents: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for name in wanted {
+        let (mut at, mut steps) = (name.as_str(), 0);
+        while side.manifest.folder(at).is_none() && steps <= parents.len() {
+            match parents.get(at) {
+                Some(parent) => (at, steps) = (parent.as_str(), steps + 1),
+                None => break,
+            }
+        }
+        if steps > 0 && side.manifest.folder(at).is_some() && !wanted.iter().any(|w| w == at) {
+            found.insert(at.to_string());
+        }
+    }
+    found
 }
 
 /// `name` as the manifests of `sides` call the folder: the config name of
@@ -383,6 +420,9 @@ pub struct Snapshot {
     /// content, or a tenant read into memory, which keeps its listings
     /// whole.
     left_out: BTreeMap<String, Recorded>,
+    /// Folders a tenant side read only to see what they list for a folder
+    /// it lacks (`Wanted::parents`); they are not compared.
+    lookup_only: BTreeSet<String>,
 }
 
 /// The keys of the tenant-level objects of one API a side left out, by
@@ -462,6 +502,7 @@ impl Snapshot {
             source: Source::Dir(root.to_path_buf()),
             renamed: BTreeMap::new(),
             asked_folders: false,
+            lookup_only: BTreeSet::new(),
             tree: None,
             left_out,
         })
@@ -561,6 +602,7 @@ impl Snapshot {
             tree: Some(pulled.tree),
             renamed: BTreeMap::new(),
             asked_folders: false,
+            lookup_only: BTreeSet::new(),
             shown: printable(shown),
             manifest: pulled.manifest,
             source: Source::Memory(
@@ -609,6 +651,13 @@ impl Snapshot {
         self
     }
 
+    /// Marks folders this side read only for the listings of folders the
+    /// other side defines and it lacks; they are not compared.
+    pub fn with_lookup_only(mut self, folders: BTreeSet<String>) -> Self {
+        self.lookup_only = folders;
+        self
+    }
+
     /// Marks a tenant side that `export::pull` read for named folders
     /// (`asked` is false when no folder was named).
     pub fn asked_for_folders(mut self, asked: bool) -> Self {
@@ -652,6 +701,25 @@ impl Snapshot {
             && !entry.unavailable.iter().any(|u| u == c.name);
         let holds = readable && self.items(entry, c.name)?.is_some_and(|i| !i.is_empty());
         Ok(Some(holds))
+    }
+
+    /// The parent of each folder this side defines (`tenant/setup`).
+    pub fn defined_parents(&self) -> Result<BTreeMap<String, String>> {
+        let mut parents = BTreeMap::new();
+        let Some(c) = scope::SETUP.collections.iter().find(|c| c.is_folders) else {
+            return Ok(parents);
+        };
+        for item in self.tenant_listing(&scope::SETUP, c)?.unwrap_or_default() {
+            let name = item.get("name").and_then(Value::as_str);
+            let parent = c
+                .parent_key
+                .and_then(|k| item.get(k))
+                .and_then(Value::as_str);
+            if let (Some(name), Some(parent)) = (name, parent) {
+                parents.insert(name.to_string(), parent.to_string());
+            }
+        }
+        Ok(parents)
     }
 
     /// The items of one collection of `folder` in file order, or `None`
@@ -868,6 +936,7 @@ impl Snapshot {
             source: Source::Memory(files),
             renamed,
             asked_folders: self.asked_folders,
+            lookup_only: self.lookup_only,
             // The tree has the names from before the renames; only `diff`
             // reads it, and it renames nothing.
             tree: None,
@@ -1812,6 +1881,27 @@ pub enum Item {
         before: Value,
         after: Value,
     },
+    /// An object that only a converted side holds in a folder, while the
+    /// other side lists an object of that name there (or, for a folder it
+    /// lacks, in the nearest folder above that it has) that is defined in
+    /// a folder above or in a snippet. `by` is that object, and
+    /// `by_collection` its collection: the place's own, or one that shares
+    /// its names (`client::SHARED_NAMES`). `same` is true when the two are
+    /// equal as a write sends them, which is no difference.
+    Provided {
+        place: Place,
+        key: Key,
+        value: Value,
+        by: Value,
+        by_collection: &'static str,
+        side: Which,
+        same: bool,
+        /// `by` is an object of a predefined or read-only snippet.
+        locked: bool,
+        /// For other content: the labels of the converted side's objects
+        /// that name this one, which an import holds back with it.
+        named_by: Vec<String>,
+    },
     /// The rules of each side from top to bottom, one line per rule.
     OrderChanged {
         place: Place,
@@ -1832,7 +1922,14 @@ pub struct Report {
 
 impl Report {
     pub fn differences(&self) -> usize {
-        self.items.len() - self.not_compared()
+        self.items.len() - self.not_compared() - self.provided()
+    }
+
+    /// The objects of a converted side that a folder above provides with
+    /// the same content.
+    pub fn provided(&self) -> usize {
+        let same = |i: &&Item| matches!(i, Item::Provided { same: true, .. });
+        self.items.iter().filter(same).count()
     }
 
     pub fn not_compared(&self) -> usize {
@@ -1855,7 +1952,7 @@ impl Report {
 
     /// True when everything was compared and nothing differs.
     pub fn clean(&self) -> bool {
-        self.items.is_empty()
+        self.differences() == 0 && self.not_compared() == 0
     }
 }
 
@@ -1945,6 +2042,15 @@ pub fn compare_selected(
         }
         _ => folders_to_diff(man_a, man_b, only)?,
     };
+    let folders: Vec<&str> = folders
+        .into_iter()
+        .filter(|f| {
+            let only_read = |side: &Snapshot, other: &Manifest| {
+                side.lookup_only.contains(*f) && other.folder(f).is_none()
+            };
+            !only_read(a, man_b) && !only_read(b, man_a)
+        })
+        .collect();
     let mut items = Vec::new();
     let mut warnings = Vec::new();
     // When a side left out what SCM ships with, that content is taken out
@@ -2146,8 +2252,18 @@ pub fn compare_selected(
     }
     let converted = |m: &Manifest| m.converted_from.is_some();
     match (converted(man_a), converted(man_b)) {
-        (true, false) => items = only_converted(items, Which::A),
-        (false, true) => items = only_converted(items, Which::B),
+        (true, false) => {
+            items = only_converted(
+                without_providers(provided_above(items, Which::A, a, b)?),
+                Which::A,
+            )
+        }
+        (false, true) => {
+            items = only_converted(
+                without_providers(provided_above(items, Which::B, a, b)?),
+                Which::B,
+            )
+        }
         _ => {}
     }
     Ok(Report {
@@ -2209,6 +2325,373 @@ fn only_converted(items: Vec<Item>, conv: Which) -> Vec<Item> {
         });
     }
     kept
+}
+
+/// The items without the other side's objects that an `Item::Provided` of
+/// the same place names as its provider: the `=` or `~` line accounts for
+/// them, so they are not counted again among what only that side holds.
+fn without_providers(items: Vec<Item>) -> Vec<Item> {
+    let providers: BTreeSet<(String, &'static str, ObjectKey)> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Provided {
+                place,
+                by,
+                by_collection,
+                ..
+            } => Some((
+                place.folder.clone(),
+                *by_collection,
+                ObjectKey::keyed(by_collection, by, &place.folder),
+            )),
+            _ => None,
+        })
+        .collect();
+    if providers.is_empty() {
+        return items;
+    }
+    items
+        .into_iter()
+        .filter(|i| match i {
+            Item::Added { place, key, .. } | Item::Deleted { place, key, .. } => {
+                let at = (place.folder.clone(), place.collection, key.object.clone());
+                place.scope != Scope::Folder || !providers.contains(&at)
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+/// One listing of a side with its objects by name, read once per
+/// comparison.
+struct Indexed {
+    items: Vec<Value>,
+    by_name: HashMap<String, Vec<usize>>,
+}
+
+/// The listings of one side that `provided_above` reads, each loaded once.
+struct Listings<'s> {
+    side: &'s Snapshot,
+    cache: HashMap<(String, &'static str), Option<Rc<Indexed>>>,
+}
+
+impl<'s> Listings<'s> {
+    fn new(side: &'s Snapshot) -> Self {
+        Listings {
+            side,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, folder: &str, collection: &'static str) -> Result<Option<Rc<Indexed>>> {
+        let key = (folder.to_string(), collection);
+        if let Some(found) = self.cache.get(&key) {
+            return Ok(found.clone());
+        }
+        let loaded = self.side.listing(folder, collection)?.map(|items| {
+            let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+            for (i, v) in items.iter().enumerate() {
+                if let Some(name) = ObjectKey::keyed(collection, v, folder).name {
+                    by_name.entry(name).or_default().push(i);
+                }
+            }
+            Rc::new(Indexed { items, by_name })
+        });
+        self.cache.insert(key, loaded.clone());
+        Ok(loaded)
+    }
+}
+
+/// (collection, name) to the (folder, label) of each converted object that
+/// names it.
+type Referrers = HashMap<(&'static str, String), Vec<(String, String)>>;
+
+/// What `provided_above` needs of a comparison, read once.
+struct Lookup<'s> {
+    mine: Listings<'s>,
+    other: Listings<'s>,
+    /// The parents the converted side defines.
+    parents: BTreeMap<String, String>,
+    /// The other side's folder tree, when it has one.
+    tree: Option<folders::Tree>,
+    /// The snippets the other side has locked (predefined or read-only).
+    locked: BTreeSet<String>,
+    /// The converted side's own objects by what they name: (collection,
+    /// name) to (folder, label) of each object that names it.
+    referrers: Option<Referrers>,
+}
+
+/// The items of a comparison with a converted snapshot on side `conv`, with
+/// each object only that side holds in a folder turned into an
+/// `Item::Provided` when the other side already lists an object of its name
+/// there that a folder above or a snippet defines. For a folder the other
+/// side lacks, its listing of the nearest folder above is used, by the
+/// parents the converted side defines, and only when the other side has
+/// that folder below the parent the converted side gives it. Rules,
+/// settings objects, entries the server names, nameless objects, objects
+/// with a value at a secret path on either side, and an object whose own
+/// side lists such an object too (the converted config overrides it on
+/// purpose) are left as they are. Each listing is read once.
+fn provided_above(items: Vec<Item>, conv: Which, a: &Snapshot, b: &Snapshot) -> Result<Vec<Item>> {
+    let (mine, other) = match conv {
+        Which::A => (a, b),
+        Which::B => (b, a),
+    };
+    let snippets = scope::SETUP.collection(scope::SETUP_SNIPPETS);
+    let mut locked: BTreeSet<String> = client::LOCKED_SNIPPETS
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+    if let (Some(c), Some(defined)) = (snippets, other.snippet_definitions()?) {
+        let names = defined.iter().filter(|v| c.is_locked(v));
+        locked.extend(names.filter_map(|v| c.name_of(v)).map(str::to_string));
+    }
+    let mut lookup = Lookup {
+        mine: Listings::new(mine),
+        other: Listings::new(other),
+        parents: mine.defined_parents()?,
+        tree: other.folder_tree()?,
+        locked,
+        referrers: None,
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let candidate = match (&item, conv) {
+            (
+                Item::Added {
+                    place, key, value, ..
+                },
+                Which::B,
+            )
+            | (
+                Item::Deleted {
+                    place, key, value, ..
+                },
+                Which::A,
+            ) => Some((place, key, value)),
+            _ => None,
+        };
+        let found = match candidate {
+            Some((place, key, value)) => provider(&mut lookup, place, key, value)?,
+            None => None,
+        };
+        match (found, candidate) {
+            (Some((by, by_collection, same)), Some((place, key, value))) => {
+                let named_by = match same {
+                    true => Vec::new(),
+                    false => lookup.named_by(place, key)?,
+                };
+                let locked = by["snippet"]
+                    .as_str()
+                    .is_some_and(|s| lookup.locked.contains(s));
+                out.push(Item::Provided {
+                    place: place.clone(),
+                    key: key.clone(),
+                    value: value.clone(),
+                    by,
+                    by_collection,
+                    side: conv,
+                    same,
+                    locked,
+                    named_by,
+                })
+            }
+            _ => out.push(item),
+        }
+    }
+    Ok(out)
+}
+
+impl Lookup<'_> {
+    /// The folder the other side lists for `folder`, or the nearest one
+    /// above it by the converted side's parents, when the other side has it
+    /// below the parent the converted side gives it.
+    fn listed_folder(&self, folder: &str) -> Option<String> {
+        let side = self.other.side;
+        let has = |name: &str| -> Option<String> {
+            let entries = side.manifest.folders.iter();
+            let found = entries
+                .into_iter()
+                .find(|e| e.name == name || e.listed_as.as_deref() == Some(name));
+            found.map(|e| e.name.clone())
+        };
+        let mut at = folder;
+        let mut steps = 0;
+        loop {
+            if let Some(name) = has(at) {
+                let wanted = self.parents.get(at).map(|p| config_name(&[side], p));
+                let tenant = self.tree.as_ref().and_then(|t| {
+                    let line = t.lineage(&name);
+                    line.get(1).map(|p| p.to_string())
+                });
+                return match (wanted, tenant) {
+                    (Some(wanted), Some(tenant)) if wanted != tenant => None,
+                    _ => Some(name),
+                };
+            }
+            match self.parents.get(at) {
+                Some(parent) if steps <= self.parents.len() => {
+                    (at, steps) = (parent.as_str(), steps + 1)
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The labels of the converted side's own objects that name the object
+    /// of `key` from `place.folder` or a folder below it.
+    fn named_by(&mut self, place: &Place, key: &Key) -> Result<Vec<String>> {
+        if self.referrers.is_none() {
+            let mut map: Referrers = HashMap::new();
+            let side = self.mine.side;
+            let folders: Vec<String> = side
+                .manifest
+                .folders
+                .iter()
+                .map(|f| f.name.clone())
+                .collect();
+            let held: Vec<&'static Collection> = client::all_collections()
+                .filter(|c| side.manifest.may_hold(c.name))
+                .collect();
+            for folder in &folders {
+                for c in &held {
+                    let Some(listing) = self.mine.get(folder, c.name)? else {
+                        continue;
+                    };
+                    for v in &listing.items {
+                        let own = ObjectKey::keyed(c.name, v, folder);
+                        if own.folder != *folder || own.snippet.is_some() {
+                            continue;
+                        }
+                        let label = format!(
+                            "{}/{}/{}",
+                            folder,
+                            c.name,
+                            own.name.as_deref().unwrap_or("(no name)")
+                        );
+                        for (reference, name) in crate::import::references(c.name, v) {
+                            for to in reference.to {
+                                map.entry((*to, name.to_string()))
+                                    .or_default()
+                                    .push((folder.clone(), label.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            self.referrers = Some(map);
+        }
+        let Some(name) = key.object.name.clone() else {
+            return Ok(Vec::new());
+        };
+        let map = self.referrers.as_ref().expect("filled above");
+        let found = map.get(&(place.collection, name)).map(Vec::as_slice);
+        let mut labels: Vec<String> = found
+            .unwrap_or_default()
+            .iter()
+            .filter(|(folder, _)| self.sees(folder, &place.folder))
+            .map(|(_, label)| label.clone())
+            .collect();
+        labels.sort();
+        labels.dedup();
+        Ok(labels)
+    }
+
+    /// True when the converted folder `folder` is `above` or below it, by
+    /// the parents the converted side defines.
+    fn sees(&self, folder: &str, above: &str) -> bool {
+        let mut at = folder;
+        for _ in 0..=self.parents.len() {
+            if at == above {
+                return true;
+            }
+            match self.parents.get(at) {
+                Some(parent) => at = parent,
+                None => return false,
+            }
+        }
+        false
+    }
+}
+
+/// The object the other side lists under the name of `value` at `place`
+/// that a folder above or a snippet defines, with its collection and
+/// whether it is the same as `value` as a write sends it (see
+/// `provided_above`).
+fn provider(
+    lookup: &mut Lookup,
+    place: &Place,
+    key: &Key,
+    value: &Value,
+) -> Result<Option<(Value, &'static str, bool)>> {
+    if place.scope != Scope::Folder || key.content.is_some() {
+        return Ok(None);
+    }
+    let Some((_, c)) = client::collection_named(place.collection) else {
+        return Ok(None);
+    };
+    if c.ordered || c.identity == client::Identity::Single || c.server_named {
+        return Ok(None);
+    }
+    if snapshot::has_secret_field(value, c.secrets) {
+        return Ok(None);
+    }
+    let Some(name) = key.object.name.as_deref() else {
+        return Ok(None);
+    };
+    let elsewhere = |collection: &str, listed: &str, v: &Value| {
+        let found = ObjectKey::keyed(collection, v, listed);
+        found.name.as_deref() == Some(name) && found != key.object
+    };
+    let own = lookup.mine.get(&place.folder, c.name)?;
+    let overridden = own.as_ref().is_some_and(|l| {
+        let at = l.by_name.get(name).map(Vec::as_slice).unwrap_or_default();
+        at.iter()
+            .any(|&i| elsewhere(c.name, &place.folder, &l.items[i]))
+    });
+    if overridden {
+        return Ok(None);
+    }
+    let Some(folder) = lookup.listed_folder(&place.folder) else {
+        return Ok(None);
+    };
+    if let Some(listing) = lookup.other.get(&folder, c.name)? {
+        let at = listing
+            .by_name
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let by = at
+            .iter()
+            .map(|&i| &listing.items[i])
+            .find(|v| elsewhere(c.name, &folder, v));
+        if let Some(by) = by {
+            if snapshot::has_secret_field(by, c.secrets) {
+                return Ok(None);
+            }
+            let same = written_form(c, by) == written_form(c, value);
+            return Ok(Some((by.clone(), c.name, same)));
+        }
+    }
+    let partners = client::SHARED_NAMES.iter().filter(|g| g.contains(&c.name));
+    for partner in partners.flat_map(|g| g.iter()).filter(|p| **p != c.name) {
+        let Some(listing) = lookup.other.get(&folder, partner)? else {
+            continue;
+        };
+        let at = listing
+            .by_name
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let found = at.iter().map(|&i| &listing.items[i]).find(|v| {
+            let at = ObjectKey::keyed(partner, v, &folder);
+            at.folder != place.folder || at.snippet.is_some()
+        });
+        if let Some(by) = found {
+            return Ok(Some((by.clone(), partner, false)));
+        }
+    }
+    Ok(None)
 }
 
 /// Compares the rules of the snippets in scope (see `snippets_in_scope`),
@@ -3242,6 +3725,50 @@ pub fn render(report: &Report) -> String {
                     linediff::unified(&yaml::emit(before), &yaml::emit(after), CONTEXT_LINES);
                 out.push_str(&indented(&text, true));
             }
+            Item::Provided {
+                place,
+                key,
+                value,
+                by,
+                by_collection,
+                side,
+                same,
+                locked,
+                named_by,
+            } => {
+                let label = label(place, key);
+                let at = provided_by(by, *locked);
+                if *same {
+                    out.push_str(&format!(
+                        "= {label}: already provided by {at} with the same content\n"
+                    ));
+                } else if *by_collection != place.collection {
+                    out.push_str(&format!(
+                        "~ {label}: {at} has an object of this name in {by_collection}, and the \
+                         API refuses a name that {by_collection} holds in the same folder (across \
+                         folders this was not tried), so it cannot be created here\n"
+                    ));
+                    out.push_str(&named_by_line(named_by));
+                } else {
+                    out.push_str(&format!(
+                        "~ {label}: {at} has this object with other content, and creating it \
+                         here would override it\n"
+                    ));
+                    out.push_str(&named_by_line(named_by));
+                    let c = client::collection_named(place.collection).map(|(_, c)| c);
+                    let form = |v: &Value| match c {
+                        Some(c) => written_form(c, v),
+                        None => v.clone(),
+                    };
+                    let (before, after) = match side {
+                        Which::A => (form(value), form(by)),
+                        Which::B => (form(by), form(value)),
+                    };
+                    let text =
+                        linediff::unified(&yaml::emit(&before), &yaml::emit(&after), CONTEXT_LINES);
+                    out.push_str(&indented(&text, true));
+                }
+            }
             Item::OrderChanged {
                 place,
                 before,
@@ -3257,14 +3784,88 @@ pub fn render(report: &Report) -> String {
             }
         }
     }
-    match (report.differences(), report.not_compared()) {
-        (0, 0) => out.push_str("no differences\n"),
-        (0, n) => out.push_str(&format!(
-            "no differences in what was compared; {n} marked `?` not compared\n"
-        )),
+    match (
+        report.differences(),
+        report.not_compared(),
+        report.provided(),
+    ) {
+        (0, 0, 0) => out.push_str("no differences\n"),
+        (0, n, p) => {
+            let mut parts = Vec::new();
+            if p > 0 {
+                parts.push(format!("{p} provided by a folder above"));
+            }
+            if n > 0 {
+                parts.push(format!("{n} marked `?` not compared"));
+            }
+            out.push_str(&format!(
+                "no differences in what was compared; {}\n",
+                parts.join(", ")
+            ));
+        }
         _ => {}
     }
     out
+}
+
+/// The line under a `~` line that names the converted objects that name
+/// the object, which an import holds back with it; empty when none does.
+fn named_by_line(names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "  named by {}, which an import holds back too\n",
+        short_names(names, 5)
+    )
+}
+
+/// At most `most` names in backticks, escaped, and a count of the rest.
+pub fn short_names(names: &[String], most: usize) -> String {
+    let mut shown: Vec<String> = names
+        .iter()
+        .take(most)
+        .map(|n| format!("`{}`", printable(n)))
+        .collect();
+    if names.len() > most {
+        shown.push(format!("and {} more", names.len() - most));
+    }
+    shown.join(", ")
+}
+
+/// Where the object of an `Item::Provided` is defined, as its line says it.
+/// An object of a predefined or read-only snippet (`locked`) can change
+/// with a content update of the tenant.
+pub fn provided_by(by: &Value, locked: bool) -> String {
+    match (by["snippet"].as_str(), by["folder"].as_str()) {
+        (Some(snippet), _) if locked => format!(
+            "snippet `{}` (predefined; it can change with content updates)",
+            printable(snippet)
+        ),
+        (Some(snippet), _) => format!("snippet `{}`", printable(snippet)),
+        (None, Some(folder)) => format!("folder `{}`", printable(folder)),
+        (None, None) => "a folder above".to_string(),
+    }
+}
+
+/// The keys an import leaves out of every write body.
+pub const NOT_WRITTEN: &[&str] = &["override_loc", "override_type"];
+
+/// An object as a write sends it, without the container it names: the
+/// canonical form without `folder`, `snippet`, and the keys no write
+/// carries. Two objects of one collection with the same form give the same
+/// object wherever they are defined.
+pub fn written_form(c: &Collection, value: &Value) -> Value {
+    let mut body = snapshot::canonicalize(vec![value.clone()], c)
+        .pop()
+        .expect("canonicalize keeps every item");
+    if let Some(fields) = body.as_object_mut() {
+        for key in NOT_WRITTEN.iter().chain(&["folder", "snippet"]) {
+            fields.remove(*key);
+        }
+    }
+    c.drop_refused_empties(&mut body);
+    body
 }
 
 #[cfg(test)]
@@ -3872,6 +4473,93 @@ mod tests {
     }
 
     /// `render` needs nothing but a `Report`.
+    /// Item 33: an object a folder above provides with the same content is
+    /// no difference, and the closing line counts it; one with other content
+    /// is a `~` line with the objects that name it. Driven through the
+    /// provider lookup of a converted snapshot against a model tenant.
+    #[test]
+    fn a_provided_object_is_counted_and_is_no_difference() {
+        use crate::sim::{Home, Sim};
+        let base = Scratch::new("diff-provided");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All"), ("F", "ngfw-shared")]);
+        for (name, fqdn) in [("x", "x.example.com"), ("y", "tenant.example.com")] {
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": name, "fqdn": fqdn}),
+            );
+        }
+        let root = crate::xml::parse(
+            "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG'><address><entry name='x'><fqdn>x.example.com</fqdn></entry>\
+             <entry name='y'><fqdn>y.example.com</fqdn></entry></address><address-group>\
+             <entry name='g'><static><member>y</member></static></entry></address-group>\
+             </entry></device-group></entry></devices></config>",
+        )
+        .unwrap();
+        let opts = crate::panorama::Options {
+            shared_folder: "All".to_string(),
+            device_groups: vec![("DG".to_string(), "F".to_string())],
+            ..Default::default()
+        };
+        let c = crate::panorama::convert(&root, &opts).unwrap();
+        let dir = base.join("converted");
+        export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        let conv = Snapshot::open(&dir).unwrap();
+        let only = ["F".to_string()];
+        let reading = export::Wanted::for_export(client::default_collections().collect());
+        let pulled =
+            export::pull(&mut sim.client(), "tsg-lab", &only, &reading, Purpose::Diff).unwrap();
+        let live = Snapshot::pulled("tenant:lab", pulled);
+        let report = compare(&conv, &live, &only).unwrap();
+        assert_eq!(report.provided(), 1, "{:?}", report.items);
+        let text = render(&report);
+        assert!(
+            text.contains(
+                "= F/addresses/x: already provided by folder `All` with the same content\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "~ F/addresses/y: folder `All` has this object with other content, and \
+                 creating it here would override it\n  named by `F/address-groups/g`, which \
+                 an import holds back too\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("  -fqdn: y.example.com\n  +fqdn: tenant.example.com\n"),
+            "{text}"
+        );
+        assert!(!report.clean());
+        let provided = report
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Provided { .. }))
+            .count();
+        assert_eq!(
+            report.differences(),
+            report.items.len() - report.not_compared() - 1
+        );
+        assert_eq!(provided, 2);
+        // Only same-content items leave the comparison clean.
+        let same: Vec<Item> = report
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Provided { same: true, .. }))
+            .cloned()
+            .collect();
+        let clean = Report {
+            items: same,
+            warnings: Vec::new(),
+            ..report
+        };
+        assert!(clean.clean());
+        assert!(render(&clean)
+            .ends_with("no differences in what was compared; 1 provided by a folder above\n"));
+    }
+
     #[test]
     fn render_prints_a_report_built_by_hand() {
         let place = Place {
