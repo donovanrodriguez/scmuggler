@@ -518,7 +518,9 @@ fn write_snapshot(
     for (api, keys) in &pulled.left_out {
         snapshot::write_left_out(&out.join(snapshot::tenant_dir(api)), keys)?;
     }
-    snapshot::write_manifest(out, &pulled.manifest)?;
+    // The folders below the named ones came along, so the snapshot covers
+    // those subtrees, also a folder that is added there later.
+    snapshot::write_manifest_marked(out, &pulled.manifest, !wanted.exact_folders)?;
     if let Some(w) = id_warning(pulled.ids.ambiguous()) {
         eprintln!("{w}");
     }
@@ -635,7 +637,15 @@ pub struct Pulled {
     /// them to `tenant/<api>/left_out.yaml` (`snapshot::LEFT_OUT_FILE`).
     /// Empty for every other pull.
     pub left_out: BTreeMap<String, snapshot::LeftOutKeys>,
+    /// For an import pull, the items of each folder listing that are scoped
+    /// to a device (`drop_device_items`), by folder name and collection.
+    /// They are in no file, and the planner checks a delete against them.
+    pub device_scoped: Vec<DeviceScoped>,
 }
+
+/// The items scoped to a device of one folder listing: the folder name,
+/// the collection, and the raw items.
+pub type DeviceScoped = (String, &'static str, Vec<Value>);
 
 /// The parents that answered the listing of a tenant-level collection
 /// below them with a refusal (`ScmClient::list_within`), so the snapshot
@@ -656,8 +666,7 @@ pub struct RefusedParents {
 /// that turns unavailable.
 fn ensure_no_parent_dropped(held_in: &Path, refused: &[RefusedParents]) -> Result<()> {
     for r in refused {
-        let dir = held_in.join(&r.dir);
-        let Some(items) = snapshot::read_collection_if_present(&dir, r.collection)? else {
+        let Some(items) = snapshot::read_collection_in(held_in, &r.dir, r.collection)? else {
             continue;
         };
         let lost: BTreeSet<&str> = items
@@ -690,6 +699,34 @@ type Listings = BTreeMap<(&'static str, &'static str), Vec<Value>>;
 fn warn(all: &mut Vec<String>, warning: String) {
     eprintln!("{warning}");
     all.push(warning);
+}
+
+/// Takes every item scoped to a device out of a folder or snippet listing
+/// and returns them. Such an object belongs to one firewall and its
+/// `device` value is the serial number, which no snapshot holds. A
+/// `device` key that is `null`, empty, or `false` names no device.
+fn drop_device_items(items: &mut Vec<Value>) -> Vec<Value> {
+    let (dropped, kept) = std::mem::take(items)
+        .into_iter()
+        .partition(|i| names_a_device(i.get("device")));
+    *items = kept;
+    dropped
+}
+
+pub(crate) fn names_a_device(device: Option<&Value>) -> bool {
+    !matches!(device, None | Some(Value::Null) | Some(Value::Bool(false)))
+        && device.and_then(Value::as_str) != Some("")
+}
+
+/// The warning for the items `drop_device_items` took out; it never names
+/// one, because the name or the device can be a serial number.
+fn device_warning(place: &str, collection: &str, count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "warning: {place}/{collection}: {count} object(s) scoped to a device are left out; \
+             a snapshot holds no config of a single device"
+        )
+    })
 }
 
 /// What a pull is for. The requests and the canonical form are the same;
@@ -742,6 +779,7 @@ pub fn pull(
         Purpose::Diff | Purpose::Import => (None, true, "reading", "this tenant side"),
     };
     let descend = matches!(purpose, Purpose::Import);
+    let mut device_scoped: Vec<DeviceScoped> = Vec::new();
     let leave_out = !wanted.predefined;
     ensure_predefined_kept(previous, wanted)?;
     let listing = client.list_folders().context("list the tenant's folders")?;
@@ -1118,8 +1156,14 @@ pub fn pull(
                 client.list_collection(c, asked).map(|items| Ok((items, 0)))
             };
             let is_marker = |item: &Value| snapshot::is_marker(&attached, item, name);
+            let devices;
             let (items, position_note) = match listed {
                 Ok(Ok((mut items, inferred))) => {
+                    let dropped = drop_device_items(&mut items);
+                    devices = dropped.len();
+                    if descend && !dropped.is_empty() {
+                        device_scoped.push((name.to_string(), c.name, dropped));
+                    }
                     if c.listed_folder_name {
                         use_config_names(&mut items, &config_names);
                     }
@@ -1169,6 +1213,9 @@ pub fn pull(
                 }
             };
             eprintln!("{}", items.len());
+            if let Some(w) = device_warning(&shown, c.name, devices) {
+                warn(&mut warnings, w);
+            }
             if let Some(note) = position_note {
                 warn(&mut warnings, note);
             }
@@ -1339,6 +1386,50 @@ pub fn pull(
             );
         }
     }
+    // Any other snippet the snapshot in --out holds and this export does
+    // not read: one the tenant's listing no longer has is dropped with a
+    // warning, as a folder is, and one the tenant still has (or that this
+    // pull did not list) stops the export, because a snippet that was only
+    // detached from the exported folders is still config of the tenant.
+    let previous_snippets = previous
+        .filter(|_| !lenient && !by_snippet)
+        .and_then(|p| Some((p, p.snippets.as_ref()?)));
+    if let Some((p, held)) = previous_snippets {
+        let covered = |n: &str| named_before.is_some() && p.snippet_filter.iter().any(|f| f == n);
+        let dropped = held
+            .exported
+            .iter()
+            .map(|e| &e.name)
+            .filter(|n| !wanted.contains(*n) && !covered(n));
+        let listing = scope::SETUP
+            .collection(scope::SETUP_SNIPPETS)
+            .and_then(|c| Some((c, listed_ahead.get(&(scope::SETUP.name, c.name))?)));
+        let gone = |name: &str| {
+            listing.is_some_and(|(c, items)| !items.iter().any(|i| c.name_of(i) == Some(name)))
+        };
+        let (gone, still): (Vec<&String>, Vec<&String>) = dropped.partition(|n| gone(n));
+        if !still.is_empty() {
+            let names: Vec<String> = still.iter().map(|n| text::printable(n)).collect();
+            bail!(
+                "the snapshot in --out holds snippet(s) `{}`, which this export would not read \
+                 (they are attached to none of the folders it reads, and the tenant still has \
+                 them or this export did not list the tenant's snippets), so their files would \
+                 go; the previous snapshot is unchanged. Export without --folder, add them with \
+                 --snippet, or export to another directory",
+                names.join("`, `")
+            );
+        }
+        for name in gone {
+            warn(
+                &mut warnings,
+                format!(
+                    "warning: snippet `{}` of the snapshot in --out is no longer in the tenant, \
+                     so its directory is dropped",
+                    text::printable(name)
+                ),
+            );
+        }
+    }
     let mut snippet_dirs: BTreeMap<String, &str> = BTreeMap::new();
     for (index, name) in wanted.iter().enumerate() {
         let shown = text::printable(name);
@@ -1374,9 +1465,14 @@ pub fn pull(
                     // The listing also holds the predefined objects every
                     // snippet sees; the file holds what the snippet defines.
                     items.retain(|i| i.get("snippet").and_then(Value::as_str) == Some(name));
+                    let devices = drop_device_items(&mut items).len();
                     ids.record(c.name, "", &items);
                     let items = snapshot::canonicalize(items, c);
                     eprintln!("{}", items.len());
+                    let place = format!("snippet {shown}");
+                    if let Some(w) = device_warning(&place, c.name, devices) {
+                        warn(&mut warnings, w);
+                    }
                     if c.warns_without_content() {
                         let of_snippet = format!(" of snippet `{shown}`");
                         let other_schema =
@@ -1503,6 +1599,7 @@ pub fn pull(
         tenant_warnings,
         refused_parents,
         left_out,
+        device_scoped,
     })
 }
 
@@ -1527,8 +1624,12 @@ pub fn read_snippet_rules(
         match client.list_in(c, Container::Snippet(name)) {
             Ok(mut items) => {
                 items.retain(|i| i.get("snippet").and_then(Value::as_str) == Some(name));
+                let devices = drop_device_items(&mut items).len();
                 let items = snapshot::canonicalize(items, c);
                 eprintln!("{}", items.len());
+                if let Some(w) = device_warning(&format!("snippet {shown}"), c.name, devices) {
+                    eprintln!("{w}");
+                }
                 read.push((c.name, items));
             }
             Err(e @ ClientError::SnippetUnavailable { .. }) => {
@@ -2116,6 +2217,7 @@ fn quoted(names: &[String]) -> String {
 /// the same in every tenant and the export would replace that tenant's
 /// directories.
 fn ensure_replaceable(out: &Path, tsg_id: &str) -> Result<Option<Manifest>> {
+    ensure_no_backup(out)?;
     if !out.exists() {
         return Ok(None);
     }
@@ -2167,6 +2269,25 @@ fn ensure_replaceable(out: &Path, tsg_id: &str) -> Result<Option<Manifest>> {
     Ok(Some(manifest))
 }
 
+/// A directory with entries at `<out>.old-<pid>` is what an earlier swap
+/// left when a kept entry could not be moved, and its message told the user
+/// to recover the entries from there. An export never removes it, so it
+/// stops before the token request when it finds one.
+fn ensure_no_backup(out: &Path) -> Result<()> {
+    let backup = sibling(out, "old")?;
+    let holds_entries = std::fs::symlink_metadata(&backup).is_ok_and(|m| m.is_dir())
+        && std::fs::read_dir(&backup).map_or(true, |mut d| d.next().is_some());
+    if holds_entries {
+        bail!(
+            "{} is there and not empty; an earlier export left the previous snapshot's entries \
+             in it when it could not move them into the new snapshot. Move what you need out of \
+             it and remove it, then export again; the previous snapshot is unchanged",
+            backup.display()
+        );
+    }
+    Ok(())
+}
+
 /// False when the directory's mode has no write bit for its owner. The swap
 /// gives the new directory the mode of the old one, and then nothing could
 /// be moved into it or removed from the old one.
@@ -2205,7 +2326,7 @@ fn replace_dir(staging: &Path, out: &Path, keep: &[PathBuf]) -> Result<()> {
             .with_context(|| format!("move {} to {}", staging.display(), out.display()));
     }
     let backup = sibling(out, "old")?;
-    let _ = std::fs::remove_dir_all(&backup);
+    let _ = std::fs::remove_dir(&backup);
     let prepared = std::fs::metadata(out)
         .and_then(|old| std::fs::set_permissions(staging, old.permissions()))
         .with_context(|| {
@@ -2850,6 +2971,131 @@ mod tests {
             );
         }
         ScmClient::new(Box::new(t), authenticator(&FakeClock::new()))
+    }
+
+    /// Every file under `dir`, with its text, for the scans of the audit.
+    fn audit_files(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(at) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&at) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                    found.push((path, text));
+                }
+            }
+        }
+        found
+    }
+
+    /// Security audit: a folder listing that holds an object scoped to a
+    /// device (a `device` field with the firewall's serial number, which a
+    /// folder lists when it shows config of a device below it, or which a
+    /// tenant answers oddly) must not put that serial into a snapshot file.
+    /// The export keeps every item of a folder listing as it is, and only
+    /// the import client refuses an object with a `device` key.
+    #[test]
+    fn audit_a_device_scoped_item_in_a_folder_listing_never_reaches_the_snapshot() {
+        let base = scratch("audit-device-item");
+        let serial = "007951000123456";
+        let items = [
+            json!({"id": "id-1", "name": "web-01", "folder": "Shared"}),
+            json!({"id": "id-2", "name": "fw-local", "device": serial}),
+        ];
+        let out = base.join("snap");
+        let _ = export(&mut client_listing(&items), "0", &out, &[]);
+        let leaked: Vec<String> = audit_files(&out)
+            .into_iter()
+            .filter(|(_, text)| text.contains(serial))
+            .map(|(path, _)| path.display().to_string())
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "the serial number of a device reached {} file(s), the first {:?}",
+            leaked.len(),
+            leaked.first()
+        );
+    }
+
+    #[test]
+    fn a_device_scoped_item_is_counted_in_a_warning_that_does_not_name_it() {
+        let serial = "007951000123456";
+        let items = [
+            json!({"id": "id-1", "name": "web-01", "folder": "Shared"}),
+            json!({"id": "id-2", "name": serial, "device": serial}),
+        ];
+        let pulled = pull(
+            &mut client_listing(&items),
+            "0",
+            &[],
+            &DEFAULT,
+            Purpose::Export { previous: None },
+        )
+        .unwrap();
+        let tags = pulled
+            .warnings
+            .iter()
+            .find(|w| w.contains("Shared/tags:"))
+            .expect("a warning for the tags of Shared");
+        assert!(tags.contains("1 object(s) scoped to a device"), "{tags}");
+        assert!(pulled.warnings.iter().all(|w| !w.contains(serial)));
+        let (_, _, held) = pulled
+            .files
+            .iter()
+            .find(|(d, c, _)| d == "Shared" && *c == "tags")
+            .unwrap();
+        assert_eq!(held.len(), 1);
+    }
+
+    /// Security audit: when a swap fails after the old directory was moved
+    /// aside, the error tells the user that the kept entries (a `.git`
+    /// directory, notes) are in `<out>.old-<pid>`. A later export whose
+    /// process gets the same pid removes that directory without a word
+    /// (`replace_dir` starts with `let _ = remove_dir_all(&backup)`), so
+    /// what the user was told to recover is lost.
+    #[test]
+    fn audit_a_backup_directory_left_by_an_earlier_run_is_never_removed() {
+        let base = scratch("audit-old-backup");
+        let out = base.join("snap");
+        export(&mut client_with("old", None), "0", &out, &[]).unwrap();
+        let parked = sibling(&out, "old").unwrap();
+        std::fs::create_dir_all(parked.join(".git")).unwrap();
+        std::fs::write(parked.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(parked.join("notes.txt"), "kept from the failed run").unwrap();
+
+        let _ = export(&mut client_with("new", None), "0", &out, &[]);
+
+        assert!(
+            parked.join("notes.txt").is_file() && parked.join(".git").join("HEAD").is_file(),
+            "the entries an earlier failed swap left in {} were removed",
+            parked.display()
+        );
+    }
+
+    #[test]
+    fn a_backup_with_entries_stops_the_export_before_the_token_request() {
+        let base = scratch("old-backup-refused");
+        let out = base.join("snap");
+        let parked = sibling(&out, "old").unwrap();
+        std::fs::create_dir_all(&parked).unwrap();
+        std::fs::write(parked.join("notes.txt"), "kept").unwrap();
+        let mut connected = false;
+        let err = run_with(&out, "0", &[], &DEFAULT, || {
+            connected = true;
+            Ok(client_with("new", None))
+        })
+        .unwrap_err();
+        assert!(!connected);
+        let text = format!("{err:#}");
+        assert!(text.contains("is there and not empty"), "{text}");
+        assert!(!out.exists());
+        std::fs::remove_file(parked.join("notes.txt")).unwrap();
+        export(&mut client_with("new", None), "0", &out, &[]).unwrap();
     }
 
     #[test]
@@ -11589,5 +11835,181 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    mod audit {
+        use super::*;
+        use crate::sim::{Home, Sim};
+
+        /// A custom snippet that an export limited with `--folder` read
+        /// because it was attached to the named folder, and that the tenant
+        /// still has after it was detached, must not vanish from `--out`
+        /// without a word: an export never narrows a snapshot.
+        #[test]
+        fn audit_a_folder_export_does_not_drop_a_snippet_that_was_only_detached() {
+            let sim = Sim::new(&[("All", ""), ("Mid", "All"), ("Side", "All")]);
+            sim.add_snippet("snip");
+            sim.attach("Mid", "snip");
+            sim.seed("tags", Home::snippet("snip"), &json!({"name": "in-snip"}));
+            let base = scratch("audit-detached-snippet");
+            let out = base.join("snap");
+            let only = vec!["Mid".to_string()];
+            export(&mut sim.client(), "tsg", &out, &only).unwrap();
+            let held = |out: &Path| {
+                let m = snapshot::read_manifest(out).unwrap();
+                m.snippets
+                    .as_ref()
+                    .is_some_and(|s| s.entry("snip").is_some())
+            };
+            assert!(held(&out), "the first export holds the snippet");
+
+            sim.detach("Mid", "snip");
+            let result = export(&mut sim.client(), "tsg", &out, &only);
+
+            assert!(
+                result.is_err() || held(&out),
+                "the snippet `snip` is still in the tenant, and the re-export dropped it \
+                 from --out without an error"
+            );
+        }
+
+        /// A re-export of every folder names each folder it drops from
+        /// `--out` in a warning. A snippet directory it drops (the tenant no
+        /// longer has the custom snippet) goes without one.
+        #[test]
+        fn audit_a_re_export_warns_about_a_snippet_directory_it_drops() {
+            let before = Sim::new(&[("All", ""), ("Mid", "All")]);
+            before.add_snippet("snip");
+            before.seed("tags", Home::snippet("snip"), &json!({"name": "in-snip"}));
+            let base = scratch("audit-dropped-snippet");
+            let out = base.join("snap");
+            export(&mut before.client(), "tsg", &out, &[]).unwrap();
+            let previous = snapshot::read_manifest(&out).unwrap();
+            assert!(previous.snippets.as_ref().unwrap().entry("snip").is_some());
+
+            let after = Sim::new(&[("All", ""), ("Mid", "All")]);
+            let pulled = pull(
+                &mut after.client(),
+                "tsg",
+                &[],
+                &DEFAULT,
+                Purpose::Export {
+                    previous: Some(&previous),
+                },
+            )
+            .unwrap();
+
+            assert!(
+                pulled.warnings.iter().any(|w| w.contains("snip")),
+                "{:?}",
+                pulled.warnings
+            );
+        }
+
+        #[test]
+        fn a_detached_snippet_stops_a_folder_export_and_names_it() {
+            let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+            sim.add_snippet("snip");
+            sim.attach("Mid", "snip");
+            sim.seed("tags", Home::snippet("snip"), &json!({"name": "in-snip"}));
+            let base = scratch("detached-snippet-refused");
+            let out = base.join("snap");
+            let only = vec!["Mid".to_string()];
+            export(&mut sim.client(), "tsg", &out, &only).unwrap();
+            sim.detach("Mid", "snip");
+            let err = export(&mut sim.client(), "tsg", &out, &only).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("snippet(s) `snip`"), "{text}");
+            assert!(
+                text.contains("the previous snapshot is unchanged"),
+                "{text}"
+            );
+            assert!(out.join("snippets").join("snip").is_dir());
+        }
+    }
+    /// Review of the audit fix pass (2026-12-17).
+    mod fix34_export {
+        use super::*;
+
+        /// `drop_device_items` leaves out every item that has a `device`
+        /// key, whatever its value. The SCM schemas give an object exactly
+        /// one of `folder`, `snippet`, and `device`; an item that carries
+        /// `device: null` or `device: ""` next to its `folder` names no
+        /// device and holds no serial number, yet it is dropped from the
+        /// snapshot, the `IdMap`, and the import's view of the tenant, with
+        /// a warning that it was scoped to a device. No live listing was
+        /// seen with such a value, so this is a guard: the check should be
+        /// that `device` holds a non-empty string.
+        #[test]
+        fn fix34_an_item_whose_device_key_is_null_or_empty_is_kept() {
+            let items = [
+                json!({"id": "id-1", "name": "web-01", "folder": "Shared", "device": null}),
+                json!({"id": "id-2", "name": "web-02", "folder": "Shared", "device": ""}),
+            ];
+            let pulled = pull(
+                &mut client_listing(&items),
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+            .unwrap();
+            let tags = pulled
+                .files
+                .iter()
+                .find(|(dir, c, _)| dir == "Shared" && *c == "tags")
+                .map(|(_, _, items)| items.len())
+                .unwrap_or(0);
+            assert_eq!(
+                tags, 2,
+                "objects with a null or empty `device` were left out as device-scoped: {:?}",
+                pulled.warnings
+            );
+        }
+    }
+}
+
+/// Security review of the fix pass of 2026-12-17 (fix34-sec). Each test
+/// fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34sec {
+    use super::*;
+    use crate::scratch::Scratch;
+
+    /// Every snapshot read of `diff` checks the directories below the
+    /// root with `snapshot::real_dir`, but the export's check of a
+    /// refused parent reads the previous snapshot in `--out` with
+    /// `read_collection_if_present(held_in.join(dir), ..)`, which follows
+    /// a linked `tenant` or `tenant/<api>` directory. The file behind the
+    /// link then decides whether the export stops.
+    #[cfg(unix)]
+    #[test]
+    fn fix34sec_the_refused_parent_check_does_not_read_through_a_linked_directory() {
+        let base = Scratch::new("fix34sec-linked-tenant-dir");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(
+            elsewhere.join("natpolicyrules.yaml"),
+            "- name: r\n  policyset: other\n",
+        )
+        .unwrap();
+        let out = base.join("out");
+        std::fs::create_dir_all(out.join("tenant")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, out.join("tenant/sdwan")).unwrap();
+        let refused = [RefusedParents {
+            dir: "tenant/sdwan".to_string(),
+            collection: "natpolicyrules",
+            key: "policyset",
+            parents: vec!["gone".to_string()],
+        }];
+        let got = ensure_no_parent_dropped(&out, &refused);
+        let text = match &got {
+            Ok(()) => String::new(),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            text.contains("symbolic link"),
+            "the check read the previous snapshot through a linked directory: {got:?}"
+        );
     }
 }

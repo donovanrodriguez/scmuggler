@@ -38,7 +38,9 @@ A full export sends thousands of requests, so the trace can go to a file with
 first request, with mode 600. A symbolic link at that path is refused, and
 on Linux, macOS, and the BSDs the file is opened in a way that never follows
 a link, so a link that appears between the check and the open is refused
-too:
+too. A path that is no regular file, a file with more than one hard link,
+and a file of another user (whose mode scmuggler cannot set) are refused
+before anything in them is emptied:
 
 ```bash
 scmuggler export --tenant lab --out ./snapshot -vv --trace-file ./trace.jsonl
@@ -54,6 +56,18 @@ What no level writes:
   request headers are written, with the values of `Content-Type` and of the
   region header.
 - anything of the token request but its method, host and path, and status.
+- a credential the request carried. When a server echoes the access token
+  or the Basic credential of the token request in its answer, the trace
+  writes `<hidden>` in its place, in `error_text` at every level and in the
+  body of `-vvv`, also when the answer spells it escaped in JSON (`\/`, a
+  `\u` escape) or percent-encoded. When the answer still holds a credential
+  after up to three rounds of decoding (percent escapes, HTML character
+  references such as `&gt;`, `&sol;`, and `&#x2F;`, also with any number
+  of leading zeros, and JSON `\u` and `\/` escapes),
+  compared in any letter case, the whole text is replaced by
+  `<server answer hidden: it echoed a credential>`. The error messages of
+  scmuggler do the same with every token of the run, the client secret,
+  and the Basic credential.
 
 `convert` and a `diff` of two directories send no request, so `-v` does
 nothing there. The `--verbose` of `convert` is another flag: it lists what
@@ -88,8 +102,17 @@ says so. These values are replaced by `<hidden>`:
 - The value under every key whose name contains `secret`, `password`,
   `passphrase`, `token`, `key`, `psk`, `community`, `credential`, `serial`,
   `pin`, or `authorization`, in any letter case, at any depth.
-- Every URL that holds a user name or password (`https://user:pw@host/`).
-- The name of a firewall in the folders listing, which is its serial number.
+- Every URL that holds a user name or password (`https://user:pw@host/`,
+  also without a scheme, as in `//user:pw@host` and `user:pw@host/path`)
+  or a query, fragment, or path parameter named like a credential (the
+  rule of [Tenant-level config](tenant-level.md), the same URLs a snapshot
+  hides). A text without a scheme and without a leading `//` counts only
+  when the part before its `@` holds a `:`, so an email address or an
+  account name such as `jdoe@corp.example` stays as it is.
+- Every value under a `device` key that is not `null`, empty, or `false`,
+  whatever its shape (a text, a list, an object), because it holds the
+  serial number of a firewall, and the name of a firewall in the folders
+  listing.
 
 Control characters and text direction characters in a body are written as
 `\u{..}`, as everywhere else in scmuggler's output. A secret under a key

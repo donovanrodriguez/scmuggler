@@ -120,7 +120,7 @@ These fields hold a secret and are written as `<secret not exported>`:
 | `radius-server-profiles`, `tacacs-server-profiles` | `secret` of each server |
 | `mfa-servers` | the vendor keys and tokens (`duo_integration_key`, `duo_secret_key`, `okta_token`, `ping_token`, `ping_use_base64_key`, `rsa_accesskey`) |
 | `scep-profiles` | the fixed challenge and the password of a dynamic challenge |
-| `external-dynamic-lists` | `auth.password` of each list type |
+| `external-dynamic-lists` | `auth.password` of each list type, and the list `url` when it holds a user name and password or a query or fragment parameter named like a credential (a plain URL stays) |
 | `http-server-profiles` | the value of every header and parameter of a payload format and its `url_format`, because a header or a webhook URL can carry a token. The `payload` templates are exported as they are, so do not put a token there |
 | `authentication-profiles` | the Kerberos keytab |
 | `ethernet-interfaces`, `aggregate-interfaces`, `layer3-subinterfaces`, `vlan-interfaces` | `ddns_vendor_config`, because the API spec does not say what it holds |
@@ -188,6 +188,17 @@ It never does these, and prints a `?` line instead:
 - attach or detach a snippet that the tenant's snippet listing does not hold
 - change the root folder, a Prisma Access folder such as `Mobile Users`, or
   the containers `Prisma Access`, `Mobile Users Container`, and `ngfw-shared`
+- create a folder whose name, trimmed and in any letter case, is the root
+  `All` or the config or listed name of a folder in the tenant's folders
+  listing (the plan fails and names it). A tenant without Prisma Access
+  can get a folder of its own called `Shared` or `Remote Networks`
+- create a snippet whose name begins or ends with whitespace, or is the
+  name of a predefined or read-only snippet in another letter case (a
+  `?` note)
+- create a folder whose name begins or ends with whitespace (a `?` note),
+  or two folders whose names differ only in letter case (the plan fails)
+- create a snippet whose name, trimmed and in any letter case, is the name
+  of another snippet of the tenant (a `?` note)
 - create a folder whose parent is not in the tenant and not in the plan
 - create the folder that a `--map-folder` target names, or change the
   definition of that folder when the tenant has it

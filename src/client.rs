@@ -798,6 +798,7 @@ const EDL_SECRETS: &[&str] = &[
     "type.imsi.auth.password",
     "type.ip.auth.password",
     "type.url.auth.password",
+    "type.*.url@url",
 ];
 
 const OSPFV3_KEYS: &[&str] = &[
@@ -2590,6 +2591,12 @@ impl ScmClient {
                          changed while it was being read, so retry"
                     )))
                 }
+                (Some(first), None) => {
+                    return Err(fail(format!(
+                        "the page at offset {offset} has no total, where the first page said \
+                         {first}; the listing cannot be known to be whole"
+                    )))
+                }
                 _ => {}
             }
             if let Some(echoed) = body.get("offset").and_then(Value::as_u64) {
@@ -2643,6 +2650,15 @@ impl ScmClient {
             }
             let got = page.len();
             items.extend_from_slice(&page);
+            if let Some(t) = total {
+                if items.len() as u64 > t {
+                    return Err(fail(format!(
+                        "{} items arrived by offset {offset}, more than the total of {t}; the \
+                         count is stale and more pages may exist, so retry",
+                        items.len()
+                    )));
+                }
+            }
             let done = match total {
                 Some(total) => items.len() as u64 >= total,
                 None => got < self.page_size,
@@ -3322,6 +3338,8 @@ impl ScmClient {
         let mut prev: Vec<Value> = Vec::new();
         let mut ids = std::collections::HashSet::new();
         let mut first_total: Option<u64> = None;
+        // The total of each page counts that page (`page_total`).
+        let mut per_page = false;
         for _ in 0..self.max_pages {
             let offset = items.len();
             let off = offset.to_string();
@@ -3333,20 +3351,36 @@ impl ScmClient {
                     .and_then(|p| p.get("total_items"))
                     .and_then(Value::as_u64)
             });
-            if let Some(total) = total {
-                match first_total {
-                    None => first_total = Some(total),
-                    Some(first) if first != total => {
-                        return Err(fail(format!(
-                            "total changed from {first} to {total} during the listing; the \
-                             collection changed while it was being read, so retry"
-                        )))
-                    }
-                    Some(_) => {}
-                }
-            }
             let page = tenant_items(&mut body, c, offset)?;
             check_objects(&page, c, offset)?;
+            let counted = page.len() as u64;
+            match (first_total, total) {
+                (None, Some(total)) => {
+                    first_total = Some(total);
+                    per_page = c.page_total && page.len() == size && total == counted;
+                }
+                (Some(first), Some(total)) if per_page => {
+                    if total != counted && total != first {
+                        return Err(fail(format!(
+                            "the page at offset {offset} holds {counted} items, but the \
+                             response says total {total}"
+                        )));
+                    }
+                }
+                (Some(first), Some(total)) if first != total => {
+                    return Err(fail(format!(
+                        "total changed from {first} to {total} during the listing; the \
+                         collection changed while it was being read, so retry"
+                    )))
+                }
+                (Some(first), None) => {
+                    return Err(fail(format!(
+                        "the page at offset {offset} has no total, where the first page said \
+                         {first}; the listing cannot be known to be whole"
+                    )))
+                }
+                _ => {}
+            }
             if !page.is_empty() && page == prev {
                 return Err(fail(format!(
                     "page at offset {offset} repeats the previous page; the server may be \
@@ -3356,7 +3390,16 @@ impl ScmClient {
             check_ids(&page, c, &mut ids).map_err(fail)?;
             let short = page.len() < size;
             items.extend_from_slice(&page);
+            if let Some(total) = first_total.filter(|t| !per_page && (items.len() as u64) > *t) {
+                return Err(fail(format!(
+                    "{} items arrived by offset {offset}, more than the total of {total}",
+                    items.len()
+                )));
+            }
             if short {
+                if per_page {
+                    return Ok(items);
+                }
                 return match first_total.filter(|t| *t != items.len() as u64) {
                     Some(total) => Err(fail(format!(
                         "{} items arrived, but the response says total {total}",
@@ -3569,10 +3612,11 @@ impl ScmClient {
     /// Reads each of `items` by its id (`GET <list_path>/<id>`, or below
     /// `detail_path`) and adds the fields of `TenantCollection::detail`
     /// that the listing left out (`TenantCollection::merge_detail`). An
-    /// item without an id of the collection's shape is left as it is, and
-    /// so is one that is not read by id (`reads_detail`). An answer of
-    /// another shape is `InvalidJson`. The requests go through the
-    /// prefetch workers first.
+    /// item that is not read by id (`reads_detail`) is left as it is. An
+    /// item that should be read and has no id of the collection's shape,
+    /// and an answer of another shape, are `InvalidJson`, because the item
+    /// would otherwise reach the snapshot without its details. The
+    /// requests go through the prefetch workers first.
     ///
     /// A list the answer holds in pages (`detail_pages`) is read to its
     /// total. When a later page cannot be read or does not fit the pages
@@ -3593,19 +3637,37 @@ impl ScmClient {
         };
         let paths: Vec<Option<String>> = items
             .iter()
-            .map(|item| {
+            .enumerate()
+            .map(|(i, item)| {
                 if !c.reads_detail(item) {
-                    return None;
+                    return Ok(None);
                 }
-                let id = item.get(c.id_key).and_then(Value::as_str)?;
-                let id = id_segment(c, id).ok()?;
+                let id = item
+                    .get(c.id_key)
+                    .and_then(Value::as_str)
+                    .and_then(|id| id_segment(c, id).ok());
+                // A folder the listing gives without an id keeps what the
+                // listing says of it; discovery reads the same listing.
+                if id.is_none() && c.is_folders {
+                    return Ok(None);
+                }
+                let id = id.ok_or_else(|| ClientError::InvalidJson {
+                    method: Method::Get,
+                    path: c.list_path.to_string(),
+                    msg: format!(
+                        "item {i} has no `{}` of the form the collection's ids have, so it \
+                             cannot be read by id for {}",
+                        c.id_key,
+                        c.detail.join(", ")
+                    ),
+                })?;
                 let below = match c.detail_path {
                     "" => c.list_path,
                     path => path,
                 };
-                Some(format!("{below}/{id}"))
+                Ok(Some(format!("{below}/{id}")))
             })
-            .collect();
+            .collect::<Result<_, ClientError>>()?;
         let query_text = |query: &[(&str, String)]| -> String {
             let pairs: Vec<String> = query.iter().map(|(k, v)| format!("{k}={v}")).collect();
             match pairs.is_empty() {
@@ -3649,6 +3711,10 @@ impl ScmClient {
                 )));
             };
             let name = c.name_of(item).unwrap_or_default().to_string();
+            let mut prev: Option<Value> = item
+                .get(pages.key)
+                .and_then(|list| list.get(pages.items))
+                .cloned();
             let mut why: Option<String> = None;
             let mut requests = 1;
             while (read as u64) < total && why.is_none() {
@@ -3694,11 +3760,18 @@ impl ScmClient {
                     Some((entries, _)) if (read + entries) as u64 > total => {
                         why = Some("the pages hold more entries than the total".to_string());
                     }
+                    Some((_, _))
+                        if page.get(pages.key).and_then(|list| list.get(pages.items))
+                            == prev.as_ref() =>
+                    {
+                        why = Some("a page repeats the one before it".to_string());
+                    }
                     Some((entries, _)) => {
                         let added = page
                             .get_mut(pages.key)
                             .and_then(|list| list.get_mut(pages.items))
                             .map(Value::take);
+                        prev = added.clone();
                         let held = item
                             .get_mut(pages.key)
                             .and_then(|list| list.get_mut(pages.items));
@@ -4047,12 +4120,21 @@ impl ScmClient {
             format!("{base}{path}?{}", http::encode_pairs(query))
         };
         let mut retried = false;
+        let mut session_calls = 0;
         loop {
             let token = self.auth.token(self.transport.as_ref())?;
             // An API with a session call gets it once with each token,
             // before anything else; that covers the repeat after a 401.
             if let Some((name, session)) = session_of(base, path) {
                 if self.sessions.get(name) != Some(&token) {
+                    session_calls += 1;
+                    if session_calls > MAX_SESSION_CALLS {
+                        return Err(ClientError::Auth(AuthError::InvalidResponse(format!(
+                            "the token changed with every request, so the session call {session} \
+                             was made {MAX_SESSION_CALLS} times for one request of {path}; the \
+                             token service may give tokens that expire at once"
+                        ))));
+                    }
                     self.send_with(base, Method::Get, session, &[], None, &[])?;
                     let current = self.auth.token(self.transport.as_ref())?;
                     self.sessions.insert(name, current);
@@ -4086,6 +4168,11 @@ impl ScmClient {
                     path: path.to_string(),
                     source,
                 })?;
+            let hidden = || {
+                let mut values = self.auth.hidden_values();
+                values.push(token.clone());
+                values
+            };
             match resp.status {
                 401 if !retried => {
                     // The other answers fetched ahead used the same token,
@@ -4101,7 +4188,7 @@ impl ScmClient {
                     return Err(ClientError::Unauthorized {
                         method,
                         path: path.to_string(),
-                        body: resp.body_snippet(),
+                        body: resp.body_snippet_hiding(&hidden()),
                     })
                 }
                 _ if resp.is_success() => return Ok(resp),
@@ -4112,7 +4199,7 @@ impl ScmClient {
                     return Err(ClientError::FolderUnavailable {
                         path: path.to_string(),
                         status: 400,
-                        body: resp.body_snippet(),
+                        body: resp.body_snippet_hiding(&hidden()),
                     })
                 }
                 400 if method == Method::Get
@@ -4122,7 +4209,7 @@ impl ScmClient {
                     return Err(ClientError::SnippetUnavailable {
                         path: path.to_string(),
                         status: 400,
-                        body: resp.body_snippet(),
+                        body: resp.body_snippet_hiding(&hidden()),
                     })
                 }
                 status => {
@@ -4130,13 +4217,18 @@ impl ScmClient {
                         method,
                         path: path.to_string(),
                         status,
-                        body: resp.body_snippet(),
+                        body: resp.body_snippet_hiding(&hidden()),
                     })
                 }
             }
         }
     }
 }
+
+/// How often one request may make the session call of its API before the
+/// client gives up: each call is made with a new token, and a token service
+/// whose tokens change with every request would loop it without end.
+const MAX_SESSION_CALLS: usize = 3;
 
 /// The API whose session call must come before a request to `path` on
 /// `base` (`TenantApi::session_path`), with that call's path. The session
@@ -4668,6 +4760,14 @@ fn write_body(collection: &Collection, folder: &str, object: &Value) -> Result<V
 /// objects every snippet's listing repeats (seen live). No write names one.
 pub const LOCKED_SNIPPETS: &[&str] = &[crate::scope::PREDEFINED_SNIPPET, "predefined"];
 
+/// Whether `name` is one of `LOCKED_SNIPPETS` in any letter case, around
+/// any surrounding whitespace.
+pub fn is_locked_snippet_name(name: &str) -> bool {
+    LOCKED_SNIPPETS
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case(name.trim()))
+}
+
 /// As `write_body`, for a folder or a snippet. For a snippet the body
 /// carries `snippet` in place of `folder`; an object that names a folder,
 /// a device, or another snippet is refused, and so is a collection that
@@ -4696,7 +4796,7 @@ fn write_body_in(
             }
         }
         Container::Snippet(snippet) => {
-            if LOCKED_SNIPPETS.contains(&snippet) {
+            if is_locked_snippet_name(snippet) {
                 return bad("the snippet holds predefined objects, which are never written");
             }
             if !collection.in_snippets() || collection.folder_in != FolderIn::Body {
@@ -13269,6 +13369,472 @@ mod tests {
                 assert!(!apn.id_keys.contains(&key.as_str()), "{key}");
             }
             assert!(apn.holds_ids(&sent) == apn.holds_ids(&planned), "{sent}");
+        }
+    }
+    mod audit_transport {
+        use super::*;
+
+        fn paged(names: &[&str], total: Option<u64>, offset: usize) -> String {
+            let data: Vec<_> = names.iter().map(|n| json!({ "name": (*n) })).collect();
+            let mut v = json!({ "data": data, "limit": 2, "offset": (offset as u64) });
+            if let (Some(total), Value::Object(fields)) = (total, &mut v) {
+                fields.insert("total".to_string(), Value::from(total));
+            }
+            v.to_string()
+        }
+
+        /// The first page says there are five items. A later page that
+        /// leaves `total` out and holds nothing, or fewer than a page, must
+        /// not end the listing as if it were whole: two or three of five
+        /// objects would show up as deletes in `diff` and `import`.
+        /// `list_offset` keeps the first total for this check;
+        /// `list_paged_in` looks only at the total of the page in hand.
+        #[test]
+        fn audit_a_later_page_without_total_does_not_end_a_listing_the_first_page_said_was_longer()
+        {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(200, &paged(&["a", "b"], Some(5), 0))
+                .respond(200, &paged(&[], None, 2));
+            let empty = client(&t, 2).list_all(PATH, "Shared", &[]);
+            assert!(
+                matches!(empty, Err(ClientError::Pagination { .. })),
+                "an empty page without total after 2 of 5 items was taken as the end: {empty:?}"
+            );
+
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(200, &paged(&["a", "b"], Some(5), 0))
+                .respond(200, &paged(&["c"], None, 2));
+            let short = client(&t, 2).list_all(PATH, "Shared", &[]);
+            assert!(
+                matches!(short, Err(ClientError::Pagination { .. })),
+                "a short page without total after 2 of 5 items was taken as the end: {short:?}"
+            );
+        }
+
+        /// A page that holds more items than the `total` it states cannot
+        /// be the whole listing that `total` describes, and paging stops
+        /// right there because `items.len() >= total`. `list_tenant` treats
+        /// more items than the total as an error; `list_paged_in` (folder
+        /// collections, the folders listing, and the setup API) does not.
+        #[test]
+        fn audit_a_page_with_more_items_than_its_total_is_an_error() {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(200, &paged(&["a", "b"], Some(1), 0));
+            let listed = client(&t, 2).list_all(PATH, "Shared", &[]);
+            assert!(
+                matches!(listed, Err(ClientError::Pagination { .. })),
+                "two items under a total of 1 were taken as the whole listing: {listed:?}"
+            );
+        }
+
+        /// A token whose `expires_in` is at most the 60 s refresh margin is
+        /// never cached (`refresh_at` is now), so every `token()` call
+        /// fetches a new one. In `send_with` the session call of Prisma
+        /// SD-WAN is made, then the token is read again to record it, then
+        /// the loop reads it once more to compare: each read is a new
+        /// token, so the session call is repeated without end. Here the
+        /// token queue runs dry after eight tokens and the fake panics;
+        /// against the real token service the command never ends.
+        #[test]
+        fn audit_a_short_lived_token_does_not_loop_the_sdwan_session_call() {
+            let api = &crate::sdwan::SDWAN;
+            let zones = api.collection("natzones").unwrap();
+            let t = FakeTransport::default();
+            for i in 1..=8 {
+                t.respond(200, &token_body(&format!("tok-{i}"), 30));
+            }
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#);
+            let mut c = client(&t, 200);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                c.list_tenant(api, zones).map(|items| items.len())
+            }));
+            let tokens = t
+                .requests()
+                .iter()
+                .filter(|r| r.url == crate::auth::TOKEN_URL)
+                .count();
+            assert!(
+                matches!(outcome, Ok(Ok(0))),
+                "the listing did not finish; {tokens} token requests and {} profile calls were \
+                 sent",
+                t.session_requests().len()
+            );
+            assert!(tokens <= 2, "{tokens} token requests for one listing");
+        }
+    }
+
+    /// Findings of the tenant-level registry audit (2026-12-17).
+    mod audit {
+        use super::*;
+        use crate::scope::{ADNS, BROWSER, IOT};
+
+        fn product_client(t: &FakeTransport) -> ScmClient {
+            t.respond(200, &token_body("tok-1", 900));
+            client(t, 200)
+        }
+
+        /// A browser rule is read by id for its scope and settings. When
+        /// the listing gives the rule under another id key, or an id of
+        /// another shape, `tenant_details` skips the read without a word,
+        /// and the rule reaches the snapshot without `scope` and without
+        /// `action` or `controls`, a file that looks complete. The review
+        /// of item 28 made an answer by id of another shape an error for
+        /// exactly this reason; an item that cannot be read by id is the
+        /// same case one step earlier.
+        #[test]
+        fn audit_a_rule_that_cannot_be_read_by_id_is_not_kept_without_its_details() {
+            let t = FakeTransport::default();
+            let mut c = product_client(&t);
+            let policy = BROWSER.collection("sign-in-policy").unwrap();
+            let mut items = vec![
+                json!({"ruleId": "00000000-0000-4000-8000-000000000411",
+                       "name": "r", "type": "Rule", "mode": "active"}),
+                json!({"id": "rule:412", "name": "s", "type": "Rule", "mode": "active"}),
+            ];
+            let got = c.tenant_details(&BROWSER, policy, &mut items);
+            let complete = items.iter().all(|item| item.get("scope").is_some());
+            let said = match &got {
+                Ok(lines) => !lines.is_empty(),
+                Err(_) => true,
+            };
+            assert!(
+                complete || said,
+                "two rules are kept without their scope and nothing says so: {items:?}"
+            );
+        }
+
+        /// The FQDNs of a resolver custom FQDN list are read page by page
+        /// to their total. A server that ignores `fqdn-offset` answers the
+        /// first page again, and the client appends it: the list then holds
+        /// every entry twice, reaches its total, and gets no warning. Every
+        /// other pager of the client refuses a page that repeats the one
+        /// before it.
+        #[test]
+        fn audit_a_later_page_of_fqdns_that_repeats_the_first_is_not_appended() {
+            let t = FakeTransport::default();
+            let mut c = product_client(&t);
+            let lists = ADNS.collection("custom-fqdns").unwrap();
+            let id = "00000000-0000-4000-8000-000000000005";
+            let page = json!({"item": {"id": id, "name": "example-fqdns",
+                "fqdns": {"data": ["a.example.com", "b.example.com"],
+                          "limit": 1000, "offset": 0, "total": 4}}})
+            .to_string();
+            t.respond_detail("adns", 200, &page);
+            t.respond_detail("adns", 200, &page);
+            let mut items = vec![json!({"id": id, "name": "example-fqdns"})];
+            let lines = c.tenant_details(&ADNS, lists, &mut items).unwrap();
+            let data = items[0]["fqdns"]["data"].as_array().cloned().unwrap();
+            let mut unique = data.clone();
+            unique.sort_by_key(|v| v.to_string());
+            unique.dedup();
+            assert!(
+                unique.len() == data.len() || !lines.is_empty(),
+                "the list holds repeated entries and nothing says so: {data:?}"
+            );
+        }
+
+        /// The spec describes `total` of a network segment listing as the
+        /// "Total number of network segments returned" (`iot/components/
+        /// schemas.yaml`, `GetNetworkSegmentResponse`), and CLAUDE.md says
+        /// the tool pages until a short page whether `total` counts every
+        /// segment or the page. `list_offset` requires one `total` on every
+        /// page, so a listing of more than one page whose `total` counts
+        /// the page fails the export of a product a tenant answered.
+        #[test]
+        fn audit_a_segment_listing_whose_total_counts_the_page_is_read_to_its_end() {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            let mut c = client(&t, 200);
+            c.tenant_page_size = Some(2);
+            let page = |names: &[&str]| {
+                let items: Vec<Value> = names
+                    .iter()
+                    .map(|n| json!({"name": (*n), "segmentId": (format!("seg-{n}"))}))
+                    .collect();
+                let total = items.len() as u64;
+                json!({"networkSegments": items, "total": total}).to_string()
+            };
+            t.respond_api("iot", 200, &page(&["a", "b"]))
+                .respond_api("iot", 200, &page(&["c"]));
+            let segments = IOT.collection("network-segments").unwrap();
+            let got = c.list_tenant(&IOT, segments);
+            assert!(
+                got.as_ref().is_ok_and(|items| items.len() == 3),
+                "a two-page segment listing with a total per page: {got:?}"
+            );
+        }
+    }
+
+    /// Tests of the fixes that followed the audit of 2026-12-17.
+    mod audit_fixes {
+        use super::*;
+        use crate::scope::{ADNS, IOT};
+
+        fn iot_client(t: &FakeTransport) -> ScmClient {
+            t.respond(200, &token_body("tok-1", 900));
+            client(t, 200)
+        }
+
+        /// An update that moves a Device Security group to the top sends
+        /// its parent as `null`, which the spec's `UpdateOrganizationGroupItem`
+        /// reads as "directly under the top-level group"; nothing is listed
+        /// first.
+        #[test]
+        fn an_update_to_the_top_sends_a_null_parent() {
+            let t = FakeTransport::default();
+            let mut c = iot_client(&t);
+            let groups = IOT.collection("groups").unwrap();
+            t.respond_api("iot", 200, r#"{"message": "OK"}"#);
+            c.tenant_update(&IOT, groups, "", "g", &json!({"parent": null}))
+                .unwrap();
+            let sent = t.api_requests("iot");
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].method, Method::Put);
+            assert_eq!(
+                json::parse_bytes(&sent[0].body).unwrap(),
+                json!({"group": "g", "parent": null})
+            );
+        }
+
+        /// The page total rule is for the network segments alone: another
+        /// offset listing whose total counts a full page still fails when a
+        /// later page says another total.
+        #[test]
+        fn a_total_per_page_is_taken_only_where_the_registry_says_so() {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            let mut c = client(&t, 200);
+            c.tenant_page_size = Some(2);
+            let page = |names: &[&str]| {
+                let items: Vec<Value> = names
+                    .iter()
+                    .map(|n| json!({"id": (format!("id-{n}")), "domain": (*n)}))
+                    .collect();
+                let total = items.len() as u64;
+                json!({"data": items, "total": total}).to_string()
+            };
+            t.respond_api("adns", 200, &page(&["a", "b"]))
+                .respond_api("adns", 200, &page(&["c"]));
+            let domains = ADNS.collection("internal-domains").unwrap();
+            assert!(matches!(
+                c.list_tenant(&ADNS, domains),
+                Err(ClientError::Pagination { .. })
+            ));
+        }
+
+        /// A segment page whose total is neither its count nor the first
+        /// total is an error.
+        #[test]
+        fn a_segment_page_with_a_total_of_neither_kind_is_an_error() {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            let mut c = client(&t, 200);
+            c.tenant_page_size = Some(2);
+            let page = |names: &[&str], total: u64| {
+                let items: Vec<Value> = names
+                    .iter()
+                    .map(|n| json!({"name": (*n), "segmentId": (format!("seg-{n}"))}))
+                    .collect();
+                json!({"networkSegments": items, "total": total}).to_string()
+            };
+            t.respond_api("iot", 200, &page(&["a", "b"], 2))
+                .respond_api("iot", 200, &page(&["c"], 7));
+            let segments = IOT.collection("network-segments").unwrap();
+            assert!(matches!(
+                c.list_tenant(&IOT, segments),
+                Err(ClientError::Pagination { .. })
+            ));
+        }
+
+        /// A token service whose tokens expire at once changes the token
+        /// with every request; the session call is then made a few times
+        /// and the request fails with a message that says why.
+        #[test]
+        fn a_token_that_changes_with_every_request_ends_the_session_calls() {
+            let api = &crate::sdwan::SDWAN;
+            let zones = api.collection("natzones").unwrap();
+            let t = FakeTransport::default();
+            for i in 1..=20 {
+                t.respond(200, &token_body(&format!("tok-{i}"), 0));
+            }
+            let mut c = client(&t, 200);
+            let err = c.list_tenant(api, zones).unwrap_err();
+            assert!(err.to_string().contains("session call"), "{err}");
+            assert_eq!(t.session_requests().len(), MAX_SESSION_CALLS);
+        }
+
+        /// An error answer that echoes the token the request carried does
+        /// not show it, also after the token was dropped for a 401.
+        #[test]
+        fn a_second_401_that_echoes_the_new_token_does_not_show_it() {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("first-token-value", 900))
+                .respond(401, "Bearer first-token-value")
+                .respond(200, &token_body("second-token-value", 900))
+                .respond(401, "Bearer second-token-value");
+            let err = client(&t, 2).list_all(PATH, "Shared", &[]).unwrap_err();
+            let text = err.to_string();
+            assert!(matches!(err, ClientError::Unauthorized { .. }), "{err:?}");
+            assert!(!text.contains("token-value"), "{text}");
+            assert!(text.contains("<hidden>"), "{text}");
+        }
+
+        /// A later page that leaves out the total in an offset listing of a
+        /// tenant-level API is an error too, and so are more items than the
+        /// total.
+        #[test]
+        fn an_offset_listing_checks_a_missing_total_and_too_many_items() {
+            let page = |names: &[&str], total: Option<u64>| {
+                let items: Vec<Value> = names
+                    .iter()
+                    .map(|n| json!({"id": (format!("id-{n}")), "domain": (*n)}))
+                    .collect();
+                let mut v = json!({"data": items});
+                if let (Some(total), Value::Object(fields)) = (total, &mut v) {
+                    fields.insert("total".to_string(), Value::from(total));
+                }
+                v.to_string()
+            };
+            let domains = ADNS.collection("internal-domains").unwrap();
+            for (first, second) in [
+                (page(&["a", "b"], Some(3)), page(&["c"], None)),
+                (page(&["a", "b"], Some(1)), page(&[], Some(1))),
+            ] {
+                let t = FakeTransport::default();
+                t.respond(200, &token_body("tok-1", 900));
+                let mut c = client(&t, 200);
+                c.tenant_page_size = Some(2);
+                t.respond_api("adns", 200, &first)
+                    .respond_api("adns", 200, &second);
+                let got = c.list_tenant(&ADNS, domains);
+                assert!(
+                    matches!(got, Err(ClientError::Pagination { .. })),
+                    "{got:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Tests of the transport security audit of 2026-12-17. Each fails as long
+/// as the finding it names stands.
+#[cfg(test)]
+mod audit {
+    use super::*;
+    use crate::auth::test_support::{authenticator, token_body, FakeClock};
+    use crate::http::fake::FakeTransport;
+
+    /// Every `ClientError` that quotes the server's answer
+    /// (`body_snippet`) prints it on stderr. An error page that echoes the
+    /// request headers (a proxy, a WAF, a debug page of a gateway) puts the
+    /// bearer token into the message; the client holds the token and could
+    /// take it out.
+    #[test]
+    fn audit_an_error_answer_that_reflects_the_bearer_token_does_not_reach_the_error() {
+        const TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.reflected-access-token-value";
+        for status in [400, 403, 500] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body(TOKEN, 900));
+            t.respond(
+                status,
+                &format!("<pre>request headers: Authorization: Bearer {TOKEN}</pre>"),
+            );
+            let mut c = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            let err = c
+                .list_all("/config/objects/v1/addresses", "Shared", &[])
+                .unwrap_err();
+            let text = format!("{err} {err:#?}");
+            assert!(
+                !text.contains("reflected-access-token-value"),
+                "HTTP {status}: the error prints the access token: {text}"
+            );
+        }
+    }
+}
+
+/// Security review of the fix pass of 2026-12-17 (fix34-sec). Each test
+/// fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34sec {
+    use super::*;
+    use crate::auth::test_support::{token_body, FakeClock};
+    use crate::http::fake::FakeTransport;
+    use crate::json::json;
+
+    /// An answer fetched ahead by a worker thread was sent with the token
+    /// of the moment of the prefetch. When the main thread takes it, the
+    /// token may have been refreshed (it is refreshed 60 s before expiry,
+    /// so the old one still works). `send_with` hides the current token
+    /// and the authenticator's values, not the token the kept request
+    /// carried, so an error page that echoes the request prints a token
+    /// the server still accepts.
+    #[test]
+    fn fix34sec_a_kept_answer_that_echoes_the_token_it_was_sent_with_hides_it() {
+        let t = FakeTransport::default();
+        let clock = FakeClock::new();
+        let auth = Authenticator::new(
+            "svc@1234567890.iam.panserviceaccount.com",
+            Secret::new("s3cret"),
+            "1234567890",
+            Box::new(clock.clone()),
+        );
+        let mut c = ScmClient::new(Box::new(t.clone()), auth);
+        c.page_size = 2;
+        t.respond(200, &token_body("tok-old-0123456789abcdef", 900));
+        let first = c.auth.token(c.transport.as_ref()).unwrap();
+        assert_eq!(first, "tok-old-0123456789abcdef");
+        let url = format!("{BASE_URL}/config/objects/v1/tags?folder=Shared&limit=2&offset=0");
+        c.prefetched.insert(
+            url,
+            Ok(Response {
+                status: 403,
+                headers: Vec::new(),
+                body: json!({"message": "denied", "echo": "Authorization: Bearer tok-old-0123456789abcdef"})
+                    .to_string()
+                    .into_bytes(),
+            }),
+        );
+        clock.advance(std::time::Duration::from_secs(850));
+        t.respond(200, &token_body("tok-new-fedcba9876543210", 900));
+        let (_, tags) = collection_named("tags").unwrap();
+        let err = c.list_collection(tags, "Shared").unwrap_err();
+        let text = format!("{err} {err:?}");
+        assert!(
+            !text.contains("tok-old-0123456789abcdef"),
+            "the token the kept request carried reached the error: {text}"
+        );
+    }
+
+    /// The client is the second line behind the planner. The planner
+    /// refuses a snippet whose name is a locked one in another letter
+    /// case (`writable_snippet`), but `write_body_in` compares
+    /// `LOCKED_SNIPPETS` exactly, so a create into `Predefined-Snippet`
+    /// or `PREDEFINED` passes the client.
+    #[test]
+    fn fix34sec_the_client_refuses_a_locked_snippet_name_in_any_letter_case() {
+        let (_, tags) = collection_named("tags").unwrap();
+        for name in ["Predefined-Snippet", "PREDEFINED", "Predefined"] {
+            let t = FakeTransport::default();
+            let clock = FakeClock::new();
+            let auth = Authenticator::new(
+                "svc@1234567890.iam.panserviceaccount.com",
+                Secret::new("s3cret"),
+                "1234567890",
+                Box::new(clock.clone()),
+            );
+            let mut c = ScmClient::new(Box::new(t.clone()), auth);
+            t.respond(200, &token_body("tok-1", 900)).respond(
+                201,
+                &json!({"id": "00000000-0000-4000-8000-000000000001", "name": "x"}).to_string(),
+            );
+            let got = c.create_in(tags, Container::Snippet(name), &json!({"name": "x"}));
+            assert!(
+                matches!(got, Err(ClientError::BadArgument(_))),
+                "a write into snippet `{name}` was not refused before sending: {got:?}"
+            );
         }
     }
 }

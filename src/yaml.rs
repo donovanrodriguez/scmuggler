@@ -25,7 +25,6 @@
 //!   key, which libyaml-based readers reject
 
 use crate::json::{self, Map, ParseError, Value};
-use crate::text;
 
 /// Collections nested deeper than this are rejected, as in `json::parse`.
 pub const MAX_DEPTH: usize = json::MAX_DEPTH;
@@ -133,9 +132,23 @@ fn write_string(out: &mut String, s: &str) {
 /// Characters never written raw: controls (C0, DEL, C1, so also NEL), the
 /// line and paragraph separators, bidi format characters, the byte order
 /// mark, and the two BMP noncharacters YAML does not allow. All of them are
-/// in the BMP, so `\uXXXX` always fits.
+/// in the BMP, so `\uXXXX` always fits. This set is fixed apart from the
+/// wider one of `crate::text::is_unsafe_for_terminal`, because the parser refuses a
+/// plain scalar that holds one of them, so widening it would make older
+/// snapshots unreadable.
 fn must_escape(c: char) -> bool {
-    text::is_unsafe_for_terminal(c) || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{fffe}'
+                | '\u{ffff}'
+        )
 }
 
 /// True if `s` can be written without quotes and read back as the same

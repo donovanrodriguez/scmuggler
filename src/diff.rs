@@ -140,6 +140,15 @@ pub fn run_limited(
         }
         _ => None,
     };
+    // A snapshot whose filter took the folders below along covers those
+    // subtrees, so the tenant side reads them too, also a folder added
+    // there since.
+    let scope_children = scope.is_some()
+        && sides
+            .iter()
+            .flatten()
+            .find(|s| s.limited_to().is_some())
+            .is_some_and(|s| s.filter_children);
     // A tenant side reads the snippets that were named, or else the ones a
     // snapshot on the other side is limited to.
     let limited: Vec<String> = match only_snippets {
@@ -151,25 +160,35 @@ pub fn run_limited(
         named => named.to_vec(),
     };
     let alone = sides.iter().flatten().find(|s| s.snippets_alone());
-    if let (Some(side), [], [], true) = (
-        alone,
-        only_snippets,
-        only,
-        clients.iter().any(Option::is_some),
-    ) {
+    if let (Some(side), [], []) = (alone, only_snippets, only) {
         let names: Vec<String> = limited.iter().map(|n| printable(n)).collect();
-        eprintln!(
-            "note: {} holds only the snippet(s) {}, so nothing else is read from the tenant",
-            side.shown,
-            names.join(", ")
-        );
+        match clients.iter().any(Option::is_some) {
+            true => eprintln!(
+                "note: {} holds only the snippet(s) {}, so nothing else is read from the tenant",
+                side.shown,
+                names.join(", ")
+            ),
+            false => eprintln!(
+                "note: {} holds only the snippet(s) {}, so only those snippets and their \
+                 definitions are compared, and no folder or other tenant-level config",
+                side.shown,
+                names.join(", ")
+            ),
+        }
     }
     if let Some((shown, folders)) = &scope {
         let names: Vec<String> = folders.iter().map(|f| printable(f)).collect();
-        eprintln!(
-            "note: {shown} holds only {}, so no other folder is read from the tenant",
-            names.join(", ")
-        );
+        match scope_children {
+            true => eprintln!(
+                "note: {shown} holds only {} and the folders below them, so no other folder is \
+                 read from the tenant",
+                names.join(", ")
+            ),
+            false => eprintln!(
+                "note: {shown} holds only {}, so no other folder is read from the tenant",
+                names.join(", ")
+            ),
+        }
     }
     // The folders below the named ones, as far as the snapshot sides say:
     // a tenant side is asked for them by name, and adds the folders its
@@ -249,8 +268,9 @@ pub fn run_limited(
         // first folder above each that the tenant has is read too, because
         // its listing shows what a folder above provides there.
         parents: parents.clone(),
-        // The folders a snapshot is limited to are read as they are named.
-        exact_folders: !with_children,
+        // The folders a snapshot is limited to are read as they are named,
+        // unless its filter took the folders below along.
+        exact_folders: !with_children && !scope_children,
         // A tenant side follows the snapshot it is compared with.
         predefined: !limits.leave_out_predefined
             || sides
@@ -274,6 +294,8 @@ pub fn run_limited(
     let [Some(a), Some(b)] = sides else {
         unreachable!("both sides were opened above");
     };
+    let a = a.covered_by(&b)?;
+    let b = b.covered_by(&a)?;
     let compared = match with_children {
         true => {
             let (compared, notes) = with_folders_below(&a, &b, only)?;
@@ -423,6 +445,17 @@ pub struct Snapshot {
     /// Folders a tenant side read only to see what they list for a folder
     /// it lacks (`Wanted::parents`); they are not compared.
     lookup_only: BTreeSet<String>,
+    /// True for a snapshot whose `filter` took the folders below it along
+    /// (`snapshot::FILTER_CHILDREN`).
+    filter_children: bool,
+    /// For such a snapshot, the folders below its `filter` by the tree of
+    /// the other side (`covered_by`): a folder of these that it lacks was in
+    /// its scope, so it is not in its tenant, and not merely not exported.
+    covered_below: BTreeSet<String>,
+    /// For a tenant side read for an import, the items scoped to a device
+    /// that the folder listings held (`Pulled::device_scoped`). No
+    /// comparison sees them; the import's delete check does.
+    device_scoped: Vec<crate::export::DeviceScoped>,
 }
 
 /// The keys of the tenant-level objects of one API a side left out, by
@@ -449,10 +482,10 @@ impl Snapshot {
     /// because none of the exported collections is served for it, needs
     /// none.
     pub fn open(root: &Path) -> Result<Self> {
-        let manifest = snapshot::read_manifest(root)?;
+        let (manifest, filter_children) = snapshot::read_manifest_marked(root)?;
         let shown = printable(&root.display().to_string());
         for folder in &manifest.folders {
-            if manifest.expects_files_in(folder) && !root.join(&folder.dir).is_dir() {
+            if manifest.expects_files_in(folder) && !snapshot::real_dir(root, &folder.dir)? {
                 bail!(
                     "{shown}: manifest.yaml lists folder {}, but the snapshot has no directory \
                      {} for it; the snapshot is incomplete, so export it again",
@@ -462,7 +495,7 @@ impl Snapshot {
             }
         }
         for snippet in manifest.snippets.iter().flat_map(|s| &s.exported) {
-            if !root.join(snapshot::snippet_dir(&snippet.dir)).is_dir() {
+            if !snapshot::real_dir(root, &snapshot::snippet_dir(&snippet.dir))? {
                 bail!(
                     "{shown}: manifest.yaml lists the snippet {}, but the snapshot has no \
                      directory {} for it; the snapshot is incomplete, so export it again",
@@ -472,7 +505,7 @@ impl Snapshot {
             }
         }
         for entry in manifest.tenant.iter().flatten().filter(|t| t.has_dir()) {
-            if !root.join(snapshot::tenant_dir(&entry.api)).is_dir() {
+            if !snapshot::real_dir(root, &snapshot::tenant_dir(&entry.api))? {
                 bail!(
                     "{shown}: manifest.yaml lists tenant-level config of {}, but the snapshot has \
                      no directory {} for it; the snapshot is incomplete, so export it again",
@@ -505,7 +538,22 @@ impl Snapshot {
             lookup_only: BTreeSet::new(),
             tree: None,
             left_out,
+            filter_children,
+            covered_below: BTreeSet::new(),
+            device_scoped: Vec::new(),
         })
+    }
+
+    /// The folders this side lacks that are still in its scope: for a
+    /// snapshot whose `filter` took the folders below along, every folder
+    /// that `other`'s tree has below one of the `filter` folders.
+    fn covered_by(mut self, other: &Snapshot) -> Result<Snapshot> {
+        if self.filter_children {
+            if let Some(tree) = other.folder_tree()? {
+                self.covered_below = tree.below(&self.manifest.filter).into_iter().collect();
+            }
+        }
+        Ok(self)
     }
 
     /// The folders of a snapshot that does not cover its whole tenant (an
@@ -565,7 +613,13 @@ impl Snapshot {
             .filter_map(|item| Some((name_of(item, "name")?, name_of(item, "parent")?)))
             .collect();
         let pairs = pairs.iter().map(|(n, p)| (n.as_str(), p.as_str()));
-        Ok(Some(folders::Tree::from_parents(pairs)))
+        match folders::Tree::from_parents_without_loops(pairs) {
+            Some(tree) => Ok(Some(tree)),
+            None => bail!(
+                "the folder definitions of {} (tenant/setup/folders.yaml) form a loop of parents",
+                self.shown
+            ),
+        }
     }
 
     pub fn limited_to(&self) -> Option<(String, Vec<String>)> {
@@ -589,6 +643,12 @@ impl Snapshot {
     }
 
     /// A tenant's config as `export::pull` returned it.
+    /// The items scoped to a device that a tenant side read for an import
+    /// left out of its listings, by folder and collection.
+    pub fn device_scoped(&self) -> &[crate::export::DeviceScoped] {
+        &self.device_scoped
+    }
+
     pub fn pulled(shown: &str, pulled: Pulled) -> Self {
         let left_out = pulled.left_out.into_iter().map(|(api, keys)| {
             let keys = keys
@@ -598,11 +658,14 @@ impl Snapshot {
             (api, Recorded::Known(keys))
         });
         Snapshot {
+            device_scoped: pulled.device_scoped,
             left_out: left_out.collect(),
             tree: Some(pulled.tree),
             renamed: BTreeMap::new(),
             asked_folders: false,
             lookup_only: BTreeSet::new(),
+            filter_children: false,
+            covered_below: BTreeSet::new(),
             shown: printable(shown),
             manifest: pulled.manifest,
             source: Source::Memory(
@@ -938,9 +1001,13 @@ impl Snapshot {
             asked_folders: self.asked_folders,
             lookup_only: self.lookup_only,
             // The tree has the names from before the renames; only `diff`
-            // reads it, and it renames nothing.
+            // reads it, and it renames nothing. The same holds for the
+            // folders covered below a filter.
             tree: None,
             left_out: self.left_out,
+            filter_children: self.filter_children,
+            covered_below: BTreeSet::new(),
+            device_scoped: self.device_scoped,
         })
     }
 
@@ -949,7 +1016,7 @@ impl Snapshot {
     /// error.
     fn items(&self, entry: &FolderEntry, name: &str) -> Result<Option<Vec<Value>>> {
         match &self.source {
-            Source::Dir(root) => snapshot::read_collection_if_present(&root.join(&entry.dir), name),
+            Source::Dir(root) => snapshot::read_collection_in(root, &entry.dir, name),
             Source::Memory(files) => Ok(files.get(&(entry.dir.clone(), name.to_string())).cloned()),
         }
     }
@@ -972,7 +1039,7 @@ impl Snapshot {
     fn snippet_items(&self, entry: &SnippetEntry, name: &str) -> Result<Vec<Value>> {
         let dir = snapshot::snippet_dir(&entry.dir);
         let found = match &self.source {
-            Source::Dir(root) => snapshot::read_collection_if_present(&root.join(&dir), name)?,
+            Source::Dir(root) => snapshot::read_collection_in(root, &dir, name)?,
             Source::Memory(files) => files.get(&(dir, name.to_string())).cloned(),
         };
         found.with_context(|| {
@@ -1057,7 +1124,7 @@ impl Snapshot {
         }
         let dir = snapshot::tenant_dir(api.name);
         let found = match &self.source {
-            Source::Dir(root) => snapshot::read_collection_if_present(&root.join(&dir), c.name)?,
+            Source::Dir(root) => snapshot::read_collection_in(root, &dir, c.name)?,
             Source::Memory(files) => files.get(&(dir, c.name.to_string())).cloned(),
         };
         let items = found.with_context(|| {
@@ -1135,7 +1202,7 @@ impl Snapshot {
             Absent::Skipped
         } else if self.snippets_alone() {
             Absent::SnippetsAlone
-        } else if !self.manifest.filter.is_empty() {
+        } else if !self.manifest.filter.is_empty() && !self.covered_below.contains(folder) {
             Absent::NotSelected
         } else if self.manifest.before_discovery {
             Absent::BeforeDiscovery
@@ -2669,8 +2736,12 @@ fn provider(
             if snapshot::has_secret_field(by, c.secrets) {
                 return Ok(None);
             }
-            let same = written_form(c, by) == written_form(c, value);
-            return Ok(Some((by.clone(), c.name, same)));
+            // An entry of a predefined catalog has no written form and
+            // provides nothing.
+            let (Some(theirs), Some(ours)) = (written_form(c, by), written_form(c, value)) else {
+                return Ok(None);
+            };
+            return Ok(Some((by.clone(), c.name, theirs == ours)));
         }
     }
     let partners = client::SHARED_NAMES.iter().filter(|g| g.contains(&c.name));
@@ -3757,7 +3828,7 @@ pub fn render(report: &Report) -> String {
                     out.push_str(&named_by_line(named_by));
                     let c = client::collection_named(place.collection).map(|(_, c)| c);
                     let form = |v: &Value| match c {
-                        Some(c) => written_form(c, v),
+                        Some(c) => written_form(c, v).unwrap_or_else(|| v.clone()),
                         None => v.clone(),
                     };
                     let (before, after) = match side {
@@ -3854,18 +3925,17 @@ pub const NOT_WRITTEN: &[&str] = &["override_loc", "override_type"];
 /// An object as a write sends it, without the container it names: the
 /// canonical form without `folder`, `snippet`, and the keys no write
 /// carries. Two objects of one collection with the same form give the same
-/// object wherever they are defined.
-pub fn written_form(c: &Collection, value: &Value) -> Value {
-    let mut body = snapshot::canonicalize(vec![value.clone()], c)
-        .pop()
-        .expect("canonicalize keeps every item");
+/// object wherever they are defined. `None` for an item `canonicalize`
+/// leaves out (an entry of a predefined catalog), which no write sends.
+pub fn written_form(c: &Collection, value: &Value) -> Option<Value> {
+    let mut body = snapshot::canonicalize(vec![value.clone()], c).pop()?;
     if let Some(fields) = body.as_object_mut() {
         for key in NOT_WRITTEN.iter().chain(&["folder", "snippet"]) {
             fields.remove(*key);
         }
     }
     c.drop_refused_empties(&mut body);
-    body
+    Some(body)
 }
 
 #[cfg(test)]
@@ -4407,6 +4477,7 @@ mod tests {
         Snapshot::pulled(
             shown,
             Pulled {
+                device_scoped: Vec::new(),
                 manifest,
                 files,
                 ids: Default::default(),
@@ -4558,6 +4629,34 @@ mod tests {
         assert!(clean.clean());
         assert!(render(&clean)
             .ends_with("no differences in what was compared; 1 provided by a folder above\n"));
+    }
+
+    /// Security audit: a snapshot file can hold an item of a collection that
+    /// leaves out the predefined catalog (`regions`, `applications`) with
+    /// `snippet: predefined-snippet` (hand-edited, or a shared file). When
+    /// the other side is a converted snapshot that holds an object of that
+    /// name in the folder, the provider lookup calls `written_form`, whose
+    /// `canonicalize` drops the item, and `.expect("canonicalize keeps every
+    /// item")` panics: `diff` ends with status 101 and prints nothing. The
+    /// import planner's `body` has the same `expect`.
+    #[test]
+    fn audit_a_predefined_catalog_item_in_a_listing_does_not_crash_the_comparison() {
+        let mut conv = memory_of(
+            "converted",
+            "regions",
+            vec![json!({"name": "r", "folder": "Shared", "address": ["10.0.0.0/8"]})],
+        );
+        conv.manifest.converted_from = Some("panorama".to_string());
+        let other = memory_of(
+            "other",
+            "regions",
+            vec![json!({"name": "r", "folder": "All", "snippet": "predefined-snippet"})],
+        );
+        let run = std::panic::catch_unwind(|| compare(&conv, &other, &[]).map(|r| render(&r)));
+        assert!(
+            run.is_ok(),
+            "diff panicked on an item of the predefined catalog in the other side's listing"
+        );
     }
 
     #[test]
@@ -6521,6 +6620,7 @@ mod tests {
             Snapshot::pulled(
                 shown,
                 Pulled {
+                    device_scoped: Vec::new(),
                     manifest,
                     files,
                     ids: Default::default(),
@@ -6755,6 +6855,7 @@ mod tests {
             Snapshot::pulled(
                 shown,
                 Pulled {
+                    device_scoped: Vec::new(),
                     manifest,
                     files,
                     ids: snapshot::IdMap::default(),
@@ -8747,6 +8848,148 @@ mod tests {
                     "no differences in what was compared; 33 marked `?` not compared"
                 );
             }
+        }
+    }
+
+    mod audit {
+        use super::*;
+
+        fn tag(name: &str, folder: &str) -> Value {
+            json!({"name": name, "folder": folder})
+        }
+
+        #[test]
+        fn folder_definitions_that_form_a_loop_are_an_error_naming_no_folder() {
+            let mut side = memory("looped", Vec::new());
+            side.tree = None;
+            side.manifest.tenant = Some(vec![snapshot::TenantEntry {
+                api: scope::SETUP.name.to_string(),
+                collections: vec!["folders".to_string()],
+                unavailable: Vec::new(),
+            }]);
+            let looped = vec![
+                json!({"name": "secret-a", "parent": "secret-b", "type": "container"}),
+                json!({"name": "secret-b", "parent": "secret-a", "type": "container"}),
+            ];
+            let Source::Memory(files) = &mut side.source else {
+                unreachable!("a memory side");
+            };
+            files.insert(
+                (snapshot::tenant_dir("setup"), "folders".to_string()),
+                looped,
+            );
+            let e = format!("{:#}", side.folder_tree().unwrap_err());
+            assert!(
+                e.contains("form a loop of parents") && !e.contains("secret"),
+                "{e}"
+            );
+        }
+
+        /// Two tenants hold `Leaf` with the same tag. In the first it is
+        /// below `Mid`; in the second it is a root of its own (its parent is
+        /// no folder the listing keeps), so `diff --folder Mid` does not read
+        /// it there. A folder the second side did not read must not be
+        /// reported as missing from that tenant.
+        #[test]
+        fn audit_a_root_folder_a_tenant_did_not_read_is_not_reported_as_missing() {
+            let one = Tenant {
+                folders: vec![("All", ""), ("Mid", "All"), ("Leaf", "Mid")],
+                items: vec![("Leaf", "tags", vec![tag("x", "Leaf")])],
+                refused: Vec::new(),
+            };
+            let two = Tenant {
+                folders: vec![("All", ""), ("Mid", "All"), ("Leaf", "")],
+                ..one.clone()
+            };
+            let (first, _) = one.client(&["Mid", "Leaf"]);
+            let (second, _) = two.client(&["Mid"]);
+
+            let clients = vec![("one", first), ("two", second)];
+            let (result, out) = run_with("tenant:one", "tenant:two", &["Mid"], clients);
+
+            assert!(
+                !out.contains("Leaf is only in") && !out.contains("D Leaf/tags/x"),
+                "{out}"
+            );
+            assert!(result.unwrap(), "{out}");
+        }
+
+        /// `export --folder Mid` takes the folders below `Mid` along and
+        /// lists them all in the manifest's `filter`. A folder created below
+        /// `Mid` in the tenant afterwards is inside what that export covers,
+        /// and a diff of the snapshot against the tenant must not end in
+        /// `no differences` with exit status 0 because it was never read.
+        #[test]
+        fn audit_a_folder_added_below_an_exported_subtree_is_not_hidden() {
+            let base = scratch("audit-new-child");
+            let then = Tenant {
+                folders: vec![("All", ""), ("Mid", "All"), ("Leaf", "Mid")],
+                items: vec![("Leaf", "tags", vec![tag("x", "Leaf")])],
+                refused: Vec::new(),
+            };
+            let (mut exporter, _) = then.client(&["Mid", "Leaf"]);
+            let snap = base.join("snap");
+            export::export(&mut exporter, "tsg-lab", &snap, &["Mid".to_string()]).unwrap();
+            let now = Tenant {
+                folders: vec![("All", ""), ("Mid", "All"), ("Leaf", "Mid"), ("New", "Mid")],
+                items: vec![
+                    ("Leaf", "tags", vec![tag("x", "Leaf")]),
+                    ("New", "tags", vec![tag("fresh", "New")]),
+                ],
+                refused: Vec::new(),
+            };
+            let (client, _) = now.client(&["Mid", "Leaf", "New"]);
+
+            let snap = snap.to_str().unwrap();
+            let (result, out) = run_with(snap, "tenant:lab", &[], vec![("lab", client)]);
+
+            assert!(!result.unwrap(), "{out}");
+        }
+
+        /// The folder added below the subtree is a difference with its
+        /// objects; an export with `--no-children` records no such scope and
+        /// is compared in the folders it names, as before.
+        #[test]
+        fn a_new_folder_below_a_subtree_is_a_difference_and_an_exact_export_is_not_widened() {
+            let base = scratch("new-child-difference");
+            let then = Tenant {
+                folders: vec![("All", ""), ("Mid", "All"), ("Leaf", "Mid")],
+                items: vec![("Leaf", "tags", vec![tag("x", "Leaf")])],
+                refused: Vec::new(),
+            };
+            let now = Tenant {
+                folders: vec![("All", ""), ("Mid", "All"), ("Leaf", "Mid"), ("New", "Mid")],
+                items: vec![
+                    ("Leaf", "tags", vec![tag("x", "Leaf")]),
+                    ("New", "tags", vec![tag("fresh", "New")]),
+                ],
+                refused: Vec::new(),
+            };
+            let wide = base.join("wide");
+            let (mut exporter, _) = then.client(&["Mid", "Leaf"]);
+            export::export(&mut exporter, "tsg-lab", &wide, &["Mid".to_string()]).unwrap();
+            let (client, _) = now.client(&["Mid", "Leaf", "New"]);
+            let (_, out) = run_with(
+                wide.to_str().unwrap(),
+                "tenant:lab",
+                &[],
+                vec![("lab", client)],
+            );
+            assert!(out.contains("folder New is only in tenant:lab"), "{out}");
+            assert!(out.contains("A New/tags/fresh"), "{out}");
+
+            let exact = base.join("exact");
+            let (mut exporter, _) = then.client(&["Mid", "Leaf"]);
+            let named = ["Mid".to_string(), "Leaf".to_string()];
+            export::export_exact(&mut exporter, "tsg-lab", &exact, &named).unwrap();
+            let (client, _) = now.client(&["Mid", "Leaf"]);
+            let (result, out) = run_with(
+                exact.to_str().unwrap(),
+                "tenant:lab",
+                &[],
+                vec![("lab", client)],
+            );
+            assert!(result.unwrap(), "{out}");
         }
     }
 }

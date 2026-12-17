@@ -61,8 +61,11 @@ These limits apply.
 - API keys are never read or exported. Customer apps, DLP profiles, and
   deployment profiles are not exported.
 - A profile that names DLP data profiles carries their ids as the source
-  tenant has them. Importing such a profile into another tenant was not
-  tried.
+  tenant has them, so such a profile is written only into the tenant the
+  snapshot was exported from.
+- A topic keeps only `topic_name`, `active`, `description`, and `examples`,
+  and a profile only `profile_name`, `active`, and `policy`, so a key the
+  server adds later does not reach a snapshot.
 - No flag exports or imports only the AI Security config.
 - `probe` does not ask the AI Security endpoints.
 - Where the SCM config API manages the "AI Security profile" that a security
@@ -108,7 +111,13 @@ snapshot from a version before them gets one `? tenant <product>` line.
   the snapshot was exported from.
 - A Device Security segment or subnet names its site by the site's name, and
   a site names its group by name. A group that a site still names is not
-  deleted.
+  deleted. An update of a group that the snapshot holds at the top sends an
+  empty parent, which the API takes as a move to the top-level group.
+- A delete that an object the import leaves in place still names is a plan
+  problem: an object of a collection that is never deleted (a DLP data
+  profile, for example), a locked object, or an object the plan holds back
+  for another reason. A DLP pattern that a data profile names by id is
+  therefore never deleted.
 - The tokens and passwords of log forwarding profiles are replaced by
   `<secret not exported>`, and a profile that holds one is never written.
 - The serial number of a DLP peripheral is exported and written like the
@@ -179,8 +188,9 @@ What differs from the products above:
   without it one request (two for Prisma SD-WAN). A collection that the
   snapshot in `--out` already holds stops the export when it turns
   unavailable, as for every other product.
-- A resolver connection source whose `type` is anything but `Custom` is
-  exported and compared and never written. The lab tenant's only source is
+- A resolver connection source whose `type` is anything but `Custom`, or
+  that has no `type`, is exported and compared and never written. The same
+  holds for a browser user group without a `provider`. The lab tenant's only source is
   `Predefined`; what type a source someone made has was not seen.
 - The ZTNA Connector and the compliance frameworks need `region` in the
   config file (see [Setup](../README.md#setup)). scmuggler does not look it
@@ -260,7 +270,24 @@ What differs from the products above:
   ZTNA application, subnet, or wildcard, gets a `?` line that says it
   changes who or what can be reached. The operation stays in the plan.
 - A URL with a user and password in it (a resolver EDL, an SD-WAN liveness
-  probe) is replaced by `<secret not exported>`.
+  probe), also in the forms `scheme:/user:pw@host` and `//user:pw@host`, and
+  a URL with a query, fragment, or path parameter named like a credential is
+  replaced by `<secret not exported>`, and the object is never written. A
+  name counts, percent-decoded and in any letter case, when it holds
+  `token`, `secret`, `password`, `passwd`, `passphrase`, `credential`,
+  `apikey`, `accesskey`, `privatekey`, `authkey`, `signature`, `sessionid`,
+  `authorization`, `jwt`, `bearer`, `passcode`, or `sessid` anywhere (`authToken`,
+  `clientSecret`, `userpassword`, `%74oken`, `%u0074oken`), or when one of
+  its parts, split at every character that is no letter or digit and where
+  a lower case letter or digit is followed by an upper case one, is `key`,
+  `sig`, `auth`, `pwd`, `pass`, `pw`, or `sid` (`api_key`, `X-Amz-Sig`). `keyword`,
+  `design`, `author`, and `monkey` do not count. In the query a part
+  without `=` counts by the same rule; in the fragment only `name=value`
+  parts count, so a route (`#/auth/login`) or an anchor (`#key-features`)
+  is no credential; in the path the named parameters of a segment count
+  (`/list.txt;jsessionid=...`). When a value of such a field is not
+  a text (a list or an object), any text in it that is such a URL hides
+  the whole value.
 - A snapshot of these products holds personal and location data: the
   directory users an agentless policy names (mail address, domain, account
   name), account names in application and EDL settings, and the addresses
@@ -329,8 +356,9 @@ What differs from the products above:
   because only its `type` says whether it is a secret.
 - The FQDNs of a resolver custom FQDN list are read from the answer by id,
   1,000 at a time, until the list's total is reached. When a later page
-  cannot be read, the file holds the part that was read next to `total`,
-  and the export prints a warning with both numbers.
+  cannot be read or repeats the page before it, the file holds the part
+  that was read next to `total`, and the export prints a warning with both
+  numbers.
 - What belongs to another object (a prompt to its prompt set, a rule to its
   policy set) stays in the tenant when the snapshot lacks that object and
   scmuggler never deletes it. The plan has one `?` line for it.

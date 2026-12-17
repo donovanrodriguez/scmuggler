@@ -518,6 +518,12 @@ pub struct TenantCollection {
     /// An update of an object that an object of another collection lists
     /// gets a note (see `Membership`).
     pub membership: Option<Membership>,
+    /// For `Paging::Offset`: the `total` of an answer may count the items of
+    /// that page alone (the spec of the Device Security network segments
+    /// says "returned"). When the first page is full and its total equals
+    /// its item count, the listing goes on to a short page, and a later
+    /// total must equal that page's count or the first total.
+    pub page_total: bool,
 }
 
 /// A lock that depends on what an object holds: an object whose `key` is a
@@ -763,6 +769,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     detail_under: None,
     detail_pages: None,
     membership: None,
+    page_total: false,
 };
 
 /// A collection that is exported and compared and never written.
@@ -824,6 +831,7 @@ pub static AIRS: TenantApi = TenantApi {
                 "tsg_id",
             ],
             refs: &[],
+            keep: Some(&["topic_name", "active", "description", "examples"]),
             create_path: "/aisec/v1/mgmt/topic",
             update_path: "/aisec/v1/mgmt/topic/uuid",
             delete_path: "/aisec/v1/mgmt/topic",
@@ -847,6 +855,11 @@ pub static AIRS: TenantApi = TenantApi {
                 "tsg_id",
             ],
             refs: &[AIRS_TOPIC_REF],
+            keep: Some(&["profile_name", "active", "policy"]),
+            // A DLP data profile (`policy.dlp-data-profiles`) and a data
+            // leak detection member are named by ids of Enterprise DLP of
+            // the tenant the profile was read from.
+            id_keys: &["uuid", "id"],
             create_path: "/aisec/v1/mgmt/profile",
             update_path: "/aisec/v1/mgmt/profile/uuid",
             delete_path: "/aisec/v1/mgmt/profile",
@@ -899,6 +912,7 @@ pub static SETUP: TenantApi = TenantApi {
             list_path: LABELS_PATH,
             list_key: "data",
             strip: &["id"],
+            keep: Some(&["name", "description"]),
             create_path: LABELS_PATH,
             update_path: LABELS_PATH,
             // The API does not mark the labels a tenant comes with, so a
@@ -1460,6 +1474,7 @@ pub static IOT: TenantApi = TenantApi {
             }),
             id_key: "segmentId",
             id_shape: IdShape::Token,
+            page_total: true,
             id_names: BY_SITE_ID,
             // `firewallsList` and `firewall` name firewalls by serial number.
             strip: &[
@@ -1963,7 +1978,7 @@ pub static ADNS: TenantApi = TenantApi {
             // whether a source someone made is listed as `Custom` was not
             // seen.
             keep: Some(&["name", "description", "is_dynamic_ip", "profile_id", "type"]),
-            locked: &[Lock::Other("type", &["Custom"])],
+            locked: &[Lock::Other("type", &["Custom"]), Lock::Empty("type")],
             refs: &[IdRef::id("", "profile_id", "profiles")],
             sends: Some(&["name", "description", "is_dynamic_ip", "profile_id"]),
             update_sends: Some(&["name", "description", "profile_id"]),
@@ -2949,7 +2964,7 @@ pub static BROWSER: TenantApi = TenantApi {
             list_path: BROWSER_USER_GROUPS,
             strip: &["id", "lastUpdated", "createdAt"],
             // A group of the identity provider is not made here.
-            locked: &[Lock::Other("provider", &["local"])],
+            locked: &[Lock::Other("provider", &["local"]), Lock::Empty("provider")],
             keep: Some(&["name", "provider"]),
             sends: Some(&["name"]),
             create_path: BROWSER_USER_GROUPS,
@@ -3559,10 +3574,178 @@ pub fn is_path_name(name: &str) -> bool {
 }
 
 /// True for a URL whose authority holds user info (`user:password@`).
+/// A scheme followed by any number of slashes (`https://`, `https:/`) and
+/// a scheme-relative `//` are taken off before the authority is read.
 pub fn has_user_info(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let scheme = url
+        .split_once(':')
+        .filter(|(scheme, rest)| {
+            let mut chars = scheme.chars();
+            chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                && rest.starts_with('/')
+        })
+        .map_or(url, |(_, rest)| rest);
+    let rest = scheme.trim_start_matches('/');
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     authority.contains('@')
+}
+
+/// Words that, anywhere in the name of a query parameter (percent-decoded
+/// and in lower case), say that its value is a credential.
+const STRONG_SECRET_WORDS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "credential",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "authkey",
+    "signature",
+    "sessionid",
+    "authorization",
+    "jwt",
+    "bearer",
+    "passcode",
+    "sessid",
+];
+
+/// Words that say the same only as a whole part of the name, split at
+/// every character that is no ASCII letter or digit and before an upper
+/// case letter that follows a lower case letter or a digit.
+const WEAK_SECRET_WORDS: &[&str] = &["key", "sig", "auth", "pwd", "pass", "pw", "sid"];
+
+/// A query or fragment parameter of a URL that looks like a credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretParameter {
+    /// A `name=value` pair; the percent-decoded name.
+    Named(String),
+    /// A query part without `=`, which may be the credential itself.
+    Nameless,
+}
+
+/// True for a parameter name that says its value is a credential: one of
+/// `STRONG_SECRET_WORDS` anywhere in it, or one of `WEAK_SECRET_WORDS` as
+/// a whole part.
+pub fn is_credential_name(name: &str) -> bool {
+    let decoded = percent_decode(name);
+    let lower = decoded.to_ascii_lowercase();
+    if STRONG_SECRET_WORDS.iter().any(|w| lower.contains(w)) {
+        return true;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut previous: Option<char> = None;
+    for c in decoded.chars() {
+        if !c.is_ascii_alphanumeric() {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            let boundary = c.is_ascii_uppercase()
+                && previous.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit());
+            if boundary {
+                parts.push(std::mem::take(&mut current));
+            }
+            current.push(c.to_ascii_lowercase());
+        }
+        previous = Some(c);
+    }
+    parts.push(current);
+    parts
+        .iter()
+        .any(|p| WEAK_SECRET_WORDS.contains(&p.as_str()))
+}
+
+/// The first parameter of the query, the fragment, or the path of `url`
+/// whose name is a credential name (`is_credential_name`). In the fragment
+/// only `name=value` parts count, so a route (`#/auth/login`) or an anchor
+/// (`#key-features`) is none, and in the path only the named parameters of
+/// a segment (`/list.txt;jsessionid=...`).
+pub fn secret_parameter(url: &str) -> Option<SecretParameter> {
+    let (before, fragment) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let (path, query) = match before.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before, None),
+    };
+    let in_path = path
+        .split('/')
+        .flat_map(|segment| segment.split(';').skip(1))
+        .filter_map(|p| p.split_once('=').map(|(name, _)| name))
+        .find(|name| is_credential_name(name));
+    if let Some(name) = in_path {
+        return Some(SecretParameter::Named(percent_decode(name)));
+    }
+    let pairs = |text: Option<&str>, in_fragment: bool| -> Vec<(String, bool)> {
+        text.map(|t| {
+            t.split(['&', ';'])
+                .map(|p| (p.to_string(), in_fragment))
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+    pairs(query, false)
+        .into_iter()
+        .chain(pairs(fragment, true))
+        .find_map(|(pair, in_fragment)| match pair.split_once('=') {
+            Some((name, _)) => {
+                is_credential_name(name).then(|| SecretParameter::Named(percent_decode(name)))
+            }
+            None if in_fragment => None,
+            None => is_credential_name(&pair).then_some(SecretParameter::Nameless),
+        })
+}
+
+/// `text` with every `%XX` escape and every IIS `%uXXXX` escape decoded and
+/// `+` read as a space; an escape that is no valid hex stays as it is, and
+/// bytes that are no UTF-8 are replaced.
+pub fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        let wide = (bytes[i] == b'%' && matches!(bytes.get(i + 1), Some(b'u' | b'U')))
+            .then(|| text.get(i + 2..i + 6))
+            .flatten()
+            .and_then(|h| u32::from_str_radix(h, 16).ok());
+        if let Some(code) = wide {
+            let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            i += 6;
+            continue;
+        }
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                    continue;
+                }
+                _ => out.push(b'%'),
+            },
+            b'+' => out.push(b' '),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// True for a URL whose query or fragment has a parameter named like a
+/// credential (`secret_parameter`).
+pub fn has_query_secret(url: &str) -> bool {
+    secret_parameter(url).is_some()
+}
+
+/// True for a URL a `secret_urls` field hides: one with user info or with
+/// a credential in its query.
+pub fn is_secret_url(url: &str) -> bool {
+    has_user_info(url) || has_query_secret(url)
 }
 
 /// True for an id of the `IdShape::Token` form.
@@ -3662,11 +3845,25 @@ impl TenantCollection {
 
     /// The keys a write sends of `v`: `update_sends` for an update when it
     /// is set, and `sends` otherwise (see `sent`).
+    ///
+    /// For a collection with `top_parent`, an update of an object without a
+    /// parent sends the parent as `null`: the object sits at the top, and an
+    /// update that left the key out would leave it where the tenant has it.
+    /// The spec reads a `null` parent as the top.
     pub fn sent_for(&self, update: bool, v: &Value) -> Value {
-        match (update, self.update_sends) {
+        let mut sent = match (update, self.update_sends) {
             (true, Some(keys)) => keep_keys(v, keys),
             _ => self.sent(v),
+        };
+        if let (true, true, Some(key), Value::Object(fields)) =
+            (update, self.top_parent, self.parent_key, &mut sent)
+        {
+            let sends = self.update_sends.or(self.sends);
+            if sends.is_some_and(|keys| keys.contains(&key)) && v.get(key).is_none() {
+                fields.insert(key.to_string(), Value::Null);
+            }
         }
+        sent
     }
 
     /// True when a write names its object by the server id.
@@ -3705,7 +3902,7 @@ impl TenantCollection {
             holders.iter().any(|holder| {
                 swap_values(RefForm::Id, holder.get(last))
                     .iter()
-                    .any(|url| *url == crate::snapshot::SECRET_PLACEHOLDER || has_user_info(url))
+                    .any(|url| *url == crate::snapshot::SECRET_PLACEHOLDER || is_secret_url(url))
             })
         });
         in_url || crate::snapshot::has_secret_field(v, self.secrets)
@@ -4280,7 +4477,7 @@ impl TenantCollection {
                 if let Some((last, above)) = path.split_last() {
                     let _ = each_mut(item, above, &mut |holder| {
                         swap_each(RefForm::Id, holder, last, &mut |url| {
-                            Ok(match has_user_info(url) {
+                            Ok(match is_secret_url(url) {
                                 true => crate::snapshot::SECRET_PLACEHOLDER.to_string(),
                                 false => url.to_string(),
                             })
@@ -7489,8 +7686,8 @@ mod tests {
         assert!(sources.is_locked(&source(json!(7))));
         assert!(!sources.is_locked(&source(json!("Custom"))));
         assert!(
-            !sources.is_locked(&source(Value::Null)),
-            "a hand-made object has none"
+            sources.is_locked(&source(Value::Null)),
+            "a missing type locks, as an unknown one does"
         );
         assert!(sources.keep.unwrap().contains(&"type"));
         for sent in [sources.sends, sources.update_sends] {
@@ -8951,5 +9148,464 @@ mod sec_review_1215 {
             "the snapshot holds the id and the rule is not marked: {}",
             out[0]
         );
+    }
+}
+
+/// Tests of the security audit of 2026-12-17 (tenant-level registries).
+/// Each fails as long as the finding it names stands.
+#[cfg(test)]
+mod audit_sec {
+    use super::*;
+    use crate::json::json;
+
+    /// An AI Security profile names Enterprise DLP data profiles by their
+    /// `uuid` and `id`, and a data leak detection member by `id`. Those
+    /// are ids of the source tenant, so such a profile must be written only
+    /// into the tenant it came from (`id_keys`), as every DLP object that
+    /// names another object by id is.
+    #[test]
+    fn audit_an_airs_profile_that_names_dlp_profiles_by_id_is_marked() {
+        let profiles = AIRS.collection("profiles").unwrap();
+        let by_profile = json!({"profile_name": "p", "policy": {
+            "dlp-data-profiles": [{"name": "PCI", "uuid": "11111111-2222-4333-8444-555555555555",
+                "id": "11995", "version": "2"}],
+            "ai-security-profiles": []}});
+        assert!(
+            profiles.holds_ids(&by_profile),
+            "a profile with DLP data profile ids is not marked as holding ids"
+        );
+        let by_member = json!({"profile_name": "p", "policy": {"ai-security-profiles": [{
+            "model-configuration": {"data-protection": {"data-leak-detection": {
+                "action": "block", "member": [{"text": "PCI", "id": "11995", "version": "2"}]}}}}]}});
+        assert!(
+            profiles.holds_ids(&by_member),
+            "a data leak detection member with an id is not marked as holding ids"
+        );
+    }
+
+    /// A resolver connection source that is listed without `type` is not
+    /// locked (`Lock::Other` alone), so a predefined source an API version
+    /// lists without the field would be written and could be deleted. The
+    /// rule is that an unknown value locks; a missing one should too, as
+    /// posture checks, compliance frameworks, and DLP objects add
+    /// `Lock::Empty`.
+    #[test]
+    fn audit_a_connection_source_without_a_type_is_locked() {
+        let sources = ADNS.collection("connection-sources").unwrap();
+        let listed = json!({"id": "1", "name": "Default", "profile_id": "1"});
+        assert!(
+            sources.is_locked(&listed),
+            "a source without `type` is writable"
+        );
+    }
+
+    /// A browser user group listed without `provider` is not locked, so a
+    /// group of the identity provider that a listing gives without the
+    /// field would be created as a local group in another tenant.
+    #[test]
+    fn audit_a_browser_user_group_without_a_provider_is_locked() {
+        let groups = BROWSER.collection("user-groups").unwrap();
+        assert!(
+            groups.is_locked(&json!({"id": "g", "name": "Engineering"})),
+            "a user group without `provider` is writable"
+        );
+    }
+
+    /// `has_user_info` looks for the authority after `://` only, so a
+    /// scheme-relative URL with credentials passes as plain and reaches the
+    /// snapshot in a `secret_urls` field.
+    #[test]
+    fn audit_a_scheme_relative_url_with_user_info_is_a_secret() {
+        assert!(has_user_info("//svc:hunter2@edl.example.com/list"));
+        let edls = ADNS.collection("edls").unwrap();
+        let kept = edls.canonical_one(
+            json!({"id": "1", "name": "e", "url": "//svc:hunter2@edl.example.com/l"}),
+        );
+        assert!(!crate::json::to_string(&kept).contains("hunter2"), "{kept}");
+    }
+
+    /// A `secret_urls` field hides a URL only for user info. A token in the
+    /// query (`?api_key=`, `?token=`) is written to the snapshot as it is,
+    /// while the HTTP server profiles hide their URL format whole for that
+    /// very reason.
+    #[test]
+    fn audit_a_url_with_a_token_in_its_query_is_not_written_to_the_snapshot() {
+        let edls = ADNS.collection("edls").unwrap();
+        let kept = edls.canonical_one(json!({"id": "1", "name": "e",
+            "url": "https://edl.example.com/list.txt?api_key=EDL-TOKEN-1234"}));
+        assert!(
+            !crate::json::to_string(&kept).contains("EDL-TOKEN-1234"),
+            "{kept}"
+        );
+        let apps = BROWSER.collection("applications").unwrap();
+        let kept = apps.canonical_one(json!({"id": "i", "name": "wiki", "type": "private",
+            "primaryUrl": "https://wiki.example.com/?access_token=WIKI-TOKEN-5678"}));
+        assert!(
+            !crate::json::to_string(&kept).contains("WIKI-TOKEN-5678"),
+            "{kept}"
+        );
+    }
+
+    /// The AI Security collections have no `keep` allowlist, so any key the
+    /// listing adds beyond the stripped ones reaches the snapshot, a person's
+    /// address included. The rule asks for an allowlist on a collection
+    /// whose listing can describe more than the object's own config.
+    #[test]
+    fn audit_an_unknown_airs_key_with_a_person_does_not_reach_the_snapshot() {
+        let profiles = AIRS.collection("profiles").unwrap();
+        let out = profiles.canonicalize(vec![json!({"profile_name": "p", "profile_id": "x",
+            "revision": 1, "policy": {}, "last_modified_by": "jdoe@example.com"})]);
+        assert!(
+            !out[0].to_string().contains("jdoe@example.com"),
+            "{}",
+            out[0]
+        );
+        let topics = AIRS.collection("topics").unwrap();
+        let out = topics.canonicalize(vec![json!({"topic_name": "t", "topic_id": "x",
+            "revision": 1, "owner_email": "jdoe@example.com"})]);
+        assert!(
+            !out[0].to_string().contains("jdoe@example.com"),
+            "{}",
+            out[0]
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit {
+    use super::*;
+    use crate::json::json;
+
+    /// A Device Security group directly under the top-level group lists
+    /// the tenant's name as its `parent`, which `localize` removes
+    /// (`top_parent`). The update request of the spec
+    /// (`UpdateOrganizationGroupItem`) says of `parent`: "Empty or `null`
+    /// moves it directly under the top-level group. Omit it to leave the
+    /// group where it is." An update of a group that the snapshot holds at
+    /// the top and the tenant holds below another group therefore sends no
+    /// `parent`, the API leaves the group where it is, the run reports the
+    /// update as applied, and every later import plans it again.
+    #[test]
+    fn audit_an_update_of_a_top_group_moves_it_to_the_top() {
+        let groups = IOT.collection("groups").unwrap();
+        let mut raw = vec![
+            json!({"name": "region", "parent": "Example Tenant", "type": "group"}),
+            json!({"name": "g", "parent": "Example Tenant", "type": "group"}),
+        ];
+        groups.localize(&mut raw, &|_, _| None).unwrap();
+        let wanted = groups.canonical_one(raw[1].clone());
+        let current = json!({"name": "g", "parent": "region"});
+        let body = groups.sent_for(true, &wanted);
+        let old = groups.sent_for(true, &groups.canonical_one(current));
+        assert_ne!(body, old, "the plan sees a difference to send");
+        assert!(
+            matches!(body.get("parent"), Some(Value::Null)) || body["parent"] == json!(""),
+            "the update body {body} omits `parent`, which leaves the group under `region`"
+        );
+    }
+}
+
+/// Tests of the fixes that followed the audit of 2026-12-17.
+#[cfg(test)]
+mod audit_fixes {
+    use super::*;
+    use crate::json::json;
+
+    #[test]
+    fn a_url_with_user_info_after_one_slash_or_none_is_a_secret() {
+        assert!(has_user_info("https:/svc:pw@host/x"));
+        assert!(has_user_info("https:svc:pw@host/x"));
+        assert!(has_user_info("///svc:pw@host"));
+        assert!(!has_user_info("//host/a@b"));
+        assert!(!has_user_info("https:/host/x?mail=a@b"));
+    }
+
+    #[test]
+    fn a_query_parameter_named_like_a_credential_makes_a_url_secret() {
+        for url in [
+            "https://h/x?api_key=1",
+            "https://h/x?a=1&Access_Token=2",
+            "https://h/x?SIG=3#f",
+            "https://h/x?x-amz-signature=4",
+            "https://h/x?authorization=5",
+            "https://h/x?client_secret=6",
+            "https://h/x?Password=7",
+            "https://h/x?creds;credential=8",
+        ] {
+            assert!(has_query_secret(url), "{url}");
+            assert!(is_secret_url(url), "{url}");
+        }
+        for url in [
+            "https://h/x",
+            "https://h/x?page=2&limit=5",
+            "https://h/x?keyword=a&design=b&monkey=c&author=d",
+        ] {
+            assert!(!has_query_secret(url), "{url}");
+        }
+        assert!(has_query_secret("https://h/x#token=1"));
+    }
+
+    #[test]
+    fn a_group_at_the_top_sends_a_null_parent_only_with_an_update() {
+        let groups = IOT.collection("groups").unwrap();
+        let top = json!({"name": "g"});
+        assert_eq!(groups.sent_for(true, &top), json!({"parent": null}));
+        assert_eq!(groups.sent_for(false, &top), json!({"name": "g"}));
+        let below = json!({"name": "g", "parent": "r"});
+        assert_eq!(groups.sent_for(true, &below), json!({"parent": "r"}));
+        let sites = IOT.collection("sites").unwrap();
+        let site = json!({"external_id": "s"});
+        assert_eq!(sites.sent_for(true, &site), sites.sent_for(false, &site));
+    }
+
+    #[test]
+    fn the_airs_and_label_allowlists_keep_the_spec_keys() {
+        let topics = AIRS.collection("topics").unwrap();
+        let out = topics.canonicalize(vec![json!({"topic_name": "t", "topic_id": "x",
+            "revision": 1, "description": "d", "examples": ["e"], "active": true})]);
+        assert_eq!(
+            out[0],
+            json!({"topic_name": "t", "description": "d", "examples": ["e"], "active": true})
+        );
+        let labels = SETUP.collection("labels").unwrap();
+        let out = labels.canonicalize(vec![json!({"id": "i", "name": "l",
+            "description": "d", "owner": "jdoe@example.com"})]);
+        assert_eq!(out[0], json!({"name": "l", "description": "d"}));
+        let profiles = AIRS.collection("profiles").unwrap();
+        let empty_member = json!({"profile_name": "p", "policy": {"ai-security-profiles": [{
+            "model-configuration": {"data-protection": {"data-leak-detection": {
+                "member": [{"text": "PCI", "id": "", "version": "2"}]}}}}]}});
+        assert!(
+            !profiles.holds_ids(&empty_member),
+            "an empty id names nothing"
+        );
+    }
+}
+
+/// Security review of the fix pass of 2026-12-17 (fix34-sec). Each test
+/// fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34sec {
+    use super::*;
+
+    /// `has_query_secret` compares the raw parameter name. A server or a
+    /// feed decodes a percent-encoded name before it reads it, so
+    /// `%74oken` is `token` and `p%61ssword` is `password`, and the URL
+    /// with that credential reaches the snapshot in clear. A credential in
+    /// the fragment (`#access_token=`, the OAuth implicit form) is not
+    /// looked at either.
+    #[test]
+    fn fix34sec_an_encoded_or_fragment_credential_makes_a_url_secret() {
+        let missed = [
+            "https://feeds.example/list.txt?%74oken=feedsecret",
+            "https://feeds.example/list.txt?p%61ssword=feedsecret",
+            "https://feeds.example/list.txt?%6Bey=feedsecret",
+            "https://feeds.example/list.txt#access_token=feedsecret",
+        ]
+        .into_iter()
+        .filter(|url| !is_secret_url(url))
+        .collect::<Vec<_>>();
+        assert!(missed.is_empty(), "not taken for secret URLs: {missed:?}");
+    }
+}
+
+/// Bug review of the second fix pass of item 34 (fix34b-bug). Each test
+/// fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34b {
+    use super::*;
+
+    /// `secret_parameter` splits a name at characters that are no ASCII
+    /// letter or digit and matches whole parts, so a camelCase or run-on
+    /// name made of two words is no credential: `authToken`, `apiToken`,
+    /// `sessionToken`, `clientSecret`, `privateKey`, `accessKey`,
+    /// `authkey`, `apitoken`. The first fix pass, which matched the words
+    /// anywhere in the name, took every one of them for a credential, so a
+    /// tenant URL with one now reaches a snapshot in clear and is written
+    /// back.
+    #[test]
+    fn fix34b_a_credential_name_of_two_joined_words_still_makes_a_url_secret() {
+        let missed: Vec<&str> = [
+            "https://feeds.example/list.txt?authToken=feedsecret",
+            "https://feeds.example/list.txt?apiToken=feedsecret",
+            "https://feeds.example/list.txt?sessionToken=feedsecret",
+            "https://feeds.example/list.txt?clientSecret=feedsecret",
+            "https://feeds.example/list.txt?privateKey=feedsecret",
+            "https://feeds.example/list.txt?accessKey=feedsecret",
+            "https://feeds.example/list.txt?authkey=feedsecret",
+            "https://feeds.example/list.txt?apitoken=feedsecret",
+        ]
+        .into_iter()
+        .filter(|url| !is_secret_url(url))
+        .collect();
+        assert!(missed.is_empty(), "not taken for secret URLs: {missed:?}");
+    }
+
+    /// The fragment is now checked like a query, and a fragment part
+    /// without `=` counts as a nameless credential when one of its words is
+    /// a credential word. A single-page application route
+    /// (`#/auth/login`) or a heading anchor (`#key-features`) is no
+    /// credential, but makes the URL secret: a `secret_urls` field (a
+    /// browser application or a browser rule redirect) then holds the
+    /// placeholder in a snapshot and the object is never written.
+    #[test]
+    fn fix34b_a_route_or_anchor_in_the_fragment_is_no_credential() {
+        let hidden: Vec<&str> = [
+            "https://app.example.com/#/auth/login",
+            "https://portal.example.com/#/signature",
+            "https://docs.example.com/product#key-features",
+        ]
+        .into_iter()
+        .filter(|url| is_secret_url(url))
+        .collect();
+        assert!(
+            hidden.is_empty(),
+            "taken for secret URLs although they hold no credential: {hidden:?}"
+        );
+    }
+}
+
+/// Security review of the second fix pass of item 34 (fix34b-sec). Each
+/// test fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34bsec {
+    use super::*;
+
+    /// The second fix pass changed the name match from "holds one of the
+    /// words" to "has a part, split at every character that is no ASCII
+    /// letter or digit, that is one of the words", so that `keyword` and
+    /// `monkey` no longer match. A name written in camel case or run
+    /// together is one part, so the common credential parameters below no
+    /// longer match, where the tree before the second pass found every one
+    /// of them. Such a URL reaches a snapshot (`secret_urls`, the `@url`
+    /// of the external dynamic lists) and passes the Panorama refusal
+    /// (`credential_parameter`). Splitting at a lower-to-upper case change
+    /// and matching the longer words (`token`, `secret`, `password`,
+    /// `passwd`, `credential`, `signature`) anywhere in a part would keep
+    /// `keyword`, `design`, `monkey`, and `author` out.
+    #[test]
+    fn fix34bsec_a_credential_parameter_in_camel_case_or_run_together_is_found() {
+        let missed: Vec<&str> = [
+            "https://h/l.txt?clientSecret=s3cr3t",
+            "https://h/l.txt?apiToken=t0k3n",
+            "https://h/l.txt?authToken=t0k3n",
+            "https://h/l.txt?sessionToken=t0k3n",
+            "https://h/l.txt?privateKey=k3y",
+            "https://h/l.txt?CLIENTSECRET=s3cr3t",
+            "https://h/l.txt?userpassword=pw",
+            "https://h/l.txt?sharedSecret=s3cr3t",
+        ]
+        .into_iter()
+        .filter(|url| !has_query_secret(url))
+        .collect();
+        assert!(
+            missed.is_empty(),
+            "these URLs carry a credential in their query and are not secret: {missed:?}"
+        );
+        for url in [
+            "https://h/x?keyword=a",
+            "https://h/x?design=b",
+            "https://h/x?monkey=c",
+            "https://h/x?author=d",
+        ] {
+            assert!(!has_query_secret(url), "{url}");
+        }
+    }
+}
+
+/// Security review of the third fix pass of item 34 (fix34c-sec). Each
+/// test fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34csec {
+    use super::*;
+
+    /// A path parameter (`;name=value` inside the path) is read by Java
+    /// servlet containers: Tomcat and Jetty take `;jsessionid=` from the
+    /// path as the session id, so a list URL with one carries a live
+    /// session. `secret_parameter` looks only after `?` and `#`, so such a
+    /// URL reaches a snapshot and passes the Panorama refusal, although
+    /// its name holds the strong word `sessionid`. `docs/limitations.md`
+    /// says a credential "in a path segment such as `/api/<key>/list.txt`"
+    /// is not caught, which does not cover a named path parameter.
+    #[test]
+    fn fix34csec_a_named_path_parameter_is_a_credential() {
+        for url in [
+            "https://h.example/list.txt;jsessionid=0123ABCD",
+            "https://h.example/feeds;token=abc/list.txt",
+        ] {
+            assert!(is_secret_url(url), "{url}");
+        }
+    }
+
+    /// Credential parameter names in common use that hold none of the
+    /// strong words and no weak word as a whole part: `jwt` (a JSON web
+    /// token, as feed services take it), `bearer`, `passcode`, and `pw`.
+    /// Each such URL reaches a snapshot and passes the Panorama refusal.
+    #[test]
+    fn fix34csec_common_credential_parameter_names_are_found() {
+        let missed: Vec<&str> = ["jwt", "bearer", "passcode", "pw"]
+            .into_iter()
+            .filter(|n| !is_credential_name(n))
+            .collect();
+        assert!(missed.is_empty(), "not taken for credentials: {missed:?}");
+    }
+
+    /// Informational. ASP.NET (`HttpUtility.UrlDecode`, and with it
+    /// `Request.QueryString`) decodes the IIS form `%uXXXX`, so
+    /// `?%u0074oken=x` is the parameter `token` to such a server.
+    /// `percent_decode` leaves `%u` as it is. Only an author who means to
+    /// hide the credential writes this, so it matters for the Panorama
+    /// refusal of a hostile config at most.
+    #[test]
+    fn fix34csec_an_iis_unicode_escape_in_a_parameter_name_is_decoded() {
+        assert!(is_credential_name("%u0074oken"));
+    }
+}
+
+/// Security review of the fourth fix pass of item 34 (fix34d-sec).
+#[cfg(test)]
+mod fix34dsec {
+    use super::*;
+
+    /// Low, a word list gap that the previous review named without a test.
+    /// PHP's session id parameter is `PHPSESSID` (`session.use_trans_sid`
+    /// puts it into URLs), which holds `sessid` but not `sessionid`, and
+    /// `sid` is the session id parameter of many other servers. Since this
+    /// pass a named path parameter is read, but `;jsessionid=` is the only
+    /// session name of that kind the words cover.
+    #[test]
+    fn fix34dsec_common_session_id_parameter_names_are_found() {
+        let missed: Vec<&str> = [
+            "https://h.example/list.txt?PHPSESSID=0123abcd",
+            "https://h.example/list.txt?sid=0123abcd",
+        ]
+        .into_iter()
+        .filter(|u| !is_secret_url(u))
+        .collect();
+        assert!(missed.is_empty(), "not taken for credentials: {missed:?}");
+    }
+}
+
+/// Security review of the fifth fix pass of item 34 (fix34e-sec).
+#[cfg(test)]
+mod fix34esec {
+    use super::*;
+
+    /// Info, a word list gap. The fifth pass added the strong word
+    /// `phpsessid` where the last review suggested `sessid`. PHP takes any
+    /// session name (`session_name()`, `session.name`), and servers that
+    /// shorten it to `sessid` or prefix it with their own name
+    /// (`MYAPPSESSID`) are not caught. `sessid` would cover `phpsessid` and
+    /// these.
+    #[test]
+    fn fix34esec_a_session_id_named_sessid_is_found() {
+        let missed: Vec<&str> = [
+            "https://h.example/list.txt?sessid=0123abcd",
+            "https://h.example/list.txt?MYAPPSESSID=0123abcd",
+        ]
+        .into_iter()
+        .filter(|u| !is_secret_url(u))
+        .collect();
+        assert!(missed.is_empty(), "not taken for credentials: {missed:?}");
     }
 }

@@ -2581,6 +2581,28 @@ fn a_snapshot_of_one_snippet_is_compared_in_that_snippet_alone() {
 }
 
 #[test]
+fn a_comparison_narrowed_by_a_snapshot_of_snippets_says_so_on_stderr() {
+    let part = fixture("snap_snippet_part");
+    let whole = fixture("snap_snippet_whole");
+    for (a, b) in [(&part, &whole), (&whole, &part)] {
+        let out = diff_with(a, b, &[]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(
+                "holds only the snippet(s) mine, so only those snippets and their \
+                 definitions are compared"
+            ),
+            "{stderr}"
+        );
+    }
+    let out = diff_with(&whole, &whole, &[]);
+    assert!(!String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("holds only"));
+}
+
+#[test]
 fn a_snippet_flag_limits_the_comparison_and_never_ends_clean_on_nothing() {
     // Two whole snapshots compared in one snippet: the folder, the label,
     // and the other snippet of the second are left out.

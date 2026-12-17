@@ -128,6 +128,12 @@ fn id_key(key: &ObjectKey) -> ObjectKey {
 /// all of them when the plan deletes something.
 const MANY_UNAVAILABLE: usize = 3;
 
+/// The start of the label of a referrer scoped to a device.
+const DEVICE_REFERRER: &str = "an object scoped to a device";
+
+/// The remedy of a refused detach that keeps the attachment.
+const DETACH_KEEP: &str = "keep the snippet attached";
+
 /// Referrers named in one refusal before the rest are counted.
 const REFERRERS_SHOWN: usize = 5;
 
@@ -454,17 +460,23 @@ pub type TenantIds = BTreeMap<(&'static str, &'static str, String), scope::Known
 /// The value as a write sends it: in today's canonical form, also when the
 /// snapshot was written before an export stripped or sorted a field, and
 /// without the fields the request schema does not have.
-fn body(c: &Collection, value: &Value) -> Value {
-    let mut body = snapshot::canonicalize(vec![value.clone()], c)
-        .pop()
-        .expect("canonicalize keeps every item");
+fn body(c: &Collection, value: &Value) -> Option<Value> {
+    // `canonicalize` leaves out an object of the predefined catalog in a
+    // collection that drops such objects, which no write may carry.
+    let mut body = snapshot::canonicalize(vec![value.clone()], c).pop()?;
     if let Some(fields) = body.as_object_mut() {
         for key in NOT_WRITTEN {
             fields.remove(*key);
         }
     }
     c.drop_refused_empties(&mut body);
-    body
+    Some(body)
+}
+
+/// `body`, or the object as it is for a comparison when no write can carry
+/// it.
+fn comparable(c: &Collection, value: &Value) -> Value {
+    body(c, value).unwrap_or_else(|| value.clone())
 }
 
 /// The names of the provided objects of one place and kind, and the
@@ -723,7 +735,7 @@ type RuleToken = (ObjectKey, Option<String>);
 fn rule_token(c: &Collection, key: &ObjectKey, value: &Value) -> RuleToken {
     let content = match key.name {
         Some(_) => None,
-        None => Some(json::to_string(&body(c, value))),
+        None => Some(json::to_string(&comparable(c, value))),
     };
     (key.clone(), content)
 }
@@ -1109,7 +1121,7 @@ fn plan_pass(
     let mut tenant_problems: Vec<String> = Vec::new();
     let tenant = plan_tenant(
         &report,
-        live,
+        (live, tree),
         snap,
         ids,
         &mut tenant_notes,
@@ -1146,9 +1158,19 @@ fn plan_pass(
         Some(c) => snap.tenant_listing(&scope::SETUP, c)?.unwrap_or_default(),
         None => Vec::new(),
     };
-    let definition = |name: &str| {
-        let named = |v: &&Value| v.get("name").and_then(Value::as_str) == Some(name);
-        folder_definitions.iter().find(named)
+    let mut definitions: BTreeMap<&str, &Value> = BTreeMap::new();
+    for v in &folder_definitions {
+        if let Some(name) = v.get("name").and_then(Value::as_str) {
+            definitions.entry(name).or_insert(v);
+        }
+    }
+    let definition = |name: &str| definitions.get(name).copied();
+    // A tenant folder by its config or its listed name.
+    let tenant_folder = |name: &str| {
+        let entries = live.manifest().folders.iter();
+        entries
+            .into_iter()
+            .any(|f| f.name == name || f.listed_as.as_deref() == Some(name))
     };
     let mut new_folders: Vec<(String, String)> = Vec::new();
     // A converted snapshot also defines folders it holds no config of (the
@@ -1160,8 +1182,14 @@ fn plan_pass(
             .and_then(|v| v.get("parent"))
             .and_then(Value::as_str);
         let held = converted || snap.manifest().folder(&at.name).is_some();
+        // A definition that is its own parent, or that names a folder the
+        // tenant has, is a plan problem of the tenant-level plan; it must not
+        // replace the tenant's place of that folder in the tree.
         if let (Some(parent), true) = (parent, held) {
-            new_folders.push((at.name.clone(), config_name(parent)));
+            let parent = config_name(parent);
+            if parent != at.name && !tenant_folder(&at.name) {
+                new_folders.push((at.name.clone(), parent));
+            }
         }
     }
     let is_new_folder = |name: &str| new_folders.iter().any(|(n, _)| n == name);
@@ -1195,6 +1223,19 @@ fn plan_pass(
         let (Some(defined), Some(c)) = (&live_definitions, snippets_of) else {
             return false;
         };
+        let lower = name.trim().to_lowercase();
+        if client::is_locked_snippet_name(name) || name.trim() != name {
+            return false;
+        }
+        // A locked snippet whose name differs only in letter case or in
+        // surrounding whitespace locks this name too.
+        let alike = |v: &&Value| {
+            c.name_of(v)
+                .is_some_and(|n| n.trim().to_lowercase() == lower)
+        };
+        if defined.iter().filter(alike).any(|v| c.is_locked(v)) {
+            return false;
+        }
         let named = |v: &&Value| c.name_of(v) == Some(name);
         match defined.iter().find(named) {
             Some(definition) => !c.is_locked(definition),
@@ -1462,6 +1503,31 @@ fn plan_pass(
             _ => None,
         })
         .collect();
+    // Own folder objects this plan updates, with the snapshot's value: an
+    // update that moves a unique value (a port) away frees it, though only
+    // once it is sent.
+    let updated_to: BTreeMap<(&'static str, &str, &str), &Value> = report
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Modified {
+                place, key, after, ..
+            } if place.scope == diff::Scope::Folder
+                && key.object.folder == place.folder
+                && key.object.snippet.is_none() =>
+            {
+                Some((
+                    (
+                        place.collection,
+                        place.folder.as_str(),
+                        key.object.name.as_deref()?,
+                    ),
+                    after,
+                ))
+            }
+            _ => None,
+        })
+        .collect();
     for item in &report.items {
         let (place, key, kind) = match item {
             Item::Added { place, key, .. } => (place, key, Kind::Create),
@@ -1574,7 +1640,7 @@ fn plan_pass(
             let unsent_only = match item {
                 Item::Modified { before, after, .. } => {
                     let c = collection_named(place.collection).1;
-                    body(c, before) == body(c, after)
+                    comparable(c, before) == comparable(c, after)
                 }
                 _ => false,
             };
@@ -1612,7 +1678,7 @@ fn plan_pass(
                 let unsent_only = match item {
                     Item::Modified { before, after, .. } => {
                         let c = collection_named(place.collection).1;
-                        body(c, before) == body(c, after)
+                        comparable(c, before) == comparable(c, after)
                     }
                     _ => false,
                 };
@@ -1839,6 +1905,18 @@ fn plan_pass(
                 ));
                 continue;
             }
+            // A converted import never deletes, so the rule the tenant holds
+            // in the other rulebase stays and the create would be refused.
+            if kind == Kind::Create && converted && own(live, other.name)? {
+                note_once(format!(
+                    "{label}: the tenant holds a rule of this name in {}, and the API refuses a \
+                     rule under a name the other rulebase holds; an import of a converted \
+                     snapshot never deletes, so this create is not planned (rename or delete \
+                     the tenant's rule by hand)",
+                    other.name
+                ));
+                continue;
+            }
         }
         // Some collections know a folder only by the name the folders
         // listing gives it (`Prisma Access` for `Shared`): a create with the
@@ -2013,10 +2091,14 @@ fn plan_pass(
                     true => Vec::new(),
                     false => {
                         let mut listed_in = folder_key.clone();
-                        while let Some((_, parent)) =
-                            new_folders.iter().find(|(n, _)| *n == listed_in)
+                        let mut steps = 0;
+                        while let Some((_, parent)) = new_folders
+                            .iter()
+                            .find(|(n, _)| *n == listed_in)
+                            .filter(|_| steps <= new_folders.len())
                         {
                             listed_in = parent.clone();
+                            steps += 1;
                         }
                         // The import pull reads that folder. A side that
                         // lacks its listing cannot say whether the value is
@@ -2061,9 +2143,19 @@ fn plan_pass(
                         _ => None,
                     };
                     let held_as = c.key_of(holder).unwrap_or_default();
+                    let mut freed = "";
                     if let Some(home) = home {
-                        if doomed.contains(&(c.name, home, held_as.as_str())) {
+                        let at = (c.name, home, held_as.as_str());
+                        if doomed.contains(&at) {
                             swapped = Some((home.to_string(), held_as.clone()));
+                        }
+                        let moves_off = updated_to.get(&at).is_some_and(|after| {
+                            after.get(key).and_then(Value::as_str) != Some(wanted)
+                        });
+                        if moves_off {
+                            freed = "; this plan updates that object to another value, but \
+                                     that update is not sent before this create, so run the \
+                                     import again once it has applied";
                         }
                     }
                     let holder =
@@ -2074,7 +2166,7 @@ fn plan_pass(
                          once along a folder's line (seen live: `is already in use`); not \
                          planned. What names this object through a reference field is left out \
                          of the plan too, each with its own note. To reconcile the names, use \
-                         the tenant's name in the snapshot, or rename the tenant's object",
+                         the tenant's name in the snapshot, or rename the tenant's object{freed}",
                         printable(wanted)
                     ))
                 });
@@ -2091,7 +2183,14 @@ fn plan_pass(
                     }
                     (None, _) => {}
                 }
-                let body = body(c, value);
+                let Some(body) = body(c, value) else {
+                    note_once(format!(
+                        "{label}: an object of the predefined catalog (`snippet: {}`), which \
+                         scmuggler never writes; not planned",
+                        crate::scope::PREDEFINED_SNIPPET
+                    ));
+                    continue;
+                };
                 if let Some(note) = unwritable(&body) {
                     note_once(note);
                     continue;
@@ -2104,7 +2203,14 @@ fn plan_pass(
                     note_once(stub_note("updated"));
                     continue;
                 }
-                let (old, new) = (body(c, before), body(c, after));
+                let (Some(old), Some(new)) = (body(c, before), body(c, after)) else {
+                    note_once(format!(
+                        "{label}: an object of the predefined catalog (`snippet: {}`), which \
+                         scmuggler never writes; not planned",
+                        crate::scope::PREDEFINED_SNIPPET
+                    ));
+                    continue;
+                };
                 if old == new {
                     let empties = c
                         .unsent_when_empty
@@ -2140,6 +2246,50 @@ fn plan_pass(
                          not, so an update would remove it; not planned (change it by hand)"
                     ));
                     continue;
+                }
+                // The value the API takes once along a folder's line: an
+                // update onto a value another object of the line holds is
+                // taken to be refused as a create is (the create was seen).
+                if !in_snippet && !c.unique_in_line.is_empty() {
+                    let listing = listing_of(live, &folder_key, c.name)?.unwrap_or_default();
+                    let taken = c.unique_in_line.iter().find_map(|key| {
+                        let wanted = after.get(key).and_then(Value::as_str)?;
+                        if before.get(key).and_then(Value::as_str) == Some(wanted) {
+                            return None;
+                        }
+                        let holder = listing.iter().find(|v| {
+                            v.get(key).and_then(Value::as_str) == Some(wanted)
+                                && c.key_of(v).is_some_and(|other| other != name)
+                        })?;
+                        let held_as = c.key_of(holder).unwrap_or_default();
+                        let place = match holder.get("folder") {
+                            Some(Value::String(folder)) => printable(folder),
+                            _ => printable(&place.folder),
+                        };
+                        Some((key, wanted.to_string(), held_as, place))
+                    });
+                    if let Some((key, wanted, held_as, home)) = taken {
+                        note_once(format!(
+                            "{label}: the snapshot gives it the `{key}` `{}`, which the \
+                             tenant's {}/{} (folder {home}) holds, and the API takes that value \
+                             once along a folder's line; the update is not planned (free the \
+                             value in the tenant first, or run the import again once this \
+                             plan has freed it)",
+                            printable(&wanted),
+                            c.name,
+                            printable(&held_as)
+                        ));
+                        not_updated.insert(
+                            label.clone(),
+                            format!(
+                                "its `{key}` `{}` is held by {}/{}",
+                                printable(&wanted),
+                                c.name,
+                                printable(&held_as)
+                            ),
+                        );
+                        continue;
+                    }
                 }
                 let Some(id) = id(&mut problems, "update") else {
                     continue;
@@ -2185,9 +2335,9 @@ fn plan_pass(
                     continue;
                 };
                 if c.refs.iter().any(|r| r.deferrable) {
-                    let old = body(c, value);
-                    let writable = c.writes == Writes::Allowed && unwritable(&old).is_none();
-                    sent_old = writable.then(|| as_sent(old));
+                    sent_old = body(c, value)
+                        .filter(|old| c.writes == Writes::Allowed && unwritable(old).is_none())
+                        .map(as_sent);
                 }
                 (Op::Delete { at, id }, value)
             }
@@ -2755,6 +2905,102 @@ fn plan_pass(
         }
     }
 
+    // What names a held-back create is held back in the next pass, and so
+    // on down a chain. Each next level is found here from the writes of
+    // this pass, so that one more pass, and not one per level, plans
+    // without them: a write is held back when every object its name
+    // resolves to is a create held back so far, as the next pass would
+    // find once that create is gone.
+    {
+        let cause_of = |d: &Dependent| match d.shadowed {
+            true => format!(
+                "its `{}` names `{}`, which {}",
+                d.field,
+                printable(&d.names),
+                d.cause
+            ),
+            false => format!(
+                "its `{}` names `{}`, which this plan does not create",
+                d.field,
+                printable(&d.names)
+            ),
+        };
+        let mut naming: BTreeMap<&str, Vec<(&Pending, &'static Reference)>> = BTreeMap::new();
+        for p in pending.iter().filter(|p| p.kind != Kind::Delete) {
+            for (reference, name) in references(at_of(&p.op).collection, &p.value) {
+                naming.entry(name).or_default().push((p, reference));
+            }
+        }
+        let mut held: BTreeSet<(&'static str, String, String)> = BTreeSet::new();
+        let mut work: Vec<(&'static str, String, String, String)> = Vec::new();
+        for p in pending.iter().filter(|p| p.kind == Kind::Create) {
+            let at = at_of(&p.op);
+            let key = (at.folder.clone(), at.collection, at.name.clone());
+            if let Some(d) = risky.dependents.get(&key) {
+                held.insert((at.collection, at.folder.clone(), at.name.clone()));
+                work.push((
+                    at.collection,
+                    at.folder.clone(),
+                    at.name.clone(),
+                    cause_of(d),
+                ));
+            }
+        }
+        while let Some((collection, home, name, cause)) = work.pop() {
+            for (p, reference) in naming.get(name.as_str()).into_iter().flatten() {
+                let at = at_of(&p.op);
+                let key = (at.folder.clone(), at.collection, at.name.clone());
+                if risky.dependents.contains_key(&key) || risky.rules.contains_key(&key) {
+                    continue;
+                }
+                if !reference.to.contains(&collection) || !can_name(&at.folder, &home) {
+                    continue;
+                }
+                let twin = collection_named(at.collection).1.other_rulebase();
+                let swaps = twin.is_some_and(|twin| {
+                    p.kind == Kind::Create
+                        && rule_deletes.contains(&(twin.name, at.folder.as_str(), at.name.as_str()))
+                });
+                if swaps {
+                    continue;
+                }
+                let only_held = reference.to.iter().all(|t| {
+                    named(&after_names, &at.folder, t, &name).iter().all(|k| {
+                        k.snippet.is_none() && held.contains(&(*t, k.folder.clone(), name.clone()))
+                    })
+                });
+                let in_snapshot = match snapshot_names.get(&(at.folder.as_str(), collection)) {
+                    Some(names) => names.as_ref().is_some_and(|n| n.contains(&name)),
+                    None => listing_of(snap, &at.folder, collection)?.is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|v| v.get("name").and_then(Value::as_str) == Some(name.as_str()))
+                    }),
+                };
+                if !only_held || !in_snapshot {
+                    continue;
+                }
+                let d = Dependent {
+                    field: reference.field,
+                    names: name.clone(),
+                    cause: cause.clone(),
+                    shadowed: false,
+                };
+                if p.kind == Kind::Create
+                    && held.insert((at.collection, at.folder.clone(), at.name.clone()))
+                {
+                    work.push((
+                        at.collection,
+                        at.folder.clone(),
+                        at.name.clone(),
+                        cause_of(&d),
+                    ));
+                }
+                risky.dependents.insert(key, d);
+            }
+        }
+    }
+
     // A delete must not leave a remaining object that names the deleted
     // one. An inherited object is listed in every folder that sees it, so
     // the folder a referrer is listed in says which object its member
@@ -2822,6 +3068,19 @@ fn plan_pass(
             }
         }
     }
+    // The objects scoped to a device are in no snapshot, but they stay in
+    // the tenant and can name what the plan deletes. Their name and their
+    // device can be a serial number, so the label names neither.
+    for (folder, collection, items) in live.device_scoped() {
+        let label = format!(
+            "{DEVICE_REFERRER} ({}/{collection}, {} such object(s))",
+            shown_container(folder),
+            items.len()
+        );
+        for value in items {
+            candidates.push((folder.as_str(), collection, label.clone(), value));
+        }
+    }
     let mut referrers: BTreeMap<(&'static str, &ObjectKey), BTreeSet<String>> = BTreeMap::new();
     // The same for the copies of a snippet's objects that a folder loses
     // when the plan detaches the snippet.
@@ -2869,6 +3128,29 @@ fn plan_pass(
             }
         }
     }
+    // What to do about a referrer: one the snapshot's source holds is
+    // changed there, one scoped to a device only in the tenant.
+    let remedy = |found: &BTreeSet<String>, keep: &str| {
+        let device = found
+            .iter()
+            .filter(|l| l.starts_with(DEVICE_REFERRER))
+            .count();
+        if device == 0 && keep == DETACH_KEEP {
+            format!("{keep} or remove the reference in the snapshot's source")
+        } else if device == 0 {
+            format!("remove the reference in the snapshot's source or {keep}")
+        } else if device == found.len() {
+            format!(
+                "the tenant has an object scoped to a device that names it, which no snapshot \
+                 holds; change that object in the tenant first or {keep}"
+            )
+        } else {
+            format!(
+                "remove the reference in the snapshot's source, change the object scoped to a \
+                 device in the tenant first, or {keep}"
+            )
+        }
+    };
     let shown_referrers = |found: &BTreeSet<String>| {
         let mut names: Vec<String> = found.iter().take(REFERRERS_SHOWN).cloned().collect();
         if found.len() > REFERRERS_SHOWN {
@@ -2879,11 +3161,11 @@ fn plan_pass(
     for ((collection, key), found) in &detached_referrers {
         problems.push(format!(
             "cannot detach {}: its {collection}/{} is still referenced by {}, which the plan \
-             leaves in place; keep the snippet attached or remove the reference in the \
-             snapshot's source",
+             leaves in place; {}",
             shown_container(&key.folder),
             printable(key.name.as_deref().unwrap_or_default()),
-            shown_referrers(found)
+            shown_referrers(found),
+            remedy(found, DETACH_KEEP)
         ));
     }
     for p in pending.iter().filter(|p| p.kind == Kind::Delete) {
@@ -2892,10 +3174,10 @@ fn plan_pass(
             continue;
         };
         problems.push(format!(
-            "cannot delete {}: still referenced by {}, which the plan leaves in place; \
-             remove the reference in the snapshot's source or keep the object",
+            "cannot delete {}: still referenced by {}, which the plan leaves in place; {}",
             target_label(at),
-            shown_referrers(found)
+            shown_referrers(found),
+            remedy(found, "keep the object")
         ));
     }
 
@@ -3540,16 +3822,23 @@ fn plan_pass(
         }
         let at = at_of(&writes[i].op);
         if let Some(&old) = holder_delete.get(&i) {
+            // Two creates may need the port of one holder (siblings share
+            // it once the holder is gone); the delete goes before the first.
+            let first = brought_forward.insert(old);
+            let when = match first {
+                true => "right before this one is created",
+                false => "before an earlier create of this plan that needs the value too",
+            };
             notes.push(format!(
                 "{}: {} holds a value this object needs, and the API takes that value once \
-                 along a folder's line, so that object is deleted right before this one is \
-                 created; if the create fails, the tenant is without either until the import \
-                 runs again",
+                 along a folder's line, so that object is deleted {when}; if the create fails, \
+                 the tenant is without either until the import runs again",
                 target_label(at),
                 target_label(at_of(&deletes[old].op))
             ));
-            ops.push(deletes[old].op.clone());
-            brought_forward.insert(old);
+            if first {
+                ops.push(deletes[old].op.clone());
+            }
         }
         let old = delete_of.get(&(at.collection, at.folder.as_str(), at.name.as_str()));
         if let Some(&old) = old.filter(|_| writes[i].kind == Kind::Create) {
@@ -3711,7 +4000,11 @@ fn missing_rule(plan: &Plan, failure: &Failure) -> Option<String> {
     let as_create = at
         .checked_sub(1)
         .and_then(|k| pair(plan.ops.get(k)?, plan.ops.get(at)?));
-    let as_delete = pair(plan.ops.get(at)?, plan.ops.get(at + 1)?);
+    let as_delete = plan
+        .ops
+        .get(at)
+        .zip(plan.ops.get(at + 1))
+        .and_then(|(d, c)| pair(d, c));
     match (failure.outcome, as_create, as_delete) {
         (WriteOutcome::NotApplied, Some((_, new, from, _)), _) => Some(format!(
             "The rule {new} is now missing from the tenant: it was deleted from {from} and was \
@@ -3725,6 +4018,52 @@ fn missing_rule(plan: &Plan, failure: &Failure) -> Option<String> {
             "The rule {old} may be missing from the tenant: the outcome of its delete is \
              unknown, and it was not created in {to}. Check the tenant, and run the import \
              again.\n"
+        )),
+        _ => port_holder(plan, failure),
+    }
+}
+
+/// For a run that stopped at `failure`: the holder of a value the API takes
+/// once along a folder's line (a port) that the run deleted right before the
+/// create that needed the value, when that create did not go through. The
+/// planner puts such a delete right before its create, and no other delete
+/// precedes a create in a collection with such a value.
+fn port_holder(plan: &Plan, failure: &Failure) -> Option<String> {
+    let pair = |delete: &Op, create: &Op| -> Option<(String, String)> {
+        let (Op::Delete { at: old, .. }, Op::Create { at: new, .. }) = (delete, create) else {
+            return None;
+        };
+        let unique = client::collection_named(old.collection)
+            .is_some_and(|(_, c)| !c.unique_in_line.is_empty());
+        let same = unique
+            && old.collection == new.collection
+            && old.tenant.is_none()
+            && new.tenant.is_none();
+        same.then(|| (target_label(old), target_label(new)))
+    };
+    let at = failure.index;
+    let as_create = at
+        .checked_sub(1)
+        .and_then(|k| pair(plan.ops.get(k)?, plan.ops.get(at)?));
+    let as_delete = plan
+        .ops
+        .get(at)
+        .zip(plan.ops.get(at + 1))
+        .and_then(|(d, c)| pair(d, c));
+    match (failure.outcome, as_create, as_delete) {
+        (WriteOutcome::NotApplied, Some((old, new)), _) => Some(format!(
+            "{old} was deleted to free a value {new} needs, and {new} was not created, so the \
+             tenant is now missing both. Run the import again to create {new}.\n"
+        )),
+        (WriteOutcome::Unknown, Some((old, new)), _) => Some(format!(
+            "{old} was deleted to free a value {new} needs, and the outcome of that create is \
+             unknown, so the tenant may be missing both. Check the tenant, and run the import \
+             again.\n"
+        )),
+        (WriteOutcome::Unknown, None, Some((old, new))) => Some(format!(
+            "{old} may be missing from the tenant: the outcome of its delete is unknown, and \
+             {new}, which needs its value, was not created. Check the tenant, and run the \
+             import again.\n"
         )),
         _ => None,
     }
@@ -3802,7 +4141,7 @@ struct TenantPlan {
 /// not delete single revisions of an object it keeps.
 fn plan_tenant(
     report: &diff::Report,
-    live: &Snapshot,
+    (live, tree): (&Snapshot, &Tree),
     snap: &Snapshot,
     ids: &IdMap,
     notes: &mut Vec<String>,
@@ -3816,7 +4155,16 @@ fn plan_tenant(
         info: Vec::new(),
     };
     for api in scope::TENANT_APIS.iter().copied() {
-        plan_tenant_api(api, report, live, snap, ids, notes, problems, &mut plan)?;
+        plan_tenant_api(
+            api,
+            report,
+            (live, tree),
+            snap,
+            ids,
+            notes,
+            problems,
+            &mut plan,
+        )?;
     }
     Ok(plan)
 }
@@ -3836,13 +4184,38 @@ struct TenantChange<'r> {
 fn plan_tenant_api(
     api: &'static TenantApi,
     report: &diff::Report,
-    live: &Snapshot,
+    (live, pulled_tree): (&Snapshot, &Tree),
     snap: &Snapshot,
     ids: &IdMap,
     notes: &mut Vec<String>,
     problems: &mut Vec<String>,
     plan: &mut TenantPlan,
 ) -> Result<()> {
+    let live_tree = match api.name == scope::SETUP.name {
+        true => live.folder_tree()?,
+        false => None,
+    };
+    let mut tenant_folder_names: BTreeSet<String> = ["All".to_string()].into();
+    let setup = api.name == scope::SETUP.name;
+    let folders_of = scope::SETUP.collections.iter().find(|c| c.is_folders);
+    if let (true, Some(c)) = (setup, folders_of) {
+        for item in live.tenant_listing(&scope::SETUP, c)?.unwrap_or_default() {
+            tenant_folder_names.extend(c.name_of(&item).map(str::to_string));
+        }
+    }
+    let pulled = setup.then_some(pulled_tree);
+    for tree in live_tree.iter().chain(pulled) {
+        let names = tree.names();
+        let listed = crate::folders::SHARED_LISTED_AS;
+        if names.contains("Shared") || names.contains(listed) {
+            tenant_folder_names.extend(["Shared".to_string(), listed.to_string()]);
+        }
+        tenant_folder_names.extend(names.into_iter().map(str::to_string));
+    }
+    for f in &live.manifest().folders {
+        tenant_folder_names.insert(f.name.clone());
+        tenant_folder_names.extend(f.listed_as.clone());
+    }
     let label = |c: &TenantCollection, name: &str| {
         format!(
             "{}/{}",
@@ -4014,24 +4387,51 @@ fn plan_tenant_api(
             .iter()
             .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind != Kind::Delete)
             .collect();
-        // An object is written after the one it names as its parent.
-        let parent_of = |name: &str| -> Option<&str> {
-            let key = c.parent_key?;
-            let change = mine.iter().find(|ch| ch.name == name)?;
-            change.wanted?.get(key)?.as_str()
+        // An object is written after the one it names as its parent. The
+        // depths are found once per object, and a loop of parents (which
+        // the checks below refuse) ends the walk.
+        let parents: BTreeMap<&str, &str> = match c.parent_key {
+            Some(key) => mine
+                .iter()
+                .filter_map(|ch| Some((ch.name, ch.wanted?.get(key)?.as_str()?)))
+                .collect(),
+            None => BTreeMap::new(),
         };
-        let depth = |name: &str| -> usize {
-            let (mut at, mut depth) = (name, 0);
-            while let Some(parent) = parent_of(at).filter(|_| depth <= mine.len()) {
-                at = parent;
-                depth += 1;
+        let mut depths: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut looping: BTreeSet<&str> = BTreeSet::new();
+        for ch in &mine {
+            let mut path: Vec<&str> = Vec::new();
+            let mut on_path: BTreeSet<&str> = BTreeSet::new();
+            let mut at = ch.name;
+            let mut base = 0;
+            loop {
+                if let Some(&known) = depths.get(at) {
+                    base = known + 1;
+                    break;
+                }
+                if !on_path.insert(at) {
+                    let from = path.iter().position(|n| *n == at).unwrap_or(0);
+                    looping.extend(path[from..].iter().copied());
+                    break;
+                }
+                path.push(at);
+                match parents.get(at) {
+                    Some(parent) => at = parent,
+                    None => break,
+                }
             }
-            depth
-        };
-        let mut order: Vec<(usize, &TenantChange)> =
-            mine.iter().map(|ch| (depth(ch.name), *ch)).collect();
+            for (k, name) in path.iter().rev().enumerate() {
+                depths.entry(name).or_insert(base + k);
+            }
+        }
+        let mut order: Vec<(usize, &TenantChange)> = mine
+            .iter()
+            .map(|ch| (depths.get(ch.name).copied().unwrap_or(0), *ch))
+            .collect();
         order.sort_by_key(|(depth, ch)| (*depth, ch.name));
         mine = order.into_iter().map(|(_, ch)| ch).collect();
+        let mut planned_folders: BTreeSet<String> = BTreeSet::new();
+        let mut planned_snippets: BTreeSet<String> = BTreeSet::new();
         for change in mine {
             let wanted = change
                 .wanted
@@ -4059,6 +4459,92 @@ fn plan_tenant_api(
             if let Some(why) = held_back(c, change.name) {
                 notes.push(format!("{label}: {why}; not planned"));
                 continue;
+            }
+            // A folder definition that is its own parent, is part of a loop
+            // of parents, or has the config or listed name of a folder the
+            // tenant has (`Shared` and `Prisma Access` name one folder),
+            // trimmed and in any letter case. A limited pull lists only the
+            // folders it read, so the tenant's tree, which comes from the
+            // whole folders listing, counts, and so does the root `All`.
+            if c.is_folders && change.kind == Kind::Create {
+                if change.name.trim() != change.name {
+                    notes.push(format!(
+                        "{label}: its name begins or ends with whitespace, and whether SCM \
+                         keeps it apart from the name without it was never seen; not planned \
+                         (rename it in the snapshot's source)"
+                    ));
+                    continue;
+                }
+                let parent = c.parent_key.and_then(|k| wanted.get(k)?.as_str());
+                let known = tenant_folder_names
+                    .iter()
+                    .any(|n| n.trim().eq_ignore_ascii_case(change.name.trim()));
+                let why = if parent == Some(change.name) {
+                    Some("it names itself as its parent")
+                } else if looping.contains(change.name) {
+                    Some("its parents form a loop")
+                } else if known {
+                    Some("the tenant has a folder of this name (by its config or its listed name)")
+                } else if planned_folders.contains(&change.name.trim().to_ascii_lowercase()) {
+                    Some("this plan creates another folder of this name in another letter case")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    problems.push(format!(
+                        "cannot create {label}: {why}; fix the folder definitions of {}",
+                        snap.shown()
+                    ));
+                    continue;
+                }
+            }
+            // A snippet under a name scmuggler treats as locked, or under the
+            // name of a locked snippet in another letter case: whether SCM
+            // keeps such names apart was never seen.
+            let snippets = api.name == scope::SETUP.name && c.name == scope::SETUP_SNIPPETS;
+            if snippets && change.kind == Kind::Create {
+                if change.name.trim() != change.name {
+                    notes.push(format!(
+                        "{label}: its name begins or ends with whitespace, and whether SCM \
+                         keeps it apart from the name without it was never seen; not planned \
+                         (rename it in the snapshot's source)"
+                    ));
+                    continue;
+                }
+                let lower = change.name.trim().to_lowercase();
+                let pseudo = client::is_locked_snippet_name(change.name);
+                let alike = locked
+                    .get(c.name)
+                    .is_some_and(|n| n.iter().any(|n| n.trim().to_lowercase() == lower));
+                let theirs = held.get(c.name).and_then(Option::as_ref).and_then(|n| {
+                    n.iter()
+                        .find(|n| *n != change.name && n.trim().to_lowercase() == lower)
+                });
+                if let Some(theirs) = theirs.filter(|_| !pseudo && !alike) {
+                    notes.push(format!(
+                        "{label}: the tenant has the snippet `{}`, whose name differs only in \
+                         letter case or surrounding whitespace, and whether SCM keeps the two \
+                         apart was never seen; not planned (rename it in the snapshot's source)",
+                        printable(theirs)
+                    ));
+                    continue;
+                }
+                if pseudo || alike {
+                    notes.push(format!(
+                        "{label}: its name is, in some letter case, the name of a predefined or \
+                         read-only snippet, which scmuggler never creates or writes into; not \
+                         planned (rename it in the snapshot's source)"
+                    ));
+                    continue;
+                }
+                if planned_snippets.contains(&lower) {
+                    problems.push(format!(
+                        "cannot create {label}: this plan creates another snippet of this name in \
+                         another letter case; fix the snippet definitions of {}",
+                        snap.shown()
+                    ));
+                    continue;
+                }
             }
             // The object of the collection this object belongs to, or is
             // another view of.
@@ -4560,6 +5046,12 @@ fn plan_tenant_api(
             let op = match (before, viewed) {
                 (None, None) => {
                     names.insert(change.name.to_string());
+                    if c.is_folders {
+                        planned_folders.insert(change.name.trim().to_ascii_lowercase());
+                    }
+                    if snippets {
+                        planned_snippets.insert(change.name.trim().to_lowercase());
+                    }
                     Op::Create {
                         at: at(c, change, None),
                         body: body.clone(),
@@ -4635,9 +5127,9 @@ fn plan_tenant_api(
     // because the tool never deletes them. What belongs to such an object
     // (`within`) stays with it: the snapshot says nothing about the parent,
     // so its lack of the children is no statement about them either.
-    let staying: BTreeSet<(&'static str, &str)> = changes
+    let mut staying: BTreeSet<(&'static str, &str)> = changes
         .iter()
-        .filter(|ch| ch.kind == Kind::Delete)
+        .filter(|ch| ch.kind == Kind::Delete && ch.c.view_of.is_none())
         .filter(|ch| {
             !ch.c.deletes
                 || ch.current.is_some_and(|v| ch.c.is_locked(v))
@@ -4646,6 +5138,25 @@ fn plan_tenant_api(
         })
         .map(|ch| (ch.c.name, ch.name))
         .collect();
+    // What belongs to a staying or locked object, and the view of a staying
+    // object, stay too. Parents rank before their children, so one walk in
+    // registry order reaches every level.
+    for c in api.collections {
+        for ch in changes
+            .iter()
+            .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind == Kind::Delete)
+        {
+            let by_parent = c.within.is_some_and(|w| {
+                ch.current.and_then(|v| c.parent_of(v)).is_some_and(|p| {
+                    staying.contains(&(w.parent, p)) || locked[w.parent].contains(p)
+                })
+            });
+            let by_view = c.view_of.is_some_and(|of| staying.contains(&(of, ch.name)));
+            if by_parent || by_view {
+                staying.insert((c.name, ch.name));
+            }
+        }
+    }
     for c in api.collections.iter().rev() {
         let mut mine: Vec<&TenantChange> = changes
             .iter()
@@ -4759,7 +5270,8 @@ fn plan_tenant_api(
                         continue;
                     };
                     let name = name.as_str();
-                    if deleting.contains(&(referrer.name, name)) {
+                    let key = (referrer.name, name);
+                    if deleting.contains(&key) && !staying.contains(&key) {
                         continue;
                     }
                     // A write that names an object the plan deletes is never
@@ -4817,6 +5329,7 @@ fn plan_tenant_api(
                      refuses this delete while one of them names it, so it is not planned",
                     shown(&revisions_naming)
                 ));
+                staying.insert((c.name, change.name));
                 continue;
             }
             for referrer in unread {
@@ -6005,6 +6518,7 @@ mod tests {
             }
         }
         let pulled = Pulled {
+            device_scoped: Vec::new(),
             manifest,
             files: canonical,
             ids: IdMap::default(),
@@ -6080,6 +6594,7 @@ mod tests {
         Snapshot::pulled(
             shown,
             Pulled {
+                device_scoped: Vec::new(),
                 manifest,
                 files,
                 ids: IdMap::default(),
@@ -18888,6 +19403,7 @@ mod tests {
                     }]);
                 }
                 let pulled = Pulled {
+                    device_scoped: Vec::new(),
                     manifest: m,
                     files: canonical,
                     ids: IdMap::default(),
@@ -24774,6 +25290,1393 @@ mod tests {
             );
             assert!(sent(&t, &[]).is_empty());
             let _ = named;
+        }
+    }
+
+    /// Audit of the import (2026-12-17): the bug review and the security
+    /// review. Each test fails while the bug or the broken promise it names
+    /// is in the code.
+    mod audit {
+        use super::item_26::{exported, lab, Edit};
+        use super::*;
+
+        /// The tenant's `All` holds `$b` on ethernet1/1, which every folder
+        /// below lists. The snapshot moves `$a` of `Branch` from
+        /// ethernet1/2 to ethernet1/1. The API takes a port once along a
+        /// folder's line (seen live, HTTP 400 `is already in use`), so the
+        /// update is refused midway. The port check
+        /// (`Collection::unique_in_line`) runs for a create only, and the
+        /// update is planned without a note.
+        #[test]
+        fn audit_an_update_onto_a_port_taken_above_is_not_planned() {
+            let e = "ethernet-interfaces";
+            let b = port(1, "$b", "All", "ethernet1/1");
+            let tenant: Files = vec![
+                ("All", e, vec![b.clone()]),
+                (
+                    "Branch",
+                    e,
+                    vec![b.clone(), port(2, "$a", "Branch", "ethernet1/2")],
+                ),
+            ];
+            let wanted: Files = vec![
+                ("All", e, vec![b.clone()]),
+                ("Branch", e, vec![b, port(2, "$a", "Branch", "ethernet1/1")]),
+            ];
+            let folders = ["All", "Branch"];
+            let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+            let found = brief(&plan);
+            assert!(
+                !found.contains(&"update Branch/ethernet-interfaces/$a".to_string())
+                    || plan.notes.iter().any(|n| n.contains("ethernet1/1")),
+                "{found:#?}\n{:#?}",
+                plan.notes
+            );
+        }
+
+        /// The holder of a port is deleted right before the create that
+        /// needs the port (`holder_delete`), and the plan's note warns that
+        /// a failed create leaves the tenant without either. When the run
+        /// stops at that create, the report says nothing about the
+        /// interface it already deleted, where it does say so for a rule
+        /// that changes its rulebase (`missing_rule`).
+        #[test]
+        fn audit_the_report_names_a_port_holder_a_stopped_run_left_deleted() {
+            let place = |name: &str| Target {
+                collection: "ethernet-interfaces",
+                folder: "Branch".to_string(),
+                name: name.to_string(),
+                tenant: None,
+            };
+            let plan = plan_of(vec![
+                Op::Delete {
+                    at: place("$old"),
+                    id: id(1),
+                },
+                Op::Create {
+                    at: place("$new"),
+                    body: json!({"name": "$new", "default_value": "ethernet1/1"}),
+                },
+            ]);
+            let text = report(
+                &plan,
+                &Applied {
+                    applied: 1,
+                    failure: Some(Failure {
+                        index: 1,
+                        outcome: WriteOutcome::NotApplied,
+                        message: "HTTP 400".to_string(),
+                    }),
+                },
+            );
+            assert!(
+                text.contains("$old") && text.contains("missing"),
+                "the report does not say that Branch/ethernet-interfaces/$old was deleted and \
+                 $new was not created:\n{text}"
+            );
+        }
+
+        /// A converted snapshot holds rule `r` in the post rulebase, and the
+        /// tenant's folder holds a rule `r` in the pre rulebase. A rule
+        /// name is unique over both rulebases (seen live, HTTP 400 `is
+        /// already in use`), and a converted import never deletes, so the
+        /// create in the post rulebase is refused midway. It must not be
+        /// planned (or must get a note), as the create of a rule whose twin
+        /// the tenant holds in a rulebase left out with --collection does.
+        #[test]
+        fn audit_a_converted_rule_named_like_a_tenant_rule_of_the_other_rulebase_is_not_created() {
+            let folder = "Branch";
+            let tenant: Files = vec![(folder, "security-rules", vec![rule(1, "r", folder)])];
+            let wanted: Files = vec![(folder, "security-rules-post", vec![rule(2, "r", folder)])];
+            let manifest = Manifest {
+                converted_from: Some("panorama".to_string()),
+                ..manifest("tsg-src", &[folder])
+            };
+            let wanted = side_with("snap", manifest, wanted).0;
+            let plan = planned(&live(&[folder], tenant), &wanted);
+            assert!(
+                !brief(&plan).contains(&"create Branch/security-rules-post/r".to_string()),
+                "{:#?}\n{:#?}",
+                brief(&plan),
+                plan.notes
+            );
+        }
+
+        fn port(n: u32, name: &str, folder: &str, port: &str) -> Value {
+            json!({"id": (id(n)), "name": name, "folder": folder, "default_value": port,
+                   "layer3": {}})
+        }
+
+        /// Two sibling folders below `All` each create an interface on the
+        /// port that an interface of `All` holds, which the plan deletes.
+        /// The port is taken once along a folder's line, so the siblings
+        /// may share it once the holder is gone. Each create brings the
+        /// holder's delete forward, and the plan sends that one delete
+        /// twice; the second answers HTTP 404 and stops the run midway.
+        #[test]
+        fn audit_a_holder_two_creates_need_is_deleted_once() {
+            let e = "ethernet-interfaces";
+            let holder = port(1, "$old", "All", "ethernet1/1");
+            let tenant: Files = vec![
+                ("All", e, vec![holder.clone()]),
+                ("A", e, vec![holder.clone()]),
+                ("B", e, vec![holder]),
+            ];
+            let wanted: Files = vec![
+                ("A", e, vec![port(2, "$x", "A", "ethernet1/1")]),
+                ("B", e, vec![port(3, "$y", "B", "ethernet1/1")]),
+            ];
+            let folders = ["All", "A", "B"];
+            let plan = planned_in(
+                &live(&folders, tenant),
+                &snap(&folders, wanted),
+                &siblings(&["A", "B"]),
+            );
+            let found = brief(&plan);
+            let deletes = found
+                .iter()
+                .filter(|l| *l == "delete All/ethernet-interfaces/$old")
+                .count();
+            assert_eq!(deletes, 1, "{found:#?}");
+        }
+
+        /// A data profile is never deleted (`deletes: false`), so when the
+        /// snapshot lacks it and the pattern it names by id, the profile
+        /// stays in the tenant and still names the pattern. The pattern
+        /// delete must not be planned; the referrer check skips every
+        /// object that has a delete change, also one that is never sent.
+        #[test]
+        fn audit_a_referrer_whose_delete_is_never_planned_still_blocks_the_delete() {
+            let base = Scratch::new("audit-referrer-never-deleted");
+            let snapshot: Vec<Edit> = vec![
+                (
+                    "data-patterns",
+                    Box::new(|items| items.retain(|v| v["name"] != "example-employee-id")),
+                ),
+                ("data-profiles", Box::new(|items| items.clear())),
+            ];
+            let snap = exported(&base, "dlp", &snapshot, "tsg-lab");
+            let (importer, _) = lab("dlp", &[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            let planned = out.contains("delete tenant dlp/data-patterns/example-employee-id\n");
+            assert!(
+                result.is_err() || !planned,
+                "the pattern that the kept data profile example-profile names by id 1001 is \
+                 planned for deletion:\n{out}"
+            );
+        }
+
+        /// A side that holds the folder `All` with nothing in it and the
+        /// listings `files` of the tenant-level API `api` (every other
+        /// collection of the API empty).
+        fn tenant_side(
+            shown: &str,
+            tsg: &str,
+            api: &'static TenantApi,
+            files: Vec<(&'static str, Vec<Value>)>,
+        ) -> (Snapshot, IdMap) {
+            let mut m = manifest(tsg, &["All"]);
+            m.tenant = Some(vec![crate::snapshot::TenantEntry {
+                api: api.name.to_string(),
+                collections: api
+                    .collections
+                    .iter()
+                    .filter(|c| !c.lookup)
+                    .map(|c| c.name.to_string())
+                    .collect(),
+                unavailable: Vec::new(),
+            }]);
+            let mut ids = IdMap::default();
+            let mut canonical = Vec::new();
+            for c in client::all_collections().filter(|c| m.may_hold(c.name)) {
+                canonical.push(("All".to_string(), c.name, Vec::new()));
+            }
+            for c in api.collections.iter().filter(|c| !c.lookup) {
+                let items = files
+                    .iter()
+                    .find(|(n, _)| *n == c.name)
+                    .map(|(_, items)| items.clone())
+                    .unwrap_or_default();
+                for listed in items.iter().filter_map(|i| c.listed(i)) {
+                    ids.record_tenant(api.name, c.name, listed);
+                }
+                canonical.push((
+                    snapshot::tenant_dir(api.name),
+                    c.name,
+                    c.canonicalize(items),
+                ));
+            }
+            let pulled = Pulled {
+                device_scoped: Vec::new(),
+                manifest: m,
+                files: canonical,
+                ids: IdMap::default(),
+                tree: Tree::default(),
+                warnings: Vec::new(),
+                tenant_warnings: Vec::new(),
+                refused_parents: Vec::new(),
+                left_out: Default::default(),
+            };
+            (Snapshot::pulled(shown, pulled), ids)
+        }
+
+        /// The order of the creates of a collection with a parent key is
+        /// computed by walking each object's parent chain, and each step is
+        /// a linear search, so a crafted snapshot whose groups (or folder
+        /// definitions) form one long loop costs the cube of their number.
+        /// 2,000 groups should plan in well under a few seconds.
+        #[test]
+        fn audit_a_long_parent_loop_in_a_snapshot_does_not_stall_the_plan() {
+            let n = 2000;
+            let groups: Vec<Value> = (0..n)
+                .map(
+                    |i| json!({"name": (format!("g{i}")), "parent": (format!("g{}", (i + 1) % n))}),
+                )
+                .collect();
+            let (tenant, ids) = tenant_side("tenant:lab", "tsg-lab", &scope::IOT, vec![]);
+            let (wanted, _) = tenant_side("snap", "tsg-lab", &scope::IOT, vec![("groups", groups)]);
+            let started = std::time::Instant::now();
+            let plan = plan(&tenant, &wanted, &ids, &Tree::default()).unwrap();
+            let took = started.elapsed();
+            assert!(
+                plan.ops.is_empty(),
+                "no group of the loop has a parent the tenant has"
+            );
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "planning 2,000 groups in a parent loop took {took:?}"
+            );
+        }
+
+        /// Each pass of the planner holds back one more level of what names
+        /// a create that is left out (an interface on a taken port), and
+        /// every pass plans the whole snapshot again, so a chain of virtual
+        /// routers that each name the one before costs one full plan per
+        /// router: the cost grows with the square of the chain. 600 routers
+        /// should still plan in a few seconds.
+        #[test]
+        fn audit_a_long_chain_of_held_back_writes_does_not_stall_the_plan() {
+            const F: &str = "Branch";
+            let n = 600;
+            let eth = |i: u32, name: &str, folder: &str, port: &str| {
+                json!({"id": (id(i)), "name": name, "folder": folder, "default_value": port,
+                       "layer3": {}})
+            };
+            let theirs = eth(1, "$eth-internet", "All", "ethernet1/1");
+            let e = "ethernet-interfaces";
+            let tenant: Files = vec![
+                ("All", e, vec![theirs.clone()]),
+                (F, e, vec![theirs.clone()]),
+            ];
+            let mut routers = vec![json!({"id": (id(10)), "name": "vr0", "folder": F,
+                                          "interface": ["$mine"]})];
+            for i in 1..n {
+                routers.push(
+                    json!({"id": (id(10 + i)), "name": (format!("vr{i}")), "folder": F,
+                    "routing_table": {"ip": {"static_route": [
+                        {"name": "r", "nexthop": {"next_vr": (format!("vr{}", i - 1))}}]}}}),
+                );
+            }
+            let wanted: Files = vec![
+                ("All", e, vec![theirs.clone()]),
+                (F, e, vec![theirs, eth(2, "$mine", F, "ethernet1/1")]),
+                (F, "virtual-routers", routers),
+            ];
+            let started = std::time::Instant::now();
+            let plan = planned(&live(&["All", F], tenant), &snap(&["All", F], wanted));
+            let took = started.elapsed();
+            assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "planning a chain of {n} held-back routers took {took:?}"
+            );
+        }
+
+        /// `predefined` is a name scmuggler itself treats as locked
+        /// (`client::LOCKED_SNIPPETS`): the objects of the predefined
+        /// catalog carry `snippet: predefined`, and the client refuses a
+        /// write into it. The setup planner checks only the tenant's lock
+        /// rules, so a snapshot that defines a custom snippet of that name
+        /// gets it created in the production tenant, where an export would
+        /// then take the catalog's objects for the new snippet's own.
+        #[test]
+        fn audit_a_snippet_named_like_a_locked_pseudo_snippet_is_not_created() {
+            let all = json!({"id": (id(1)), "name": "All", "parent": "", "type": "container"});
+            let (tenant, ids) = tenant_side(
+                "tenant:lab",
+                "tsg-lab",
+                &scope::SETUP,
+                vec![("folders", vec![all.clone()]), ("snippets", vec![])],
+            );
+            let (wanted, _) = tenant_side(
+                "snap",
+                "tsg-src",
+                &scope::SETUP,
+                vec![
+                    ("folders", vec![all]),
+                    (
+                        "snippets",
+                        vec![json!({"id": (id(2)), "name": "predefined",
+                                             "description": "mine"})],
+                    ),
+                ],
+            );
+            let plan = plan(&tenant, &wanted, &ids, &Tree::default()).unwrap();
+            let lines: Vec<String> = plan.ops.iter().map(describe).collect();
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l == "create tenant setup/snippets/predefined"),
+                "{lines:?}\n{}",
+                render(&plan)
+            );
+        }
+
+        /// The locks compare snippet names exactly. A snapshot snippet that
+        /// differs from a predefined one of the tenant only in letter case
+        /// is created and written to as a custom snippet. Whether SCM keeps
+        /// such names apart was never seen; if it does not, the writes land
+        /// in the predefined snippet.
+        #[test]
+        fn audit_a_snippet_that_differs_from_a_predefined_one_only_in_case_is_not_written() {
+            let all = json!({"id": (id(1)), "name": "All", "parent": "", "type": "container"});
+            let (tenant, ids) = tenant_side(
+                "tenant:lab",
+                "tsg-lab",
+                &scope::SETUP,
+                vec![
+                    ("folders", vec![all.clone()]),
+                    (
+                        "snippets",
+                        vec![json!({"id": (id(3)), "name": "default",
+                                             "type": "predefined"})],
+                    ),
+                ],
+            );
+            let (wanted, _) = tenant_side(
+                "snap",
+                "tsg-src",
+                &scope::SETUP,
+                vec![
+                    ("folders", vec![all]),
+                    (
+                        "snippets",
+                        vec![
+                            json!({"id": (id(3)), "name": "default", "type": "predefined"}),
+                            json!({"id": (id(4)), "name": "Default", "description": "x"}),
+                        ],
+                    ),
+                ],
+            );
+            let plan = plan(&tenant, &wanted, &ids, &Tree::default()).unwrap();
+            let lines: Vec<String> = plan.ops.iter().map(describe).collect();
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l == "create tenant setup/snippets/Default"),
+                "{lines:?}"
+            );
+        }
+
+        /// A rule that changes its rulebase whose create is the last
+        /// operation of the plan: the report still names it as missing
+        /// when that create fails.
+        #[test]
+        fn audit_a_missing_rule_is_named_when_its_create_is_the_last_operation() {
+            let at = |collection: &'static str| Target {
+                collection,
+                folder: "Shared".to_string(),
+                name: "r".to_string(),
+                tenant: None,
+            };
+            let plan = plan_of(vec![
+                Op::Delete {
+                    at: at("security-rules"),
+                    id: id(1),
+                },
+                Op::Create {
+                    at: at("security-rules-post"),
+                    body: json!({"name": "r"}),
+                },
+            ]);
+            let text = report(
+                &plan,
+                &Applied {
+                    applied: 1,
+                    failure: Some(Failure {
+                        index: 1,
+                        outcome: WriteOutcome::NotApplied,
+                        message: "HTTP 400".to_string(),
+                    }),
+                },
+            );
+            assert!(
+                text.contains("The rule Shared/security-rules-post/r is now missing"),
+                "{text}"
+            );
+        }
+
+        /// A port holder whose delete has an unknown outcome, before the
+        /// create that needs its port: the report says the holder may be
+        /// missing.
+        #[test]
+        fn audit_a_port_holder_whose_delete_has_an_unknown_outcome_is_named() {
+            let place = |name: &str| Target {
+                collection: "ethernet-interfaces",
+                folder: "Branch".to_string(),
+                name: name.to_string(),
+                tenant: None,
+            };
+            let plan = plan_of(vec![
+                Op::Delete {
+                    at: place("$old"),
+                    id: id(1),
+                },
+                Op::Create {
+                    at: place("$new"),
+                    body: json!({"name": "$new", "default_value": "ethernet1/1"}),
+                },
+            ]);
+            let text = report(
+                &plan,
+                &Applied {
+                    applied: 0,
+                    failure: Some(Failure {
+                        index: 0,
+                        outcome: WriteOutcome::Unknown,
+                        message: "HTTP 503".to_string(),
+                    }),
+                },
+            );
+            assert!(
+                text.contains("Branch/ethernet-interfaces/$old may be missing from the tenant"),
+                "{text}"
+            );
+        }
+
+        /// The tenant's `All` holds `$b` on ethernet1/1, and the snapshot
+        /// moves `$b` to ethernet1/2 and creates `$a` on ethernet1/1. The
+        /// update frees the port only once it is sent, which is not before
+        /// the create, so the create is not planned and its note says to
+        /// run the import again.
+        #[test]
+        fn audit_a_create_on_a_port_an_update_frees_says_to_run_again() {
+            let e = "ethernet-interfaces";
+            let b = port(1, "$b", "All", "ethernet1/1");
+            let moved = port(1, "$b", "All", "ethernet1/2");
+            let tenant: Files = vec![("All", e, vec![b.clone()]), ("Branch", e, vec![b])];
+            let wanted: Files = vec![
+                ("All", e, vec![moved.clone()]),
+                (
+                    "Branch",
+                    e,
+                    vec![moved, port(2, "$a", "Branch", "ethernet1/1")],
+                ),
+            ];
+            let folders = ["All", "Branch"];
+            let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+            let found = brief(&plan);
+            assert!(
+                found.contains(&"update All/ethernet-interfaces/$b".to_string()),
+                "{found:#?}"
+            );
+            assert!(
+                !found.contains(&"create Branch/ethernet-interfaces/$a".to_string()),
+                "{found:#?}"
+            );
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.contains("$a") && n.contains("run the import again once")),
+                "{:#?}",
+                plan.notes
+            );
+        }
+
+        /// A folder definition that names itself as its parent, and two
+        /// that name each other, fail the plan.
+        #[test]
+        fn audit_a_folder_definition_that_is_its_own_parent_or_in_a_loop_fails_the_plan() {
+            let folder = |n: u32, name: &str, parent: &str| {
+                json!({"id": (id(n)), "name": name, "parent": parent, "type": "container",
+                       "description": "", "labels": []})
+            };
+            let listing = vec![folder(1, "All", "")];
+            let cases = [
+                (vec![folder(2, "X", "X")], "names itself as its parent"),
+                (
+                    vec![folder(2, "Y", "Z"), folder(3, "Z", "Y")],
+                    "its parents form a loop",
+                ),
+            ];
+            for (extra, why) in cases {
+                let mut defined = listing.clone();
+                defined.extend(extra);
+                let (tenant, ids) = setup_side(
+                    "tenant:lab",
+                    "tsg-lab",
+                    &["All"],
+                    &[],
+                    vec![],
+                    vec![("folders", listing.clone())],
+                );
+                let (wanted, _) = setup_side(
+                    "snap",
+                    "tsg-src",
+                    &["All"],
+                    &[],
+                    vec![],
+                    vec![("folders", defined)],
+                );
+                let result = plan(&tenant, &wanted, &ids, &Tree::default());
+                let err = result.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(err.contains(why), "{why}: {err}");
+            }
+        }
+
+        /// A Device Security group the snapshot holds at the top of the
+        /// tree and the tenant below another group. An update that leaves
+        /// `parent` out leaves the group where it is (the spec: "Omit it to
+        /// leave the group where it is"), so the update must carry an
+        /// empty `parent`, which moves it to the top.
+        #[test]
+        fn audit_a_top_group_the_tenant_holds_below_another_is_moved_to_the_top() {
+            let (tenant, ids) = tenant_side(
+                "tenant:lab",
+                "tsg-lab",
+                &scope::IOT,
+                vec![(
+                    "groups",
+                    vec![
+                        json!({"name": "region"}),
+                        json!({"name": "g", "parent": "region"}),
+                    ],
+                )],
+            );
+            let (wanted, _) = tenant_side(
+                "snap",
+                "tsg-lab",
+                &scope::IOT,
+                vec![(
+                    "groups",
+                    vec![json!({"name": "region"}), json!({"name": "g"})],
+                )],
+            );
+            let plan = plan(&tenant, &wanted, &ids, &Tree::default()).unwrap();
+            let update = plan.ops.iter().find_map(|op| match op {
+                Op::Update { at, body, .. } if at.name == "g" => Some(body.clone()),
+                _ => None,
+            });
+            let body = update.expect("an update that moves the group to the top");
+            assert!(
+                matches!(body.get("parent"), Some(Value::Null)) || body["parent"] == json!(""),
+                "the update {body} leaves the group below region"
+            );
+        }
+
+        /// The write body of an object of the predefined catalog in a
+        /// collection that drops such objects is none, and building it does
+        /// not panic.
+        #[test]
+        fn audit_the_body_of_a_predefined_catalog_item_is_none() {
+            let c = collection_named("regions").1;
+            let region = json!({"name": "catalog-region", "folder": "All",
+                                "snippet": "predefined-snippet"});
+            let built = std::panic::catch_unwind(|| body(c, &region));
+            assert!(matches!(built, Ok(None)), "{built:?}");
+        }
+
+        /// A snapshot written by hand can hold an object of the predefined
+        /// catalog (`snippet: predefined-snippet`) in a collection that
+        /// leaves such objects out (`drop_predefined`). Its write body is
+        /// empty after canonicalization; the planner notes it and writes
+        /// nothing, and does not panic.
+        #[test]
+        fn audit_a_predefined_catalog_item_in_a_snapshot_is_noted_and_not_written() {
+            let region = json!({"name": "catalog-region", "folder": "All",
+                                "snippet": "predefined-snippet",
+                                "geo_location": {"latitude": 1, "longitude": 2}});
+            let (tenant, ids) = tenant_side("tenant:lab", "tsg-lab", &scope::SETUP, vec![]);
+            let m = manifest("tsg-lab", &["All"]);
+            let mut files = Vec::new();
+            for c in client::all_collections().filter(|c| m.may_hold(c.name)) {
+                let items = match c.name {
+                    "regions" => vec![region.clone()],
+                    _ => Vec::new(),
+                };
+                files.push(("All".to_string(), c.name, items));
+            }
+            let pulled = Pulled {
+                device_scoped: Vec::new(),
+                manifest: m,
+                files,
+                ids: IdMap::default(),
+                tree: Tree::default(),
+                warnings: Vec::new(),
+                tenant_warnings: Vec::new(),
+                refused_parents: Vec::new(),
+                left_out: Default::default(),
+            };
+            let wanted = Snapshot::pulled("snap", pulled);
+            let plan = plan(&tenant, &wanted, &ids, &Tree::default()).unwrap();
+            assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.contains("catalog-region") && n.contains("predefined")),
+                "{:#?}",
+                plan.notes
+            );
+        }
+
+        /// A side with folders, folder files, and the setup listings
+        /// (`folders` holds the definitions as the folders listing names
+        /// them). `listed` gives a folder its `listed_as` name.
+        fn setup_side(
+            shown: &str,
+            tsg: &str,
+            folders: &[&str],
+            listed: &[(&str, &str)],
+            files: Files,
+            setup: Vec<(&'static str, Vec<Value>)>,
+        ) -> (Snapshot, IdMap) {
+            let mut m = manifest(tsg, folders);
+            for (folder, as_listed) in listed {
+                let entry = m.folders.iter_mut().find(|f| f.name == *folder).unwrap();
+                entry.listed_as = Some(as_listed.to_string());
+            }
+            let api = &scope::SETUP;
+            m.tenant = Some(vec![crate::snapshot::TenantEntry {
+                api: api.name.to_string(),
+                collections: api.collections.iter().map(|c| c.name.to_string()).collect(),
+                unavailable: Vec::new(),
+            }]);
+            let mut ids = IdMap::default();
+            let mut canonical = Vec::new();
+            for folder in &m.folders {
+                for c in client::all_collections().filter(|c| m.may_hold(c.name)) {
+                    let items = files
+                        .iter()
+                        .find(|(f, n, _)| *f == folder.name && *n == c.name)
+                        .map(|(_, _, items)| items.clone())
+                        .unwrap_or_default();
+                    ids.record(c.name, &folder.name, &items);
+                    canonical.push((folder.dir.clone(), c.name, snapshot::canonicalize(items, c)));
+                }
+            }
+            for c in api.collections {
+                let items = setup
+                    .iter()
+                    .find(|(n, _)| *n == c.name)
+                    .map(|(_, items)| items.clone())
+                    .unwrap_or_default();
+                for listed in items.iter().filter_map(|i| c.listed(i)) {
+                    ids.record_tenant(api.name, c.name, listed);
+                }
+                canonical.push((
+                    snapshot::tenant_dir(api.name),
+                    c.name,
+                    c.canonicalize(items),
+                ));
+            }
+            let pulled = Pulled {
+                device_scoped: Vec::new(),
+                manifest: m,
+                files: canonical,
+                ids: IdMap::default(),
+                tree: Tree::default(),
+                warnings: Vec::new(),
+                tenant_warnings: Vec::new(),
+                refused_parents: Vec::new(),
+                left_out: Default::default(),
+            };
+            (Snapshot::pulled(shown, pulled), ids)
+        }
+
+        /// The tenant's folders listing calls `Shared` `Prisma Access`. A
+        /// snapshot whose folder definitions also hold a folder `Shared`
+        /// below `Prisma Access` makes the plan create it, and the planner
+        /// records the new folder with its parent's config name, which is
+        /// `Shared` itself. The port check of an interface created in
+        /// `Shared` then walks up the new folders and never stops.
+        #[test]
+        fn audit_a_definition_of_shared_below_prisma_access_does_not_hang_the_plan() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let folder = |n: u32, name: &str, parent: &str| {
+                    json!({"id": (id(n)), "name": name, "parent": parent, "type": "container",
+                           "description": "", "labels": []})
+                };
+                let listing = vec![folder(1, "All", ""), folder(2, "Prisma Access", "All")];
+                let mut defined = listing.clone();
+                defined.push(folder(3, "Shared", "Prisma Access"));
+                let eth = json!({"id": (id(9)), "name": "$mine", "folder": "Shared",
+                                 "default_value": "ethernet1/7", "layer3": {}});
+                let (tenant, ids) = setup_side(
+                    "tenant:lab",
+                    "tsg-lab",
+                    &["All", "Shared"],
+                    &[("Shared", "Prisma Access")],
+                    vec![],
+                    vec![("folders", listing)],
+                );
+                let (wanted, _) = setup_side(
+                    "snap",
+                    "tsg-src",
+                    &["All", "Shared"],
+                    &[],
+                    vec![("Shared", "ethernet-interfaces", vec![eth])],
+                    vec![("folders", defined)],
+                );
+                let tree = Tree::from_pairs(&[("Shared", "All")]);
+                let result = plan(&tenant, &wanted, &ids, &tree)
+                    .map(|p| p.ops.iter().map(describe).collect::<Vec<_>>())
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(result);
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(20));
+            assert!(result.is_ok(), "the plan did not finish within 20 s");
+            if let Ok(Ok(lines)) = result {
+                assert!(
+                    !lines
+                        .iter()
+                        .any(|l| l == "create tenant setup/folders/Shared"),
+                    "{lines:?}"
+                );
+            }
+        }
+
+        /// fix34-sec: the check that a created folder definition is no
+        /// folder the tenant has reads `live.manifest().folders`, which an
+        /// import pull limited to the snapshot's folders fills with the
+        /// folders it read only. The tenant's tree (from the same folders
+        /// listing) knows every config folder. A crafted snapshot whose
+        /// definitions hold `Shared` and whose folders do not name it then
+        /// plans a create of a folder of the name the tenant gives
+        /// `Prisma Access`.
+        #[test]
+        fn fix34sec_a_definition_of_a_tenant_folder_the_pull_did_not_read_is_not_created() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let folder = |n: u32, name: &str, parent: &str| {
+                    json!({"id": (id(n)), "name": name, "parent": parent, "type": "container",
+                           "description": "", "labels": []})
+                };
+                let listing = vec![folder(1, "All", ""), folder(2, "Prisma Access", "All")];
+                let mut defined = listing.clone();
+                defined.push(folder(3, "Shared", "All"));
+                let (tenant, ids) = setup_side(
+                    "tenant:lab",
+                    "tsg-lab",
+                    &["All"],
+                    &[],
+                    vec![],
+                    vec![("folders", listing)],
+                );
+                let (wanted, _) = setup_side(
+                    "snap",
+                    "tsg-src",
+                    &["All"],
+                    &[],
+                    vec![],
+                    vec![("folders", defined)],
+                );
+                let tree = Tree::from_pairs(&[("All", ""), ("Shared", "All")]);
+                let result = plan(&tenant, &wanted, &ids, &tree)
+                    .map(|p| p.ops.iter().map(describe).collect::<Vec<_>>())
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(result);
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(20));
+            assert!(result.is_ok(), "the plan did not finish within 20 s");
+            if let Ok(Ok(lines)) = result {
+                assert!(
+                    !lines
+                        .iter()
+                        .any(|l| l == "create tenant setup/folders/Shared"),
+                    "the plan creates a folder the tenant has: {lines:?}"
+                );
+            }
+        }
+
+        /// Security review of the second fix pass of item 34 (fix34b-sec).
+        mod fix34bsec {
+            use super::*;
+
+            /// A setup side whose pull tree is `tree`.
+            fn setup_with_tree(
+                shown: &str,
+                tsg: &str,
+                files: Vec<(&'static str, Vec<Value>)>,
+                tree: Tree,
+            ) -> (Snapshot, IdMap) {
+                let api = &scope::SETUP;
+                let mut m = manifest(tsg, &["All"]);
+                m.tenant = Some(vec![crate::snapshot::TenantEntry {
+                    api: api.name.to_string(),
+                    collections: api.collections.iter().map(|c| c.name.to_string()).collect(),
+                    unavailable: Vec::new(),
+                }]);
+                let mut ids = IdMap::default();
+                let mut canonical = Vec::new();
+                for c in client::all_collections().filter(|c| m.may_hold(c.name)) {
+                    canonical.push(("All".to_string(), c.name, Vec::new()));
+                }
+                for c in api.collections {
+                    let items = files
+                        .iter()
+                        .find(|(n, _)| *n == c.name)
+                        .map(|(_, items)| items.clone())
+                        .unwrap_or_default();
+                    for listed in items.iter().filter_map(|i| c.listed(i)) {
+                        ids.record_tenant(api.name, c.name, listed);
+                    }
+                    canonical.push((
+                        snapshot::tenant_dir(api.name),
+                        c.name,
+                        c.canonicalize(items),
+                    ));
+                }
+                let pulled = Pulled {
+                    device_scoped: Vec::new(),
+                    manifest: m,
+                    files: canonical,
+                    ids: IdMap::default(),
+                    tree,
+                    warnings: Vec::new(),
+                    tenant_warnings: Vec::new(),
+                    refused_parents: Vec::new(),
+                    left_out: Default::default(),
+                };
+                (Snapshot::pulled(shown, pulled), ids)
+            }
+
+            /// The second pass made a folder definition named like a folder
+            /// of the tenant's tree a plan problem, and like a well-known
+            /// folder in any letter case. A tenant folder that the limited
+            /// pull did not read is compared by its exact name only, so a
+            /// definition `branch` next to the tenant's `Branch` is planned
+            /// as a create. Item 34 compares snippet names with locked ones
+            /// ignoring letter case because "whether SCM keeps such names
+            /// apart was never seen"; the same holds for folders, and
+            /// `folders::dir_names` refuses two folders of one name in
+            /// another case.
+            #[test]
+            fn fix34bsec_a_definition_of_a_tenant_folder_in_another_case_is_not_created() {
+                let folder = |n: u32, name: &str, parent: &str| {
+                    json!({"id": (id(n)), "name": name, "parent": parent, "type": "container",
+                           "description": "", "labels": []})
+                };
+                // The pull was limited, so the listing holds `All` alone;
+                // the tree of the folders listing knows `Branch`.
+                let tree = Tree::from_pairs(&[("All", ""), ("Branch", "All")]);
+                let (tenant, ids) = setup_with_tree(
+                    "tenant:lab",
+                    "tsg-lab",
+                    vec![("folders", vec![folder(1, "All", "")])],
+                    tree.clone(),
+                );
+                let wanted = |name: &str| {
+                    setup_with_tree(
+                        "snap",
+                        "tsg-src",
+                        vec![(
+                            "folders",
+                            vec![folder(1, "All", ""), folder(3, name, "All")],
+                        )],
+                        Tree::default(),
+                    )
+                    .0
+                };
+                // The control: the exact name is a plan problem.
+                assert!(plan(&tenant, &wanted("Branch"), &ids, &tree).is_err());
+                let result = plan(&tenant, &wanted("branch"), &ids, &tree)
+                    .map(|p| p.ops.iter().map(describe).collect::<Vec<_>>());
+                if let Ok(lines) = result {
+                    assert!(
+                        !lines
+                            .iter()
+                            .any(|l| l == "create tenant setup/folders/branch"),
+                        "the plan creates a folder named like the tenant's `Branch`: {lines:?}"
+                    );
+                }
+            }
+
+            /// The client refuses a write into a snippet whose name, trimmed
+            /// and in any letter case, is a locked one
+            /// (`client::is_locked_snippet_name`). The planner compares the
+            /// name in lower case without trimming it, so a snapshot snippet
+            /// named `predefined ` is created and then written into, and the
+            /// client refuses those writes in the middle of the apply, after
+            /// the snippet was created. A printed plan must not hold an
+            /// operation the client refuses before it sends.
+            #[test]
+            fn fix34bsec_a_snippet_named_like_a_locked_one_with_a_space_is_not_created() {
+                let all = json!({"id": (id(1)), "name": "All", "parent": "", "type": "container"});
+                let (tenant, ids) = tenant_side(
+                    "tenant:lab",
+                    "tsg-lab",
+                    &scope::SETUP,
+                    vec![("folders", vec![all.clone()]), ("snippets", vec![])],
+                );
+                let (wanted, _) = tenant_side(
+                    "snap",
+                    "tsg-src",
+                    &scope::SETUP,
+                    vec![
+                        ("folders", vec![all]),
+                        (
+                            "snippets",
+                            vec![json!({"id": (id(2)), "name": "predefined ",
+                                        "description": "mine"})],
+                        ),
+                    ],
+                );
+                assert!(client::is_locked_snippet_name("predefined "));
+                let plan = plan(&tenant, &wanted, &ids, &Tree::default()).unwrap();
+                let lines: Vec<String> = plan.ops.iter().map(describe).collect();
+                assert!(
+                    !lines
+                        .iter()
+                        .any(|l| l.starts_with("create tenant setup/snippets/predefined")),
+                    "{lines:?}"
+                );
+            }
+        }
+
+        /// Security review of the third fix pass of item 34 (fix34c-sec).
+        mod fix34csec {
+            use super::*;
+
+            /// A folder definition is now a plan problem when its name,
+            /// trimmed and in any letter case, is a folder the tenant has,
+            /// because "whether SCM keeps such names apart was never seen".
+            /// Two creates of one plan are not compared with each other: a
+            /// snapshot whose definitions hold `Branch` and `branch` (a
+            /// hand edit, or a merge of two exports; `folders::dir_names`
+            /// refuses the pair only for folder directories, and a
+            /// definition needs none) plans both. When SCM does not keep
+            /// them apart, the second create fails in the middle of the
+            /// apply, or objects meant for one land in the other.
+            #[test]
+            fn fix34csec_two_folder_creates_that_differ_in_letter_case_are_not_both_planned() {
+                let folder = |n: u32, name: &str, parent: &str| {
+                    json!({"id": (id(n)), "name": name, "parent": parent, "type": "container",
+                           "description": "", "labels": []})
+                };
+                let listing = vec![folder(1, "All", "")];
+                let mut defined = listing.clone();
+                defined.push(folder(2, "Branch", "All"));
+                defined.push(folder(3, "branch ", "All"));
+                let (tenant, ids) = setup_side(
+                    "tenant:lab",
+                    "tsg-lab",
+                    &["All"],
+                    &[],
+                    vec![],
+                    vec![("folders", listing)],
+                );
+                let (wanted, _) = setup_side(
+                    "snap",
+                    "tsg-src",
+                    &["All"],
+                    &[],
+                    vec![],
+                    vec![("folders", defined)],
+                );
+                let tree = Tree::from_pairs(&[("All", "")]);
+                if let Ok(p) = plan(&tenant, &wanted, &ids, &tree) {
+                    let creates: Vec<String> = p
+                        .ops
+                        .iter()
+                        .map(describe)
+                        .filter(|l| l.starts_with("create tenant setup/folders/"))
+                        .collect();
+                    assert!(
+                        creates.len() < 2,
+                        "two folders whose names differ only in letter case are both \
+                         created: {creates:?}"
+                    );
+                }
+            }
+
+            /// A snippet create is compared with the locked snippets in any
+            /// letter case, for the same reason, but not with the custom
+            /// snippets of the tenant. A snapshot snippet `branch` next to
+            /// the tenant's custom `Branch` is created, and its objects are
+            /// planned as writes into an empty snippet. When SCM does not
+            /// keep the two apart, the create fails at the server, or the
+            /// writes reach the tenant's `Branch`, whose objects the
+            /// planner never compared (no delete, no reference check).
+            #[test]
+            fn fix34csec_a_snippet_named_like_a_tenant_snippet_in_another_case_is_not_created() {
+                let all = json!({"id": (id(1)), "name": "All", "parent": "", "type": "container"});
+                let (tenant, ids) = tenant_side(
+                    "tenant:lab",
+                    "tsg-lab",
+                    &scope::SETUP,
+                    vec![
+                        ("folders", vec![all.clone()]),
+                        (
+                            "snippets",
+                            vec![json!({"id": (id(3)), "name": "Branch", "description": "theirs"})],
+                        ),
+                    ],
+                );
+                let (wanted, _) = tenant_side(
+                    "snap",
+                    "tsg-src",
+                    &scope::SETUP,
+                    vec![
+                        ("folders", vec![all]),
+                        (
+                            "snippets",
+                            vec![
+                                json!({"id": (id(3)), "name": "Branch", "description": "theirs"}),
+                                json!({"id": (id(2)), "name": "branch", "description": "mine"}),
+                            ],
+                        ),
+                    ],
+                );
+                let plan = plan(&tenant, &wanted, &ids, &Tree::default()).unwrap();
+                let lines: Vec<String> = plan.ops.iter().map(describe).collect();
+                assert!(
+                    !lines
+                        .iter()
+                        .any(|l| l == "create tenant setup/snippets/branch"),
+                    "a snippet named like the tenant's `Branch` in another case is created: \
+                     {lines:?}"
+                );
+            }
+        }
+
+        /// Two folder creates whose names differ only in letter case are a
+        /// plan problem, and a folder create whose name begins or ends with
+        /// whitespace gets a note and is not planned.
+        mod fix34d_folders {
+            use super::*;
+
+            fn defined_plan(names: &[&str]) -> Result<Plan, crate::error::Error> {
+                let folder = |n: u32, name: &str, parent: &str| {
+                    json!({"id": (id(n)), "name": name, "parent": parent, "type": "container",
+                           "description": "", "labels": []})
+                };
+                let listing = vec![folder(1, "All", "")];
+                let mut defined = listing.clone();
+                for (i, name) in names.iter().enumerate() {
+                    defined.push(folder(2 + i as u32, name, "All"));
+                }
+                let (tenant, ids) = setup_side(
+                    "tenant:lab",
+                    "tsg-lab",
+                    &["All"],
+                    &[],
+                    vec![],
+                    vec![("folders", listing)],
+                );
+                let (wanted, _) = setup_side(
+                    "snap",
+                    "tsg-src",
+                    &["All"],
+                    &[],
+                    vec![],
+                    vec![("folders", defined)],
+                );
+                plan(&tenant, &wanted, &ids, &Tree::from_pairs(&[("All", "")]))
+            }
+
+            #[test]
+            fn two_folder_creates_of_one_name_in_two_cases_are_a_problem() {
+                let err = defined_plan(&["Branch", "branch"]).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("another folder of this name"),
+                    "{err:#}"
+                );
+                assert!(defined_plan(&["Branch", "Other"]).is_ok());
+            }
+
+            #[test]
+            fn a_folder_named_with_a_space_at_an_end_is_noted_and_not_created() {
+                let p = defined_plan(&[" Edge"]).unwrap();
+                assert!(!p.ops.iter().map(describe).any(|l| l.contains("Edge")));
+                assert!(
+                    p.notes
+                        .iter()
+                        .any(|n| n.contains("begins or ends with whitespace")),
+                    "{:?}",
+                    p.notes
+                );
+            }
+        }
+
+        /// Bug review of the fourth fix pass of item 34 (fix34d-bug).
+        mod fix34d_bug {
+            use super::*;
+
+            /// `planned_folders` takes a folder's name before the checks
+            /// that come after it (the parent check, the `--map-folder`
+            /// check), so a folder that one of those checks leaves out
+            /// still counts as created. `Branch` below a parent nobody
+            /// defines is left out with a note; `branch` below `All`, the
+            /// only folder of that name the plan would create, then fails
+            /// the whole plan with "this plan creates another folder of
+            /// this name in another letter case", which is not true.
+            #[test]
+            fn fix34d_a_folder_left_out_for_its_parent_does_not_block_its_case_twin() {
+                let folder = |n: u32, name: &str, parent: &str| {
+                    json!({"id": (id(n)), "name": name, "parent": parent, "type": "container",
+                           "description": "", "labels": []})
+                };
+                let listing = vec![folder(1, "All", "")];
+                let mut defined = listing.clone();
+                defined.push(folder(2, "Branch", "Gone"));
+                defined.push(folder(3, "branch", "All"));
+                let (tenant, ids) = setup_side(
+                    "tenant:lab",
+                    "tsg-lab",
+                    &["All"],
+                    &[],
+                    vec![],
+                    vec![("folders", listing)],
+                );
+                let (wanted, _) = setup_side(
+                    "snap",
+                    "tsg-src",
+                    &["All"],
+                    &[],
+                    vec![],
+                    vec![("folders", defined)],
+                );
+                let tree = Tree::from_pairs(&[("All", "")]);
+                let p = plan(&tenant, &wanted, &ids, &tree);
+                let p = match p {
+                    Ok(p) => p,
+                    Err(e) => panic!("the plan failed although only `branch` is created: {e:#}"),
+                };
+                let creates: Vec<String> = p
+                    .ops
+                    .iter()
+                    .map(describe)
+                    .filter(|l| l.starts_with("create tenant setup/folders/"))
+                    .collect();
+                assert_eq!(
+                    creates,
+                    vec!["create tenant setup/folders/branch".to_string()]
+                );
+            }
+        }
+
+        /// Security review of the fourth fix pass of item 34 (fix34d-sec).
+        mod fix34dsec {
+            use super::*;
+
+            /// The third pass refuses the second of two folder creates whose
+            /// names differ only in letter case (`planned_folders`), but a
+            /// snippet create is compared only with the locked snippets and
+            /// the tenant's listing, not with the other snippet creates of
+            /// the same plan. Snapshot definitions `Branch` and `branch` (a
+            /// hand edit or a merge of two exports) are both created, and
+            /// their objects are planned as writes into two snippets. When
+            /// SCM does not keep the two apart (never seen), the second
+            /// create fails in the middle of the apply, or the writes meant
+            /// for one land in the other, whose objects the planner never
+            /// compared.
+            #[test]
+            fn fix34dsec_two_snippet_creates_that_differ_in_letter_case_are_not_both_planned() {
+                let all = json!({"id": (id(1)), "name": "All", "parent": "", "type": "container"});
+                let (tenant, ids) = tenant_side(
+                    "tenant:lab",
+                    "tsg-lab",
+                    &scope::SETUP,
+                    vec![("folders", vec![all.clone()]), ("snippets", vec![])],
+                );
+                let (wanted, _) = tenant_side(
+                    "snap",
+                    "tsg-src",
+                    &scope::SETUP,
+                    vec![
+                        ("folders", vec![all]),
+                        (
+                            "snippets",
+                            vec![
+                                json!({"id": (id(3)), "name": "Branch", "description": "one"}),
+                                json!({"id": (id(2)), "name": "branch", "description": "two"}),
+                            ],
+                        ),
+                    ],
+                );
+                let lines: Vec<String> = match plan(&tenant, &wanted, &ids, &Tree::default()) {
+                    Ok(p) => p.ops.iter().map(describe).collect(),
+                    Err(_) => return,
+                };
+                let both = ["Branch", "branch"].iter().all(|n| {
+                    lines
+                        .iter()
+                        .any(|l| *l == format!("create tenant setup/snippets/{n}"))
+                });
+                assert!(
+                    !both,
+                    "two snippets whose names differ only in letter case are both created: \
+                     {lines:?}"
+                );
+            }
+        }
+
+        /// A snippet whose name begins or ends with whitespace is not
+        /// created, with a note, also when the name is no locked one.
+        #[test]
+        fn a_snippet_named_with_a_space_at_an_end_is_noted_and_not_created() {
+            let all = json!({"id": (id(1)), "name": "All", "parent": "", "type": "container"});
+            let (tenant, ids) = tenant_side(
+                "tenant:lab",
+                "tsg-lab",
+                &scope::SETUP,
+                vec![("folders", vec![all.clone()]), ("snippets", vec![])],
+            );
+            let (wanted, _) = tenant_side(
+                "snap",
+                "tsg-src",
+                &scope::SETUP,
+                vec![
+                    ("folders", vec![all]),
+                    (
+                        "snippets",
+                        vec![json!({"id": (id(2)), "name": " branch", "description": "mine"})],
+                    ),
+                ],
+            );
+            let plan = plan(&tenant, &wanted, &ids, &Tree::default()).unwrap();
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.contains("begins or ends with whitespace")),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// A folder definition named like a folder of the tenant's tree, in
+        /// any letter case, is a plan problem whatever the pull read.
+        #[test]
+        fn a_definition_named_like_a_well_known_folder_in_another_case_is_a_problem() {
+            let folder = |n: u32, name: &str, parent: &str| {
+                json!({"id": (id(n)), "name": name, "parent": parent, "type": "container",
+                       "description": "", "labels": []})
+            };
+            let listing = vec![folder(1, "All", ""), folder(3, "Mobile Users", "All")];
+            let mut defined = listing.clone();
+            defined.push(folder(2, "mobile users", "All"));
+            let (tenant, ids) = setup_side(
+                "tenant:lab",
+                "tsg-lab",
+                &["All"],
+                &[],
+                vec![],
+                vec![("folders", listing)],
+            );
+            let (wanted, _) = setup_side(
+                "snap",
+                "tsg-src",
+                &["All"],
+                &[],
+                vec![],
+                vec![("folders", defined)],
+            );
+            let tree = Tree::from_pairs(&[("All", ""), ("Mobile Users", "All")]);
+            let err = plan(&tenant, &wanted, &ids, &tree).unwrap_err().to_string();
+            assert!(
+                err.contains("cannot create tenant setup/folders/mobile users"),
+                "{err}"
+            );
+        }
+
+        /// A data profile is never deleted by scmuggler, so when the
+        /// snapshot lacks both it and the pattern it names by id, the
+        /// profile stays and still names the pattern. The delete check skips
+        /// every referrer the snapshot lacks, also one that is never
+        /// deleted, so the pattern's delete is planned.
+        #[test]
+        fn audit_a_pattern_named_by_a_data_profile_that_stays_is_not_deleted() {
+            let base = Scratch::new("audit-pattern-named-by-staying-profile");
+            let snapshot: Vec<Edit> = vec![
+                (
+                    "data-patterns",
+                    Box::new(|items| items.retain(|v| v["name"] != "example-employee-id")),
+                ),
+                (
+                    "data-profiles",
+                    Box::new(|items| items.retain(|v| v["name"] != "example-profile")),
+                ),
+            ];
+            let snap = exported(&base, "dlp", &snapshot, "tsg-lab");
+            let (importer, _) = lab("dlp", &[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            // The delete is a plan problem, and a failed plan prints nothing
+            // on stdout, so the error says that the profile is left in place.
+            let said = match &result {
+                Err(e) => format!("{e:#}"),
+                Ok(()) => out.clone(),
+            };
+            assert!(
+                said.contains("dlp/data-profiles/example-profile")
+                    && (said.contains("in the tenant and not in")
+                        || said.contains("which the plan leaves in place")),
+                "the profile is left alone:\n{said}"
+            );
+            let planned = out.contains("delete tenant dlp/data-patterns/example-employee-id\n");
+            assert!(
+                result.is_err() || !planned,
+                "the pattern that the staying profile names by id 1001 is planned for \
+                 deletion:\n{out}"
+            );
+        }
+
+        /// fix34b-bug: a folder definition named like one of
+        /// `panorama::WELL_KNOWN_FOLDERS` is a plan problem also when the
+        /// tenant has no such folder (a tenant without Prisma Access has
+        /// no `Shared`, `Remote Networks`, or `Mobile Users`), so an import
+        /// of a snapshot from such a tenant whose own folder below
+        /// `ngfw-shared` is called `Shared` fails as a whole, and so does a
+        /// conversion whose device group was mapped there on purpose
+        /// (`convert` takes that with a warning). The tenant's tree already
+        /// says which folders it has.
+        #[test]
+        fn fix34b_a_custom_folder_named_like_a_prisma_access_folder_is_created_where_the_tenant_lacks_it(
+        ) {
+            let folder = |n: u32, name: &str, parent: &str| {
+                json!({"id": (id(n)), "name": name, "parent": parent, "type": "container",
+                       "description": "", "labels": []})
+            };
+            let listing = vec![folder(1, "All", ""), folder(2, "ngfw-shared", "All")];
+            let mut defined = listing.clone();
+            defined.push(folder(3, "Shared", "ngfw-shared"));
+            let (tenant, ids) = setup_side(
+                "tenant:lab",
+                "tsg-lab",
+                &["All", "ngfw-shared"],
+                &[],
+                vec![],
+                vec![("folders", listing)],
+            );
+            let (wanted, _) = setup_side(
+                "snap",
+                "tsg-src",
+                &["All", "ngfw-shared"],
+                &[],
+                vec![],
+                vec![("folders", defined)],
+            );
+            let tree = Tree::from_pairs(&[("All", ""), ("ngfw-shared", "All")]);
+            let result = plan(&tenant, &wanted, &ids, &tree)
+                .map(|p| p.ops.iter().map(describe).collect::<Vec<_>>())
+                .map_err(|e| e.to_string());
+            assert!(
+                result.as_ref().is_ok_and(|ops| ops
+                    .iter()
+                    .any(|l| l == "create tenant setup/folders/Shared")),
+                "the folder the tenant lacks is not created: {result:?}"
+            );
         }
     }
 }

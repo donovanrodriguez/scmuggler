@@ -4,7 +4,7 @@
     {"folder": "Shared", "id": "00000000-0000-4000-8000-000000004001", "name": "example-edl-domain", "type": {"domain": {"auth": {"password": "example-secret-value", "username": "example-user"}, "certificate_profile": "example-certificate-profiles", "recurring": {"daily": {"at": "03"}}, "url": "https://edl.example.com/domain.txt"}}},
     {"folder": "Shared", "id": "00000000-0000-4000-8000-000000004002", "name": "example-edl-imei", "type": {"imei": {"auth": {"password": "example-secret-value", "username": "example-user"}, "certificate_profile": "example-certificate-profiles", "recurring": {"daily": {"at": "03"}}, "url": "https://edl.example.com/imei.txt"}}},
     {"folder": "Shared", "id": "00000000-0000-4000-8000-000000004003", "name": "example-edl-imsi", "type": {"imsi": {"auth": {"password": "example-secret-value", "username": "example-user"}, "certificate_profile": "example-certificate-profiles", "recurring": {"daily": {"at": "03"}}, "url": "https://edl.example.com/imsi.txt"}}},
-    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000004004", "name": "example-edl-url", "type": {"url": {"auth": {"password": "example-secret-value", "username": "example-user"}, "certificate_profile": "example-certificate-profiles", "recurring": {"daily": {"at": "03"}}, "url": "https://edl.example.com/url.txt"}}}
+    {"folder": "Shared", "id": "00000000-0000-4000-8000-000000004004", "name": "example-edl-url", "type": {"url": {"auth": {"password": "example-secret-value", "username": "example-user"}, "certificate_profile": "example-certificate-profiles", "recurring": {"daily": {"at": "03"}}, "url": "https://example-user:example-secret-value@edl.example.com/url.txt"}}}
   ],
   "limit": 200,
   "offset": 0,

@@ -218,6 +218,18 @@ impl Parser {
         }
     }
 
+    /// Checks every character from the current position up to `end` against
+    /// the XML `Char` production, and points at the first one it refuses.
+    fn check_chars_to(&mut self, end: usize) -> Result<(), ParseError> {
+        for at in self.pos..end {
+            if let Err(m) = check_char(self.chars[at]) {
+                self.pos = at;
+                return Err(self.error(m));
+            }
+        }
+        Ok(())
+    }
+
     fn comment(&mut self) -> Result<(), ParseError> {
         let start = self.pos;
         self.pos += 4;
@@ -225,6 +237,7 @@ impl Parser {
             self.pos = start;
             return Err(self.error("an unterminated comment"));
         };
+        self.check_chars_to(end)?;
         if self.chars.get(end + 2) != Some(&'>') {
             self.pos = end;
             return Err(self.error("`--` inside a comment"));
@@ -245,6 +258,7 @@ impl Parser {
             self.pos = start;
             return Err(self.error("an unterminated processing instruction"));
         };
+        self.check_chars_to(end)?;
         self.pos = end + 2;
         Ok(())
     }
@@ -326,6 +340,7 @@ impl Parser {
                         let Some(end) = self.find("]]>") else {
                             return Err(self.error("an unterminated CDATA section"));
                         };
+                        self.check_chars_to(end)?;
                         e.text.extend(&self.chars[self.pos..end]);
                         self.pos = end + 3;
                     } else if self.starts_with("<?") {
@@ -697,5 +712,29 @@ mod tests {
     #[test]
     fn an_utf8_encoding_declaration_is_accepted() {
         assert!(parse("<?xml version='1.0' encoding='utf-8' standalone='yes'?><a/>").is_ok());
+    }
+
+    #[test]
+    fn audit_a_cdata_section_with_a_character_xml_does_not_allow_is_refused() {
+        // XML 1.0 CDSect: CData ::= (Char* - (Char* ']]>' Char*)), so U+0001 is
+        // not well-formed there, as it is not in text.
+        assert!(parse("<a>x\u{1}y</a>").is_err(), "control: text is refused");
+        let e = parse("<a><![CDATA[x\u{1}y]]></a>");
+        assert!(e.is_err(), "a CDATA section took U+0001: {e:?}");
+    }
+
+    #[test]
+    fn audit_a_comment_with_a_character_xml_does_not_allow_is_refused() {
+        // Comment ::= '<!--' ((Char - '-') | ('-' (Char - '-')))* '-->'
+        let e = parse("<a><!-- x\u{1}y --></a>");
+        assert!(e.is_err(), "a comment took U+0001: {e:?}");
+    }
+
+    #[test]
+    fn a_processing_instruction_or_cdata_with_a_noncharacter_is_refused() {
+        assert!(parse("<a><?pi x\u{1}y?></a>").is_err());
+        assert!(parse("<?pi \u{fffe}?><a/>").is_err());
+        assert!(parse("<a><![CDATA[x\u{fffe}]]></a>").is_err());
+        assert!(parse("<a><![CDATA[ok é]]><?pi fine?><!-- fine --></a>").is_ok());
     }
 }

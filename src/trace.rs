@@ -146,7 +146,10 @@ impl Sink {
     /// A trace in a file, which is created or emptied. On Unix the file
     /// gets mode 600, also when it existed with another mode. A symbolic
     /// link at the path is refused, so a link someone else put there cannot
-    /// point the trace at another file.
+    /// point the trace at another file. The file is opened without being
+    /// emptied, and it is emptied only when it is a regular file with one
+    /// link (a hard link is a second name of another file) and the mode
+    /// could be set, which only its owner can do.
     pub fn create(path: &Path, level: u8) -> Result<Arc<Sink>> {
         let shown = printable(&path.display().to_string());
         if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -161,7 +164,7 @@ impl Sink {
             }
         }
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create(true).truncate(false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -189,10 +192,24 @@ impl Sink {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if opened.nlink() != 1 {
+                crate::error::bail!(
+                    "--trace-file {shown}: the file has {} names (hard links), so writing the \
+                     trace would change another file; name a new file",
+                    opened.nlink()
+                );
+            }
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("--trace-file {shown}: cannot make the file private"))?;
+                .with_context(|| {
+                    format!(
+                        "--trace-file {shown}: cannot make the file private (it may belong to \
+                         another user)"
+                    )
+                })?;
         }
+        file.set_len(0)
+            .with_context(|| format!("--trace-file {shown}: cannot empty the file"))?;
         Ok(Self::to(Box::new(file), level, ""))
     }
 
@@ -281,7 +298,18 @@ impl Sink {
         if token {
             return self.write(fields);
         }
-        let rules = Rules::of(&req.url);
+        let mut rules = Rules::of(&req.url);
+        // An answer that echoes the request (a proxy or gateway error page)
+        // can hold the credential the request carried.
+        let hidden = req
+            .header_value("authorization")
+            .map(crate::http::credentials_of)
+            .unwrap_or_default();
+        rules.credentials = hidden.clone();
+        let answer = result
+            .as_ref()
+            .ok()
+            .map(|resp| without_credentials(&resp.body, &hidden));
         if self.level >= 2 {
             let names = req
                 .headers
@@ -309,12 +337,13 @@ impl Sink {
                 }
                 fields.push(("response_headers", Value::Object(headers)));
                 fields.push(("etag", Value::Bool(resp.header("etag").is_some())));
-                fields.push(self.body("response_shape", "response_body", &resp.body, &rules));
+                let body = answer.as_deref().unwrap_or_default();
+                fields.push(self.body("response_shape", "response_body", body, &rules));
             }
         }
-        if let Ok(resp) = result {
+        if let (Ok(resp), Some(body)) = (result, answer.as_deref()) {
             if resp.status >= 400 {
-                fields.push(("error_text", Value::from(error_text(&resp.body, &rules))));
+                fields.push(("error_text", Value::from(error_text(body, &rules))));
             }
         }
         self.write(fields);
@@ -380,6 +409,10 @@ fn shows_value(name: &str) -> bool {
 struct Rules {
     secrets: &'static [&'static str],
     devices: bool,
+    /// The credentials the request carried, hidden in every string of a
+    /// parsed body too, because JSON can spell them with escapes the raw
+    /// bytes do not match.
+    credentials: Vec<String>,
 }
 
 /// The secret paths of a tenant-level collection: its `secrets`, and the
@@ -450,6 +483,7 @@ impl Rules {
                 None => every_secret_path(),
             },
             devices: path == FOLDERS_PATH || path.starts_with(&format!("{FOLDERS_PATH}/")),
+            credentials: Vec::new(),
         }
     }
 
@@ -457,8 +491,10 @@ impl Rules {
     /// of the secret paths, counted from any object of the body, because a
     /// listing, a single object, and an error answer that echoes an object
     /// hold it at different depths; every value under a key that looks like
-    /// a secret; every URL with user info; and the `name` of a device entry
-    /// of the folders listing.
+    /// a secret; every value under a `device` key that names a device,
+    /// whatever its shape, because it holds a serial number; every URL a `secret_urls` field would hide; the `name` of a
+    /// device entry of the folders listing; and the credentials of the
+    /// request inside any string.
     fn hide(&self, v: &Value) -> Value {
         match v {
             Value::Array(members) => Value::Array(members.iter().map(|m| self.hide(m)).collect()),
@@ -474,6 +510,7 @@ impl Rules {
                     let by_name = SECRET_WORDS.iter().any(|word| lower.contains(word));
                     let hidden = by_name
                         || (device && key == "name")
+                        || (key == "device" && crate::export::names_a_device(Some(&value)))
                         || value.as_str() == Some(crate::snapshot::SECRET_PLACEHOLDER);
                     match hidden {
                         true => (key, Value::from(HIDDEN)),
@@ -482,7 +519,8 @@ impl Rules {
                 });
                 Value::Object(fields.collect())
             }
-            Value::String(s) if is_url_with_user_info(s) => Value::from(HIDDEN),
+            Value::String(s) if is_secret_url(s) => Value::from(HIDDEN),
+            Value::String(s) => Value::from(crate::http::hide_values(s, &self.credentials)),
             other => other.clone(),
         }
     }
@@ -505,10 +543,31 @@ fn escaped(v: Value) -> Value {
     }
 }
 
-/// True for a string that is a URL with user info (`scheme://user@host`),
-/// which can hold a password or a token.
-fn is_url_with_user_info(s: &str) -> bool {
-    s.contains("://") && !s.contains(char::is_whitespace) && crate::scope::has_user_info(s)
+/// True for a string a snapshot hides at a `secret_urls` place: a URL with
+/// user info or with a credential parameter (`scope::is_secret_url`). A
+/// string without a scheme and without a leading `//` counts as one with
+/// user info only when the part before `@` holds a `:` (a password), so an
+/// email address or a `user@domain` name is no URL. Text with whitespace is
+/// no URL.
+fn is_secret_url(s: &str) -> bool {
+    if s.contains(char::is_whitespace) {
+        return false;
+    }
+    let schemed = s.starts_with("//")
+        || s.split_once(':').is_some_and(|(scheme, rest)| {
+            let mut chars = scheme.chars();
+            chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                && rest.starts_with('/')
+        });
+    if schemed {
+        return crate::scope::is_secret_url(s);
+    }
+    let authority = s.split(['/', '?', '#']).next().unwrap_or_default();
+    let password = authority
+        .rsplit_once('@')
+        .is_some_and(|(user, _)| user.contains(':'));
+    password || crate::scope::has_query_secret(s)
 }
 
 /// `v` hidden as the body of a request this version knows no collection
@@ -523,6 +582,17 @@ fn hidden(v: &Value) -> Value {
 /// server can echo the object it refused. Then email addresses, UUIDs, and
 /// runs of eight or more digits go (a server's error text names tenants and
 /// objects by id), and the text is cut and escaped.
+/// `body` with every value of `hidden` replaced by `http::HIDDEN`; a body
+/// that holds none is returned as it is.
+fn without_credentials<'b>(body: &'b [u8], hidden: &[String]) -> std::borrow::Cow<'b, [u8]> {
+    let text = String::from_utf8_lossy(body);
+    let shown = crate::http::hide_values(&text, hidden);
+    match shown == text {
+        true => std::borrow::Cow::Borrowed(body),
+        false => std::borrow::Cow::Owned(shown.into_bytes()),
+    }
+}
+
 fn error_text(body: &[u8], rules: &Rules) -> String {
     let text = match json::parse_bytes(body) {
         Ok(parsed) => redact(&rules.hide(&parsed).to_string()),
@@ -1746,7 +1816,11 @@ mod sec_review {
         let mut escaped = Vec::new();
         for c in crate::client::all_collections() {
             for path in c.secrets {
-                if hidden(&at(path, SECRET)).to_string().contains(SECRET) {
+                let value = match path.strip_suffix("@url") {
+                    Some(plain) => at(plain, &format!("https://u:{SECRET}@feeds.example/l.txt")),
+                    None => at(path, SECRET),
+                };
+                if hidden(&value).to_string().contains(SECRET) {
                     escaped.push(format!("{}: {path}", c.name));
                 }
             }
@@ -1862,5 +1936,331 @@ mod sec_review {
             create.contains("custom_flags") || create.contains("create_new(true)"),
             "Sink::create opens the path with neither O_NOFOLLOW nor create_new"
         );
+    }
+}
+
+/// Tests of the transport security audit of 2026-12-17. Each fails as long
+/// as the finding it names stands.
+#[cfg(test)]
+mod audit {
+    use super::*;
+    use crate::scratch::Scratch;
+    use std::collections::VecDeque;
+    use std::sync::Mutex as M;
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<M<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Canned(M<VecDeque<Response>>);
+    impl Transport for Canned {
+        fn send(&self, _: &Request) -> std::result::Result<Response, HttpError> {
+            Ok(self.0.lock().unwrap().pop_front().expect("an answer"))
+        }
+    }
+
+    /// A server, a WAF, or an intercepting proxy that answers an error page
+    /// which echoes the request headers puts the bearer token into
+    /// `error_text`, which is written at every level, `-v` included. The
+    /// trace knows the token (it holds the request) and could take it out.
+    #[test]
+    fn audit_an_error_answer_that_reflects_the_bearer_token_is_not_traced() {
+        const TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzdmMifQ.c2lnbmF0dXJlLXJlZmxlY3RlZA";
+        let bodies = [
+            // HTML of a proxy debug page.
+            format!(
+                "<html><body><h1>400 Bad Request</h1><pre>GET /config/objects/v1/addresses\n\
+                 Authorization: Bearer {TOKEN}\nUser-Agent: scmuggler/0.1.0</pre></body></html>"
+            ),
+            // JSON whose key is no secret-like word.
+            format!(r#"{{"message": "token rejected", "request": {{"auth": "Bearer {TOKEN}"}}}}"#),
+        ];
+        for level in 1..=3 {
+            for body in &bodies {
+                let out = Shared::default();
+                let sink = Sink::to(Box::new(out.clone()), level, "");
+                let answers = VecDeque::from([Response {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: body.clone().into_bytes(),
+                }]);
+                let t = Traced::new(Canned(M::new(answers)), Some(sink));
+                let req = Request::get(
+                    "https://api.strata.paloaltonetworks.com/config/objects/v1/addresses?folder=All",
+                )
+                .header("Authorization", format!("Bearer {TOKEN}"));
+                t.send(&req).unwrap();
+                let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+                assert!(
+                    !text.contains("c2lnbmF0dXJlLXJlZmxlY3RlZA"),
+                    "level {level}: the trace holds the access token: {text}"
+                );
+            }
+        }
+    }
+
+    /// `Sink::create` refuses a symbolic link but opens, truncates, chmods,
+    /// and writes through a hard link. In a shared directory a name that is
+    /// a second link to another file of the user's (on systems without
+    /// `fs.protected_hardlinks`, or for a link the user made by mistake)
+    /// makes `--trace-file` empty that file and replace it with tenant
+    /// config. The opened file should have one link and belong to the user.
+    #[cfg(unix)]
+    #[test]
+    fn audit_a_trace_file_path_that_is_a_hard_link_is_refused() {
+        let dir = Scratch::new("audit-trace-hardlink");
+        std::fs::create_dir_all(dir.join("")).unwrap();
+        let precious = dir.join("precious.toml");
+        std::fs::write(&precious, "keep me\n").unwrap();
+        let link = dir.join("trace.jsonl");
+        std::fs::hard_link(&precious, &link).unwrap();
+        let result = Sink::create(&link, 1);
+        assert_eq!(
+            std::fs::read_to_string(&precious).unwrap(),
+            "keep me\n",
+            "the file behind a hard link was emptied"
+        );
+        assert!(
+            result.is_err(),
+            "a trace file path that is a hard link to another file is accepted"
+        );
+    }
+}
+
+/// Security review of the fix pass of 2026-12-17 (fix34-sec). Each test
+/// fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34sec {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex as M;
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<M<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Canned(M<VecDeque<Response>>);
+    impl Transport for Canned {
+        fn send(&self, _: &Request) -> std::result::Result<Response, HttpError> {
+            Ok(self.0.lock().unwrap().pop_front().expect("an answer"))
+        }
+    }
+
+    /// Sends one GET of `url` at `level` with a bearer token, answered
+    /// with `status` and `body`, and gives the trace text.
+    fn traced(level: u8, url: &str, token: &str, status: u16, body: &str) -> String {
+        let out = Shared::default();
+        let sink = Sink::to(Box::new(out.clone()), level, "");
+        let answers = VecDeque::from([Response {
+            status,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        }]);
+        let t = Traced::new(Canned(M::new(answers)), Some(sink));
+        let req = Request::get(url).header("Authorization", format!("Bearer {token}"));
+        t.send(&req).unwrap();
+        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        text
+    }
+
+    /// `without_credentials` hides the token in the raw bytes, and then
+    /// `error_text` (every level) and the level-3 body parse the JSON and
+    /// write it out again. A JSON string that spells one character of the
+    /// token as a `\u` escape is not matched in the raw bytes, and the
+    /// parse decodes it, so the trace writes the token in clear.
+    #[test]
+    fn fix34sec_a_json_escaped_token_is_not_decoded_into_the_trace() {
+        const TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzdmMifQ.c2VjcmV0LXNpZ25hdHVyZQ";
+        // A backslash, `u0065` (the letter e), then the rest of the token.
+        let escaped = format!("{}u0065{}", char::from(92u8), &TOKEN[1..]);
+        assert!(!escaped.contains(TOKEN));
+        let body = format!(r#"{{"message": "denied", "echo": "Bearer {escaped}"}}"#);
+        let url = "https://api.strata.paloaltonetworks.com/config/objects/v1/tags?folder=All";
+        for level in 1..=3 {
+            let text = traced(level, url, TOKEN, 400, &body);
+            assert!(
+                !text.contains("c2VjcmV0LXNpZ25hdHVyZQ"),
+                "level {level}: the decoded token is in the trace: {text}"
+            );
+        }
+    }
+
+    /// A `secret_urls` field (the URL of a resolver EDL) with a credential
+    /// in its query is hidden in a snapshot since the fix pass
+    /// (`scope::is_secret_url`), but level 3 of the trace hides only a
+    /// URL with user info (`is_url_with_user_info`), so it writes the
+    /// token the snapshot leaves out.
+    #[test]
+    fn fix34sec_level_three_hides_a_url_whose_query_holds_a_credential() {
+        let body = r#"{"data": [{"id": "1", "name": "feed", "url": "https://feeds.example/list.txt?token=feedsecret0123456789"}], "limit": 200, "offset": 0, "total": 1}"#;
+        let url = "https://api.strata.paloaltonetworks.com/adns-resolver/v1/edls";
+        let text = traced(3, url, "tok-1", 200, body);
+        assert!(
+            !text.contains("feedsecret0123456789"),
+            "the level-3 trace holds the query credential of an EDL URL: {text}"
+        );
+    }
+
+    /// The fix pass leaves every item with a `device` key out of a folder
+    /// listing before anything is stored, because the device is a serial
+    /// number. Level 3 of the trace writes the raw listing and hides a
+    /// device's `name` only in the folders listing, so the serial of a
+    /// device-scoped object of a collection listing reaches the trace.
+    #[test]
+    fn fix34sec_level_three_does_not_write_the_serial_of_a_device_scoped_item() {
+        let serial = "007951000123456";
+        let body = format!(
+            r#"{{"data": [{{"id": "00000000-0000-4000-8000-000000000001", "name": "fw-local", "device": "{serial}"}}], "limit": 200, "offset": 0, "total": 1}}"#
+        );
+        let url =
+            "https://api.strata.paloaltonetworks.com/config/objects/v1/tags?folder=All&limit=200&offset=0";
+        let text = traced(3, url, "tok-1", 200, &body);
+        assert!(
+            !text.contains(serial),
+            "the level-3 trace holds the device serial of a device-scoped item: {text}"
+        );
+    }
+}
+
+/// Security review of the second fix pass of item 34 (fix34b-sec). Each
+/// test fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34bsec {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex as M;
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<M<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Canned(M<VecDeque<Response>>);
+    impl Transport for Canned {
+        fn send(&self, _: &Request) -> std::result::Result<Response, HttpError> {
+            Ok(self.0.lock().unwrap().pop_front().expect("an answer"))
+        }
+    }
+
+    fn traced(level: u8, url: &str, status: u16, body: &str) -> String {
+        let out = Shared::default();
+        let sink = Sink::to(Box::new(out.clone()), level, "");
+        let answers = VecDeque::from([Response {
+            status,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        }]);
+        let t = Traced::new(Canned(M::new(answers)), Some(sink));
+        let req = Request::get(url).header("Authorization", "Bearer tok-1");
+        t.send(&req).unwrap();
+        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        text
+    }
+
+    /// The fix hides a string under a key named exactly `device`. A
+    /// `device` that holds a list of serials or an object with the serial
+    /// under `name` passes into a level-3 trace.
+    /// The export leaves such items out whatever the value is
+    /// (`names_a_device`), so the trace is the one place they show.
+    #[test]
+    fn fix34bsec_level_three_hides_a_device_serial_in_any_shape() {
+        let serial = "007951000123456";
+        let url =
+            "https://api.strata.paloaltonetworks.com/config/objects/v1/tags?folder=All&limit=200&offset=0";
+        let mut leaked = Vec::new();
+        for (shape, device) in [
+            ("list", format!(r#""device": ["{serial}"]"#)),
+            ("object", format!(r#""device": {{"name": "{serial}"}}"#)),
+        ] {
+            let body = format!(
+                r#"{{"data": [{{"id": "00000000-0000-4000-8000-000000000001", "name": "fw-local", {device}}}], "limit": 200, "offset": 0, "total": 1}}"#
+            );
+            if traced(3, url, 200, &body).contains(serial) {
+                leaked.push(shape);
+            }
+        }
+        assert!(
+            leaked.is_empty(),
+            "the serial reached the trace as: {leaked:?}"
+        );
+    }
+
+    /// `is_secret_url` of the trace still requires `://`, while
+    /// `scope::is_secret_url`, which hides the value in a snapshot, also
+    /// takes a scheme-relative URL (`//user:pw@host`) and a URL without a
+    /// scheme (`user:pw@host/path`). A level-3 trace of a tenant listing
+    /// therefore writes a password that the snapshot of the same listing
+    /// hides.
+    #[test]
+    fn fix34bsec_level_three_hides_a_url_with_user_info_but_no_scheme() {
+        let url = "https://api.strata.paloaltonetworks.com/adns-resolver/v1/edls";
+        let mut leaked = Vec::new();
+        for feed in [
+            "//feeduser:feedpw0123456789@feeds.example/l.txt",
+            "feeduser:feedpw0123456789@feeds.example/l.txt",
+        ] {
+            assert!(crate::scope::is_secret_url(feed), "{feed}");
+            let body = format!(
+                r#"{{"data": [{{"id": "1", "name": "feed", "url": "{feed}"}}], "limit": 200, "offset": 0, "total": 1}}"#
+            );
+            if traced(3, url, 200, &body).contains("feedpw0123456789") {
+                leaked.push(feed);
+            }
+        }
+        assert!(
+            leaked.is_empty(),
+            "the level-3 trace holds the password of: {leaked:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fix34c_bug {
+    use super::*;
+    use crate::json::json;
+
+    /// The third pass dropped the `://` requirement of the trace's
+    /// `is_secret_url`, so a URL with user info but no scheme is hidden at
+    /// level 3. `scope::has_user_info` takes everything before the first
+    /// `/`, `?`, or `#` for the authority, so every plain email address and
+    /// every `user@domain` account name is now taken for a URL with user
+    /// info and hidden in a level-3 body: the recipients of an email log
+    /// forwarding profile, the account names of a DLP endpoint policy or a
+    /// SaaS user list. `docs/tracing.md` lists URLs that hold a user name or
+    /// password (`user:pw@host/path`), not addresses; a level-3 trace is
+    /// the one place where a user sees a body as it is.
+    #[test]
+    fn fix34c_an_email_address_in_a_level_three_body_is_no_url_with_user_info() {
+        let body = json!({"recipients": ["ops@example.com"], "upn": "jdoe@corp.example"});
+        let shown = hidden(&body).to_string();
+        assert!(
+            shown.contains("ops@example.com") && shown.contains("jdoe@corp.example"),
+            "plain addresses were hidden as URLs with user info: {shown}"
+        );
+        let url = json!({"u": "user:pw@feeds.example/l.txt"});
+        assert!(!hidden(&url).to_string().contains("pw@"));
     }
 }

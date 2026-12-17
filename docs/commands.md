@@ -183,6 +183,17 @@ rules have no such field, and the post security rules are left out because
 web security rules were seen there without an `action`. Earlier versions printed this warning
 for the markers.
 
+An object of a folder or snippet listing that names a device (a `device`
+key that is not `null`, empty, or `false`) belongs to one firewall and is
+left out of every snapshot. `export` prints one warning per folder or
+snippet and collection with the count (`N object(s) scoped to a device are
+left out`) and never the object's name or the device. `import` still
+checks a delete against such objects of the folder listings: a delete one of
+them names fails the plan, and the problem line says `an object scoped to a
+device` with the folder, the collection, and a count, never the object or
+its device. No snapshot holds such an object, so the line says to change
+it in the tenant first or keep the object.
+
 The API refuses config requests for some folders the tenant lists. On the lab
 tenant, `Colo Connect` refuses every collection but one, `Service Connections`
 refuses security rules, profile groups, and HTTP header profiles, about half
@@ -228,6 +239,12 @@ Exporting into a directory that already holds a snapshot follows these rules:
   provided every other folder of the snapshot is exported again. With
   `--no-children` the export stops in that case and names the folder,
   because a list of exact names cannot say that the folder was meant to go.
+- An export without `--snippet` does not drop a snippet directory either.
+  It stops when the snapshot holds a snippet the new export would not read
+  (a custom snippet that was detached from the folders of a `--folder`
+  export, for example), unless the tenant's snippets listing was read and no
+  longer has it; then the directory is dropped with a warning that names the
+  snippet.
 - An export with `--snippet` does not narrow a snapshot either. It stops
   before it requests any collection when the directory holds a folder, a
   snippet an earlier `--snippet` named, or tenant-level config that the new
@@ -254,6 +271,11 @@ Exporting into a directory that already holds a snapshot follows these rules:
   `<out>.partial-<pid>` behind with tenant config in it, and a later run
   does not remove it, so delete it by hand. The `.gitignore` of this
   repository covers `*.partial-*/` and `*.old-*/`.
+- When a swap could not move a kept entry into the new snapshot, the
+  previous entries stay in `<out>.old-<pid>` and the error names it. A later
+  export into the same `--out` stops before it asks for a token while that
+  directory exists and is not empty, so nothing you still need is removed.
+  Move what you need out of it and remove it. An empty one is removed.
 
 ### Predefined content
 
@@ -401,7 +423,12 @@ A tenant side is read from the API with the same requests and the same
 canonical form as an export. It is held in memory and no file is written.
 Without `--folder` it reads every folder of the tenant. The one exception is a
 snapshot on the other side that was exported with `--folder`: then only the
-folders that snapshot holds are read, and a note on stderr says so. The config
+folders that snapshot holds are read, and a note on stderr says so. When that
+snapshot was exported with `--folder` and without `--no-children`, its
+manifest says so (`filter_children`), and the tenant side also reads the
+folders below the named ones: a folder the tenant added below an exported
+folder is then reported as `folder X is only in tenant:...` with its objects
+as `A` lines, where it was not compared before. The config
 file is read only when a side names a tenant, so two snapshot directories can
 be compared on a machine that has no config. A directory whose name starts
 with `tenant:` can be given as `./tenant:x`.
@@ -419,7 +446,8 @@ on stderr says so and only the named folders are compared; name the others
 with `--folder` too. A folder below that one side lacks gets the line it
 gets in a diff of every folder. With two tenant sides, a folder that is
 below the named one in one tenant and somewhere else in the other is not
-compared, and a note on stderr names it. `--no-children`, accepted only
+compared, and a note on stderr names it. Folder definitions whose parents
+form a loop make `diff --folder` fail. `--no-children`, accepted only
 together with `--folder`, compares the named folders alone.
 
 `--snippet NAME` (repeatable) limits the comparison to the named snippets:
@@ -438,7 +466,9 @@ the same scope by itself: a `diff` of it against a tenant or another
 snapshot compares the snippets it names and nothing else, and a tenant side
 reads only those. A snippet that the tenant side looked for and does not
 have is a real difference, so its objects and its definition are printed as
-added or deleted.
+added or deleted. A note on stderr names the scope, also in a diff of
+two directories, where the exit status stays 0 when the named snippets
+match whatever else the other side holds.
 
 What SCM ships with ([Predefined content](#predefined-content)) is compared
 only when both sides hold it. A tenant side is read as the snapshot on the
@@ -1040,12 +1070,16 @@ name it. A second `placed:` line names those objects and the folders they
 went to. A subinterface whose parent interface is nowhere in the config is
 not converted. An object also follows the variables it names: when a
 variable sits only in folders below, the interface or router that names it
-goes there too. A subinterface is named by its tag, also when the number
+goes there too, and so does an object whose line does not define what it
+names at a reference field of the registry (an interface and its management
+profile, a zone and its protection profile, an IKE gateway and its crypto
+profile). A subinterface is named by its tag, also when the number
 behind the dot of its PAN-OS name is another one.
 
 A rule is never moved. A rule that names a zone which moved down stays where
 it is, and a `needed:` line names the rule's folder and says that the
-conversion defines the zone only in folders below it. A lab tenant created
+conversion defines the zone only in folders below it. A rule that names any
+other object that moved out of its folder's line gets a `needed:` line too. A lab tenant created
 such rules without a refusal.
 
 An ethernet, aggregate, loopback, tunnel, or VLAN interface gets the name
@@ -1082,10 +1116,12 @@ Most of them have no SCM equivalent: Panorama's own settings, administrators
 and their password hashes, log collectors, plugins, license authorization
 codes, device assignments, reports, the default intrazone and interzone
 rules, the virtual system imports of a template, a template no device group
-references, and fields such as `target` and `group-tag` of a security rule.
-An anti-spyware or vulnerability rule with the action `default` keeps an
-empty action, which is how a tenant lists such a rule; the API refuses to
-create a profile with it. A value that is not in the SCM spec's list of
+references, and fields such as `group-tag` of a security rule. A rule whose
+`target` holds anything but an empty `devices`, an empty `tags`, and
+`negate no`, or that has two targets, is not converted at all (see the
+refusals below). An anti-spyware or vulnerability rule with the action `default`
+becomes a rule without an `action`, which is how the API stores the default
+action. A value that is not in the SCM spec's list of
 values for its field (a banner color SCM lacks, for example) is left out and
 listed.
 
@@ -1095,7 +1131,35 @@ stderr: a security rule whose rule type is `intrazone` or `interzone` (an
 SCM rule has no rule type, so it would match as a universal rule), a
 security rule that names single security profiles instead of a profile group
 (an SCM rule names only a profile group), and an external dynamic list whose
-URL holds a user name or password. A rule action `drop`, `reset-client`,
+URL holds a user name or password or a query or fragment parameter named
+like a credential (by the rule of [Tenant-level config](tenant-level.md);
+the line names the parameter and never its value, and says `a query
+parameter without a name` for a part without `=`). A rule of any rulebase
+is not converted when a field the conversion maps holds something it cannot
+read (`disabled Yes`, text in a member list, an empty member list such as
+`<destination/>` or `<from><zone/></from>`, an `any` choice with content),
+with a line that names the field; an empty `tag` or `profile-setting/group`
+is fine. A security rule without one of `from`, `to`, `source`,
+`destination`, `service`, and `application` is not converted either, and
+neither is a rule that holds a child that the conversion does not map and that can
+change what the rule matches or does: a device target with any content but
+an empty `devices`, an empty `tags`, and `negate no`, a second target,
+`negate-source` or
+`negate-destination` set to `yes` in a policy-based forwarding or DoS
+protection rule, a match field other than `any` in a QoS rule (SCM keeps no
+QoS match fields), and `hip-profiles`, `source-imsi`, or a SaaS list other
+than `any` in a security rule. A child whose every value is `no` or empty
+(a negation set to `no`, `icmp-unreachable no`, `option` with
+`disable-server-response-inspection no`; a list member is a name and never
+counts as such a value, also when it is `no`), a child whose members are
+all `any`, `group-tag`, `description`, an empty `profile-setting/group`,
+`dscp-tos` set to `any` (the rule gets no `dscp_tos`), and a target that
+names no firewall do not stop a rule. A second rule of a name a
+rulebase already holds is not converted, so two rules are never merged into
+one. The values a template stack gives a variable for single firewalls are
+not converted (one line per stack with the count and up to five variable
+names; the firewalls, whose names are serial numbers, are never printed),
+so the folder holds the stack's own value. A rule action `drop`, `reset-client`,
 `reset-server`, or `reset-both` converts as it is, because the SCM spec has
 these actions for security rules. A variable that a folder above already
 defines with the same type and value is not defined again; one with another
@@ -1105,7 +1169,8 @@ value is kept and reported.
 the four levels Panorama allows, a `--shared-parent` that is no valid
 folder name, the shared folder itself, or one of the converted folders, and
 a `--device-group-parent` that is no valid folder name or the folder of a
-device group.
+device group. A device-group folder name that starts or ends with a space is
+refused, also when `--map-device-group` gives it.
 
 The snapshot records `converted_from: panorama` in its manifest, next to a
 `tenant` entry named `Converted_From_Panorama`. A converted snapshot holds

@@ -203,6 +203,12 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   delete is sent right before the create. If that delete has to wait for
   other deletes, or an object the plan only updates still names the
   interface, neither is planned.
+- An update that changes an interface's port or unit to one another object
+  of the folder's line holds in the tenant is not planned, with a `?` line;
+  that the API refuses such an update was not seen. When the same plan
+  updates one interface away from a port and creates another on it, the
+  create is not planned either, because updates are sent after creates; run
+  the import again once the update applied.
 - When an update is left out because it would name an interface that is not
   created, the object keeps what it names now. If the plan also deletes an
   object it still names, the plan fails and names the referrer.
@@ -367,6 +373,63 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   longer lists, with a warning. A manifest does not record the folder tree,
   so this also holds for a folder that was named in an earlier export and
   was not below the folders named now.
+- A snippet whose name differs from a predefined or read-only one only in
+  letter case is never created or written to, also when SCM would keep the
+  two apart.
+- A snapshot file larger than 256 MiB, and a symbolic link anywhere inside
+  a snapshot directory, are refused (see [Snapshot
+  format](snapshot-format.md#reading-a-snapshot)).
+- An export stops while `<out>.old-<pid>` holds entries from an earlier
+  swap that failed; move what you need out of it and remove it.
+- An object of a folder or snippet listing that carries a `device` key is
+  left out of every snapshot, with a warning that counts it.
+- A `diff` of two directories, one of which holds only named snippets,
+  compares those snippets alone and can end with exit status 0 while the
+  other side holds folders and tenant-level config; a note on stderr says
+  so.
+- The credentials scmuggler takes out of server answers in error messages
+  and the trace are replaced raw, escaped in JSON, and percent-encoded, and
+  an answer that holds one after decoding is hidden whole. A server that
+  echoes one split, in another encoding (base64 of it, for example), with
+  `+` for a space, or JSON-escaped (a `"` or `\\` in it) and then
+  percent- or HTML-encoded is not caught.
+- A URL credential is found by the name of its parameter. A name that holds
+  none of the words of [Tenant-level config](tenant-level.md) (`?k=`,
+  `?rlkey=`, `?api_keys=`, or a nameless credential in a path segment such
+  as `/api/<key>/list.txt`) is not caught, and such a URL reaches a
+  snapshot, and so does a URL with user info percent-encoded inside a query
+  value. A query part without `=` is caught only when the part itself
+  holds such a word. The rule also takes some harmless names for
+  credentials (`pageToken`, `sortKey`, `publicKey`, `authMethod`,
+  `tokenize`), so such a URL is not exported or written.
+- A level-3 trace does not hide a URL with a credential inside a longer
+  text with spaces (a server message that quotes it).
+- A delete is refused while an object scoped to a device names the object,
+  also when that device has its own object of the same name. Whether SCM
+  resolves a device's reference to the device's own object first, as
+  PAN-OS does, was never seen. Change the device's object in the tenant
+  first.
+- A snapshot whose files are symbolic links (git-annex, stow) cannot be
+  read, because every link inside a snapshot directory is refused.
+- A listing whose first page gives a total and a later page none fails.
+- `--trace-file` refuses a file of another user through the mode change,
+  so root can still write into such a file. A FIFO put at the path after the
+  check makes the open block.
+- `convert` does not convert a rule with a child it does not map that can
+  change what the rule matches (a device target with any content but an
+  empty `devices`, an empty `tags`, and `negate no`, or a second target, a
+  negated policy-based forwarding or DoS protection rule, a QoS rule with a
+  real match, also a member named `no`), and a rule with a mapped field it
+  cannot read, that leaves part of a mapped field out, that holds an empty
+  member list (`<destination/>`, `<from><zone/></from>`; an empty `tag`
+  and `profile-setting/group` are fine), or a security rule that lacks
+  `from`, `to`, `source`, `destination`, `service`, or `application`;
+  recreate such a rule by hand. A rule of another rulebase that lacks a
+  match field is converted without it. An
+  external dynamic list
+  whose URL has a query parameter named like a credential is not converted,
+  also when the value is harmless. A firewall's own value of a stack
+  variable is not converted.
 - There is no rollback and no resume after a failed apply.
 - scmuggler never pushes config in SCM.
 - Rate limits of the API were not observed, also not with four requests at a

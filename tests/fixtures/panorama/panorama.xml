@@ -1204,7 +1204,7 @@
                     <class>2</class>
                   </action>
                   <from>
-                    <member>TRUST</member>
+                    <member>any</member>
                   </from>
                   <description>voice first</description>
                 </entry>

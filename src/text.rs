@@ -2,16 +2,25 @@
 //! printed to a terminal.
 
 /// True for control characters (C0, DEL, C1), the line and paragraph
-/// separators, and the bidirectional format characters.
+/// separators, the bidirectional format characters, and the invisible format
+/// characters: the soft hyphen, the zero-width space, non-joiner, and joiner,
+/// the word joiner and the invisible operators (U+2060 to U+2064), the
+/// deprecated format characters (U+206A to U+206F), U+FEFF, the interlinear
+/// annotation characters (U+FFF9 to U+FFFB), and the tag characters (U+E0000
+/// to U+E007F).
 pub fn is_unsafe_for_terminal(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
+            '\u{ad}'
+                | '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
         )
 }
 
@@ -37,8 +46,8 @@ mod tests {
     #[test]
     fn plain_text_is_unchanged() {
         assert_eq!(
-            printable("Mobile Users é 日本 \\ \u{200b}"),
-            "Mobile Users é 日本 \\ \u{200b}"
+            printable("Mobile Users é 日本 \\ \u{a0}"),
+            "Mobile Users é 日本 \\ \u{a0}"
         );
     }
 
@@ -63,9 +72,47 @@ mod tests {
             assert!(!printable(&c.to_string()).contains(c));
         }
         for c in [
-            ' ', '~', '\u{a0}', '\u{2027}', '\u{202f}', '\u{2065}', '\u{206a}',
+            ' ',
+            '~',
+            '\u{a0}',
+            '\u{2027}',
+            '\u{202f}',
+            '\u{2065}',
+            '\u{fff8}',
+            '\u{e0080}',
         ] {
             assert!(!is_unsafe_for_terminal(c), "U+{:04X}", c as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod audit_parsers_sec {
+    use super::*;
+
+    /// Invisible format characters (Cf) other than the bidi ones pass
+    /// through `printable`, so two names that print the same can differ
+    /// (`Shared` and `Shared` with a tag character), and the deprecated
+    /// format characters U+206A to U+206F change how brackets are shown in
+    /// right-to-left text.
+    #[test]
+    fn audit_every_invisible_format_character_is_escaped() {
+        for c in [
+            '\u{ad}',
+            '\u{200b}',
+            '\u{2060}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{feff}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{fff9}',
+        ] {
+            assert!(
+                is_unsafe_for_terminal(c),
+                "U+{:04X} is printed as it is",
+                c as u32
+            );
         }
     }
 }

@@ -1477,14 +1477,14 @@ const MAPPINGS: &[Mapping] = &[
         &["pre-rulebase", "qos", "rules"],
         "qos-policy-rules",
         "action:{class:s} description:s disabled:b schedule:s \
-                dscp_tos:{codepoints:[{type:{ef:e af:{codepoint:s} cs:{codepoint:s} \
+                dscp_tos:{any:! codepoints:[{type:{ef:e af:{codepoint:s} cs:{codepoint:s} \
                 tos:{codepoint:s} custom:{codepoint:{binary_value:s codepoint_name:s}}}}]}",
     ),
     m(
         &["post-rulebase", "qos", "rules"],
         "qos-policy-rules-post",
         "action:{class:s} description:s disabled:b schedule:s \
-                dscp_tos:{codepoints:[{type:{ef:e af:{codepoint:s} cs:{codepoint:s} \
+                dscp_tos:{any:! codepoints:[{type:{ef:e af:{codepoint:s} cs:{codepoint:s} \
                 tos:{codepoint:s} custom:{codepoint:{binary_value:s codepoint_name:s}}}}]}",
     ),
     m(
@@ -1507,7 +1507,7 @@ const MAPPINGS: &[Mapping] = &[
         &["pre-rulebase", "dos", "rules"],
         "dos-protection-rules",
         "description:s disabled:b schedule:s tag:[s] from:{zone:[s] interface:[s]} \
-                to:{zone:[s] interface:[s]} negate_source:b negate_destination:b source:[s] \
+                to:{zone:[s] interface:[s]} source:[s] \
                 source_user:[s] destination:[s] service:[s] action:{deny:e allow:e protect:e} \
                 protection:{aggregate:{profile:s} \
                 classified:{classification-criteria:{address:s<source-ip-only|destination-ip-only|src-dest-ip-both>} \
@@ -1517,7 +1517,7 @@ const MAPPINGS: &[Mapping] = &[
         &["post-rulebase", "dos", "rules"],
         "dos-protection-rules-post",
         "description:s disabled:b schedule:s tag:[s] from:{zone:[s] interface:[s]} \
-                to:{zone:[s] interface:[s]} negate_source:b negate_destination:b source:[s] \
+                to:{zone:[s] interface:[s]} source:[s] \
                 source_user:[s] destination:[s] service:[s] action:{deny:e allow:e protect:e} \
                 protection:{aggregate:{profile:s} \
                 classified:{classification-criteria:{address:s<source-ip-only|destination-ip-only|src-dest-ip-both>} \
@@ -1805,7 +1805,8 @@ const LEFT_OUT_REASONS: &[(&str, &str)] = &[
     ),
     (
         "target",
-        "SCM applies a rule to the firewalls of its folder and has no Panorama device target",
+        "it names no firewall, so the rule applies to every firewall of its folder as it did \
+         in Panorama",
     ),
     (
         "group-tag",
@@ -2226,6 +2227,11 @@ pub struct Report {
     /// that followed its interface down, `place_dependents`), by rule
     /// collection, kind, and the folder of the rules.
     pub template_names_below: BTreeMap<(&'static str, &'static str, String), BTreeSet<String>>,
+    /// The objects that the rules of a folder name and that
+    /// `place_dependents` moved to folders below that folder's line, by rule
+    /// collection, the collection of the object, and the folder of the
+    /// rules.
+    pub moved_names: BTreeMap<(&'static str, &'static str, String), BTreeSet<String>>,
     /// With `--device-group`: what each folder is in the selection
     /// (`ROLE_SELECTED`, `ROLE_ABOVE`, or `ROLE_FOLDER_ONLY`). Empty
     /// without the flag.
@@ -2328,6 +2334,20 @@ impl Report {
                 "needed: {collection} of folder `{}` name the {kind} {}, which the conversion \
                  defines only in folders below that folder, so the folder of the rule does not \
                  list them; a lab tenant took rules that name a zone their folder does not list\n",
+                printable(folder),
+                names.join(", ")
+            ));
+        }
+        for ((collection, target, folder), names) in &self.moved_names {
+            let names: Vec<String> = names
+                .iter()
+                .map(|n| format!("`{}`", printable(n)))
+                .collect();
+            out.push_str(&format!(
+                "needed: {collection} of folder `{}` name the {target} {}, which went to the \
+                 folders below that define what they name, so the folder of the rule does not \
+                 list them; the tenant must have them in that folder or above it, or the rule \
+                 names whatever the tenant holds under that name\n",
                 printable(folder),
                 names.join(", ")
             ));
@@ -2554,15 +2574,16 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
     substitute_predefined_profiles(&containers, &mut own, &mut report);
     drop_default_actions(&mut own);
     normalize_sinkholes(&mut own, &mut report);
-    let lines: Vec<Vec<usize>> = (0..containers.len())
-        .map(|i| lineage(&containers, i))
-        .collect();
+    let lines: Vec<Vec<usize>> = lineages(&containers);
+    let mut lowers: Vec<Vec<usize>> = vec![Vec::new(); containers.len()];
+    for (d, line) in lines.iter().enumerate() {
+        for &a in line.iter().filter(|&&a| a != d) {
+            lowers[a].push(d);
+        }
+    }
     for (at, container) in containers.iter().enumerate() {
         let defined = names_in(&own, &lines[at]);
-        let lower: Vec<usize> = (0..containers.len())
-            .filter(|&d| d != at && lines[d].contains(&at))
-            .collect();
-        let below = names_in(&own, &lower);
+        let below = names_in(&own, &lowers[at]);
         for c in &held {
             let found = own[at].get(c.name).map(Vec::as_slice).unwrap_or_default();
             report
@@ -2579,7 +2600,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
     // because the order of a post listing with inherited rules was never
     // seen.
     for (at, dir) in dirs.iter().enumerate() {
-        let line = lineage(&containers, at);
+        let line = &lines[at];
         for c in &held {
             let inherits = c.rulebase() != Some(client::Rulebase::Post);
             let mut raw: Vec<Value> = Vec::new();
@@ -2764,6 +2785,15 @@ const CHOICES: &[(&str, &[&[&str]])] = &[
         "algorithm",
         &[&["rsa-number-of-bits"], &["ecdsa-number-of-bits"]],
     ),
+    (
+        "algorithm",
+        &[
+            &["ip-modulo"],
+            &["ip-hash"],
+            &["weighted-round-robin"],
+            &["balanced-round-robin"],
+        ],
+    ),
     ("allowas-in", &[&["origin"], &["occurrence"]]),
     ("auth-profile", &[&["password"], &["md5"]]),
     ("authentication", &[&["pre-shared-key"], &["certificate"]]),
@@ -2856,6 +2886,8 @@ const CHOICES: &[(&str, &[&[&str]])] = &[
     ("layer3", &[&["ip"], &["dhcp-client"], &["pppoe"]]),
     ("layer3", &[&["ip"], &["dhcp-client"]]),
     ("lease", &[&["unlimited"], &["timeout"]]),
+    ("link-type", &[&["broadcast"], &["p2p"], &["p2mp"]]),
+    ("local-rp", &[&["static-rp"], &["candidate-rp"]]),
     ("lifesize", &[&["kb"], &["mb"], &["gb"], &["tb"]]),
     (
         "lifetime",
@@ -3054,6 +3086,11 @@ const CHOICES: &[(&str, &[&[&str]])] = &[
         &[&["ssl-forward-proxy"], &["ssl-inbound-inspection"]],
     ),
     ("type", &[&["regular"], &["large"], &["extended"]]),
+    ("type", &[&["normal"], &["stub"], &["nssa"]]),
+    (
+        "type",
+        &[&["ibgp"], &["ebgp"], &["ibgp-confed"], &["ebgp-confed"]],
+    ),
     ("type", &[&["ef"], &["af"], &["cs"], &["tos"], &["custom"]]),
     ("units", &[&["ip"], &["dhcp-client"]]),
     ("user-defined", &[&["ip"], &["ascii"], &["hex"]]),
@@ -3436,7 +3473,7 @@ fn template_items(
         }
         orig[at] = combined;
     }
-    let lines: Vec<Vec<usize>> = (0..n).map(|i| lineage(containers, i)).collect();
+    let lines: Vec<Vec<usize>> = lineages(containers);
     let holds: Vec<bool> = orig
         .iter()
         .map(|m| m.values().any(|l| !l.is_empty()))
@@ -3650,7 +3687,7 @@ fn firewalls_folder(group: &str, taken: &BTreeSet<String>) -> String {
 /// Folders a tenant has without anyone creating them (the lab tenant's
 /// listing, "SCM API facts"). A device group never becomes one of them by
 /// its own name.
-const WELL_KNOWN_FOLDERS: &[&str] = &[
+pub const WELL_KNOWN_FOLDERS: &[&str] = &[
     "All",
     "Shared",
     "Prisma Access",
@@ -3740,6 +3777,15 @@ const INTERFACE_FIELDS: &[(&str, &str)] = &[
         "ecmp.algorithm.weighted_round_robin.interface.name",
     ),
     ("virtual-routers", "multicast.interface_group.interface"),
+    (
+        "virtual-routers",
+        "multicast.rp.local_rp.static_rp.interface",
+    ),
+    (
+        "virtual-routers",
+        "multicast.rp.local_rp.candidate_rp.interface",
+    ),
+    ("vlan-interfaces", "arp.interface"),
     ("logical-routers", "vrf.interface"),
     (
         "logical-routers",
@@ -3761,6 +3807,44 @@ const INTERFACE_FIELDS: &[(&str, &str)] = &[
         "vrf.ecmp.algorithm.weighted_round_robin.interface.name",
     ),
     ("logical-routers", "vrf.multicast.static_route.interface"),
+    ("logical-routers", "vrf.multicast.static_route6.interface"),
+    ("logical-routers", "vrf.multicast.pim.interface.name"),
+    (
+        "logical-routers",
+        "vrf.multicast.pim.rp.local_rp.static_rp.interface",
+    ),
+    (
+        "logical-routers",
+        "vrf.multicast.pim.rp.local_rp.candidate_rp.interface",
+    ),
+    ("logical-routers", "vrf.multicast.pim6.interface.name"),
+    (
+        "logical-routers",
+        "vrf.multicast.igmp.dynamic.interface.name",
+    ),
+    ("logical-routers", "vrf.multicast.igmp.static.interface"),
+    (
+        "logical-routers",
+        "vrf.multicast.mld.dynamic.interface.name",
+    ),
+    ("logical-routers", "vrf.multicast.mld.static.interface"),
+    (
+        "logical-routers",
+        "vrf.multicast.msdp.originator_id.interface",
+    ),
+    (
+        "logical-routers",
+        "vrf.multicast.msdp.peer.local_address.interface",
+    ),
+    ("logical-routers", "vrf.multicast.interface_group.interface"),
+    (
+        "logical-routers",
+        "vrf.multicast.rp.local_rp.static_rp.interface",
+    ),
+    (
+        "logical-routers",
+        "vrf.multicast.rp.local_rp.candidate_rp.interface",
+    ),
     ("service-route", "route.service.source.interface"),
     ("service-route", "route.service.source_v6.interface"),
     ("service-route", "route.destination.source.interface"),
@@ -3801,10 +3885,12 @@ fn rename_interfaces(
 ) {
     // The PAN-OS name and the `$` name of each interface a folder defines.
     let mut defined: Vec<Vec<(String, String)>> = vec![Vec::new(); own.len()];
+    let lines = lineages(containers);
     for at in 0..own.len() {
         // What this folder sees from the folders above it.
-        let mut seen: HashMap<String, String> = lineage(containers, at)
-            .into_iter()
+        let mut seen: HashMap<String, String> = lines[at]
+            .iter()
+            .copied()
             .filter(|i| *i != at)
             .flat_map(|i| defined[i].iter().cloned())
             .collect();
@@ -3900,7 +3986,7 @@ fn rename_interfaces(
                 let below = parent.and_then(|p| {
                     let rest = old.strip_prefix(p)?;
                     let renamed = by_old.get(p);
-                    let renamed = renamed.or_else(|| seen_name(&defined, containers, at, p))?;
+                    let renamed = renamed.or_else(|| seen_name(&defined, &lines[at], at, p))?;
                     Some(match &tag {
                         Some(tag) => {
                             format!("{renamed}{}", &variable_name(&format!(".{tag}"))[1..])
@@ -3917,8 +4003,9 @@ fn rename_interfaces(
         defined[at] = mine;
     }
     for (at, items) in own.iter_mut().enumerate() {
-        let renamed: HashMap<String, String> = lineage(containers, at)
-            .into_iter()
+        let renamed: HashMap<String, String> = lines[at]
+            .iter()
+            .copied()
             .flat_map(|i| defined[i].iter().cloned())
             .collect();
         if renamed.is_empty() {
@@ -4054,25 +4141,44 @@ fn dollar_strings<'v>(v: &'v Value, found: &mut Vec<&'v str>) {
     }
 }
 
-/// The requirements of `collection`: its rows of `REQUIREMENTS`, and one
-/// for each of its `INTERFACE_FIELDS`, which name an interface of any kind.
+/// The requirements of `collection`: its rows of `REQUIREMENTS`, one for
+/// each of its `INTERFACE_FIELDS`, which name an interface of any kind, and
+/// one for each registry reference of a collection that is no rulebase
+/// (an interface names its management profile, a zone its protection
+/// profile and log setting, a tunnel its crypto profile). Rules never move.
 fn requirements_of(collection: &str) -> Vec<&'static Requirement> {
     static FROM_FIELDS: std::sync::OnceLock<Vec<Requirement>> = std::sync::OnceLock::new();
     let from_fields = FROM_FIELDS.get_or_init(|| {
-        INTERFACE_FIELDS
-            .iter()
-            .filter(|(c, f)| {
-                !REQUIREMENTS
-                    .iter()
-                    .any(|r| r.collection == *c && r.field == *f)
-            })
-            .map(|(collection, field)| Requirement {
-                collection,
-                field,
-                of: INTERFACE_COLLECTIONS,
-                must: false,
-            })
-            .collect()
+        let mut rows: Vec<Requirement> = Vec::new();
+        let taken = |rows: &[Requirement], c: &str, f: &str| {
+            REQUIREMENTS
+                .iter()
+                .chain(rows.iter())
+                .any(|r| r.collection == c && r.field == f)
+        };
+        for (collection, field) in INTERFACE_FIELDS {
+            if !taken(&rows, collection, field) {
+                rows.push(Requirement {
+                    collection,
+                    field,
+                    of: INTERFACE_COLLECTIONS,
+                    must: false,
+                });
+            }
+        }
+        for c in client::all_collections().filter(|c| c.rulebase().is_none()) {
+            for r in c.refs {
+                if !taken(&rows, c.name, r.field) {
+                    rows.push(Requirement {
+                        collection: c.name,
+                        field: r.field,
+                        of: r.to,
+                        must: false,
+                    });
+                }
+            }
+        }
+        rows
     });
     REQUIREMENTS
         .iter()
@@ -4115,7 +4221,13 @@ fn place_dependents(
     report: &mut Report,
 ) {
     let n = own.len();
-    let lines: Vec<Vec<usize>> = (0..n).map(|i| lineage(containers, i)).collect();
+    let lines: Vec<Vec<usize>> = lineages(containers);
+    let mut lowers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (d, line) in lines.iter().enumerate() {
+        for &a in line.iter().filter(|&&a| a != d) {
+            lowers[a].push(d);
+        }
+    }
     // The names of the variables of the conversion. Every object but a
     // rule and a variable follows the ones it names.
     let variables: HashSet<&str> = own
@@ -4165,6 +4277,7 @@ fn place_dependents(
     // Per folder: the objects that left it and the folders they went to.
     let mut moved: Vec<(BTreeSet<String>, BTreeSet<usize>)> =
         vec![(BTreeSet::new(), BTreeSet::new()); n];
+    let mut gone: Vec<HashSet<(&'static str, String)>> = vec![HashSet::new(); n];
     let mut settled: HashSet<(usize, &'static str, String)> = HashSet::new();
     loop {
         let mut changed = false;
@@ -4202,13 +4315,10 @@ fn place_dependents(
                             if in_line(&defined, at, row.of, name) {
                                 continue;
                             }
-                            let below = (0..n).any(|d| {
-                                d != at
-                                    && lines[d].contains(&at)
-                                    && row
-                                        .of
-                                        .iter()
-                                        .any(|c| defined[d].contains(&(*c, name.to_string())))
+                            let below = lowers[at].iter().any(|&d| {
+                                row.of
+                                    .iter()
+                                    .any(|c| defined[d].contains(&(*c, name.to_string())))
                             });
                             if below || row.must {
                                 lacking.push((row, name));
@@ -4219,13 +4329,12 @@ fn place_dependents(
                         continue;
                     }
                     let fits = |d: usize| {
-                        d != at
-                            && lines[d].contains(&at)
-                            && lacking
-                                .iter()
-                                .all(|(row, name)| in_line(&defined, d, row.of, name))
+                        lacking
+                            .iter()
+                            .all(|(row, name)| in_line(&defined, d, row.of, name))
                     };
-                    let candidates: Vec<usize> = (0..n).filter(|&d| fits(d)).collect();
+                    let candidates: Vec<usize> =
+                        lowers[at].iter().copied().filter(|&d| fits(d)).collect();
                     let targets: Vec<usize> = candidates
                         .iter()
                         .copied()
@@ -4278,6 +4387,7 @@ fn place_dependents(
                         report.not_converted.push(line);
                         continue;
                     }
+                    gone[at].insert((collection, key.clone()));
                     moved[at]
                         .0
                         .insert(format!("{collection} `{}`", printable(shown_key(&key))));
@@ -4323,16 +4433,84 @@ fn place_dependents(
             folders.join(", ")
         ));
     }
+    note_moved_names(own, &lines, &gone, report);
+}
+
+/// Records, for the rules of each folder, the names they hold at a registry
+/// reference that name an object `place_dependents` moved out of the
+/// folder's line (`gone`) and that the line no longer defines. Rules never
+/// move, so such a rule names an object its folder does not list. The zone
+/// and interface fields of `TEMPLATE_REFS` have their own line.
+fn note_moved_names(
+    own: &[BTreeMap<&'static str, Vec<Value>>],
+    lines: &[Vec<usize>],
+    gone: &[HashSet<(&'static str, String)>],
+    report: &mut Report,
+) {
+    if gone.iter().all(HashSet::is_empty) {
+        return;
+    }
+    for (at, folder) in own.iter().enumerate() {
+        let line = &lines[at];
+        for (&collection, items) in folder {
+            let Some((_, c)) = client::collection_named(collection) else {
+                continue;
+            };
+            if c.rulebase().is_none() {
+                continue;
+            }
+            for r in c.refs {
+                let template = TEMPLATE_REFS
+                    .iter()
+                    .any(|(tc, _, path)| *tc == collection && *path == r.field);
+                if template {
+                    continue;
+                }
+                let parts: Vec<&str> = r.field.split('.').collect();
+                for item in items {
+                    let mut names = Vec::new();
+                    strings_below(item, &parts, &mut names);
+                    for name in names {
+                        let target = r.to.iter().find(|t| {
+                            line.iter()
+                                .any(|&i| gone[i].contains(&(**t, name.to_string())))
+                        });
+                        let Some(target) = target else { continue };
+                        let listed = line.iter().any(|&i| {
+                            r.to.iter().any(|t| {
+                                own[i]
+                                    .get(t)
+                                    .is_some_and(|list| list.iter().any(|v| item_key(v) == name))
+                            })
+                        });
+                        if listed {
+                            continue;
+                        }
+                        report
+                            .moved_names
+                            .entry((collection, target, own_folder(item)))
+                            .or_default()
+                            .insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The `folder` of a converted item.
+fn own_folder(item: &Value) -> String {
+    item["folder"].as_str().unwrap_or_default().to_string()
 }
 
 /// The `$` name a folder above the one at `at` gave the interface `old`.
 fn seen_name<'d>(
     defined: &'d [Vec<(String, String)>],
-    containers: &[Container],
+    line: &[usize],
     at: usize,
     old: &str,
 ) -> Option<&'d String> {
-    let above = lineage(containers, at).into_iter().filter(|i| *i != at);
+    let above = line.iter().copied().filter(|i| *i != at);
     above
         .flat_map(|i| defined[i].iter())
         .find(|(from, _)| from == old)
@@ -4471,8 +4649,8 @@ fn link_profiles(
     own: &mut [BTreeMap<&'static str, Vec<Value>>],
     report: &mut Report,
 ) {
-    for at in 0..containers.len() {
-        let line = lineage(containers, at);
+    let lines = lineages(containers);
+    for (at, line) in lines.iter().enumerate() {
         let dns: BTreeSet<String> = line
             .iter()
             .flat_map(|&i| own[i].get("dns-security-profiles").into_iter().flatten())
@@ -4575,8 +4753,8 @@ fn substitute_predefined_profiles(
     report: &mut Report,
 ) {
     let mut replaced = 0usize;
-    for at in 0..containers.len() {
-        let line = lineage(containers, at);
+    let lines = lineages(containers);
+    for (at, line) in lines.iter().enumerate() {
         let converted: Vec<BTreeSet<String>> = PANOS_PREDEFINED
             .iter()
             .map(|(_, collection, _)| {
@@ -4789,9 +4967,7 @@ fn keep_needed(
     let candidate = |i: usize, c: &str, idx: usize| {
         needed[i] && idx < walked[i].get(c).copied().unwrap_or(0) && !kept_whole(c)
     };
-    let lines: Vec<Vec<usize>> = (0..containers.len())
-        .map(|i| lineage(containers, i))
-        .collect();
+    let lines: Vec<Vec<usize>> = lineages(containers);
     let mut by_name: HashMap<(usize, &str, String), usize> = HashMap::new();
     let mut kept: HashSet<(usize, &'static str, usize)> = HashSet::new();
     let mut queue: Vec<(usize, &'static str, usize)> = Vec::new();
@@ -5088,14 +5264,24 @@ fn names_in(
     out
 }
 
-/// The indexes of the container at `at` and of the converted folders above
-/// it, the one nearest the root first.
-fn lineage(containers: &[Container], at: usize) -> Vec<usize> {
-    let index: BTreeMap<&str, usize> = containers
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.folder.as_str(), i))
-        .collect();
+/// For each container, its index and the indexes of the converted folders
+/// above it, the one nearest the root first. The folder index is built once.
+fn lineages(containers: &[Container]) -> Vec<Vec<usize>> {
+    let index = folder_index(containers);
+    (0..containers.len())
+        .map(|at| lineage_in(containers, &index, at))
+        .collect()
+}
+
+fn folder_index<'c>(containers: &'c [Container]) -> HashMap<&'c str, usize> {
+    let mut index = HashMap::with_capacity(containers.len());
+    for (i, c) in containers.iter().enumerate() {
+        index.insert(c.folder.as_str(), i);
+    }
+    index
+}
+
+fn lineage_in(containers: &[Container], index: &HashMap<&str, usize>, at: usize) -> Vec<usize> {
     let mut line = vec![at];
     let mut current = at;
     while let Some(parent) = containers[current].parent.as_deref() {
@@ -5285,16 +5471,20 @@ fn containers<'a>(root: &'a Element, opts: &Options, report: &mut Report) -> Res
         description: None,
     }];
     // Parents first: a device group comes after the one above it.
-    let depth = |dg: &str| -> Result<usize> {
+    // The walk stops one level past the limit, so a long chain costs no
+    // more than that per group. A loop is looked for once, in one pass over
+    // the parents, and only when some group passes the limit.
+    let parent = |at: &str| parents.get(at).copied().filter(|p| known.contains(p));
+    let depth = |dg: &str| -> usize {
         let (mut at, mut depth) = (dg, 0);
-        while let Some(p) = parents.get(at).filter(|p| known.contains(**p)) {
+        while let Some(p) = parent(at) {
             at = p;
             depth += 1;
-            if depth > known.len() {
-                bail!("the device groups' parents form a loop");
+            if depth > MAX_DEVICE_GROUP_LEVELS {
+                break;
             }
         }
-        Ok(depth)
+        depth
     };
     let mut ordered: Vec<(usize, &str, &Element)> = Vec::new();
     for g in &groups {
@@ -5304,7 +5494,24 @@ fn containers<'a>(root: &'a Element, opts: &Options, report: &mut Report) -> Res
                 .push("a device group without a name".to_string());
             continue;
         };
-        ordered.push((depth(name)?, name, g));
+        ordered.push((depth(name), name, g));
+    }
+    if ordered.iter().any(|(d, _, _)| *d > MAX_DEVICE_GROUP_LEVELS) {
+        let mut done: HashSet<&str> = HashSet::new();
+        for start in &known {
+            let mut path: HashSet<&str> = HashSet::new();
+            let mut at = *start;
+            while !done.contains(at) {
+                if !path.insert(at) {
+                    bail!("the device groups' parents form a loop");
+                }
+                match parent(at) {
+                    Some(p) => at = p,
+                    None => break,
+                }
+            }
+            done.extend(path);
+        }
     }
     if let Some((_, name, _)) = ordered
         .iter()
@@ -5441,14 +5648,28 @@ fn containers<'a>(root: &'a Element, opts: &Options, report: &mut Report) -> Res
     }
     // A device group named like a folder every tenant has would be imported
     // into that folder: its rules would land in `Mobile Users` or `All`.
-    // Only a name the user gave with --map-device-group may be one.
+    // Only a name the user gave with --map-device-group may be one. A space
+    // at either end is refused, so no name differs from one only by it.
+    for (name, c) in out.iter().skip(1).filter_map(|c| {
+        let name = c.from.strip_prefix("device group ")?;
+        Some((name, c))
+    }) {
+        if c.folder.trim() != c.folder {
+            bail!(
+                "device group `{}` would become the folder `{}`, which starts or ends with a \
+                 space; give it another folder name with --map-device-group",
+                printable(name),
+                printable(&c.folder)
+            );
+        }
+    }
     for (name, c) in out.iter().skip(1).filter_map(|c| {
         let name = c.from.strip_prefix("device group ")?;
         Some((name, c))
     }) {
         let Some(known) = WELL_KNOWN_FOLDERS
             .iter()
-            .find(|k| k.eq_ignore_ascii_case(&c.folder))
+            .find(|k| k.eq_ignore_ascii_case(c.folder.trim()))
         else {
             continue;
         };
@@ -5769,7 +5990,7 @@ fn folder_paths<'o>(
             }
             let known = WELL_KNOWN_FOLDERS
                 .iter()
-                .find(|w| w.eq_ignore_ascii_case(e));
+                .find(|w| w.eq_ignore_ascii_case(e.trim()));
             if let (Some(known), false) = (known, given) {
                 bail!(
                     "`{known}` is a folder every tenant has, so it cannot hold the folder path of \
@@ -5799,6 +6020,9 @@ struct Walker<'a> {
     /// mapping that gave it.
     items: BTreeMap<&'static str, Vec<(usize, Value)>>,
     singles: BTreeMap<&'static str, json::Map>,
+    /// The names of the rules converted so far, by collection, over every
+    /// `rules` list of a rulebase.
+    rule_names: BTreeMap<&'static str, BTreeSet<String>>,
 }
 
 impl<'a> Walker<'a> {
@@ -5808,6 +6032,7 @@ impl<'a> Walker<'a> {
             from,
             items: BTreeMap::new(),
             singles: BTreeMap::new(),
+            rule_names: BTreeMap::new(),
         }
     }
 
@@ -5865,7 +6090,15 @@ impl<'a> Walker<'a> {
             match first.kind {
                 Kind::Entries => {
                     for (i, m) in &group {
-                        let converted = convert_entries(child, m, self.folder, parent, report);
+                        let rule = crate::client::collection_named(m.collection)
+                            .is_some_and(|(_, c)| c.rulebase().is_some());
+                        let mut fresh = BTreeSet::new();
+                        let names = match rule {
+                            true => self.rule_names.entry(m.collection).or_default(),
+                            false => &mut fresh,
+                        };
+                        let converted =
+                            convert_entries(child, m, self.folder, parent, names, report);
                         let list = self.items.entry(m.collection).or_default();
                         list.extend(converted.into_iter().map(|v| (*i, v)));
                     }
@@ -5940,6 +6173,7 @@ impl<'a> Walker<'a> {
                 Some((*m, field))
             });
             let mut ctx = Ctx {
+                trouble: Vec::new(),
                 collection: group[0].collection,
                 report,
             };
@@ -6027,11 +6261,11 @@ fn convert_entries(
     m: &Mapping,
     folder: &str,
     parent: Option<&str>,
+    names: &mut BTreeSet<String>,
     report: &mut Report,
 ) -> Vec<Value> {
     let fields = parse_fields(m.shape);
     let mut out: Vec<Value> = Vec::new();
-    let mut names: BTreeSet<String> = BTreeSet::new();
     let primary = m.within.is_none();
     for entry in &list.children {
         if primary {
@@ -6063,17 +6297,6 @@ fn convert_entries(
             },
             None => entry,
         };
-        if primary {
-            if let Some(why) = refusal(m.collection, entry) {
-                report.not_converted.push(format!(
-                    "{} `{}` in folder `{}`: {why}",
-                    m.collection,
-                    printable(name),
-                    printable(folder)
-                ));
-                continue;
-            }
-        }
         if !names.insert(name.to_string()) {
             if primary {
                 report.not_converted.push(format!(
@@ -6085,11 +6308,38 @@ fn convert_entries(
             }
             continue;
         }
+        if primary {
+            if let Some(why) = refusal(m.collection, entry, &fields) {
+                report.not_converted.push(format!(
+                    "{} `{}` in folder `{}`: {why}",
+                    m.collection,
+                    printable(name),
+                    printable(folder)
+                ));
+                continue;
+            }
+        }
         let mut ctx = Ctx {
             collection: m.collection,
             report,
+            trouble: Vec::new(),
         };
         let mut object = ctx.object(source, &fields, "");
+        let trouble = ctx.trouble;
+        if primary && is_rule_collection(m.collection) {
+            if let Some(path) = unread_rule_field(&trouble, &fields) {
+                report.not_converted.push(format!(
+                    "{} `{}` in folder `{}`: its `{}` holds something scmuggler cannot read, and \
+                     without it the rule would match other traffic or act otherwise",
+                    m.collection,
+                    printable(name),
+                    printable(folder),
+                    printable(&path)
+                ));
+                continue;
+            }
+        }
+        drop_any_choices(&mut object, source, &fields);
         object.insert(m.name_key.into(), name.into());
         if let (Some(key), Some(p)) = (m.parent, parent) {
             object.insert(key.into(), p.into());
@@ -6102,25 +6352,55 @@ fn convert_entries(
 
 /// Why an entry is not converted at all, when converting it would give a
 /// rule that matches more traffic or enforces less than the Panorama rule.
-fn refusal(collection: &str, entry: &Element) -> Option<String> {
+fn refusal(collection: &str, entry: &Element, fields: &[Field]) -> Option<String> {
     if collection == "external-dynamic-lists" {
         let kinds = entry.child("type").map(|t| t.children.as_slice());
-        let urls = kinds
+        let urls: Vec<&Element> = kinds
             .unwrap_or_default()
             .iter()
-            .filter_map(|k| k.child("url"));
-        if urls.into_iter().any(|u| url_has_userinfo(&u.text)) {
+            .filter_map(|k| k.child("url"))
+            .collect();
+        if urls.iter().any(|u| url_has_userinfo(&u.text)) {
             return Some(
                 "its URL holds a user name or password, which a snapshot never holds (give \
                  them in the list's authentication)"
                     .to_string(),
             );
         }
+        if let Some(param) = urls.iter().find_map(|u| credential_parameter(&u.text)) {
+            let which = match param {
+                crate::scope::SecretParameter::Named(name) => {
+                    format!("the query parameter `{}`", printable(&name))
+                }
+                crate::scope::SecretParameter::Nameless => {
+                    "a query parameter without a name".to_string()
+                }
+            };
+            return Some(format!(
+                "its URL has {which}, which looks like a credential, and a snapshot never \
+                 holds one"
+            ));
+        }
         return None;
+    }
+    if !is_rule_collection(collection) {
+        return None;
+    }
+    if let Some(why) = rule_refusal(entry, fields) {
+        return Some(why);
     }
     let security = matches!(collection, "security-rules" | "security-rules-post");
     if !security {
         return None;
+    }
+    if let Some(missing) = SECURITY_MATCH_FIELDS
+        .iter()
+        .find(|f| entry.child(f).is_none())
+    {
+        return Some(format!(
+            "it has no `{missing}`, which every Panorama security rule holds, and without it \
+             the rule would match other traffic"
+        ));
     }
     if let Some(kind) = entry.child("rule-type").map(|t| t.text.trim()) {
         if kind != "universal" {
@@ -6141,20 +6421,164 @@ fn refusal(collection: &str, entry: &Element) -> Option<String> {
     None
 }
 
-/// True when a URL has user info (`user:password@`) in its authority.
+/// True when a URL has user info (`user:password@`) in its authority,
+/// also when it is written with one slash after the scheme or without a
+/// scheme (`//user@host`).
 fn url_has_userinfo(url: &str) -> bool {
-    let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let url = url.trim();
+    let scheme = url
+        .find(':')
+        .filter(|&at| {
+            at > 0
+                && url[..at]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        })
+        .map_or(0, |at| at + 1);
+    let rest = url[scheme..].trim_start_matches(['/', '\\']);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
     authority.contains('@')
+}
+
+/// The first query or fragment parameter of `url` named like a credential
+/// (`scope::secret_parameter`).
+fn credential_parameter(url: &str) -> Option<crate::scope::SecretParameter> {
+    crate::scope::secret_parameter(url.trim())
+}
+
+/// Children of a rule that no shape maps and that change neither what the
+/// rule matches nor what it does: `group-tag` only groups rules in a view,
+/// and `description` is text.
+const HARMLESS_RULE_CHILDREN: &[&str] = &["group-tag", "description"];
+
+/// Member lists of a rule that may be empty: they name no traffic.
+const EMPTY_RULE_LISTS: &[&str] = &["tag", "profile-setting/group"];
+
+/// The match fields every Panorama security rule holds; PAN-OS commits no
+/// rule without one, and a missing one must not become `any`.
+const SECURITY_MATCH_FIELDS: &[&str] = &[
+    "from",
+    "to",
+    "source",
+    "destination",
+    "service",
+    "application",
+];
+
+/// Why a rule is not converted because a child the shape does not map
+/// would change what it matches or does. A device `target` that names a
+/// firewall or a tag, a negation set to `yes`, and any other child that
+/// holds more than `any` members count; an empty child, a negation set to
+/// `no`, and a member list of `any` alone mean what a rule without them
+/// means.
+fn is_rule_collection(collection: &str) -> bool {
+    crate::client::collection_named(collection).is_some_and(|(_, c)| c.rulebase().is_some())
+}
+
+/// Leaves out a field whose element holds only an empty `any` choice
+/// (`<dscp-tos><any/></dscp-tos>`), which means what a missing field means.
+fn drop_any_choices(object: &mut json::Map, source: &Element, fields: &[Field]) {
+    for field in fields {
+        let any_only = source.child(&field.xml).is_some_and(|e| {
+            !e.children.is_empty()
+                && e.children
+                    .iter()
+                    .all(|c| c.name == "any" && c.children.is_empty() && c.text.trim().is_empty())
+        });
+        if any_only && matches!(object.get(&field.key), Some(Value::Object(o)) if o.is_empty()) {
+            object.remove(&field.key);
+        }
+    }
+}
+
+/// The first path a rule item left out or could not read inside a field
+/// its shape maps. A child no field maps was judged by `rule_refusal`, so
+/// what it left out is no reason to refuse the rule.
+fn unread_rule_field(trouble: &[String], fields: &[Field]) -> Option<String> {
+    trouble
+        .iter()
+        .find(|path| {
+            let top = path.split('/').next().unwrap_or_default();
+            fields.iter().any(|f| f.xml == top)
+        })
+        .cloned()
+}
+
+/// True for an element whose every leaf holds `no` or nothing. A `member`
+/// is a name and never such a leaf, also when the name is `no`.
+fn only_no(e: &Element) -> bool {
+    let text = e.text.trim();
+    if e.name == "member" {
+        return false;
+    }
+    match e.children.is_empty() {
+        true => text.is_empty() || text == "no",
+        false => text.is_empty() && e.children.iter().all(only_no),
+    }
+}
+
+/// True for a `target` that names no firewall: nothing but an empty
+/// `devices`, an empty `tags`, and `negate` set to `no`.
+fn targets_every_firewall(target: &Element) -> bool {
+    let empty = |e: &Element| e.children.is_empty() && e.text.trim().is_empty();
+    target.text.trim().is_empty()
+        && target.children.iter().all(|c| match c.name.as_str() {
+            "devices" | "tags" => empty(c),
+            "negate" => c.children.is_empty() && c.text.trim() == "no",
+            _ => false,
+        })
+}
+
+fn rule_refusal(entry: &Element, fields: &[Field]) -> Option<String> {
+    let targets: Vec<&Element> = entry
+        .children
+        .iter()
+        .filter(|c| c.name == "target")
+        .collect();
+    if targets.len() > 1 || targets.iter().any(|t| !targets_every_firewall(t)) {
+        return Some(
+            "its target limits it to some firewalls (or to every firewall but some), and \
+             scmuggler writes no rule for named firewalls, so it would apply to every \
+             firewall of its folder"
+                .to_string(),
+        );
+    }
+    for child in &entry.children {
+        let name = child.name.as_str();
+        if name == "target"
+            || HARMLESS_RULE_CHILDREN.contains(&name)
+            || fields.iter().any(|f| f.xml == name)
+        {
+            continue;
+        }
+        let any = !child.children.is_empty()
+            && child.text.trim().is_empty()
+            && child
+                .children
+                .iter()
+                .all(|m| m.name == "member" && m.children.is_empty() && m.text.trim() == "any");
+        if only_no(child) || any {
+            continue;
+        }
+        return Some(format!(
+            "it has `{}`, which the SCM rule has no field for, and without it the rule would \
+             match other traffic or act otherwise",
+            printable(name)
+        ));
+    }
+    None
 }
 
 struct Ctx<'r> {
     collection: &'static str,
     report: &'r mut Report,
+    /// Every path this item left out or could not read.
+    trouble: Vec<String>,
 }
 
 impl Ctx<'_> {
     fn left_out(&mut self, path: String) {
+        self.trouble.push(path.clone());
         *self
             .report
             .left_out
@@ -6163,6 +6587,7 @@ impl Ctx<'_> {
     }
 
     fn bad(&mut self, path: String) {
+        self.trouble.push(path.clone());
         *self
             .report
             .bad_values
@@ -6198,7 +6623,12 @@ impl Ctx<'_> {
         let text = e.text.as_str();
         let plain = e.children.is_empty();
         let v = match ty {
-            Ty::Checked => return None,
+            Ty::Checked => {
+                if e.name == "any" && !(plain && text.trim().is_empty()) {
+                    self.bad(path.to_string());
+                }
+                return None;
+            }
             Ty::Str if plain => Some(Value::from(text)),
             Ty::Enum(_) if plain && text.trim().is_empty() => return None,
             Ty::Enum(values) if plain => values
@@ -6232,7 +6662,15 @@ impl Ctx<'_> {
                 Some(Value::Object(json::Map::new()))
             }
             Ty::Strings | Ty::Ints => {
-                if !text.trim().is_empty() {
+                // An empty member list in a rule (`<destination/>`,
+                // `<from><zone/></from>`) may match more. `tag` matches
+                // nothing, and Panorama writes `profile-setting/group` empty
+                // for a rule without a profile group.
+                let in_rule = e.children.is_empty() && is_rule_collection(self.collection);
+                if in_rule && EMPTY_RULE_LISTS.contains(&path) && text.trim().is_empty() {
+                    return None;
+                }
+                if !text.trim().is_empty() || in_rule {
                     self.bad(path.to_string());
                     return None;
                 }
@@ -6240,7 +6678,9 @@ impl Ctx<'_> {
                 for m in &e.children {
                     count_attributes(m, self.report);
                     let item = match (m.name.as_str(), ty) {
-                        ("member", Ty::Strings) if m.children.is_empty() => {
+                        ("member", Ty::Strings)
+                            if m.children.is_empty() && !m.text.trim().is_empty() =>
+                        {
                             Some(Value::from(m.text.as_str()))
                         }
                         ("member", Ty::Ints) if m.children.is_empty() => integer(&m.text),
@@ -6450,6 +6890,34 @@ fn variables(
             report.not_converted.push(format!(
                 "template stack `{}`: {n} variable(s), because no device group references it",
                 printable(s.attr("name").unwrap_or_default())
+            ));
+        }
+        // A firewall's own values: the line counts them and names the
+        // variables, never the firewalls, whose names are serial numbers.
+        let own: Vec<&str> = s
+            .entries(&["devices"])
+            .into_iter()
+            .flat_map(|d| d.entries(&["variable"]))
+            .filter_map(|v| v.attr("name"))
+            .collect();
+        if !own.is_empty() && !left(s) {
+            let names: BTreeSet<&str> = own.iter().copied().collect();
+            let shown: Vec<String> = names
+                .iter()
+                .take(5)
+                .map(|n| format!("`{}`", printable(n)))
+                .collect();
+            let more = match names.len() > 5 {
+                true => format!(" and {} more", names.len() - 5),
+                false => String::new(),
+            };
+            report.not_converted.push(format!(
+                "template stack `{}`: {} per-firewall variable value(s) of {}{more}, because \
+                 SCM has no folder for one firewall; each folder holds the stack's value, so set \
+                 the firewall's own value in SCM",
+                printable(s.attr("name").unwrap_or_default()),
+                own.len(),
+                shown.join(", ")
             ));
         }
     }
@@ -6724,7 +7192,7 @@ mod tests {
         )
         .unwrap();
         let mut report = Report::default();
-        let items = convert_entries(&list, &m, "f", None, &mut report);
+        let items = convert_entries(&list, &m, "f", None, &mut BTreeSet::new(), &mut report);
         assert_eq!(
             items[0],
             json!({"a": "y z", "b": (json::parse("-1.5").unwrap()), "c": "true",
@@ -8644,6 +9112,9 @@ mod tests {
 </destination-translation><service>any</service></entry>
 </rules></nat>
 <security><rules><entry name="R"><negate-source>yes</negate-source><action>deny</action>
+<from><member>any</member></from><to><member>any</member></to><source><member>any</member>
+</source><destination><member>any</member></destination><service><member>any</member>
+</service><application><member>any</member></application>
 <description>x</description><log-setting>default</log-setting></entry></rules></security>
 </pre-rulebase>
 <post-rulebase><nat><rules><entry name="POST-NAT"><service>any</service>
@@ -8817,7 +9288,14 @@ mod tests {
         )
         .unwrap();
         let mut report = Report::default();
-        let items = convert_entries(&list, &m, "ngfw-shared", None, &mut report);
+        let items = convert_entries(
+            &list,
+            &m,
+            "ngfw-shared",
+            None,
+            &mut BTreeSet::new(),
+            &mut report,
+        );
         assert_eq!(items[0]["comments"], json!(snapshot::SECRET_PLACEHOLDER));
     }
 
@@ -9315,6 +9793,7 @@ mod tests {
             without_predefined: None,
         };
         let pulled = Pulled {
+            device_scoped: Vec::new(),
             manifest,
             files,
             ids: IdMap::default(),
@@ -15362,5 +15841,1545 @@ mod rev33_provided {
         let took = started.elapsed();
         assert!(text.contains("D Existing/addresses/a1999"), "{text}");
         assert!(took.as_secs() < 20, "the diff took {took:?}");
+    }
+}
+
+/// Bug review of the older parts of the conversion (2026-12-17). Each test
+/// fails on the code it was written against.
+#[cfg(test)]
+mod audit_bugs {
+    use super::*;
+    use crate::json::json;
+
+    fn opts() -> Options {
+        Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        }
+    }
+
+    fn tmpl(name: &str, devices: &str) -> String {
+        format!(
+            "<entry name='{name}'><config><devices><entry name='localhost.localdomain'>\
+             {devices}</entry></devices></config></entry>"
+        )
+    }
+
+    fn config(groups: &str, templates: &str, stacks: &str, parents: &str) -> Element {
+        xml::parse(&format!(
+            "<config><shared/><devices><entry name='localhost.localdomain'>\
+             <device-group>{groups}</device-group><template>{templates}</template>\
+             <template-stack>{stacks}</template-stack></entry></devices><readonly><devices>\
+             <entry name='localhost.localdomain'><device-group>{parents}</device-group>\
+             </entry></devices></readonly></config>"
+        ))
+        .unwrap()
+    }
+
+    fn items<'c>(c: &'c Converted, dir: &str, collection: &str) -> &'c [Value] {
+        c.files
+            .iter()
+            .find(|(d, n, _)| d == dir && *n == collection)
+            .map(|f| f.2.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// A stack's own config chooses the ECMP algorithm `ip-hash` for a
+    /// virtual router, and its template chooses `ip-modulo`. The algorithm
+    /// is a choice (one of four), so the stack's branch must replace the
+    /// template's; `merge_into` keeps both, because `CHOICES` has no entry
+    /// for it (the only `algorithm` choice there is the key algorithm of a
+    /// certificate). The same holds for the OSPF area type and the BGP peer
+    /// group type.
+    #[test]
+    fn audit_a_stack_override_of_the_ecmp_algorithm_replaces_the_template_branch() {
+        let vr = |algorithm: &str| {
+            format!(
+                "<network><virtual-router><entry name='vr'><ecmp><enable>yes</enable>\
+                 <algorithm>{algorithm}</algorithm></ecmp></entry></virtual-router></network>"
+            )
+        };
+        let root = config(
+            "<entry name='DG'><reference-templates><member>S</member>\
+             </reference-templates></entry>",
+            &tmpl("T", &vr("<ip-modulo/>")),
+            &format!(
+                "<entry name='S'><templates><member>T</member></templates><config><devices>\
+                 <entry name='localhost.localdomain'>{}</entry></devices></config></entry>",
+                vr("<ip-hash><use-port>yes</use-port></ip-hash>")
+            ),
+            "<entry name='DG'/>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let routers = items(&c, "DG", "virtual-routers");
+        assert_eq!(routers.len(), 1, "{routers:?}");
+        let algorithm = &routers[0]["ecmp"]["algorithm"];
+        assert_eq!(
+            algorithm,
+            &json!({"ip_hash": {"use_port": true}}),
+            "both branches of the ECMP algorithm were kept"
+        );
+    }
+
+    /// The interface rename reaches only `INTERFACE_FIELDS` and the
+    /// registry references to interface collections. A virtual router's
+    /// static rendezvous point, a logical router's PIM interfaces, and the
+    /// interface of a VLAN interface's ARP entry name an interface too, and
+    /// keep the PAN-OS name, which no folder defines after the rename.
+    #[test]
+    fn audit_every_interface_field_of_a_converted_object_follows_the_dollar_name() {
+        let devices = "<network><interface><ethernet><entry name='ethernet1/1'><layer3>\
+             <dhcp-client/></layer3></entry><entry name='ethernet1/2'><layer2/></entry>\
+             </ethernet><vlan><units><entry name='vlan.10'><arp><entry name='10.0.0.5'>\
+             <hw-address>00:00:5e:00:53:01</hw-address><interface>ethernet1/2</interface>\
+             </entry></arp></entry></units></vlan></interface><virtual-router>\
+             <entry name='vr'><interface><member>ethernet1/1</member></interface>\
+             <multicast><rp><local-rp><static-rp><interface>ethernet1/1</interface>\
+             <address>10.0.0.1/24</address></static-rp></local-rp></rp></multicast></entry>\
+             </virtual-router><logical-router><entry name='lr'><vrf><entry name='default'>\
+             <interface><member>ethernet1/1</member></interface><multicast><pim>\
+             <interface><entry name='ethernet1/1'><dr-priority>1</dr-priority></entry>\
+             </interface></pim></multicast></entry></vrf></entry></logical-router></network>";
+        let root = config(
+            "<entry name='DG'><reference-templates><member>T</member>\
+             </reference-templates></entry>",
+            &tmpl("T", devices),
+            "",
+            "<entry name='DG'/>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let vr = &items(&c, "DG", "virtual-routers")[0];
+        let lr = &items(&c, "DG", "logical-routers")[0];
+        let vlan = &items(&c, "DG", "vlan-interfaces")[0];
+        let found = [
+            ("virtual router interface", vr["interface"][0].clone()),
+            (
+                "virtual router static RP",
+                vr["multicast"]["rp"]["local_rp"]["static_rp"]["interface"].clone(),
+            ),
+            (
+                "logical router interface",
+                lr["vrf"][0]["interface"][0].clone(),
+            ),
+            (
+                "logical router PIM interface",
+                lr["vrf"][0]["multicast"]["pim"]["interface"][0]["name"].clone(),
+            ),
+            ("VLAN ARP interface", vlan["arp"][0]["interface"].clone()),
+        ];
+        let stale: Vec<String> = found
+            .iter()
+            .filter(|(_, v)| v.as_str().is_some_and(|s| !s.starts_with('$')))
+            .map(|(what, v)| format!("{what}: {v:?}"))
+            .collect();
+        assert!(stale.is_empty(), "PAN-OS names left: {stale:?}");
+    }
+
+    /// The parent group's stack and both child stacks give `ethernet1/1`
+    /// alike, naming the interface management profile `M`, while the
+    /// children's stacks give `M` different content. The placement keeps
+    /// the interface in the parent's folder and moves `M` away from it, so
+    /// the parent's folder holds an interface that names a profile its
+    /// line does not define. `place_dependents` follows only
+    /// `REQUIREMENTS` and `INTERFACE_FIELDS`, not the registry reference
+    /// `layer3.interface_management_profile`, so nothing brings them back
+    /// together (the same goes for a zone's zone protection profile, an
+    /// IKE gateway's crypto profile, and a tunnel's IPsec crypto profile).
+    #[test]
+    fn audit_an_object_never_lands_where_its_line_lacks_a_profile_it_names() {
+        let net = |ping: &str| {
+            tmpl(
+                "",
+                &format!(
+                    "<network><interface><ethernet><entry name='ethernet1/1'><layer3>\
+                     <dhcp-client/><interface-management-profile>M\
+                     </interface-management-profile></layer3></entry></ethernet></interface>\
+                     <profiles><interface-management-profile><entry name='M'><ping>{ping}\
+                     </ping></entry></interface-management-profile></profiles></network>"
+                ),
+            )
+        };
+        let named =
+            |name: &str, ping: &str| net(ping).replacen("name=''", &format!("name='{name}'"), 1);
+        let root = config(
+            "<entry name='DG-P'><reference-templates><member>T-P</member>\
+             </reference-templates></entry><entry name='DG-A'><reference-templates>\
+             <member>T-A</member></reference-templates></entry><entry name='DG-B'>\
+             <reference-templates><member>T-B</member></reference-templates></entry>",
+            &format!(
+                "{}{}{}",
+                named("T-P", "yes"),
+                named("T-A", "yes"),
+                named("T-B", "no")
+            ),
+            "",
+            "<entry name='DG-P'/><entry name='DG-A'><parent-dg>DG-P</parent-dg></entry>\
+             <entry name='DG-B'><parent-dg>DG-P</parent-dg></entry>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let mut problems = Vec::new();
+        for (dir, _, list) in c
+            .files
+            .iter()
+            .filter(|(_, n, _)| *n == "ethernet-interfaces")
+        {
+            let profiles = items(&c, dir, "interface-management-profiles");
+            for iface in list {
+                let wants = iface["layer3"]["interface_management_profile"].as_str();
+                if let Some(wants) = wants {
+                    if !profiles.iter().any(|p| p["name"].as_str() == Some(wants)) {
+                        problems.push(format!(
+                            "folder {dir}: interface {} names profile {wants}, which the \
+                             folder does not list",
+                            iface["name"]
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    /// A template stack can give a firewall its own value of a variable
+    /// (`template-stack/entry/devices/entry/variable`). SCM has no folder
+    /// for one firewall, so the override cannot be converted, but nothing
+    /// reads or reports it: the conversion drops it without a line, and the
+    /// folder holds the stack's value as if every firewall used it.
+    #[test]
+    fn audit_a_per_firewall_variable_override_of_a_stack_gets_a_line() {
+        let root = config(
+            "<entry name='DG'><reference-templates><member>S</member>\
+             </reference-templates></entry>",
+            "",
+            "<entry name='S'><variable><entry name='$gw'><type><ip-netmask>10.0.0.1\
+             </ip-netmask></type></entry></variable><devices><entry name='0000000000001'>\
+             <variable><entry name='$gw'><type><ip-netmask>10.9.9.9</ip-netmask></type>\
+             </entry></variable></entry></devices></entry>",
+            "<entry name='DG'/>",
+        );
+        let c = convert(&root, &opts()).unwrap();
+        let vars = items(&c, "DG", "variables");
+        assert_eq!(vars.len(), 1, "{vars:?}");
+        let lines = [
+            c.report.not_converted.clone(),
+            c.report.notes.clone(),
+            c.report.warnings.clone(),
+        ]
+        .concat();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("$gw") && !l.contains("0000000000001")),
+            "the per-firewall value of `$gw` is dropped without a line: {lines:?}"
+        );
+    }
+}
+/// Security audit of the Panorama conversion (2026-12-17). Each test fails
+/// as long as the finding it names stands. Invented XML only.
+#[cfg(test)]
+mod audit_panorama_sec {
+    use super::*;
+
+    fn opts() -> Options {
+        Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        }
+    }
+
+    fn conv(doc: &str) -> Result<Converted> {
+        convert(&xml::parse(doc).unwrap(), &opts())
+    }
+
+    /// The items of `collection` in every file of the conversion.
+    fn all<'c>(c: &'c Converted, collection: &str) -> Vec<&'c Value> {
+        c.files
+            .iter()
+            .filter(|(_, n, _)| *n == collection)
+            .flat_map(|(_, _, items)| items.iter())
+            .collect()
+    }
+
+    fn named<'c>(c: &'c Converted, collection: &str, name: &str) -> Vec<&'c Value> {
+        all(c, collection)
+            .into_iter()
+            .filter(|v| v["name"].as_str() == Some(name))
+            .collect()
+    }
+
+    fn shared_rules(kind: &str, rules: &str) -> String {
+        format!(
+            "<config><shared><pre-rulebase><{kind}><rules>{rules}</rules></{kind}>\
+             </pre-rulebase></shared></config>"
+        )
+    }
+
+    /// A rule that Panorama pushes only to the firewalls its `target`
+    /// names (or to every firewall but those, with `negate`) is converted
+    /// as a rule for every firewall of the folder; the default output only
+    /// counts the left-out field. An allow rule or a destination NAT rule
+    /// meant for one firewall is then in force on all of them.
+    #[test]
+    fn audit_a_rule_targeted_at_some_firewalls_is_not_converted_for_every_firewall() {
+        let target = "<target><devices><entry name='007951000012345'/></devices>\
+                      <negate>no</negate></target>";
+        let negated = "<target><devices><entry name='007951000012345'/></devices>\
+                       <negate>yes</negate></target>";
+        let doc = shared_rules(
+            "security",
+            &format!(
+                "<entry name='ONLY-DMZ'><from><member>any</member></from><to><member>any\
+                 </member></to><source><member>any</member></source><destination><member>\
+                 any</member></destination><service><member>any</member></service>\
+                 <application><member>any</member></application><action>allow</action>\
+                 {target}</entry>\
+                 <entry name='ALL-BUT-DMZ'><from><member>any</member></from><to><member>any\
+                 </member></to><source><member>any</member></source><destination><member>\
+                 any</member></destination><service><member>any</member></service>\
+                 <application><member>any</member></application><action>allow</action>\
+                 {negated}</entry>"
+            ),
+        );
+        let c = conv(&doc).unwrap();
+        assert!(
+            named(&c, "security-rules", "ONLY-DMZ").is_empty(),
+            "a rule for one firewall became a rule for all"
+        );
+        assert!(
+            named(&c, "security-rules", "ALL-BUT-DMZ").is_empty(),
+            "a rule for all firewalls but one became a rule for all"
+        );
+        let nat = shared_rules(
+            "nat",
+            &format!(
+                "<entry name='DNAT-ONE'><from><member>untrust</member></from><to><member>\
+                 untrust</member></to><source><member>any</member></source><destination>\
+                 <member>192.0.2.10</member></destination><service>any</service>\
+                 <destination-translation><translated-address>10.0.0.10</translated-address>\
+                 </destination-translation>{target}</entry>"
+            ),
+        );
+        let c = conv(&nat).unwrap();
+        assert!(
+            named(&c, "nat-rules", "DNAT-ONE").is_empty(),
+            "a destination NAT rule for one firewall became one for all"
+        );
+    }
+
+    /// A security rule with a match field the shape does not name (here
+    /// `hip-profiles`, the HIP match of PAN-OS before 10.0) is converted
+    /// without it, so it matches every host. Only `rule-type` and single
+    /// profiles are refused.
+    #[test]
+    fn audit_a_security_rule_with_a_match_field_scm_lacks_is_not_converted() {
+        let doc = shared_rules(
+            "security",
+            "<entry name='CORP-ONLY'><from><member>any</member></from><to><member>any\
+             </member></to><source><member>any</member></source><destination><member>any\
+             </member></destination><service><member>any</member></service><application>\
+             <member>any</member></application><hip-profiles><member>corp-managed</member>\
+             </hip-profiles><action>allow</action></entry>",
+        );
+        let c = conv(&doc).unwrap();
+        assert!(
+            named(&c, "security-rules", "CORP-ONLY").is_empty(),
+            "the rule lost its HIP match and allows every host"
+        );
+    }
+
+    /// The SCM PBF rule has no `negate_source` or `negate_destination`
+    /// (spec, `pbf-rules` of `network-services.yaml`), and the PBF shape does
+    /// not name them, so a PBF rule that negates its source is converted to
+    /// match exactly the traffic it excluded.
+    #[test]
+    fn audit_a_pbf_rule_that_negates_its_source_is_not_converted_without_it() {
+        let doc = shared_rules(
+            "pbf",
+            "<entry name='DISCARD-OTHERS'><from><zone><member>trust</member></zone></from>\
+             <source><member>10.1.0.0/16</member></source><negate-source>yes</negate-source>\
+             <destination><member>any</member></destination><negate-destination>no\
+             </negate-destination><service><member>any</member></service><application>\
+             <member>any</member></application><action><discard/></action></entry>",
+        );
+        let c = conv(&doc).unwrap();
+        let rules = named(&c, "pbf-rules", "DISCARD-OTHERS");
+        assert!(
+            rules
+                .iter()
+                .all(|r| r["negate_source"] == Value::Bool(true)),
+            "the PBF rule now discards the source it used to exempt: {rules:?}"
+        );
+    }
+
+    /// The DoS shape names `negate_source` and `negate_destination`, which
+    /// the SCM DoS protection rule does not have (spec, `dos-protection-rules`
+    /// of `security-services.yaml`). The API drops a field its schema lacks
+    /// without an error (seen live for the match fields of a QoS rule, item
+    /// 18), so the import creates the rule without its negation.
+    #[test]
+    fn audit_a_dos_rule_that_negates_its_source_is_not_converted() {
+        let doc = shared_rules(
+            "dos",
+            "<entry name='EXEMPT-OTHERS'><from><zone><member>untrust</member></zone></from>\
+             <to><zone><member>trust</member></zone></to><source><member>198.51.100.0/24\
+             </member></source><negate-source>yes</negate-source><destination><member>any\
+             </member></destination><service><member>any</member></service><action><allow/>\
+             </action></entry>",
+        );
+        let c = conv(&doc).unwrap();
+        assert!(
+            named(&c, "dos-protection-rules", "EXEMPT-OTHERS").is_empty(),
+            "a DoS rule with a negation SCM does not store was converted"
+        );
+    }
+
+    /// A QoS rule loses every match field (the shape names none, because
+    /// SCM stores none), so a rule that put one application into a class
+    /// becomes a rule with that class and no match.
+    #[test]
+    fn audit_a_qos_rule_with_match_fields_is_not_converted() {
+        let doc = shared_rules(
+            "qos",
+            "<entry name='BULK-LOW'><from><member>trust</member></from><to><member>untrust\
+             </member></to><source><member>any</member></source><destination><member>any\
+             </member></destination><application><member>bittorrent</member></application>\
+             <service><member>any</member></service><action><class>8</class></action>\
+             </entry>",
+        );
+        let c = conv(&doc).unwrap();
+        assert!(
+            named(&c, "qos-policy-rules", "BULK-LOW").is_empty(),
+            "the QoS rule lost its match and puts all traffic into class 8"
+        );
+    }
+
+    /// The well-known folder check compares the folder name exactly
+    /// (letter case aside), and `is_folder_name` allows a space at either
+    /// end, so a device group named `All ` or ` Mobile Users` passes. If the
+    /// API trims a folder name (never checked), its config is written into
+    /// the tenant's root or the mobile users folder.
+    #[test]
+    fn audit_a_device_group_named_like_a_well_known_folder_with_a_space_is_refused() {
+        for name in ["All ", " Mobile Users", "Prisma Access "] {
+            let doc = format!(
+                "<config><devices><entry name='p'><device-group><entry name='{name}'><address>\
+                 <entry name='a'><fqdn>a.example.com</fqdn></entry></address></entry>\
+                 </device-group></entry></devices></config>"
+            );
+            assert!(
+                conv(&doc).is_err(),
+                "device group `{name}` became a folder that differs from a well-known one only \
+                 by a space"
+            );
+        }
+    }
+
+    /// `lineage` builds an index of every container and is called once per
+    /// container (several times), and the `lower` list scans every lineage
+    /// for each container, so a config with many device groups converts in
+    /// quadratic time.
+    #[test]
+    fn audit_many_device_groups_convert_in_a_few_seconds() {
+        let mut doc = String::from("<config><devices><entry name='p'><device-group>");
+        for g in 0..6_000 {
+            doc.push_str(&format!(
+                "<entry name='DG{g}'><address><entry name='a'><fqdn>a.example.com</fqdn>\
+                 </entry></address></entry>"
+            ));
+        }
+        doc.push_str("</device-group></entry></devices></config>");
+        let root = xml::parse(&doc).unwrap();
+        let started = std::time::Instant::now();
+        convert(&root, &opts()).unwrap();
+        let took = started.elapsed();
+        assert!(took.as_secs() < 10, "6,000 device groups took {took:?}");
+    }
+
+    /// `depth` walks each device group up its `parent-dg` chain to the top
+    /// before the depth limit of 4 is checked, so a chain of N groups costs
+    /// N squared over 2 lookups before the conversion refuses it.
+    #[test]
+    fn audit_a_long_chain_of_device_groups_is_refused_quickly() {
+        let n = 8_000;
+        let mut doc = String::from("<config><devices><entry name='p'><device-group>");
+        for g in 0..n {
+            doc.push_str(&format!("<entry name='g{g}'/>"));
+        }
+        doc.push_str(
+            "</device-group></entry></devices><readonly><devices><entry name='p'>\
+                      <device-group>",
+        );
+        for g in 1..n {
+            doc.push_str(&format!(
+                "<entry name='g{g}'><parent-dg>g{}</parent-dg></entry>",
+                g - 1
+            ));
+        }
+        doc.push_str("</device-group></entry></devices></readonly></config>");
+        let root = xml::parse(&doc).unwrap();
+        let started = std::time::Instant::now();
+        let refused = convert(&root, &opts()).is_err();
+        let took = started.elapsed();
+        assert!(refused);
+        assert!(took.as_secs() < 2, "refusing the chain took {took:?}");
+    }
+
+    /// An external dynamic list whose URL carries user info is refused, but
+    /// one that carries the credential in its query (`?key=`, `?token=`,
+    /// the form many feed services use) goes into the snapshot as it is.
+    #[test]
+    fn audit_an_edl_url_with_a_token_in_its_query_is_not_kept() {
+        let doc = "<config><shared><external-list><entry name='FEED'><type><ip><url>\
+                   https://feeds.example.com/list.txt?api_key=0123456789abcdef</url>\
+                   <recurring><hourly/></recurring></ip></type></entry></external-list>\
+                   </shared></config>";
+        let c = conv(doc).unwrap();
+        let text: Vec<String> = all(&c, "external-dynamic-lists")
+            .iter()
+            .map(|v| json::to_string(v))
+            .collect();
+        assert!(
+            !text.iter().any(|t| t.contains("0123456789abcdef")),
+            "the feed key is in the snapshot: {text:?}"
+        );
+    }
+
+    /// `url_has_userinfo` takes the authority from after `://` only, so a
+    /// URL written with one slash after the scheme, or without a scheme
+    /// (`//user:pw@host`), keeps its password in the snapshot.
+    #[test]
+    fn audit_userinfo_in_an_edl_url_is_found_in_every_spelling() {
+        for url in [
+            "https:/user:s3cret@feeds.example.com/list.txt",
+            "//user:s3cret@feeds.example.com/list.txt",
+        ] {
+            assert!(url_has_userinfo(url), "{url}");
+        }
+    }
+
+    /// Two `rules` lists in one rulebase are converted one by one, and
+    /// `merge_items` then merges the rules of one name field by field, so
+    /// two different Panorama rules become one rule that holds the action
+    /// of the first and the negation of the second.
+    #[test]
+    fn audit_two_rules_of_one_name_are_never_merged_into_one() {
+        let doc = "<config><shared><pre-rulebase><security>\
+                   <rules><entry name='R'><source><member>10.0.0.1</member></source>\
+                   <destination><member>any</member></destination><action>allow</action>\
+                   </entry></rules>\
+                   <rules><entry name='R'><source><member>10.0.0.1</member></source>\
+                   <negate-source>yes</negate-source><destination><member>any</member>\
+                   </destination><action>deny</action></entry></rules>\
+                   </security></pre-rulebase></shared></config>";
+        let c = conv(doc).unwrap();
+        let rules = named(&c, "security-rules", "R");
+        assert!(
+            !rules.iter().any(|r| r["action"].as_str() == Some("allow")
+                && r["negate_source"] == Value::Bool(true)),
+            "an allow rule took the negation of another rule: {rules:?}"
+        );
+    }
+
+    /// `place_dependents` moves a shared address whose value is a template
+    /// variable down to the device-group folders that define the variable,
+    /// and the shared rule that names the address stays in the shared
+    /// folder. Only `--verbose` prints a `placed:` line; no `needed:` line
+    /// names the rule. On import the rule names an address its folder does
+    /// not list, so it resolves to whatever object of that name the
+    /// tenant's folder line already holds, which may have other content, or
+    /// the API refuses it.
+    #[test]
+    fn audit_a_shared_rule_whose_address_moved_down_is_named_in_the_default_output() {
+        let doc = "<config><shared><address><entry name='SRV'><ip-netmask>$SRV_IP</ip-netmask>\
+                   </entry></address><pre-rulebase><security><rules><entry name='TO-SRV'><from>\
+                   <member>any</member></from><to><member>any</member></to><source><member>any\
+                   </member></source><destination><member>SRV</member></destination><service>\
+                   <member>any</member></service><application><member>any</member></application>\
+                   <action>allow</action></entry></rules></security></pre-rulebase></shared>\
+                   <devices><entry name='p'><device-group><entry name='DG'><reference-templates>\
+                   <member>T</member></reference-templates></entry></device-group><template>\
+                   <entry name='T'><variable><entry name='$SRV_IP'><type><ip-netmask>10.0.0.5\
+                   </ip-netmask></type></entry></variable></entry></template></entry></devices>\
+                   </config>";
+        let c = conv(doc).unwrap();
+        let in_shared = c
+            .files
+            .iter()
+            .filter(|(d, n, _)| d == "ngfw-shared" && *n == "addresses")
+            .flat_map(|(_, _, items)| items.iter())
+            .any(|v| v["name"].as_str() == Some("SRV"));
+        let text = c.report.render(false);
+        assert!(
+            in_shared
+                || text
+                    .lines()
+                    .any(|l| l.starts_with("needed:") && l.contains("SRV")),
+            "the shared rule names an address only a folder below defines, and the default \
+             output does not say so:\n{text}"
+        );
+    }
+}
+
+/// The fixes of the audit of 2026-12-17 where the review tests do not
+/// reach: what a rule may hold and still be converted, the query of a list
+/// URL, and the other router choices.
+#[cfg(test)]
+mod audit_fixes {
+    use super::*;
+
+    fn opts() -> Options {
+        Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        }
+    }
+
+    fn security(extra: &str) -> Converted {
+        let doc = format!(
+            "<config><shared><pre-rulebase><security><rules><entry name='R'><from><member>any\
+             </member></from><to><member>any</member></to><source><member>10.0.0.1</member>\
+             </source><destination><member>any</member></destination><service><member>any\
+             </member></service><application><member>any</member></application><action>allow\
+             </action>{extra}</entry></rules></security></pre-rulebase></shared></config>"
+        );
+        convert(&xml::parse(&doc).unwrap(), &opts()).unwrap()
+    }
+
+    fn has_rule(c: &Converted) -> bool {
+        c.files.iter().any(|(_, n, items)| {
+            *n == "security-rules" && items.iter().any(|v| v["name"].as_str() == Some("R"))
+        })
+    }
+
+    #[test]
+    fn a_rule_whose_unmapped_children_mean_nothing_is_still_converted() {
+        for extra in [
+            "<target><negate>no</negate></target>",
+            "<target><devices/><tags/><negate>no</negate></target>",
+            "<group-tag>web</group-tag>",
+            "<saas-user-list><member>any</member></saas-user-list>",
+            "<icmp-unreachable/>",
+        ] {
+            assert!(has_rule(&security(extra)), "{extra}");
+        }
+    }
+
+    #[test]
+    fn a_rule_with_a_tag_target_or_an_unmapped_setting_is_not_converted() {
+        for (extra, word) in [
+            (
+                "<target><tags><member>branch</member></tags></target>",
+                "target",
+            ),
+            ("<target><devices/><negate>yes</negate></target>", "target"),
+            (
+                "<icmp-unreachable>yes</icmp-unreachable>",
+                "icmp-unreachable",
+            ),
+            (
+                "<source-imsi><member>001</member></source-imsi>",
+                "source-imsi",
+            ),
+        ] {
+            let c = security(extra);
+            assert!(!has_rule(&c), "{extra}");
+            assert!(
+                c.report
+                    .not_converted
+                    .iter()
+                    .any(|l| l.starts_with("security-rules `R`") && l.contains(word)),
+                "{:?}",
+                c.report.not_converted
+            );
+            assert!(c
+                .report
+                .render(false)
+                .contains("Panorama parts or fields were not converted"));
+        }
+    }
+
+    #[test]
+    fn a_dos_rule_has_no_negation_field_and_converts_without_one() {
+        let doc = "<config><shared><pre-rulebase><dos><rules><entry name='D'><from><zone>\
+                   <member>untrust</member></zone></from><to><zone><member>trust</member></zone>\
+                   </to><source><member>any</member></source><negate-source>no</negate-source>\
+                   <destination><member>any</member></destination><service><member>any\
+                   </member></service><action><protect/></action></entry></rules></dos>\
+                   </pre-rulebase></shared></config>";
+        let c = convert(&xml::parse(doc).unwrap(), &opts()).unwrap();
+        let rule = c
+            .files
+            .iter()
+            .filter(|(_, n, _)| *n == "dos-protection-rules")
+            .flat_map(|(_, _, items)| items.iter())
+            .find(|v| v["name"].as_str() == Some("D"))
+            .expect("the rule is converted");
+        assert_eq!(rule["negate_source"], Value::Null);
+    }
+
+    #[test]
+    fn a_credential_in_a_query_is_found_by_its_parameter_name_only() {
+        for (url, found) in [
+            ("https://h.example.com/l.txt?api_key=1", Some("api_key")),
+            ("https://h.example.com/l.txt?a=1&Token=2#x", Some("Token")),
+            ("https://h.example.com/l.txt?sig=3", Some("sig")),
+            ("https://h.example.com/l.txt?format=plain", None),
+            ("https://h.example.com/key/list.txt", None),
+        ] {
+            let name = credential_parameter(url).map(|p| match p {
+                crate::scope::SecretParameter::Named(n) => n,
+                crate::scope::SecretParameter::Nameless => String::new(),
+            });
+            assert_eq!(name.as_deref(), found, "{url}");
+        }
+        for url in [
+            "https://h.example.com:8443/l.txt",
+            "https://h.example.com/a@b.txt",
+            "h.example.com/l.txt",
+        ] {
+            assert!(!url_has_userinfo(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_stack_override_replaces_the_ospf_area_type_and_the_peer_group_type() {
+        let vr = |area: &str, group: &str| {
+            format!(
+                "<network><virtual-router><entry name='vr'><protocol><ospf><area>\
+                 <entry name='0.0.0.1'><type>{area}</type></entry></area></ospf><bgp>\
+                 <peer-group><entry name='pg'><type>{group}</type></entry></peer-group></bgp>\
+                 </protocol></entry></virtual-router></network>"
+            )
+        };
+        let devices = |inner: String| {
+            format!(
+                "<config><devices><entry name='localhost.localdomain'>{inner}</entry>\
+                 </devices></config>"
+            )
+        };
+        let doc = format!(
+            "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG'><reference-templates><member>S</member></reference-templates>\
+             </entry></device-group><template><entry name='T'>{}</entry></template>\
+             <template-stack><entry name='S'><templates><member>T</member></templates>{}\
+             </entry></template-stack></entry></devices></config>",
+            devices(vr("<normal/>", "<ebgp/>")),
+            devices(vr("<stub/>", "<ibgp/>"))
+        );
+        let c = convert(&xml::parse(&doc).unwrap(), &opts()).unwrap();
+        let routers: Vec<&Value> = c
+            .files
+            .iter()
+            .filter(|(d, n, _)| d == "DG" && *n == "virtual-routers")
+            .flat_map(|(_, _, items)| items.iter())
+            .collect();
+        let vr = &routers[0]["protocol"];
+        let area = vr["ospf"]["area"][0]["type"].as_object().unwrap();
+        assert_eq!(area.keys().collect::<Vec<_>>(), ["stub"]);
+        let group = vr["bgp"]["peer_group"][0]["type"].as_object().unwrap();
+        assert_eq!(group.keys().collect::<Vec<_>>(), ["ibgp"]);
+    }
+}
+
+/// Review of the audit fix pass (2026-12-17). Each test fails while the
+/// regression it names is in the code.
+#[cfg(test)]
+mod fix34_panorama {
+    use super::*;
+
+    fn opts() -> Options {
+        Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        }
+    }
+
+    fn security(extra: &str) -> Converted {
+        let doc = format!(
+            "<config><shared><pre-rulebase><security><rules><entry name='R'><from><member>any\
+             </member></from><to><member>any</member></to><source><member>10.0.0.1</member>\
+             </source><destination><member>any</member></destination><service><member>any\
+             </member></service><application><member>any</member></application><action>allow\
+             </action>{extra}</entry></rules></security></pre-rulebase></shared></config>"
+        );
+        convert(&xml::parse(&doc).unwrap(), &opts()).unwrap()
+    }
+
+    fn has_rule(c: &Converted) -> bool {
+        c.files.iter().any(|(_, n, items)| {
+            *n == "security-rules" && items.iter().any(|v| v["name"].as_str() == Some("R"))
+        })
+    }
+
+    /// Panorama writes `<option><disable-server-response-inspection>no
+    /// </disable-server-response-inspection></option>` into a security rule
+    /// whenever the option was ever touched in the UI; `no` is the default
+    /// and means what a rule without the element means. `rule_refusal`
+    /// counts only a direct `negate-*` child with `no` as harmless, so such
+    /// a rule is no longer converted. Measured on the lab config
+    /// `04995120_2026-12-17_pano-12-16-26.xml`: three security rules with
+    /// this element set to `no` converted at HEAD and are refused now.
+    #[test]
+    fn fix34_a_rule_with_server_response_inspection_left_on_is_still_converted() {
+        let c = security(
+            "<option><disable-server-response-inspection>no\
+             </disable-server-response-inspection></option>",
+        );
+        assert!(
+            has_rule(&c),
+            "a rule with the default `disable-server-response-inspection no` was refused"
+        );
+    }
+
+    /// `<icmp-unreachable>no</icmp-unreachable>` is the default of a
+    /// security rule. The fix notes say only `icmp-unreachable yes`
+    /// refuses a rule, but the code treats `no` as harmless only for a
+    /// child whose name starts with `negate`, so `no` refuses it too.
+    #[test]
+    fn fix34_a_rule_with_icmp_unreachable_no_is_still_converted() {
+        let c = security("<icmp-unreachable>no</icmp-unreachable>");
+        assert!(
+            has_rule(&c),
+            "a rule with the default `icmp-unreachable no` was refused"
+        );
+    }
+}
+/// Security review of the fix pass of 2026-12-17 (fix34-sec). Each test
+/// fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34sec {
+    use super::*;
+
+    fn conv(doc: &str) -> Converted {
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        convert(&xml::parse(doc).unwrap(), &opts).unwrap()
+    }
+
+    fn named<'c>(c: &'c Converted, collection: &str, name: &str) -> Vec<&'c Value> {
+        c.files
+            .iter()
+            .filter(|(_, n, _)| *n == collection)
+            .flat_map(|(_, _, items)| items.iter())
+            .filter(|v| v["name"].as_str() == Some(name))
+            .collect()
+    }
+
+    /// One security rule in `shared` with `extra` added to an allow-any
+    /// rule whose `source` is `source`.
+    fn rule(name: &str, source: &str, extra: &str) -> String {
+        format!(
+            "<config><shared><pre-rulebase><security><rules><entry name='{name}'>\
+             <from><member>any</member></from><to><member>any</member></to>\
+             <source>{source}</source><destination><member>any</member></destination>\
+             <service><member>any</member></service><application><member>any</member>\
+             </application><action>allow</action>{extra}</entry></rules></security>\
+             </pre-rulebase></shared></config>"
+        )
+    }
+
+    /// `rule_refusal` skips every child that a field of the shape maps and
+    /// leaves its value to `Ctx::value`, which drops a value it cannot read
+    /// with a `bad value` count and converts the rule without the field.
+    /// A hostile config can therefore still get a broader or other rule
+    /// through: `disabled` spelled `Yes` turns a disabled allow rule into
+    /// an active one, `negate-source` spelled `Yes` turns "everything but
+    /// these sources" into "only these sources", and stray text in a member
+    /// list drops the whole list, so `destination` falls back to what the
+    /// API defaults a missing field to.
+    #[test]
+    fn fix34sec_a_disabled_rule_spelled_otherwise_is_not_converted_as_active() {
+        let disabled = conv(&rule(
+            "OFF",
+            "<member>10.1.1.1</member>",
+            "<disabled>Yes</disabled>",
+        ));
+        for r in named(&disabled, "security-rules", "OFF") {
+            assert_eq!(
+                r.get("disabled"),
+                Some(&Value::Bool(true)),
+                "a disabled rule was converted as an active one: {r:?}"
+            );
+        }
+    }
+
+    /// See above: `negate-source` spelled `Yes`.
+    #[test]
+    fn fix34sec_a_negated_source_spelled_otherwise_is_not_converted_as_plain() {
+        let negated = conv(&rule(
+            "ALL-BUT",
+            "<member>10.1.1.1</member>",
+            "<negate-source>Yes</negate-source>",
+        ));
+        for r in named(&negated, "security-rules", "ALL-BUT") {
+            assert_eq!(
+                r.get("negate_source"),
+                Some(&Value::Bool(true)),
+                "a negated source was converted as a plain one: {r:?}"
+            );
+        }
+    }
+
+    /// See above: stray text in a member list drops the whole list.
+    #[test]
+    fn fix34sec_a_destination_that_cannot_be_read_is_not_dropped_from_the_rule() {
+        let doc = rule("DEST", "<member>any</member>", "").replace(
+            "<destination><member>any</member></destination>",
+            "<destination>x<member>10.9.9.9</member></destination>",
+        );
+        let stray = conv(&doc);
+        for r in named(&stray, "security-rules", "DEST") {
+            assert!(
+                r.get("destination")
+                    .is_some_and(|d| d != &Value::Array(Vec::new())),
+                "a rule whose destination could not be read was converted without one: {r:?}"
+            );
+        }
+    }
+
+    /// See above: a member with an element inside leaves an empty list.
+    #[test]
+    fn fix34sec_a_source_member_that_cannot_be_read_does_not_leave_an_empty_source() {
+        let member = conv(&rule("SRC", "<member>10.1.1.1<x/></member>", ""));
+        for r in named(&member, "security-rules", "SRC") {
+            assert!(
+                r.get("source")
+                    .is_some_and(|d| d != &Value::Array(Vec::new())),
+                "a rule whose only source could not be read was converted with none: {r:?}"
+            );
+        }
+    }
+
+    /// A `target` refuses a rule only when its `devices` holds an `entry`
+    /// or its `tags` holds anything. A `devices` element with other
+    /// children (or text) names firewalls in a form the check does not
+    /// know, and the rule is converted for every firewall of its folder.
+    /// Fail closed: anything inside `devices` should refuse.
+    #[test]
+    fn fix34sec_a_target_with_any_device_content_refuses_the_rule() {
+        let c = conv(&rule(
+            "ONE-FW",
+            "<member>any</member>",
+            "<target><devices><member>007951000012345</member></devices></target>",
+        ));
+        assert!(
+            named(&c, "security-rules", "ONE-FW").is_empty(),
+            "a rule with device content in its target was converted for every firewall"
+        );
+    }
+
+    /// `credential_parameter` compares the raw name, so a percent-encoded
+    /// parameter name (`%74oken` is `token`) passes and the feed credential
+    /// reaches the snapshot.
+    #[test]
+    fn fix34sec_an_edl_url_with_an_encoded_credential_parameter_is_not_kept() {
+        let doc = "<config><shared><external-list><entry name='FEED'><type><ip><url>\
+                   https://feeds.example.com/list.txt?%74oken=0123456789abcdef</url>\
+                   <recurring><hourly/></recurring></ip></type></entry></external-list>\
+                   </shared></config>";
+        let c = conv(doc);
+        let text: Vec<String> = c
+            .files
+            .iter()
+            .flat_map(|(_, _, items)| items.iter())
+            .map(json::to_string)
+            .collect();
+        assert!(
+            !text.iter().any(|t| t.contains("0123456789abcdef")),
+            "the feed token is in the snapshot: {text:?}"
+        );
+    }
+
+    /// The refusal line names the parameter "and never its value". A query
+    /// that is the credential alone (`?<key>`, no `=`), whose text holds a
+    /// credential word, is taken for a name and printed whole.
+    #[test]
+    fn fix34sec_the_refusal_of_an_edl_never_prints_a_bare_query_credential() {
+        let doc = "<config><shared><external-list><entry name='FEED'><type><ip><url>\
+                   https://feeds.example.com/list.txt?apikeyZZ9f8e7d6c5b4a3210</url>\
+                   <recurring><hourly/></recurring></ip></type></entry></external-list>\
+                   </shared></config>";
+        let c = conv(doc);
+        let text = c.report.render(true);
+        assert!(
+            !text.contains("ZZ9f8e7d6c5b4a3210"),
+            "the report prints the bare query credential: {text}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fix34_rules {
+    use super::*;
+
+    fn conv(extra: &str) -> Converted {
+        let doc = format!(
+            "<config><shared><pre-rulebase><security><rules><entry name='R'><from><member>any\
+             </member></from><to><member>any</member></to><source><member>any</member>\
+             </source><destination><member>any</member></destination><service><member>any\
+             </member></service><application><member>any</member></application><action>allow\
+             </action>{extra}</entry></rules></security></pre-rulebase></shared></config>"
+        );
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        convert(&xml::parse(&doc).unwrap(), &opts).unwrap()
+    }
+
+    fn converted(c: &Converted) -> bool {
+        c.files.iter().any(|(_, n, items)| {
+            *n == "security-rules" && items.iter().any(|v| v["name"].as_str() == Some("R"))
+        })
+    }
+
+    #[test]
+    fn a_rule_with_a_field_it_cannot_read_is_named_with_the_field() {
+        let c = conv("<disabled>Yes</disabled>");
+        assert!(!converted(&c));
+        let line = c.report.not_converted.join("\n");
+        assert!(
+            line.contains("security-rules `R` in folder `ngfw-shared`: its `disabled` holds"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn an_unmapped_child_that_holds_only_no_or_nothing_is_harmless_and_yes_is_not() {
+        assert!(converted(&conv("<option><a>no</a><b/></option>")));
+        assert!(!converted(&conv("<option><a>no</a><b>yes</b></option>")));
+    }
+
+    #[test]
+    fn a_target_with_text_in_its_devices_refuses_the_rule() {
+        assert!(!converted(&conv("<target><devices>fw</devices></target>")));
+        assert!(converted(&conv(
+            "<target><devices/><negate>no</negate></target>"
+        )));
+    }
+}
+
+/// Tests of the third fix pass of item 34 beyond the review tests.
+#[cfg(test)]
+mod fix34c_rules {
+    use super::*;
+
+    fn conv(doc: &str) -> Converted {
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        convert(&xml::parse(doc).unwrap(), &opts).unwrap()
+    }
+
+    /// Panorama writes an empty `<group/>` under `profile-setting` for a
+    /// rule without a profile group (seen in two lab configs), which is no
+    /// match field, so the rule converts.
+    #[test]
+    fn an_empty_profile_group_does_not_refuse_a_rule() {
+        let doc = "<config><shared><pre-rulebase><security><rules><entry name='R'>\
+            <from><member>any</member></from><to><member>any</member></to>\
+            <source><member>any</member></source><destination><member>any</member>\
+            </destination><service><member>any</member></service><application>\
+            <member>any</member></application><action>allow</action>\
+            <profile-setting><group/></profile-setting></entry></rules></security>\
+            </pre-rulebase></shared></config>";
+        let c = conv(doc);
+        let found = c
+            .files
+            .iter()
+            .filter(|(_, n, _)| *n == "security-rules")
+            .flat_map(|(_, _, items)| items)
+            .any(|v| v["name"].as_str() == Some("R"));
+        assert!(found, "{:?}", c.report.not_converted);
+    }
+
+    /// `<dscp-tos><any/></dscp-tos>` gives no `dscp_tos` key.
+    #[test]
+    fn a_dscp_tos_of_any_is_no_field() {
+        let doc = "<config><shared><pre-rulebase><qos><rules><entry name='Q'>\
+            <action><class>4</class></action><from><member>any</member></from>\
+            <to><member>any</member></to><dscp-tos><any/></dscp-tos></entry></rules></qos>\
+            </pre-rulebase></shared></config>";
+        let c = conv(doc);
+        let rule = c
+            .files
+            .iter()
+            .filter(|(_, n, _)| *n == "qos-policy-rules")
+            .flat_map(|(_, _, items)| items)
+            .find(|v| v["name"].as_str() == Some("Q"))
+            .cloned();
+        let rule = rule.expect("the rule converts");
+        assert!(rule.get("dscp_tos").is_none(), "{rule:?}");
+    }
+}
+
+/// Bug review of the second fix pass of item 34 (fix34b-bug). Each test
+/// fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34b {
+    use super::*;
+
+    fn conv(doc: &str) -> Converted {
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        convert(&xml::parse(doc).unwrap(), &opts).unwrap()
+    }
+
+    fn holds(c: &Converted, collection: &str, name: &str) -> bool {
+        c.files.iter().any(|(_, n, items)| {
+            *n == collection && items.iter().any(|v| v["name"].as_str() == Some(name))
+        })
+    }
+
+    /// A QoS rule whose match is `any` everywhere and whose DSCP/TOS is
+    /// `any` (`<dscp-tos><any/></dscp-tos>`, how PAN-OS writes the default,
+    /// seen in the lab config of 2026-12-17) converted before the second
+    /// fix pass. `dscp_tos` is a mapped field whose shape knows only
+    /// `codepoints`, so `any` is left out inside it, `unread_rule_field`
+    /// counts that, and the rule is refused although `any` means what a
+    /// rule without `dscp_tos` means.
+    #[test]
+    fn fix34b_a_qos_rule_with_dscp_tos_any_is_converted() {
+        let doc = "<config><shared><pre-rulebase><qos><rules><entry name='QOS-ALL'>\
+                   <action><class>4</class></action><from><member>any</member></from>\
+                   <to><member>any</member></to><source><member>any</member></source>\
+                   <destination><member>any</member></destination>\
+                   <dscp-tos><any/></dscp-tos></entry></rules></qos></pre-rulebase>\
+                   </shared></config>";
+        let c = conv(doc);
+        assert!(
+            holds(&c, "qos-policy-rules", "QOS-ALL"),
+            "a QoS rule with dscp-tos any was refused: {:?}",
+            c.report.not_converted
+        );
+    }
+
+    /// The first fix pass matched credential words anywhere in a query
+    /// parameter name; the second matches whole parts only, so a name that
+    /// writes two words as one (`authtoken`, `apiToken`, `clientSecret`,
+    /// `authkey`) is no credential any more and the external dynamic list
+    /// is converted with the feed credential in its URL.
+    #[test]
+    fn fix34b_an_edl_url_with_a_one_word_credential_parameter_is_still_refused() {
+        for param in ["authtoken", "apiToken", "clientSecret", "authkey"] {
+            let doc = format!(
+                "<config><shared><external-list><entry name='FEED'><type><ip><url>\
+                 https://feeds.example.com/list.txt?{param}=0123456789abcdef</url>\
+                 <recurring><hourly/></recurring></ip></type></entry></external-list>\
+                 </shared></config>"
+            );
+            let c = conv(&doc);
+            let text: Vec<String> = c
+                .files
+                .iter()
+                .flat_map(|(_, _, items)| items.iter())
+                .map(json::to_string)
+                .collect();
+            assert!(
+                !text.iter().any(|t| t.contains("0123456789abcdef")),
+                "{param}: the feed credential is in the snapshot: {text:?}"
+            );
+        }
+    }
+}
+
+/// Security review of the second fix pass of item 34 (fix34b-sec). Each
+/// test fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34bsec {
+    use super::*;
+
+    fn conv(doc: &str) -> Converted {
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        convert(&xml::parse(doc).unwrap(), &opts).unwrap()
+    }
+
+    fn named<'c>(c: &'c Converted, collection: &str, name: &str) -> Vec<&'c Value> {
+        c.files
+            .iter()
+            .filter(|(_, n, _)| *n == collection)
+            .flat_map(|(_, _, items)| items.iter())
+            .filter(|v| v["name"].as_str() == Some(name))
+            .collect()
+    }
+
+    fn security(body: &str) -> String {
+        format!(
+            "<config><shared><pre-rulebase><security><rules><entry name='R'>{body}</entry>\
+             </rules></security></pre-rulebase></shared></config>"
+        )
+    }
+
+    const MATCH: &str = "<from><member>any</member></from><to><member>any</member></to>\
+        <source><member>10.0.0.1</member></source><destination><member>any</member>\
+        </destination><service><member>any</member></service><application><member>any\
+        </member></application><action>allow</action>";
+
+    /// `only_no` takes any leaf whose text is `no` for a harmless default.
+    /// A member of a list is a leaf too, so an unmapped match field whose
+    /// one member is an object named `no` (an address, a user, an
+    /// application) is taken for "nothing here" and dropped. A QoS rule has
+    /// no match fields in SCM; with `<source><member>no</member></source>`
+    /// it is converted and then classifies every flow of its zones, where
+    /// a member of any other name refuses it.
+    #[test]
+    fn fix34bsec_a_member_named_no_in_an_unmapped_match_field_refuses_the_rule() {
+        let doc = "<config><shared><pre-rulebase><qos><rules><entry name='Q'>\
+            <from><member>any</member></from><to><member>any</member></to>\
+            <source><member>no</member></source><destination><member>any</member>\
+            </destination><service><member>any</member></service><application><member>any\
+            </member></application><action><class>2</class></action></entry></rules></qos>\
+            </pre-rulebase></shared></config>";
+        let c = conv(doc);
+        assert!(
+            named(&c, "qos-policy-rules", "Q").is_empty(),
+            "a QoS rule that matches only the source `no` was converted to one that matches \
+             every source: {:?}",
+            named(&c, "qos-policy-rules", "Q")
+        );
+        // A control: the same rule with another member name is refused.
+        let other = conv(&doc.replace("<member>no</member>", "<member>n0</member>"));
+        assert!(named(&other, "qos-policy-rules", "Q").is_empty());
+    }
+
+    /// `rule_refusal` reads the first `target` (`entry.child`) and skips
+    /// every other child named `target`. A second `target` that names a
+    /// firewall is never looked at, so the rule converts for every
+    /// firewall of its folder. Duplicates of a mapped field refuse a rule
+    /// since the fix pass (`Ctx::object`, `seen`); `target` is no mapped
+    /// field.
+    #[test]
+    fn fix34bsec_a_second_target_that_names_a_firewall_refuses_the_rule() {
+        let c = conv(&security(&format!(
+            "{MATCH}<target><negate>no</negate></target>\
+             <target><devices><entry name='007951000123456'/></devices></target>"
+        )));
+        assert!(
+            named(&c, "security-rules", "R").is_empty(),
+            "a rule whose second target names one firewall was converted for every firewall"
+        );
+    }
+
+    /// The fix of the previous review made any content of
+    /// `target/devices` refuse a rule, children or text. `target/tags` is
+    /// still judged by its children alone, so text in it (`<tags>branch
+    /// </tags>`) passes, and so does an unknown child of `target` that is
+    /// neither `devices`, `tags`, nor `negate`.
+    #[test]
+    fn fix34bsec_a_target_with_text_tags_or_an_unknown_child_refuses_the_rule() {
+        let mut converted = Vec::new();
+        for target in [
+            "<target><tags>branch-firewalls</tags></target>",
+            "<target><device-group><member>DG-1</member></device-group></target>",
+        ] {
+            let c = conv(&security(&format!("{MATCH}{target}")));
+            if !named(&c, "security-rules", "R").is_empty() {
+                converted.push(target);
+            }
+        }
+        assert!(
+            converted.is_empty(),
+            "rules with these targets were converted for every firewall: {converted:?}"
+        );
+    }
+
+    /// A member list that is present and empty converts to an empty array
+    /// (`Ty::Strings` with no children), so `<destination/>` gives
+    /// `destination: []`. The previous review counted a rule that loses
+    /// its `destination` as broader (finding 3), and its member fix covers
+    /// a list with a member that cannot be read, not a list with none.
+    /// Panorama never writes an empty member list in a rule, so this needs
+    /// a hand-edited or hostile XML.
+    #[test]
+    fn fix34bsec_an_empty_member_list_in_a_rule_does_not_convert_to_an_empty_field() {
+        let body = MATCH.replace(
+            "<destination><member>any</member></destination>",
+            "<destination/>",
+        );
+        let c = conv(&security(&body));
+        let found = named(&c, "security-rules", "R");
+        assert!(
+            found.iter().all(|r| r
+                .get("destination")
+                .and_then(Value::as_array)
+                .is_some_and(|d| !d.is_empty())),
+            "a rule with an empty <destination/> was converted with an empty or missing \
+             destination: {found:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fix34c_bug {
+    use super::*;
+
+    fn conv(doc: &str) -> Converted {
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        convert(&xml::parse(doc).unwrap(), &opts).unwrap()
+    }
+
+    fn named<'c>(c: &'c Converted, collection: &str, name: &str) -> Vec<&'c Value> {
+        c.files
+            .iter()
+            .filter(|(_, n, _)| *n == collection)
+            .flat_map(|(_, _, items)| items.iter())
+            .filter(|v| v["name"].as_str() == Some(name))
+            .collect()
+    }
+
+    const MATCH: &str = "<from><member>any</member></from><to><member>any</member></to>\
+        <source><member>10.0.0.1</member></source><destination><member>any</member>\
+        </destination><service><member>any</member></service><application><member>any\
+        </member></application><action>allow</action>";
+
+    /// The empty-list refusal of the third pass (`empty_in_rule` in
+    /// `Ctx::value`) covers every member list directly under a rule. That
+    /// is right for a match field, where an empty list would match more,
+    /// but `tag` is no match field: an empty `<tag/>` means the rule has no
+    /// tags, which is what a missing `tag` means, so the rule is refused
+    /// for nothing. The same holds for the NAT, decryption, PBF, and the
+    /// other rulebases that map `tag:[s]`. A config written by the XML API
+    /// or a migration tool can hold `<tag/>`.
+    #[test]
+    fn fix34c_an_empty_tag_list_does_not_refuse_a_rule() {
+        let doc = format!(
+            "<config><shared><pre-rulebase><security><rules><entry name='R'>{MATCH}<tag/>\
+             </entry></rules></security></pre-rulebase></shared></config>"
+        );
+        let c = conv(&doc);
+        let found = named(&c, "security-rules", "R");
+        assert_eq!(
+            found.len(),
+            1,
+            "a rule with an empty <tag/> was not converted: {:?}",
+            c.report.not_converted
+        );
+        let tags = found[0].get("tag").and_then(Value::as_array);
+        assert!(tags.is_none_or(|t| t.is_empty()), "{:?}", found[0]);
+    }
+
+    /// `any:!` makes `<any>` of a QoS `dscp-tos` a checked field
+    /// (`Ty::Checked`), whose content is never read and never reported.
+    /// `drop_any_choices` removes `dscp_tos` only when `<any/>` is empty,
+    /// so `<dscp-tos><any>yes</any></dscp-tos>` or an `<any>` with an
+    /// element inside converts to a rule with `dscp_tos: {}` and no line
+    /// about the content that was not read. A rule item is meant to be
+    /// converted only when nothing inside a mapped field was left out or
+    /// could not be read (first review, findings 1 to 4).
+    #[test]
+    fn fix34c_an_any_choice_with_content_is_not_converted_silently() {
+        let mut converted = Vec::new();
+        for any in [
+            "<any>yes</any>",
+            "<any><codepoints><entry name='x'/></codepoints></any>",
+        ] {
+            let doc = format!(
+                "<config><shared><pre-rulebase><qos><rules><entry name='Q'>\
+                 <action><class>4</class></action><from><member>any</member></from>\
+                 <to><member>any</member></to><dscp-tos>{any}</dscp-tos></entry></rules></qos>\
+                 </pre-rulebase></shared></config>"
+            );
+            let c = conv(&doc);
+            if let Some(rule) = named(&c, "qos-policy-rules", "Q").first() {
+                converted.push(format!("{any} -> {rule:?}"));
+            }
+        }
+        assert!(
+            converted.is_empty(),
+            "a dscp-tos whose any choice holds content was converted: {converted:?}"
+        );
+    }
+}
+
+/// Security review of the third fix pass of item 34 (fix34c-sec). Each
+/// test fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34csec {
+    use super::*;
+
+    fn conv(doc: &str) -> Converted {
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        convert(&xml::parse(doc).unwrap(), &opts).unwrap()
+    }
+
+    fn named<'c>(c: &'c Converted, collection: &str, name: &str) -> Vec<&'c Value> {
+        c.files
+            .iter()
+            .filter(|(_, n, _)| *n == collection)
+            .flat_map(|(_, _, items)| items.iter())
+            .filter(|v| v["name"].as_str() == Some(name))
+            .collect()
+    }
+
+    fn rule(rulebase: &str, body: &str) -> String {
+        format!(
+            "<config><shared><pre-rulebase><{rulebase}><rules><entry name='R'>{body}</entry>\
+             </rules></{rulebase}></pre-rulebase></shared></config>"
+        )
+    }
+
+    /// The second pass refuses an empty member list directly under a rule
+    /// (`<destination/>`), but a match field that is missing altogether
+    /// converts to a rule without that key. Panorama never writes a
+    /// security rule without `destination`; the API may take a missing
+    /// field for `any` or refuse it, which was never seen. Either way the
+    /// converter should not be the one to decide that a missing match
+    /// field matches everything, since the empty form of the same field is
+    /// refused for that reason.
+    #[test]
+    fn fix34csec_a_security_rule_without_a_destination_is_not_converted() {
+        let body = "<from><member>trust</member></from><to><member>untrust</member></to>\
+            <source><member>10.0.0.1</member></source><service><member>any</member>\
+            </service><application><member>any</member></application><action>allow</action>";
+        let c = conv(&rule("security", body));
+        let found = named(&c, "security-rules", "R");
+        assert!(
+            found.iter().all(|r| r
+                .get("destination")
+                .and_then(Value::as_array)
+                .is_some_and(|d| !d.is_empty())),
+            "a rule without <destination> was converted without a destination: {found:?}"
+        );
+    }
+
+    /// The empty-list refusal covers member lists directly under a rule
+    /// only (`!path.contains('/')`), to let `profile-setting/group` through.
+    /// A PBF or DoS rule names its source zones one level down
+    /// (`from/zone`). `<from><zone/></from>` converts to `from: {zone: []}`,
+    /// which may mean every zone to the API (never seen), so a policy-based
+    /// forwarding rule would redirect traffic of every zone. Panorama never
+    /// writes an empty zone list.
+    #[test]
+    fn fix34csec_an_empty_zone_list_one_level_down_refuses_the_rule() {
+        let pbf = "<from><zone/></from><source><member>any</member></source>\
+            <destination><member>any</member></destination><service><member>any</member>\
+            </service><application><member>any</member></application>\
+            <action><forward><egress-interface>ethernet1/2</egress-interface></forward></action>";
+        let dos = "<from><zone/></from><to><zone><member>untrust</member></zone></to>\
+            <source><member>any</member></source><destination><member>any</member>\
+            </destination><service><member>any</member></service><action><deny/></action>\
+            <protection/>";
+        let mut converted = Vec::new();
+        for (rulebase, collection, body) in [
+            ("pbf", "pbf-rules", pbf),
+            ("dos", "dos-protection-rules", dos),
+        ] {
+            let c = conv(&rule(rulebase, body));
+            let found = named(&c, collection, "R");
+            if found
+                .iter()
+                .any(|r| r["from"]["zone"].as_array().is_some_and(|z| z.is_empty()))
+            {
+                converted.push(collection);
+            }
+        }
+        assert!(
+            converted.is_empty(),
+            "a rule with <from><zone/></from> was converted with an empty zone list in {converted:?}"
+        );
+    }
+}
+
+/// Bug review of the fourth fix pass of item 34 (fix34d-bug).
+#[cfg(test)]
+mod fix34d_bug {
+    use super::*;
+
+    /// The refusal for a security rule without one of the six match fields
+    /// is one string literal that wraps a line without a `\`, so the line
+    /// `convert` prints holds the source indentation: "and without it" and
+    /// "the rule would match" are separated by a newline-free run of 14
+    /// spaces.
+    #[test]
+    fn fix34d_the_missing_match_field_line_has_no_run_of_spaces() {
+        let doc = "<config><shared><pre-rulebase><security><rules><entry name='R'>\
+            <from><member>trust</member></from><to><member>untrust</member></to>\
+            <source><member>any</member></source><service><member>any</member></service>\
+            <application><member>any</member></application><action>allow</action>\
+            </entry></rules></security></pre-rulebase></shared></config>";
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        let c = convert(&xml::parse(doc).unwrap(), &opts).unwrap();
+        let line = c
+            .report
+            .not_converted
+            .iter()
+            .find(|l| l.contains("destination"))
+            .expect("a line about the rule without a destination");
+        assert!(!line.contains("  "), "{line:?}");
+    }
+}
+
+/// Security review of the fourth fix pass of item 34 (fix34d-sec).
+#[cfg(test)]
+mod fix34dsec {
+    use super::*;
+
+    fn conv(doc: &str) -> Converted {
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        convert(&xml::parse(doc).unwrap(), &opts).unwrap()
+    }
+
+    fn named<'c>(c: &'c Converted, collection: &str, name: &str) -> Vec<&'c Value> {
+        c.files
+            .iter()
+            .filter(|(_, n, _)| *n == collection)
+            .flat_map(|(_, _, items)| items.iter())
+            .filter(|v| v["name"].as_str() == Some(name))
+            .collect()
+    }
+
+    /// An empty member list in a rule is refused since this pass, because
+    /// the API may read it as `any`, and a missing security match field is
+    /// refused. A member list that holds one empty member
+    /// (`<destination><member/></destination>`, or a member with only an
+    /// attribute) still converts, to `destination: [""]`. Panorama never
+    /// writes an empty member; what the API does with an empty name is no
+    /// better known than what it does with an empty list, so the converter
+    /// decides the question in the direction it refuses for `[]`.
+    #[test]
+    fn fix34dsec_an_empty_member_in_a_match_field_refuses_the_rule() {
+        let mut converted = Vec::new();
+        for destination in [
+            "<destination><member/></destination>",
+            "<destination><member>  </member></destination>",
+            "<destination><member name='any'/></destination>",
+        ] {
+            let doc = format!(
+                "<config><shared><pre-rulebase><security><rules><entry name='R'>\
+                 <from><member>trust</member></from><to><member>untrust</member></to>\
+                 <source><member>10.0.0.1</member></source>{destination}\
+                 <service><member>any</member></service><application><member>any</member>\
+                 </application><action>allow</action></entry></rules></security>\
+                 </pre-rulebase></shared></config>"
+            );
+            let c = conv(&doc);
+            if let Some(rule) = named(&c, "security-rules", "R").first() {
+                converted.push(format!("{destination} -> {}", rule["destination"]));
+            }
+        }
+        assert!(
+            converted.is_empty(),
+            "a rule with an empty member in a match field was converted: {converted:?}"
+        );
     }
 }

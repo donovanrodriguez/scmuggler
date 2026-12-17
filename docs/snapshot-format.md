@@ -93,6 +93,7 @@ tsg_id: "1234567890"
 | `snippet_collections` | The collections each snippet directory holds a file of. A manifest without this key holds `security-rules.yaml` only, and one from before snippets were read in full lists the ten rulebases |
 | `skipped_folders` | Folders the API refused every collection for. They have no directory |
 | `filter` | The names of every folder an export with `--folder` covered, parents first: the named folders and, unless `--no-children` was given, the folders below them. A folder among them that the API refused is also under `skipped_folders`. It is absent after an export of every folder |
+| `filter_children` | `true` next to `filter` when the export took the folders below the named ones along (it used `--folder` without `--no-children`). A `diff` that reads a tenant side for such a snapshot also reads the tenant's folders below the named ones, so a folder the tenant added there is reported as only in the tenant. Any other value, and the key without `filter`, make the manifest fail to load. Older versions ignore the key |
 | `snippet_filter` | The snippet names of an export that used `--snippet`, sorted. It is absent otherwise. Such a snapshot holds the definitions of these snippets alone (`tenant/setup/snippets.yaml`, and a `tenant` entry for `setup` with the one collection `snippets`), and without `filter` it holds no folder (`folders: []`) and an empty `attached_snippets`. Its `tenant` list also holds the entry `Limited_To_Snippets` with no collections, which makes a scmuggler from before this key refuse the manifest; a manifest with one of the two and not the other does not load |
 | `predefined` | `left_out` in a snapshot that leaves out what SCM ships with, which is what an export writes unless `--with-predefined` is given (see [Predefined content](commands.md#predefined-content)). It is absent in a snapshot that holds that content: one written with the flag, by a version from before the key, or by `convert`. With the key, each tenant-level directory has a `left_out.yaml` that names the locked objects left out (see above). A snapshot with the key holds no directory for a predefined or read-only snippet, no object of such a snippet or of a predefined catalog in a folder file, and no locked tenant-level object; it still holds the snippet markers, `attached_snippets`, and every folder definition. Its `tenant` list also holds the entry `Without_Predefined` with no collections, which makes a scmuggler from before this key refuse the manifest; a manifest with one of the two and not the other does not load |
 | `predefined_snippets` | Written next to `predefined`: the names of the predefined and read-only snippets the tenant had when it was exported, sorted (an empty list when it had none). `diff` uses the names to tell the shipped objects in the other snapshot's folder files from the tenant's own, also when that snapshot holds no snippet definitions. A manifest that lists a snippet here and under `snippets` too does not load |
@@ -159,6 +160,18 @@ file after it. On the lab tenant the only such item is a snippet marker. When
 a rule is placed this way, export prints a warning with the count, because
 that placement is inferred. A `position` value other than `pre` or `post`
 fails the export.
+
+## Reading a snapshot
+
+`diff`, `import`, and an export that replaces a snapshot read each file of
+it as a regular file of at most 256 MiB. A symbolic link anywhere inside the
+snapshot directory (the manifest, a collection file, `left_out.yaml`, a
+folder directory, `snippets`, a snippet directory, `tenant`, or an API
+directory below it), a FIFO, a device, and a larger file are refused with an
+error that names the path. The snapshot directory itself may be a link. A
+folder or snippet `dir` that is a Windows device name (`CON`, `NUL`,
+`COM1`, and so on, with or without an extension) makes the manifest fail to
+load, as it is no name an export writes.
 
 ## YAML subset
 

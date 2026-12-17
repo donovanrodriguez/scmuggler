@@ -124,7 +124,7 @@ fn render(found: &Discovery) -> String {
 pub fn discover(items: &[Value]) -> Result<Discovery> {
     let has_shared = items
         .iter()
-        .any(|i| i.get("name").and_then(Value::as_str) == Some(SHARED));
+        .any(|i| is_config_folder(i) && i.get("name").and_then(Value::as_str) == Some(SHARED));
     let rename = |listed| {
         if listed == SHARED_LISTED_AS && !has_shared {
             SHARED
@@ -263,6 +263,8 @@ pub fn with_descendants(found: &[Folder], selected: &[Folder]) -> Vec<Folder> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Tree {
     parents: BTreeMap<String, String>,
+    /// The folders without a parent, so a root without children is known.
+    roots: BTreeSet<String>,
 }
 
 impl Tree {
@@ -270,52 +272,127 @@ impl Tree {
     /// folder is the nearest earlier folder that is one level less deep.
     pub fn of(found: &[Folder]) -> Tree {
         let mut parents = BTreeMap::new();
+        let mut roots = BTreeSet::new();
         let mut path: Vec<&str> = Vec::new();
         for folder in found {
             path.truncate(folder.depth);
-            if let Some(parent) = path.last() {
-                parents.insert(folder.name.clone(), parent.to_string());
+            match path.last() {
+                Some(parent) => {
+                    parents.insert(folder.name.clone(), parent.to_string());
+                }
+                None => {
+                    roots.insert(folder.name.clone());
+                }
             }
             path.push(&folder.name);
         }
-        Tree { parents }
+        Tree { parents, roots }
     }
 
     /// A tree from `(folder, parent)` pairs; a pair with an empty parent
-    /// adds nothing.
+    /// adds nothing, and the folders on a loop of parents lose their
+    /// parent, so no folder counts as below itself.
+    #[cfg(test)]
     pub fn from_parents<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Tree {
-        Tree {
-            parents: pairs
-                .into_iter()
-                .filter(|(name, parent)| !parent.is_empty() && name != parent)
-                .map(|(name, parent)| (name.to_string(), parent.to_string()))
-                .collect(),
+        let mut tree = Tree::from_pairs_with_loops(pairs);
+        for folder in tree.on_loops() {
+            tree.parents.remove(&folder);
+            tree.roots.insert(folder);
         }
+        tree
     }
 
-    /// True when the tree has a folder of this name with a parent or with
-    /// a folder below it. A root without children is not known to a tree.
+    /// The same tree as `from_parents`, or `None` when the pairs hold a loop
+    /// of parents, so a caller can leave such a tree out with a note.
+    pub fn from_parents_without_loops<'a>(
+        pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Option<Tree> {
+        let tree = Tree::from_pairs_with_loops(pairs);
+        tree.on_loops().is_empty().then_some(tree)
+    }
+
+    fn from_pairs_with_loops<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Tree {
+        let mut tree = Tree::default();
+        for (name, parent) in pairs {
+            if parent.is_empty() || name == parent {
+                tree.roots.insert(name.to_string());
+            } else {
+                tree.parents.insert(name.to_string(), parent.to_string());
+            }
+        }
+        tree.roots.retain(|r| !tree.parents.contains_key(r));
+        tree
+    }
+
+    /// The folders that are on a loop of parents, in linear time: each walk
+    /// stops at a folder an earlier walk settled.
+    fn on_loops(&self) -> Vec<String> {
+        let mut settled: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut looped = Vec::new();
+        for (walk, start) in self.parents.keys().enumerate() {
+            let mut path: Vec<&str> = Vec::new();
+            let mut at = start.as_str();
+            loop {
+                if let Some(&seen) = settled.get(at) {
+                    if seen == walk {
+                        let from = path.iter().position(|p| *p == at).unwrap_or(0);
+                        looped.extend(path[from..].iter().map(|p| p.to_string()));
+                    }
+                    break;
+                }
+                settled.insert(at, walk);
+                path.push(at);
+                match self.parents.get(at) {
+                    Some(parent) => at = parent,
+                    None => break,
+                }
+            }
+        }
+        looped
+    }
+
+    /// True when the tree has a folder of this name: one with a parent, a
+    /// root, or a folder another one names as its parent.
     pub fn holds(&self, name: &str) -> bool {
-        self.parents.contains_key(name) || self.parents.values().any(|p| p == name)
+        self.parents.contains_key(name)
+            || self.roots.contains(name)
+            || self.parents.values().any(|p| p == name)
+    }
+
+    /// Every folder the tree knows: each folder with a parent, each root,
+    /// and each folder another one names as its parent.
+    pub fn names(&self) -> BTreeSet<&str> {
+        let below = self
+            .parents
+            .iter()
+            .flat_map(|(n, p)| [n.as_str(), p.as_str()]);
+        below.chain(self.roots.iter().map(String::as_str)).collect()
     }
 
     /// Every folder that is below one of `names`, sorted by name. The
     /// named folders themselves are in the result only when they are below
     /// another named one.
     pub fn below(&self, names: &[String]) -> Vec<String> {
-        self.parents
-            .keys()
-            .filter(|folder| {
-                let line = self.lineage(folder);
-                line[1..].iter().any(|up| names.iter().any(|n| n == up))
-            })
-            .cloned()
-            .collect()
+        let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (folder, parent) in &self.parents {
+            children.entry(parent).or_default().push(folder);
+        }
+        let mut found = BTreeSet::new();
+        let mut stack: Vec<&str> = names.iter().map(String::as_str).collect();
+        while let Some(at) = stack.pop() {
+            for child in children.get(at).into_iter().flatten() {
+                if found.insert(child.to_string()) {
+                    stack.push(child);
+                }
+            }
+        }
+        found.into_iter().collect()
     }
 
     /// This tree with the folder `name` added below `parent`.
     pub fn with(mut self, name: &str, parent: &str) -> Tree {
         self.parents.insert(name.to_string(), parent.to_string());
+        self.roots.remove(name);
         self
     }
 
@@ -341,13 +418,7 @@ impl Tree {
 
     #[cfg(test)]
     pub fn from_pairs(pairs: &[(&str, &str)]) -> Tree {
-        Tree {
-            parents: pairs
-                .iter()
-                .filter(|(_, parent)| !parent.is_empty())
-                .map(|(name, parent)| (name.to_string(), parent.to_string()))
-                .collect(),
-        }
+        Tree::from_pairs_with_loops(pairs.iter().copied())
     }
 }
 
@@ -410,6 +481,12 @@ fn is_reserved(dir: &str) -> bool {
     {
         return true;
     }
+    is_windows_device(dir)
+}
+
+/// True for a device name Windows reserves (`CON`, `NUL`, `COM1`, ...), in
+/// any letter case and with or without an extension.
+pub fn is_windows_device(dir: &str) -> bool {
     let stem = dir.split('.').next().unwrap_or(dir).trim_end_matches(' ');
     let stem = stem.to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
@@ -521,6 +598,7 @@ mod tests {
                 ("Shared", "All"),
                 ("Mobile", "Shared"),
                 ("All", ""),
+                ("lonely", ""),
             ])
         );
     }
@@ -855,7 +933,7 @@ mod tests {
         assert_eq!(tree.below(&names(&["A1x", "Nowhere"])), [""; 0]);
         assert_eq!(tree.below(&[]), [""; 0]);
         assert!(tree.holds("All") && tree.holds("A1x"));
-        assert!(!tree.holds("Root") && !tree.holds("Self") && !tree.holds("Nowhere"));
+        assert!(tree.holds("Root") && tree.holds("Self") && !tree.holds("Nowhere"));
     }
 
     #[test]
@@ -963,7 +1041,7 @@ mod tests {
             folder("Shared", "", "on-prem"),
         ];
         let d = discover(&device).unwrap();
-        assert_eq!(names(&d), [("Prisma Access", 0)]);
+        assert_eq!(names(&d), [("Shared", 0)]);
     }
 
     #[test]
@@ -1168,5 +1246,89 @@ mod tests {
         let text = render(&discover(&listing).unwrap());
         assert_eq!(text.lines().count(), 20_000);
         assert!(text.len() < 20_000 * 100, "{}", text.len());
+    }
+
+    #[test]
+    fn audit_an_entry_named_shared_that_is_no_config_folder_keeps_the_rename() {
+        // `has_shared` counts every item of the listing, also the entries
+        // discovery leaves out (devices and unknown types), so one of them
+        // named `Shared` stops `Prisma Access` from becoming `Shared`, and the
+        // folder is exported under a name its objects (`folder: Shared`) do
+        // not carry.
+        let listing = [
+            folder("All", "", "container"),
+            folder("Prisma Access", "All", "container"),
+            folder("Mobile Users", "Prisma Access", "container"),
+            folder("Shared", "All", "future-kind"),
+        ];
+        let d = discover(&listing).unwrap();
+        let got: Vec<&str> = d.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(got, ["All", "Shared", "Mobile Users"]);
+        assert_eq!(d.folders[1].listed_as.as_deref(), Some("Prisma Access"));
+    }
+
+    #[test]
+    fn a_tree_knows_a_root_without_children_and_drops_a_loop() {
+        let tree = Tree::of(
+            &discover(&[folder("Leaf", "", "container")])
+                .unwrap()
+                .folders,
+        );
+        assert!(tree.holds("Leaf") && !tree.holds("Other"));
+        let tree = Tree::from_parents([("x", "a"), ("a", "b"), ("b", "a"), ("c", "")]);
+        assert_eq!(tree.lineage("x"), ["x", "a"]);
+        assert!(tree.holds("c") && tree.holds("b"));
+        assert_eq!(tree.below(&["a".to_string()]), ["x"]);
+        assert!(Tree::from_parents_without_loops([("a", "b"), ("b", "a")]).is_none());
+        assert!(Tree::from_parents_without_loops([("a", "b"), ("b", "")]).is_some());
+    }
+
+    #[test]
+    fn below_takes_every_level_and_a_named_folder_below_another() {
+        let tree = Tree::from_parents([("b", "a"), ("c", "b"), ("d", "c"), ("e", "z")]);
+        assert_eq!(tree.below(&["a".to_string()]), ["b", "c", "d"]);
+        assert_eq!(
+            tree.below(&["a".to_string(), "c".to_string()]),
+            ["b", "c", "d"]
+        );
+        assert!(tree.below(&["d".to_string()]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod audit_parsers_sec {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// `Tree::below` walks the lineage of every folder, so a chain of
+    /// folders (from a hostile `tenant/setup/folders.yaml`, which
+    /// `Tree::from_parents` takes without the loop and size checks of
+    /// `discover`) costs the square of its length.
+    #[test]
+    fn audit_tree_below_is_not_quadratic_in_a_long_chain() {
+        let n = 8_000;
+        let names: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
+        let pairs: Vec<(&str, &str)> = (1..n)
+            .map(|i| (names[i].as_str(), names[i - 1].as_str()))
+            .collect();
+        let tree = Tree::from_parents(pairs);
+        let started = Instant::now();
+        let below = tree.below(&[names[n - 1].clone()]);
+        let took = started.elapsed();
+        assert!(below.is_empty());
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+    }
+
+    /// A loop in the pairs `Tree::from_parents` takes is kept, so
+    /// `lineage` of each folder walks the whole loop and `below` costs the
+    /// square of the loop length.
+    #[test]
+    fn audit_tree_from_parents_refuses_a_loop() {
+        let tree = Tree::from_parents([("a", "b"), ("b", "c"), ("c", "a")]);
+        let line = tree.lineage("a");
+        assert!(
+            line.len() <= 1,
+            "a loop of parents was kept: lineage {line:?}"
+        );
     }
 }

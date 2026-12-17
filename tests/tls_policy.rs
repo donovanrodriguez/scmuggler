@@ -44,6 +44,9 @@ fn needles() -> Vec<String> {
         [".resolve", "("],
         [".resolve_to", "_addrs("],
         [".pro", "xy("],
+        ["::resolve", "("],
+        ["::resolve_to", "_addrs("],
+        ["::pro", "xy("],
     ]
     .iter()
     .map(|parts| parts.concat())
@@ -778,4 +781,35 @@ fn the_lockfile_check_catches_a_package_without_a_source() {
         lock_problems(&bad),
         ["the lockfile has a package without a source (a local path): \"reqwest\""]
     );
+}
+
+/// Transport audit of 2026-12-17. The scan matches `.proxy(` and
+/// `.resolve(` with the leading dot, so the same builder calls written as
+/// associated functions (`ClientBuilder::proxy(builder, p)`, which compiles
+/// and does the same) pass it, also in `src/reqwest_transport.rs`, the one
+/// file that may name `reqwest::`.
+#[test]
+fn audit_a_builder_call_written_as_an_associated_function_is_caught() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tls_policy_audit_ufcs");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let calls = [
+        ["let b = ClientBuilder::pro", "xy(b, p);"].concat(),
+        [
+            "let b = reqwest::blocking::ClientBuilder::resolve",
+            "(b, host, addr);",
+        ]
+        .concat(),
+    ];
+    for (i, line) in calls.iter().enumerate() {
+        fs::write(dir.join(format!("ufcs{i}.rs")), line).unwrap();
+    }
+    let mut files = Vec::new();
+    rust_files(&dir, &mut files);
+    let found = offenders(&files);
+    fs::remove_dir_all(&dir).unwrap();
+    for i in 0..calls.len() {
+        let name = format!("ufcs{i}.rs");
+        assert!(found.iter().any(|f| f.contains(&name)), "{name}: {found:?}");
+    }
 }

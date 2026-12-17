@@ -105,7 +105,6 @@ impl Request {
         self.header("Content-Type", "application/json")
     }
 
-    #[cfg(test)]
     pub fn header_value(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -136,9 +135,17 @@ impl Response {
 
     /// Body as text for use in error messages: truncated, and escaped with
     /// `text::printable` because it ends up on the terminal.
+    #[cfg(test)]
     pub fn body_snippet(&self) -> String {
+        self.body_snippet_hiding(&[])
+    }
+
+    /// `body_snippet` with every value of `hidden` replaced by `HIDDEN`
+    /// before the text is cut, so a credential the server echoes back
+    /// never reaches an error message.
+    pub fn body_snippet_hiding(&self, hidden: &[String]) -> String {
         const MAX: usize = 300;
-        let text = String::from_utf8_lossy(&self.body);
+        let text = hide_values(&String::from_utf8_lossy(&self.body), hidden);
         match text.char_indices().nth(MAX) {
             Some((i, _)) => format!("{}...", printable(&text[..i])),
             None => printable(&text),
@@ -249,6 +256,310 @@ pub fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+/// What a credential is replaced with in server text.
+pub const HIDDEN: &str = "<hidden>";
+
+/// What the whole server text is replaced with when it echoes a credential
+/// in a form `hide_values` cannot cut out.
+pub const HIDDEN_ANSWER: &str = "<server answer hidden: it echoed a credential>";
+
+/// `text` with every non-empty value of `hidden` replaced by `HIDDEN`, the
+/// longest first, so a value that holds another is hidden whole. Each value
+/// is also looked for in the forms a server uses to echo it: escaped in a
+/// JSON string, and percent-encoded with upper- or lower-case hex. When the
+/// text still holds a value once decoded (`echoed_once_decoded`), compared in any
+/// letter case, the whole text is `HIDDEN_ANSWER`.
+pub fn hide_values(text: &str, hidden: &[String]) -> String {
+    let mut values: Vec<String> = hidden
+        .iter()
+        .filter(|v| !v.is_empty())
+        .flat_map(|v| echoed_forms(v))
+        .collect();
+    values.sort();
+    values.dedup();
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let mut out = text.to_string();
+    for value in values {
+        if out.contains(value.as_str()) {
+            out = out.replace(value.as_str(), HIDDEN);
+        }
+    }
+    let lowered: Vec<String> = hidden
+        .iter()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_lowercase())
+        .collect();
+    match echoed_once_decoded(&out, &lowered) {
+        true => HIDDEN_ANSWER.to_string(),
+        false => out,
+    }
+}
+
+/// True when `text`, in lower case as it is or after one of three rounds of
+/// decoding, holds one of `lowered`. A round decodes `%XX` escapes, HTML
+/// character references (`html_unescape`), and the JSON escapes `\uXXXX`
+/// and `\/`. It stops at the first match, so no more than two decoded
+/// copies of the text are held at once.
+fn echoed_once_decoded(text: &str, lowered: &[String]) -> bool {
+    if lowered.is_empty() {
+        return false;
+    }
+    let holds = |form: &str| lowered.iter().any(|v| form.contains(v.as_str()));
+    let mut current = text.to_lowercase();
+    if holds(&current) {
+        return true;
+    }
+    for _ in 0..3 {
+        if !current.contains(['%', '&', '\\']) {
+            return false;
+        }
+        let next = json_unescape(&html_unescape(&percent_unescape(&current))).to_lowercase();
+        if next == current {
+            return false;
+        }
+        if holds(&next) {
+            return true;
+        }
+        current = next;
+    }
+    false
+}
+
+fn percent_unescape(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The named references `html_unescape` decodes: the five of XML and the
+/// HTML5 names of ASCII punctuation a server may write for a credential.
+const HTML_NAMES: &[(&str, char)] = &[
+    ("amp", '&'),
+    ("lt", '<'),
+    ("gt", '>'),
+    ("quot", '"'),
+    ("apos", '\''),
+    ("sol", '/'),
+    ("plus", '+'),
+    ("equals", '='),
+    ("colon", ':'),
+    ("num", '#'),
+    ("percnt", '%'),
+    ("quest", '?'),
+    ("commat", '@'),
+    ("period", '.'),
+    ("lowbar", '_'),
+    ("hyphen", '-'),
+    ("dollar", '$'),
+    ("excl", '!'),
+    ("lpar", '('),
+    ("rpar", ')'),
+    ("lsqb", '['),
+    ("rsqb", ']'),
+    ("lcub", '{'),
+    ("rcub", '}'),
+    ("tab", '\t'),
+    ("newline", '\n'),
+    ("comma", ','),
+    ("semi", ';'),
+    ("ast", '*'),
+    ("midast", '*'),
+    ("bsol", '\\'),
+    ("verbar", '|'),
+    ("vert", '|'),
+    ("verticalline", '|'),
+    ("hat", '^'),
+    ("grave", '`'),
+    ("diacriticalgrave", '`'),
+    ("underbar", '_'),
+    ("lbrack", '['),
+    ("rbrack", ']'),
+    ("lbrace", '{'),
+    ("rbrace", '}'),
+];
+
+/// The character and the length of the reference at the start of `rest`,
+/// which begins with `&`. A named reference ends within 32 bytes; a numeric
+/// one may have any number of leading zeros, then at most 8 digits.
+fn html_reference(rest: &str) -> Option<(char, usize)> {
+    let bytes = rest.as_bytes();
+    if bytes.get(1) == Some(&b'#') {
+        let hex = matches!(bytes.get(2), Some(b'x' | b'X'));
+        let mut i = if hex { 3 } else { 2 };
+        while bytes.get(i) == Some(&b'0') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len()
+            && i - start <= 8
+            && (bytes[i] as char).is_digit(if hex { 16 } else { 10 })
+        {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b';') || i - start > 8 || (i == start && bytes[start - 1] != b'0')
+        {
+            return None;
+        }
+        let digits = &rest[start..i];
+        let value = match digits.is_empty() {
+            true => 0,
+            false => u32::from_str_radix(digits, if hex { 16 } else { 10 }).ok()?,
+        };
+        return char::from_u32(value).map(|c| (c, i + 1));
+    }
+    let end = rest.as_bytes()[..rest.len().min(32)]
+        .iter()
+        .position(|&b| b == b';')?;
+    let name = rest.get(1..end)?.to_ascii_lowercase();
+    HTML_NAMES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, c)| (*c, end + 1))
+}
+
+fn html_unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match html_reference(rest) {
+            Some((c, len)) => {
+                out.push(c);
+                rest = &rest[len..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn json_unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let unicode = rest
+            .get(2..6)
+            .filter(|_| rest[1..].starts_with('u'))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32);
+        match (rest.as_bytes().get(1), unicode) {
+            (_, Some(c)) => {
+                out.push(c);
+                rest = &rest[6..];
+            }
+            (Some(b'/'), _) => {
+                out.push('/');
+                rest = &rest[2..];
+            }
+            _ => {
+                out.push('\\');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn echoed_forms(value: &str) -> Vec<String> {
+    let json = value.replace('\\', "\\\\").replace('"', "\\\"");
+    let json_slash = json.replace('/', "\\/");
+    let upper = percent_encode(value);
+    let lower = lower_hex_escapes(&upper);
+    let mut out = vec![value.to_string(), json, json_slash, upper, lower];
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn lower_hex_escapes(encoded: &str) -> String {
+    let mut out = String::with_capacity(encoded.len());
+    let mut rest = encoded;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let escape = rest.get(i..i + 3).unwrap_or(&rest[i..]);
+        out.push_str(&escape.to_ascii_lowercase());
+        rest = &rest[i + escape.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The credentials an `Authorization` header value carries: the token of
+/// `Bearer`, and the base64 text and the decoded `user:password` of
+/// `Basic`, with the password alone.
+pub fn credentials_of(authorization: &str) -> Vec<String> {
+    let value = authorization.trim();
+    let Some((scheme, rest)) = value.split_once(' ') else {
+        return vec![value.to_string()];
+    };
+    let rest = rest.trim().to_string();
+    let mut out = vec![rest.clone()];
+    if scheme.eq_ignore_ascii_case("basic") {
+        if let Some(decoded) = base64_decode(&rest).and_then(|b| String::from_utf8(b).ok()) {
+            if let Some((_, password)) = decoded.split_once(':') {
+                out.push(password.to_string());
+            }
+            out.push(decoded);
+        }
+    }
+    out
+}
+
+/// Decodes standard base64 with padding; `None` for anything else.
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some(u32::from(c - b'A')),
+            b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (i, chunk) in bytes.chunks(4).enumerate() {
+        let last = i + 1 == bytes.len() / 4;
+        let pad = chunk.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &chunk[..4 - pad] {
+            n = (n << 6) | value(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let decoded = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&decoded[..3 - pad]);
+    }
+    Some(out)
 }
 
 pub fn basic_auth(user: &str, password: &str) -> String {
@@ -813,6 +1124,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_value_is_hidden_raw_json_escaped_and_percent_encoded_in_either_case() {
+        let hidden = vec![r#"a/b+c="d"#.to_string()];
+        for text in [
+            r#"x a/b+c="d y"#,
+            r#"x a\/b+c=\"d y"#,
+            r#"x a/b+c=\"d y"#,
+            "x a%2Fb%2Bc%3D%22d y",
+            "x a%2fb%2bc%3d%22d y",
+        ] {
+            assert_eq!(
+                hide_values(text, &hidden),
+                format!("x {HIDDEN} y"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_echoed_in_a_decoded_form_hides_the_whole_text() {
+        let hidden = vec!["k?>?w+/=".to_string()];
+        for text in [
+            "x k?&gt;?w+/= y",
+            "x k?&#x3E;?w&#43;&#x2F;= y",
+            "x k%253F%253E%253Fw%252B%252F%253D y",
+            r"x k?\u003e?w\u002B\/= y",
+            "x K?>?W+/= y",
+        ] {
+            assert_eq!(hide_values(text, &hidden), HIDDEN_ANSWER, "{text}");
+        }
+        assert_eq!(hide_values("x k?>?w y", &hidden), "x k?>?w y");
+    }
+
+    #[test]
     #[should_panic(expected = "the answer queued for bgp-routing was taken by")]
     fn a_shaped_answer_taken_for_another_collection_panics() {
         let t = fake::FakeTransport::default();
@@ -912,6 +1256,31 @@ mod tests {
     }
 
     #[test]
+    fn base64_round_trips_and_credentials_are_found_in_both_schemes() {
+        for input in ["", "a", "ab", "abc", "svc@1.example:s3cret"] {
+            let encoded = base64_encode(input.as_bytes());
+            assert_eq!(base64_decode(&encoded).unwrap(), input.as_bytes());
+        }
+        assert_eq!(base64_decode("abc"), None);
+        assert_eq!(base64_decode("a=bc"), None);
+        assert_eq!(credentials_of("Bearer tok-1"), vec!["tok-1"]);
+        let basic = basic_auth("id", "pw");
+        let found = credentials_of(&basic);
+        assert!(found.contains(&"pw".to_string()) && found.contains(&"id:pw".to_string()));
+        assert!(found.contains(&basic.trim_start_matches("Basic ").to_string()));
+        let resp = Response {
+            status: 400,
+            headers: Vec::new(),
+            body: b"echo: Bearer tok-1 and tok-12".to_vec(),
+        };
+        let hidden = ["tok-1".to_string(), "tok-12".to_string()];
+        assert_eq!(
+            resp.body_snippet_hiding(&hidden),
+            "echo: Bearer <hidden> and <hidden>"
+        );
+    }
+
+    #[test]
     fn body_snippet_truncates_long_bodies() {
         let resp = Response {
             status: 500,
@@ -941,5 +1310,164 @@ mod tests {
         };
         let s = long.body_snippet();
         assert_eq!(s, format!("{}...", r"\u{1b}".repeat(300)));
+    }
+}
+
+#[cfg(test)]
+mod fix34c_bug {
+    use super::*;
+
+    /// `html_unescape` (one round of `decoded_forms`) looks for the `;` of
+    /// a character reference with `rest.find(';')` over the whole rest of
+    /// the text and only then checks that it is within ten bytes, so a
+    /// text with many `&` and no `;` near them costs time quadratic in its
+    /// length. `hide_values` runs it on every response body the trace sees
+    /// (`without_credentials`, at every level, also when nothing is
+    /// hidden) and on the whole body of every error answer
+    /// (`body_snippet_hiding`), before the 300 characters are cut. Measured
+    /// in a debug build: 800 KB of `a&` takes about 6 s and 1.6 MB about
+    /// 23 s, where 1.6 MB of `ab` takes 12 ms. A listing whose items hold
+    /// URLs with query strings (`&` and no `;`) is such a body.
+    #[test]
+    fn fix34c_hiding_a_body_with_many_ampersands_stays_linear() {
+        let body = "a&".repeat(400_000);
+        let hidden = vec!["a-token-that-is-not-there".to_string()];
+        let started = std::time::Instant::now();
+        let shown = hide_values(&body, &hidden);
+        let took = started.elapsed();
+        assert_eq!(shown.len(), body.len());
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "hiding credentials in 800 KB of `a&` took {took:?}"
+        );
+    }
+}
+
+/// Security review of the third fix pass of item 34 (fix34c-sec). Each
+/// test fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34csec {
+    use super::*;
+
+    /// `html_unescape` looks for the `;` of each `&` with `rest.find(';')`,
+    /// which scans to the end of the text when no `;` follows, and only
+    /// then checks that it is within 10 bytes. A text of many `&` and no
+    /// `;` takes time that grows with the square of its length. Since this
+    /// pass `hide_values` decodes every text it gets: the whole body of
+    /// every error answer (`body_snippet_hiding` hides before it cuts to
+    /// 300 characters, and a body may be 64 MiB), and, with `-v`, the whole
+    /// body of every answer (`trace::without_credentials` now calls it for
+    /// each one) and every string of a parsed error answer. A server (or a
+    /// proxy the environment names) that answers a 64 MiB body of `&`
+    /// keeps the command busy for hours, and a large traced listing with
+    /// many `&` (URLs with queries) and no `;` slows `-v` down a lot.
+    /// 400,000 bytes take seconds here; a linear scan takes milliseconds.
+    #[test]
+    fn fix34csec_decoding_a_text_of_many_ampersands_takes_linear_time() {
+        let text = "&".repeat(400_000);
+        let hidden = vec!["a-token-value".to_string()];
+        let started = std::time::Instant::now();
+        let shown = hide_values(&text, &hidden);
+        let took = started.elapsed();
+        assert_eq!(shown.len(), text.len());
+        assert!(
+            took < std::time::Duration::from_millis(1500),
+            "hide_values took {took:?} for 400,000 `&`"
+        );
+    }
+
+    /// `html_unescape` knows `&gt;`, `&lt;`, `&amp;`, `&quot;`, and numeric
+    /// references. PHP's `htmlentities($s, ENT_QUOTES | ENT_HTML5)` writes
+    /// `/` as `&sol;`, `+` as `&plus;`, and `=` as `&equals;`, the three
+    /// characters of base64 that are no letter or digit, so an error page
+    /// that echoes the Basic credential this way keeps most of it readable:
+    /// the run up to the first `/` is printed in `AuthError`. The same holds
+    /// for a numeric reference with more than 7 digits (`&#x000002F;` is 11
+    /// bytes to its `;`, past the 10 `html_unescape` takes).
+    #[test]
+    fn fix34csec_a_credential_echoed_with_html5_named_references_is_hidden() {
+        let hidden = vec!["c3ZjQDEuZXhhbXBsZTprPz4/d35+fg==".to_string()];
+        let mut leaked = Vec::new();
+        for text in [
+            "<pre>Authorization: Basic c3ZjQDEuZXhhbXBsZTprPz4&sol;d35&plus;fg&equals;&equals;</pre>",
+            "<pre>Authorization: Basic c3ZjQDEuZXhhbXBsZTprPz4&#x0000002F;d35&#x0000002B;fg&#x0000003D;&#x0000003D;</pre>",
+        ] {
+            let shown = hide_values(text, &hidden);
+            if shown.contains("c3ZjQDEuZXhhbXBsZTprPz4") {
+                leaked.push(shown);
+            }
+        }
+        assert!(
+            leaked.is_empty(),
+            "the credential reached the text: {leaked:?}"
+        );
+    }
+}
+
+/// Bug review of the fourth fix pass of item 34 (fix34d-bug).
+#[cfg(test)]
+mod fix34d_bug {
+    use super::*;
+
+    /// Informational. `HTML_NAMES` says it holds "the HTML5 names of ASCII
+    /// punctuation a server may write for a credential", but of those names
+    /// it lacks `&comma;`, `&semi;`, `&ast;` (and `&midast;`), `&bsol;`,
+    /// `&verbar;` (and `&vert;`), `&Hat;`, `&grave;`, `&lbrack;`,
+    /// `&rbrack;`, `&lbrace;`, and `&rbrace;`. A credential with one of
+    /// these characters, echoed in that form, keeps the rest readable. A
+    /// Basic header (base64) never holds them; a client secret or token
+    /// of another alphabet may.
+    #[test]
+    fn fix34d_every_html5_name_of_ascii_punctuation_is_decoded() {
+        let cases = [
+            ("&comma;", ','),
+            ("&semi;", ';'),
+            ("&ast;", '*'),
+            ("&midast;", '*'),
+            ("&bsol;", '\\'),
+            ("&verbar;", '|'),
+            ("&vert;", '|'),
+            ("&Hat;", '^'),
+            ("&grave;", '`'),
+            ("&lbrack;", '['),
+            ("&rbrack;", ']'),
+            ("&lbrace;", '{'),
+            ("&rbrace;", '}'),
+        ];
+        let missing: Vec<&str> = cases
+            .iter()
+            .filter(|(name, c)| html_unescape(name) != c.to_string())
+            .map(|(name, _)| *name)
+            .collect();
+        assert!(missing.is_empty(), "not decoded: {missing:?}");
+    }
+}
+
+/// Security review of the fourth fix pass of item 34 (fix34d-sec).
+#[cfg(test)]
+mod fix34dsec {
+    use super::*;
+
+    /// `HTML_NAMES` holds the HTML5 names of some ASCII punctuation, but not
+    /// of all of it: `&ast;` (`*`), `&comma;` (`,`), `&semi;` (`;`),
+    /// `&bsol;` (`\`), `&verbar;` and `&vert;` (`|`), `&Hat;` (`^`),
+    /// `&grave;` (`` ` ``), and the aliases `&lbrace;`, `&rbrace;`,
+    /// `&lbrack;`, `&rbrack;`, and `&midast;` are HTML5 references too. The
+    /// Basic credential's base64 needs only `+`, `/`, and `=`, which are
+    /// covered, but `credentials_of` also hides the decoded password (the
+    /// client secret, whose alphabet is not known) alone. An error page
+    /// that echoes a secret holding one of these characters through an
+    /// HTML5 encoder keeps every run between them readable.
+    #[test]
+    fn fix34dsec_every_html5_name_of_ascii_punctuation_is_decoded() {
+        let secret = "Ab3*xY9,qR7;mN2\\pL5|kJ8^hG4`fD6{sA1}zX0[cV3]bN";
+        let hidden = vec![secret.to_string()];
+        let echoed = "<pre>client_secret=Ab3&ast;xY9&comma;qR7&semi;mN2&bsol;pL5&verbar;\
+                      kJ8&Hat;hG4&grave;fD6&lbrace;sA1&rbrace;zX0&lbrack;cV3&rbrack;bN</pre>";
+        let shown = hide_values(echoed, &hidden);
+        assert_eq!(
+            shown, HIDDEN_ANSWER,
+            "a secret echoed with HTML5 named references was printed: {shown}"
+        );
     }
 }

@@ -38,7 +38,7 @@ use crate::json::{self, Value};
 use crate::scope;
 use crate::text;
 use crate::yaml;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 /// Top-level keys stripped from every item before writing. Both are UUIDs
@@ -816,14 +816,16 @@ fn snippets_from(v: &Value) -> Result<Option<Snippets>> {
 }
 
 /// True for a directory name `folders::dir_name` can write: not empty, no
-/// `.` or space at either end, no manifest file name, and only ASCII
-/// letters, digits, `-`, `_`, `%`, space, and `.`.
+/// `.` or space at either end, no manifest file name, no device name
+/// Windows reserves (with or without an extension), and only ASCII letters,
+/// digits, `-`, `_`, `%`, space, and `.`.
 fn is_plain_dir(f: &str) -> bool {
     let edge = |c: Option<char>| matches!(c, None | Some(' ' | '.'));
     !edge(f.chars().next())
         && !edge(f.chars().last())
         && !f.eq_ignore_ascii_case(MANIFEST)
         && !f.eq_ignore_ascii_case(OLD_MANIFEST)
+        && !crate::folders::is_windows_device(f)
         && f.chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_% .".contains(c))
 }
@@ -846,27 +848,34 @@ fn check_snippets(m: &Manifest) -> Result<()> {
         if entry.name.is_empty() {
             bail!("snippets[{i}] has an empty name");
         }
-        for (j, earlier) in snippets.exported[..i].iter().enumerate() {
-            if earlier.name == entry.name {
-                bail!("snippets[{i}] has the same name as snippets[{j}]");
-            }
-            if earlier.dir.to_lowercase() == entry.dir.to_lowercase() {
-                bail!(
-                    "snippets[{i}] has the same directory as snippets[{j}], or one that differs \
-                     only in letter case"
-                );
-            }
+    }
+    let named = snippets
+        .exported
+        .iter()
+        .map(|e| (e.name.as_str(), e.dir.as_str()));
+    if let Some(repeat) = first_repeat(named) {
+        match repeat {
+            Repeat::Name(i, j) => bail!("snippets[{i}] has the same name as snippets[{j}]"),
+            Repeat::Dir(i, j) => bail!(
+                "snippets[{i}] has the same directory as snippets[{j}], or one that differs \
+                 only in letter case"
+            ),
         }
     }
     // A snippet the manifest says it left out as predefined content cannot
     // be one whose objects it holds: a comparison would take that
     // snippet's objects and folder copies out, and a real change in them
     // would read as no difference.
-    let locked = m.without_predefined.iter().flatten();
+    let locked: HashSet<&str> = m
+        .without_predefined
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
     if let Some(i) = snippets
         .exported
         .iter()
-        .position(|e| locked.clone().any(|n| *n == e.name))
+        .position(|e| locked.contains(e.name.as_str()))
     {
         bail!(
             "snippets[{i}] is also listed under `predefined_snippets`, which names the snippets \
@@ -914,19 +923,41 @@ fn check_folders(folders: &[FolderEntry]) -> Result<()> {
         if entry.name.is_empty() {
             bail!("folders[{i}] has an empty name");
         }
-        for (j, earlier) in folders[..i].iter().enumerate() {
-            if earlier.name == entry.name {
-                bail!("folders[{i}] has the same name as folders[{j}]");
-            }
-            if earlier.dir.to_lowercase() == entry.dir.to_lowercase() {
-                bail!(
-                    "folders[{i}] has the same directory as folders[{j}], or one that \
-                     differs only in letter case"
-                );
-            }
-        }
     }
-    Ok(())
+    let named = folders.iter().map(|e| (e.name.as_str(), e.dir.as_str()));
+    match first_repeat(named) {
+        Some(Repeat::Name(i, j)) => bail!("folders[{i}] has the same name as folders[{j}]"),
+        Some(Repeat::Dir(i, j)) => bail!(
+            "folders[{i}] has the same directory as folders[{j}], or one that differs only in \
+             letter case"
+        ),
+        None => Ok(()),
+    }
+}
+
+/// The first entry, by index, whose name or lower-case directory an earlier
+/// entry has, with the index of that earlier entry. A name is checked
+/// before a directory, as the pairwise check did.
+enum Repeat {
+    Name(usize, usize),
+    Dir(usize, usize),
+}
+
+fn first_repeat<'a>(entries: impl Iterator<Item = (&'a str, &'a str)>) -> Option<Repeat> {
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    let mut dirs: HashMap<String, usize> = HashMap::new();
+    for (i, (name, dir)) in entries.enumerate() {
+        if let Some(&j) = names.get(name) {
+            return Some(Repeat::Name(i, j));
+        }
+        let lower = dir.to_lowercase();
+        if let Some(&j) = dirs.get(&lower) {
+            return Some(Repeat::Dir(i, j));
+        }
+        names.insert(name, i);
+        dirs.insert(lower, i);
+    }
+    None
 }
 
 /// What a snapshot holds in place of a secret (`Collection::secrets`). The
@@ -1042,7 +1073,14 @@ fn path_matches(pattern: &str, path: &[&str]) -> bool {
 /// string. So an entry with another name, an entry without a string name,
 /// any other key of an entry, and an entry that is a map of setting names
 /// to values are all hidden.
+///
+/// It may instead end in `@url`: the place holds a secret only when a
+/// string at or below it is a URL with user info or a credential parameter
+/// (`scope::is_secret_url`), or the placeholder (`secret_here`).
 fn secret_at(pattern: &str, path: &[&str], owner: Option<&str>) -> bool {
+    if let Some(plain) = pattern.strip_suffix(URL_SUFFIX) {
+        return path_matches(plain, path);
+    }
     let Some((plain, allowed)) = pattern.split_once("@!") else {
         return path_matches(pattern, path);
     };
@@ -1060,6 +1098,23 @@ fn secret_at(pattern: &str, path: &[&str], owner: Option<&str>) -> bool {
         return true;
     }
     !owner.is_some_and(|name| allowed.split(',').any(|word| word == name))
+}
+
+const URL_SUFFIX: &str = "@url";
+
+/// `secret_at` with the value at the place, for the `@url` form: the place
+/// holds a secret when any string at or below it (a list member, a value
+/// of a nested object) is the placeholder or a secret URL.
+fn secret_here(pattern: &str, path: &[&str], owner: Option<&str>, v: &Value) -> bool {
+    fn holds_secret_url(v: &Value) -> bool {
+        match v {
+            Value::String(url) => url == SECRET_PLACEHOLDER || crate::scope::is_secret_url(url),
+            Value::Array(members) => members.iter().any(holds_secret_url),
+            Value::Object(map) => map.values().any(holds_secret_url),
+            _ => false,
+        }
+    }
+    secret_at(pattern, path, owner) && (!pattern.ends_with(URL_SUFFIX) || holds_secret_url(v))
 }
 
 fn name_of(map: &json::Map) -> Option<String> {
@@ -1081,7 +1136,7 @@ fn hide_below<'a>(
     secrets: &[&str],
     owner: Option<&str>,
 ) {
-    if !path.is_empty() && secrets.iter().any(|s| secret_at(s, path, owner)) {
+    if !path.is_empty() && secrets.iter().any(|s| secret_here(s, path, owner, v)) {
         match v {
             Value::Null => {}
             Value::Array(members) => {
@@ -1133,7 +1188,7 @@ pub fn secret_hits(v: &Value, secrets: &[&str]) -> Vec<bool> {
         if !path.is_empty() {
             let mut at_secret = false;
             for (hit, pattern) in hits.iter_mut().zip(secrets) {
-                if secret_at(pattern, path, owner) {
+                if secret_here(pattern, path, owner, v) {
                     *hit = true;
                     at_secret = true;
                 }
@@ -1413,6 +1468,104 @@ fn collection_path(dir: &Path, name: &str) -> std::path::PathBuf {
     dir.join(format!("{name}.yaml"))
 }
 
+/// The most bytes one snapshot file may hold. The largest file of a full
+/// export of the lab tenant is far below it; the cap keeps a sparse file or
+/// a device from filling memory before the parser sees a byte.
+pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Reads one snapshot file as text, `Ok(None)` when nothing is at `path`.
+/// A symbolic link, anything that is no regular file, and a file of more
+/// than `MAX_FILE_BYTES` are errors, so a snapshot can neither make a
+/// reader take another directory's file for its own nor read a device. The
+/// file that is opened must be the one that was checked.
+fn read_file(path: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+    let checked = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", shown(path))),
+    };
+    if checked.file_type().is_symlink() {
+        bail!(
+            "read {}: it is a symbolic link, and a snapshot file must be a regular file of the \
+             snapshot",
+            shown(path)
+        );
+    }
+    if !checked.is_file() {
+        bail!("read {}: it is no regular file", shown(path));
+    }
+    if checked.len() > MAX_FILE_BYTES {
+        bail!(
+            "read {}: the file has {} bytes, and a snapshot file may have at most {MAX_FILE_BYTES}",
+            shown(path),
+            checked.len()
+        );
+    }
+    let file = std::fs::File::open(path).with_context(|| format!("read {}", shown(path)))?;
+    let opened = file
+        .metadata()
+        .with_context(|| format!("read {}", shown(path)))?;
+    if !same_file(&checked, &opened) {
+        bail!("read {}: the file changed while it was opened", shown(path));
+    }
+    let mut raw = String::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .with_context(|| format!("read {}", shown(path)))?;
+    if raw.len() as u64 > MAX_FILE_BYTES {
+        bail!(
+            "read {}: the file has more than {MAX_FILE_BYTES} bytes, the most a snapshot file \
+             may have",
+            shown(path)
+        );
+    }
+    Ok(Some(raw))
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino() && b.is_file()
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    b.is_file()
+}
+
+/// Whether `rel` (parts joined with `/`) below `root` is a directory,
+/// looked at part by part without following a symbolic link: `Ok(false)`
+/// when a part is missing, and an error for a link or a part that is no
+/// directory. `root` itself may be a link.
+pub fn real_dir(root: &Path, rel: &str) -> Result<bool> {
+    let mut at = root.to_path_buf();
+    for part in rel.split('/') {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => bail!(
+                "{}: it is a symbolic link, and a snapshot directory must be a directory of the \
+                 snapshot",
+                shown(&at)
+            ),
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => bail!("{}: it is no directory", shown(&at)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("read {}", shown(&at))),
+        }
+    }
+    Ok(true)
+}
+
+/// `read_collection_if_present` for the directory `rel` below `root`,
+/// which `real_dir` checks first; a missing directory holds no file.
+pub fn read_collection_in(root: &Path, rel: &str, name: &str) -> Result<Option<Vec<Value>>> {
+    match real_dir(root, rel)? {
+        true => read_collection_if_present(&root.join(rel), name),
+        false => Ok(None),
+    }
+}
+
 /// The file in a tenant-level API's directory that names, for a snapshot
 /// that leaves out what SCM ships with (`Manifest::without_predefined`),
 /// the objects of each collection of that API it left out: a mapping from
@@ -1452,10 +1605,8 @@ pub fn write_left_out(dir: &Path, keys: &LeftOutKeys) -> Result<()> {
 /// to lists of strings is an error.
 pub fn read_left_out(dir: &Path) -> Result<Option<BTreeMap<String, BTreeSet<String>>>> {
     let path = collection_path(dir, LEFT_OUT_FILE);
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("read {}", shown(&path))),
+    let Some(raw) = read_file(&path)? else {
+        return Ok(None);
     };
     let parsed = yaml::parse(&raw).with_context(|| format!("parse {}", shown(&path)))?;
     let Value::Object(map) = parsed else {
@@ -1487,8 +1638,14 @@ pub fn write_collection(dir: &Path, name: &str, items: &[Value]) -> Result<()> {
 #[cfg(test)]
 pub fn read_collection(dir: &Path, name: &str) -> Result<Vec<Value>> {
     let path = collection_path(dir, name);
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", shown(&path)))?;
+    let raw = read_file(&path)?
+        .ok_or_else(not_found)
+        .with_context(|| format!("read {}", shown(&path)))?;
     parse_collection(&path, &raw)
+}
+
+fn not_found() -> std::io::Error {
+    std::io::Error::from(std::io::ErrorKind::NotFound)
 }
 
 /// Like `read_collection`, but a missing file is `Ok(None)`. Every other read
@@ -1497,21 +1654,17 @@ pub fn read_collection(dir: &Path, name: &str) -> Result<Vec<Value>> {
 /// too, so a half-converted snapshot does not read as empty.
 pub fn read_collection_if_present(dir: &Path, name: &str) -> Result<Option<Vec<Value>>> {
     let path = collection_path(dir, name);
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let old = dir.join(format!("{name}.json"));
-            if old.is_file() {
-                bail!(
-                    "read {}: not found, but {} is there, so this folder holds JSON files \
-                     from an older scmuggler; snapshots are YAML now, so export it again",
-                    shown(&path),
-                    shown(&old)
-                );
-            }
-            return Ok(None);
+    let Some(raw) = read_file(&path)? else {
+        let old = dir.join(format!("{name}.json"));
+        if old.is_file() {
+            bail!(
+                "read {}: not found, but {} is there, so this folder holds JSON files from an \
+                 older scmuggler; snapshots are YAML now, so export it again",
+                shown(&path),
+                shown(&old)
+            );
         }
-        Err(e) => return Err(e).with_context(|| format!("read {}", shown(&path))),
+        return Ok(None);
     };
     parse_collection(&path, &raw).map(Some)
 }
@@ -1534,29 +1687,68 @@ fn parse_collection(path: &Path, raw: &str) -> Result<Vec<Value>> {
 }
 
 pub fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
+    write_manifest_marked(dir, m, false)
+}
+
+/// The manifest key that says the folders of `filter` were exported with
+/// every folder below them (an export with `--folder` and without
+/// `--no-children`), so a folder the tenant later adds below one of them is
+/// in the scope of the snapshot. It is written only next to a `filter`, as
+/// `true`. A reader that does not know it reads only the folders `filter`
+/// lists, as before.
+pub const FILTER_CHILDREN: &str = "filter_children";
+
+/// `write_manifest`, with `FILTER_CHILDREN` when `filter_children` is set
+/// and the manifest has a `filter`.
+pub fn write_manifest_marked(dir: &Path, m: &Manifest, filter_children: bool) -> Result<()> {
     check_folders(&m.folders).context("write manifest.yaml")?;
     check_snippets(m).context("write manifest.yaml")?;
     check_tenant(m).context("write manifest.yaml")?;
+    let mut value = m.to_value();
+    if let (true, false, Value::Object(map)) = (filter_children, m.filter.is_empty(), &mut value) {
+        map.insert(FILTER_CHILDREN.into(), Value::Bool(true));
+    }
     std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join(MANIFEST), yaml::emit(&m.to_value())).context("write manifest.yaml")
+    std::fs::write(dir.join(MANIFEST), yaml::emit(&value)).context("write manifest.yaml")
 }
 
 pub fn read_manifest(dir: &Path) -> Result<Manifest> {
+    read_manifest_marked(dir).map(|(m, _)| m)
+}
+
+/// `read_manifest`, and whether the manifest has `FILTER_CHILDREN`. A value
+/// other than a boolean, and the key without a `filter`, fail to load.
+pub fn read_manifest_marked(dir: &Path) -> Result<(Manifest, bool)> {
     let path = dir.join(MANIFEST);
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.join(OLD_MANIFEST).is_file() => {
+    let raw = match read_file(&path)? {
+        Some(raw) => raw,
+        None if dir.join(OLD_MANIFEST).is_file() => {
             bail!(
                 "read {}: not found, but {OLD_MANIFEST} is there, so this is a JSON snapshot \
                  from an older scmuggler; snapshots are YAML now, so export it again",
                 shown(&path)
             );
         }
-        Err(e) => return Err(e).with_context(|| format!("read {}", shown(&path))),
+        None => return Err(not_found()).with_context(|| format!("read {}", shown(&path))),
     };
     let parse_context = || format!("parse {}", shown(&path));
     let v = yaml::parse(&raw).with_context(parse_context)?;
-    Manifest::from_value(&v).with_context(parse_context)
+    let m = Manifest::from_value(&v).with_context(parse_context)?;
+    let children = match v.get(FILTER_CHILDREN) {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => bail!(
+            "{}: \"{FILTER_CHILDREN}\" is not a boolean",
+            parse_context()
+        ),
+    };
+    if children && m.filter.is_empty() {
+        bail!(
+            "{}: \"{FILTER_CHILDREN}\" is set, and there is no \"filter\"",
+            parse_context()
+        );
+    }
+    Ok((m, children))
 }
 
 /// Reads the manifest of a snapshot written before item 5 (`manifest.json`).
@@ -1564,7 +1756,9 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
 /// `export` can tell an old snapshot from an unrelated directory.
 pub fn read_old_manifest(dir: &Path) -> Result<Manifest> {
     let path = dir.join(OLD_MANIFEST);
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", shown(&path)))?;
+    let raw = read_file(&path)?
+        .ok_or_else(not_found)
+        .with_context(|| format!("read {}", shown(&path)))?;
     let parse_context = || format!("parse {}", shown(&path));
     let v = json::parse(&raw).with_context(parse_context)?;
     Manifest::from_value(&v).with_context(parse_context)
@@ -3767,5 +3961,312 @@ mod tests {
         let again = json!({"id": "m2", "name": "s", "folder": "Shared"});
         ids.record_markers("security-rules", "Shared", &[again]);
         assert_eq!(ids.marker("security-rules", &key("Shared")), None);
+    }
+
+    #[test]
+    fn audit_a_manifest_dir_that_dir_name_never_writes_is_refused() {
+        // `is_plain_dir` says it accepts what `folders::dir_name` can write,
+        // but `dir_name` encodes the first character of a Windows device name,
+        // and a manifest with `dir: NUL` or `dir: con.txt` loads. On Windows
+        // `root.join("NUL")` is the null device, not a directory.
+        for dir in ["NUL", "con.txt", "COM1", "lpt9"] {
+            assert_ne!(crate::folders::dir_name(dir).unwrap(), dir);
+            let entry = FolderEntry {
+                name: "x".to_string(),
+                dir: dir.to_string(),
+                listed_as: None,
+                unavailable: Vec::new(),
+            };
+            assert!(
+                check_folders(&[entry]).is_err(),
+                "a manifest dir `{dir}` loads although dir_name never writes it"
+            );
+        }
+    }
+
+    #[test]
+    fn the_filter_children_key_is_written_with_a_filter_and_read_back() {
+        let dir = scratch_dir("manifest-filter-children");
+        let mut m = Manifest {
+            tsg_id: "1".into(),
+            exported_at: "2026-12-04T00:00:00Z".into(),
+            tool_version: "0.1.0".into(),
+            folders: Vec::new(),
+            skipped_folders: Vec::new(),
+            filter: Vec::new(),
+            ordered_collections: Vec::new(),
+            collections: Vec::new(),
+            before_discovery: false,
+            snippets: None,
+            tenant: None,
+            converted_from: None,
+            snippet_filter: Vec::new(),
+            without_predefined: None,
+        };
+        write_manifest_marked(&dir, &m, true).unwrap();
+        assert_eq!(read_manifest_marked(&dir).unwrap(), (m.clone(), false));
+        m.filter = vec!["Mid".into()];
+        write_manifest_marked(&dir, &m, true).unwrap();
+        let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
+        assert!(text.contains("filter_children: true\n"), "{text}");
+        assert_eq!(read_manifest_marked(&dir).unwrap(), (m.clone(), true));
+        assert_eq!(read_manifest(&dir).unwrap(), m);
+        write_manifest(&dir, &m).unwrap();
+        assert_eq!(read_manifest_marked(&dir).unwrap(), (m.clone(), false));
+        let head = "exported_at: \"2026-12-04T00:00:00Z\"\nfolders: []\n";
+        let tail = "tool_version: \"0.1.0\"\ntsg_id: \"1\"\n";
+        for bad in [
+            "filter:\n  - Mid\nfilter_children: \"yes\"\n",
+            "filter_children: true\n",
+        ] {
+            std::fs::write(dir.join(MANIFEST), format!("{head}{bad}{tail}")).unwrap();
+            let e = format!("{:#}", read_manifest_marked(&dir).unwrap_err());
+            assert!(e.contains("filter_children"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_name_or_directory_is_found_at_its_first_repeat() {
+        let entry = |name: &str, dir: &str| FolderEntry {
+            name: name.to_string(),
+            dir: dir.to_string(),
+            listed_as: None,
+            unavailable: Vec::new(),
+        };
+        let err = |entries: &[FolderEntry]| format!("{:#}", check_folders(entries).unwrap_err());
+        let names = [entry("a", "a"), entry("b", "b"), entry("a", "c")];
+        assert!(err(&names).contains("folders[2] has the same name as folders[0]"));
+        let dirs = [entry("a", "a"), entry("b", "Dir"), entry("c", "dIR")];
+        assert!(err(&dirs).contains("folders[2] has the same directory as folders[1]"));
+        assert!(check_folders(&[entry("a", "a"), entry("b", "b")]).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_directory_or_a_fifo_is_no_snapshot_part() {
+        let root = scratch_dir("snapshot-linked-parts");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(root.join("snap")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("snap").join("Shared")).unwrap();
+        let snap = root.join("snap");
+        assert!(real_dir(&snap, "Shared").is_err());
+        assert!(read_collection_in(&snap, "Shared", "tags").is_err());
+        assert!(!real_dir(&snap, "Missing").unwrap());
+        assert_eq!(read_collection_in(&snap, "Missing", "tags").unwrap(), None);
+        std::fs::create_dir_all(snap.join("snippets")).unwrap();
+        std::fs::create_dir_all(root.join("real").join("x")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), snap.join("tenant")).unwrap();
+        assert!(real_dir(&snap, "tenant/x").is_err());
+        let fifo = snap.join("snippets").join("tags.yaml");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if made.is_ok_and(|s| s.success()) {
+            assert!(read_collection_if_present(&snap.join("snippets"), "tags").is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod audit_parsers_sec {
+    use super::*;
+    use crate::json::json;
+    use std::time::{Duration, Instant};
+
+    fn scratch(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new(name)
+    }
+
+    const HEAD: &str =
+        "exported_at: \"2026-12-04T00:00:00Z\"\ntool_version: \"0.1.0\"\ntsg_id: \"1\"\n";
+
+    /// A hostile manifest of 20,000 folders (about 1 MB) must not take
+    /// minutes to load: `check_folders` compares every pair of entries and
+    /// allocates two lower-case strings per pair.
+    #[test]
+    fn audit_a_manifest_with_many_folders_loads_in_linear_time() {
+        let dir = scratch("audit-many-folders");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = String::from("exported_at: \"2026-12-04T00:00:00Z\"\nfolders:\n");
+        for i in 0..20_000 {
+            text.push_str(&format!("  - dir: d{i}\n    name: n{i}\n"));
+        }
+        text.push_str("tool_version: \"0.1.0\"\ntsg_id: \"1\"\n");
+        std::fs::write(dir.join(MANIFEST), text).unwrap();
+        let started = Instant::now();
+        read_manifest(&dir).unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+    }
+
+    /// The same for `snippets`, which `check_snippets` compares pair by pair.
+    #[test]
+    fn audit_a_manifest_with_many_snippets_loads_in_linear_time() {
+        let dir = scratch("audit-many-snippets");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = String::from(
+            "attached_snippets: []\nexported_at: \"2026-12-04T00:00:00Z\"\nfolders: []\nsnippets:\n",
+        );
+        for i in 0..20_000 {
+            text.push_str(&format!("  - dir: d{i}\n    name: n{i}\n"));
+        }
+        text.push_str("tool_version: \"0.1.0\"\ntsg_id: \"1\"\n");
+        std::fs::write(dir.join(MANIFEST), text).unwrap();
+        let started = Instant::now();
+        read_manifest(&dir).unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+    }
+
+    /// A collection file of a hostile snapshot that is a symbolic link to a
+    /// file outside the snapshot is read through the link, so `diff` and
+    /// `import` take another directory's objects (or `/dev/zero`, or a
+    /// FIFO) for this snapshot's.
+    #[cfg(unix)]
+    #[test]
+    fn audit_a_collection_file_that_links_out_of_the_snapshot_is_refused() {
+        let root = scratch("audit-link-out");
+        let outside = root.join("outside");
+        let snap = root.join("snap").join("Shared");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&snap).unwrap();
+        write_collection(
+            &outside,
+            "tags",
+            &[json!({"name": "foreign", "folder": "Shared"})],
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.join("tags.yaml"), snap.join("tags.yaml")).unwrap();
+        let read = read_collection_if_present(&snap, "tags");
+        assert!(
+            read.is_err(),
+            "the link was followed and read {:?}",
+            read.unwrap()
+        );
+    }
+
+    /// The manifest is read through a link in the same way.
+    #[cfg(unix)]
+    #[test]
+    fn audit_a_manifest_that_links_out_of_the_snapshot_is_refused() {
+        let root = scratch("audit-manifest-link");
+        let outside = root.join("outside");
+        let snap = root.join("snap");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(outside.join(MANIFEST), format!("{HEAD}folders: []\n")).unwrap();
+        std::os::unix::fs::symlink(outside.join(MANIFEST), snap.join(MANIFEST)).unwrap();
+        assert!(read_manifest(&snap).is_err(), "the link was followed");
+    }
+
+    /// No read of a snapshot file has a size limit: `read_to_string` takes
+    /// the whole file into memory before the parser sees a byte, so a
+    /// sparse file of several GiB (or a link to `/dev/zero`) exhausts
+    /// memory. This test uses a sparse file one byte over the cap of 256 MiB
+    /// (the review used 160 MiB, which is under the cap that was decided)
+    /// and asks for a refusal that names the size.
+    #[test]
+    fn audit_a_huge_collection_file_is_refused_by_its_size() {
+        let dir = scratch("audit-huge-file");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = std::fs::File::create(dir.join("tags.yaml")).unwrap();
+        f.set_len(MAX_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let err = format!(
+            "{:#}",
+            read_collection_if_present(&dir, "tags").unwrap_err()
+        );
+        assert!(
+            err.contains("large") || err.contains("size") || err.contains("bytes"),
+            "{err}"
+        );
+    }
+
+    /// `is_plain_dir` accepts the device names Windows reserves, which
+    /// `folders::dir_name` never writes. On Windows `CON\addresses.yaml` or
+    /// `NUL` are no directories of the snapshot, and a re-export removes
+    /// every `dir` the previous manifest lists.
+    #[test]
+    fn audit_a_windows_device_name_is_no_plain_dir() {
+        for dir in ["CON", "nul", "Aux", "COM1", "lpt9", "con.yaml", "NUL.txt"] {
+            assert!(!is_plain_dir(dir), "{dir} was accepted as a folder dir");
+        }
+    }
+}
+
+/// Security review of the fix pass of 2026-12-17 (fix34-sec). Each test
+/// fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34sec {
+    use super::*;
+    use crate::json::json;
+
+    /// The fix pass hides a URL with a credential in its query in the
+    /// tenant-level `secret_urls` fields and refuses such a URL in a
+    /// Panorama list, but the folder-scoped `external-dynamic-lists` of an
+    /// SCM tenant hide only `auth.password`. An export of a tenant whose
+    /// list fetches `https://feed/list.txt?token=...` writes the token into
+    /// the snapshot, and so does one with user info in the URL.
+    #[test]
+    fn fix34sec_a_folder_edl_url_with_a_credential_is_hidden_in_the_snapshot() {
+        let (_, edls) = crate::client::collection_named("external-dynamic-lists").unwrap();
+        let items = vec![
+            json!({"id": "00000000-0000-4000-8000-000000000001", "name": "q",
+                   "folder": "All", "type": {"ip": {"url":
+                   "https://feeds.example/list.txt?token=feedsecret0123456789",
+                   "recurring": {"hourly": {}}}}}),
+            json!({"id": "00000000-0000-4000-8000-000000000002", "name": "u",
+                   "folder": "All", "type": {"url": {"url":
+                   "https://user:pwsecret0123456789@feeds.example/list.txt",
+                   "recurring": {"hourly": {}}}}}),
+        ];
+        let text = json::to_string(&Value::Array(canonicalize(items, edls)));
+        assert!(
+            !text.contains("feedsecret0123456789") && !text.contains("pwsecret0123456789"),
+            "a list URL credential is in the snapshot: {text}"
+        );
+    }
+}
+
+/// Security review of the second fix pass of item 34 (fix34b-sec). Each
+/// test fails as long as the finding it names stands.
+#[cfg(test)]
+mod fix34bsec {
+    use super::*;
+    use crate::json::json;
+
+    /// Every other secret path hides whatever value it finds (a list member
+    /// by member, an object whole). The `@url` form of the second pass
+    /// hides only a string that is a secret URL (`secret_here`), so a URL
+    /// with a credential inside an object at that place is kept, and
+    /// `hide_below` then walks into it, where no path matches (a list is
+    /// walked member by member at the same path, so it is hidden). The
+    /// registry gives `type.<kind>.url` a string; an answer of another
+    /// shape fails open here where every other secret fails closed, and
+    /// `has_secret_field` says the object holds no secret, so it would be
+    /// written.
+    #[test]
+    fn fix34bsec_a_secret_url_in_a_list_or_object_at_an_url_place_is_hidden() {
+        let c = crate::client::collection_named("external-dynamic-lists")
+            .unwrap()
+            .1;
+        let mut leaked = Vec::new();
+        for (shape, url) in [
+            (
+                "list",
+                json!(["https://u:pw0123456789@feeds.example/l.txt"]),
+            ),
+            (
+                "object",
+                json!({"value": "https://feeds.example/l.txt?token=pw0123456789"}),
+            ),
+        ] {
+            let item = json!({"name": "feed", "folder": "Shared", "type": {"ip": {"url": url}}});
+            let out = canonicalize(vec![item.clone()], c);
+            if crate::json::to_string(&out[0]).contains("pw0123456789")
+                || !has_secret_field(&item, c.secrets)
+            {
+                leaked.push(shape);
+            }
+        }
+        assert!(leaked.is_empty(), "a secret URL was kept as: {leaked:?}");
     }
 }

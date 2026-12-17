@@ -196,9 +196,10 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
         Some(p) => p.to_path_buf(),
         None => default_path()?,
     };
+    let shown = text::printable(&path.display().to_string());
     let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("cannot read config file {}", path.display()))?;
-    parse(&raw).with_context(|| format!("invalid config file {}", path.display()))
+        .with_context(|| format!("cannot read config file {shown}"))?;
+    parse(&raw).with_context(|| format!("invalid config file {shown}"))
 }
 
 fn parse(raw: &str) -> Result<Config> {
@@ -478,6 +479,33 @@ mod tests {
             let e = format!("{:#}", parse(&with(&bad)).unwrap_err());
             assert!(e.contains("`region`"), "{bad}: {e}");
             assert!(!e.contains(&bad), "the value is not quoted: {e}");
+        }
+    }
+}
+
+/// Tests of the transport security audit of 2026-12-17. Each fails as long
+/// as the finding it names stands.
+#[cfg(test)]
+mod audit {
+    use super::*;
+
+    /// `load` names the config path with `Path::display()` and no
+    /// `text::printable`. The path comes from `-c` or from
+    /// `XDG_CONFIG_HOME`/`HOME`, so an environment that holds an escape
+    /// sequence (a shared shell profile, a CI variable) sends it raw to the
+    /// terminal in `Error: ...`; every other path the tool prints is escaped.
+    #[test]
+    fn audit_a_config_path_with_control_characters_is_escaped_in_the_error() {
+        let path =
+            Path::new("/nonexistent-scmuggler-audit/\u{1b}]0;owned\u{7}\u{202e}/config.toml");
+        let err = load(Some(path)).unwrap_err();
+        // The `Debug` form puts its "Caused by:" list on lines of its own.
+        let unsafe_char = |c: char| c != '\n' && text::is_unsafe_for_terminal(c);
+        for text in [format!("{err}"), format!("{err:#}"), format!("{err:?}")] {
+            assert!(
+                !text.chars().any(unsafe_char),
+                "the config path reaches the terminal unescaped: {text:?}"
+            );
         }
     }
 }

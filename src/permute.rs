@@ -973,6 +973,7 @@ fn without_ids(mut pulled: Pulled) -> Pulled {
 
 fn copy_of(manifest: &snapshot::Manifest, files: &[(String, &'static str, Vec<Value>)]) -> Pulled {
     Pulled {
+        device_scoped: Vec::new(),
         manifest: manifest.clone(),
         files: files.to_vec(),
         ids: Default::default(),
@@ -4747,5 +4748,134 @@ mod predefined {
                 "{error}"
             );
         }
+    }
+}
+
+/// Security review of the fix pass of 2026-12-17 (fix34-sec). Each test
+/// fails as long as the finding it names stands.
+mod fix34sec {
+    use super::*;
+
+    /// The fix pass drops every item with a `device` key from a folder
+    /// listing for every purpose, the import pull included. Such an item
+    /// can still name a folder object (an address group scoped to a
+    /// firewall that lists an address of the folder). The planner's
+    /// delete check no longer sees it, and nothing says that references
+    /// from device-scoped objects were not checked, so the plan deletes
+    /// the address without a note; only the API's 409 can stop it. Before
+    /// the fix pass the planner saw the item and refused the delete.
+    #[test]
+    fn fix34sec_a_device_scoped_referrer_does_not_let_a_delete_pass_unchecked() {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "addresses",
+            Home::folder("Mid"),
+            &json!({"name": "victim", "ip_netmask": "10.0.0.1/32"}),
+        );
+        sim.seed(
+            "address-groups",
+            Home::folder("Mid"),
+            &json!({"name": "fw-group", "static": ["victim"], "device": "007951000123456"}),
+        );
+        let dir = Scratch::new("fix34sec-device-referrer");
+        export_to(&sim.emptied(), &dir);
+        let run = import_into(&sim, &dir, false);
+        let deletes_victim = run
+            .out
+            .lines()
+            .any(|l| l.starts_with("delete") && l.contains("victim"));
+        let said = run.result.is_err()
+            || run
+                .notes()
+                .iter()
+                .any(|n| n.contains("device") || n.contains("not checked"));
+        assert!(
+            !deletes_victim || said,
+            "the plan deletes an address a device-scoped group names, without a word:\n{}\n{}",
+            run.out,
+            run.notices
+        );
+    }
+}
+
+mod device_referrers {
+    use super::*;
+
+    /// The problem line of a delete that an object scoped to a device
+    /// blocks names the folder, the collection, and a count, and neither
+    /// the object nor its device, either of which can be a serial number.
+    #[test]
+    fn a_delete_named_by_a_device_scoped_object_fails_without_naming_it() {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "addresses",
+            Home::folder("Mid"),
+            &json!({"name": "victim", "ip_netmask": "10.0.0.1/32"}),
+        );
+        sim.seed(
+            "address-groups",
+            Home::folder("Mid"),
+            &json!({"name": "007951000654321", "static": ["victim"], "device": "007951000123456"}),
+        );
+        let dir = Scratch::new("device-referrer-line");
+        export_to(&sim.emptied(), &dir);
+        let run = import_into(&sim, &dir, false);
+        let text = format!("{:?}", run.result);
+        assert!(
+            text.contains("cannot delete Mid/addresses/victim")
+                && text.contains("an object scoped to a device (Mid/address-groups, 1 such"),
+            "{text}"
+        );
+        assert!(!text.contains("007951000"), "{text}");
+        assert!(!run.out.contains("007951000") && !run.notices.contains("007951000"));
+    }
+}
+
+/// Bug review of the second fix pass of item 34 (fix34b-bug).
+#[cfg(test)]
+mod fix34b {
+    use super::*;
+
+    /// The objects scoped to a device are referrers of the delete check,
+    /// but the check whether a name still resolves after the plan reads
+    /// only the folder listings, which hold no object scoped to a device.
+    /// When the device has its own object of the deleted name (a device
+    /// override of a folder address), the device's group still resolves
+    /// the name after the folder object goes, and the plan fails all the
+    /// same. That a device-scoped object resolves a device-scoped
+    /// reference first is PAN-OS semantics and was not seen on a tenant.
+    ///
+    /// Changed by the coordinator's decision of 2026-12-17: the delete
+    /// stays blocked (fail safe), and the test pins that the problem line
+    /// says to change the object in the tenant and not in the snapshot.
+    #[test]
+    fn fix34b_a_device_reference_that_its_own_device_object_resolves_does_not_block_a_delete() {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "addresses",
+            Home::folder("Mid"),
+            &json!({"name": "victim", "ip_netmask": "10.0.0.1/32"}),
+        );
+        sim.seed(
+            "addresses",
+            Home::folder("Mid"),
+            &json!({"name": "victim", "ip_netmask": "10.9.9.9/32", "device": "007951000123456"}),
+        );
+        sim.seed(
+            "address-groups",
+            Home::folder("Mid"),
+            &json!({"name": "grp", "static": ["victim"], "device": "007951000123456"}),
+        );
+        let dir = Scratch::new("fix34b-device-override");
+        export_to(&sim.emptied(), &dir);
+        let run = import_into(&sim, &dir, false);
+        let text = format!("{:?}", run.result);
+        assert!(
+            text.contains("cannot delete Mid/addresses/victim")
+                && text.contains("change that object in the tenant first")
+                && !text.contains("snapshot's source"),
+            "the problem line does not say to change the device's object in the tenant: {text}"
+        );
+        assert!(!text.contains("007951000"), "{text}");
     }
 }
