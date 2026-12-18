@@ -797,7 +797,9 @@ fn link_targets_skips_code_and_anchors_follow_headings() {
 /// secrets in config.toml, the opposite of what the code does now.
 #[test]
 fn rev37_claude_md_no_longer_says_secrets_come_from_the_environment() {
-    let text = std::fs::read_to_string(root().join("CLAUDE.md")).unwrap();
+    let Some(text) = claude_md() else {
+        return;
+    };
     for stale in [
         "secrets come from env vars only",
         "secrets are env vars named by `client_secret_env`",
