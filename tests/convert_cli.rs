@@ -392,8 +392,10 @@ fn a_device_group_can_be_converted_alone() {
     // The snapshot diffs clean against itself and holds nothing of `shared`.
     let same = run(&["diff", out.to_str().unwrap(), out.to_str().unwrap()]);
     assert!(same.status.success(), "{}", text(&same.stderr));
-    let shared = std::fs::read_to_string(out.join("All").join("addresses.yaml")).unwrap();
-    assert_eq!(shared, "[]\n");
+    // A folder with nothing of its own has no directory: no file is empty.
+    assert!(!out.join("All").exists());
+    let manifest = std::fs::read_to_string(out.join("manifest.yaml")).unwrap();
+    assert!(!manifest.contains("  - All/"), "{manifest}");
 
     // An unknown name: an error that lists the device groups, nothing written.
     let out = base.join("unknown");

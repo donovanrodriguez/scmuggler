@@ -2672,6 +2672,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         converted_from: Some(SOURCE.to_string()),
         snippet_filter: Vec::new(),
         without_predefined: None,
+        files: None,
     };
     not_converted_outside(root, &mut report);
     Ok(Converted {
@@ -9791,6 +9792,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            files: None,
         };
         let pulled = Pulled {
             device_scoped: Vec::new(),

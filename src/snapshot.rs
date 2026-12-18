@@ -231,6 +231,13 @@ pub const SNIPPET_MARKER: &str = "Limited_To_Snippets";
 /// or deleted (seen with the binary of the commit before this key).
 pub const PREDEFINED_MARKER: &str = "Without_Predefined";
 
+/// The `api` of the `tenant` entry that every manifest with `files` holds.
+/// As the markers above, it is no plain name, so a scmuggler that does not
+/// know `files` refuses the manifest: it would take a missing empty file
+/// for a damaged snapshot or, in an older form, for a collection that was
+/// never exported.
+pub const FILES_MARKER: &str = "Empty_Files_Left_Out";
+
 /// The value of the manifest key `predefined` in a snapshot that leaves
 /// out what SCM ships with. The key has no other value.
 pub const PREDEFINED_LEFT_OUT: &str = "left_out";
@@ -386,6 +393,15 @@ pub struct Manifest {
     /// content: one written with `--with-predefined`, by a version from
     /// before the key, or by `convert`.
     pub without_predefined: Option<Vec<String>>,
+    /// `Some` for a snapshot that writes a collection file only when it
+    /// holds an item (the default since the change after item 34), with the
+    /// path of every collection file it wrote (`<dir>/<collection>.yaml`
+    /// below the snapshot root), sorted. A collection the manifest says a
+    /// place holds and whose file the list does not name is empty there;
+    /// a file the list names must exist, and a file it does not name must
+    /// not, so a lost file is never read as an empty collection. `None`
+    /// for a snapshot that writes every file, empty ones included.
+    pub files: Option<Vec<String>>,
 }
 
 impl Manifest {
@@ -455,6 +471,10 @@ impl Manifest {
             m.insert("predefined_snippets".into(), strings(locked));
             markers.push(marker(PREDEFINED_MARKER));
         }
+        if let Some(files) = &self.files {
+            m.insert("files".into(), strings(files));
+            markers.push(marker(FILES_MARKER));
+        }
         let tenant: Option<Vec<TenantEntry>> = match (&self.tenant, markers.is_empty()) {
             (t, true) => t.clone(),
             (Some(t), false) => Some(t.iter().cloned().chain(markers).collect()),
@@ -490,7 +510,7 @@ impl Manifest {
             .get("folders")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|e| e.as_str().is_some()));
-        let (tenant, [marked, limited, without]) = tenant_from(v)?;
+        let (tenant, [marked, limited, without, listed]) = tenant_from(v)?;
         let without_predefined = match (v.get("predefined"), v.get("predefined_snippets")) {
             (None, None) => None,
             (None, Some(_)) => bail!(
@@ -514,8 +534,13 @@ impl Manifest {
                 )
             }
         };
+        let files = match v.get("files") {
+            None => None,
+            Some(list) => Some(string_list(list).context("\"files\" is not a list of strings")?),
+        };
         let m = Manifest {
             without_predefined,
+            files,
             snippet_filter: match v.get("snippet_filter") {
                 None => Vec::new(),
                 Some(list) => {
@@ -611,9 +636,21 @@ impl Manifest {
             ),
             _ => {}
         }
+        match (m.files.is_some(), listed) {
+            (true, false) => bail!(
+                "the manifest has `files` and lacks the `tenant` entry `{FILES_MARKER}` that \
+                 every snapshot with a file list writes; export again"
+            ),
+            (false, true) => bail!(
+                "the manifest has the `tenant` entry `{FILES_MARKER}` and lacks `files`, so it \
+                 cannot be told which collection files the snapshot holds; export again"
+            ),
+            _ => {}
+        }
         check_folders(&m.folders)?;
         check_snippets(&m)?;
         check_tenant(&m)?;
+        check_files(&m)?;
         Ok(m)
     }
 
@@ -645,6 +682,9 @@ impl Manifest {
     /// `entry`, so its directory must exist. A folder that none of the
     /// exported collections is served for has no file and no directory.
     pub fn expects_files_in(&self, entry: &FolderEntry) -> bool {
+        if self.files.is_some() {
+            return self.lists_files_in(&entry.dir);
+        }
         crate::client::all_collections().any(|c| {
             self.may_hold(c.name)
                 && c.serves(&entry.name)
@@ -654,6 +694,16 @@ impl Manifest {
 
     pub fn folder(&self, name: &str) -> Option<&FolderEntry> {
         self.folders.iter().find(|f| f.name == name)
+    }
+
+    /// True when the file list (`files`) names a file directly in the
+    /// directory `rel`. False for a manifest without a file list.
+    pub fn lists_files_in(&self, rel: &str) -> bool {
+        self.files.iter().flatten().any(|f| {
+            f.strip_prefix(rel)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|name| !name.contains('/'))
+        })
     }
 
     /// The entry for the tenant-level API called `api`.
@@ -669,9 +719,9 @@ impl Manifest {
 /// with `--snippet` (`SNIPPET_MARKER`) and the one of an export without
 /// predefined content (`PREDEFINED_MARKER`) after it, in the order of
 /// `MARKERS`; a list that held only markers reads as no `tenant` key.
-fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 3])> {
+fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 4])> {
     let Some(list) = v.get("tenant") else {
-        return Ok((None, [false; 3]));
+        return Ok((None, [false; 4]));
     };
     let shape = "a mapping with a string \"api\", a list of strings \"collections\", and, when \
                  present, a list of strings \"unavailable\"";
@@ -692,7 +742,7 @@ fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 3])> {
         })();
         found.push(entry.with_context(|| format!("tenant[{i}] is not {shape}"))?);
     }
-    let mut seen = [false; 3];
+    let mut seen = [false; 4];
     for (marker, seen) in MARKERS.into_iter().zip(&mut seen) {
         let marked = found.iter().filter(|e| e.api == marker).count();
         if marked > 1 {
@@ -715,7 +765,12 @@ fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 3])> {
 
 /// The `tenant` entries that are no API: each marks a manifest key that an
 /// older reader must not ignore.
-const MARKERS: [&str; 3] = [CONVERTED_MARKER, SNIPPET_MARKER, PREDEFINED_MARKER];
+const MARKERS: [&str; 4] = [
+    CONVERTED_MARKER,
+    SNIPPET_MARKER,
+    PREDEFINED_MARKER,
+    FILES_MARKER,
+];
 
 /// An API's name becomes a directory name under `tenant/`, so it may hold
 /// only lower-case ASCII letters, digits, and `-`, which is what every name
@@ -828,6 +883,40 @@ fn is_plain_dir(f: &str) -> bool {
         && !crate::folders::is_windows_device(f)
         && f.chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_% .".contains(c))
+}
+
+/// Each entry of `files` is the path of a collection file below the
+/// snapshot root: one to three parts joined with `/`, each a plain
+/// directory name, the last ending in `.yaml`, so no entry can name a file
+/// outside the snapshot. The list is sorted and holds no entry twice.
+fn check_files(m: &Manifest) -> Result<()> {
+    let Some(files) = &m.files else {
+        return Ok(());
+    };
+    // Without `collections` a reader falls back to the collections of the
+    // first exports, and a file list would make each of their missing
+    // files an empty collection; no export writes that combination.
+    if m.collections.is_empty() {
+        bail!("the manifest has `files` and no `collections`, so it cannot be told which collections its places hold; export again");
+    }
+    for (i, f) in files.iter().enumerate() {
+        let parts: Vec<&str> = f.split('/').collect();
+        let named = parts.last().and_then(|l| l.strip_suffix(".yaml"));
+        let plain = (parts.len() == 2 || [SNIPPETS_DIR, TENANT_DIR].contains(&parts[0]))
+            && (2..=3).contains(&parts.len())
+            && parts[..parts.len() - 1].iter().all(|p| is_plain_dir(p))
+            && named.is_some_and(is_plain_dir);
+        if !plain {
+            bail!(
+                "files[{i}] is no path of a collection file (a folder directory, or \
+                 `snippets/<dir>` or `tenant/<api>`, and a file name that ends in .yaml)"
+            );
+        }
+    }
+    if files.windows(2).any(|w| w[0] >= w[1]) {
+        bail!("\"files\" is not sorted, or names a file twice");
+    }
+    Ok(())
 }
 
 /// A snippet's `dir` becomes a directory name under `snippets/`, so it
@@ -1557,6 +1646,42 @@ pub fn real_dir(root: &Path, rel: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Reads the collection file `rel/name.yaml` of a snapshot whose manifest
+/// may have a file list (`files`). Without one this is
+/// `read_collection_in`. With one, a file the list names must exist, a
+/// file it does not name must not exist, and a file the list leaves out
+/// reads as an empty collection when `held` says the manifest holds that
+/// collection there, and as no file otherwise.
+pub fn read_listed(
+    root: &Path,
+    rel: &str,
+    name: &str,
+    files: Option<&[String]>,
+    held: bool,
+) -> Result<Option<Vec<Value>>> {
+    let Some(files) = files else {
+        return read_collection_in(root, rel, name);
+    };
+    let path = format!("{rel}/{name}.yaml");
+    let listed = files.binary_search(&path).is_ok();
+    let found = read_collection_in(root, rel, name)?;
+    let shown = || text::printable(&root.join(&path).display().to_string());
+    match (listed, found) {
+        (true, Some(items)) => Ok(Some(items)),
+        (true, None) => bail!(
+            "{}: manifest.yaml lists this file, and the snapshot does not have it; the \
+             snapshot is incomplete, so export it again",
+            shown()
+        ),
+        (false, Some(_)) => bail!(
+            "{}: the file list of manifest.yaml does not name this file, so it does not belong \
+             to the snapshot; remove it or export again",
+            shown()
+        ),
+        (false, None) => Ok(held.then(Vec::new)),
+    }
+}
+
 /// `read_collection_if_present` for the directory `rel` below `root`,
 /// which `real_dir` checks first; a missing directory holds no file.
 pub fn read_collection_in(root: &Path, rel: &str, name: &str) -> Result<Option<Vec<Value>>> {
@@ -1635,9 +1760,83 @@ pub fn write_collection(dir: &Path, name: &str, items: &[Value]) -> Result<()> {
     std::fs::write(&path, out).with_context(|| format!("write {}", shown(&path)))
 }
 
+/// Test builds: turns a snapshot with a file list into one of the older
+/// form, which writes every file: each collection the manifest holds in a
+/// folder, a snippet, or a tenant-level API gets an empty file where it has
+/// none, and the manifest loses `files` and its marker. Tests that edit a
+/// manifest by hand into an older form start from this.
+#[cfg(test)]
+pub fn write_every_file(root: &Path) {
+    let (mut m, children) = read_manifest_marked(root).unwrap();
+    let Some(files) = m.files.take() else { return };
+    let write = |rel: String, name: &str| {
+        if files.binary_search(&format!("{rel}/{name}.yaml")).is_err() {
+            write_collection(&root.join(&rel), name, &[]).unwrap();
+        }
+    };
+    for entry in &m.folders {
+        for c in crate::client::all_collections() {
+            if m.may_hold(c.name)
+                && c.serves(&entry.name)
+                && !entry.unavailable.iter().any(|u| u == c.name)
+            {
+                write(entry.dir.clone(), c.name);
+            }
+        }
+    }
+    if let Some(snippets) = &m.snippets {
+        for entry in &snippets.exported {
+            for name in snippets.held() {
+                write(snippet_dir(&entry.dir), name);
+            }
+        }
+    }
+    for entry in m.tenant.iter().flatten() {
+        for c in entry.collections.iter().filter(|c| entry.holds(c)) {
+            write(tenant_dir(&entry.api), c);
+        }
+    }
+    write_manifest_marked(root, &m, children).unwrap();
+}
+
+/// Test builds: reads a collection file. A missing file that the file
+/// list of the snapshot's manifest (`files`, found one or two directories
+/// up) leaves out reads as empty where the manifest holds the collection,
+/// as `read_listed` reads it.
 #[cfg(test)]
 pub fn read_collection(dir: &Path, name: &str) -> Result<Vec<Value>> {
     let path = collection_path(dir, name);
+    if !path.exists() {
+        for root in dir.ancestors().skip(1).take(2) {
+            if !root.join(MANIFEST).exists() {
+                continue;
+            }
+            let m = read_manifest(root)?;
+            let Some(files) = &m.files else { break };
+            let rel = dir
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let held = if let Some(api) = rel.strip_prefix("tenant/") {
+                m.tenant_entry(api).is_some_and(|e| e.holds(name))
+            } else if let Some(d) = rel.strip_prefix("snippets/") {
+                m.snippets.as_ref().is_some_and(|s| {
+                    s.exported.iter().any(|e| e.dir == d) && s.held().contains(&name)
+                })
+            } else {
+                m.folders.iter().find(|f| f.dir == rel).is_some_and(|f| {
+                    m.may_hold(name)
+                        && !f.unavailable.iter().any(|u| u == name)
+                        && crate::client::collection_named(name)
+                            .is_some_and(|(_, c)| c.serves(&f.name))
+                })
+            };
+            if held && files.binary_search(&format!("{rel}/{name}.yaml")).is_err() {
+                return Ok(Vec::new());
+            }
+        }
+    }
     let raw = read_file(&path)?
         .ok_or_else(not_found)
         .with_context(|| format!("read {}", shown(&path)))?;
@@ -2598,6 +2797,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            files: None,
         };
         write_manifest(&dir, &m).unwrap();
         let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
@@ -2764,6 +2964,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            files: None,
         };
         let dir = scratch_dir("manifest");
         write_manifest(&dir, &m).unwrap();
@@ -3160,7 +3361,7 @@ mod tests {
         assert!(!marker(json!({"folder": 1, "name": "rbi"}), "Shared"));
         assert!(!marker(json!("rbi"), "Shared"));
 
-        let mut m = manifest_with_folders(&["Shared"]);
+        let mut m = super::tests::manifest_with_folders(&["Shared"]);
         let item = json!({"folder": "Shared", "name": "rbi", "policy_type": "Security"});
         assert!(!m.is_marker(&item, "Shared"), "no snippet data, no marker");
         m.snippets = Some(snippet_data());
@@ -3486,7 +3687,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn manifest_with_folders(folders: &[&str]) -> Manifest {
+    pub(super) fn manifest_with_folders(folders: &[&str]) -> Manifest {
         Manifest {
             tsg_id: "1".into(),
             exported_at: "2026-12-04T10:20:30Z".into(),
@@ -3502,6 +3703,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            files: None,
         }
     }
 
@@ -4002,6 +4204,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            files: None,
         };
         write_manifest_marked(&dir, &m, true).unwrap();
         assert_eq!(read_manifest_marked(&dir).unwrap(), (m.clone(), false));
@@ -4268,5 +4471,215 @@ mod fix34bsec {
             }
         }
         assert!(leaked.is_empty(), "a secret URL was kept as: {leaked:?}");
+    }
+}
+
+#[cfg(test)]
+mod files_list {
+    use super::*;
+    use crate::json::json;
+
+    /// `from_value` checks the file list, so a manifest that names a file
+    /// outside the snapshot does not load.
+    #[test]
+    fn mut35_a_manifest_whose_file_list_leaves_the_snapshot_does_not_load() {
+        let good = listed(&["Shared/tags.yaml"]);
+        let text = yaml::emit(&good.to_value());
+        Manifest::from_value(&yaml::parse(&text).unwrap()).unwrap();
+        let bad = text.replace("  - Shared/tags.yaml\n", "  - ../tags.yaml\n");
+        assert_ne!(bad, text);
+        let e = Manifest::from_value(&yaml::parse(&bad).unwrap()).unwrap_err();
+        assert!(format!("{e:#}").contains("files[0]"), "{e:#}");
+    }
+
+    /// A file directly in a directory counts only when a `/` follows the
+    /// directory name: `tenant/airsx.yaml` is no file of `tenant/airs`.
+    #[test]
+    fn mut35_a_file_list_names_a_file_in_a_directory_only_after_a_slash() {
+        let m = listed(&["tenant/airsx.yaml"]);
+        check_files(&m).unwrap();
+        assert!(m.lists_files_in("tenant"));
+        assert!(!m.lists_files_in("tenant/airs"));
+    }
+
+    fn listed(files: &[&str]) -> Manifest {
+        let mut m = super::tests::manifest_with_folders(&["Shared"]);
+        m.collections = vec!["addresses".into(), "tags".into()];
+        m.files = Some(files.iter().map(|f| f.to_string()).collect());
+        m
+    }
+
+    /// The file list goes with a marker entry that an older reader
+    /// refuses, and key and marker must come together.
+    #[test]
+    fn a_file_list_round_trips_with_a_marker_that_an_older_reader_refuses() {
+        let m = listed(&["Shared/tags.yaml"]);
+        let text = yaml::emit(&m.to_value());
+        assert!(text.contains("files:\n  - Shared/tags.yaml\n"), "{text}");
+        let marker = format!("  - api: {FILES_MARKER}\n    collections: []\n");
+        assert!(text.contains(&marker), "{text}");
+        let back = Manifest::from_value(&yaml::parse(&text).unwrap()).unwrap();
+        assert_eq!(back, m);
+        assert!(
+            back.tenant.is_none(),
+            "a list of markers alone is no tenant data"
+        );
+
+        let mut old = m.clone();
+        old.files = None;
+        old.tenant = Some(vec![TenantEntry {
+            api: FILES_MARKER.into(),
+            collections: Vec::new(),
+            unavailable: Vec::new(),
+        }]);
+        let e = check_tenant(&old).unwrap_err();
+        assert!(e.to_string().contains("not a plain name"), "{e}");
+
+        let no_marker = text.replace(&format!("tenant:\n{marker}"), "");
+        let e = Manifest::from_value(&yaml::parse(&no_marker).unwrap()).unwrap_err();
+        assert!(format!("{e:#}").contains("has `files` and lacks"), "{e:#}");
+        let no_key = text.replace("files:\n  - Shared/tags.yaml\n", "");
+        let e = Manifest::from_value(&yaml::parse(&no_key).unwrap()).unwrap_err();
+        assert!(format!("{e:#}").contains("lacks `files`"), "{e:#}");
+    }
+
+    /// An entry can name only a collection file inside the snapshot.
+    #[test]
+    fn a_file_list_names_only_collection_files_inside_the_snapshot() {
+        for good in [
+            &["Shared/tags.yaml"][..],
+            &["Shared/addresses.yaml", "Shared/tags.yaml"],
+            &["snippets/s/tags.yaml", "tenant/airs/topics.yaml"],
+            &[],
+        ] {
+            check_files(&listed(good)).unwrap();
+        }
+        for bad in [
+            &["../x.yaml"][..],
+            &["Shared/../tags.yaml"],
+            &["/etc/x.yaml"],
+            &["tags.yaml"],
+            &["Shared/tags.json"],
+            &["Shared/.yaml"],
+            &["Shared/x/tags.yaml"],
+            &["snippets/s/x/tags.yaml"],
+            &["Shared//tags.yaml"],
+            &["Shared/tags.yaml", "Shared/addresses.yaml"],
+            &["Shared/tags.yaml", "Shared/tags.yaml"],
+            &["Shared\\tags.yaml"],
+        ] {
+            assert!(check_files(&listed(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A listed file must exist, an unlisted one must not, and an
+    /// unlisted missing file is empty only where the manifest holds
+    /// the collection.
+    #[test]
+    fn a_listed_file_must_exist_and_an_unlisted_one_reads_as_empty_or_absent() {
+        let base = crate::scratch::Scratch::new("files-list-read");
+        write_collection(&base.join("Shared"), "tags", &[json!({"name": "t"})]).unwrap();
+        let files = vec!["Shared/tags.yaml".to_string()];
+        let read = |name: &str, held: bool| read_listed(&base, "Shared", name, Some(&files), held);
+        assert_eq!(read("tags", true).unwrap().unwrap().len(), 1);
+        assert_eq!(read("addresses", true).unwrap(), Some(Vec::new()));
+        assert_eq!(read("addresses", false).unwrap(), None);
+        assert_eq!(
+            read_listed(&base, "Other", "addresses", Some(&files), true).unwrap(),
+            Some(Vec::new()),
+            "a folder without a directory holds nothing"
+        );
+
+        write_collection(&base.join("Shared"), "addresses", &[]).unwrap();
+        let e = read("addresses", true).unwrap_err().to_string();
+        assert!(e.contains("does not name this file"), "{e}");
+        assert!(read_listed(&base, "Shared", "addresses", None, true)
+            .unwrap()
+            .is_some());
+
+        std::fs::remove_file(base.join("Shared/tags.yaml")).unwrap();
+        let e = read("tags", true).unwrap_err().to_string();
+        assert!(
+            e.contains("lists this file, and the snapshot does not have it"),
+            "{e}"
+        );
+    }
+
+    /// `expects_files_in` follows the file list, so a folder whose
+    /// collections are all empty needs no directory.
+    #[test]
+    fn a_folder_needs_a_directory_only_when_the_list_names_a_file_in_it() {
+        let m = listed(&["Shared/tags.yaml", "snippets/s/tags.yaml"]);
+        assert!(m.expects_files_in(&m.folders[0]));
+        assert!(m.lists_files_in("snippets/s"));
+        assert!(!m.lists_files_in("snippets"));
+        assert!(!m.lists_files_in("Share"));
+        let none = listed(&[]);
+        assert!(!none.expects_files_in(&none.folders[0]));
+    }
+}
+
+#[cfg(test)]
+mod rev35sec {
+    use super::*;
+
+    fn with_list() -> Manifest {
+        let mut m = super::tests::manifest_with_folders(&["Shared"]);
+        m.collections = vec!["tags".into()];
+        m.files = Some(Vec::new());
+        m
+    }
+
+    /// Security review of the file list: `Snapshot::open` checked every
+    /// `tenant/<api>` directory with `real_dir` before it read
+    /// `left_out.yaml` there. With a file list it checks only a directory
+    /// the list names a file in, so an API whose collections are all
+    /// empty gets no check, and `read_left_out` follows a symbolic link
+    /// put in the place of `tenant/<api>` to a file outside the snapshot.
+    /// Rule: every directory inside a snapshot is checked with `real_dir`
+    /// before a file in it is read.
+    #[cfg(unix)]
+    #[test]
+    fn rev35sec_left_out_is_not_read_through_a_linked_tenant_directory() {
+        let base = crate::scratch::Scratch::new("rev35sec-left-out-link");
+        let root = base.join("snap");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("left_out.yaml"), "topics:\n  - forged\n").unwrap();
+        let mut m = with_list();
+        m.without_predefined = Some(Vec::new());
+        m.tenant = Some(vec![TenantEntry {
+            api: "airs".into(),
+            collections: vec!["topics".into(), "profiles".into()],
+            unavailable: Vec::new(),
+        }]);
+        std::fs::create_dir_all(root.join("tenant")).unwrap();
+        write_manifest(&root, &m).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("tenant/airs")).unwrap();
+        let opened = crate::diff::Snapshot::open(&root);
+        assert!(
+            opened.is_err(),
+            "a linked tenant/airs was accepted and its left_out.yaml read from outside the snapshot"
+        );
+    }
+
+    /// Security review of the file list: a manifest with `files` and no
+    /// `collections` (the form of a snapshot from before item 11) reads
+    /// every missing file of the seven first collections as an empty
+    /// collection, where without `files` such a file is a `?` line and
+    /// never a delete. No export writes `files` without `collections`, so
+    /// such a manifest is a hand edit, and an ordinary import of it plans
+    /// the delete of every address, tag, and rule of every folder. The
+    /// combination should not load.
+    #[test]
+    fn rev35sec_a_file_list_without_collections_is_refused() {
+        let mut m = with_list();
+        m.collections = Vec::new();
+        let text = yaml::emit(&m.to_value());
+        let loaded = Manifest::from_value(&yaml::parse(&text).unwrap());
+        assert!(
+            loaded.is_err(),
+            "a file list without `collections` loads, so every missing file reads as empty"
+        );
     }
 }

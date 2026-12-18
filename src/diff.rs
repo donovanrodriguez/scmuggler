@@ -485,7 +485,10 @@ impl Snapshot {
         let (manifest, filter_children) = snapshot::read_manifest_marked(root)?;
         let shown = printable(&root.display().to_string());
         for folder in &manifest.folders {
-            if manifest.expects_files_in(folder) && !snapshot::real_dir(root, &folder.dir)? {
+            // `real_dir` runs for every place, so a linked directory is
+            // refused also where no file is listed in it.
+            let present = snapshot::real_dir(root, &folder.dir)?;
+            if manifest.expects_files_in(folder) && !present {
                 bail!(
                     "{shown}: manifest.yaml lists folder {}, but the snapshot has no directory \
                      {} for it; the snapshot is incomplete, so export it again",
@@ -494,8 +497,11 @@ impl Snapshot {
                 );
             }
         }
+        let listed = |rel: &str| manifest.files.is_none() || manifest.lists_files_in(rel);
         for snippet in manifest.snippets.iter().flat_map(|s| &s.exported) {
-            if !snapshot::real_dir(root, &snapshot::snippet_dir(&snippet.dir))? {
+            let rel = snapshot::snippet_dir(&snippet.dir);
+            let present = snapshot::real_dir(root, &rel)?;
+            if listed(&rel) && !present {
                 bail!(
                     "{shown}: manifest.yaml lists the snippet {}, but the snapshot has no \
                      directory {} for it; the snapshot is incomplete, so export it again",
@@ -505,7 +511,9 @@ impl Snapshot {
             }
         }
         for entry in manifest.tenant.iter().flatten().filter(|t| t.has_dir()) {
-            if !snapshot::real_dir(root, &snapshot::tenant_dir(&entry.api))? {
+            let rel = snapshot::tenant_dir(&entry.api);
+            let present = snapshot::real_dir(root, &rel)?;
+            if listed(&rel) && !present {
                 bail!(
                     "{shown}: manifest.yaml lists tenant-level config of {}, but the snapshot has \
                      no directory {} for it; the snapshot is incomplete, so export it again",
@@ -1016,7 +1024,13 @@ impl Snapshot {
     /// error.
     fn items(&self, entry: &FolderEntry, name: &str) -> Result<Option<Vec<Value>>> {
         match &self.source {
-            Source::Dir(root) => snapshot::read_collection_in(root, &entry.dir, name),
+            Source::Dir(root) => {
+                let held = self.manifest.may_hold(name)
+                    && !entry.unavailable.iter().any(|u| u == name)
+                    && client::collection_named(name).is_some_and(|(_, c)| c.serves(&entry.name));
+                let files = self.manifest.files.as_deref();
+                snapshot::read_listed(root, &entry.dir, name, files, held)
+            }
             Source::Memory(files) => Ok(files.get(&(entry.dir.clone(), name.to_string())).cloned()),
         }
     }
@@ -1039,7 +1053,9 @@ impl Snapshot {
     fn snippet_items(&self, entry: &SnippetEntry, name: &str) -> Result<Vec<Value>> {
         let dir = snapshot::snippet_dir(&entry.dir);
         let found = match &self.source {
-            Source::Dir(root) => snapshot::read_collection_in(root, &dir, name)?,
+            Source::Dir(root) => {
+                snapshot::read_listed(root, &dir, name, self.manifest.files.as_deref(), true)?
+            }
             Source::Memory(files) => files.get(&(dir, name.to_string())).cloned(),
         };
         found.with_context(|| {
@@ -1124,7 +1140,9 @@ impl Snapshot {
         }
         let dir = snapshot::tenant_dir(api.name);
         let found = match &self.source {
-            Source::Dir(root) => snapshot::read_collection_in(root, &dir, c.name)?,
+            Source::Dir(root) => {
+                snapshot::read_listed(root, &dir, c.name, self.manifest.files.as_deref(), true)?
+            }
             Source::Memory(files) => files.get(&(dir, c.name.to_string())).cloned(),
         };
         let items = found.with_context(|| {
@@ -4473,6 +4491,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            files: None,
         };
         Snapshot::pulled(
             shown,
@@ -4837,6 +4856,7 @@ mod tests {
         let snap = base.join("snap");
         let (mut exporter, _) = tenant.client(&["Shared"]);
         export::export(&mut exporter, "tsg-lab", &snap, &["Shared".to_string()]).unwrap();
+        snapshot::write_every_file(&snap);
         let old = "exported_at: \"2026-12-04T00:00:00Z\"\nfolders:\n  - Shared\n\
                    tool_version: \"0.1.0\"\ntsg_id: tsg-lab\n";
         std::fs::write(snap.join("manifest.yaml"), old).unwrap();
@@ -5273,7 +5293,7 @@ mod tests {
         let (result, out) = run_with(a.to_str().unwrap(), b.to_str().unwrap(), &[], Vec::new());
         let e = result.unwrap_err().to_string();
         assert!(
-            e.contains("lists the collection tags, but folder Shared has no file"),
+            e.contains("Shared/tags.yaml: manifest.yaml lists this file, and the snapshot"),
             "{e}"
         );
         assert_eq!(out, "");
@@ -5729,7 +5749,7 @@ mod tests {
         let (result, _) = run_with(side, side, &[], Vec::new());
         let err = format!("{:#}", result.unwrap_err());
         assert!(
-            err.contains("lists the snippet s, but the snapshot has no security-rules file for it"),
+            err.contains("snippets/s/security-rules.yaml: manifest.yaml lists this file"),
             "{err}"
         );
     }
@@ -6358,6 +6378,7 @@ mod tests {
             let snap = base.join("snap");
             let (mut exporter, _) = tenant.client(&["Shared"]);
             export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+            snapshot::write_every_file(&snap);
             // An older export wrote no `tenant` key at all.
             let manifest = snap.join("manifest.yaml");
             let text = std::fs::read_to_string(&manifest).unwrap();
@@ -6607,6 +6628,7 @@ mod tests {
                 converted_from: None,
                 snippet_filter: Vec::new(),
                 without_predefined: None,
+                files: None,
             };
             let mut files: Vec<(String, &'static str, Vec<Value>)> = EXPORT_PATHS
                 .iter()
@@ -6851,6 +6873,7 @@ mod tests {
                 converted_from: None,
                 snippet_filter: Vec::new(),
                 without_predefined: None,
+                files: None,
             };
             Snapshot::pulled(
                 shown,
@@ -8991,5 +9014,67 @@ mod tests {
             );
             assert!(result.unwrap(), "{out}");
         }
+    }
+}
+
+#[cfg(test)]
+mod rev35 {
+    use super::*;
+    use crate::scratch::Scratch;
+    use crate::snapshot::{FolderEntry, Manifest, TenantEntry};
+
+    /// Review of the empty-file change. The `left_out.yaml` of a tenant
+    /// API is read from `tenant/<api>`, and before the change
+    /// `Snapshot::open` refused that directory when it was a symbolic
+    /// link (`real_dir`). With a file list that names no collection file
+    /// of the API (every collection is empty, the usual case for DLP,
+    /// whose objects are all predefined), the directory is no longer
+    /// checked, so `left_out.yaml` is read through a link from outside the
+    /// snapshot.
+    #[cfg(unix)]
+    #[test]
+    fn rev35_a_linked_tenant_directory_with_only_left_out_is_refused() {
+        let base = Scratch::new("rev35-linked-left-out");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("left_out.yaml"), "profiles: []\ntopics: []\n").unwrap();
+        let snap = base.join("snap");
+        std::fs::create_dir_all(snap.join("tenant")).unwrap();
+        std::os::unix::fs::symlink(&outside, snap.join("tenant/airs")).unwrap();
+        let m = Manifest {
+            tsg_id: "1".into(),
+            exported_at: "2026-12-04T10:20:30Z".into(),
+            tool_version: "0.1.0".into(),
+            folders: Vec::<FolderEntry>::new(),
+            skipped_folders: Vec::new(),
+            filter: Vec::new(),
+            ordered_collections: Vec::new(),
+            collections: vec!["tags".into()],
+            before_discovery: false,
+            snippets: None,
+            tenant: Some(vec![TenantEntry {
+                api: "airs".into(),
+                collections: vec!["topics".into(), "profiles".into()],
+                unavailable: Vec::new(),
+            }]),
+            converted_from: None,
+            snippet_filter: Vec::new(),
+            without_predefined: Some(Vec::new()),
+            files: Some(Vec::new()),
+        };
+        // The control: the same snapshot in the older form, without a file
+        // list, is refused for the link.
+        let older = Manifest {
+            files: None,
+            ..m.clone()
+        };
+        snapshot::write_manifest(&snap, &older).unwrap();
+        assert!(Snapshot::open(&snap).is_err(), "the older form is refused");
+        snapshot::write_manifest(&snap, &m).unwrap();
+        let result = Snapshot::open(&snap);
+        assert!(
+            result.is_err(),
+            "tenant/airs is a link out of the snapshot and its left_out.yaml was read"
+        );
     }
 }

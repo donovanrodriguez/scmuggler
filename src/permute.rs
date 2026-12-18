@@ -4413,7 +4413,11 @@ mod predefined {
         assert!(addresses.contains("name: own\n"), "{addresses}");
         // The copy a folder lists of a custom snippet's object stays.
         assert!(addresses.contains("name: in-snip\n"), "{addresses}");
-        assert!(!text(&files, "All/tags.yaml").contains("shipped-tag"));
+        let tags = files
+            .get("All/tags.yaml")
+            .map(|b| String::from_utf8_lossy(b).into_owned());
+        assert!(!tags.unwrap_or_default().contains("shipped-tag"));
+
         // The marker of the shipped snippet stays where the rules sit, and
         // the rule still names the shipped address.
         let rules = text(&files, "Mid/security-rules.yaml");

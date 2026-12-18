@@ -6,6 +6,13 @@ and reads.
 
 A snapshot is a directory with `manifest.yaml` and one directory per folder,
 which holds one YAML file per collection (`Shared/addresses.yaml`, and so on).
+Since the change after item 34, `export` and `convert` write a collection
+file only when the collection holds an object, and the manifest's `files`
+list names every file they wrote. A collection the manifest lists for a
+place and whose file `files` leaves out is empty there, so a folder,
+snippet, or tenant-level API whose collections are all empty has no
+directory at all. A snapshot without `files`, written by an older version,
+has a file for every collection, empty ones included, and reads as before.
 The directory `snippets` holds one directory per snippet with one file per
 collection (`tags.yaml`, `security-rules.yaml`, and so on).
 The directory `tenant` holds the config that belongs to no folder, with one
@@ -83,7 +90,8 @@ tsg_id: "1234567890"
 | Key | Meaning |
 |---|---|
 | `tsg_id`, `exported_at`, `tool_version` | The tenant, the time of the export in UTC, and the scmuggler version |
-| `collections` | Every collection the export asked for. A listed collection must have a file in each folder that has it, unless it is `unavailable` there |
+| `collections` | Every collection the export asked for. In a snapshot without `files`, a listed collection must have a file in each folder that has it, unless it is `unavailable` there. With `files`, the collection is empty where `files` names no file of it |
+| `files` | The path of every collection file the snapshot holds, below the snapshot root (`Shared/tags.yaml`, `snippets/<dir>/tags.yaml`, `tenant/<api>/topics.yaml`), sorted. A file the list names must exist and a collection file it does not name must not, so a lost file stops `diff` and `import` with an error and is never read as an empty collection. `left_out.yaml` is not listed. The `tenant` list also holds the entry `Empty_Files_Left_Out` with no collections, which makes a scmuggler from before this key refuse the manifest; a manifest with one of the two and not the other does not load |
 | `folders` | One entry per exported folder, parents first. A folder that has none of the exported collections is listed too and has no directory |
 | `folders[].name` | The folder's name in the tenant's config API |
 | `folders[].dir` | Its directory in the snapshot |

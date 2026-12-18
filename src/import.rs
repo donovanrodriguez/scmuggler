@@ -6457,6 +6457,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            files: None,
         }
     }
 
@@ -13979,6 +13980,7 @@ mod tests {
                 converted_from: Some("panorama".to_string()),
                 snippet_filter: Vec::new(),
                 without_predefined: None,
+                files: None,
                 ..manifest("tsg-src", &[F])
             };
             side_with("snap", manifest, files).0
@@ -14959,6 +14961,7 @@ mod tests {
                 converted_from: Some("panorama".to_string()),
                 snippet_filter: Vec::new(),
                 without_predefined: None,
+                files: None,
                 ..manifest("tsg-src", &["All", F])
             };
             let wanted = side_with("snap", manifest, wanted).0;
@@ -16415,6 +16418,7 @@ mod tests {
         fn a_snapshot_without_tenant_data_never_deletes_the_tenant_config() {
             let base = Scratch::new("import-tenant-older");
             let snap = exported(&base, &[], &[]);
+            crate::snapshot::write_every_file(&snap);
             let manifest = snap.join("manifest.yaml");
             let text = std::fs::read_to_string(&manifest).unwrap();
             let (at, end) = (
@@ -24211,9 +24215,13 @@ mod tests {
             )
         }
 
+        /// The text of a file, or `[]` for a collection whose empty file the
+        /// snapshot's file list leaves out.
         fn file(snap: &Path, collection: &str) -> String {
-            let path = snap.join("tenant/sdwan").join(format!("{collection}.yaml"));
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            let dir = snap.join("tenant/sdwan");
+            let items = crate::snapshot::read_collection(&dir, collection)
+                .unwrap_or_else(|e| panic!("{}/{collection}: {e}", dir.display()));
+            crate::yaml::emit(&Value::Array(items))
         }
 
         const NAT_RULE: &str =
@@ -24384,9 +24392,9 @@ mod tests {
             let locked = || with("serviceendpoints", "is_sase", json!(true));
             let (mut exporter, _) = lab(&[locked(), unnamed()]);
             export::export_default(&mut exporter, "tsg-lab", &dir, &[], &[], &[]).unwrap();
-            let file =
-                std::fs::read_to_string(dir.join("tenant/sdwan/serviceendpoints.yaml")).unwrap();
-            assert_eq!(file, "[]\n");
+            assert!(!dir.join("tenant/sdwan/serviceendpoints.yaml").exists());
+            let m = crate::snapshot::read_manifest(&dir).unwrap();
+            assert!(m.tenant_entry("sdwan").unwrap().holds("serviceendpoints"));
 
             let unlocked = with("serviceendpoints", "is_sase", json!(false));
             let (importer, _) = lab(&[unlocked, unnamed()]);
