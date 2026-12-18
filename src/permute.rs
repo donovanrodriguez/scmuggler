@@ -113,6 +113,7 @@ fn import_with(sim: &Sim, from: &Path, apply: bool, snippets: &[String]) -> Impo
         snippets,
         with_predefined: false,
         override_inherited: false,
+        use_inherited: false,
     };
     let mode = match apply {
         true => Mode::Apply(Consent::Yes),
@@ -4359,6 +4360,7 @@ mod predefined {
             snippets: &[],
             with_predefined,
             override_inherited: false,
+            use_inherited: false,
         };
         let mode = match apply {
             true => Mode::Apply(Consent::Yes),

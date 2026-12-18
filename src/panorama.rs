@@ -8349,6 +8349,7 @@ mod tests {
             snippets: &[],
             with_predefined: false,
             override_inherited: false,
+            use_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -8388,6 +8389,7 @@ mod tests {
             snippets: &[],
             with_predefined: false,
             override_inherited: false,
+            use_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -8834,6 +8836,7 @@ mod tests {
             snippets: &[],
             with_predefined: false,
             override_inherited: false,
+            use_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -9918,6 +9921,7 @@ mod tests {
             snippets: &[],
             with_predefined: false,
             override_inherited: false,
+            use_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -10002,6 +10006,7 @@ mod tests {
             snippets: &[],
             with_predefined: false,
             override_inherited: false,
+            use_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -11723,6 +11728,7 @@ mod review25 {
             snippets: &[],
             with_predefined: false,
             override_inherited: false,
+            use_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -13169,6 +13175,7 @@ mod sec_review_1215 {
             snippets: &[],
             with_predefined: false,
             override_inherited: false,
+            use_inherited: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -14046,6 +14053,7 @@ mod inherited33 {
             snippets: &[],
             with_predefined: false,
             override_inherited: false,
+            use_inherited: false,
         }
     }
 
@@ -14187,8 +14195,9 @@ mod inherited33 {
             plan.contains(
                 "? Existing/addresses: 1 object(s) (`Y`) that the tenant lists in this folder \
                  from a folder above or a snippet with other content; creating them here would \
-                 override those, so they are not created (--override-inherited creates them), \
-                 and what names them is held back\n"
+                 override those, so they are not created (--override-inherited creates them, \
+                 --use-inherited plans what names them with the tenant's object), and what \
+                 names them is held back\n"
             ),
             "{plan}"
         );
@@ -14226,6 +14235,7 @@ mod inherited33 {
         let dir = written(&base, &full(), &opts(Some("Existing")));
         let limits = Limits {
             override_inherited: true,
+            use_inherited: false,
             ..plain()
         };
         let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
@@ -14539,6 +14549,7 @@ mod inherited33 {
         );
         let limits = Limits {
             override_inherited: true,
+            use_inherited: false,
             ..plain()
         };
         let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
@@ -14557,9 +14568,331 @@ mod inherited33 {
         let (_, text) = diff_of(&sim, &dir);
         assert!(
             text.contains(
-                "  named by `Existing/address-groups/G1`, which an import holds back too\n"
+                "  named by `Existing/address-groups/G1`, which an import holds back too unless \
+                 --use-inherited is given\n"
             ),
             "{text}"
+        );
+    }
+
+    /// Security review of `--use-inherited` (rev40).
+    mod rev40_sec {
+        use super::*;
+
+        fn use_limits() -> Limits<'static> {
+            Limits {
+                use_inherited: true,
+                ..plain()
+            }
+        }
+
+        /// A provider from a predefined snippet with other content: a write
+        /// that names it is planned under `--use-inherited`, so the note
+        /// must say that its content can change with content updates, as
+        /// the docs promise for a predefined provider.
+        #[test]
+        fn rev40_sec_a_predefined_provider_of_other_content_says_it_can_change() {
+            let base = Scratch::new("rev40-sec-predefined");
+            let sim = bare_tenant();
+            sim.add_predefined_snippet("pre");
+            sim.attach("ngfw-shared", "pre");
+            sim.seed(
+                "addresses",
+                Home::snippet("pre"),
+                &json!({"name": "S", "fqdn": "other.example.com"}),
+            );
+            sim.know(["S", "G1"].map(str::to_string));
+            let dir = written(
+                &base,
+                &config(&["S"], &groups(&[("G1", &["S"])])),
+                &opts(Some("Existing")),
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &use_limits());
+            assert!(
+                plan.contains("create Existing/address-groups/G1\n"),
+                "{plan}"
+            );
+            assert!(plan.contains("content updates"), "{plan}");
+        }
+
+        /// The write that is planned to use the tenant's object gets no line
+        /// of its own: the plan names only the provided objects, so a rule
+        /// or group that now resolves to the tenant's content is not told
+        /// apart from one that resolves to its own.
+        #[test]
+        fn rev40_sec_each_write_that_uses_the_tenants_object_is_named() {
+            let base = Scratch::new("rev40-sec-per-write");
+            let sim = tenant(true);
+            let dir = written(
+                &base,
+                &config(&["Y"], &groups(&[("G1", &["Y"])])),
+                &opts(Some("Existing")),
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &use_limits());
+            assert!(
+                plan.contains("create Existing/address-groups/G1\n"),
+                "{plan}"
+            );
+            assert!(
+                plan.lines()
+                    .any(|l| l.starts_with('?') && l.contains("G1") && l.contains("`Y`")),
+                "{plan}"
+            );
+        }
+
+        /// Past three provided objects the note says `and N more`, so an
+        /// object a write now resolves to the tenant's content is named
+        /// nowhere in the plan.
+        #[test]
+        fn rev40_sec_a_provided_object_past_the_first_three_is_still_named() {
+            let base = Scratch::new("rev40-sec-fourth");
+            let sim = bare_tenant();
+            for n in ["A1", "A2", "A3", "A4"] {
+                sim.seed(
+                    "addresses",
+                    Home::folder("All"),
+                    &json!({"name": n, "fqdn": "wide.example.com"}),
+                );
+            }
+            sim.know(["A1", "A2", "A3", "A4", "G1"].map(str::to_string));
+            let dir = written(
+                &base,
+                &config(&["A1", "A2", "A3", "A4"], &groups(&[("G1", &["A4"])])),
+                &opts(Some("Existing")),
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &use_limits());
+            assert!(
+                plan.contains("create Existing/address-groups/G1\n"),
+                "{plan}"
+            );
+            assert!(
+                plan.lines().any(|l| l.starts_with('?') && l.contains("A4")),
+                "{plan}"
+            );
+        }
+
+        /// The plan does not show what the tenant's object holds, so the
+        /// user cannot see from the plan that the write will match another
+        /// address (or more group members, fewer profiles) than in Panorama.
+        /// `diff` shows it; the plan of `--use-inherited` should too.
+        #[test]
+        fn rev40_sec_the_plan_shows_the_content_the_write_will_use() {
+            let base = Scratch::new("rev40-sec-content");
+            let sim = tenant(true);
+            let dir = written(
+                &base,
+                &config(&["Y"], &groups(&[("G1", &["Y"])])),
+                &opts(Some("Existing")),
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &use_limits());
+            assert!(plan.contains("other.example.com"), "{plan}");
+        }
+
+        /// Control: the partner clash stays held back under
+        /// `--use-inherited`, and so does what names that write.
+        #[test]
+        fn rev40_sec_ok_a_partner_clash_stays_held_back() {
+            let base = Scratch::new("rev40-sec-partner");
+            let sim = tenant(true);
+            sim.know(["G3", "G5"].map(str::to_string));
+            let dir = written(
+                &base,
+                &config(&["P"], &groups(&[("G3", &["P"]), ("G5", &["G3"])])),
+                &opts(Some("Existing")),
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &use_limits());
+            assert!(!plan.contains("create Existing/addresses/P\n"), "{plan}");
+            assert!(
+                !plan.contains("create Existing/address-groups/G3\n"),
+                "{plan}"
+            );
+            assert!(
+                !plan.contains("create Existing/address-groups/G5\n"),
+                "{plan}"
+            );
+        }
+    }
+
+    /// Bug review of the `--use-inherited` change (2026-12-18).
+    mod rev40_bugs {
+        use super::*;
+
+        fn using() -> Limits<'static> {
+            Limits {
+                use_inherited: true,
+                ..plain()
+            }
+        }
+
+        /// A folder the tenant lacks: the provider is the tenant's object
+        /// of the nearest folder above, and the group that names `Y` is
+        /// created, applied, and a second run creates nothing more.
+        #[test]
+        fn rev40_use_inherited_in_a_new_folder_creates_the_referrer_once() {
+            let base = Scratch::new("rev40-new-folder");
+            let sim = tenant(false);
+            let dir = written(
+                &base,
+                &config(&["Y"], &groups(&[("G1", &["Y"])])),
+                &opts(Some("Existing")),
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &using());
+            assert!(
+                plan.contains("create Existing/address-groups/G1\n"),
+                "{plan}"
+            );
+            assert!(!plan.contains("create Existing/addresses/Y\n"), "{plan}");
+            let applied = import_of(&sim, &dir, Mode::Apply(Consent::Yes), &using());
+            assert!(!applied.contains("FAILED"), "{applied}");
+            let again = import_of(&sim, &dir, Mode::DryRun, &using());
+            assert!(!again.contains("\ncreate "), "{again}");
+        }
+
+        /// A write in a lower converted folder that names an object its
+        /// parent group defines, which a tenant folder above provides with
+        /// other content, is planned and names the tenant's object.
+        #[test]
+        fn rev40_use_inherited_a_child_folder_write_names_the_tenants_object() {
+            let base = Scratch::new("rev40-child");
+            let sim = tenant(true);
+            let root = xml::parse(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'><address><entry name='Y'><fqdn>y.example.com</fqdn></entry>\
+                 </address></entry><entry name='DGC'><address-group><entry name='C1'><static>\
+                 <member>Y</member></static></entry></address-group></entry></device-group>\
+                 </entry></devices><readonly><devices><entry name='localhost.localdomain'>\
+                 <device-group><entry name='DGC'><parent-dg>DG</parent-dg></entry>\
+                 </device-group></entry></devices></readonly></config>",
+            )
+            .unwrap();
+            let dir = written(&base, &root, &opts(Some("Existing")));
+            let held = import_of(&sim, &dir, Mode::DryRun, &plain());
+            assert!(!held.contains("create DGC/address-groups/C1\n"), "{held}");
+            let plan = import_of(&sim, &dir, Mode::DryRun, &using());
+            assert!(plan.contains("create DGC/address-groups/C1\n"), "{plan}");
+            let applied = import_of(&sim, &dir, Mode::Apply(Consent::Yes), &using());
+            assert!(!applied.contains("FAILED"), "{applied}");
+        }
+
+        /// With `--use-inherited` a converted write is bound to an object of
+        /// a predefined snippet, whose content can change with content
+        /// updates; the note of other content says nothing of it, while
+        /// the docs say the line does.
+        #[test]
+        fn rev40_use_inherited_on_a_predefined_provider_says_it_can_change() {
+            let base = Scratch::new("rev40-predefined");
+            let sim = bare_tenant();
+            sim.add_predefined_snippet("pre");
+            sim.attach("ngfw-shared", "pre");
+            sim.seed(
+                "addresses",
+                Home::snippet("pre"),
+                &json!({"name": "S", "fqdn": "other.example.com"}),
+            );
+            let dir = written(
+                &base,
+                &config(&["S"], &groups(&[("G1", &["S"])])),
+                &opts(Some("Existing")),
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &using());
+            assert!(
+                plan.contains("create Existing/address-groups/G1\n"),
+                "{plan}"
+            );
+            assert!(
+                plan.contains("? Existing/addresses: 1 object(s) (`S`)")
+                    && plan.contains("can change with content updates"),
+                "{plan}"
+            );
+        }
+
+        /// `diff` has no flag, and its line under a `~` of other content in
+        /// the same collection says an import holds the referrers back,
+        /// which `import --use-inherited` does not do.
+        #[test]
+        fn rev40_the_diff_line_of_other_content_does_not_claim_every_import_holds_back() {
+            let base = Scratch::new("rev40-diff-text");
+            let sim = tenant(true);
+            let dir = written(
+                &base,
+                &config(&["Y"], &groups(&[("G1", &["Y"])])),
+                &opts(Some("Existing")),
+            );
+            let (_, text) = diff_of(&sim, &dir);
+            let line = text
+                .lines()
+                .find(|l| l.contains("named by") && l.contains("G1"))
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(
+                !line.ends_with("which an import holds back too")
+                    || line.contains("--use-inherited"),
+                "{text}"
+            );
+        }
+    }
+
+    /// `--use-inherited` (2026-12-18): what names an object a folder above
+    /// holds with other content is created and names the tenant's object,
+    /// which is not created; a name the partner collection holds is still
+    /// held back, and so is what names that write. Applied against the model
+    /// tenant, nothing is refused.
+    #[test]
+    fn with_use_inherited_what_names_an_object_of_other_content_uses_the_tenants() {
+        let base = Scratch::new("inherited38-use");
+        let sim = tenant(true);
+        let more = groups(&[
+            ("G1", &["Y"]),
+            ("G2", &["G1"]),
+            ("G3", &["P"]),
+            ("G4", &["Z"]),
+        ]);
+        let dir = written(
+            &base,
+            &config(&["Y", "P", "Z"], &more),
+            &opts(Some("Existing")),
+        );
+        let limits = Limits {
+            use_inherited: true,
+            ..plain()
+        };
+        let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
+        for name in ["G1", "G2", "G4"] {
+            assert!(
+                plan.contains(&format!("create Existing/address-groups/{name}\n")),
+                "{plan}"
+            );
+        }
+        assert!(!plan.contains("create Existing/addresses/Y\n"), "{plan}");
+        assert!(
+            !plan.contains("create Existing/address-groups/G3\n"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("uses the tenant's object (--use-inherited)"),
+            "{plan}"
+        );
+        let applied = import_of(&sim, &dir, Mode::Apply(Consent::Yes), &limits);
+        assert!(!applied.contains("FAILED"), "{applied}");
+        let both = Limits {
+            override_inherited: true,
+            use_inherited: true,
+            ..plain()
+        };
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        let e = import::run_for(
+            "lab",
+            dir.to_str().unwrap(),
+            &both,
+            Mode::DryRun,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("cannot be given together"),
+            "{e:#}"
         );
     }
 
@@ -15231,6 +15564,7 @@ mod paths33 {
             snippets: &[],
             with_predefined: false,
             override_inherited: false,
+            use_inherited: false,
         };
         let run = |mode: Mode| {
             let (mut out, mut notices) = (Vec::new(), Vec::new());
@@ -15294,6 +15628,7 @@ mod paths33 {
             snippets: &[],
             with_predefined: false,
             override_inherited: false,
+            use_inherited: false,
         };
         let (mut out, mut notices) = (Vec::new(), Vec::new());
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
@@ -15479,6 +15814,7 @@ mod sec33_paths {
             snippets: &[],
             with_predefined: false,
             override_inherited: false,
+            use_inherited: false,
         };
         let (mut out, mut notices) = (Vec::new(), Vec::new());
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));

@@ -3927,7 +3927,7 @@ fn named_by_line(names: &[String]) -> String {
         return String::new();
     }
     format!(
-        "  named by {}, which an import holds back too\n",
+        "  named by {}, which an import holds back too unless --use-inherited is given\n",
         short_names(names, 5)
     )
 }
@@ -3958,6 +3958,25 @@ pub fn provided_by(by: &Value, locked: bool) -> String {
         (None, Some(folder)) => format!("folder `{}`", printable(folder)),
         (None, None) => "a folder above".to_string(),
     }
+}
+
+/// The unified diff of a converted object (`-`) against the object the
+/// tenant provides in its place (`+`), both as a write sends them, indented
+/// and escaped for a terminal.
+pub fn provided_diff(collection: &str, converted: &Value, tenants: &Value) -> String {
+    let c = client::collection_named(collection).map(|(_, c)| c);
+    let form = |v: &Value| match c {
+        Some(c) => written_form(c, v).unwrap_or_else(|| v.clone()),
+        None => v.clone(),
+    };
+    let text = linediff::unified(
+        &yaml::emit(&form(converted)),
+        &yaml::emit(&form(tenants)),
+        CONTEXT_LINES,
+    );
+    text.lines()
+        .map(|l| format!("  {}\n", printable(l)))
+        .collect()
 }
 
 /// The keys an import leaves out of every write body.
@@ -4637,7 +4656,7 @@ mod tests {
             text.contains(
                 "~ F/addresses/y: folder `All` has this object with other content, and \
                  creating it here would override it\n  named by `F/address-groups/g`, which \
-                 an import holds back too\n"
+                 an import holds back too unless --use-inherited is given\n"
             ),
             "{text}"
         );

@@ -2516,7 +2516,14 @@ impl ScmClient {
         };
         let mut query = vec![container.pair()];
         query.extend_from_slice(collection.query);
-        let body = self.get_json(path, &query)?;
+        let resp = self.send(Method::Get, path, &query, None)?;
+        // A tenant without the settings object answers HTTP 204 with no body
+        // (seen live on 2026-12-18 for `auto-vpn-settings` in `All`), where
+        // another answers an empty object: the folder has none.
+        if collection.answer == Answer::Object && resp.status == 204 && resp.body.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = parse_body(Method::Get, path, &resp)?;
         match (collection.answer, body) {
             (Answer::Object, Value::Object(fields)) if fields.is_empty() => Ok(Vec::new()),
             (Answer::Object, body @ Value::Object(_))
@@ -5058,6 +5065,53 @@ mod tests {
         let source: String = include_str!("client.rs").split_whitespace().collect();
         assert!(source.contains(
             "client.workers=Some(Box::new(||{worker_transport().map(|t|Box::new(t)asBox<dynTransport>)}));"
+        ));
+    }
+
+    mod rev40_mut {
+        use super::*;
+
+        /// Only a 204 counts as no settings object: an empty body with
+        /// HTTP 200 is still no JSON.
+        #[test]
+        fn an_empty_answer_that_is_no_204_is_still_no_json() {
+            let one = super::super::collection_named("auto-vpn-settings")
+                .unwrap()
+                .1;
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond_shaped_for("auto-vpn-settings", 200, "");
+            let mut c = client(&t, 200);
+            assert!(matches!(
+                c.list_collection(one, "All").unwrap_err(),
+                ClientError::InvalidJson { .. }
+            ));
+        }
+    }
+
+    /// A one-object collection that a tenant answers with HTTP 204 and no
+    /// body has no object in that folder (seen live for `auto-vpn-settings`
+    /// in `All`). A 204 with a body is read as before, and a bare list
+    /// answered with an empty 204 is still no JSON.
+    #[test]
+    fn a_settings_object_answered_with_no_content_is_none() {
+        let one = super::collection_named("auto-vpn-settings").unwrap().1;
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.respond_shaped_for("auto-vpn-settings", 204, "");
+        t.respond_shaped_for(
+            "auto-vpn-settings",
+            204,
+            r#"{"enable_mesh_between_hubs": true}"#,
+        );
+        let mut c = client(&t, 200);
+        assert!(c.list_collection(one, "All").unwrap().is_empty());
+        assert_eq!(c.list_collection(one, "All").unwrap().len(), 1);
+        let bare = super::collection_named("route-access-lists").unwrap().1;
+        t.respond_shaped_for("route-access-lists", 204, "");
+        assert!(matches!(
+            c.list_collection(bare, "All").unwrap_err(),
+            ClientError::InvalidJson { .. }
         ));
     }
 

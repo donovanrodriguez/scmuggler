@@ -235,6 +235,12 @@ enum Command {
         /// same content is never created
         #[arg(long)]
         override_inherited: bool,
+        /// For a converted snapshot: create what names such an object (a
+        /// rule that names an address group a snippet provides), so it uses
+        /// the tenant's object, which is not created. Without it such a
+        /// write is held back
+        #[arg(long, conflicts_with = "override_inherited")]
+        use_inherited: bool,
         /// Send the plan to the tenant after printing it. Asks for a `y` when
         /// run in a terminal; anywhere else it also needs --yes. Stops at
         /// the first operation that fails and reports what was applied.
@@ -552,6 +558,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             with_predefined,
             tenant_apis,
             override_inherited,
+            use_inherited,
             apply,
             yes,
             jobs,
@@ -581,6 +588,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
                     snippets: &snippets,
                     with_predefined,
                     override_inherited,
+                    use_inherited,
                 },
                 mode,
                 &mut connect,
@@ -603,6 +611,33 @@ mod tests {
             Mode::Apply(Consent::Yes) => "apply",
             Mode::Apply(Consent::Ask(_)) => "ask",
             Mode::Apply(Consent::Unavailable) => "refuse",
+        }
+    }
+
+    mod rev40_mut {
+        use super::*;
+
+        /// clap refuses `--use-inherited` next to `--override-inherited`
+        /// as a usage error, before any config is read.
+        #[test]
+        fn use_inherited_conflicts_with_override_inherited() {
+            use clap::Parser;
+            let args = [
+                "scmuggler",
+                "import",
+                "--tenant",
+                "lab",
+                "--from",
+                "a",
+                "--override-inherited",
+                "--use-inherited",
+            ];
+            let e = Cli::try_parse_from(args).err().expect("a usage error");
+            assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert!(Cli::try_parse_from(&args[..7]).is_ok());
+            let mut one = args[..6].to_vec();
+            one.push("--use-inherited");
+            assert!(Cli::try_parse_from(one).is_ok());
         }
     }
 

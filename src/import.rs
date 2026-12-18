@@ -487,7 +487,7 @@ type ProvidedNames<'a> = (Vec<String>, BTreeSet<&'a str>);
 /// converted snapshot that the tenant already lists in their folder,
 /// defined in a folder above or in a snippet (`Item::Provided`), with the
 /// count and the first names. The copies a lower folder lists get none.
-fn provided_notes(report: &diff::Report, shown: &str) -> Vec<String> {
+fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> Vec<String> {
     // (folder, collection, kind) to names; kind 0 is the same content, 1
     // other content, and 2 a name the other collection of a pair holds.
     let mut found: BTreeMap<(&str, &str, u8), ProvidedNames> = BTreeMap::new();
@@ -509,7 +509,8 @@ fn provided_notes(report: &diff::Report, shown: &str) -> Vec<String> {
         let kind = match (*same, *by_collection == place.collection, *locked) {
             (true, _, false) => 0,
             (true, _, true) => 3,
-            (false, true, _) => 1,
+            (false, true, true) => 4,
+            (false, true, false) => 1,
             (false, false, _) => 2,
         };
         let entry = found
@@ -539,15 +540,33 @@ fn provided_notes(report: &diff::Report, shown: &str) -> Vec<String> {
                 "{subject} that the tenant already lists in this folder, defined in a folder \
                  above or in a snippet, with the same content; not created"
             ),
+            1 if inherited == Inherited::Use => format!(
+                "{subject} that the tenant lists in this folder from a folder above or a snippet \
+                 with other content; not created, and what names them uses the tenant's object \
+                 (--use-inherited)"
+            ),
             1 => format!(
                 "{subject} that the tenant lists in this folder from a folder above or a snippet \
                  with other content; creating them here would override those, so they are not \
-                 created (--override-inherited creates them), and what names them is held back"
+                 created (--override-inherited creates them, --use-inherited plans what names \
+                 them with the tenant's object), and what names them is held back"
             ),
             3 => format!(
                 "{subject} that the tenant already lists in this folder from a predefined or \
                  read-only snippet with the same content; not created, and that content can \
                  change with content updates"
+            ),
+            4 if inherited == Inherited::Use => format!(
+                "{subject} that the tenant lists in this folder from a predefined or read-only \
+                 snippet with other content; not created, and what names them uses the tenant's \
+                 object (--use-inherited), whose content can change with content updates"
+            ),
+            4 => format!(
+                "{subject} that the tenant lists in this folder from a predefined or read-only \
+                 snippet with other content, which can change with content updates; creating \
+                 them here would override those, so they are not created (--override-inherited \
+                 creates them, --use-inherited plans what names them with the tenant's object), \
+                 and what names them is held back"
             ),
             _ => {
                 let partners: Vec<&str> = partners.into_iter().collect();
@@ -927,20 +946,42 @@ pub fn plan_for(
     collections: Option<&[&'static Collection]>,
     snippets: &[String],
 ) -> Result<Plan> {
-    plan_with(live, snap, ids, tree, (collections, snippets), false)
+    plan_with(
+        live,
+        snap,
+        ids,
+        tree,
+        (collections, snippets),
+        Inherited::Hold,
+    )
 }
 
-/// As `plan_for`. With `override_inherited` (`--override-inherited`), an
-/// object of a converted snapshot that a folder above or a snippet of the
-/// tenant provides with other content is created as before item 33, so it
-/// overrides that object; without it, it gets a note and no create.
+/// What a converted import does with an object that a folder above or a
+/// snippet of the tenant provides with other content in the same
+/// collection (`Item::Provided`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inherited {
+    /// Not created, with a note, and a write that names it is held back,
+    /// because it would use the tenant's object (the default).
+    Hold,
+    /// Created, so it overrides the tenant's object in its folder
+    /// (`--override-inherited`).
+    Override,
+    /// Not created, and a write that names it is planned and uses the
+    /// tenant's object (`--use-inherited`). A name that the other
+    /// collection of a pair holds is still held back.
+    Use,
+}
+
+/// As `plan_for`, with what to do about an object a folder above or a
+/// snippet of the tenant provides with other content (`Inherited`).
 pub fn plan_with(
     live: &Snapshot,
     snap: &Snapshot,
     ids: &IdMap,
     tree: &Tree,
     (collections, snippets): (Option<&[&'static Collection]>, &[String]),
-    override_inherited: bool,
+    inherited: Inherited,
 ) -> Result<Plan> {
     // A rule that changes its rulebase is deleted right before it is
     // created again. When that create may be refused, the pair is held
@@ -951,7 +992,7 @@ pub fn plan_with(
     // in turn. Each pass only adds to what is held back, so the loop ends.
     let mut held_back = HeldBack::default();
     loop {
-        let scope = (collections, snippets, override_inherited);
+        let scope = (collections, snippets, inherited);
         let (plan, risky) = plan_pass(live, snap, ids, tree, scope, &held_back)?;
         let before = held_back.len();
         held_back.extend(risky);
@@ -1019,7 +1060,7 @@ fn plan_pass(
     snap: &Snapshot,
     ids: &IdMap,
     tree: &Tree,
-    (collections, snippets, override_inherited): (Option<&[&'static Collection]>, &[String], bool),
+    (collections, snippets, inherited): (Option<&[&'static Collection]>, &[String], Inherited),
     held_back: &HeldBack,
 ) -> Result<(Plan, HeldBack)> {
     let mut risky = HeldBack::default();
@@ -1042,7 +1083,7 @@ fn plan_pass(
     let mut report = diff::compare_selected(live, snap, &[], snippets, &in_scope, whole)?;
     // An object a folder above provides with other content overrides that
     // object when it is created; only `--override-inherited` asks for that.
-    if override_inherited {
+    if inherited == Inherited::Override {
         for item in &mut report.items {
             if let Item::Provided {
                 place,
@@ -1064,7 +1105,7 @@ fn plan_pass(
             }
         }
     }
-    let provided_notes = provided_notes(&report, snap.shown());
+    let provided_notes = provided_notes(&report, snap.shown(), inherited);
     // A converted snapshot only creates: an object the tenant already holds
     // with other content is not updated, because a whole-object PUT would
     // drop every field the converted config does not have. It gets one note
@@ -2785,12 +2826,19 @@ fn plan_pass(
     // other collection of a pair that shares names. A write that names one
     // would use the tenant's object, so it is held back with it.
     let mut shadowed: BTreeMap<&str, Vec<(&str, &'static str, String)>> = BTreeMap::new();
+    // With `--use-inherited`: the same objects, which a write names on
+    // purpose, each with where the tenant's object comes from and how it
+    // differs, for one note per write that uses it.
+    let mut used: BTreeMap<&str, Vec<(&str, &'static str, String, String)>> = BTreeMap::new();
     for item in &report.items {
         let Item::Provided {
             place,
             key,
+            value,
+            by,
             by_collection,
             same: false,
+            locked,
             ..
         } = item
         else {
@@ -2802,7 +2850,20 @@ fn plan_pass(
         if key.object.folder != place.folder || key.object.snippet.is_some() {
             continue;
         }
-        let cause = match *by_collection == place.collection {
+        let same_collection = *by_collection == place.collection;
+        // With `--use-inherited` a write names the tenant's object on
+        // purpose; a name the other collection of a pair holds is still
+        // held back, because the write would name another kind of object.
+        if same_collection && inherited == Inherited::Use {
+            used.entry(name).or_default().push((
+                place.folder.as_str(),
+                place.collection,
+                diff::provided_by(by, *locked),
+                diff::provided_diff(place.collection, value, by),
+            ));
+            continue;
+        }
+        let cause = match same_collection {
             true => "a folder above holds with other content".to_string(),
             false => format!("a folder above holds as an object of {by_collection}"),
         };
@@ -2819,6 +2880,22 @@ fn plan_pass(
                 .into_iter()
                 .flatten()
                 .find(|(home, c, _)| reference.to.contains(c) && can_name(&at.folder, home));
+            let uses = used
+                .get(name)
+                .into_iter()
+                .flatten()
+                .find(|(home, c, ..)| reference.to.contains(c) && can_name(&at.folder, home));
+            if let Some((_, c, provider, diff)) = uses {
+                notes.push(format!(
+                    "{}: its `{}` names `{}`, which {provider} holds with other content than the \
+                     converted {c} object; this write uses the tenant's object (--use-inherited). \
+                     `-` is the converted object, `+` the tenant's:\n{}",
+                    target_label(at),
+                    reference.field,
+                    printable(name),
+                    diff.trim_end()
+                ));
+            }
             if let Some((_, _, cause)) = shadow {
                 risky
                     .dependents
@@ -6194,6 +6271,9 @@ pub struct Limits<'a> {
     /// a snippet of the tenant provides one of its name with other content
     /// (`--override-inherited`).
     pub override_inherited: bool,
+    /// Plan a write that names such an object, so it uses the tenant's
+    /// object, which is not created (`--use-inherited`).
+    pub use_inherited: bool,
 }
 
 /// As `run_for` without `--collection`.
@@ -6213,6 +6293,7 @@ pub fn run(
         snippets: &[],
         with_predefined: false,
         override_inherited: false,
+        use_inherited: false,
     };
     run_for(tenant_name, from, &limits, mode, connect, out, notices)
 }
@@ -6316,7 +6397,12 @@ pub fn run_for(
     // drops the other APIs the same way, so they get no note.
     let snap = snap.with_tenant_apis(client.tenant_apis());
     let scope = (named.as_deref(), limits.snippets);
-    let over = limits.override_inherited;
+    let over = match (limits.override_inherited, limits.use_inherited) {
+        (true, true) => bail!("--override-inherited and --use-inherited cannot be given together"),
+        (true, false) => Inherited::Override,
+        (false, true) => Inherited::Use,
+        (false, false) => Inherited::Hold,
+    };
     let mut plan = plan_with(&live, &snap, &ids, &tree, scope, over)?;
     // A plan that deletes something checks the references from the rules
     // of the locked snippets too, which a tenant read without predefined
@@ -15547,6 +15633,7 @@ mod tests {
                 snippets: &[],
                 with_predefined: false,
                 override_inherited: false,
+                use_inherited: false,
             };
             let (mut out, mut notices) = (Vec::new(), Vec::new());
             let result = run_for(

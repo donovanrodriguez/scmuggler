@@ -616,6 +616,7 @@ scmuggler import --tenant lab --from ./snapshots/prod --collection tags --collec
 scmuggler import --tenant lab --from ./snapshots/prod --snippet branch-defaults
 scmuggler import --tenant lab --from ./snapshots/prod --with-predefined
 scmuggler import --tenant lab --from ./pano-east --override-inherited
+scmuggler import --tenant lab --from ./pano-east --use-inherited
 scmuggler import --tenant lab --from ./snapshots/prod --jobs 2
 ```
 
@@ -704,7 +705,12 @@ of the pair, would use the tenant's object in place of the converted one,
 so it is not created either and gets a `?` line of its own; so is what
 names that object in turn. With `--override-inherited` the object of other
 content and its referrers are created; a name the pair's other collection
-holds stays held back. When the tenant object comes from a predefined or
+holds stays held back. With `--use-inherited` (not together with
+`--override-inherited`) the object of other content is not created, and
+what names it is created and names the tenant's object as the tenant has it;
+use it when the tenant's copy is the one to keep, such as a snippet that is
+newer than the Panorama config. A name the pair's other collection holds
+stays held back here too. When the tenant object comes from a predefined or
 read-only snippet, the line says that its content can change with content
 updates.
 
