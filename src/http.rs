@@ -613,6 +613,8 @@ pub mod fake {
         detail_requests: Rc<RefCell<Vec<Request>>>,
         session_responses: Rc<RefCell<ApiAnswers>>,
         session_requests: Rc<RefCell<Vec<Request>>>,
+        subscription_responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
+        subscription_requests: Rc<RefCell<Vec<Request>>>,
         all_requests: Rc<RefCell<Vec<Request>>>,
     }
 
@@ -930,6 +932,25 @@ pub mod fake {
             self
         }
 
+        /// Queues an answer to the subscription's instance listing. With
+        /// nothing queued it is answered with HTTP 404, so a pull does not
+        /// know which products the tenant has and asks every API.
+        pub fn respond_subscription(&self, status: u16, body: &str) -> &Self {
+            self.subscription_responses
+                .borrow_mut()
+                .push_back(Ok(Response {
+                    status,
+                    headers: Vec::new(),
+                    body: body.as_bytes().to_vec(),
+                }));
+            self
+        }
+
+        /// The requests to the subscription API, in order.
+        pub fn subscription_requests(&self) -> Vec<Request> {
+            self.subscription_requests.borrow().clone()
+        }
+
         /// Queues an answer for the next session call of `api` (the
         /// profile call of Prisma SD-WAN). With nothing queued such a call
         /// is answered with HTTP 200 and `{}`, and it never takes an answer
@@ -991,6 +1012,16 @@ pub mod fake {
     impl Transport for FakeTransport {
         fn send(&self, req: &Request) -> Result<Response, HttpError> {
             self.all_requests.borrow_mut().push(req.clone());
+            let subscription = format!(
+                "{}{}",
+                crate::client::SUBSCRIPTION_BASE,
+                crate::client::SUBSCRIPTION_INSTANCES
+            );
+            if req.url.split('?').next() == Some(subscription.as_str()) {
+                self.subscription_requests.borrow_mut().push(req.clone());
+                let queued = self.subscription_responses.borrow_mut().pop_front();
+                return queued.unwrap_or_else(|| not_found(req));
+            }
             if let Some(api) = session_call(req) {
                 self.session_requests.borrow_mut().push(req.clone());
                 let queued = self

@@ -125,6 +125,13 @@ enum Command {
         /// says so
         #[arg(long)]
         with_predefined: bool,
+        /// Read only this tenant-level API (repeatable, by its name under
+        /// `tenant/`, such as `dlp` or `sdwan`), whatever the tenant's
+        /// subscription says; the folder and snippet definitions (`setup`)
+        /// are always read. Without it every API is considered, and one the
+        /// subscription shows the tenant does not have is not asked
+        #[arg(long = "tenant-api", value_name = "NAME", value_parser = parse_tenant_api)]
+        tenant_apis: Vec<String>,
         /// List requests sent at the same time while a folder is read, from
         /// 1 to 8. Each of them goes over a connection that stays open for
         /// the list requests of that folder
@@ -170,6 +177,13 @@ enum Command {
         /// written, and two tenants are compared without that content
         #[arg(long)]
         with_predefined: bool,
+        /// Read only this tenant-level API (repeatable, by its name under
+        /// `tenant/`, such as `dlp` or `sdwan`), whatever the tenant's
+        /// subscription says; the folder and snippet definitions (`setup`)
+        /// are always read. Without it every API is considered, and one the
+        /// subscription shows the tenant does not have is not asked
+        #[arg(long = "tenant-api", value_name = "NAME", value_parser = parse_tenant_api)]
+        tenant_apis: Vec<String>,
         /// List requests sent at the same time while a folder is read, from
         /// 1 to 8. Each of them goes over a connection that stays open for
         /// the list requests of that folder
@@ -207,6 +221,13 @@ enum Command {
         /// the snapshot was written. Predefined content is never written
         #[arg(long)]
         with_predefined: bool,
+        /// Read only this tenant-level API (repeatable, by its name under
+        /// `tenant/`, such as `dlp` or `sdwan`), whatever the tenant's
+        /// subscription says; the folder and snippet definitions (`setup`)
+        /// are always read. Without it every API is considered, and one the
+        /// subscription shows the tenant does not have is not asked
+        #[arg(long = "tenant-api", value_name = "NAME", value_parser = parse_tenant_api)]
+        tenant_apis: Vec<String>,
         /// For a converted snapshot: also create an object that the tenant
         /// already lists in its folder with other content, defined in a
         /// folder above or in a snippet, so the new one overrides it.
@@ -344,6 +365,7 @@ fn main() -> ExitCode {
         collections,
         snippets,
         with_predefined,
+        tenant_apis,
         jobs,
     } = &cli.command
     {
@@ -354,13 +376,35 @@ fn main() -> ExitCode {
             snippets,
             leave_out_predefined: !*with_predefined,
         };
-        return diff_status(a, b, limits, (*jobs).into(), &load);
+        if !tenant_apis.is_empty() && ![a, b].iter().any(|s| s.starts_with("tenant:")) {
+            eprintln!(
+                "note: --tenant-api limits what is read from a tenant, and neither side is one, so \
+                 it has no effect"
+            );
+        }
+        return diff_status(a, b, limits, ((*jobs).into(), tenant_apis), &load);
     }
     match run(cli.command, &load) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Error: {e:?}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// A `--tenant-api` value: the name of a tenant-level API, as its directory
+/// under `tenant/` and its manifest entry are called.
+fn parse_tenant_api(name: &str) -> std::result::Result<String, String> {
+    match scope::api(name) {
+        Some(api) => Ok(api.name.to_string()),
+        None => {
+            let names: Vec<&str> = scope::TENANT_APIS.iter().map(|a| a.name).collect();
+            Err(format!(
+                "no tenant-level API is called {}; the names are {}",
+                text::printable(name),
+                names.join(", ")
+            ))
         }
     }
 }
@@ -384,13 +428,15 @@ fn diff_status(
     a: &str,
     b: &str,
     limits: diff::Limits,
-    jobs: usize,
+    (jobs, tenant_apis): (usize, &[String]),
     load: &dyn Fn() -> Result<Config>,
 ) -> ExitCode {
     let mut connect = |name: &str| {
         let cfg = load()?;
         let tenant = cfg.tenant(name)?;
-        let client = client::ScmClient::connect(tenant)?.with_jobs(jobs);
+        let client = client::ScmClient::connect(tenant)?
+            .with_jobs(jobs)
+            .with_tenant_apis(tenant_apis);
         Ok((client, tenant.tsg_id.clone()))
     };
     let out = &mut std::io::stdout().lock();
@@ -456,6 +502,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             collections,
             snippets,
             with_predefined,
+            tenant_apis,
             jobs,
         } => export::run(
             &load()?,
@@ -464,7 +511,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             (&folders, no_children),
             &collections,
             (&snippets, with_predefined),
-            jobs.into(),
+            (jobs.into(), &tenant_apis),
         ),
         Command::Diff { .. } => unreachable!("diff is handled in main"),
         Command::Convert {
@@ -503,6 +550,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             collections,
             snippets,
             with_predefined,
+            tenant_apis,
             override_inherited,
             apply,
             yes,
@@ -511,7 +559,9 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
             let mut connect = |name: &str| {
                 let cfg = load()?;
                 let tenant = cfg.tenant(name)?;
-                let client = client::ScmClient::connect(tenant)?.with_jobs(jobs.into());
+                let client = client::ScmClient::connect(tenant)?
+                    .with_jobs(jobs.into())
+                    .with_tenant_apis(&tenant_apis);
                 Ok((client, tenant.tsg_id.clone()))
             };
             let stdin = std::io::stdin();
@@ -553,6 +603,37 @@ mod tests {
             Mode::Apply(Consent::Yes) => "apply",
             Mode::Apply(Consent::Ask(_)) => "ask",
             Mode::Apply(Consent::Unavailable) => "refuse",
+        }
+    }
+
+    /// `--tenant-api` takes the name of a tenant-level API on each command
+    /// that reads a tenant and refuses any other name before anything is
+    /// read, with the names it knows.
+    #[test]
+    fn the_tenant_api_flag_takes_known_names_only() {
+        for cmd in [
+            vec!["scmuggler", "export", "--tenant", "t", "--out", "o"],
+            vec!["scmuggler", "diff", "a", "b"],
+            vec!["scmuggler", "import", "--tenant", "t", "--from", "f"],
+        ] {
+            let mut args = cmd.clone();
+            args.extend(["--tenant-api", "dlp", "--tenant-api", "sdwan"]);
+            let cli = Cli::try_parse_from(&args).unwrap();
+            let names = match cli.command {
+                Command::Export { tenant_apis, .. }
+                | Command::Diff { tenant_apis, .. }
+                | Command::Import { tenant_apis, .. } => tenant_apis,
+                _ => panic!("a command without --tenant-api"),
+            };
+            assert_eq!(names, ["dlp", "sdwan"]);
+            let mut bad = cmd;
+            bad.extend(["--tenant-api", "nope"]);
+            let e = match Cli::try_parse_from(&bad) {
+                Ok(_) => panic!("an unknown name was taken"),
+                Err(e) => e.to_string(),
+            };
+            assert!(e.contains("no tenant-level API is called nope"), "{e}");
+            assert!(e.contains("airs") && e.contains("sdwan"), "{e}");
         }
     }
 

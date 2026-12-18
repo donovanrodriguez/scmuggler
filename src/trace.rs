@@ -409,6 +409,11 @@ fn shows_value(name: &str) -> bool {
 struct Rules {
     secrets: &'static [&'static str],
     devices: bool,
+    /// For an answer of which only these keys may show (the subscription's
+    /// instance listing, which holds keys, auth codes, serials, and email
+    /// addresses next to the `app_id` scmuggler reads): every other value
+    /// of every object is hidden.
+    keep_only: Option<&'static [&'static str]>,
     /// The credentials the request carried, hidden in every string of a
     /// parsed body too, because JSON can spell them with escapes the raw
     /// bytes do not match.
@@ -483,6 +488,11 @@ impl Rules {
                 None => every_secret_path(),
             },
             devices: path == FOLDERS_PATH || path.starts_with(&format!("{FOLDERS_PATH}/")),
+            keep_only: address
+                .starts_with(crate::client::SUBSCRIPTION_BASE)
+                .then_some(path)
+                .filter(|p| p.starts_with("/subscription/"))
+                .map(|_| &["app_id", "status"][..]),
             credentials: Vec::new(),
         }
     }
@@ -508,7 +518,11 @@ impl Rules {
                 let fields = fields.into_iter().map(|(key, value)| {
                     let lower = key.to_lowercase();
                     let by_name = SECRET_WORDS.iter().any(|word| lower.contains(word));
+                    let kept = self
+                        .keep_only
+                        .is_none_or(|keep| keep.contains(&key.as_str()));
                     let hidden = by_name
+                        || !kept
                         || (device && key == "name")
                         || (key == "device" && crate::export::names_a_device(Some(&value)))
                         || value.as_str() == Some(crate::snapshot::SECRET_PLACEHOLDER);
@@ -596,6 +610,9 @@ fn without_credentials<'b>(body: &'b [u8], hidden: &[String]) -> std::borrow::Co
 fn error_text(body: &[u8], rules: &Rules) -> String {
     let text = match json::parse_bytes(body) {
         Ok(parsed) => redact(&rules.hide(&parsed).to_string()),
+        // An answer of which only some keys may show cannot be hidden key by
+        // key when it is no JSON, so none of it is written.
+        Err(_) if rules.keep_only.is_some() => format!("(no JSON, {} bytes)", body.len()),
         Err(_) => redact(&String::from_utf8_lossy(body)),
     };
     match text.char_indices().nth(ERROR_TEXT_CHARS) {
@@ -1310,6 +1327,89 @@ mod tests {
         assert!(records[1].get("response_shape").is_none());
         assert_eq!(records[2]["response_headers"], json!({"retry-after": "1"}));
         assert_eq!(records[3]["response_shape"], "{data: []}");
+    }
+
+    /// Security review of 2026-12-18: an error answer of the subscription
+    /// API that is no valid JSON (cut off, or with a stray character) goes
+    /// to `error_text` as raw text, where `keep_only` does not apply.
+    mod rev38_sec {
+        use super::*;
+
+        #[test]
+        fn rev38_sec_a_subscription_error_that_is_no_json_shows_no_instance_field() {
+            let rules =
+                Rules::of("https://api.sase.paloaltonetworks.com/subscription/v1/instances");
+            let body = br#"{"error": "bad", "instance": {"app_id": "dlp", "auth_code": "I886699",
+                "wildfire_api_key": "wfkeyABCDEF", "sales_account_name": "Acme Corp","#;
+            let text = error_text(body, &rules);
+            for value in ["I886699", "wfkeyABCDEF", "Acme Corp"] {
+                assert!(!text.contains(value), "{value} in {text}");
+            }
+        }
+
+        #[test]
+        fn rev38_sec_keep_only_matches_the_subscription_paths_of_its_host_only() {
+            let base = "https://api.sase.paloaltonetworks.com";
+            for url in [
+                format!("{base}/subscription/v1/instances"),
+                format!("{base}/subscription/v1/instances/"),
+                format!("{base}/subscription/v1/instances?limit=5"),
+                format!("{base}/subscription/v1/instances/x"),
+            ] {
+                assert!(Rules::of(&url).keep_only.is_some(), "{url}");
+            }
+            for url in [
+                format!("{base}/aisec/subscription/v1/instances"),
+                "https://api.strata.paloaltonetworks.com/subscription/v1/instances".to_string(),
+            ] {
+                assert!(Rules::of(&url).keep_only.is_none(), "{url}");
+            }
+        }
+    }
+
+    /// Tests of the security review of 2026-12-15. Each fails as long as the
+    /// finding it names stands.
+    /// Tests of the mutation review of the instance listing rule (2026-12-18).
+    #[cfg(test)]
+    mod rev38_mut {
+        use super::*;
+        use crate::json::json;
+
+        /// Only the subscription host gets the instance listing rule: the same
+        /// path on the config API's host keeps the usual rules.
+        #[test]
+        fn mut38_a_subscription_path_on_another_host_keeps_the_usual_rules() {
+            let rules =
+                Rules::of("https://api.strata.paloaltonetworks.com/subscription/v1/instances");
+            let shown = rules.hide(&json!([{"app_id": "dlp", "created_by": "someone"}]));
+            assert_eq!(shown[0]["created_by"], json!("someone"));
+        }
+    }
+
+    /// The subscription's instance listing holds keys, auth codes, serial
+    /// numbers, and email addresses next to the `app_id` scmuggler reads,
+    /// so a trace shows only `app_id` and `status` of it. Another path of
+    /// that host keeps the usual rules.
+    #[test]
+    fn the_instance_listing_shows_only_the_app_id_and_status() {
+        let body = json!([{
+            "app_id": "dlp",
+            "status": "running",
+            "auth_code": "I886699",
+            "created_by": "user@example.com",
+            "serial_number": "5566",
+            "extra": {"wildfire_api_key": "abc", "sales_account_name": "Acme"}
+        }]);
+        let rules = Rules::of("https://api.sase.paloaltonetworks.com/subscription/v1/instances");
+        let shown = rules.hide(&body);
+        assert_eq!(shown[0]["app_id"], json!("dlp"));
+        assert_eq!(shown[0]["status"], json!("running"));
+        for key in ["auth_code", "created_by", "serial_number", "extra"] {
+            assert_eq!(shown[0][key], json!(HIDDEN), "{key}");
+        }
+        let other = Rules::of("https://api.sase.paloaltonetworks.com/aisec/v1/mgmt/topics");
+        let shown = other.hide(&json!({"created_by": "someone"}));
+        assert_eq!(shown["created_by"], json!("someone"));
     }
 
     /// At level 3 a body is written whole, but for the values under keys

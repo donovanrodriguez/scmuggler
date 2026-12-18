@@ -24,7 +24,7 @@ pub fn run(
     (only, exact): (&[String], bool),
     collections: &[String],
     (snippets, with_predefined): (&[String], bool),
-    jobs: usize,
+    (jobs, tenant_apis): (usize, &[String]),
 ) -> Result<()> {
     let tenant = cfg.tenant(tenant_name)?;
     let wanted = Wanted::for_export(client::select_collections(collections).map_err(Error::msg)?)
@@ -32,7 +32,9 @@ pub fn run(
         .without_children(exact)
         .with_predefined(with_predefined);
     run_with(Path::new(out), &tenant.tsg_id, only, &wanted, || {
-        Ok(ScmClient::connect(tenant)?.with_jobs(jobs))
+        Ok(ScmClient::connect(tenant)?
+            .with_jobs(jobs)
+            .with_tenant_apis(tenant_apis))
     })?;
     eprintln!("snapshot written to {out}");
     Ok(())
@@ -783,6 +785,7 @@ pub fn pull(
     purpose: Purpose,
 ) -> Result<Pulled> {
     let collections = wanted.collections.as_slice();
+    let named_apis = client.tenant_apis().to_vec();
     let whole = wanted.tenant_level;
     // A snippet is read for the selected collections that exist in one.
     let snippet_collections = match &wanted.snippets {
@@ -1549,12 +1552,36 @@ pub fn pull(
     let mut tenant_warnings: Vec<String> = Vec::new();
     let mut refused_parents: Vec<RefusedParents> = Vec::new();
     let mut left_out: BTreeMap<String, snapshot::LeftOutKeys> = BTreeMap::new();
+    // Which products the tenant has, from its subscription. A failure says
+    // nothing about any product, so every API is asked then.
+    if !read_tenant && !named_apis.is_empty() {
+        eprintln!(
+            "note: --tenant-api has no effect here: this pull reads no tenant-level config (it is \
+             limited with --folder, --snippet, or --collection)"
+        );
+    }
+    // Named APIs are read whatever the subscription says, so it is read only
+    // when no API is named.
+    let licensed = match read_tenant && named_apis.is_empty() {
+        false => None,
+        true => match client.licensed_apps() {
+            Ok(apps) => Some(apps),
+            Err(e) => {
+                eprintln!(
+                    "note: the subscription's list of products could not be read ({e}); every \
+                     tenant-level API is asked"
+                );
+                None
+            }
+        },
+    };
     let tenant = match (read_tenant, definitions) {
         (true, _) => Some(pull_tenant(
             client,
             tsg_id,
             verb,
             previous,
+            (&named_apis, licensed.as_ref()),
             &mut listed_ahead,
             &mut files,
             &mut ids,
@@ -1818,6 +1845,7 @@ fn pull_tenant(
     tsg: &str,
     verb: &str,
     previous: Option<&Manifest>,
+    (named, licensed): (&[String], Option<&BTreeSet<String>>),
     listed_ahead: &mut Listings,
     files: &mut Vec<(String, &'static str, Vec<Value>)>,
     ids: &mut IdMap,
@@ -1836,10 +1864,71 @@ fn pull_tenant(
             unavailable: Vec::new(),
         };
         let dir = snapshot::tenant_dir(api.name);
+        let held_any = || {
+            previous
+                .and_then(|p| p.tenant_entry(api.name))
+                .is_some_and(|t| t.has_dir())
+        };
+        // `--tenant-api` names the APIs to read; the setup API is always read,
+        // because the folder and snippet definitions are in it.
+        let forced = named.iter().any(|n| n == api.name);
+        if !named.is_empty() && !forced && api.name != scope::SETUP.name {
+            if held_any() {
+                bail!(
+                    "the snapshot in --out holds the tenant-level {} config ({}), which \
+                     --tenant-api leaves out; name it with --tenant-api too, or export to another \
+                     directory",
+                    api.title,
+                    api.name
+                );
+            }
+            continue;
+        }
+        // A product the subscription shows the tenant does not have is not
+        // asked. Its collections are recorded as not available, so a
+        // comparison prints `?` lines and never adds or deletes for them.
+        let unlicensed = !forced
+            && !api.licensed_by.is_empty()
+            && licensed.is_some_and(|apps| !api.licensed_by.iter().any(|id| apps.contains(*id)));
+        if unlicensed {
+            if held_any() {
+                bail!(
+                    "export the tenant-level {} config: the snapshot in --out holds it, and the \
+                     tenant's subscription lists none of {} now; the export stops and the \
+                     previous snapshot is unchanged (name it with --tenant-api to ask it anyway, \
+                     or export to another directory)",
+                    api.title,
+                    api.licensed_by.join(", ")
+                );
+            }
+            let names: Vec<String> = api
+                .collections
+                .iter()
+                .filter(|c| !c.lookup)
+                .map(|c| c.name.to_string())
+                .collect();
+            entry.collections = names.clone();
+            entry.unavailable = names;
+            warn(
+                warnings,
+                format!(
+                    "warning: the tenant-level {} config ({}) is not asked: the tenant's \
+                     subscription lists none of {} (name it with --tenant-api to ask it anyway)",
+                    api.title,
+                    api.name,
+                    api.licensed_by.join(", ")
+                ),
+            );
+            entries.push(entry);
+            continue;
+        }
         // An API that was never seen to answer is asked once: when its
         // first listing says the tenant does not have the product, the
         // other collections are not asked.
         let mut absent = false;
+        // Whether a listing of this API answered: after that, a refused
+        // token says nothing about the product and fails the pull.
+        let mut answered = false;
         for (at, c) in api.collections.iter().enumerate() {
             let what = || format!("export the tenant-level {} config", api.title);
             let held = || {
@@ -1958,6 +2047,7 @@ fn pull_tenant(
             }
             match listed {
                 Ok(mut raw) => {
+                    answered = true;
                     c.own_tenant(&mut raw, tsg);
                     for listed in raw.iter().filter_map(|item| c.listed(item)) {
                         ids.record_tenant(api.name, c.name, listed);
@@ -2045,8 +2135,15 @@ fn pull_tenant(
                 ) => {
                     eprintln!("not available");
                     // When the first collection answers for the product,
-                    // the others are not asked (`TenantApi::asked_once`).
-                    absent = api.asked_once && at == 0;
+                    // the others are not asked (`TenantApi::asked_once`). A
+                    // refused token answers for the whole product too.
+                    let refused =
+                        matches!(e, ClientError::TenantApiUnavailable { status: 401, .. });
+                    if refused && answered {
+                        eprintln!("failed");
+                        return Err(e).with_context(what);
+                    }
+                    absent = refused || (api.asked_once && at == 0);
                     if let (true, ClientError::TenantApiUnconfigured { .. }) = (held(), &e) {
                         return Err(e).with_context(|| {
                             format!(
@@ -2081,6 +2178,14 @@ fn pull_tenant(
                             (0, hint) if !hint.is_empty() => format!(" {hint}"),
                             _ => String::new(),
                         };
+                        let down = match refused {
+                            true => {
+                                " The API refused a fresh token that the config API takes, so \
+                                 the service account has no role for it or the tenant does not \
+                                 have the product."
+                            }
+                            false => down,
+                        };
                         warn(warnings, format!("warning: {e}{down}{hint}"));
                     }
                     entry.unavailable.push(c.name.to_string());
@@ -2088,7 +2193,9 @@ fn pull_tenant(
                 // An API no tenant was seen to answer: an answer that is no
                 // listing, or a status after the first page, is no reason to
                 // fail an export of everything else. A transport error, a
-                // 401, and a 429 still are.
+                // 429, and a 401 after the first request of the API still
+                // are (a refused token on the first request is
+                // `TenantApiUnavailable` from the client).
                 Err(e) if (api.unseen || c.unseen) && is_soft(&e) && !held() => {
                     eprintln!("not usable");
                     absent = api.unseen && at == 0;
@@ -9832,6 +9939,294 @@ mod tests {
             assert_eq!(text.matches("name: example-equal").count(), 1, "{text}");
             assert_eq!(text.matches("name: example-differ").count(), 2, "{text}");
             assert!(text.find("first copy").unwrap() < text.find("second copy").unwrap());
+        }
+    }
+
+    /// Bug review of the licensed products and `--tenant-api` (2026-12-18).
+    mod rev38_bugs {
+        use super::item_27::tenant;
+        use super::*;
+
+        /// The 401 arm takes any `Unauthorized` of the first collection of
+        /// an API for a product the account has no role for, also one that
+        /// comes after the API answered the listing (here the read by id of
+        /// a custom posture check). The docs say only a first listing that
+        /// answers 401 counts; an API that listed its objects has the
+        /// product, so such a failure should fail the export as before.
+        #[test]
+        fn rev38_a_401_after_the_first_listing_answered_is_no_missing_product() {
+            let (mut client, t) = tenant(None);
+            t.respond_api(
+                "posture",
+                200,
+                include_str!("../tests/fixtures/api/posture-checks.json"),
+            );
+            t.respond(200, &token_body("tok-2", 900));
+            t.respond_detail("posture", 401, "{}")
+                .respond_detail("posture", 401, "{}");
+            let result = pull(
+                &mut client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            );
+            assert!(
+                !t.detail_requests().is_empty(),
+                "the custom check was not read by id"
+            );
+            match result {
+                Err(_) => {}
+                Ok(pulled) => panic!(
+                    "the export went on with posture left out: {:?}",
+                    pulled.manifest.tenant_entry("posture")
+                ),
+            }
+        }
+    }
+
+    /// Tests of the mutation review of the subscription check, `--tenant-api`,
+    /// and the 401 rule (2026-12-18).
+    mod rev38_mut {
+        use super::item_27::tenant;
+        use super::*;
+
+        fn export_pull(client: &mut ScmClient) -> Result<Pulled> {
+            pull(
+                client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+        }
+
+        /// One of the `app_id`s of an API is enough for it to be asked.
+        #[test]
+        fn mut38_one_of_the_app_ids_of_an_api_is_enough_to_ask_it() {
+            let (mut client, t) = tenant(None);
+            t.respond_subscription(200, r#"[{"app_id": "airs_api"}]"#);
+            let pulled = export_pull(&mut client).unwrap();
+            assert!(!t.tenant_requests().is_empty(), "AIRS was not asked");
+            assert!(!pulled
+                .tenant_warnings
+                .iter()
+                .any(|w| w.contains("(airs) is not asked")));
+        }
+
+        /// A product the snapshot in `--out` holds and the subscription no
+        /// longer lists stops the export.
+        #[test]
+        fn mut38_an_unlicensed_product_the_snapshot_holds_stops_the_export() {
+            let (mut client, t) = tenant(None);
+            crate::scope::fixtures::queue_all(&t);
+            t.respond_tenant(200, include_str!("../tests/fixtures/api/airs-topics.json"))
+                .respond_tenant(
+                    200,
+                    include_str!("../tests/fixtures/api/airs-profiles.json"),
+                );
+            let out = scratch("mut38-unlicensed-held");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let (mut client, t) = tenant(None);
+            t.respond_subscription(200, r#"[{"app_id": "dlp"}]"#);
+            let e = export(&mut client, "0", &out, &[]).unwrap_err();
+            let text = format!("{e:#}");
+            assert!(
+                text.contains("lists none of airs_api, airs_gw now"),
+                "{text}"
+            );
+        }
+
+        /// The 401 rule holds for the first listing of a product only: a 401
+        /// on a later listing, after the first one answered, fails the pull.
+        #[test]
+        fn mut38_a_refused_token_after_the_first_listing_fails_the_pull() {
+            let (mut client, t) = tenant(None);
+            t.respond(200, &token_body("tok-2", 900));
+            t.respond_tenant(200, include_str!("../tests/fixtures/api/airs-topics.json"))
+                .respond_tenant(401, "{}")
+                .respond_tenant(401, "{}");
+            let Err(e) = export_pull(&mut client) else {
+                panic!("a 401 on the second AIRS listing was taken");
+            };
+            let text = format!("{e:#}");
+            assert!(!text.contains("refused a fresh token"), "{text}");
+            assert_eq!(t.tenant_requests().len(), 3, "{text}");
+        }
+    }
+
+    /// The products a tenant's subscription lists, `--tenant-api`, and a
+    /// first listing that refuses a fresh token (2026-12-18).
+    mod licensed {
+        use super::item_27::tenant;
+        use super::*;
+
+        const SUBSCRIPTION: &str = r#"[
+            {"app_id": "dlp", "auth_code": "I886699", "created_by": "user@example.com"},
+            {"app_id": "strata_cloud_manager", "status": "running"}
+        ]"#;
+
+        fn export_pull(client: &mut ScmClient) -> Result<Pulled> {
+            pull(
+                client,
+                "0",
+                &[],
+                &DEFAULT,
+                Purpose::Export { previous: None },
+            )
+        }
+
+        #[test]
+        fn a_product_the_subscription_does_not_list_is_not_asked() {
+            let (mut client, t) = tenant(None);
+            t.respond_subscription(200, SUBSCRIPTION);
+            let pulled = export_pull(&mut client).unwrap();
+            assert_eq!(t.subscription_requests().len(), 1);
+            assert!(t.tenant_requests().is_empty(), "AIRS was asked");
+            for api in ["adns", "sdwan", "iot", "browser", "log-forwarding"] {
+                assert!(t.api_requests(api).is_empty(), "{api} was asked");
+                let entry = pulled.manifest.tenant_entry(api).unwrap();
+                assert_eq!(entry.unavailable, entry.collections, "{api}");
+                assert!(!entry.collections.is_empty(), "{api}");
+            }
+            assert!(
+                !t.api_requests("dlp").is_empty(),
+                "a licensed product is asked"
+            );
+            assert!(
+                !t.api_requests("posture").is_empty(),
+                "an unmatched product is asked"
+            );
+            let airs = pulled
+                .tenant_warnings
+                .iter()
+                .find(|w| w.contains("(airs) is not asked"));
+            assert!(
+                airs.is_some_and(|w| w.contains("airs_api") && !w.contains("I886699")),
+                "{:?}",
+                pulled.tenant_warnings
+            );
+        }
+
+        #[test]
+        fn a_subscription_that_cannot_be_read_asks_every_product() {
+            let (mut client, t) = tenant(None);
+            t.respond_subscription(403, "{}");
+            let pulled = export_pull(&mut client).unwrap();
+            assert!(!t.tenant_requests().is_empty(), "AIRS was not asked");
+            assert!(!t.api_requests("sdwan").is_empty(), "SD-WAN was not asked");
+            assert!(!pulled
+                .tenant_warnings
+                .iter()
+                .any(|w| w.contains("is not asked")));
+        }
+
+        #[test]
+        fn a_named_product_is_asked_whatever_the_subscription_says_and_the_rest_is_left_out() {
+            let (client, t) = tenant(None);
+            let mut client = client.with_tenant_apis(&["airs".to_string()]);
+            t.respond_subscription(200, SUBSCRIPTION);
+            let pulled = export_pull(&mut client).unwrap();
+            assert!(
+                !t.tenant_requests().is_empty(),
+                "the named AIRS was not asked"
+            );
+            assert!(t.api_requests("dlp").is_empty(), "DLP was asked");
+            let apis: Vec<&str> = pulled
+                .manifest
+                .tenant
+                .iter()
+                .flatten()
+                .map(|e| e.api.as_str())
+                .collect();
+            assert_eq!(apis, ["airs", "setup"]);
+        }
+
+        #[test]
+        fn an_export_limited_to_some_products_does_not_drop_the_others_of_the_snapshot() {
+            let (mut client, t) = tenant(None);
+            crate::scope::fixtures::queue_all(&t);
+            let out = scratch("licensed-narrow");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let (client, _t) = tenant(None);
+            let mut client = client.with_tenant_apis(&["airs".to_string()]);
+            let e = export(&mut client, "0", &out, &[]).unwrap_err();
+            let text = format!("{e:#}");
+            assert!(text.contains("--tenant-api leaves out"), "{text}");
+        }
+
+        #[test]
+        fn a_first_listing_that_refuses_a_fresh_token_leaves_the_product_out() {
+            let (mut client, t) = tenant(None);
+            t.respond(200, &token_body("tok-2", 900));
+            t.respond_tenant(401, r#"{"message": "Not Authorized"}"#)
+                .respond_tenant(401, r#"{"message": "Not Authorized"}"#);
+            let pulled = export_pull(&mut client).unwrap();
+            assert_eq!(
+                t.tenant_requests().len(),
+                2,
+                "the first listing and its repeat"
+            );
+            let entry = pulled.manifest.tenant_entry("airs").unwrap();
+            assert_eq!(entry.unavailable, entry.collections);
+            assert!(
+                pulled
+                    .tenant_warnings
+                    .iter()
+                    .any(|w| w.contains("refused a fresh token")),
+                "{:?}",
+                pulled.tenant_warnings
+            );
+        }
+
+        #[test]
+        fn a_refused_token_for_a_product_the_snapshot_holds_stops_the_export() {
+            let (mut client, t) = tenant(None);
+            crate::scope::fixtures::queue_all(&t);
+            t.respond_tenant(200, include_str!("../tests/fixtures/api/airs-topics.json"))
+                .respond_tenant(
+                    200,
+                    include_str!("../tests/fixtures/api/airs-profiles.json"),
+                );
+            let out = scratch("licensed-401-held");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let (mut client, t) = tenant(None);
+            t.respond(200, &token_body("tok-2", 900));
+            t.respond_tenant(401, "{}").respond_tenant(401, "{}");
+            let e = export(&mut client, "0", &out, &[]).unwrap_err();
+            let text = format!("{e:#}");
+            assert!(text.contains("previous snapshot is unchanged"), "{text}");
+            assert!(text.contains("HTTP 401"), "{text}");
+        }
+    }
+
+    /// Security review of 2026-12-18: a subscription answer that lists no
+    /// product must not drop the products a snapshot in --out holds.
+    mod rev38_sec {
+        use super::item_27::tenant;
+        use super::*;
+
+        #[test]
+        fn rev38_sec_an_empty_subscription_does_not_drop_a_held_product() {
+            let (mut client, t) = tenant(None);
+            crate::scope::fixtures::queue_all(&t);
+            t.respond_tenant(200, include_str!("../tests/fixtures/api/airs-topics.json"))
+                .respond_tenant(
+                    200,
+                    include_str!("../tests/fixtures/api/airs-profiles.json"),
+                );
+            let out = scratch("rev38-sec-empty-subscription");
+            export(&mut client, "0", &out, &[]).unwrap();
+            let before = std::fs::read(out.join("tenant/airs/topics.yaml")).ok();
+            let (mut client, t) = tenant(None);
+            t.respond_subscription(200, "[]");
+            let e = export(&mut client, "0", &out, &[]).unwrap_err();
+            let text = format!("{e:#}");
+            assert!(text.contains("lists none of"), "{text}");
+            assert_eq!(
+                std::fs::read(out.join("tenant/airs/topics.yaml")).ok(),
+                before
+            );
         }
     }
 

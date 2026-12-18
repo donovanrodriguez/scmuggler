@@ -6312,6 +6312,9 @@ pub fn run_for(
         })
         .collect();
     let snap = snap.with_listed_definitions(&listed)?;
+    // `--tenant-api` limits the tenant side through its client; the snapshot
+    // drops the other APIs the same way, so they get no note.
+    let snap = snap.with_tenant_apis(client.tenant_apis());
     let scope = (named.as_deref(), limits.snippets);
     let over = limits.override_inherited;
     let mut plan = plan_with(&live, &snap, &ids, &tree, scope, over)?;
@@ -18920,10 +18923,10 @@ mod tests {
             assert_eq!(shaped_paths(&t), ["remote-networks", "sites"]);
             assert_eq!(
                 t.all_requests().len(),
-                27 + UNSEEN_ASKED,
-                "token, folders, two listings, two AIRS listings, labels, snippets, one \
-                 listing of each of the 19 collections of the product APIs of item 26, and one \
-                 of each API of item 27 that needs no region"
+                28 + UNSEEN_ASKED,
+                "token, folders, two listings, the subscription's products, two AIRS \
+                 listings, labels, snippets, one listing of each of the 19 collections of the \
+                 product APIs of item 26, and one of each API of item 27 that needs no region"
             );
         }
 
@@ -18958,10 +18961,10 @@ mod tests {
             assert_eq!(shaped_paths(&t), ["remote-networks"]);
             assert_eq!(
                 t.all_requests().len(),
-                27 + UNSEEN_ASKED,
-                "token, folders, two listings, two AIRS listings, labels, snippets, one \
-                 listing of each of the 19 collections of the product APIs of item 26, and one \
-                 of each API of item 27 that needs no region"
+                28 + UNSEEN_ASKED,
+                "token, folders, two listings, the subscription's products, two AIRS \
+                 listings, labels, snippets, one listing of each of the 19 collections of the \
+                 product APIs of item 26, and one of each API of item 27 that needs no region"
             );
         }
 
@@ -22521,6 +22524,48 @@ mod tests {
             for item in items.iter_mut() {
                 let id = item[key].as_str().unwrap().replace("4000", "4lab");
                 set(item, key, json!(id));
+            }
+        }
+
+        /// Bug review of the licensed products and `--tenant-api`.
+        mod rev38_bugs {
+            use super::*;
+
+            #[test]
+            fn rev38_an_unlicensed_or_unnamed_product_plans_nothing() {
+                let base = Scratch::new("rev38-import");
+                let snap = exported(&base, "adns", &[]);
+                for case in ["unlicensed", "named"] {
+                    let (importer, t) = lab(
+                        "adns",
+                        &[(
+                            "misconfigured-domains",
+                            Box::new(|i: &mut Vec<Value>| i.clear()),
+                        )],
+                    );
+                    let importer = match case {
+                        "unlicensed" => {
+                            t.respond_subscription(200, r#"[{"app_id": "dlp"}]"#);
+                            importer
+                        }
+                        _ => importer.with_tenant_apis(&["dlp".to_string()]),
+                    };
+                    let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                    assert!(result.is_ok(), "{case}: {result:?}\n{out}");
+                    for verb in ["create", "update", "delete"] {
+                        assert!(
+                            !out.contains(&format!("{verb} tenant adns/")),
+                            "{case}: {out}"
+                        );
+                    }
+                    // An unlicensed product is a `?` note; one that
+                    // `--tenant-api` leaves out is no part of the plan, as
+                    // in `diff` (the fix of the bug review's first finding).
+                    match case {
+                        "unlicensed" => assert!(out.contains("? tenant adns"), "{case}: {out}"),
+                        _ => assert!(!out.contains("tenant adns"), "{case}: {out}"),
+                    }
+                }
             }
         }
 

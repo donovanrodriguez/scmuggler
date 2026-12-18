@@ -648,6 +648,13 @@ pub struct TenantApi {
     pub name: &'static str,
     /// What the API is called in messages.
     pub title: &'static str,
+    /// The `app_id`s of the subscription's instance listing
+    /// (`GET /subscription/v1/instances`) that mean the tenant has this
+    /// product. When that listing was read and holds none of them, the API
+    /// is recorded as not available without a request. Empty for an API no
+    /// `app_id` was matched to on a tenant (see "Licensed products" under
+    /// "Item 38 facts" in CLAUDE.md), which is always asked.
+    pub licensed_by: &'static [&'static str],
     /// Scheme and host; the paths of the collections follow it.
     pub base_url: &'static str,
     /// The start every path of the API has. Two APIs can share a host
@@ -805,6 +812,7 @@ pub static AIRS: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    licensed_by: &["airs_api", "airs_gw"],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -898,6 +906,7 @@ pub static SETUP: TenantApi = TenantApi {
     absent_when: &[],
     unseen: false,
     asked_once: false,
+    licensed_by: &[],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -1136,6 +1145,7 @@ pub static DLP: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    licensed_by: &["dlp"],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -1408,6 +1418,7 @@ pub static IOT: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    licensed_by: &["zingbox"],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -1586,6 +1597,7 @@ pub static LOG_FORWARDING: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    licensed_by: &["logging_service"],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -1663,6 +1675,7 @@ pub static POSTURE: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    licensed_by: &[],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -1721,6 +1734,7 @@ pub static IAM: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: false,
+    licensed_by: &[],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -1830,6 +1844,7 @@ pub static ADNS: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: true,
+    licensed_by: &["adnsr"],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -2075,6 +2090,7 @@ pub static SAA: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    licensed_by: &[],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -2256,6 +2272,7 @@ pub static COMPLIANCE: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: false,
     asked_once: true,
+    licensed_by: &[],
     refusal_hint: "",
     region_header: Some("X-PANW-Region"),
     session_path: None,
@@ -2384,6 +2401,7 @@ pub static ZTNA: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    licensed_by: &[],
     refusal_hint: "",
     region_header: Some("x-panw-region"),
     session_path: None,
@@ -2517,6 +2535,7 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    licensed_by: &[],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -2689,6 +2708,7 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    licensed_by: &[],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -2949,6 +2969,7 @@ pub static BROWSER: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    licensed_by: &["seb"],
     refusal_hint: "The guide of this API says that only the roles Super User and View-Only \
                    Administrator work for it, and that a service account without one of them \
                    gets HTTP 403 for every call.",
@@ -3236,6 +3257,7 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
     absent_when: OPTIONAL,
     unseen: true,
     asked_once: true,
+    licensed_by: &[],
     refusal_hint: "",
     region_header: None,
     session_path: None,
@@ -3447,6 +3469,14 @@ impl TenantApi {
     /// does not have the product (see `absent_when` and `unseen`).
     pub fn absent(&self, status: u16) -> bool {
         self.absent_when.contains(&status) || (self.unseen && !matches!(status, 401 | 429))
+    }
+
+    /// True when a fresh token refused on the first request of this API
+    /// means that the tenant does not have the product, or that the service
+    /// account has no role for it: every API but the setup API, which is
+    /// part of the config API that took the token.
+    pub fn refused_token_is_absent(&self) -> bool {
+        self.name != SETUP.name
     }
 
     pub fn collection(&self, name: &str) -> Option<&'static TenantCollection> {

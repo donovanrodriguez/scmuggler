@@ -35,6 +35,11 @@ use crate::trace::Traced;
 use std::fmt;
 
 pub(crate) const BASE_URL: &str = "https://api.strata.paloaltonetworks.com";
+/// The host of the subscription API, whose instance listing says which
+/// products a tenant has (`ScmClient::licensed_apps`).
+pub const SUBSCRIPTION_BASE: &str = "https://api.sase.paloaltonetworks.com";
+/// The instance listing of the subscription API.
+pub const SUBSCRIPTION_INSTANCES: &str = "/subscription/v1/instances";
 
 pub const FOLDERS_PATH: &str = "/config/setup/v1/folders";
 
@@ -2224,6 +2229,10 @@ pub struct ScmClient {
     /// The tenant's region from the config file, for the APIs that need
     /// it in a header (`TenantApi::region_header`).
     region: Option<String>,
+    /// The tenant-level APIs `--tenant-api` names: a pull reads only these
+    /// and the setup API, each whatever the subscription says. Empty:
+    /// every API is considered.
+    tenant_apis: Vec<String>,
     /// The access token with which the session call of an API was made
     /// (`TenantApi::session_path`), by API name.
     sessions: std::collections::HashMap<&'static str, String>,
@@ -2287,10 +2296,23 @@ impl ScmClient {
             max_pages: MAX_PAGES,
             tenant_page_size: None,
             region: None,
+            tenant_apis: Vec::new(),
             sessions: std::collections::HashMap::new(),
             list_parent: None,
             schemas: std::collections::HashMap::new(),
         }
+    }
+
+    /// Limits the tenant-level APIs a pull reads (`--tenant-api`).
+    pub fn with_tenant_apis(mut self, names: &[String]) -> Self {
+        let unique: std::collections::BTreeSet<&String> = names.iter().collect();
+        self.tenant_apis = unique.into_iter().cloned().collect();
+        self
+    }
+
+    /// The tenant-level APIs `--tenant-api` named, sorted.
+    pub fn tenant_apis(&self) -> &[String] {
+        &self.tenant_apis
     }
 
     /// Sets the region the config file gives for the tenant.
@@ -2580,6 +2602,15 @@ impl ScmClient {
                         body,
                     })
                 }
+                // `absent(401)` is asked only for a refused fresh token,
+                // which comes as `Unauthorized` and never as a status.
+                Err(ClientError::Unauthorized { body, .. }) if offset == 0 && absent(401) => {
+                    return Err(ClientError::TenantApiUnavailable {
+                        path: path.to_string(),
+                        status: 401,
+                        body,
+                    })
+                }
                 other => other?,
             };
             let total = body.get("total").and_then(Value::as_u64);
@@ -2673,6 +2704,50 @@ impl ScmClient {
             self.max_pages,
             items.len()
         )))
+    }
+
+    /// The `app_id` of every product instance the tenant's subscription
+    /// lists (`GET /subscription/v1/instances` on `SUBSCRIPTION_BASE`). Only
+    /// that key is read: an instance also holds API keys, auth codes, serial
+    /// numbers, and email addresses, and none of it leaves this function.
+    pub fn licensed_apps(&mut self) -> Result<std::collections::BTreeSet<String>, ClientError> {
+        let path = SUBSCRIPTION_INSTANCES;
+        // An error answer can echo an instance, so its text is dropped and
+        // only the status stays.
+        let withheld = || "(the answer of the subscription API is not shown)".to_string();
+        let resp = self
+            .send_to(SUBSCRIPTION_BASE, Method::Get, path, &[], None)
+            .map_err(|e| match e {
+                ClientError::Status {
+                    method,
+                    path,
+                    status,
+                    ..
+                } => ClientError::Status {
+                    method,
+                    path,
+                    status,
+                    body: withheld(),
+                },
+                ClientError::Unauthorized { method, path, .. } => ClientError::Unauthorized {
+                    method,
+                    path,
+                    body: withheld(),
+                },
+                other => other,
+            })?;
+        let Value::Array(items) = parse_body(Method::Get, path, &resp)? else {
+            return Err(ClientError::InvalidJson {
+                method: Method::Get,
+                path: path.to_string(),
+                msg: "the answer is no list of instances".to_string(),
+            });
+        };
+        Ok(items
+            .iter()
+            .filter_map(|item| item.get("app_id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect())
     }
 
     /// GET one URL and parse the body as JSON, without pagination.
@@ -3065,7 +3140,9 @@ impl ScmClient {
             Paging::OffsetWithTotal => {
                 let usual = std::mem::replace(&mut self.page_size, size);
                 let path = self.list_path_of(c);
-                let listed = self.list_paged_in(&path, c.query, &|status| api.absent(status));
+                let absent =
+                    |status| api.absent(status) || (status == 401 && api.refused_token_is_absent());
+                let listed = self.list_paged_in(&path, c.query, &absent);
                 self.page_size = usual;
                 listed
             }
@@ -3102,6 +3179,19 @@ impl ScmClient {
                 return Err(ClientError::TenantApiUnavailable {
                     path: failed,
                     status,
+                    body,
+                })
+            }
+            // A fresh token refused on the first request of a product API:
+            // the config API takes that token, so the service account has
+            // no role for this product, or the tenant does not have it. A
+            // later page or a read by id still fails with the 401.
+            Err(ClientError::Unauthorized {
+                path: failed, body, ..
+            }) if first && api.refused_token_is_absent() => {
+                return Err(ClientError::TenantApiUnavailable {
+                    path: failed,
+                    status: 401,
                     body,
                 })
             }
@@ -4969,6 +5059,67 @@ mod tests {
         assert!(source.contains(
             "client.workers=Some(Box::new(||{worker_transport().map(|t|Box::new(t)asBox<dynTransport>)}));"
         ));
+    }
+
+    /// The subscription's instance listing gives the `app_id` of each
+    /// product and nothing else leaves the client; an answer that is no
+    /// list is an error.
+    #[test]
+    fn the_licensed_products_are_the_app_ids_of_the_instance_listing() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.respond_subscription(
+            200,
+            r#"[{"app_id": "dlp", "auth_code": "I1", "extra": {"wildfire_api_key": "k"}},
+                {"app_id": "cgx"}, {"no_app_id": true}, {"app_id": 5}]"#,
+        );
+        t.respond_subscription(200, r#"{"items": []}"#);
+        let mut c = client(&t, 200);
+        let apps = c.licensed_apps().unwrap();
+        assert_eq!(apps.into_iter().collect::<Vec<_>>(), ["cgx", "dlp"]);
+        let asked = t.subscription_requests();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            asked[0].url,
+            format!("{SUBSCRIPTION_BASE}{SUBSCRIPTION_INSTANCES}")
+        );
+        assert!(matches!(
+            c.licensed_apps().unwrap_err(),
+            ClientError::InvalidJson { .. }
+        ));
+    }
+
+    /// Security review of 2026-12-18: an error answer of the subscription
+    /// API that echoes an instance must not put its auth code, email
+    /// address, API key, serial number, or sales account into the error
+    /// text, which `export::pull` prints in its stderr note.
+    mod rev38_sec {
+        use super::*;
+
+        const ECHO: &str = r#"{"_errors": [{"message": "bad", "details": {"instance":
+            {"app_id": "dlp", "auth_code": "I886699", "created_by": "user@example.com",
+             "serial_number": "5566", "wildfire_api_key": "wfkeyABCDEF",
+             "sales_account_name": "Acme Corp"}}}]}"#;
+
+        #[test]
+        fn rev38_sec_a_subscription_error_that_echoes_an_instance_shows_none_of_its_fields() {
+            for status in [400, 403, 500] {
+                let t = FakeTransport::default();
+                t.respond(200, &token_body("tok-1", 900));
+                t.respond_subscription(status, ECHO);
+                let mut c = client(&t, 200);
+                let text = format!("{:#}", c.licensed_apps().unwrap_err());
+                for value in [
+                    "I886699",
+                    "user@example.com",
+                    "5566",
+                    "wfkeyABCDEF",
+                    "Acme Corp",
+                ] {
+                    assert!(!text.contains(value), "{status}: {value} in {text}");
+                }
+            }
+        }
     }
 
     fn client(t: &FakeTransport, page_size: usize) -> ScmClient {
@@ -11850,6 +12001,7 @@ mod tests {
                 absent_when: &[],
                 unseen: false,
                 asked_once: false,
+                licensed_by: &[],
                 refusal_hint: "",
                 region_header: None,
                 session_path: None,
@@ -11948,10 +12100,11 @@ mod tests {
 
         /// Nothing says what these APIs answer a tenant without the
         /// product, and the lab tenant got 400, 424, and 503 from three of
-        /// them, so every status on a first page but 401 means not
-        /// available and the status is kept for the warning.
+        /// them, so every status on a first page means not available and
+        /// the status is kept for the warning; a 401 counts once a fresh
+        /// token was refused too.
         #[test]
-        fn every_first_page_failure_but_401_means_the_product_is_not_available() {
+        fn every_first_page_failure_means_the_product_is_not_available() {
             for api in scope::TENANT_APIS.iter().filter(|a| a.unseen) {
                 let first = &api.collections[0];
                 for status in [400, 403, 404, 424, 500, 503] {
@@ -11977,9 +12130,12 @@ mod tests {
                 t.respond_api(api.name, 401, "\"no\"")
                     .respond(200, &token_body("tok-2", 900))
                     .respond_api(api.name, 401, "\"no\"");
+                // Since 2026-12-18 a fresh token refused on the first page
+                // means the product is not available too (the user's
+                // decision after a tenant without AI Security answered so).
                 let err = with_region(&t, 2).list_tenant(api, first).unwrap_err();
                 assert!(
-                    matches!(err, ClientError::Unauthorized { .. }),
+                    matches!(err, ClientError::TenantApiUnavailable { status: 401, .. }),
                     "{}: {err:?}",
                     api.name
                 );

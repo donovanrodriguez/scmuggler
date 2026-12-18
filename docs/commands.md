@@ -337,6 +337,35 @@ An export limited with `--folder` or `--collection` reads the tenant's
 snippets listing as well (one more request), because that listing says which
 snippets are predefined.
 
+### Licensed products and --tenant-api
+
+Before it reads the tenant-level products, an export (and a tenant side of
+`diff` or `import`) reads the tenant's subscription
+(`GET /subscription/v1/instances`) and keeps only the `app_id` of each
+product instance. A product whose `app_id` it does not list is not asked:
+its collections are recorded as not available, and the export prints one
+warning that names it. The products matched to an `app_id` are AI Security
+(`airs_api`, `airs_gw`), the ADNS resolver (`adnsr`), Prisma SD-WAN
+(`cgx`), Device Security (`zingbox`), Enterprise DLP (`dlp`), log
+forwarding (`logging_service`), and Prisma Access Browser (`seb`); every
+other product is asked as before. When the subscription cannot be read,
+every product is asked.
+
+A product whose first listing answers HTTP 401 with a fresh token, which
+the config API takes, is recorded as not available with a warning too: the
+service account has no role for it, or the tenant does not have it.
+
+`--tenant-api NAME` (repeatable, a directory name under `tenant/`) reads only
+the named products, each whatever the subscription says, and the folder and
+snippet definitions. The others are not in the snapshot, and an export into
+a snapshot that holds one of them stops:
+
+```
+scmuggler export --tenant prod --out ./snapshots/prod --tenant-api dlp --tenant-api sdwan
+scmuggler diff ./snapshots/prod tenant:prod --tenant-api dlp
+scmuggler import --tenant lab --from ./snapshots/prod --tenant-api dlp
+```
+
 ### Export single snippets
 
 `--snippet NAME` (repeatable) exports the named snippets: every collection a

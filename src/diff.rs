@@ -134,6 +134,18 @@ pub fn run_limited(
             *slot = Some((name, connect(name)?));
         }
     }
+    // `--tenant-api` reaches a tenant side through its client; the snapshot
+    // sides drop the other APIs the same way.
+    let tenant_apis: Vec<String> = clients
+        .iter()
+        .flatten()
+        .flat_map(|(_, (client, _))| client.tenant_apis().iter().cloned())
+        .collect();
+    for side in sides.iter_mut() {
+        if let Some(snapshot) = side.take() {
+            *side = Some(snapshot.with_tenant_apis(&tenant_apis));
+        }
+    }
     let scope = match only {
         [] if clients.iter().any(Option::is_some) && only_snippets.is_empty() => {
             sides.iter().flatten().find_map(Snapshot::limited_to)
@@ -724,6 +736,17 @@ impl Snapshot {
 
     /// Marks folders this side read only for the listings of folders the
     /// other side defines and it lacks; they are not compared.
+    /// The side with no tenant-level API but the ones `names` holds and the
+    /// setup API, for a comparison limited with `--tenant-api`: a tenant
+    /// side reads only those, so the others of a snapshot are no part of
+    /// it, and no `?` line names them. No names: the side as it is.
+    pub fn with_tenant_apis(mut self, names: &[String]) -> Self {
+        if let (false, Some(entries)) = (names.is_empty(), &mut self.manifest.tenant) {
+            entries.retain(|e| e.api == scope::SETUP.name || names.contains(&e.api));
+        }
+        self
+    }
+
     pub fn with_lookup_only(mut self, folders: BTreeSet<String>) -> Self {
         self.lookup_only = folders;
         self
@@ -9012,6 +9035,60 @@ mod tests {
                 &[],
                 vec![("lab", client)],
             );
+            assert!(result.unwrap(), "{out}");
+        }
+    }
+
+    /// Bug review of the licensed products and `--tenant-api` (2026-12-18).
+    mod rev38_bugs {
+        use super::*;
+        use crate::scope::fixtures;
+
+        fn full_snapshot(base: &Scratch) -> std::path::PathBuf {
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let snap = base.join("snap");
+            let (exporter, t) = tenant.client(&["Shared"]);
+            fixtures::queue_all(&t);
+            let mut exporter = exporter.with_region(Some("americas".to_string()));
+            export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+            snap
+        }
+
+        /// A product the tenant side did not ask because the subscription
+        /// lacks it is no add and no delete.
+        #[test]
+        fn rev38_an_unlicensed_product_the_snapshot_holds_is_a_question_mark() {
+            let base = scratch("rev38-unlicensed");
+            let snap = full_snapshot(&base);
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let (client, t) = tenant.client(&["Shared"]);
+            fixtures::queue_all(&t);
+            t.respond_subscription(200, r#"[{"app_id": "dlp"}]"#);
+            let client = client.with_region(Some("americas".to_string()));
+            let side = snap.to_str().unwrap();
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
+            assert!(!result.unwrap(), "{out}");
+            assert!(out.contains("? tenant adns"), "{out}");
+            assert!(!out.contains("\nA ") && !out.contains("\nD "), "{out}");
+        }
+
+        /// `diff --tenant-api dlp` against a snapshot that holds more than
+        /// DLP: only DLP (and setup) should be compared, as `--collection`
+        /// limits both sides, so an unchanged tenant ends clean. The tenant
+        /// side omits the other APIs while the directory side keeps them,
+        /// so every other API is a `?` line and the diff can never exit 0.
+        #[test]
+        fn rev38_a_diff_limited_with_tenant_api_ends_clean_for_an_unchanged_tenant() {
+            let base = scratch("rev38-named");
+            let snap = full_snapshot(&base);
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let (client, t) = tenant.client(&["Shared"]);
+            fixtures::queue_all(&t);
+            let client = client
+                .with_region(Some("americas".to_string()))
+                .with_tenant_apis(&["dlp".to_string()]);
+            let side = snap.to_str().unwrap();
+            let (result, out) = run_with(side, "tenant:lab", &[], vec![("lab", client)]);
             assert!(result.unwrap(), "{out}");
         }
     }

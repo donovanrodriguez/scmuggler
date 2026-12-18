@@ -90,7 +90,10 @@ have, or that the service account has no role for, is taken to answer HTTP
 403 or 404 (the lab tenant answered 403 for several products it lacks); the
 export then prints a warning, records the product as not available, and
 goes on, as for AI Security. Any other answer, such as HTTP 503, stops the
-export with the server's text.
+export with the server's text. A first listing that answers HTTP 401 with a fresh token
+counts as not available too, and a product the tenant's subscription does
+not list is not asked at all (see "Licensed products and --tenant-api" in
+[commands.md](commands.md#licensed-products-and---tenant-api)).
 
 `diff` prints these objects as `tenant <product>/<collection>/<name>`, and a
 snapshot from a version before them gets one `? tenant <product>` line.
