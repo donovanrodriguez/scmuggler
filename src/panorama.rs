@@ -6694,7 +6694,32 @@ impl Ctx<'_> {
                 }
                 Some(Value::Array(list))
             }
-            Ty::Object(fields) => Some(Value::Object(self.object(e, fields, path))),
+            Ty::Object(fields) => {
+                // Panorama's `<profile-setting><group/></profile-setting>`
+                // would be an empty object, which SCM refuses. A rule field
+                // whose children are only the empty lists skipped above is
+                // no field. An empty interface mode (`layer3: {}`) stays.
+                let object = self.object(e, fields, path);
+                let only_skipped = is_rule_collection(self.collection)
+                    && !e.children.is_empty()
+                    && e.children.iter().all(|c| {
+                        c.children.is_empty()
+                            && c.text.trim().is_empty()
+                            && EMPTY_RULE_LISTS.contains(&join(path, &c.name).as_str())
+                    });
+                // A bare `<profile-setting/>` is the same empty object. An
+                // empty DoS `<protection/>` stays `{}`, which SCM takes.
+                let bare_list_parent = is_rule_collection(self.collection)
+                    && e.children.is_empty()
+                    && e.text.trim().is_empty()
+                    && EMPTY_RULE_LISTS
+                        .iter()
+                        .any(|l| l.strip_prefix(path).is_some_and(|r| r.starts_with('/')));
+                if object.is_empty() && (only_skipped || bare_list_parent) {
+                    return None;
+                }
+                Some(Value::Object(object))
+            }
             Ty::Entries(fields, numbered) => {
                 let mut list = Vec::new();
                 for entry in &e.children {
@@ -16876,6 +16901,29 @@ mod fix34c_rules {
         convert(&xml::parse(doc).unwrap(), &opts).unwrap()
     }
 
+    /// SCM refused `profile_setting: {}` (HTTP 400, "profile-setting is
+    /// missing 'profile-setting'", seen live on 2026-12-17), so an object
+    /// whose children all convert to nothing is no field.
+    #[test]
+    fn an_empty_profile_group_gives_no_profile_setting() {
+        let doc = "<config><shared><pre-rulebase><security><rules><entry name='R'>\
+            <from><member>any</member></from><to><member>any</member></to>\
+            <source><member>any</member></source><destination><member>any</member>\
+            </destination><service><member>any</member></service><application>\
+            <member>any</member></application><action>allow</action>\
+            <profile-setting><group/></profile-setting></entry></rules></security>\
+            </pre-rulebase></shared></config>";
+        let c = conv(doc);
+        let rule = c
+            .files
+            .iter()
+            .filter(|(_, n, _)| *n == "security-rules")
+            .flat_map(|(_, _, items)| items)
+            .find(|v| v["name"].as_str() == Some("R"))
+            .expect("rule converted");
+        assert!(rule.get("profile_setting").is_none(), "{rule:?}");
+    }
+
     /// Panorama writes an empty `<group/>` under `profile-setting` for a
     /// rule without a profile group (seen in two lab configs), which is no
     /// match field, so the rule converts.
@@ -17382,6 +17430,226 @@ mod fix34dsec {
         assert!(
             converted.is_empty(),
             "a rule with an empty member in a match field was converted: {converted:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rev36_bugs {
+    use super::*;
+
+    fn rule(profile: &str, rulebase: &str, collection: &str) -> Option<Value> {
+        let doc = format!(
+            "<config><shared><{rulebase}><security><rules><entry name='R'>\
+            <from><member>any</member></from><to><member>any</member></to>\
+            <source><member>any</member></source><destination><member>any</member>\
+            </destination><service><member>any</member></service><application>\
+            <member>any</member></application><action>allow</action>\
+            {profile}</entry></rules></security></{rulebase}></shared></config>"
+        );
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        let c = convert(&xml::parse(&doc).unwrap(), &opts).unwrap();
+        c.files
+            .iter()
+            .filter(|(_, n, _)| *n == collection)
+            .flat_map(|(_, _, items)| items)
+            .find(|v| v["name"].as_str() == Some("R"))
+            .cloned()
+    }
+
+    fn no_empty_profile(profile: &str, rulebase: &str, collection: &str) {
+        if let Some(r) = rule(profile, rulebase, collection) {
+            assert!(
+                !matches!(r.get("profile_setting"), Some(Value::Object(o)) if o.is_empty()),
+                "{profile}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rev36_a_bare_profile_setting_gives_no_empty_object() {
+        no_empty_profile("<profile-setting/>", "pre-rulebase", "security-rules");
+    }
+
+    #[test]
+    fn rev36_an_open_and_closed_empty_group_gives_no_profile_setting() {
+        no_empty_profile(
+            "<profile-setting><group></group></profile-setting>",
+            "pre-rulebase",
+            "security-rules",
+        );
+        no_empty_profile(
+            "<profile-setting>\n  <group>\n  </group>\n</profile-setting>",
+            "pre-rulebase",
+            "security-rules",
+        );
+        no_empty_profile(
+            "<profile-setting><group x='1'/></profile-setting>",
+            "pre-rulebase",
+            "security-rules",
+        );
+    }
+
+    #[test]
+    fn rev36_an_empty_group_in_a_post_rule_gives_no_profile_setting() {
+        let r = rule(
+            "<profile-setting><group/></profile-setting>",
+            "post-rulebase",
+            "security-rules-post",
+        )
+        .expect("the post rule converts");
+        assert!(r.get("profile_setting").is_none(), "{r:?}");
+    }
+
+    #[test]
+    fn rev36_a_group_with_a_member_is_kept() {
+        let r = rule(
+            "<profile-setting><group><member>PG</member></group></profile-setting>",
+            "pre-rulebase",
+            "security-rules",
+        )
+        .expect("converts");
+        assert_eq!(r["profile_setting"]["group"][0].as_str(), Some("PG"));
+    }
+
+    #[test]
+    fn rev36_an_unknown_child_next_to_an_empty_group_refuses_the_rule() {
+        assert!(rule(
+            "<profile-setting><group/><foo/></profile-setting>",
+            "pre-rulebase",
+            "security-rules",
+        )
+        .is_none());
+    }
+}
+
+#[cfg(test)]
+mod rev36_sec {
+    use super::*;
+
+    fn rule(setting: &str) -> Option<Value> {
+        let doc = format!(
+            "<config><shared><pre-rulebase><security><rules><entry name='R'>\
+            <from><member>any</member></from><to><member>any</member></to>\
+            <source><member>any</member></source><destination><member>any</member>\
+            </destination><service><member>any</member></service><application>\
+            <member>any</member></application><action>allow</action>{setting}\
+            </entry></rules></security></pre-rulebase></shared></config>"
+        );
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        let c = convert(&xml::parse(&doc).unwrap(), &opts).unwrap();
+        c.files
+            .iter()
+            .filter(|(_, n, _)| *n == "security-rules")
+            .flat_map(|(_, _, items)| items)
+            .find(|v| v["name"].as_str() == Some("R"))
+            .cloned()
+    }
+
+    #[test]
+    fn rev36_a_second_group_with_a_member_refuses_the_rule() {
+        for s in [
+            "<profile-setting><group/><group><member>PG</member></group></profile-setting>",
+            "<profile-setting><group><member>PG</member></group><group/></profile-setting>",
+            "<profile-setting><group/><group/></profile-setting>",
+        ] {
+            assert!(rule(s).is_none(), "{s}");
+        }
+    }
+
+    #[test]
+    fn rev36_single_profiles_next_to_an_empty_group_refuse_the_rule() {
+        for s in [
+            "<profile-setting><group/><profiles><virus><member>AV</member></virus>\
+             </profiles></profile-setting>",
+            "<profile-setting><group/><profiles/></profile-setting>",
+            "<profile-setting><profiles/><group/></profile-setting>",
+        ] {
+            assert!(rule(s).is_none(), "{s}");
+        }
+    }
+
+    #[test]
+    fn rev36_text_or_an_unknown_child_next_to_an_empty_group_refuses_the_rule() {
+        for s in [
+            "<profile-setting>PG<group/></profile-setting>",
+            "<profile-setting><group/><tag/></profile-setting>",
+            "<profile-setting><group/><x:group/></profile-setting>",
+            "<profile-setting><group>PG</group></profile-setting>",
+            "<profile-setting><group> <member/> </group></profile-setting>",
+        ] {
+            assert!(rule(s).is_none(), "{s}");
+        }
+    }
+
+    #[test]
+    fn rev36_a_group_with_a_member_is_kept() {
+        let r = rule("<profile-setting><group><member>PG</member></group></profile-setting>")
+            .expect("converted");
+        assert_eq!(r["profile_setting"]["group"][0].as_str(), Some("PG"));
+    }
+
+    #[test]
+    fn rev36_only_an_empty_group_drops_the_field() {
+        for s in [
+            "<profile-setting><group/></profile-setting>",
+            "<profile-setting><group uuid='x'/></profile-setting>",
+            "<profile-setting><group>  </group></profile-setting>",
+            "<tag/><profile-setting><group/></profile-setting>",
+        ] {
+            let r = rule(s).unwrap_or_else(|| panic!("refused: {s}"));
+            assert!(r.get("profile_setting").is_none(), "{s}: {r:?}");
+        }
+    }
+
+    /// Not a weakening (SCM refuses the import loudly), but an empty
+    /// `<profile-setting/>` still gives the `profile_setting: {}` the fix
+    /// was made for, because `!e.children.is_empty()` keeps it.
+    #[test]
+    fn rev36_an_empty_profile_setting_element_gives_no_field() {
+        let r = rule("<profile-setting/>").expect("converted");
+        assert!(r.get("profile_setting").is_none(), "{r:?}");
+    }
+}
+
+#[cfg(test)]
+mod rev36_mut {
+    use super::*;
+
+    /// A DoS protection rule takes `protection: {}` (seen live in item 18,
+    /// where a create without `protection` was refused), so an empty
+    /// `<protection/>` stays an empty object and is not dropped with the
+    /// empty profile group.
+    #[test]
+    fn an_empty_protection_of_a_dos_rule_stays_an_empty_object() {
+        let doc = "<config><shared><pre-rulebase><dos><rules><entry name='D'><from><zone>\
+                   <member>untrust</member></zone></from><to><zone><member>trust</member>\
+                   </zone></to><source><member>any</member></source><destination><member>\
+                   any</member></destination><service><member>any</member></service>\
+                   <action><protect/></action><protection/></entry></rules></dos>\
+                   </pre-rulebase></shared></config>";
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        let c = convert(&xml::parse(doc).unwrap(), &opts).unwrap();
+        let rule = c
+            .files
+            .iter()
+            .filter(|(_, n, _)| *n == "dos-protection-rules")
+            .flat_map(|(_, _, items)| items.iter())
+            .find(|v| v["name"].as_str() == Some("D"))
+            .expect("the rule is converted");
+        assert_eq!(
+            rule["protection"],
+            Value::Object(json::Map::new()),
+            "{rule:?}"
         );
     }
 }
