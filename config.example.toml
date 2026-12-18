@@ -1,21 +1,19 @@
 # Example scmuggler config. Copy to ~/.config/scmuggler/config.toml
 # (or $XDG_CONFIG_HOME/scmuggler/config.toml) and fill in your tenants.
 #
-# Secrets never go in this file. client_secret_env names the environment
-# variable that holds each service account's client secret. It is optional:
-# without it the variable is SCMUGGLER_<TENANT NAME>_SECRET, with the name in
-# upper case and _ for anything that is no letter or digit (SCMUGGLER_LAB_SECRET
-# for the tenant lab).
+# Each tenant's client secret goes in its table as client_secret. A file
+# that holds one must be readable by its owner alone (chmod 600), or
+# scmuggler refuses it. Environment variables are not read.
 
 [tenants.prod]
 tsg_id = "1234567890"
 client_id = "svc-scmuggler@1234567890.iam.panserviceaccount.com"
-client_secret_env = "SCMUGGLER_PROD_SECRET"
+client_secret = "replace-with-the-client-secret"
 
 [tenants.lab]
 tsg_id = "0987654321"
 client_id = "svc-scmuggler@0987654321.iam.panserviceaccount.com"
-client_secret_env = "SCMUGGLER_LAB_SECRET"
+client_secret = "replace-with-the-client-secret"
 # Optional. The region the tenant was set up in (americas, europe, de, uk,
 # au, ca, in, jp, sg, ...). The ZTNA Connector API and the compliance
 # framework API want it in the x-panw-region header; without it scmuggler

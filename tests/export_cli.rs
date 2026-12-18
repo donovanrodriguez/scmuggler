@@ -8,7 +8,6 @@ const CONFIG: &str = r#"
 [tenants.lab]
 tsg_id = "1"
 client_id = "a"
-client_secret_env = "SCMUGGLER_TEST_UNSET_SECRET"
 "#;
 
 fn scratch(name: &str) -> PathBuf {
@@ -26,7 +25,6 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .arg("--config")
         .arg(dir.join("config.toml"))
         .args(args)
-        .env_remove("SCMUGGLER_TEST_UNSET_SECRET")
         .output()
         .expect("run scmuggler")
 }
@@ -134,7 +132,7 @@ fn folders_needs_a_known_tenant_and_its_secret() {
     let out = run(&dir, &["folders", "--tenant", "lab"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
-    assert!(stderr.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{stderr}");
+    assert!(stderr.contains("no `client_secret`"), "{stderr}");
     assert!(out.stdout.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -165,7 +163,7 @@ fn an_unknown_collection_name_fails_the_export_before_a_connection() {
         "{err}"
     );
     assert!(err.contains("Read only when named: applications"), "{err}");
-    assert!(!err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+    assert!(!err.contains("no `client_secret`"), "{err}");
     assert!(!out_dir.exists());
 }
 
@@ -235,7 +233,7 @@ fn a_snippet_flag_with_collections_no_snippet_holds_fails_before_a_connection() 
         err.contains("none of the collections named with --collection exists in a snippet"),
         "{err}"
     );
-    assert!(!err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+    assert!(!err.contains("no `client_secret`"), "{err}");
     assert!(!out_dir.exists());
 }
 
@@ -259,7 +257,7 @@ fn a_repeated_snippet_flag_gets_as_far_as_the_secret() {
     );
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8(out.stderr).unwrap();
-    assert!(err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+    assert!(err.contains("no `client_secret`"), "{err}");
     // Neither value was taken for a usage error or for another argument.
     assert!(
         !err.contains("--snippet") && !err.contains("Usage") && !err.contains("unexpected"),
@@ -282,11 +280,11 @@ fn a_repeated_snippet_flag_gets_as_far_as_the_secret() {
     let err = limited(&["--snippet", "branch", "--snippet", "hub"]);
     assert!(
         err.contains("none of the collections named with --collection exists in a snippet")
-            && !err.contains("SCMUGGLER_TEST_UNSET_SECRET"),
+            && !err.contains("no `client_secret`"),
         "{err}"
     );
     let err = limited(&[]);
-    assert!(err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+    assert!(err.contains("no `client_secret`"), "{err}");
 }
 
 #[test]
@@ -344,7 +342,7 @@ fn an_export_without_the_flag_refuses_a_snapshot_that_holds_predefined_content()
             && err.contains("another directory"),
         "{err}"
     );
-    assert!(!err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+    assert!(!err.contains("no `client_secret`"), "{err}");
     assert!(kept.join("snippets/default/tags.yaml").is_file());
     for (out, flag) in [
         (&kept, &["--with-predefined"][..]),
@@ -353,7 +351,7 @@ fn an_export_without_the_flag_refuses_a_snapshot_that_holds_predefined_content()
         (&dir.join("new"), &[][..]),
     ] {
         let err = export(out, flag);
-        assert!(err.contains("SCMUGGLER_TEST_UNSET_SECRET"), "{err}");
+        assert!(err.contains("no `client_secret`"), "{err}");
         assert!(!err.contains("--with-predefined"), "{err}");
     }
 }

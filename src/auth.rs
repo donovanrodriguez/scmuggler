@@ -79,8 +79,8 @@ impl fmt::Display for AuthError {
             AuthError::Network(e) => write!(f, "token request failed: {e}"),
             AuthError::Rejected { status, body } => write!(
                 f,
-                "token request rejected (HTTP {status}); check client_id, the secret env var, \
-                 and tsg_id for this tenant. Server said: {body}"
+                "token request rejected (HTTP {status}); check client_id, client_secret, \
+                 and tsg_id of this tenant in the config file. Server said: {body}"
             ),
             AuthError::Server { status, body } => {
                 write!(f, "token endpoint returned HTTP {status}: {body}")

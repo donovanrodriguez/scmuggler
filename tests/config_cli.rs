@@ -4,6 +4,12 @@ use std::process::{Command, Output};
 fn write_config(name: &str, body: &str) -> PathBuf {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::write(&path, body).unwrap();
+    // A config that holds a secret is read only when its owner alone can.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     path
 }
 
@@ -22,12 +28,10 @@ const TWO_TENANTS: &str = r#"
 [tenants.lab]
 tsg_id = "1"
 client_id = "a"
-client_secret_env = "X"
 
 [tenants.prod]
 tsg_id = "2"
 client_id = "b"
-client_secret_env = "Y"
 "#;
 
 #[test]
@@ -144,15 +148,15 @@ fn escaped_control_characters_in_config_strings_never_reach_the_terminal() {
     let cases = [
         (
             "cfg-esc-name.toml",
-            "[tenants.\"a\\u001b[31mred\\nfake\"]\ntsg_id = \"1\"\nclient_id = \"a\"\nclient_secret_env = \"X\"\n",
+            "[tenants.\"a\\u001b[31mred\\nfake\"]\ntsg_id = \"1\"\nclient_id = \"a\"\n",
         ),
         (
-            "cfg-esc-env.toml",
-            "[tenants.lab]\ntsg_id = \"1\"\nclient_id = \"a\"\nclient_secret_env = \"X\\u001b[31m\"\n",
+            "cfg-esc-secret.toml",
+            "[tenants.lab]\ntsg_id = \"1\"\nclient_id = \"a\"\nclient_secret = \"X\\u001b[31m\"\n",
         ),
         (
             "cfg-esc-tsg.toml",
-            "[tenants.lab]\ntsg_id = \"1\\u202e\"\nclient_id = \"a\"\nclient_secret_env = \"X\"\n",
+            "[tenants.lab]\ntsg_id = \"1\\u202e\"\nclient_id = \"a\"\n",
         ),
     ];
     for (name, body) in cases {
@@ -172,4 +176,31 @@ fn escaped_control_characters_in_config_strings_never_reach_the_terminal() {
             assert!(text.contains("invalid config file"), "{name}: {text:?}");
         }
     }
+}
+
+/// The missing-secret error does not say which tenant lacks it, so with two
+/// tenant sides of `diff` the user cannot tell which table to fix. The old
+/// message named the variable, which held the tenant name.
+#[test]
+fn rev37_a_missing_secret_names_the_tenant_that_lacks_it() {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rev37-two-unset.toml");
+    std::fs::write(
+        &path,
+        "[tenants.branchlab]\ntsg_id = \"1\"\nclient_id = \"a\"\n\
+         [tenants.hubprod]\ntsg_id = \"2\"\nclient_id = \"b\"\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+        .arg("-c")
+        .arg(&path)
+        .args(["diff", "tenant:hubprod", "tenant:branchlab"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("no `client_secret`"), "{stderr}");
+    assert!(
+        stderr.contains("hubprod") || stderr.contains("branchlab"),
+        "{stderr}"
+    );
 }

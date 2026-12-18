@@ -55,13 +55,13 @@ the test suite, which never contacts a tenant.
    role is the smallest one that works was not determined.
 2. Copy `config.example.toml` to `~/.config/scmuggler/config.toml`, or to
    `$XDG_CONFIG_HOME/scmuggler/config.toml` when that variable holds an
-   absolute path. Fill in each tenant's TSG ID and client ID:
+   absolute path. Fill in each tenant's TSG ID, client ID, and client secret:
 
    ```toml
    [tenants.prod]
    tsg_id = "1234567890"
    client_id = "svc-scmuggler@1234567890.iam.panserviceaccount.com"
-   client_secret_env = "SCMUGGLER_PROD_SECRET"
+   client_secret = "..."
    ```
 
    The same location is used on every operating system. To use another file,
@@ -73,11 +73,12 @@ the test suite, which never contacts a tenant.
    scmuggler does not look it up (the Aggregate Monitoring APIs list the
    tenant hierarchy with its region). Without it those two products are not
    asked and are recorded as not available, with a warning.
-3. Put each client secret into the environment variable that
-   `client_secret_env` names. The key is optional: without it the variable
-   is `SCMUGGLER_<TENANT>_SECRET`, with the tenant name in upper case and
-   `_` for any character that is no letter or digit (`SCMUGGLER_PROD_SECRET`
-   for `prod`). Secrets never go into the config file or this repository.
+3. Make the file readable by you alone: `chmod 600` it. On Linux and macOS
+   scmuggler refuses a config file that holds a secret (any key whose name
+   contains `secret`) when group or others can read it, or when its
+   directory can be written by group or others; other systems are not
+   checked. Secrets are read from this file only, never from the environment,
+   and never go into this repository.
 4. Check the credentials with `scmuggler check --tenant prod`.
 
 The config file is read with a small TOML parser. It accepts

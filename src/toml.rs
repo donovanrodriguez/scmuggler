@@ -485,7 +485,10 @@ mod tests {
             string(prod, "client_id"),
             "svc-scmuggler@1234567890.iam.panserviceaccount.com"
         );
-        assert_eq!(string(prod, "client_secret_env"), "SCMUGGLER_PROD_SECRET");
+        assert_eq!(
+            string(prod, "client_secret"),
+            "replace-with-the-client-secret"
+        );
         assert_eq!(string(table(tenants, "lab"), "tsg_id"), "0987654321");
     }
 

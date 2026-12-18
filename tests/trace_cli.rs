@@ -12,11 +12,10 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// A config file with the tenant `lab`, whose secret variable is not set,
+/// A config file with the tenant `lab`, which has no client secret,
 /// so a command that needs the tenant fails before any request.
 fn with_config(dir: &Path) {
-    let config = "[tenants.lab]\ntsg_id = \"1000000001\"\nclient_id = \"svc@example\"\n\
-                  client_secret_env = \"SCMUGGLER_TRACE_TEST_UNSET\"\n";
+    let config = "[tenants.lab]\ntsg_id = \"1000000001\"\nclient_id = \"svc@example\"\n";
     std::fs::write(dir.join("scmuggler/config.toml"), config).unwrap();
 }
 
@@ -25,7 +24,6 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("XDG_CONFIG_HOME", dir)
         .env("HOME", dir)
-        .env_remove("SCMUGGLER_TRACE_TEST_UNSET")
         .stdin(Stdio::null())
         .output()
         .expect("run scmuggler")
@@ -126,7 +124,7 @@ fn the_trace_file_is_made_private_before_the_tenant_is_needed() {
     );
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let text = stderr(&out);
-    assert!(text.contains("SCMUGGLER_TRACE_TEST_UNSET"), "{text}");
+    assert!(text.contains("no `client_secret`"), "{text}");
     assert!(!text.contains("warning:"), "{text}");
     assert_eq!(std::fs::read_to_string(&trace).unwrap(), "");
     #[cfg(unix)]

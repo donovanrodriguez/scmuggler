@@ -342,7 +342,16 @@ fn the_docs_show_every_command_and_flag() {
 
 #[test]
 fn the_example_config_loads_and_the_readme_points_at_it() {
-    let example = root().join("config.example.toml");
+    // The example holds a placeholder client_secret, so scmuggler takes it
+    // only from a file its owner alone can read, as a real config.
+    let example = Path::new(env!("CARGO_TARGET_TMPDIR")).join("config.example.toml");
+    let _ = std::fs::remove_file(&example);
+    std::fs::copy(root().join("config.example.toml"), &example).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&example, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let out = Command::new(env!("CARGO_BIN_EXE_scmuggler"))
         .arg("--config")
         .arg(&example)
@@ -782,4 +791,19 @@ fn link_targets_skips_code_and_anchors_follow_headings() {
         .map(|a| a.to_string())
         .collect();
     assert_eq!(anchors_of(text), expected);
+}
+
+/// CLAUDE.md still describes secrets as environment variables and forbids
+/// secrets in config.toml, the opposite of what the code does now.
+#[test]
+fn rev37_claude_md_no_longer_says_secrets_come_from_the_environment() {
+    let text = std::fs::read_to_string(root().join("CLAUDE.md")).unwrap();
+    for stale in [
+        "secrets come from env vars only",
+        "secrets are env vars named by `client_secret_env`",
+        "default_secret_env(name)",
+        "can already read the client secret from its variable",
+    ] {
+        assert!(!text.contains(stale), "CLAUDE.md still says: {stale}");
+    }
 }

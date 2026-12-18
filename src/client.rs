@@ -12677,9 +12677,10 @@ mod tests {
         #[test]
         fn review_a_client_for_a_tenant_carries_the_region_of_the_config_file() {
             let tenant = |region: Option<&str>| Tenant {
+                name: "lab".to_string(),
                 tsg_id: "1".to_string(),
                 client_id: "a".to_string(),
-                client_secret_env: "PATH".to_string(),
+                client_secret: Some(crate::config::FileSecret::for_test("s")),
                 region: region.map(str::to_string),
             };
             let with = ScmClient::for_tenant(&tenant(Some("de"))).unwrap();

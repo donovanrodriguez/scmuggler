@@ -1627,7 +1627,7 @@ fn a_tenant_side_with_no_name_or_an_unknown_name_fails_before_any_connection() {
     let config = Path::new(env!("CARGO_TARGET_TMPDIR")).join("diff-cli-tenants.toml");
     std::fs::write(
         &config,
-        "[tenants.lab]\ntsg_id = \"1\"\nclient_id = \"a\"\nclient_secret_env = \"SCMUGGLER_TEST_UNSET\"\n",
+        "[tenants.lab]\ntsg_id = \"1\"\nclient_id = \"a\"\n",
     )
     .unwrap();
     let config = config.to_str().unwrap();
@@ -1646,13 +1646,12 @@ fn a_tenant_side_with_no_name_or_an_unknown_name_fails_before_any_connection() {
 
     let out = scmuggler()
         .args(["-c", config, "diff", "tenant:lab", "tenant:lab"])
-        .env_remove("SCMUGGLER_TEST_UNSET")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("SCMUGGLER_TEST_UNSET"), "{stderr}");
+    assert!(stderr.contains("no `client_secret`"), "{stderr}");
 }
 
 /// A directory whose name starts with `tenant:` can still be named with a
