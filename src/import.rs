@@ -513,6 +513,14 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
             (false, true, false) => 1,
             (false, false, _) => 2,
         };
+        // A rule is evaluated where the snippet's marker is and nothing
+        // names it, so its notes speak of the policy and not of an
+        // override (10 and up).
+        let rule = client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
+        let kind = match rule {
+            true => kind + 10,
+            false => kind,
+        };
         let entry = found
             .entry((place.folder.as_str(), place.collection, kind))
             .or_default();
@@ -536,33 +544,55 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
             printable(folder)
         );
         notes.push(match kind {
+            10 | 13 => format!(
+                "{subject} that a snippet attached to this folder or a folder above already holds \
+                 with the same content, above this folder's own rules and in the same order, so \
+                 the tenant already evaluates them there; not created{}",
+                match kind {
+                    13 =>
+                        ", and that snippet is predefined or read-only, so its rules can change \
+                           with content updates",
+                    _ => "",
+                }
+            ),
+            11 | 14 => format!(
+                "{subject} that a snippet attached to this folder or a folder above holds with \
+                 other content{}; the tenant evaluates the snippet's rule of that name above this \
+                 folder's own rules, and the converted rule is not created, so its policy is not \
+                 in the tenant (--override-inherited creates it in this folder; whether the API \
+                 takes a rule of a name a snippet above holds was not tried)",
+                match kind {
+                    14 => " (predefined or read-only, so it can change with content updates)",
+                    _ => "",
+                }
+            ),
             0 => format!(
-                "{subject} that the tenant already lists in this folder, defined in a folder \
+                "{subject} that the tenant already has in this folder, defined in a folder \
                  above or in a snippet, with the same content; not created"
             ),
             1 if inherited == Inherited::Use => format!(
-                "{subject} that the tenant lists in this folder from a folder above or a snippet \
+                "{subject} that the tenant has in this folder from a folder above or a snippet \
                  with other content; not created, and what names them uses the tenant's object \
                  (--use-inherited)"
             ),
             1 => format!(
-                "{subject} that the tenant lists in this folder from a folder above or a snippet \
+                "{subject} that the tenant has in this folder from a folder above or a snippet \
                  with other content; creating them here would override those, so they are not \
                  created (--override-inherited creates them, --use-inherited plans what names \
                  them with the tenant's object), and what names them is held back"
             ),
             3 => format!(
-                "{subject} that the tenant already lists in this folder from a predefined or \
+                "{subject} that the tenant already has in this folder from a predefined or \
                  read-only snippet with the same content; not created, and that content can \
                  change with content updates"
             ),
             4 if inherited == Inherited::Use => format!(
-                "{subject} that the tenant lists in this folder from a predefined or read-only \
+                "{subject} that the tenant has in this folder from a predefined or read-only \
                  snippet with other content; not created, and what names them uses the tenant's \
                  object (--use-inherited), whose content can change with content updates"
             ),
             4 => format!(
-                "{subject} that the tenant lists in this folder from a predefined or read-only \
+                "{subject} that the tenant has in this folder from a predefined or read-only \
                  snippet with other content, which can change with content updates; creating \
                  them here would override those, so they are not created (--override-inherited \
                  creates them, --use-inherited plans what names them with the tenant's object), \

@@ -14185,7 +14185,7 @@ mod inherited33 {
         );
         assert!(
             plan.contains(
-                "? Existing/addresses: 1 object(s) (`X`) that the tenant already lists in this \
+                "? Existing/addresses: 1 object(s) (`X`) that the tenant already has in this \
                  folder, defined in a folder above or in a snippet, with the same content; not \
                  created\n"
             ),
@@ -14193,7 +14193,7 @@ mod inherited33 {
         );
         assert!(
             plan.contains(
-                "? Existing/addresses: 1 object(s) (`Y`) that the tenant lists in this folder \
+                "? Existing/addresses: 1 object(s) (`Y`) that the tenant has in this folder \
                  from a folder above or a snippet with other content; creating them here would \
                  override those, so they are not created (--override-inherited creates them, \
                  --use-inherited plans what names them with the tenant's object), and what \
@@ -14923,11 +14923,555 @@ mod inherited33 {
         assert!(!plan.contains("create Existing/addresses/S\n"), "{plan}");
         assert!(
             plan.contains(
-                "? Existing/addresses: 1 object(s) (`S`) that the tenant already lists in this \
+                "? Existing/addresses: 1 object(s) (`S`) that the tenant already has in this \
                  folder from a predefined or read-only snippet with the same content; not \
                  created, and that content can change with content updates\n"
             ),
             "{plan}"
+        );
+    }
+
+    /// A rule `S` whose content is `action`, and the security rule XML of
+    /// each given name with that action.
+    fn rules_xml(rules: &[(&str, &str)]) -> String {
+        let entries: String = rules
+            .iter()
+            .map(|(name, action)| {
+                format!(
+                    "<entry name='{name}'><from><member>any</member></from><to><member>any\
+                     </member></to><source><member>any</member></source><destination><member>\
+                     any</member></destination><application><member>any</member></application>\
+                     <service><member>any</member></service><action>{action}</action></entry>"
+                )
+            })
+            .collect();
+        format!("<pre-rulebase><security><rules>{entries}</rules></security></pre-rulebase>")
+    }
+
+    fn snippet_rule(name: &str, action: &str) -> crate::json::Value {
+        json!({"name": name, "action": action, "from": ["any"], "to": ["any"],
+               "source": ["any"], "destination": ["any"], "application": ["any"],
+               "service": ["any"]})
+    }
+
+    /// A tenant whose snippet `snip`, attached to `ngfw-shared`, holds the
+    /// rules `S` (allow) and `T` (allow), stored with the server's defaults.
+    fn tenant_with_snippet_rules() -> Sim {
+        let sim = bare_tenant();
+        sim.add_snippet("snip");
+        for name in ["S", "T"] {
+            sim.seed(
+                "security-rules",
+                Home::snippet("snip"),
+                &snippet_rule(name, "allow"),
+            );
+        }
+        sim.attach("ngfw-shared", "snip");
+        sim
+    }
+
+    /// Item 41: a converted rule that a snippet attached to the folder or
+    /// above already holds with the same content is no difference and is
+    /// not created; one with other content is a `~` line and is created
+    /// only with `--override-inherited`; a rule of its own is created.
+    #[test]
+    fn a_rule_a_snippet_above_holds_is_provided_and_not_created() {
+        let base = Scratch::new("item41-snippet-rules");
+        let sim = tenant_with_snippet_rules();
+        let root = config(
+            &[],
+            &rules_xml(&[("S", "allow"), ("T", "deny"), ("N", "allow")]),
+        );
+        let dir = written(&base, &root, &opts(Some("Existing")));
+        let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+        assert!(
+            text.contains(
+                "= Existing/security-rules/S: already provided by snippet `snip` with the same \
+                 content\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "~ Existing/security-rules/T: snippet `snip` has a rule of this name with other \
+                 content, which the tenant evaluates above this folder's own rules"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("-action: deny"), "{text}");
+        assert!(text.contains("D Existing/security-rules/N"), "{text}");
+        assert!(!text.contains("D Existing/security-rules/S"), "{text}");
+        assert!(!text.contains("D Existing/security-rules/T"), "{text}");
+
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        assert!(plan.contains("create Existing/security-rules/N"), "{plan}");
+        assert!(!plan.contains("create Existing/security-rules/S"), "{plan}");
+        assert!(!plan.contains("create Existing/security-rules/T"), "{plan}");
+
+        let overriding = Limits {
+            override_inherited: true,
+            ..plain()
+        };
+        let plan = import_of(&sim, &dir, Mode::DryRun, &overriding);
+        assert!(plan.contains("create Existing/security-rules/T"), "{plan}");
+        assert!(!plan.contains("create Existing/security-rules/S"), "{plan}");
+    }
+
+    /// Item 41: the apply skips the rule a snippet provides at the top of
+    /// the folder's rules, creates the rules below it in order, and a
+    /// second run has nothing to do.
+    #[test]
+    fn an_apply_skips_a_provided_rule_and_places_the_others() {
+        let base = Scratch::new("item41-apply");
+        let sim = tenant_with_snippet_rules();
+        let root = config(
+            &[],
+            &rules_xml(&[("S", "allow"), ("A", "allow"), ("B", "deny")]),
+        );
+        let dir = written(&base, &root, &opts(Some("Existing")));
+        import_of(&sim, &dir, Mode::Apply(Consent::Yes), &plain());
+        let order: Vec<String> = sim
+            .order("security-rules", &Home::folder("Existing"))
+            .into_iter()
+            .filter(|n| n == "A" || n == "B" || n == "S")
+            .collect();
+        assert_eq!(order, ["A", "B"], "S stays in the snippet");
+        let again = import_of(&sim, &dir, Mode::DryRun, &plain());
+        assert!(!again.contains("\ncreate "), "{again}");
+        assert!(!again.contains("\nmove "), "{again}");
+    }
+
+    /// The lines of `plan` that name the rule `S` of `collection`.
+    fn rev41_sec_lines<'a>(plan: &'a str, collection: &str) -> Vec<&'a str> {
+        plan.lines()
+            .filter(|l| l.contains(collection) && l.contains('S'))
+            .collect()
+    }
+
+    /// Security review of item 41: a converted `deny` rule `N` above an
+    /// `allow any` rule `S`. The snippet attached to `ngfw-shared` holds `S`
+    /// with the same content, and its marker sits above the folder's own
+    /// rules, so skipping `S` puts an `allow any` in front of the deny: the
+    /// tenant then allows what the converted policy denies. Same content is
+    /// not the same policy when the place in the rulebase differs, so `S`
+    /// must be created or the plan must say that the evaluation order
+    /// changes.
+    #[test]
+    fn rev41_sec_a_provided_rule_evaluated_before_a_converted_deny_is_not_skipped_silently() {
+        let base = Scratch::new("rev41-sec-order");
+        let sim = tenant_with_snippet_rules();
+        let root = config(&[], &rules_xml(&[("N", "deny"), ("S", "allow")]));
+        let dir = written(&base, &root, &opts(Some("Existing")));
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        let created = plan.contains("create Existing/security-rules/S\n");
+        let warned = plan.lines().any(|l| {
+            l.starts_with("? ")
+                && l.contains("`S`")
+                && (l.contains("order") || l.contains("evaluat") || l.contains("before"))
+        });
+        assert!(created || warned, "{plan}");
+    }
+
+    /// Security review of item 41: a converted rule of the post rulebase is
+    /// judged provided by a snippet rule, which the tenant evaluates at the
+    /// snippet's marker in the pre rulebase. A post rule (often the final
+    /// deny or catch-all) moved into the pre rulebase changes what matches
+    /// first, so it must not count as provided.
+    #[test]
+    fn rev41_sec_a_post_rule_is_not_provided_by_a_snippet_rule_in_the_pre_rulebase() {
+        let base = Scratch::new("rev41-sec-post");
+        let sim = tenant_with_snippet_rules();
+        let pre = rules_xml(&[("N", "allow")]);
+        let post = pre
+            .replace("pre-rulebase", "post-rulebase")
+            .replace("'N'", "'S'");
+        let root = config(&[], &format!("{pre}{post}"));
+        let dir = written(&base, &root, &opts(Some("Existing")));
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        assert!(
+            plan.contains("create Existing/security-rules-post/S"),
+            "{}\n{plan}",
+            rev41_sec_lines(&plan, "security-rules-post").join("\n")
+        );
+    }
+
+    /// Security review of item 41: a converted rule with other content than
+    /// the snippet's rule of its name (a `deny` where the snippet allows) is
+    /// not created by default, and the plan note tells the user that
+    /// creating it "would override those" and that "what names them is
+    /// held back". A rule overrides nothing (both would be evaluated) and
+    /// nothing names a rule, so the note hides that the tenant's policy now
+    /// allows what the converted rule denies.
+    #[test]
+    fn rev41_sec_the_note_for_a_rule_of_other_content_does_not_speak_of_overriding() {
+        let base = Scratch::new("rev41-sec-note");
+        let sim = tenant_with_snippet_rules();
+        let root = config(&[], &rules_xml(&[("T", "deny")]));
+        let dir = written(&base, &root, &opts(Some("Existing")));
+        let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+        let note = plan
+            .lines()
+            .find(|l| l.starts_with("? Existing/security-rules") && l.contains("`T`"))
+            .unwrap_or_else(|| panic!("no note for T\n{plan}"));
+        assert!(!note.contains("override those"), "{note}");
+        assert!(!note.contains("what names them is held back"), "{note}");
+    }
+
+    mod rev41_bugs {
+        use super::*;
+
+        fn entry(name: &str, action: &str) -> String {
+            format!(
+                "<entry name='{name}'><from><member>any</member></from><to><member>any\
+                 </member></to><source><member>any</member></source><destination><member>\
+                 any</member></destination><application><member>any</member></application>\
+                 <service><member>any</member></service><action>{action}</action></entry>"
+            )
+        }
+
+        /// A post rule is evaluated after every pre rule, and a snippet's
+        /// rules sit at its marker in the pre rulebase (seen live), so a
+        /// snippet rule of the same name does not provide a post rule.
+        #[test]
+        fn rev41_bug_a_post_rule_is_not_provided_by_a_snippet_rule() {
+            let base = Scratch::new("rev41-post");
+            let sim = tenant_with_snippet_rules();
+            let more = format!(
+                "<post-rulebase><security><rules>{}</rules></security></post-rulebase>",
+                entry("S", "allow")
+            );
+            let root = config(&[], &more);
+            let dir = written(&base, &root, &opts(Some("Existing")));
+            let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+            assert!(
+                !text.contains("= Existing/security-rules-post/S"),
+                "a post rule matched a pre-rulebase snippet rule:\n{text}"
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            assert!(
+                plan.contains("create Existing/security-rules-post/S"),
+                "{plan}"
+            );
+        }
+
+        /// The converted folder puts the deny rule `A` above the allow
+        /// rule `S`. The snippet's `S` sits at its marker in `ngfw-shared`,
+        /// above every rule of `Existing`, so skipping `S` lets it match
+        /// before `A`: not the same policy, whatever the content.
+        #[test]
+        fn rev41_bug_a_provided_rule_below_a_created_rule_changes_the_order() {
+            let base = Scratch::new("rev41-order");
+            let sim = tenant_with_snippet_rules();
+            let root = config(&[], &rules_xml(&[("A", "deny"), ("S", "allow")]));
+            let dir = written(&base, &root, &opts(Some("Existing")));
+            let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+            assert!(
+                !text.contains("= Existing/security-rules/S: already provided"),
+                "S is called provided although it would now match before A:\n{text}"
+            );
+        }
+
+        /// A rule of the converted shared folder (`All`) is listed as a
+        /// copy in the device group's folder. The snippet attached to
+        /// `ngfw-shared`, below `All`, does not provide the rule of `All`,
+        /// so its copy in `Existing` must not be called provided either.
+        #[test]
+        fn rev41_bug_the_copy_of_a_rule_from_above_is_not_provided_by_a_snippet_below_it() {
+            let base = Scratch::new("rev41-copy");
+            let sim = tenant_with_snippet_rules();
+            let root = xml::parse(&format!(
+                "<config><shared><pre-rulebase><security><rules>{}</rules></security>\
+                 </pre-rulebase></shared><devices><entry name='localhost.localdomain'>\
+                 <device-group><entry name='DG'/></device-group></entry></devices></config>",
+                entry("S", "allow")
+            ))
+            .unwrap();
+            let dir = written(&base, &root, &opts(Some("Existing")));
+            let (_, text) = diff_of(&sim, &dir);
+            assert!(
+                !text.contains("= Existing/security-rules/S (folder All)"),
+                "the copy is provided while its own rule in All is not:\n{text}"
+            );
+        }
+
+        /// The `~` body of a rule leaves out the keys the server gave the
+        /// snippet's rule, as the `same` check does, or every rule with
+        /// other content shows `policy_type`, `log_end`, and `log_setting`
+        /// as differences that are none.
+        #[test]
+        fn rev41_bug_the_other_content_body_shows_the_server_defaults() {
+            let base = Scratch::new("rev41-defaults");
+            let sim = bare_tenant();
+            sim.add_snippet("snip");
+            let mut rule = snippet_rule("T", "allow");
+            if let crate::json::Value::Object(m) = &mut rule {
+                m.insert("policy_type".into(), json!("Security"));
+                m.insert("log_end".into(), json!(true));
+                m.insert("log_setting".into(), json!("Cortex Data Lake"));
+            }
+            sim.seed("security-rules", Home::snippet("snip"), &rule);
+            sim.attach("ngfw-shared", "snip");
+            let root = config(&[], &rules_xml(&[("T", "deny")]));
+            let dir = written(&base, &root, &opts(Some("Existing")));
+            let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+            assert!(text.contains("~ Existing/security-rules/T"), "{text}");
+            assert!(!text.contains("+log_end"), "{text}");
+            assert!(!text.contains("+policy_type"), "{text}");
+        }
+
+        /// Control: a snippet attached to a sibling folder provides nothing.
+        #[test]
+        fn rev41_ok_a_snippet_of_a_sibling_provides_nothing() {
+            let base = Scratch::new("rev41-sibling");
+            let sim = bare_tenant();
+            sim.add_folder("Other", "ngfw-shared");
+            sim.add_snippet("snip");
+            sim.seed(
+                "security-rules",
+                Home::snippet("snip"),
+                &snippet_rule("S", "allow"),
+            );
+            sim.attach("Other", "snip");
+            let root = config(&[], &rules_xml(&[("S", "allow")]));
+            let dir = written(&base, &root, &opts(Some("Existing")));
+            let (_, text) = diff_of(&sim, &dir);
+            assert!(!text.contains("= Existing/security-rules/S"), "{text}");
+            assert!(text.contains("D Existing/security-rules/S"), "{text}");
+        }
+    }
+
+    /// A security rule entry `name` with `action` and the extra elements
+    /// `more`.
+    fn rule_entry(name: &str, action: &str, more: &str) -> String {
+        format!(
+            "<entry name='{name}'><from><member>any</member></from><to><member>any</member>\
+             </to><source><member>any</member></source><destination><member>any</member>\
+             </destination><application><member>any</member></application><service><member>\
+             any</member></service><action>{action}</action>{more}</entry>"
+        )
+    }
+
+    /// The text `diff` prints for `a` against `b`, limited to the folder
+    /// `Existing` and to `collections`; `b` may be `tenant:lab` on `sim`.
+    fn diff_limited(sim: &Sim, a: &std::path::Path, b: &str, collections: &[String]) -> String {
+        let mut out = Vec::new();
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        diff::run_in(
+            a.to_str().unwrap(),
+            b,
+            &["Existing".to_string()],
+            collections,
+            &[],
+            &mut connect,
+            &mut out,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// Mutation review of item 41: the line of folders goes on past the
+    /// first parent, so a snippet attached to `All` provides a rule of a
+    /// folder two levels below.
+    #[test]
+    fn rev41_mut_a_snippet_two_folders_up_provides_a_rule() {
+        let base = Scratch::new("rev41-mut-two-up");
+        let sim = bare_tenant();
+        sim.add_snippet("snip");
+        sim.seed(
+            "security-rules",
+            Home::snippet("snip"),
+            &snippet_rule("S", "allow"),
+        );
+        sim.attach("All", "snip");
+        let dir = written(
+            &base,
+            &config(&[], &rules_xml(&[("S", "allow")])),
+            &opts(Some("Existing")),
+        );
+        let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+        let wanted = "= Existing/security-rules/S: already provided by snippet `snip` with the \
+                      same content\n";
+        assert!(text.contains(wanted), "{text}");
+        // Limited to one collection, the tenant side reads no folder
+        // definitions, and its tree alone says that `All` is above.
+        let text = diff_limited(&sim, &dir, "tenant:lab", &["security-rules".to_string()]);
+        assert!(text.contains(wanted), "{text}");
+    }
+
+    /// Mutation review of item 41: a key of the server's defaults that the
+    /// converted rule sets itself is compared, and one the provider holds
+    /// with another value than the default, or a default of another
+    /// rulebase, is other content.
+    #[test]
+    fn rev41_mut_only_the_server_defaults_of_the_rulebase_are_left_out() {
+        let base = Scratch::new("rev41-mut-defaults");
+        let sim = bare_tenant();
+        sim.add_snippet("snip");
+        let custom = json!({"name": "L", "action": "allow", "from": ["any"], "to": ["any"],
+               "source": ["any"], "destination": ["any"], "application": ["any"],
+               "service": ["any"], "log_setting": "lf-custom"});
+        let user = json!({"name": "U", "action": "allow", "from": ["any"], "to": ["any"],
+               "source": ["any"], "destination": ["any"], "application": ["any"],
+               "service": ["any"], "source_user": ["any"]});
+        for rule in [snippet_rule("E", "allow"), custom, user] {
+            sim.seed("security-rules", Home::snippet("snip"), &rule);
+        }
+        sim.attach("ngfw-shared", "snip");
+        let rules = format!(
+            "<pre-rulebase><security><rules>{}{}{}</rules></security></pre-rulebase>",
+            rule_entry("E", "allow", "<log-end>yes</log-end>"),
+            rule_entry("L", "allow", ""),
+            rule_entry("U", "allow", "")
+        );
+        let dir = written(&base, &config(&[], &rules), &opts(Some("Existing")));
+        let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+        assert!(
+            text.contains("= Existing/security-rules/E: already provided by snippet `snip`"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "~ Existing/security-rules/L: snippet `snip` has a rule of this name with other \
+                 content"
+            ),
+            "{text}"
+        );
+        // `L` has other content, so a rule below it is not provided (it
+        // would move above `L`); `U` is compared alone.
+        let alone = Scratch::new("rev41-mut-defaults-u");
+        let rules = format!(
+            "<pre-rulebase><security><rules>{}</rules></security></pre-rulebase>",
+            rule_entry("U", "allow", "")
+        );
+        let dir = written(&alone, &config(&[], &rules), &opts(Some("Existing")));
+        let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+        assert!(
+            text.contains(
+                "~ Existing/security-rules/U: snippet `snip` has a rule of this name with other \
+                 content"
+            ),
+            "{text}"
+        );
+    }
+
+    /// Mutation review of item 41: a tenant folder of the converted name
+    /// below another parent than the conversion gives it has no provider
+    /// of a rule.
+    #[test]
+    fn rev41_mut_a_folder_below_another_parent_has_no_rule_provider() {
+        let base = Scratch::new("rev41-mut-other-parent");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All"), ("Existing", "All")]);
+        sim.add_snippet("snip");
+        sim.seed(
+            "security-rules",
+            Home::snippet("snip"),
+            &snippet_rule("S", "allow"),
+        );
+        sim.attach("All", "snip");
+        let dir = written(
+            &base,
+            &config(&[], &rules_xml(&[("S", "allow")])),
+            &opts(Some("Existing")),
+        );
+        let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+        assert!(text.contains("D Existing/security-rules/S"), "{text}");
+        assert!(!text.contains("already provided"), "{text}");
+    }
+
+    /// Mutation review of item 41: against a snapshot without folder
+    /// definitions (exported with `--folder`), the line of folders follows
+    /// the parents the converted side defines.
+    #[test]
+    fn rev41_mut_a_snapshot_without_definitions_walks_the_converted_parents() {
+        let base = Scratch::new("rev41-mut-no-definitions");
+        let sim = tenant_with_snippet_rules();
+        let exported = base.join("exported");
+        crate::export::export(
+            &mut sim.client(),
+            "tsg-lab",
+            &exported,
+            &["Existing".to_string()],
+        )
+        .unwrap();
+        let dir = written(
+            &base,
+            &config(&[], &rules_xml(&[("S", "allow")])),
+            &opts(Some("Existing")),
+        );
+        let text = diff_limited(&sim, &dir, exported.to_str().unwrap(), &[]);
+        assert!(
+            text.contains(
+                "= Existing/security-rules/S: already provided by snippet `snip` with the same \
+                 content\n"
+            ),
+            "{text}"
+        );
+    }
+
+    /// Mutation review of item 41: against a snapshot without snippet data
+    /// (written before snippets were exported) no rule is provided.
+    #[test]
+    fn rev41_mut_a_snapshot_without_snippet_data_provides_no_rule() {
+        let base = Scratch::new("rev41-mut-no-snippets");
+        let sim = tenant_with_snippet_rules();
+        let exported = base.join("exported");
+        crate::export::export(
+            &mut sim.client(),
+            "tsg-lab",
+            &exported,
+            &["Existing".to_string()],
+        )
+        .unwrap();
+        let path = exported.join("manifest.yaml");
+        let mut manifest = crate::yaml::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let map = manifest.as_object_mut().unwrap();
+        for key in [
+            "attached_snippets",
+            "snippets",
+            "skipped_snippets",
+            "snippet_collections",
+        ] {
+            map.remove(key);
+        }
+        if let Some(Value::Array(files)) = map.get_mut("files") {
+            files.retain(|f| !f.as_str().unwrap_or_default().starts_with("snippets/"));
+        }
+        std::fs::write(&path, crate::yaml::emit(&manifest)).unwrap();
+        let _ = std::fs::remove_dir_all(exported.join("snippets"));
+        let dir = written(
+            &base,
+            &config(&[], &rules_xml(&[("S", "allow")])),
+            &opts(Some("Existing")),
+        );
+        let text = diff_limited(&sim, &dir, exported.to_str().unwrap(), &[]);
+        assert!(!text.contains("security-rules/S: "), "{text}");
+        assert!(text.contains("D Existing/security-rules/S"), "{text}");
+    }
+
+    /// Mutation review of item 41: a snippet the other side did not read
+    /// (a predefined one, read without predefined content) is passed over,
+    /// and the next snippet of the folder still provides the rule.
+    #[test]
+    fn rev41_mut_an_unread_snippet_does_not_hide_the_next_one() {
+        let base = Scratch::new("rev41-mut-unread");
+        let sim = tenant_with_snippet_rules();
+        sim.add_predefined_snippet("aaa");
+        sim.attach("ngfw-shared", "aaa");
+        let exported = base.join("exported");
+        crate::export::export_default(&mut sim.client(), "tsg-lab", &exported, &[], &[], &[])
+            .unwrap();
+        let dir = written(
+            &base,
+            &config(&[], &rules_xml(&[("S", "allow")])),
+            &opts(Some("Existing")),
+        );
+        let text = diff_limited(&sim, &dir, exported.to_str().unwrap(), &[]);
+        assert!(
+            text.contains(
+                "= Existing/security-rules/S: already provided by snippet `snip` with the same \
+                 content\n"
+            ),
+            "{text}"
         );
     }
 }

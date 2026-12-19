@@ -432,7 +432,6 @@ impl Collection {
     /// path are listed and stored as: the pre rulebase. A snippet answers
     /// both `position` values with the same rules (seen live for security
     /// and decryption rules), so one request and one file cover it.
-    #[cfg(test)]
     pub fn snippet_collection(&self) -> Option<&'static Collection> {
         self.rulebase()?;
         EXPORT_PATHS

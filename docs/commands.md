@@ -1232,6 +1232,21 @@ a line of its own in place of its `A` or `D` line:
 ~ East/addresses/db: folder `All` has this object with other content, and creating it here would override it
 ```
 
+A rule of a pre rulebase counts too, when a snippet attached to its folder
+or to a folder above holds a rule of its name: the tenant then already
+evaluates that rule, at the snippet's marker above the folder's own rules.
+Because skipping a rule moves it there, a rule counts only when every rule
+above it in its folder is in that snippet too, with the same content and in
+the same order; otherwise it is planned as before. A post rule is never
+provided by a snippet, because a snippet's rules sit in the pre rulebase.
+Keys the server gives a rule on its own (`policy_type`, `log_end`, and
+`log_setting` of a security rule, for example) do not count as other
+content, neither for `=` nor in the diff under a `~` line. A rule of a
+folder above is not looked for, and neither is one of a snippet the tenant
+side did not read. A rule with other content is not created unless
+`--override-inherited` is given, and the plan note says that its policy is
+then not in the tenant.
+
 A `=` line is no difference, and the last line counts it (`no differences
 in what was compared; 1 provided by a folder above`). A `~` line is a
 difference and is followed by the converted objects that name it (`named

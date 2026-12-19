@@ -2755,7 +2755,7 @@ fn provider(
     let Some((_, c)) = client::collection_named(place.collection) else {
         return Ok(None);
     };
-    if c.ordered || c.identity == client::Identity::Single || c.server_named {
+    if c.identity == client::Identity::Single || c.server_named {
         return Ok(None);
     }
     if snapshot::has_secret_field(value, c.secrets) {
@@ -2764,6 +2764,14 @@ fn provider(
     let Some(name) = key.object.name.as_deref() else {
         return Ok(None);
     };
+    if c.ordered {
+        // The copy of a rule a converted folder above defines is that
+        // folder's rule, and is looked up at its own place.
+        if key.object.folder != place.folder || key.object.snippet.is_some() {
+            return Ok(None);
+        }
+        return rule_provider(lookup, place, c, name, value);
+    }
     let elsewhere = |collection: &str, listed: &str, v: &Value| {
         let found = ObjectKey::keyed(collection, v, listed);
         found.name.as_deref() == Some(name) && found != key.object
@@ -2818,6 +2826,200 @@ fn provider(
         });
         if let Some(by) = found {
             return Ok(Some((by.clone(), partner, false)));
+        }
+    }
+    Ok(None)
+}
+
+/// Keys the server gives a rule of a collection when a create leaves them
+/// out (seen on the lab tenant, "Item 21 findings"), with the value it
+/// gives. A provider's rule that has one of them where the converted rule
+/// has nothing holds it from the server, not from its author.
+const RULE_SERVER_DEFAULTS: &[(&str, &str, &str)] = &[
+    ("security-rules", "policy_type", "\"Security\""),
+    ("security-rules", "log_end", "true"),
+    ("security-rules", "log_setting", "\"Cortex Data Lake\""),
+    ("security-rules-post", "policy_type", "\"Security\""),
+    ("security-rules-post", "log_end", "true"),
+    ("security-rules-post", "log_setting", "\"Cortex Data Lake\""),
+    (
+        "authentication-rules",
+        "authentication_enforcement",
+        "\"default-no-captive-portal\"",
+    ),
+    (
+        "authentication-rules-post",
+        "authentication_enforcement",
+        "\"default-no-captive-portal\"",
+    ),
+    ("pbf-rules", "source_user", "[\"any\"]"),
+    ("pbf-rules-post", "source_user", "[\"any\"]"),
+];
+
+/// `theirs` without the keys of `RULE_SERVER_DEFAULTS` for `collection`
+/// that hold the server's value and that `ours` does not have.
+fn without_server_defaults(collection: &str, theirs: &Value, ours: &Value) -> Value {
+    let Value::Object(map) = theirs else {
+        return theirs.clone();
+    };
+    let mut map = map.clone();
+    for (c, k, v) in RULE_SERVER_DEFAULTS {
+        if *c != collection || ours[*k] != Value::Null {
+            continue;
+        }
+        let default = crate::json::parse(v).expect("a JSON literal");
+        if map.get(*k) == Some(&default) {
+            map.remove(*k);
+        }
+    }
+    Value::Object(map)
+}
+
+/// The parent of each folder that the folder definitions of `side`
+/// (`tenant/setup/folders.yaml`, or the setup listing of a tenant side)
+/// name, by config name; empty when the side holds no definitions.
+fn other_parents(side: &Snapshot) -> Result<BTreeMap<String, String>> {
+    let Some(c) = scope::SETUP.collections.iter().find(|c| c.is_folders) else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(defined) = side.tenant_listing(&scope::SETUP, c)? else {
+        return Ok(BTreeMap::new());
+    };
+    let name_of = |item: &Value, key: &str| -> Option<String> {
+        let listed = item.get(key)?.as_str()?;
+        Some(config_name(&[side], listed))
+    };
+    Ok(defined
+        .iter()
+        .filter_map(|item| Some((name_of(item, "name")?, name_of(item, "parent")?)))
+        .collect())
+}
+
+/// The rule of `name` that a snippet attached to the folder of `place`, or
+/// to a folder above it, holds on the other side, with whether it is the
+/// same as `value` as a write sends it. A snippet holds one list of rules
+/// per rulebase path, under the pre collection, and its marker sits in the
+/// pre rulebase, so only a rule of a pre rulebase is looked up. A skipped
+/// rule is evaluated where the snippet's marker is, above the folder's own
+/// rules, so a rule counts only when every rule above it in the converted
+/// listing of its folder is in that snippet too, with the same content and
+/// in the same order: otherwise skipping it would change what matches first.
+/// A snippet the other side did not read (a locked one, read without
+/// predefined content) provides nothing.
+fn rule_provider(
+    lookup: &mut Lookup,
+    place: &Place,
+    c: &'static Collection,
+    name: &str,
+    value: &Value,
+) -> Result<Option<(Value, &'static str, bool)>> {
+    if c.rulebase() != Some(client::Rulebase::Pre) {
+        return Ok(None);
+    }
+    let Some(found) = snippet_rule(lookup, place, c, name, value)? else {
+        return Ok(None);
+    };
+    let Some(own) = lookup.mine.get(&place.folder, c.name)? else {
+        return Ok(None);
+    };
+    let mut last: Option<usize> = None;
+    for v in &own.items {
+        let Some(other) = v["name"].as_str() else {
+            return Ok(None);
+        };
+        if other == name {
+            break;
+        }
+        match snippet_rule(lookup, place, c, other, v)? {
+            Some(m) if m.same && m.snippet == found.snippet && last.is_none_or(|l| m.index > l) => {
+                last = Some(m.index)
+            }
+            _ => return Ok(None),
+        }
+    }
+    if last.is_some_and(|l| found.index <= l) {
+        return Ok(None);
+    }
+    Ok(Some((found.by, c.name, found.same)))
+}
+
+/// A rule of a snippet that `rule_provider` found: the snippet, the rule's
+/// place in the snippet's list, the rule (with its snippet), and whether it
+/// has the converted rule's content.
+struct SnippetRule {
+    snippet: String,
+    index: usize,
+    by: Value,
+    same: bool,
+}
+
+/// The first rule of `name` in the snippets the other side attaches to the
+/// folder of `place` or to a folder above it, nearest folder first.
+fn snippet_rule(
+    lookup: &mut Lookup,
+    place: &Place,
+    c: &'static Collection,
+    name: &str,
+    value: &Value,
+) -> Result<Option<SnippetRule>> {
+    let Some(of_snippet) = c.snippet_collection() else {
+        return Ok(None);
+    };
+    let Some(folder) = lookup.listed_folder(&place.folder) else {
+        return Ok(None);
+    };
+    let side = lookup.other.side;
+    let Some(snippets) = side.manifest.snippets.as_ref() else {
+        return Ok(None);
+    };
+    // The other side's tree can know only the folders that side read (an
+    // import pull limited to the snapshot's folders), so the line goes on
+    // with that side's folder definitions and then with the parents the
+    // converted side defines.
+    let defined = other_parents(side)?;
+    let mut line = vec![folder.clone()];
+    for _ in 0..=(defined.len() + lookup.parents.len()) {
+        let at = line.last().expect("never empty").clone();
+        let from_tree = lookup
+            .tree
+            .as_ref()
+            .and_then(|t| t.lineage(&at).get(1).map(|p| p.to_string()));
+        let parent = from_tree
+            .or_else(|| defined.get(&at).cloned())
+            .or_else(|| lookup.parents.get(&at).map(|p| config_name(&[side], p)));
+        match parent {
+            Some(parent) if !parent.is_empty() && !line.contains(&parent) => line.push(parent),
+            _ => break,
+        }
+    }
+    for at in &line {
+        for snippet in snippets.attached.get(at).into_iter().flatten() {
+            let Some(rules) = side.snippet_listing(snippet, of_snippet.name)? else {
+                continue;
+            };
+            let Some(index) = rules.iter().position(|v| v["name"].as_str() == Some(name)) else {
+                continue;
+            };
+            let by = &rules[index];
+            if snapshot::has_secret_field(by, c.secrets) {
+                return Ok(None);
+            }
+            let (Some(theirs), Some(ours)) = (written_form(c, by), written_form(c, value)) else {
+                return Ok(None);
+            };
+            let theirs = without_server_defaults(c.name, &theirs, &ours);
+            let mut by = by.clone();
+            if by["snippet"] == Value::Null {
+                if let Value::Object(map) = &mut by {
+                    map.insert("snippet".to_string(), Value::String(snippet.clone()));
+                }
+            }
+            return Ok(Some(SnippetRule {
+                snippet: snippet.clone(),
+                index,
+                by,
+                same: theirs == ours,
+            }));
         }
     }
     Ok(None)
@@ -3928,19 +4130,29 @@ pub fn render_listing(report: &Report, all: bool) -> String {
                     ));
                     out.push_str(&named_by_line(named_by));
                 } else {
-                    out.push_str(&format!(
-                        "~ {label}: {at} has this object with other content, and creating it \
-                         here would override it\n"
-                    ));
-                    out.push_str(&named_by_line(named_by));
                     let c = client::collection_named(place.collection).map(|(_, c)| c);
+                    if c.is_some_and(|c| c.ordered) {
+                        out.push_str(&format!(
+                            "~ {label}: {at} has a rule of this name with other content, which \
+                             the tenant evaluates above this folder's own rules, so the converted \
+                             rule's policy is not in the tenant\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "~ {label}: {at} has this object with other content, and creating \
+                             it here would override it\n"
+                        ));
+                    }
+                    out.push_str(&named_by_line(named_by));
                     let form = |v: &Value| match c {
                         Some(c) => written_form(c, v).unwrap_or_else(|| v.clone()),
                         None => v.clone(),
                     };
+                    let ours = form(value);
+                    let theirs = without_server_defaults(place.collection, &form(by), &ours);
                     let (before, after) = match side {
-                        Which::A => (form(value), form(by)),
-                        Which::B => (form(by), form(value)),
+                        Which::A => (ours, theirs),
+                        Which::B => (theirs, ours),
                     };
                     let text =
                         linediff::unified(&yaml::emit(&before), &yaml::emit(&after), CONTEXT_LINES);
@@ -4080,11 +4292,9 @@ pub fn provided_diff(collection: &str, converted: &Value, tenants: &Value) -> St
         Some(c) => written_form(c, v).unwrap_or_else(|| v.clone()),
         None => v.clone(),
     };
-    let text = linediff::unified(
-        &yaml::emit(&form(converted)),
-        &yaml::emit(&form(tenants)),
-        CONTEXT_LINES,
-    );
+    let ours = form(converted);
+    let theirs = without_server_defaults(collection, &form(tenants), &ours);
+    let text = linediff::unified(&yaml::emit(&ours), &yaml::emit(&theirs), CONTEXT_LINES);
     text.lines()
         .map(|l| format!("  {}\n", printable(l)))
         .collect()
