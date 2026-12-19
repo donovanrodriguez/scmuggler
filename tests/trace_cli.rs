@@ -1,4 +1,4 @@
-//! The trace flags `-v`, `-vv`, `-vvv`, and `--trace-file`. Every case ends before a
+//! The verbosity flags `-v` to `-vvvv` and `--trace-file`. Every case ends before a
 //! connection is made, so no test here reaches the network; what a trace
 //! holds is tested in `src/trace.rs`.
 
@@ -56,6 +56,17 @@ fn a_trace_file_needs_v() {
     assert!(!dir.join("t.jsonl").exists());
 }
 
+/// The first `v` is verbose output and no trace, so a trace file needs at
+/// least `-vv`.
+#[test]
+fn a_trace_file_needs_a_second_v() {
+    let dir = scratch("one-v");
+    let out = run(&dir, &["-v", "--trace-file", "t.jsonl", "tenants"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(stderr(&out).contains("starts at -vv"), "{out:?}");
+    assert!(!dir.join("t.jsonl").exists());
+}
+
 #[test]
 fn a_trace_file_that_cannot_be_created_fails_before_the_config_is_read() {
     let dir = scratch("bad-path");
@@ -63,11 +74,11 @@ fn a_trace_file_that_cannot_be_created_fails_before_the_config_is_read() {
     let path = missing.to_str().unwrap();
     for (args, status) in [
         (
-            vec!["check", "--tenant", "lab", "-v", "--trace-file", path],
+            vec!["check", "--tenant", "lab", "-vv", "--trace-file", path],
             1,
         ),
         (
-            vec!["-vv", "--trace-file", path, "export", "--tenant", "lab"],
+            vec!["-vvv", "--trace-file", path, "export", "--tenant", "lab"],
             1,
         ),
         (
@@ -77,7 +88,7 @@ fn a_trace_file_that_cannot_be_created_fails_before_the_config_is_read() {
                 "lab",
                 "--from",
                 "x",
-                "-vvv",
+                "-vvvv",
                 "--trace-file",
                 path,
             ],
@@ -90,7 +101,7 @@ fn a_trace_file_that_cannot_be_created_fails_before_the_config_is_read() {
                 "tenant:lab",
                 "--trace-file",
                 path,
-                "-v",
+                "-vv",
             ],
             2,
         ),
@@ -117,7 +128,7 @@ fn the_trace_file_is_made_private_before_the_tenant_is_needed() {
             "check",
             "--tenant",
             "lab",
-            "-vv",
+            "-vvv",
             "--trace-file",
             trace.to_str().unwrap(),
         ],
@@ -136,22 +147,22 @@ fn the_trace_file_is_made_private_before_the_tenant_is_needed() {
 }
 
 #[test]
-fn only_the_third_level_warns_that_the_output_holds_tenant_config() {
+fn only_the_fourth_v_warns_that_the_output_holds_tenant_config() {
     let dir = scratch("values");
     with_config(&dir);
     let trace = dir.join("trace.jsonl");
     let path = trace.to_str().unwrap();
-    for quiet in ["-v", "-vv"] {
+    for quiet in ["-v", "-vv", "-vvv"] {
         let out = run(&dir, &["check", "--tenant", "lab", quiet]);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(!stderr(&out).contains("warning:"), "{quiet}: {out:?}");
     }
     for (args, place) in [
-        (vec!["check", "--tenant", "lab", "-vvv"], "stderr"),
-        (vec!["check", "--tenant", "lab", "-vvvvv"], "stderr"),
-        (vec!["check", "-v", "--tenant", "lab", "-vv"], "stderr"),
+        (vec!["check", "--tenant", "lab", "-vvvv"], "stderr"),
+        (vec!["check", "--tenant", "lab", "-vvvvvv"], "stderr"),
+        (vec!["check", "-v", "--tenant", "lab", "-vvv"], "stderr"),
         (
-            vec!["check", "--tenant", "lab", "-vvv", "--trace-file", path],
+            vec!["check", "--tenant", "lab", "-vvvv", "--trace-file", path],
             path,
         ),
     ] {
@@ -159,7 +170,7 @@ fn only_the_third_level_warns_that_the_output_holds_tenant_config() {
         assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
         let text = stderr(&out);
         let warning = format!(
-            "warning: -vvv writes request and response bodies to {place}; that output holds \
+            "warning: -vvvv writes request and response bodies to {place}; that output holds \
              tenant config, so review it before you share it\n"
         );
         assert_eq!(text.matches("warning:").count(), 1, "{text}");
@@ -183,7 +194,7 @@ fn a_symbolic_link_is_not_written_through() {
             "check",
             "--tenant",
             "lab",
-            "-v",
+            "-vv",
             "--trace-file",
             link.to_str().unwrap(),
         ],
@@ -200,10 +211,10 @@ fn a_command_that_contacts_no_tenant_takes_v_and_is_unchanged() {
     let trace = dir.join("trace.jsonl");
     let path = trace.to_str().unwrap();
     let snap = fixture("snap_a");
-    let plain = run(&dir, &["diff", &snap, &snap]);
+    let plain = run(&dir, &["diff", &snap, &snap, "-v"]);
     for args in [
         vec!["diff", &snap, &snap, "-vv"],
-        vec!["diff", &snap, &snap, "-v", "--trace-file", path],
+        vec!["diff", &snap, &snap, "-vv", "--trace-file", path],
     ] {
         let traced = run(&dir, &args);
         assert_eq!(traced.status.code(), Some(0), "{traced:?}");
@@ -216,8 +227,8 @@ fn a_command_that_contacts_no_tenant_takes_v_and_is_unchanged() {
     assert!(out.stderr.is_empty(), "{out:?}");
 }
 
-/// `convert` has a `--verbose` of its own, in the long form only. The
-/// short `-v` is the trace flag there too, and does nothing, because
+/// `convert` has a `--verbose` of its own, in the long form only, and `-v`
+/// turns it on too; the trace from `-vv` on writes nothing, because
 /// `convert` contacts no tenant. `-V` still prints the version.
 #[test]
 fn v_does_not_collide_with_the_verbose_of_convert_or_with_the_version() {
@@ -261,13 +272,14 @@ fn mutation_review_the_trace_is_installed_and_handed_to_both_transports() {
     let squeezed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let main = squeezed(&source("main.rs"));
     assert!(
-        main.contains("None => trace::Sink::stderr(cli.trace),")
-            && main.contains("Some(path) => match trace::Sink::create(path, cli.trace) {")
+        main.contains("None => trace::Sink::stderr(level),")
+            && main.contains("Some(path) => match trace::Sink::create(path, level) {")
             && main.contains("trace::install(sink);"),
         "main no longer installs the trace sink"
     );
     assert!(
-        main.contains("if cli.trace >= trace::VALUES_LEVEL {"),
+        main.contains("if level >= trace::VALUES_LEVEL {")
+            && main.contains("count.saturating_sub(1)"),
         "main no longer warns from the level that writes bodies"
     );
     let client = squeezed(&source("client.rs"));

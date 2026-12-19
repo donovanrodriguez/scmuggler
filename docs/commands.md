@@ -6,7 +6,8 @@ and sample output: `tenants`, `check`, `probe`, `folders`, `export`, `diff`,
 
 `scmuggler --help` lists the commands, a command's own help (`scmuggler export
 --help`, for example) shows its flags, and `scmuggler --version` prints the
-version. `-v` traces the HTTP requests of any command (see [Request tracing](tracing.md)). Every command
+version. `-v` makes `diff` and `convert` list more, and `-vv` and up trace
+the HTTP requests of any command (see [Request tracing](tracing.md)). Every command
 except `tenants`, `convert`, and a `diff` of two directories contacts the
 tenant, and only `import --apply` changes anything there.
 
@@ -427,6 +428,7 @@ M Shared/addresses/web-01
   +ip_netmask: 10.0.0.10/32
    name: web-01
 D Shared/addresses/db-01
+3 difference(s)
 ```
 
 With `--collection` (repeatable) only the named collections are compared, and
@@ -445,8 +447,17 @@ where a password or key is, so two objects that differ only in a secret
 compare as equal.
 
 `A` is an object only the second side has, `D` one only the first side has,
-and `M` one that differs, followed by a unified diff of its YAML. When the
-sides are the same, the last line is `no differences`.
+and `M` one that differs, followed by a unified diff of its YAML. By default
+`diff` prints only those lines, the `~` lines, and `O` lines, and a last line
+that counts them, such as `3 difference(s)`, and the `?` and `=` lines it left
+out, with `(-v lists them)`. `-v` prints every line, and its last line is
+the one of before. A `?` line that is left out still counts for the exit
+status. When the sides are the same, the last line is `no differences`.
+
+```bash
+scmuggler diff ./snapshot tenant:lab
+scmuggler diff -v ./snapshot tenant:lab
+```
 
 A tenant side is read from the API with the same requests and the same
 canonical form as an export. It is held in memory and no file is written.

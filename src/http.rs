@@ -1386,12 +1386,12 @@ mod fix34csec {
     /// `;` takes time that grows with the square of its length. Since this
     /// pass `hide_values` decodes every text it gets: the whole body of
     /// every error answer (`body_snippet_hiding` hides before it cuts to
-    /// 300 characters, and a body may be 64 MiB), and, with `-v`, the whole
+    /// 300 characters, and a body may be 64 MiB), and, with `-vv`, the whole
     /// body of every answer (`trace::without_credentials` now calls it for
     /// each one) and every string of a parsed error answer. A server (or a
     /// proxy the environment names) that answers a 64 MiB body of `&`
     /// keeps the command busy for hours, and a large traced listing with
-    /// many `&` (URLs with queries) and no `;` slows `-v` down a lot.
+    /// many `&` (URLs with queries) and no `;` slows `-vv` down a lot.
     /// 400,000 bytes take seconds here; a linear scan takes milliseconds.
     #[test]
     fn fix34csec_decoding_a_text_of_many_ampersands_takes_linear_time() {

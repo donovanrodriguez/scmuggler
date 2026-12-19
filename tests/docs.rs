@@ -294,7 +294,7 @@ fn every_flag_the_docs_mention_exists() {
 }
 
 /// The flags every command takes. The docs need a command line with each.
-const GLOBAL_FLAGS: [&str; 5] = ["--config", "--trace-file", "-v", "-vv", "-vvv"];
+const GLOBAL_FLAGS: [&str; 6] = ["--config", "--trace-file", "-v", "-vv", "-vvv", "-vvvv"];
 
 #[test]
 fn the_docs_show_every_command_and_flag() {
@@ -805,6 +805,64 @@ fn rev37_claude_md_no_longer_says_secrets_come_from_the_environment() {
         "secrets are env vars named by `client_secret_env`",
         "default_secret_env(name)",
         "can already read the client secret from its variable",
+    ] {
+        assert!(!text.contains(stale), "CLAUDE.md still says: {stale}");
+    }
+}
+
+/// Review of item 40 (security): a single `-v` is no trace any more, and
+/// the docs must not say it is, or a user takes a `-v` run for a trace.
+#[test]
+fn rev40v_sec_the_commands_page_does_not_say_a_single_v_traces() {
+    let text =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/commands.md")).unwrap();
+    assert!(
+        !text.contains("`-v` traces"),
+        "docs/commands.md still says `-v` traces"
+    );
+}
+
+/// Bug review of item 40: `diff` now ends with a count line, so the sample
+/// output of the fixture diff in README.md and docs/commands.md (which
+/// CLAUDE.md says to change when the output format changes) no longer
+/// matches what the binary prints for `snap_a` against `snap_b`.
+#[test]
+fn rev40v_bug_the_sample_diff_output_ends_with_the_count_line() {
+    let a = root().join("tests/fixtures/snap_a");
+    let b = root().join("tests/fixtures/snap_b");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+        .args(["diff", a.to_str().unwrap(), b.to_str().unwrap()])
+        .env(
+            "XDG_CONFIG_HOME",
+            root().join("tests/fixtures/does-not-exist"),
+        )
+        .env("HOME", root().join("tests/fixtures/does-not-exist"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let tail = text
+        .split_once("+++")
+        .unwrap()
+        .1
+        .split_once('\n')
+        .unwrap()
+        .1;
+    for file in ["README.md", "docs/commands.md"] {
+        assert!(read(file).contains(tail), "{file} lacks:\n{tail}");
+    }
+}
+
+/// Bug review of item 40: CLAUDE.md still says that `--trace-file` is
+/// accepted with `-v` and that `-vvv` prints the values warning.
+#[test]
+fn rev40v_bug_claude_md_states_the_new_meaning_of_v() {
+    let Some(text) = claude_md() else { return };
+    for stale in [
+        "which clap accepts only with `-v`",
+        "and `-vvv` prints one warning",
+        "`--trace-file` without `-v` is a usage error",
+        "only `-vvv` (and more `v`s",
+        "`-vv`, `-vvv`) need one command line",
     ] {
         assert!(!text.contains(stale), "CLAUDE.md still says: {stale}");
     }

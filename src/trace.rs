@@ -1,4 +1,4 @@
-//! `-v`, `-vv`, `-vvv`: a trace of every HTTP exchange, made to be handed
+//! `-vv`, `-vvv`, `-vvvv`: a trace of every HTTP exchange, made to be handed
 //! to someone else.
 //!
 //! `Traced` wraps the innermost transport, below the retry layer, so each
@@ -6,11 +6,11 @@
 //! writes to the same `Sink`. A record is one JSON object on one line. On
 //! stderr each line starts with `trace: `; in a `--trace-file` it does not.
 //!
-//! Level 1 (`-v`) holds the sequence number, the time, the method, the URL
+//! Level 1 (`-vv`) holds the sequence number, the time, the method, the URL
 //! with its query, the status or the transport error, and whether the
-//! request repeats the one before it. Level 2 (`-vv`) adds the names of the
+//! request repeats the one before it. Level 2 (`-vvv`) adds the names of the
 //! request headers, three response headers, and the shape of each body (key
-//! names, JSON types, array lengths). Level 3 (`-vvv`) writes the bodies
+//! names, JSON types, array lengths). Level 3 (`-vvvv`) writes the bodies
 //! whole, except what the registries and the key names call a secret.
 //!
 //! At every level a trace never holds a token or the value of an
@@ -132,7 +132,7 @@ pub fn install(sink: Arc<Sink>) {
     let _ = CURRENT.set(sink);
 }
 
-/// The trace of this process, when `-v` was given.
+/// The trace of this process, when `-vv` or more was given.
 pub fn current() -> Option<Arc<Sink>> {
     CURRENT.get().cloned()
 }
@@ -1861,7 +1861,7 @@ mod sec_review {
     }
 
     /// `error_text` is written at every level from the raw body, so a value
-    /// under a key that level 3 hides is written out at `-v`.
+    /// under a key that level 3 hides is written out at `-vv`.
     #[test]
     fn sec_review_error_text_writes_a_value_under_a_secret_like_key_at_every_level() {
         let body = json!({"_errors": [{"code": "E003", "message": "invalid object",
@@ -1940,7 +1940,7 @@ mod sec_review {
         escaped.dedup();
         assert!(
             escaped.is_empty(),
-            "{} secret paths are written at -vvv:\n{}",
+            "{} secret paths are written at -vvvv:\n{}",
             escaped.len(),
             escaped.join("\n")
         );
@@ -2069,7 +2069,7 @@ mod audit {
 
     /// A server, a WAF, or an intercepting proxy that answers an error page
     /// which echoes the request headers puts the bearer token into
-    /// `error_text`, which is written at every level, `-v` included. The
+    /// `error_text`, which is written at every level, `-vv` included. The
     /// trace knows the token (it holds the request) and could take it out.
     #[test]
     fn audit_an_error_answer_that_reflects_the_bearer_token_is_not_traced() {

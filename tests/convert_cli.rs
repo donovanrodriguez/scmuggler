@@ -543,3 +543,34 @@ fn a_device_group_can_be_placed_with_a_folder_path() {
     assert_eq!(usage.status.code(), Some(2));
     assert!(!bad.exists());
 }
+
+/// Mutation review of item 40: `-v` turns on the verbose report of
+/// `convert`, as `--verbose` does, and without it the report is short.
+#[test]
+fn rev40v_mut_v_lists_what_convert_did_not_convert() {
+    let base = scratch("rev40v-v");
+    let from = fixture();
+    let convert = |out: &str, flag: Option<&str>| {
+        let out = base.join(out);
+        let mut args = vec![
+            "convert",
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        args.extend(flag);
+        let result = run(&args);
+        assert_eq!(result.status.code(), Some(0), "{result:?}");
+        text(&result.stderr)
+    };
+    let quiet = convert("quiet", None);
+    assert!(!quiet.contains("not converted: mgt-config"), "{quiet}");
+    assert!(quiet.contains("run with --verbose"), "{quiet}");
+    let one_v = convert("one-v", Some("-v"));
+    assert!(
+        one_v.contains("not converted: mgt-config (Panorama administrators"),
+        "{one_v}"
+    );
+    assert!(!one_v.contains("run with --verbose"), "{one_v}");
+}

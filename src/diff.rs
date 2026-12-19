@@ -99,12 +99,26 @@ pub fn run_in(
 /// definitions of a snapshot side that holds them. When no side says which
 /// folder is below which, one note on stderr says so and the named folders
 /// alone are compared.
+#[cfg(test)]
 pub fn run_limited(
     a: &str,
     b: &str,
     limits: Limits,
     connect: &mut Connect,
     out: &mut dyn Write,
+) -> Result<bool> {
+    run_listing(a, b, limits, connect, out, true)
+}
+
+/// As `run_limited`, with every `?` and `=` line printed when `all` is set
+/// (`-v`) and only the differences and a count of the rest otherwise.
+pub fn run_listing(
+    a: &str,
+    b: &str,
+    limits: Limits,
+    connect: &mut Connect,
+    out: &mut dyn Write,
+    all: bool,
 ) -> Result<bool> {
     let (only, collections, only_snippets) = (limits.folders, limits.collections, limits.snippets);
     let named = match collections {
@@ -323,7 +337,7 @@ pub fn run_limited(
         eprintln!("warning: {w}");
     }
     // A reader that stops early (`| head`) does not change what was found.
-    match out.write_all(render(&report).as_bytes()) {
+    match out.write_all(render_listing(&report, all).as_bytes()) {
         Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
             return Err(e).context("write the diff")
         }
@@ -1753,6 +1767,9 @@ pub enum Why {
     OrderNotRecorded(Option<Which>),
     /// The side was written before snippet rules were exported.
     SnippetsNotExported(Which),
+    /// The side was converted from a Panorama config, which holds no
+    /// snippet.
+    SnippetsNotConverted(Which),
     /// The side holds no snippet data because its `--collection` selection
     /// named no rulebase at a time when only the rules of a snippet were
     /// exported.
@@ -2858,9 +2875,17 @@ fn compare_snippets(
         };
         let is_rulebase =
             |name: &String| client::collection_named(name).is_some_and(|(_, c)| c.ordered);
-        let why = match !listed.is_empty() && !listed.iter().any(is_rulebase) {
-            true => Why::SnippetsNotSelected(side),
-            false => Why::SnippetsNotExported(side),
+        let converted = match side {
+            Which::A => a.manifest.converted_from.is_some(),
+            Which::B => b.manifest.converted_from.is_some(),
+        };
+        let why = match (
+            converted,
+            !listed.is_empty() && !listed.iter().any(is_rulebase),
+        ) {
+            (true, _) => Why::SnippetsNotConverted(side),
+            (false, true) => Why::SnippetsNotSelected(side),
+            (false, false) => Why::SnippetsNotExported(side),
         };
         if !names.is_empty() {
             items.push(Item::SnippetNotCompared {
@@ -3613,6 +3638,11 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
         Why::OrderNotRecorded(None) => "order not compared (neither snapshot \
                                             records rule order; export them again)"
             .to_string(),
+        Why::SnippetsNotConverted(s) => format!(
+            "not in {}, which was converted from a Panorama config and holds no snippet, not \
+             compared",
+            shown(s)
+        ),
         Why::SnippetsNotExported(s) => format!(
             "not exported to {} (written before snippet rules were exported), not compared",
             shown(s)
@@ -3682,7 +3712,9 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
 pub fn snippet_subject(snippet: &Option<String>, collection: Option<&str>, why: &Why) -> String {
     if matches!(
         why,
-        Why::SnippetCollectionsNotExported(..) | Why::SnippetsNotSelected(_)
+        Why::SnippetCollectionsNotExported(..)
+            | Why::SnippetsNotSelected(_)
+            | Why::SnippetsNotConverted(_)
     ) {
         return "snippets".to_string();
     }
@@ -3697,10 +3729,41 @@ pub fn snippet_subject(snippet: &Option<String>, collection: Option<&str>, why: 
     }
 }
 
-/// The report as text. Everything that comes from a snapshot or a tenant
-/// goes through `printable`, so it cannot send escape sequences to the
-/// terminal or reorder a line.
+/// The report as text, every line included. Everything that comes from a
+/// snapshot or a tenant goes through `printable`, so it cannot send escape
+/// sequences to the terminal or reorder a line.
+#[cfg(test)]
 pub fn render(report: &Report) -> String {
+    render_listing(report, true)
+}
+
+/// Whether a line is left out of the short form of the report: a `?` line
+/// or a `=` line, which say what was not compared and what a folder above
+/// or a snippet already provides, and change nothing. A `=` line of a
+/// predefined or read-only provider stays, because it says that content
+/// updates can change the provider.
+fn listed_only(item: &Item) -> bool {
+    matches!(
+        item,
+        Item::NotCompared { .. }
+            | Item::NotHeld { .. }
+            | Item::NotServed { .. }
+            | Item::SnippetNotCompared { .. }
+            | Item::TenantNotCompared { .. }
+            | Item::PredefinedNotCompared { .. }
+            | Item::ShippedOnOneSide { .. }
+            | Item::Provided {
+                same: true,
+                locked: false,
+                ..
+            }
+    )
+}
+
+/// The report as text. With `all` false (the default of the command), the
+/// `?` and `=` lines are left out and a last line counts the differences and
+/// what was left out; `-v` gives `all`.
+pub fn render_listing(report: &Report, all: bool) -> String {
     let shown = |side: &Which| match side {
         Which::A => report.a.0.as_str(),
         Which::B => report.b.0.as_str(),
@@ -3750,6 +3813,9 @@ pub fn render(report: &Report) -> String {
             .collect()
     };
     for item in &report.items {
+        if !all && listed_only(item) {
+            continue;
+        }
         match item {
             Item::NotCompared {
                 folder,
@@ -3896,6 +3962,10 @@ pub fn render(report: &Report) -> String {
             }
         }
     }
+    if !all {
+        out.push_str(&short_summary(report));
+        return out;
+    }
     match (
         report.differences(),
         report.not_compared(),
@@ -3918,6 +3988,47 @@ pub fn render(report: &Report) -> String {
         _ => {}
     }
     out
+}
+
+/// The last line of the short form of the report: the number of
+/// differences, and what the short form left out with the flag that lists
+/// it.
+fn short_summary(report: &Report) -> String {
+    let n = report.not_compared();
+    // A folder only one side has is counted only when none of its objects
+    // is: its objects are the differences, and an empty one is one.
+    let listed = |folder: &str| {
+        report.items.iter().any(|i| match i {
+            Item::Added { place, .. } | Item::Deleted { place, .. } => {
+                place.scope == Scope::Folder && place.folder == folder
+            }
+            _ => false,
+        })
+    };
+    let covered = report
+        .items
+        .iter()
+        .filter(|i| matches!(i, Item::FolderOnlyIn { folder, .. } if listed(folder)))
+        .count();
+    let d = report.differences() - covered;
+    let p = report.items.iter().filter(|i| listed_only(i)).count() - n;
+    let mut left_out = Vec::new();
+    if p > 0 {
+        left_out.push(format!("{p} already provided"));
+    }
+    if n > 0 {
+        left_out.push(format!("{n} marked `?` not compared"));
+    }
+    let hidden = match left_out.is_empty() {
+        true => String::new(),
+        false => format!("{} (-v lists them)", left_out.join(", ")),
+    };
+    match (d, hidden.is_empty()) {
+        (0, true) => "no differences\n".to_string(),
+        (0, false) => format!("no differences in what was compared; {hidden}\n"),
+        (d, true) => format!("{d} difference(s)\n"),
+        (d, false) => format!("{d} difference(s); {hidden}\n"),
+    }
 }
 
 /// The line under a `~` line that names the converted objects that name
@@ -4692,6 +4803,68 @@ mod tests {
             .ends_with("no differences in what was compared; 1 provided by a folder above\n"));
     }
 
+    /// Review of item 40 (security): a `=` line whose provider is an object
+    /// of a predefined or read-only snippet carries the warning that its
+    /// content can change with content updates. The short form of `diff`
+    /// drops every `=` line and counts it as "provided by a folder above",
+    /// so that warning is gone from the default output.
+    #[test]
+    fn rev40v_sec_the_short_form_keeps_the_warning_of_a_predefined_provider() {
+        use crate::sim::{Home, Sim};
+        let base = Scratch::new("diff-rev40v-sec");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All"), ("F", "ngfw-shared")]);
+        for (name, fqdn) in [("x", "x.example.com"), ("y", "tenant.example.com")] {
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": name, "fqdn": fqdn}),
+            );
+        }
+        let root = crate::xml::parse(
+            "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+             <entry name='DG'><address><entry name='x'><fqdn>x.example.com</fqdn></entry>\
+             <entry name='y'><fqdn>y.example.com</fqdn></entry></address><address-group>\
+             <entry name='g'><static><member>y</member></static></entry></address-group>\
+             </entry></device-group></entry></devices></config>",
+        )
+        .unwrap();
+        let opts = crate::panorama::Options {
+            shared_folder: "All".to_string(),
+            device_groups: vec![("DG".to_string(), "F".to_string())],
+            ..Default::default()
+        };
+        let c = crate::panorama::convert(&root, &opts).unwrap();
+        let dir = base.join("converted");
+        export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        let conv = Snapshot::open(&dir).unwrap();
+        let only = ["F".to_string()];
+        let reading = export::Wanted::for_export(client::default_collections().collect());
+        let pulled =
+            export::pull(&mut sim.client(), "tsg-lab", &only, &reading, Purpose::Diff).unwrap();
+        let live = Snapshot::pulled("tenant:lab", pulled);
+        let report = compare(&conv, &live, &only).unwrap();
+        let mut items: Vec<Item> = report
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Provided { same: true, .. }))
+            .cloned()
+            .collect();
+        for i in &mut items {
+            if let Item::Provided { locked, by, .. } = i {
+                *locked = true;
+                *by = json!({"name": "x", "snippet": "default"});
+            }
+        }
+        let locked = Report {
+            items,
+            warnings: Vec::new(),
+            ..report
+        };
+        assert!(render_listing(&locked, true).contains("predefined"));
+        let short = render_listing(&locked, false);
+        assert!(short.contains("predefined"), "{short}");
+    }
+
     /// Security audit: a snapshot file can hold an item of a collection that
     /// leaves out the predefined catalog (`regions`, `applications`) with
     /// `snippet: predefined-snippet` (hand-edited, or a shared file). When
@@ -4769,6 +4942,160 @@ mod tests {
             render(&empty),
             "--- left (tsg 1)\n+++ right (tsg 2)\nno differences\n"
         );
+    }
+
+    /// Mutation review of item 40: the short form leaves out every kind of
+    /// `?` line and a `=` line, keeps a `~` line, and counts what it left
+    /// out; `-v` lists them all.
+    #[test]
+    fn rev40v_mut_the_short_form_leaves_out_every_kind_of_question_line() {
+        let place = Place {
+            folder: "Shared".to_string(),
+            collection: "addresses",
+            scope: Scope::Folder,
+        };
+        let key = |name: &str| Key {
+            object: ObjectKey::of(&json!({"name": name}), "Shared"),
+            content: None,
+            marker: false,
+        };
+        let provided = |name: &str, same: bool| Item::Provided {
+            place: place.clone(),
+            key: key(name),
+            value: json!({"name": name, "fqdn": "a.example"}),
+            by: json!({"name": name, "folder": "All", "fqdn": "b.example"}),
+            by_collection: "addresses",
+            side: Which::B,
+            same,
+            locked: false,
+            named_by: Vec::new(),
+        };
+        let report = Report {
+            a: ("left".to_string(), "1".to_string()),
+            b: ("right".to_string(), "2".to_string()),
+            items: vec![
+                Item::NotCompared {
+                    folder: "G".to_string(),
+                    collection: None,
+                    why: Why::FolderSkipped(Which::B),
+                },
+                Item::NotHeld {
+                    collection: "addresses",
+                },
+                Item::NotServed {
+                    collection: "remote-networks",
+                },
+                Item::SnippetNotCompared {
+                    snippet: None,
+                    collection: None,
+                    why: Why::SnippetsNotExported(Which::B),
+                },
+                Item::TenantNotCompared {
+                    api: "airs".to_string(),
+                    collection: None,
+                    why: Why::FolderSkipped(Which::B),
+                },
+                Item::PredefinedNotCompared {
+                    side: Which::B,
+                    folder_objects: 1,
+                    snippets: 0,
+                    tenant_objects: 0,
+                },
+                Item::ShippedOnOneSide {
+                    subject: "tenant x/y/z".to_string(),
+                    why: OneSided::Locked { holder: Which::A },
+                },
+                provided("same", true),
+                provided("other", false),
+            ],
+            warnings: Vec::new(),
+        };
+        let short = render_listing(&report, false);
+        assert!(
+            !short
+                .lines()
+                .any(|l| l.starts_with("? ") || l.starts_with("= ")),
+            "{short}"
+        );
+        assert!(short.lines().any(|l| l.starts_with("~ ")), "{short}");
+        assert!(
+            short.ends_with(
+                "\n1 difference(s); 1 already provided, 7 marked `?` not compared \
+                 (-v lists them)\n"
+            ),
+            "{short}"
+        );
+        let all = render_listing(&report, true);
+        assert_eq!(
+            all.lines().filter(|l| l.starts_with("? ")).count(),
+            7,
+            "{all}"
+        );
+        assert_eq!(
+            all.lines().filter(|l| l.starts_with("= ")).count(),
+            1,
+            "{all}"
+        );
+    }
+
+    /// Mutation review of item 40: a converted side without snippets gets
+    /// its own line, also when its collections name no rulebase, and on
+    /// either side of the comparison.
+    #[test]
+    fn rev40v_mut_a_converted_side_without_snippets_says_so_on_either_side() {
+        let new = snippet_side(
+            "new",
+            shared_rules(),
+            vec![("s-all", Some(vec![snippet_rule("r", "s-all", "allow")]))],
+        );
+        let mut conv = memory_of(
+            "conv",
+            "addresses",
+            vec![json!({"name": "a", "folder": "Shared", "fqdn": "a.example"})],
+        );
+        conv.manifest.converted_from = Some("panorama".to_string());
+        assert!(conv.manifest.snippets.is_none());
+        let line = "? snippets: not in conv, which was converted from a Panorama config \
+                    and holds no snippet, not compared\n";
+        for text in [rendered(&conv, &new, &[]), rendered(&new, &conv, &[])] {
+            assert!(text.contains(line), "{text}");
+        }
+    }
+
+    /// Bug review of item 40: the short summary counts the line
+    /// `folder X is only in ...` as a difference next to the `A` lines of
+    /// that folder's objects, so one added object reads as `2 difference(s)`.
+    #[test]
+    fn rev40v_bug_a_folder_only_in_one_side_is_not_counted_on_top_of_its_objects() {
+        let place = Place {
+            folder: "New".to_string(),
+            collection: "addresses",
+            scope: Scope::Folder,
+        };
+        let key = Key {
+            object: ObjectKey::of(&json!({"name": "a1"}), "New"),
+            content: None,
+            marker: false,
+        };
+        let report = Report {
+            a: ("left".to_string(), "1".to_string()),
+            b: ("right".to_string(), "2".to_string()),
+            items: vec![
+                Item::FolderOnlyIn {
+                    folder: "New".to_string(),
+                    side: Which::B,
+                },
+                Item::Added {
+                    place,
+                    key,
+                    value: json!({"name": "a1"}),
+                    position: None,
+                },
+            ],
+            warnings: Vec::new(),
+        };
+        let text = render_listing(&report, false);
+        assert!(text.ends_with("\n1 difference(s)\n"), "{text}");
     }
 
     /// Nameless objects never collide, and stderr is told how they were

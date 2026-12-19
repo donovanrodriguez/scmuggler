@@ -68,7 +68,7 @@ fn finished(out: &std::process::Output) -> bool {
 
 fn run_diff(a: &Path, b: &Path) -> std::process::Output {
     scmuggler()
-        .args(["diff"])
+        .args(["diff", "-v"])
         .arg(a)
         .arg(b)
         .output()
@@ -77,7 +77,7 @@ fn run_diff(a: &Path, b: &Path) -> std::process::Output {
 
 fn diff(a: &str, b: &str) -> String {
     let out = scmuggler()
-        .args(["diff"])
+        .args(["diff", "-v"])
         .arg(fixture(a))
         .arg(fixture(b))
         .output()
@@ -144,7 +144,7 @@ fn deleting_inherited_same_name_object_is_reported() {
 #[test]
 fn duplicate_object_keys_fail_instead_of_hiding_one() {
     let out = scmuggler()
-        .args(["diff"])
+        .args(["diff", "-v"])
         .arg(fixture("snap_dup_key"))
         .arg(fixture("snap_dup_key"))
         .output()
@@ -156,7 +156,7 @@ fn duplicate_object_keys_fail_instead_of_hiding_one() {
 
 fn diff_failure(a: &str, b: &str) -> String {
     let out = scmuggler()
-        .args(["diff"])
+        .args(["diff", "-v"])
         .arg(fixture(a))
         .arg(fixture(b))
         .output()
@@ -733,7 +733,7 @@ fn listed(names: &[&str]) -> String {
 
 fn diff_with(a: &Path, b: &Path, extra: &[&str]) -> std::process::Output {
     scmuggler()
-        .args(["diff"])
+        .args(["diff", "-v"])
         .arg(a)
         .arg(b)
         .args(extra)
@@ -1565,7 +1565,7 @@ fn order_is_compared_only_for_the_collections_a_manifest_lists() {
 #[test]
 fn the_exit_status_is_0_for_no_differences_1_for_differences_and_2_for_an_error() {
     let same = scmuggler()
-        .args(["diff"])
+        .args(["diff", "-v"])
         .arg(fixture("snap_a"))
         .arg(fixture("snap_a"))
         .output()
@@ -1574,7 +1574,7 @@ fn the_exit_status_is_0_for_no_differences_1_for_differences_and_2_for_an_error(
     assert!(same.stderr.is_empty());
 
     let different = scmuggler()
-        .args(["diff"])
+        .args(["diff", "-v"])
         .arg(fixture("snap_a"))
         .arg(fixture("snap_b"))
         .output()
@@ -1583,7 +1583,7 @@ fn the_exit_status_is_0_for_no_differences_1_for_differences_and_2_for_an_error(
     assert!(different.stderr.is_empty());
 
     let failed = scmuggler()
-        .args(["diff"])
+        .args(["diff", "-v"])
         .arg(fixture("snap_a"))
         .arg(fixture("no-such-snapshot"))
         .output()
@@ -1596,7 +1596,7 @@ fn the_exit_status_is_0_for_no_differences_1_for_differences_and_2_for_an_error(
 fn diff_args(a: &str, b: &str, extra: &[&str]) -> std::process::Output {
     scmuggler()
         .args(extra)
-        .args(["diff", a, b])
+        .args(["diff", "-v", a, b])
         .output()
         .expect("run scmuggler")
 }
@@ -1645,7 +1645,7 @@ fn a_tenant_side_with_no_name_or_an_unknown_name_fails_before_any_connection() {
     assert!(stderr.contains("nope"), "{stderr}");
 
     let out = scmuggler()
-        .args(["-c", config, "diff", "tenant:lab", "tenant:lab"])
+        .args(["-c", config, "diff", "-v", "tenant:lab", "tenant:lab"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -1665,7 +1665,7 @@ fn a_directory_named_like_a_tenant_side_is_read_through_a_path() {
     std::fs::write(snap.join("manifest.yaml"), manifest("\"1\"", "Shared")).unwrap();
     let out = scmuggler()
         .current_dir(&dir)
-        .args(["diff", "./tenant:x", "./tenant:x"])
+        .args(["diff", "-v", "./tenant:x", "./tenant:x"])
         .output()
         .unwrap();
     assert_eq!(
@@ -1901,7 +1901,7 @@ fn a_folder_filter_leaves_the_tenant_level_files_out_of_the_diff() {
     let old = scratch_snapshot("airs-older-filtered", Some("[]\n"));
     for other in [fixture("snap_airs_a"), fixture("snap_airs_b")] {
         let out = scmuggler()
-            .arg("diff")
+            .args(["diff", "-v"])
             .arg(&old)
             .arg(&other)
             .args(["--folder", "Shared"])
@@ -1940,7 +1940,12 @@ fn collection_limits_the_comparison_to_the_named_collections() {
         "- name: h\n  fqdn: b.example.com\n",
     )
     .unwrap();
-    let all = scmuggler().args(["diff"]).arg(&a).arg(&b).output().unwrap();
+    let all = scmuggler()
+        .args(["diff", "-v"])
+        .arg(&a)
+        .arg(&b)
+        .output()
+        .unwrap();
     let all = String::from_utf8(all.stdout).unwrap();
     assert!(
         all.contains("M Shared/addresses/h") && all.contains("M Shared/tags/t"),
@@ -1948,7 +1953,7 @@ fn collection_limits_the_comparison_to_the_named_collections() {
     );
 
     let out = scmuggler()
-        .args(["diff", "--collection", "tags"])
+        .args(["diff", "-v", "--collection", "tags"])
         .arg(&a)
         .arg(&b)
         .output()
@@ -1961,7 +1966,7 @@ fn collection_limits_the_comparison_to_the_named_collections() {
     // A collection neither snapshot holds was not compared, which is
     // said with a `?` line and exit status 1, never with a clean result.
     let none = scmuggler()
-        .args(["diff", "--collection", "zones"])
+        .args(["diff", "-v", "--collection", "zones"])
         .arg(&a)
         .arg(&b)
         .output()
@@ -1981,7 +1986,7 @@ fn collection_limits_the_comparison_to_the_named_collections() {
 fn an_unknown_collection_name_fails_the_diff_before_anything_is_printed() {
     let (a, b) = (fixture("snap_a"), fixture("snap_b"));
     let out = scmuggler()
-        .args(["diff", "--collection", "tag\u{1b}s"])
+        .args(["diff", "-v", "--collection", "tag\u{1b}s"])
         .arg(&a)
         .arg(&b)
         .output()
@@ -1999,7 +2004,12 @@ fn an_unknown_collection_name_fails_the_diff_before_anything_is_printed() {
 #[test]
 fn collections_neither_snapshot_was_exported_with_are_not_reported() {
     let (a, b) = (fixture("snap_a"), fixture("snap_a"));
-    let out = scmuggler().args(["diff"]).arg(&a).arg(&b).output().unwrap();
+    let out = scmuggler()
+        .args(["diff", "-v"])
+        .arg(&a)
+        .arg(&b)
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(!text.contains('?'), "{text}");
@@ -2311,7 +2321,7 @@ fn a_collection_no_compared_folder_has_is_not_reported_as_no_differences() {
     let b = shaped_snapshot("unserved-b", &["tags", "bgp-routing"], &files);
     let run = |folder: &str| {
         scmuggler()
-            .arg("diff")
+            .args(["diff", "-v"])
             .arg(&a)
             .arg(&b)
             .args(["--collection", "bgp-routing", "--folder", folder])
@@ -2741,7 +2751,7 @@ fn a_folder_diff_without_a_tree_says_that_only_the_named_folders_are_compared() 
 /// The lines of `diff <a> <b>` below the header, and the exit status.
 fn body_of(a: &Path, b: &Path, flags: &[&str]) -> (Vec<String>, Option<i32>) {
     let out = scmuggler()
-        .args(["diff"])
+        .args(["diff", "-v"])
         .arg(a)
         .arg(b)
         .args(flags)
@@ -3004,7 +3014,7 @@ fn rev32_a_manifest_that_locks_a_snippet_it_holds_does_not_hide_a_change() {
         "- color: Green\n  folder: All\n  name: custom-copy",
     );
     let out = scmuggler()
-        .args(["diff"])
+        .args(["diff", "-v"])
         .arg(&a)
         .arg(&b)
         .output()
@@ -3077,4 +3087,51 @@ fn a_custom_snippet_that_the_other_side_locks_gets_a_line_for_its_objects_and_it
                 && l.contains("rev32-own-snippet-lines holds")),
         "{lines:#?}"
     );
+}
+
+/// Without `-v`, `diff` prints the differences and a last line that counts
+/// them and what it left out; the `?` and `=` lines come with `-v`.
+#[test]
+fn the_default_output_leaves_out_the_question_lines_and_counts_them() {
+    let plain = |a: &str, b: &str| {
+        scmuggler()
+            .args(["diff"])
+            .arg(fixture(a))
+            .arg(fixture(b))
+            .output()
+            .expect("run scmuggler")
+    };
+    let changed = plain("snap_a", "snap_b");
+    assert_eq!(changed.status.code(), Some(1), "{changed:?}");
+    let text = String::from_utf8(changed.stdout).unwrap();
+    assert!(text.contains("\nA Shared/addresses/app-01\n"), "{text}");
+    assert!(text.contains("\nD Shared/addresses/db-01\n"), "{text}");
+    assert!(text.ends_with("\n3 difference(s)\n"), "{text}");
+
+    let left_out = plain("snap_predefined_kept", "snap_predefined_left");
+    assert_eq!(
+        left_out.status.code(),
+        Some(1),
+        "a hidden `?` line still counts"
+    );
+    let text = String::from_utf8(left_out.stdout).unwrap();
+    assert!(!text.lines().any(|l| l.starts_with("? ")), "{text}");
+    assert!(
+        text.ends_with(
+            "\nno differences in what was compared; 1 marked `?` not compared (-v lists them)\n"
+        ),
+        "{text}"
+    );
+    let all = diff("snap_predefined_kept", "snap_predefined_left");
+    assert!(
+        all.lines().any(|l| l.starts_with("? predefined content:")),
+        "{all}"
+    );
+    assert!(all.ends_with("\nno differences in what was compared; 1 marked `?` not compared\n"));
+
+    let same = plain("snap_a", "snap_a");
+    assert_eq!(same.status.code(), Some(0));
+    assert!(String::from_utf8(same.stdout)
+        .unwrap()
+        .ends_with(")\nno differences\n"));
 }

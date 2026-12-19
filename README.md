@@ -120,6 +120,7 @@ M Shared/addresses/web-01
   +ip_netmask: 10.0.0.10/32
    name: web-01
 D Shared/addresses/db-01
+3 difference(s)
 ```
 
 ## Commands
@@ -164,17 +165,20 @@ an apply ends, and what an apply does not protect against.
 ## Troubleshooting
 
 When a command fails against an API, a trace of its HTTP requests shows what
-was asked and what came back. Every command takes `-v`, which may be given up
-to three times, and `--trace-file` writes the trace to a file:
+was asked and what came back. Every command takes `-v`. A single `-v` makes
+`diff` print the `?` and `=` lines it leaves out by default and `convert` list
+what it did not convert, and changes nothing for the other commands; from
+`-vv` on it adds a trace of the requests, up to `-vvvv`, and `--trace-file`
+writes the trace to a file:
 
 ```bash
-scmuggler export --tenant lab --out ./snapshot -v
-scmuggler export --tenant lab --out ./snapshot -vv --trace-file ./trace.jsonl
-scmuggler import --tenant lab --from ./snapshot -vvv --trace-file ./trace.jsonl
+scmuggler export --tenant lab --out ./snapshot -vv
+scmuggler export --tenant lab --out ./snapshot -vvv --trace-file ./trace.jsonl
+scmuggler import --tenant lab --from ./snapshot -vvvv --trace-file ./trace.jsonl
 ```
 
-A trace of `-v` or `-vv` holds no config value, but it does hold names, so
-read the file once before you send it. A trace of `-vvv` holds tenant config;
+A trace of `-vv` or `-vvv` holds no config value, but it does hold names, so
+read the file once before you send it. A trace of `-vvvv` holds tenant config;
 use it for your own debugging. No level writes a token.
 [Request tracing](docs/tracing.md) has the details.
 

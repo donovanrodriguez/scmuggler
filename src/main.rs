@@ -44,16 +44,18 @@ struct Cli {
     /// Config file to use instead of ~/.config/scmuggler/config.toml
     #[arg(short, long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
-    /// Trace every HTTP request on stderr, one line each behind `trace:`.
-    /// `-v` writes method, URL, status, and whether it was a retry; `-vv`
-    /// adds header names and the shape of each body (key names, types,
-    /// array lengths) without config values; `-vvv` writes the bodies in
-    /// full, without the values scmuggler knows as secrets. No level
-    /// writes a token
+    /// Verbose output, and from -vv on a trace of every HTTP request on
+    /// stderr, one line each behind `trace:`. `-v` lists what `diff` left
+    /// out (the `?` and `=` lines) and what `convert` did not convert;
+    /// `-vv` adds the trace with method, URL, status, and whether it was a
+    /// retry; `-vvv` adds header names and the shape of each body (key
+    /// names, types, array lengths) without config values; `-vvvv` writes
+    /// the bodies in full, without the values scmuggler knows as secrets.
+    /// No level writes a token
     #[arg(short = 'v', global = true, action = clap::ArgAction::Count)]
     trace: u8,
-    /// With -v, write the trace to this file and not to stderr. The file is
-    /// created or emptied, with mode 600
+    /// With -vv or more, write the trace to this file and not to stderr.
+    /// The file is created or emptied, with mode 600
     #[arg(long, global = true, value_name = "FILE", requires = "trace")]
     trace_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -339,13 +341,26 @@ const EXIT_DIFFERENT: u8 = 1;
 const EXIT_DIFF_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    let level = trace_level(cli.trace);
+    if cli.trace_file.is_some() && level == 0 {
+        use clap::CommandFactory;
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "--trace-file needs a trace, which starts at -vv",
+            )
+            .exit();
+    }
+    if let Command::Convert { verbose, .. } = &mut cli.command {
+        *verbose |= cli.trace > 0;
+    }
     // The trace is set up before anything is read or sent, so a trace file
     // that cannot be made costs no token request.
-    if cli.trace > 0 {
+    if level > 0 {
         let sink = match &cli.trace_file {
-            None => trace::Sink::stderr(cli.trace),
-            Some(path) => match trace::Sink::create(path, cli.trace) {
+            None => trace::Sink::stderr(level),
+            Some(path) => match trace::Sink::create(path, level) {
                 Ok(sink) => sink,
                 Err(e) => {
                     eprintln!("Error: {e:?}");
@@ -357,7 +372,7 @@ fn main() -> ExitCode {
             },
         };
         trace::install(sink);
-        if cli.trace >= trace::VALUES_LEVEL {
+        if level >= trace::VALUES_LEVEL {
             eprintln!("{}", trace_values_warning(cli.trace_file.as_deref()));
         }
     }
@@ -388,7 +403,8 @@ fn main() -> ExitCode {
                  it has no effect"
             );
         }
-        return diff_status(a, b, limits, ((*jobs).into(), tenant_apis), &load);
+        let all = cli.trace > 0;
+        return diff_status(a, b, limits, ((*jobs).into(), tenant_apis), all, &load);
     }
     match run(cli.command, &load) {
         Ok(()) => ExitCode::SUCCESS,
@@ -415,14 +431,20 @@ fn parse_tenant_api(name: &str) -> std::result::Result<String, String> {
     }
 }
 
-/// What `-vvv` prints before anything is sent.
+/// The trace level of a `-v` count: the first `v` is verbose output, and
+/// each one after it raises the trace by one level.
+fn trace_level(count: u8) -> u8 {
+    count.saturating_sub(1)
+}
+
+/// What `-vvvv` prints before anything is sent.
 fn trace_values_warning(file: Option<&std::path::Path>) -> String {
     let place = match file {
         Some(path) => text::printable(&path.display().to_string()),
         None => "stderr".to_string(),
     };
     format!(
-        "warning: -vvv writes request and response bodies to {place}; that output holds tenant \
+        "warning: -vvvv writes request and response bodies to {place}; that output holds tenant \
          config, so review it before you share it"
     )
 }
@@ -435,6 +457,7 @@ fn diff_status(
     b: &str,
     limits: diff::Limits,
     (jobs, tenant_apis): (usize, &[String]),
+    all: bool,
     load: &dyn Fn() -> Result<Config>,
 ) -> ExitCode {
     let mut connect = |name: &str| {
@@ -446,7 +469,7 @@ fn diff_status(
         Ok((client, tenant.tsg_id.clone()))
     };
     let out = &mut std::io::stdout().lock();
-    match diff::run_limited(a, b, limits, &mut connect, out) {
+    match diff::run_listing(a, b, limits, &mut connect, out, all) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(EXIT_DIFFERENT),
         Err(e) => {
