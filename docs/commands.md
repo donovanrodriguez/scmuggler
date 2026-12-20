@@ -704,8 +704,22 @@ tenant's object, so it is not planned either and gets its own `?` line;
 `--override-inherited` plans those creates as before. An object whose name
 the tenant lists in the other collection of a pair that shares names (an
 address against an address group) is never created, flag or not. Rules,
-settings objects, entries the server names, and objects with a value at a
-secret field on either side are not looked at this way. For a folder the
+entries the server names, and objects with a value at a
+secret field on either side are not looked at this way. A settings object
+(a collection with one object per folder, such as `service-settings`) is
+looked at like a named object: when the tenant already lists one in the
+folder from a folder above or a snippet, the converted one is not created,
+so the folder keeps inheriting its settings, and `--override-inherited`
+creates it when its content differs. The whole object is compared, so a
+converted settings object that sets fewer fields than the inherited one
+counts as other content. When the tenant lists more than one settings
+object from above, the converted one has the same content only when all of
+them have it, and the line names one of a predefined or read-only snippet
+first. The plan has one `?` line per such settings object that names where
+the tenant's object comes from and, for other content, shows the converted
+settings against the tenant's. A settings collection that scmuggler never
+writes (`ssl-decryption-settings`, `autoscale`, `url-admin-override`) keeps
+its never-written line. For a folder the
 plan creates, the listing of the nearest folder above it that the tenant
 has is used, and only when the tenant has that folder below the parent the
 conversion gives it. A converted object that names an object of the same

@@ -14575,6 +14575,587 @@ mod inherited33 {
         );
     }
 
+    /// Item 42: a settings object the tenant already lists in the folder,
+    /// defined in a folder above or in a snippet, is provided like a named
+    /// object.
+    mod settings42 {
+        use super::*;
+
+        /// One device group whose template gives a login banner setting.
+        fn banner(message: &str) -> Element {
+            xml::parse(&format!(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'><reference-templates><member>T</member>\
+                 </reference-templates></entry></device-group><template><entry name='T'>\
+                 <config><devices><entry name='localhost.localdomain'><deviceconfig><system>\
+                 <motd-and-banner><motd-enable>yes</motd-enable><message>{message}</message>\
+                 </motd-and-banner></system></deviceconfig></entry></devices></config>\
+                 </entry></template></entry></devices></config>"
+            ))
+            .unwrap()
+        }
+
+        fn seed(sim: &Sim, folder: &str, message: &str) {
+            sim.seed(
+                "motd-banner-settings",
+                Home::folder(folder),
+                &json!({"motd_and_banner": {"message": message, "motd_enable": true}}),
+            );
+        }
+
+        fn posts(sim: &Sim) -> usize {
+            let written = sim.written();
+            written
+                .iter()
+                .filter(|w| format!("{w:?}").contains("motd-banner-settings"))
+                .count()
+        }
+
+        #[test]
+        fn a_settings_object_a_folder_above_provides_is_not_created() {
+            let base = Scratch::new("settings42-same");
+            let sim = bare_tenant();
+            seed(&sim, "ngfw-shared", "hello");
+            let dir = written(&base, &banner("hello"), &opts(Some("Existing")));
+            let (_, text) = diff_of(&sim, &dir);
+            assert!(
+                text.contains(
+                    "= Existing/motd-banner-settings/settings: already provided by folder \
+                     `ngfw-shared` with the same content\n"
+                ),
+                "{text}"
+            );
+            assert!(!text.contains("D Existing/motd-banner-settings"), "{text}");
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            assert!(
+                !plan.contains("create Existing/motd-banner-settings"),
+                "{plan}"
+            );
+            import_of(&sim, &dir, Mode::Apply(Consent::Yes), &plain());
+            assert_eq!(posts(&sim), 0);
+        }
+
+        #[test]
+        fn a_settings_object_of_other_content_is_created_only_with_the_override_flag() {
+            let base = Scratch::new("settings42-other");
+            let sim = bare_tenant();
+            seed(&sim, "ngfw-shared", "other");
+            let dir = written(&base, &banner("hello"), &opts(Some("Existing")));
+            let (same, text) = diff_of(&sim, &dir);
+            assert!(!same, "{text}");
+            assert!(
+                text.contains(
+                    "~ Existing/motd-banner-settings/settings: folder `ngfw-shared` has this \
+                     object with other content"
+                ),
+                "{text}"
+            );
+            assert!(text.contains("-  message: hello"), "{text}");
+            assert!(text.contains("+  message: other"), "{text}");
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            assert!(
+                !plan.contains("create Existing/motd-banner-settings"),
+                "{plan}"
+            );
+            assert!(plan.contains("Existing/motd-banner-settings"), "{plan}");
+            let used = Limits {
+                use_inherited: true,
+                ..plain()
+            };
+            let plan = import_of(&sim, &dir, Mode::DryRun, &used);
+            assert!(
+                !plan.contains("create Existing/motd-banner-settings"),
+                "{plan}"
+            );
+            let over = Limits {
+                override_inherited: true,
+                ..plain()
+            };
+            let plan = import_of(&sim, &dir, Mode::DryRun, &over);
+            assert!(
+                plan.contains("create Existing/motd-banner-settings"),
+                "{plan}"
+            );
+            import_of(&sim, &dir, Mode::Apply(Consent::Yes), &over);
+            assert_eq!(posts(&sim), 1);
+        }
+
+        /// Two folders above give a settings object and only one has the
+        /// converted content: which one is in effect was never seen, so the
+        /// converted object is not called the same.
+        #[test]
+        fn two_settings_objects_above_of_which_one_differs_are_other_content() {
+            let base = Scratch::new("settings42-two");
+            let sim = bare_tenant();
+            seed(&sim, "All", "hello");
+            seed(&sim, "ngfw-shared", "other");
+            let dir = written(&base, &banner("hello"), &opts(Some("Existing")));
+            let (_, text) = diff_of(&sim, &dir);
+            assert!(!text.contains("= Existing/motd-banner-settings"), "{text}");
+            assert!(
+                text.contains("~ Existing/motd-banner-settings/settings"),
+                "{text}"
+            );
+            assert!(text.contains("+  message: other"), "{text}");
+            let sim = bare_tenant();
+            seed(&sim, "All", "other");
+            seed(&sim, "ngfw-shared", "hello");
+            let (_, text) = diff_of(&sim, &dir);
+            assert!(!text.contains("= Existing/motd-banner-settings"), "{text}");
+            assert!(text.contains("+  message: other"), "{text}");
+        }
+
+        #[test]
+        fn a_folder_without_a_settings_object_above_still_gets_the_create() {
+            let base = Scratch::new("settings42-none");
+            let sim = bare_tenant();
+            let dir = written(&base, &banner("hello"), &opts(Some("Existing")));
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            assert!(
+                plan.contains("create Existing/motd-banner-settings"),
+                "{plan}"
+            );
+        }
+    }
+
+    mod rev42_bugs {
+        use super::*;
+
+        fn banner_in(groups: &str, message: &str) -> Element {
+            xml::parse(&format!(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 {groups}</device-group><template><entry name='T'>\
+                 <config><devices><entry name='localhost.localdomain'><deviceconfig><system>\
+                 <motd-and-banner><motd-enable>yes</motd-enable><message>{message}</message>\
+                 </motd-and-banner></system></deviceconfig></entry></devices></config>\
+                 </entry></template></entry></devices></config>"
+            ))
+            .unwrap()
+        }
+
+        fn banner(message: &str) -> Element {
+            banner_in(
+                "<entry name='DG'><reference-templates><member>T</member>\
+                 </reference-templates></entry>",
+                message,
+            )
+        }
+
+        fn seed(sim: &Sim, home: Home, message: &str) {
+            sim.seed(
+                "motd-banner-settings",
+                home,
+                &json!({"motd_and_banner": {"message": message, "motd_enable": true}}),
+            );
+        }
+
+        /// Two folders above give the same settings object as the converted
+        /// one. The `=` line accounts for both, so the comparison is clean,
+        /// as it is for a named object a folder above provides alone.
+        #[test]
+        fn rev42_bug_two_equal_settings_objects_above_are_no_difference() {
+            let base = Scratch::new("rev42-bug-two-equal");
+            let sim = bare_tenant();
+            seed(&sim, Home::folder("All"), "hello");
+            seed(&sim, Home::folder("ngfw-shared"), "hello");
+            let dir = written(&base, &banner("hello"), &opts(Some("Existing")));
+            let (same, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+            assert!(
+                text.contains("= Existing/motd-banner-settings/settings: already provided"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("? Existing/motd-banner-settings"),
+                "a provider is counted again as an object only the tenant holds:\n{text}"
+            );
+            assert!(same, "{text}");
+        }
+
+        /// A settings collection that scmuggler never writes: the note must
+        /// not say that `--override-inherited` creates the object, because
+        /// with that flag the plan only says that it is never written.
+        #[test]
+        fn rev42_bug_a_never_written_settings_object_is_not_promised_a_create() {
+            let base = Scratch::new("rev42-bug-never-written");
+            let sim = bare_tenant();
+            sim.seed(
+                "ssl-decryption-settings",
+                Home::folder("ngfw-shared"),
+                &json!({"ssl_decrypt": {"root_ca_exclude_list": ["CA-Y"]}}),
+            );
+            let root = xml::parse(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'><ssl-decrypt><root-ca-exclude-list><member>CA-X</member>\
+                 </root-ca-exclude-list></ssl-decrypt></entry></device-group>\
+                 </entry></devices></config>",
+            )
+            .unwrap();
+            let dir = written(&base, &root, &opts(Some("Existing")));
+            let over = Limits {
+                override_inherited: true,
+                ..plain()
+            };
+            let with_flag = import_of(&sim, &dir, Mode::DryRun, &over);
+            assert!(
+                !with_flag.contains("create Existing/ssl-decryption-settings"),
+                "{with_flag}"
+            );
+            assert!(
+                with_flag.contains("scmuggler never writes ssl-decryption-settings"),
+                "{with_flag}"
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            let line = plan
+                .lines()
+                .find(|l| l.starts_with("? Existing/ssl-decryption-settings"))
+                .unwrap_or_else(|| panic!("no note:\n{plan}"));
+            assert!(
+                !line.contains("--override-inherited creates"),
+                "the note promises a create that the flag never plans:\n{line}"
+            );
+        }
+
+        /// Two equal providers, a folder's first and a predefined snippet's
+        /// second: the content of the snippet's can change with content
+        /// updates, and the note and the `=` line must say so whichever is
+        /// listed first.
+        #[test]
+        fn rev42_bug_a_predefined_provider_listed_second_is_still_marked() {
+            let base = Scratch::new("rev42-bug-locked-second");
+            let sim = bare_tenant();
+            sim.add_predefined_snippet("default");
+            sim.attach("ngfw-shared", "default");
+            seed(&sim, Home::folder("All"), "hello");
+            seed(&sim, Home::snippet("default"), "hello");
+            let dir = written(&base, &banner("hello"), &opts(Some("Existing")));
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            let line = plan
+                .lines()
+                .find(|l| l.starts_with("? Existing/motd-banner-settings:"))
+                .unwrap_or_else(|| panic!("no note:\n{plan}"));
+            assert!(
+                line.contains("(predefined; it can change with content updates)"),
+                "{line}"
+            );
+        }
+    }
+
+    mod rev42_sec {
+        use super::*;
+
+        fn banner(message: &str) -> Element {
+            xml::parse(&format!(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'><reference-templates><member>T</member>\
+                 </reference-templates></entry></device-group><template><entry name='T'>\
+                 <config><devices><entry name='localhost.localdomain'><deviceconfig><system>\
+                 <motd-and-banner><motd-enable>yes</motd-enable><message>{message}</message>\
+                 </motd-and-banner></system></deviceconfig></entry></devices></config>\
+                 </entry></template></entry></devices></config>"
+            ))
+            .unwrap()
+        }
+
+        fn seed(sim: &Sim, home: Home, message: &str) {
+            sim.seed(
+                "motd-banner-settings",
+                home,
+                &json!({"motd_and_banner": {"message": message, "motd_enable": true}}),
+            );
+        }
+
+        /// Nothing names a settings object, so no write of the plan carries
+        /// the per-write note of `--use-inherited` that shows the tenant's
+        /// content. The plan of a `~` settings object must itself say where
+        /// the tenant's object comes from and what differs: before item 42
+        /// the converted settings were created, and now the folder keeps
+        /// the tenant's (another DNS or NTP server, another banner) and the
+        /// plan that is confirmed shows neither the provider nor a value.
+        #[test]
+        fn rev42_sec_the_plan_shows_the_inherited_settings_that_stay_in_effect() {
+            let base = Scratch::new("rev42-sec-plan-diff");
+            let sim = bare_tenant();
+            seed(&sim, Home::folder("ngfw-shared"), "other");
+            let dir = written(&base, &banner("hello"), &opts(Some("Existing")));
+            for limits in [
+                plain(),
+                Limits {
+                    use_inherited: true,
+                    ..plain()
+                },
+            ] {
+                let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
+                assert!(
+                    !plan.contains("create Existing/motd-banner-settings"),
+                    "{plan}"
+                );
+                assert!(
+                    plan.lines()
+                        .any(|l| l.contains("motd-banner-settings") && l.contains("`ngfw-shared`")),
+                    "the plan does not say which folder or snippet the settings come from\n{plan}"
+                );
+                assert!(
+                    plan.contains("message: other"),
+                    "the plan does not show the settings that stay in effect\n{plan}"
+                );
+            }
+        }
+
+        /// Two settings objects are listed from above with the converted
+        /// content, one from a folder and one from a predefined snippet.
+        /// Which is in effect was never seen, and the predefined one can
+        /// change with content updates, so the `=` line and the plan note
+        /// must say so whichever of the two the listing gives first.
+        #[test]
+        fn rev42_sec_a_predefined_snippet_among_the_same_settings_is_said() {
+            for (n, snippet_at, folder_at) in [(0, "ngfw-shared", "All"), (1, "All", "ngfw-shared")]
+            {
+                let base = Scratch::new(&format!("rev42-sec-locked-{n}"));
+                let sim = bare_tenant();
+                sim.add_predefined_snippet("pre");
+                sim.attach(snippet_at, "pre");
+                seed(&sim, Home::snippet("pre"), "hello");
+                seed(&sim, Home::folder(folder_at), "hello");
+                let dir = written(&base, &banner("hello"), &opts(Some("Existing")));
+                let (_, text) = diff_of(&sim, &dir);
+                let line = text
+                    .lines()
+                    .find(|l| l.starts_with("= Existing/motd-banner-settings/settings"))
+                    .unwrap_or_else(|| panic!("case {n}: no = line\n{text}"));
+                assert!(
+                    line.contains("content updates"),
+                    "case {n}: the = line hides the predefined snippet\n{text}"
+                );
+                let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+                assert!(
+                    !plan.contains("create Existing/motd-banner-settings"),
+                    "case {n}\n{plan}"
+                );
+                assert!(
+                    plan.contains("content updates"),
+                    "case {n}: the plan hides the predefined snippet\n{plan}"
+                );
+            }
+        }
+
+        /// The same with other content in both: the line and the note name
+        /// only the first provider that differs, so a predefined snippet
+        /// behind a folder's object is not mentioned.
+        #[test]
+        fn rev42_sec_a_predefined_snippet_among_the_other_settings_is_said() {
+            for (n, snippet_at, folder_at) in [(0, "ngfw-shared", "All"), (1, "All", "ngfw-shared")]
+            {
+                let base = Scratch::new(&format!("rev42-sec-locked-other-{n}"));
+                let sim = bare_tenant();
+                sim.add_predefined_snippet("pre");
+                sim.attach(snippet_at, "pre");
+                seed(&sim, Home::snippet("pre"), "shipped");
+                seed(&sim, Home::folder(folder_at), "other");
+                let dir = written(&base, &banner("hello"), &opts(Some("Existing")));
+                let (_, text) = diff_of(&sim, &dir);
+                assert!(
+                    text.contains("~ Existing/motd-banner-settings/settings"),
+                    "case {n}\n{text}"
+                );
+                assert!(
+                    text.contains("content updates"),
+                    "case {n}: the ~ line hides the predefined snippet\n{text}"
+                );
+                let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+                assert!(
+                    plan.contains("content updates"),
+                    "case {n}: the plan hides the predefined snippet\n{plan}"
+                );
+            }
+        }
+    }
+
+    /// Mutation review of item 42 (settings objects a folder above or a
+    /// snippet provides).
+    mod rev42_mut {
+        use super::*;
+
+        /// One device group whose template gives `system` settings.
+        fn system(inner: &str) -> Element {
+            xml::parse(&format!(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'><reference-templates><member>T</member>\
+                 </reference-templates></entry></device-group><template><entry name='T'>\
+                 <config><devices><entry name='localhost.localdomain'><deviceconfig><system>\
+                 {inner}</system></deviceconfig></entry></devices></config>\
+                 </entry></template></entry></devices></config>"
+            ))
+            .unwrap()
+        }
+
+        fn banner(message: &str) -> Element {
+            system(&format!(
+                "<motd-and-banner><motd-enable>yes</motd-enable><message>{message}</message>\
+                 </motd-and-banner>"
+            ))
+        }
+
+        fn update_server() -> Element {
+            system("<update-server>updates.example.com</update-server>")
+        }
+
+        fn seed_banner(sim: &Sim, home: Home, message: &str) {
+            sim.seed(
+                "motd-banner-settings",
+                home,
+                &json!({"motd_and_banner": {"message": message, "motd_enable": true}}),
+            );
+        }
+
+        /// Service settings as the converted config has them, with a proxy
+        /// password when `secret` is set.
+        fn seed_services(sim: &Sim, folder: &str, secret: bool) {
+            let mut services = json!({"update_server": "updates.example.com"});
+            if secret {
+                services.as_object_mut().unwrap().insert(
+                    "secure_proxy_password".to_string(),
+                    json!("example-secret-value"),
+                );
+            }
+            sim.seed(
+                "service-settings",
+                Home::folder(folder),
+                &json!({"services": (services)}),
+            );
+        }
+
+        /// Neither a `=` nor a `~` line, and the create stays planned.
+        fn assert_not_provided(sim: &Sim, dir: &std::path::Path) {
+            let (_, text) = diff_of(sim, dir);
+            assert!(!text.contains("= Existing/service-settings"), "{text}");
+            assert!(!text.contains("~ Existing/service-settings"), "{text}");
+            assert!(!text.contains("example-secret-value"), "{text}");
+            let plan = import_of(sim, dir, Mode::DryRun, &plain());
+            assert!(plan.contains("create Existing/service-settings"), "{plan}");
+        }
+
+        /// The control of the three secret tests: without a secret the
+        /// settings object above provides the converted one.
+        #[test]
+        fn rev42_mut_service_settings_without_a_secret_above_are_provided() {
+            let base = Scratch::new("rev42-mut-services-plain");
+            let sim = bare_tenant();
+            seed_services(&sim, "ngfw-shared", false);
+            let dir = written(&base, &update_server(), &opts(Some("Existing")));
+            let (_, text) = diff_of(&sim, &dir);
+            assert!(
+                text.contains(
+                    "= Existing/service-settings/settings: already provided by folder \
+                     `ngfw-shared` with the same content\n"
+                ),
+                "{text}"
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            assert!(!plan.contains("create Existing/service-settings"), "{plan}");
+        }
+
+        /// A settings object above that holds a secret provides nothing: a
+        /// snapshot cannot say what its content is.
+        #[test]
+        fn rev42_mut_a_settings_object_above_with_a_secret_provides_nothing() {
+            let base = Scratch::new("rev42-mut-services-secret");
+            let sim = bare_tenant();
+            seed_services(&sim, "ngfw-shared", true);
+            let dir = written(&base, &update_server(), &opts(Some("Existing")));
+            assert_not_provided(&sim, &dir);
+        }
+
+        /// Of two settings objects above, a secret in either one is enough.
+        #[test]
+        fn rev42_mut_a_secret_in_any_of_two_settings_objects_above_provides_nothing() {
+            let base = Scratch::new("rev42-mut-services-two");
+            let dir = written(&base, &update_server(), &opts(Some("Existing")));
+            let sim = bare_tenant();
+            seed_services(&sim, "All", false);
+            seed_services(&sim, "ngfw-shared", true);
+            assert_not_provided(&sim, &dir);
+            let sim = bare_tenant();
+            seed_services(&sim, "All", true);
+            seed_services(&sim, "ngfw-shared", false);
+            assert_not_provided(&sim, &dir);
+        }
+
+        /// When more than one settings object above differs, the first of
+        /// the listing is the one shown.
+        #[test]
+        fn rev42_mut_the_first_of_two_differing_settings_objects_is_shown() {
+            let base = Scratch::new("rev42-mut-first-differing");
+            let sim = bare_tenant();
+            seed_banner(&sim, Home::folder("All"), "one");
+            seed_banner(&sim, Home::folder("ngfw-shared"), "two");
+            let dir = written(&base, &banner("hello"), &opts(Some("Existing")));
+            let (_, text) = diff_of(&sim, &dir);
+            assert!(
+                text.contains(
+                    "~ Existing/motd-banner-settings/settings: folder `All` has this object \
+                     with other content"
+                ),
+                "{text}"
+            );
+            assert!(text.contains("+  message: one"), "{text}");
+            assert!(!text.contains("message: two"), "{text}");
+        }
+
+        /// Every settings object above is compared, not the first two: the
+        /// third one is the only one that differs here.
+        #[test]
+        fn rev42_mut_a_third_settings_object_above_that_differs_is_other_content() {
+            let base = Scratch::new("rev42-mut-third");
+            let sim = bare_tenant();
+            sim.add_snippet("extra");
+            sim.attach("ngfw-shared", "extra");
+            seed_banner(&sim, Home::folder("All"), "hello");
+            seed_banner(&sim, Home::folder("ngfw-shared"), "hello");
+            seed_banner(&sim, Home::snippet("extra"), "other");
+            let dir = written(&base, &banner("hello"), &opts(Some("Existing")));
+            let (same, text) = diff_of(&sim, &dir);
+            assert!(!same, "{text}");
+            assert!(!text.contains("= Existing/motd-banner-settings"), "{text}");
+            assert!(
+                text.contains(
+                    "~ Existing/motd-banner-settings/settings: snippet `extra` has this \
+                     object with other content"
+                ),
+                "{text}"
+            );
+            assert!(text.contains("+  message: other"), "{text}");
+        }
+
+        /// Only a settings object is compared with every object above. A
+        /// named object keeps the rule of item 33: the first object of its
+        /// name in the listing decides.
+        #[test]
+        fn rev42_mut_a_named_object_is_still_compared_with_the_first_one_above() {
+            let base = Scratch::new("rev42-mut-named");
+            let sim = bare_tenant();
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": "X", "fqdn": "x.example.com"}),
+            );
+            sim.seed(
+                "addresses",
+                Home::folder("ngfw-shared"),
+                &json!({"name": "X", "fqdn": "other.example.com"}),
+            );
+            let dir = written(&base, &config(&["X"], ""), &opts(Some("Existing")));
+            let (_, text) = diff_in(&sim, &dir, &["Existing".to_string()]);
+            assert!(
+                text.contains(
+                    "= Existing/addresses/X: already provided by folder `All` with the same \
+                     content\n"
+                ),
+                "{text}"
+            );
+            assert!(!text.contains("~ Existing/addresses/X"), "{text}");
+        }
+    }
+
     /// Security review of `--use-inherited` (rev40).
     mod rev40_sec {
         use super::*;

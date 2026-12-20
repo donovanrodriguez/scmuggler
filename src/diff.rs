@@ -2026,6 +2026,9 @@ pub enum Item {
         /// For other content: the labels of the converted side's objects
         /// that name this one, which an import holds back with it.
         named_by: Vec<String>,
+        /// For a settings object: the other objects the folder lists from
+        /// above next to `by`.
+        also: Vec<Value>,
     },
     /// The rules of each side from top to bottom, one line per rule.
     OrderChanged {
@@ -2463,14 +2466,18 @@ fn without_providers(items: Vec<Item>) -> Vec<Item> {
                 place,
                 by,
                 by_collection,
+                also,
                 ..
-            } => Some((
-                place.folder.clone(),
-                *by_collection,
-                ObjectKey::keyed(by_collection, by, &place.folder),
-            )),
+            } => Some(std::iter::once(by).chain(also).map(move |by| {
+                (
+                    place.folder.clone(),
+                    *by_collection,
+                    ObjectKey::keyed(by_collection, by, &place.folder),
+                )
+            })),
             _ => None,
         })
+        .flatten()
         .collect();
     if providers.is_empty() {
         return items;
@@ -2544,6 +2551,8 @@ struct Lookup<'s> {
     /// The converted side's own objects by what they name: (collection,
     /// name) to (folder, label) of each object that names it.
     referrers: Option<Referrers>,
+    /// The other providers of the settings object `provider` found last.
+    also: Vec<Value>,
 }
 
 /// The items of a comparison with a converted snapshot on side `conv`, with
@@ -2552,8 +2561,9 @@ struct Lookup<'s> {
 /// there that a folder above or a snippet defines. For a folder the other
 /// side lacks, its listing of the nearest folder above is used, by the
 /// parents the converted side defines, and only when the other side has
-/// that folder below the parent the converted side gives it. Rules,
-/// settings objects, entries the server names, nameless objects, objects
+/// that folder below the parent the converted side gives it. Rules
+/// that no snippet holds (`rule_provider`), settings objects that are never
+/// written, entries the server names, nameless objects, objects
 /// with a value at a secret path on either side, and an object whose own
 /// side lists such an object too (the converted config overrides it on
 /// purpose) are left as they are. Each listing is read once.
@@ -2578,6 +2588,7 @@ fn provided_above(items: Vec<Item>, conv: Which, a: &Snapshot, b: &Snapshot) -> 
         tree: other.folder_tree()?,
         locked,
         referrers: None,
+        also: Vec::new(),
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -2609,6 +2620,7 @@ fn provided_above(items: Vec<Item>, conv: Which, a: &Snapshot, b: &Snapshot) -> 
                 let locked = by["snippet"]
                     .as_str()
                     .is_some_and(|s| lookup.locked.contains(s));
+                let also = std::mem::take(&mut lookup.also);
                 out.push(Item::Provided {
                     place: place.clone(),
                     key: key.clone(),
@@ -2619,6 +2631,7 @@ fn provided_above(items: Vec<Item>, conv: Which, a: &Snapshot, b: &Snapshot) -> 
                     same,
                     locked,
                     named_by,
+                    also,
                 })
             }
             _ => out.push(item),
@@ -2749,13 +2762,20 @@ fn provider(
     key: &Key,
     value: &Value,
 ) -> Result<Option<(Value, &'static str, bool)>> {
+    lookup.also.clear();
     if place.scope != Scope::Folder || key.content.is_some() {
         return Ok(None);
     }
     let Some((_, c)) = client::collection_named(place.collection) else {
         return Ok(None);
     };
-    if c.identity == client::Identity::Single || c.server_named {
+    if c.server_named {
+        return Ok(None);
+    }
+    // A settings object that is never written keeps its own note: no flag
+    // could create it.
+    let single = c.identity == client::Identity::Single;
+    if single && matches!(c.writes, client::Writes::Never(_)) {
         return Ok(None);
     }
     if snapshot::has_secret_field(value, c.secrets) {
@@ -2794,20 +2814,53 @@ fn provider(
             .get(name)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let by = at
+        let mut above = at
             .iter()
             .map(|&i| &listing.items[i])
-            .find(|v| elsewhere(c.name, &folder, v));
-        if let Some(by) = by {
-            if snapshot::has_secret_field(by, c.secrets) {
-                return Ok(None);
-            }
-            // An entry of a predefined catalog has no written form and
-            // provides nothing.
-            let (Some(theirs), Some(ours)) = (written_form(c, by), written_form(c, value)) else {
+            .filter(|v| elsewhere(c.name, &folder, v));
+        if let Some(first) = above.next() {
+            // A folder can list a settings object from more than one place
+            // above it, and which one is in effect was never seen: the
+            // converted object has the same content only when all of them
+            // have it. The one shown differs when any does, and among
+            // those (or among all, when none differs) one of a predefined
+            // or read-only snippet comes first, so its warning is printed.
+            let rest: Vec<&Value> = match single {
+                true => above.collect(),
+                false => Vec::new(),
+            };
+            let Some(ours) = written_form(c, value) else {
                 return Ok(None);
             };
-            return Ok(Some((by.clone(), c.name, theirs == ours)));
+            let all: Vec<&Value> = std::iter::once(first).chain(rest).collect();
+            let mut differs = Vec::with_capacity(all.len());
+            for by in &all {
+                if snapshot::has_secret_field(by, c.secrets) {
+                    return Ok(None);
+                }
+                // An entry of a predefined catalog has no written form and
+                // provides nothing.
+                let Some(theirs) = written_form(c, by) else {
+                    return Ok(None);
+                };
+                differs.push(theirs != ours);
+            }
+            let same = !differs.contains(&true);
+            let locked = |v: &Value| {
+                let snippet = v["snippet"].as_str();
+                snippet.is_some_and(|s| lookup.locked.contains(s))
+            };
+            let rank = |i: usize| (differs[i] == same, !locked(all[i]), i);
+            let shown = (0..all.len()).min_by_key(|&i| rank(i)).expect("not empty");
+            let by = all[shown].clone();
+            let also: Vec<Value> = all
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != shown)
+                .map(|(_, v)| (*v).clone())
+                .collect();
+            lookup.also = also;
+            return Ok(Some((by, c.name, same)));
         }
     }
     let partners = client::SHARED_NAMES.iter().filter(|g| g.contains(&c.name));
@@ -4115,6 +4168,7 @@ pub fn render_listing(report: &Report, all: bool) -> String {
                 same,
                 locked,
                 named_by,
+                ..
             } => {
                 let label = label(place, key);
                 let at = provided_by(by, *locked);
@@ -5179,6 +5233,7 @@ mod tests {
             same,
             locked: false,
             named_by: Vec::new(),
+            also: Vec::new(),
         };
         let report = Report {
             a: ("left".to_string(), "1".to_string()),

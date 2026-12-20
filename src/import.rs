@@ -491,6 +491,7 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
     // (folder, collection, kind) to names; kind 0 is the same content, 1
     // other content, and 2 a name the other collection of a pair holds.
     let mut found: BTreeMap<(&str, &str, u8), ProvidedNames> = BTreeMap::new();
+    let mut settings = Vec::new();
     for item in &report.items {
         let Item::Provided {
             place,
@@ -498,12 +499,43 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
             by_collection,
             same,
             locked,
+            value,
+            by,
+            also,
             ..
         } = item
         else {
             continue;
         };
         if key.object.folder != place.folder || key.object.snippet.is_some() {
+            continue;
+        }
+        // Nothing names a settings object, so its note stands alone: it
+        // says where the tenant's object comes from and, for other
+        // content, shows what stays in effect.
+        let single = client::collection_named(place.collection)
+            .is_some_and(|(_, c)| c.identity == client::Identity::Single);
+        if single {
+            let subject = format!("{}/{}", printable(&place.folder), place.collection);
+            let from = diff::provided_by(by, *locked);
+            let more = match also.len() {
+                0 => String::new(),
+                n => format!(" (the folder lists {n} more from above)"),
+            };
+            settings.push(match same {
+                true => format!(
+                    "{subject}: the tenant already gives this folder a settings object with \
+                     the same content, from {from}{more}; not created, so the folder keeps \
+                     inheriting it"
+                ),
+                false => format!(
+                    "{subject}: the tenant gives this folder a settings object with other \
+                     content, from {from}{more}; the converted one is not created, so the \
+                     tenant's stays in effect (--override-inherited creates the converted one \
+                     in this folder). The converted settings (-) against the tenant's (+):\n{}",
+                    diff::provided_diff(place.collection, value, by).trim_end()
+                ),
+            });
             continue;
         }
         let kind = match (*same, *by_collection == place.collection, *locked) {
@@ -527,7 +559,7 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
         entry.0.push(key.object.name.clone().unwrap_or_default());
         entry.1.insert(by_collection);
     }
-    let mut notes = Vec::new();
+    let mut notes = settings;
     for ((folder, collection, kind), (names, partners)) in found {
         let n = names.len();
         let mut shown_names: Vec<String> = names
