@@ -15168,6 +15168,125 @@ mod inherited33 {
         }
     }
 
+    /// Item 45: what an import of a converted snapshot reads of the tenant.
+    mod narrow45 {
+        use super::*;
+
+        /// A tenant with a folder below the converted one, a snippet
+        /// attached above it, and the converted rule `R` in that snippet.
+        fn tenant() -> Sim {
+            let sim = Sim::new(&[
+                ("All", ""),
+                ("ngfw-shared", "All"),
+                ("Existing", "ngfw-shared"),
+                ("Below", "Existing"),
+            ]);
+            sim.add_snippet("shared-rules");
+            sim.attach("ngfw-shared", "shared-rules");
+            sim.seed(
+                "security-rules",
+                Home::snippet("shared-rules"),
+                &json!({"name": "R", "action": "allow", "from": ["any"], "to": ["any"],
+                        "source": ["any"], "destination": ["any"], "application": ["any"],
+                        "service": ["any"]}),
+            );
+            sim.seed(
+                "addresses",
+                Home::folder("Below"),
+                &json!({"name": "X", "fqdn": "below.example.com"}),
+            );
+            sim.know(["X", "Y", "Z", "P", "G"].map(str::to_string));
+            sim
+        }
+
+        fn query(url: &str, key: &str) -> Option<String> {
+            let (_, query) = url.split_once('?')?;
+            let value = query
+                .split('&')
+                .find_map(|p| p.strip_prefix(&format!("{key}=")))?;
+            Some(value.replace("%20", " "))
+        }
+
+        #[test]
+        fn a_converted_import_reads_its_folders_the_rules_of_snippets_and_the_setup_api() {
+            let base = Scratch::new("narrow45");
+            let sim = tenant();
+            let dir = written(&base, &full(), &opts(Some("Existing")));
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            let asked = sim.asked();
+            // The folder below the converted one is not read.
+            let folders: BTreeSet<String> =
+                asked.iter().filter_map(|u| query(u, "folder")).collect();
+            assert!(folders.contains("Existing"), "{folders:?}");
+            assert!(!folders.contains("Below"), "{folders:?}");
+            // Of a snippet only the rule collections are read.
+            let of_snippets: Vec<&String> = asked
+                .iter()
+                .filter(|u| query(u, "snippet").is_some())
+                .collect();
+            assert!(!of_snippets.is_empty());
+            for url in &of_snippets {
+                assert!(url.contains("-rules") || url.contains("_rules"), "{url}");
+            }
+            assert!(
+                of_snippets.len() <= 10,
+                "{} snippet listings",
+                of_snippets.len()
+            );
+            // No tenant-level API but setup (and the subscription).
+            for url in &asked {
+                let tenant_level = !url.contains("/config/");
+                assert!(
+                    !tenant_level || url.contains("/subscription/"),
+                    "a tenant-level API the snapshot does not hold was read: {url}"
+                );
+            }
+            // The snippet's rule is still found, so `R` is not created.
+            assert!(!plan.contains("create Existing/security-rules/R"), "{plan}");
+            assert!(plan.contains("create Existing/addresses/Z"), "{plan}");
+        }
+    }
+
+    /// Mutation review of item 45.
+    mod rev45_mut {
+        use super::*;
+        use crate::client::{self, Rulebase};
+
+        /// `diff::rule_provider` looks for a converted rule in the snippet
+        /// rules of every rulebase, so a converted import reads the rules
+        /// of a snippet for each of the ten rulebase paths, once each, and
+        /// not the security rules alone.
+        #[test]
+        fn rev45_mut_a_converted_import_reads_the_snippet_rules_of_every_rulebase() {
+            let base = Scratch::new("rev45-mut-rulebases");
+            let sim = Sim::new(&[
+                ("All", ""),
+                ("ngfw-shared", "All"),
+                ("Existing", "ngfw-shared"),
+            ]);
+            sim.add_snippet("shared-rules");
+            sim.attach("ngfw-shared", "shared-rules");
+            sim.know(["X", "Y", "Z", "P", "G"].map(str::to_string));
+            let dir = written(&base, &full(), &opts(Some("Existing")));
+            import_of(&sim, &dir, Mode::DryRun, &plain());
+            let of_snippet: Vec<String> = sim
+                .asked()
+                .into_iter()
+                .filter(|url| url.contains("snippet=shared-rules"))
+                .collect();
+            let rulebases: Vec<&client::Collection> = client::default_collections()
+                .filter(|c| c.rulebase() == Some(Rulebase::Pre))
+                .collect();
+            assert_eq!(rulebases.len(), 10);
+            for c in &rulebases {
+                let path = format!("/config/{}?", c.path.trim_start_matches("/config/"));
+                let asked = of_snippet.iter().filter(|url| url.contains(&path)).count();
+                assert_eq!(asked, 1, "{}: {of_snippet:#?}", c.name);
+            }
+            assert_eq!(of_snippet.len(), 10, "{of_snippet:#?}");
+        }
+    }
+
     /// Security review of `--use-inherited` (rev40).
     mod rev40_sec {
         use super::*;

@@ -231,6 +231,14 @@ What differs from the products above:
   HTTP 403 for every call, and that the API allows 600 requests a minute and
   then blocks for one to two minutes without a `Retry-After`, which is
   longer than scmuggler waits.
+- The applications of the browser's catalog (the types `catalog` and
+  `localdesktopcatalog`, and any type other than the four a tenant can
+  create) are content the vendor ships: an export leaves them out unless
+  `--with-predefined` is given, and they are never written. One tenant
+  listed 75,915 applications, of which 6 were its own. The listing is read
+  1,000 at a time. A tenant can set the classification and the tags of a
+  catalog application; a change there shows only between snapshots made
+  with `--with-predefined`.
 - An application of the browser's catalog keeps only its name, type,
   classification, and tags in a snapshot, because the catalog changes on
   its own. An application group whose applications are all of the catalog

@@ -2976,8 +2976,10 @@ pub static BROWSER: TenantApi = TenantApi {
     region_header: None,
     session_path: None,
     paging: Paging::Cursor,
-    // The spec's default `limit`.
-    page_size: 100,
+    // The most the API gives in one page (seen live: `limit=1001` is
+    // answered with 1,000 items). The application listing holds the
+    // vendor's catalog, tens of thousands of entries.
+    page_size: 1000,
     effect: Effect::Candidate,
     collections: &[
         TenantCollection {
@@ -3048,6 +3050,21 @@ pub static BROWSER: TenantApi = TenantApi {
                 values: &["catalog", "localdesktopcatalog"],
                 keep: &["name", "type", "classification", "tags"],
             }),
+            // The catalog types are the vendor's, read-only per the spec,
+            // which names the four types a tenant can create. Any other
+            // type is shipped content: it is never written and a snapshot
+            // without predefined content leaves it out (75,909 of 75,915
+            // applications on one tenant).
+            locked: &[
+                Lock::Other(
+                    "type",
+                    &["custom", "private", "non-web", "localdesktopcustom"],
+                ),
+                Lock::Empty("type"),
+            ],
+            // Two catalog entries can have one name (26 names on that
+            // tenant); they differ in their catalog and are kept as copies.
+            same_name_twice: true,
             // A URL can carry user info, as the URL of a resolver EDL can.
             secret_urls: &["urls", "primaryUrl", "address"],
             // A tag that an application carries cannot be deleted (HTTP 409
@@ -5979,6 +5996,97 @@ mod tests {
         };
         assert_eq!(out, again, "the order of the listing does not matter");
     }
+    /// Item 45, from a tenant's listing of 75,915 browser applications
+    /// (75,832 `catalog`, 77 `localdesktopcatalog`, 6 `private`, and 26
+    /// names held twice, all in the catalog): the catalog is shipped
+    /// content, and two of its entries may share a name.
+    #[test]
+    fn a_catalog_application_of_the_browser_is_shipped_and_may_repeat_a_name() {
+        let apps = product("browser", "applications");
+        let app = |name: &str, kind: Option<&str>, catalog: &str| {
+            let mut v = json!({"id": (format!("id-{name}-{catalog}")), "name": name,
+                               "classification": "Sanctioned", "tags": [],
+                               "catalog_name": catalog});
+            if let Some(kind) = kind {
+                v.as_object_mut()
+                    .unwrap()
+                    .insert("type".to_string(), json!(kind));
+            }
+            v
+        };
+        for kind in ["custom", "private", "non-web", "localdesktopcustom"] {
+            let own = app("mine", Some(kind), "");
+            assert!(!apps.is_locked(&own), "{kind}");
+            assert!(!apps.ships(&own, &BTreeSet::new()), "{kind}");
+        }
+        // The vendor's types, and a type this version does not know.
+        for kind in ["catalog", "localdesktopcatalog", "something-new"] {
+            let shipped = app("theirs", Some(kind), "c");
+            assert!(apps.is_locked(&shipped), "{kind}");
+            assert!(apps.ships(&shipped, &BTreeSet::new()), "{kind}");
+        }
+        // Two catalog entries of one name do not stop the listing. A
+        // snapshot keeps the name, type, classification, and tags of a
+        // catalog entry, so two that differ only in their catalog are one
+        // entry there, and two that differ in what is kept are both kept.
+        let mut blocked = app("Portal", Some("catalog"), "portal-ap");
+        blocked
+            .as_object_mut()
+            .unwrap()
+            .insert("classification".to_string(), json!("Unsanctioned"));
+        let listing = vec![
+            app("Portal", Some("catalog"), "portal-eu"),
+            app("mine", Some("private"), ""),
+            app("Portal", Some("catalog"), "portal-us"),
+            blocked,
+        ];
+        let current = apps.current(listing.clone()).unwrap();
+        assert_eq!(current.len(), 3);
+        let portals = current.iter().filter(|v| v["name"] == "Portal");
+        assert_eq!(portals.count(), 2);
+        let mut reversed = listing.clone();
+        reversed.reverse();
+        assert_eq!(
+            apps.canonicalize(current),
+            apps.canonicalize(apps.current(reversed).unwrap())
+        );
+        // Two applications of a tenant's own with one name still stop it.
+        let twice = vec![
+            app("mine", Some("private"), ""),
+            app("mine", Some("custom"), "x"),
+        ];
+        assert_eq!(
+            apps.current(twice).unwrap_err(),
+            "item 1 has the name of an earlier item"
+        );
+        assert_eq!(crate::scope::api("browser").unwrap().page_size, 1000);
+    }
+
+    /// Security review of item 45.
+    mod rev45_sec {
+        use super::*;
+
+        /// A lock fails safe: an application whose listing gives no
+        /// `type` (or one that is no string) is not known to be the
+        /// tenant's own, so it is locked, as every other `Lock::Other`
+        /// of this file is paired with `Lock::Empty`.
+        #[test]
+        fn rev45_sec_a_browser_application_without_a_type_is_locked() {
+            let apps = product("browser", "applications");
+            for (case, item) in [
+                ("no type", json!({"id": "a-1", "name": "unknown"})),
+                (
+                    "null",
+                    json!({"id": "a-1", "name": "unknown", "type": null}),
+                ),
+                ("empty", json!({"id": "a-1", "name": "unknown", "type": ""})),
+            ] {
+                assert!(apps.is_locked(&item), "{case}");
+                assert!(apps.ships(&item, &BTreeSet::new()), "{case}");
+            }
+        }
+    }
+
     mod item_27 {
         use super::*;
 

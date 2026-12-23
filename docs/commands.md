@@ -667,6 +667,20 @@ are only counted: objects the tenant already has with the same content, and
 data of the tenant that the snapshot does not hold. A note about something of
 the snapshot that was not written is always shown.
 
+### What an import reads
+
+An import reads the tenant with list requests before it plans. It reads the
+folders the snapshot holds and, for the reference check of a delete, the
+folders below them and the snippets attached to them. Of the tenant-level
+APIs it reads the ones the snapshot holds and the setup API (folders,
+snippets, labels); a product the snapshot holds nothing of has nothing to
+compare, and its listing is not read.
+
+An import of a [converted snapshot](#convert) only creates, so it reads
+less: the snapshot's own folders without the folders below them, and of each
+snippet only the rules, which say whether a converted rule is already there.
+On one tenant this took a dry run from about eight minutes to under one.
+
 ### Saved plans
 
 A dry run with `--plan-out <FILE>` also writes its plan to a file, and

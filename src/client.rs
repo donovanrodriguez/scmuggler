@@ -2232,6 +2232,9 @@ pub struct ScmClient {
     /// and the setup API, each whatever the subscription says. Empty:
     /// every API is considered.
     tenant_apis: Vec<String>,
+    /// The tenant-level APIs the other side of a pull holds, when the
+    /// pull is to read no other (`with_compared_apis`).
+    compared_apis: Option<Vec<String>>,
     /// The access token with which the session call of an API was made
     /// (`TenantApi::session_path`), by API name.
     sessions: std::collections::HashMap<&'static str, String>,
@@ -2302,6 +2305,7 @@ impl ScmClient {
             tenant_page_size: None,
             region: None,
             tenant_apis: Vec::new(),
+            compared_apis: None,
             sessions: std::collections::HashMap::new(),
             list_parent: None,
             schemas: std::collections::HashMap::new(),
@@ -2313,6 +2317,20 @@ impl ScmClient {
         let unique: std::collections::BTreeSet<&String> = names.iter().collect();
         self.tenant_apis = unique.into_iter().cloned().collect();
         self
+    }
+
+    /// Limits the tenant-level APIs a pull reads to the ones the snapshot
+    /// it is compared with holds: another API has nothing to compare, and
+    /// its listing can be long. Unlike `--tenant-api` this names nothing
+    /// to read: the subscription still decides whether a product is asked.
+    pub fn with_compared_apis(mut self, names: Vec<String>) -> Self {
+        self.compared_apis = Some(names);
+        self
+    }
+
+    /// The APIs `with_compared_apis` limits a pull to.
+    pub fn compared_apis(&self) -> Option<&[String]> {
+        self.compared_apis.as_deref()
     }
 
     /// The tenant-level APIs `--tenant-api` named, sorted.

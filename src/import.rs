@@ -4547,14 +4547,30 @@ fn plan_tenant_api(
             continue;
         };
         let mut names = BTreeSet::new();
+        // A member is looked up on both sides, the tenant first: a snapshot
+        // without predefined content does not hold the members that are
+        // shipped content (the browser's catalog applications), and the
+        // tenant side holds its full listing. A member such a snapshot
+        // names that neither side holds counts as one of the lock's kind,
+        // so the object is not written on a guess.
+        let mut members = live.tenant_listing(api, of)?.unwrap_or_default();
+        members.extend(snap.tenant_listing(api, of)?.unwrap_or_default());
+        // By key once: the listing can hold tens of thousands of members.
+        let mut by_key: BTreeMap<String, &Value> = BTreeMap::new();
+        for member in &members {
+            if let Some(key) = of.key_of(member) {
+                by_key.entry(key).or_insert(member);
+            }
+        }
+        let guess = snap.manifest().without_predefined.is_some();
+        let field_of = |_: &str, name: &str, field: &str| -> Option<String> {
+            match by_key.get(name) {
+                Some(found) => found.get(field)?.as_str().map(str::to_string),
+                None if guess && field == lock.field => lock.values.first().map(|v| v.to_string()),
+                None => None,
+            }
+        };
         for side in [live, snap] {
-            let members = side.tenant_listing(api, of)?.unwrap_or_default();
-            let field_of = |_: &str, name: &str, field: &str| -> Option<String> {
-                let found = members
-                    .iter()
-                    .find(|m| of.key_of(m).as_deref() == Some(name))?;
-                found.get(field)?.as_str().map(str::to_string)
-            };
             for item in side.tenant_listing(api, c)?.unwrap_or_default() {
                 if let (true, Some(name)) = (c.locked_by_members(&item, &field_of), c.key_of(&item))
                 {
@@ -5703,9 +5719,15 @@ fn usable_in(api: &TenantApi, ids: &IdMap, collection: &str, name: &str) -> bool
     let Some(c) = api.collection(collection) else {
         return false;
     };
-    ids.revisions(api.name, collection, name)
-        .last()
-        .is_some_and(|l| c.usable_id(&l.id))
+    let listed = ids.revisions(api.name, collection, name);
+    // Where a listing holds one entry per object, two ids under one name
+    // are two objects (two entries of the browser's catalog), and a
+    // reference by that name cannot say which one is meant.
+    let ids_of: BTreeSet<&str> = listed.iter().map(|l| l.id.as_str()).collect();
+    if !c.every_revision_listed && ids_of.len() > 1 {
+        return false;
+    }
+    listed.last().is_some_and(|l| c.usable_id(&l.id))
 }
 
 /// The note for an object whose name a request cannot carry.
@@ -6792,18 +6814,39 @@ pub fn run_saving(
     // The tenant is read for every collection the snapshot holds, also
     // with `--collection`, because an object of another collection can
     // refer to one the plan deletes.
+    // A converted snapshot only creates, in its own folders, and holds no
+    // snippet. Nothing of it can be deleted or changed, so the folders
+    // below its folders are not read for references to what goes, and of a
+    // snippet only the rules are read, which say whether a converted rule
+    // is already there (`diff::rule_provider`).
+    let converted = snap.manifest().converted_from.is_some();
+    let collections = collections_to_read(&snap.collections(), named.as_deref());
+    let snippet_rules = converted.then(|| {
+        client::snippet_collections(&collections)
+            .into_iter()
+            .filter(|c| c.rulebase().is_some())
+            .collect()
+    });
     let reading = export::Wanted {
-        collections: collections_to_read(&snap.collections(), named.as_deref()),
+        collections,
         tenant_level: named.as_deref().is_none_or(client::covers_default),
-        snippets: None,
+        snippets: snippet_rules,
         tenant_with_folders: snap.limited_with_tenant(),
         only_snippets: Vec::new(),
         parents: snap.defined_parents()?,
-        exact_folders: false,
+        exact_folders: converted,
         predefined: limits.with_predefined || snap.manifest().without_predefined.is_none(),
     }
     .with_snippets(limited);
     let (mut client, tsg_id) = connect(tenant_name)?;
+    // A tenant-level API the snapshot does not hold has nothing to compare
+    // and nothing to plan, and its listing can be long (the application
+    // catalog of the browser), so it is not read, also when `--tenant-api`
+    // names it.
+    // The subscription still decides whether a product it holds is asked.
+    if let Some(entries) = &snap.manifest().tenant {
+        client = client.with_compared_apis(entries.iter().map(|e| e.api.clone()).collect());
+    }
     // With `--snippet` the folders are chosen by the pull: the ones that
     // list the objects of the named snippets.
     let wanted = match limits.snippets {
@@ -26214,6 +26257,118 @@ mod tests {
         }
     }
 
+    /// Bug review of item 45.
+    mod rev45_bugs {
+        use super::item_26::{queue, writes, Edit};
+        use super::*;
+
+        fn lab(edits: &[Edit]) -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            queue(&t, "browser", edits, "tsg-lab");
+            (client.with_region(Some("de".to_string())), t)
+        }
+
+        /// Item 45 makes the browser's catalog applications shipped
+        /// content, so a default snapshot holds none of them. The member
+        /// lock of an application group (a group of only catalog
+        /// applications is never written) reads the application types of
+        /// each side from that side's own listing, so for the snapshot's
+        /// group it finds no type and the group is created in a tenant that
+        /// lacks it.
+        #[test]
+        fn rev45_bug_a_catalog_only_group_of_a_default_snapshot_is_not_created() {
+            let label = "tenant browser/application-groups/example-catalog-group";
+            let base = Scratch::new("rev45-bug-catalog-group");
+            let dir = base.join("snap");
+            let (mut exporter, _) = lab(&[]);
+            export::export_default(&mut exporter, "tsg-src", &dir, &[], &[], &[]).unwrap();
+            // The snapshot holds the group and not the catalog application.
+            let apps = std::fs::read_to_string(dir.join("tenant/browser/applications.yaml"))
+                .unwrap_or_default();
+            assert!(!apps.contains("example-catalog-app"), "{apps}");
+            let groups =
+                std::fs::read_to_string(dir.join("tenant/browser/application-groups.yaml"))
+                    .unwrap();
+            assert!(groups.contains("example-catalog-group"), "{groups}");
+            let without: Vec<Edit> = vec![(
+                "application-groups",
+                Box::new(|items| items.retain(|g| g["name"] != "example-catalog-group")),
+            )];
+            let (importer, t) = lab(&without);
+            let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(writes(&t, "browser").is_empty());
+            assert!(
+                !out.contains(&format!("create {label}")),
+                "a group of only catalog applications is planned as a create:\n{out}"
+            );
+            assert!(out.contains(&format!("? {label}: ")), "{out}");
+        }
+
+        /// Item 45 lets two catalog applications share a name
+        /// (`same_name_twice`), and a snapshot keeps one entry for them.
+        /// An application group names its applications by name in a
+        /// snapshot, so a group that held the first of two such entries is
+        /// written with the id of whichever entry the tenant listed last.
+        #[test]
+        fn rev45_bug_a_group_is_not_written_with_the_id_of_another_application_of_that_name() {
+            const FIRST: &str = "00000000-0000-4000-8000-000000000420";
+            const SECOND: &str = "00000000-0000-4000-8000-000000000999";
+            // Two catalog entries named `example-catalog-app`, from two
+            // catalogs, on both tenants.
+            fn two_entries(items: &mut Vec<Value>) {
+                let at = items.iter().position(|a| a["id"] == FIRST).unwrap();
+                let mut second = items[at].clone();
+                let fields = second.as_object_mut().unwrap();
+                fields.insert("id".to_string(), json!(SECOND));
+                fields.insert("catalog_name".to_string(), json!("another-catalog"));
+                items.push(second);
+            }
+            // The group of the source tenant holds the first entry.
+            let source: Vec<Edit> = vec![
+                ("applications", Box::new(two_entries)),
+                (
+                    "application-groups",
+                    Box::new(|items| {
+                        let group = items
+                            .iter_mut()
+                            .find(|g| g["name"] == "example-browser-app-group")
+                            .unwrap();
+                        let fields = group.as_object_mut().unwrap();
+                        let Some(Value::Array(apps)) = fields.get_mut("applications") else {
+                            panic!("no applications");
+                        };
+                        apps.push(json!({"id": FIRST, "name": "example-catalog-app",
+                                         "type": "catalog"}));
+                    }),
+                ),
+            ];
+            let base = Scratch::new("rev45-bug-two-entries");
+            let dir = base.join("snap");
+            let (mut exporter, _) = lab(&source);
+            export::export(&mut exporter, "tsg-lab", &dir, &[]).unwrap();
+            // The same tenant later, without that group.
+            let target: Vec<Edit> = vec![
+                ("applications", Box::new(two_entries)),
+                (
+                    "application-groups",
+                    Box::new(|items| items.retain(|g| g["name"] != "example-browser-app-group")),
+                ),
+            ];
+            let (importer, t) = lab(&target);
+            t.respond_api("browser", 201, r#"{"id": "g-1"}"#);
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            let sent = writes(&t, "browser");
+            for (method, path, body) in &sent {
+                assert!(
+                    !body.to_string().contains(SECOND),
+                    "{method:?} {path} carries the id of the catalog entry the group never \
+                     held: {body}\n{result:?}\n{out}"
+                );
+            }
+        }
+    }
+
     mod docs_review {
         use super::item_26::{named, queue, set, writes, Edit};
         use super::*;
@@ -26431,6 +26586,90 @@ mod tests {
             has(&out, &[&format!("? {label}: in the tenant and not in ")]);
             has(&out, &[&format!("; {why}, so it is left alone\n")]);
             assert!(!out.contains(&format!("delete {label}")), "{out}");
+        }
+
+        /// Security review of item 45: the lock of the browser's catalog
+        /// applications takes them out of a default snapshot, and the
+        /// rules that read them must still hold.
+        mod rev45_sec {
+            use super::*;
+
+            fn exported_default(
+                base: &Scratch,
+                api: &'static str,
+                edits: &[Edit],
+            ) -> std::path::PathBuf {
+                let dir = base.join("snap");
+                let (mut exporter, _) = lab(api, edits);
+                export::export_default(&mut exporter, "tsg-src", &dir, &[], &[], &[]).unwrap();
+                dir
+            }
+
+            /// A group of only catalog applications is never created,
+            /// also from a snapshot without predefined content, which no
+            /// longer holds the catalog applications that say so.
+            #[test]
+            fn rev45_sec_a_catalog_only_group_of_a_default_snapshot_is_still_never_created() {
+                let label = "tenant browser/application-groups/example-catalog-group";
+                let base = Scratch::new("rev45-sec-browser-group-create");
+                let snap = exported_default(&base, "browser", &[]);
+                let without: Vec<Edit> = vec![(
+                    "application-groups",
+                    Box::new(|items| items.retain(|g| g["name"] != "example-catalog-group")),
+                )];
+                let out = planned(&snap, "browser", &without);
+                assert!(!out.contains(&format!("create {label}")), "{out}");
+                has(
+                    &out,
+                    &[&format!(
+                        "? {label}: every application it holds is of the browser's catalog"
+                    )],
+                );
+            }
+
+            /// And it is never updated from such a snapshot when the
+            /// tenant's group of that name holds an application of its own.
+            #[test]
+            fn rev45_sec_a_catalog_only_group_of_a_default_snapshot_is_still_never_updated() {
+                let label = "tenant browser/application-groups/example-catalog-group";
+                let base = Scratch::new("rev45-sec-browser-group-update");
+                let snap = exported_default(&base, "browser", &[]);
+                let mixed: Vec<Edit> = vec![(
+                    "application-groups",
+                    Box::new(|items| {
+                        let other = named(items, "name", "example-browser-app-group")
+                            ["applications"]
+                            .clone();
+                        let group = named(items, "name", "example-catalog-group");
+                        set(group, "applications", other);
+                    }),
+                )];
+                let out = planned(&snap, "browser", &mixed);
+                assert!(!out.contains(&format!("update {label}")), "{out}");
+            }
+
+            /// A tag that only a catalog application carries is still not
+            /// deleted by an import of a default snapshot.
+            #[test]
+            fn rev45_sec_a_tag_a_catalog_application_carries_is_not_deleted_by_a_default_snapshot()
+            {
+                let base = Scratch::new("rev45-sec-browser-tag");
+                let snap = exported_default(
+                    &base,
+                    "browser",
+                    &[("tags", Box::new(|items| items.clear()))],
+                );
+                let (importer, t) = lab("browser", &[]);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(writes(&t, "browser").is_empty(), "{out}");
+                let err = format!("{:#}", result.unwrap_err());
+                assert!(
+                    err.contains(
+                        "cannot delete tenant browser/tags/example-app-tag: still named by"
+                    ) && err.contains("browser/applications/example-catalog-app"),
+                    "{err}\n{out}"
+                );
+            }
         }
 
         /// A tag that an application still carries is not deleted: the
@@ -29046,6 +29285,70 @@ mod tests {
                     .any(|l| l == "create tenant setup/folders/Shared")),
                 "the folder the tenant lacks is not created: {result:?}"
             );
+        }
+    }
+
+    /// Mutation review of item 45: what an ordinary import reads of the
+    /// tenant level.
+    mod rev45_mut {
+        use super::*;
+
+        fn page(key: &str, items: &[Value]) -> String {
+            let total = items.len();
+            let mut body = json!({"next_offset": 0,
+                   "pagination": {"limit": 100, "skip": 0, "total_items": total}});
+            let fields = body.as_object_mut().expect("an object");
+            fields.insert(key.to_string(), Value::Array(items.to_vec()));
+            body.to_string()
+        }
+
+        /// A fake tenant with an empty folder `Shared` and the given AI
+        /// Security topics.
+        fn lab(topics: &[Value]) -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            t.respond_tenant(200, &page("custom_topics", topics))
+                .respond_tenant(200, &page("ai_profiles", &[]));
+            (client, t)
+        }
+
+        /// A snapshot that was exported from a tenant (not converted) and
+        /// holds AI Security and the setup API alone at the tenant level:
+        /// the import reads those two, plans from them, and asks no
+        /// product the snapshot holds nothing of.
+        #[test]
+        fn rev45_mut_an_exported_snapshot_reads_the_apis_it_holds_and_no_other() {
+            let base = Scratch::new("rev45-mut-held-apis");
+            let dir = base.join("snap");
+            let topic = json!({"topic_name": "t", "revision": 1, "description": "d",
+                "topic_id": "aaaaaaaa-0000-4000-8000-000000000001", "examples": ["e"]});
+            let (mut exporter, _) = lab(&[topic]);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let mut manifest = snapshot::read_manifest(&dir).unwrap();
+            assert!(manifest.converted_from.is_none());
+            let entries = manifest.tenant.as_mut().expect("tenant-level data");
+            entries.retain(|e| e.api == "airs" || e.api == "setup");
+            assert_eq!(entries.len(), 2);
+            snapshot::write_manifest(&dir, &manifest).unwrap();
+
+            let (importer, t) = lab(&[]);
+            let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+            result.unwrap();
+            assert!(out.contains("create tenant airs/topics/t\n"), "{out}");
+            assert_eq!(t.tenant_requests().len(), 2, "both AIRS listings");
+            let setup: Vec<String> = t.setup_requests().into_iter().map(|r| r.url).collect();
+            assert!(
+                setup.iter().any(|url| url.contains("/snippets")),
+                "{setup:?}"
+            );
+            for api in scope::TENANT_APIS {
+                if api.name != "airs" && api.name != "setup" {
+                    assert!(
+                        t.api_requests(api.name).is_empty(),
+                        "{} was asked although the snapshot holds nothing of it",
+                        api.name
+                    );
+                }
+            }
         }
     }
 }

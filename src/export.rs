@@ -577,7 +577,8 @@ pub struct Wanted {
     pub parents: BTreeMap<String, String>,
     /// Read exactly the folders that are named (`--no-children`). Without
     /// it an export and a diff side also read every folder below a named
-    /// one. An import pull reads those folders either way.
+    /// one, and so does an import pull, for its reference check. An import
+    /// of a converted snapshot sets it, because it deletes nothing.
     pub exact_folders: bool,
     /// Keep what SCM ships with (`--with-predefined`). Without it the pull
     /// reads no locked snippet, a `--snippet` name that is one is an error,
@@ -866,6 +867,8 @@ pub fn pull(
                 .collect();
             folders::with_descendants(&found.folders, &wanted)
         }
+        // An import that only creates in its folders reads those alone.
+        (false, true) if wanted.exact_folders => selected,
         (false, true) => folders::with_descendants(&found.folders, &selected),
         (false, false) if children && !only.is_empty() => {
             folders::with_descendants(&found.folders, &selected)
@@ -1869,6 +1872,14 @@ fn pull_tenant(
                 .and_then(|p| p.tenant_entry(api.name))
                 .is_some_and(|t| t.has_dir())
         };
+        // An API the snapshot of the other side does not hold is not read
+        // and gets no entry, as one `--tenant-api` leaves out.
+        let compared = client.compared_apis();
+        if api.name != scope::SETUP.name
+            && compared.is_some_and(|held| !held.iter().any(|n| n == api.name))
+        {
+            continue;
+        }
         // `--tenant-api` names the APIs to read; the setup API is always read,
         // because the folder and snippet definitions are in it.
         let forced = named.iter().any(|n| n == api.name);
@@ -12462,6 +12473,104 @@ mod tests {
                 "objects with a null or empty `device` were left out as device-scoped: {:?}",
                 pulled.warnings
             );
+        }
+    }
+
+    /// Mutation review of item 45: the tenant-level APIs a pull is limited
+    /// to (`ScmClient::with_compared_apis`).
+    mod rev45_mut {
+        use super::item_27::tenant;
+        use super::*;
+
+        fn import_pull(client: &mut ScmClient) -> Pulled {
+            pull(client, "0", &[], &DEFAULT, Purpose::Import).unwrap()
+        }
+
+        fn apis(pulled: &Pulled) -> Vec<&str> {
+            let entries = pulled.manifest.tenant.iter().flatten();
+            entries.map(|e| e.api.as_str()).collect()
+        }
+
+        fn held(names: &[&str]) -> Vec<String> {
+            names.iter().map(|n| n.to_string()).collect()
+        }
+
+        /// The folder and snippet definitions are in the setup API, so it
+        /// is read also when the other side's `tenant` list lacks it (a
+        /// snapshot from before item 20) or is empty.
+        #[test]
+        fn rev45_mut_the_setup_api_is_read_whatever_the_other_side_holds() {
+            for (names, expected) in [
+                (held(&[]), vec!["setup"]),
+                (held(&["airs"]), vec!["airs", "setup"]),
+            ] {
+                let (client, t) = tenant(None);
+                let mut client = client.with_compared_apis(names.clone());
+                let pulled = import_pull(&mut client);
+                assert_eq!(apis(&pulled), expected, "{names:?}");
+                let setup: Vec<String> = t.setup_requests().into_iter().map(|r| r.url).collect();
+                for listing in ["/config/setup/v1/labels", "/config/setup/v1/snippets"] {
+                    assert!(
+                        setup.iter().any(|url| url.contains(listing)),
+                        "{names:?}: {listing} was not read: {setup:?}"
+                    );
+                }
+                let entry = pulled.manifest.tenant_entry("setup").unwrap();
+                assert!(entry.unavailable.is_empty(), "{names:?}");
+                assert_eq!(
+                    t.tenant_requests().is_empty(),
+                    !names.contains(&"airs".to_string()),
+                    "{names:?}"
+                );
+                for api in scope::TENANT_APIS {
+                    if !expected.contains(&api.name) {
+                        assert!(
+                            t.api_requests(api.name).is_empty(),
+                            "{} was asked",
+                            api.name
+                        );
+                    }
+                }
+            }
+        }
+
+        /// An API the other side does not hold gets no entry and no
+        /// warning, also when the subscription does not list it. One the
+        /// other side holds is still left to the subscription.
+        #[test]
+        fn rev45_mut_a_product_the_other_side_lacks_gets_no_entry_also_when_it_is_unlicensed() {
+            let subscription = r#"[{"app_id": "dlp"}]"#;
+            let (client, t) = tenant(None);
+            t.respond_subscription(200, subscription);
+            let mut client = client.with_compared_apis(held(&["setup", "dlp"]));
+            let pulled = import_pull(&mut client);
+            assert_eq!(apis(&pulled), ["setup", "dlp"]);
+            assert!(
+                !pulled
+                    .tenant_warnings
+                    .iter()
+                    .any(|w| w.contains("is not asked")),
+                "{:?}",
+                pulled.tenant_warnings
+            );
+            assert!(!t.api_requests("dlp").is_empty(), "DLP was not asked");
+            assert!(t.tenant_requests().is_empty(), "AIRS was asked");
+
+            let (client, t) = tenant(None);
+            t.respond_subscription(200, subscription);
+            let mut client = client.with_compared_apis(held(&["airs", "setup", "dlp"]));
+            let pulled = import_pull(&mut client);
+            assert_eq!(apis(&pulled), ["airs", "setup", "dlp"]);
+            let airs = pulled.manifest.tenant_entry("airs").unwrap();
+            assert_eq!(airs.unavailable, airs.collections);
+            assert!(t.tenant_requests().is_empty(), "AIRS was asked");
+            let warnings: Vec<&String> = pulled
+                .tenant_warnings
+                .iter()
+                .filter(|w| w.contains("is not asked"))
+                .collect();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("(airs) is not asked"), "{warnings:?}");
         }
     }
 }
