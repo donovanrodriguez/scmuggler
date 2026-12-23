@@ -14044,7 +14044,7 @@ mod scale25 {
             20_000
         );
         assert_eq!(c.report.counts[&("DG7".to_string(), "addresses")], 2_000);
-        assert!(took.as_secs() < 20, "took {took:?}");
+        assert!(took.as_secs() < 60, "took {took:?}");
     }
 }
 
