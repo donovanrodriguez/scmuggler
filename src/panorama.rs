@@ -14783,8 +14783,16 @@ mod inherited33 {
             "{text}"
         );
         assert!(text.contains("D Existing/addresses/Z\n"), "{text}");
-        // A rule is never taken for one a folder above provides.
-        assert!(text.contains("D Existing/security-rules/R"), "{text}");
+        // Since item 47 a pre rule that a folder above holds with the same
+        // content, with no rule of the folder above it, is provided too.
+        assert!(
+            text.contains(
+                "= Existing/security-rules/R: already provided by folder `All` with the same \
+                 content\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("D Existing/security-rules/R"), "{text}");
     }
 
     #[test]
@@ -14873,8 +14881,16 @@ mod inherited33 {
             plan.contains("create Existing/address-groups/G\n"),
             "{plan}"
         );
+        // Since item 47 the rule `All` already holds is not created again.
         assert!(
-            plan.contains("create Existing/security-rules/R\n"),
+            !plan.contains("create Existing/security-rules/R\n"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains(
+                "? Existing/security-rules: 1 object(s) (`R`) that a folder above already holds \
+                 with the same content"
+            ),
             "{plan}"
         );
         assert!(
@@ -15970,6 +15986,837 @@ mod inherited33 {
                 assert_eq!(asked, 1, "{}: {of_snippet:#?}", c.name);
             }
             assert_eq!(of_snippet.len(), 10, "{of_snippet:#?}");
+        }
+    }
+
+    /// Item 47: a converted pre rule that a folder above already holds in
+    /// the tenant is provided, as one a snippet holds is.
+    mod above47 {
+        use super::*;
+
+        fn rule(name: &str, action: &str) -> Value {
+            json!({"name": name, "action": action, "from": ["any"], "to": ["any"],
+                   "source": ["any"], "destination": ["any"], "application": ["any"],
+                   "service": ["any"]})
+        }
+
+        /// `All` holds the given pre rules, in that order.
+        fn tenant(rules: &[(&str, &str)]) -> Sim {
+            let sim = bare_tenant();
+            for (name, action) in rules {
+                sim.seed("security-rules", Home::folder("All"), &rule(name, action));
+            }
+            sim
+        }
+
+        fn converted(base: &Scratch, rules: &[(&str, &str)]) -> std::path::PathBuf {
+            written(
+                base,
+                &config(&[], &rules_xml(rules)),
+                &opts(Some("Existing")),
+            )
+        }
+
+        fn diff_text(sim: &Sim, dir: &std::path::Path) -> String {
+            diff_in(sim, dir, &["Existing".to_string()]).1
+        }
+
+        fn plan(sim: &Sim, dir: &std::path::Path) -> String {
+            import_of(sim, dir, Mode::DryRun, &plain())
+        }
+
+        #[test]
+        fn a_rule_a_folder_above_holds_is_provided_and_not_created() {
+            let base = Scratch::new("above47-same");
+            let sim = tenant(&[("S", "allow"), ("T", "allow")]);
+            let dir = converted(&base, &[("S", "allow"), ("T", "deny"), ("N", "allow")]);
+            let text = diff_text(&sim, &dir);
+            assert!(
+                text.contains(
+                    "= Existing/security-rules/S: already provided by folder `All` with the same \
+                     content\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains(
+                    "~ Existing/security-rules/T: folder `All` has a rule of this name with other \
+                     content, which the tenant evaluates above this folder's own rules"
+                ),
+                "{text}"
+            );
+            assert!(text.contains("-action: deny"), "{text}");
+            assert!(text.contains("D Existing/security-rules/N"), "{text}");
+            assert!(!text.contains("D Existing/security-rules/S"), "{text}");
+            assert!(!text.contains("D Existing/security-rules/T"), "{text}");
+
+            let dry = plan(&sim, &dir);
+            assert!(dry.contains("create Existing/security-rules/N"), "{dry}");
+            assert!(!dry.contains("create Existing/security-rules/S"), "{dry}");
+            assert!(!dry.contains("create Existing/security-rules/T"), "{dry}");
+            assert!(
+                dry.contains(
+                    "? Existing/security-rules: 1 object(s) (`S`) that a folder above already \
+                     holds with the same content, above this folder's own rules and in the same \
+                     order, so the tenant already evaluates them there; not created\n"
+                ),
+                "{dry}"
+            );
+            assert!(
+                dry.contains(
+                    "? Existing/security-rules: the rule `T`, which folder `All` holds with other \
+                     content; the tenant evaluates that rule above this folder's own rules, and \
+                     the converted rule is not created, so its policy is not in the tenant \
+                     (--override-inherited creates it in this folder, below that rule, which \
+                     still matches first;"
+                ),
+                "{dry}"
+            );
+            assert!(dry.contains("-action: deny"), "{dry}");
+            assert!(dry.contains("+action: allow"), "{dry}");
+            let overriding = Limits {
+                override_inherited: true,
+                ..plain()
+            };
+            let dry = import_of(&sim, &dir, Mode::DryRun, &overriding);
+            assert!(dry.contains("create Existing/security-rules/T"), "{dry}");
+            assert!(!dry.contains("create Existing/security-rules/S"), "{dry}");
+
+            import_of(&sim, &dir, Mode::Apply(Consent::Yes), &plain());
+            let created: Vec<String> = sim
+                .written()
+                .iter()
+                .filter(|w| w.url.contains("/security-rules"))
+                .filter_map(|w| w.body.as_ref()?["name"].as_str().map(str::to_string))
+                .collect();
+            assert_eq!(created, ["N"]);
+        }
+
+        /// A rule is skipped only when every rule above it in the converted
+        /// folder is one the folders above hold too, with the same content:
+        /// otherwise the tenant would evaluate it above a rule that Panorama
+        /// evaluated first.
+        #[test]
+        fn a_rule_below_one_the_tenant_lacks_is_created() {
+            let base = Scratch::new("above47-prefix");
+            let sim = tenant(&[("S", "allow")]);
+            let dir = converted(&base, &[("N", "deny"), ("S", "allow")]);
+            let text = diff_text(&sim, &dir);
+            assert!(!text.contains("= Existing/security-rules/S"), "{text}");
+            assert!(text.contains("D Existing/security-rules/S"), "{text}");
+            let dry = plan(&sim, &dir);
+            assert!(dry.contains("create Existing/security-rules/N"), "{dry}");
+            assert!(dry.contains("create Existing/security-rules/S"), "{dry}");
+            // The same below a rule the folder above holds with other content.
+            let sim = tenant(&[("N", "allow"), ("S", "allow")]);
+            let dry = plan(&sim, &dir);
+            assert!(!dry.contains("create Existing/security-rules/N"), "{dry}");
+            assert!(dry.contains("create Existing/security-rules/S"), "{dry}");
+        }
+
+        /// The folders above hold both rules in the other order: the first
+        /// converted rule is provided, and the second, which the tenant
+        /// evaluates above it, is not.
+        #[test]
+        fn rules_the_tenant_holds_in_another_order_are_not_all_provided() {
+            let base = Scratch::new("above47-order");
+            let sim = tenant(&[("B", "deny"), ("A", "allow")]);
+            let dir = converted(&base, &[("A", "allow"), ("B", "deny")]);
+            let text = diff_text(&sim, &dir);
+            assert!(text.contains("= Existing/security-rules/A"), "{text}");
+            assert!(!text.contains("= Existing/security-rules/B"), "{text}");
+            let dry = plan(&sim, &dir);
+            assert!(!dry.contains("create Existing/security-rules/A"), "{dry}");
+            assert!(dry.contains("create Existing/security-rules/B"), "{dry}");
+            // In the same order both are provided.
+            let sim = tenant(&[("A", "allow"), ("B", "deny")]);
+            let dry = plan(&sim, &dir);
+            assert!(!dry.contains("create Existing/security-rules/A"), "{dry}");
+            assert!(!dry.contains("create Existing/security-rules/B"), "{dry}");
+        }
+
+        /// A post rule of a folder above is evaluated below the folder's own
+        /// post rules, and how a post listing orders them was never seen, so
+        /// a post rule is created as before.
+        #[test]
+        fn a_post_rule_a_folder_above_holds_is_still_created() {
+            let base = Scratch::new("above47-post");
+            let sim = bare_tenant();
+            sim.seed(
+                "security-rules-post",
+                Home::folder("All"),
+                &rule("P", "deny"),
+            );
+            let post = rules_xml(&[("P", "deny")]).replace("pre-rulebase", "post-rulebase");
+            let dir = written(&base, &config(&[], &post), &opts(Some("Existing")));
+            let text = diff_text(&sim, &dir);
+            assert!(!text.contains("= Existing/security-rules-post/P"), "{text}");
+            let dry = plan(&sim, &dir);
+            assert!(
+                dry.contains("create Existing/security-rules-post/P"),
+                "{dry}"
+            );
+        }
+
+        /// The marker of a snippet has the name of its snippet and is no
+        /// rule: a converted rule of that name is created.
+        #[test]
+        fn a_snippet_marker_of_the_rules_name_is_no_rule_above() {
+            let base = Scratch::new("above47-marker");
+            let sim = bare_tenant();
+            sim.add_snippet("S");
+            sim.attach("All", "S");
+            let dir = converted(&base, &[("S", "allow")]);
+            let text = diff_text(&sim, &dir);
+            assert!(!text.contains("= Existing/security-rules/S"), "{text}");
+            assert!(!text.contains("~ Existing/security-rules/S"), "{text}");
+            let dry = plan(&sim, &dir);
+            assert!(dry.contains("create Existing/security-rules/S"), "{dry}");
+        }
+
+        /// A folder the tenant lacks is below the folder its parent is in
+        /// the tenant: that folder's own rules are above it too.
+        #[test]
+        fn the_rules_of_the_folder_above_a_new_folder_are_above_it() {
+            let base = Scratch::new("above47-new");
+            let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All")]);
+            sim.seed(
+                "security-rules",
+                Home::folder("ngfw-shared"),
+                &rule("S", "allow"),
+            );
+            let dir = converted(&base, &[("S", "allow"), ("N", "deny")]);
+            let dry = plan(&sim, &dir);
+            assert!(!dry.contains("create Existing/security-rules/S"), "{dry}");
+            assert!(dry.contains("create Existing/security-rules/N"), "{dry}");
+        }
+
+        /// The tenant's own rule of the folder itself is the same rule, and
+        /// no rule above: it is compared as any object the folder holds.
+        #[test]
+        fn the_folders_own_rule_is_no_rule_above() {
+            let base = Scratch::new("above47-own");
+            let sim = bare_tenant();
+            sim.seed(
+                "security-rules",
+                Home::folder("Existing"),
+                &rule("S", "allow"),
+            );
+            let dir = converted(&base, &[("S", "allow")]);
+            let text = diff_text(&sim, &dir);
+            assert!(
+                !text.contains("Existing/security-rules/S: already provided"),
+                "{text}"
+            );
+            let dry = plan(&sim, &dir);
+            assert!(!dry.contains("create Existing/security-rules/S"), "{dry}");
+        }
+    }
+
+    /// Security review of item 47 (a converted pre rule that a folder above
+    /// already holds is provided). Every test here fails on the reviewed
+    /// tree; none was fixed.
+    mod rev47_sec {
+        use super::*;
+
+        fn rule_on(name: &str, action: &str, source: &str) -> Value {
+            json!({"name": name, "action": action, "from": ["any"], "to": ["any"],
+                   "source": [source], "destination": ["any"], "application": ["any"],
+                   "service": ["any"]})
+        }
+
+        fn rule_xml(name: &str, action: &str, source: &str) -> String {
+            format!(
+                "<entry name='{name}'><from><member>any</member></from><to><member>any\
+                 </member></to><source><member>{source}</member></source><destination><member>\
+                 any</member></destination><application><member>any</member></application>\
+                 <service><member>any</member></service><action>{action}</action></entry>"
+            )
+        }
+
+        fn pre(entries: &str) -> String {
+            format!("<pre-rulebase><security><rules>{entries}</rules></security></pre-rulebase>")
+        }
+
+        /// The `?` lines of a plan that name both the rule and the object.
+        fn says(plan: &str, rule: &str, object: &str) -> bool {
+            plan.lines().any(|l| {
+                l.starts_with("? ")
+                    && (l.contains(&format!("`{rule}`")) || l.contains(&format!("/{rule}:")))
+                    && l.contains(&format!("`{object}`"))
+            })
+        }
+
+        /// The device group defines its own address `web` (web.example.com)
+        /// and the rule `S`, deny from `web`.
+        fn converted_with_its_own_web(base: &Scratch) -> std::path::PathBuf {
+            let xml = pre(&(rule_xml("S", "deny", "web") + &rule_xml("N", "allow", "any")));
+            written(base, &config(&["web"], &xml), &opts(Some("Existing")))
+        }
+
+        /// Finding 1 (new with item 47 for folder rules). `All` holds the
+        /// rule `S` (deny from `web`) and an address `web` with OTHER content
+        /// than the device group's own `web`. The two rules are equal as
+        /// text, so `S` is called "the same content ... the tenant already
+        /// evaluates them there" and goes to the quiet notes. But the
+        /// converted `web` is not created (other content above), so the
+        /// tenant's `S` denies old.example.com and nothing denies
+        /// web.example.com, which Panorama denied. Before item 47 the plan
+        /// held `S` back with a note of its own that named `web` (item 33,
+        /// `Dependent::shadowed`); now no line connects the rule with the
+        /// object, and the note about `web` says that what names it "is held
+        /// back", which is no longer true for `S`.
+        #[test]
+        fn rev47_sec_a_rule_is_not_the_same_when_an_object_it_names_differs_in_the_tenant() {
+            let base = Scratch::new("rev47-sec-refs");
+            let sim = bare_tenant();
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": "web", "fqdn": "old.example.com"}),
+            );
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &rule_on("S", "deny", "web"),
+            );
+            sim.know(["web".to_string()]);
+            let dir = converted_with_its_own_web(&base);
+            let text = diff_in(&sim, &dir, &["Existing".to_string()]).1;
+            assert!(
+                !text.contains("= Existing/security-rules/S: already provided"),
+                "diff calls S the same content although its source `web` is another address \
+                 in the tenant:\n{text}"
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            assert!(
+                says(&plan, "S", "web"),
+                "no note says that the tenant's rule S matches the tenant's `web`, which differs \
+                 from the converted one:\n{plan}"
+            );
+            let brief = import_of(
+                &sim,
+                &dir,
+                Mode::DryRun,
+                &Limits {
+                    brief: true,
+                    ..plain()
+                },
+            );
+            // Changed in the fix pass: the note that shows the rule is the
+            // held-back note of item 33, which names it as a path.
+            assert!(
+                brief
+                    .lines()
+                    .any(|l| l.contains("`S`") || l.contains("security-rules/S:")),
+                "the short plan counts S under the notes that need nothing done:\n{brief}"
+            );
+        }
+
+        /// Finding 1 with `--use-inherited`: before item 47 the create of
+        /// `S` got a note of its own with the diff of `web` (item 39). Now
+        /// `S` is skipped quietly and that note is gone.
+        #[test]
+        fn rev47_sec_use_inherited_still_says_which_rule_uses_the_tenants_other_object() {
+            let base = Scratch::new("rev47-sec-refs-use");
+            let sim = bare_tenant();
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": "web", "fqdn": "old.example.com"}),
+            );
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &rule_on("S", "deny", "web"),
+            );
+            sim.know(["web".to_string()]);
+            let dir = converted_with_its_own_web(&base);
+            let using = Limits {
+                use_inherited: true,
+                ..plain()
+            };
+            let plan = import_of(&sim, &dir, Mode::DryRun, &using);
+            assert!(says(&plan, "S", "web"), "{plan}");
+        }
+
+        /// Finding 1 with `--override-inherited`: the converted `web` is
+        /// created in the folder, and `S` is still skipped with only the
+        /// quiet note. The rule that then runs is the one `All` defines.
+        /// Whether SCM resolves `web` for that rule in `All` (the old
+        /// address) or per firewall folder was never seen; if in `All`, the
+        /// converted deny is silently missing, where before item 47 `S` was
+        /// created in the folder next to its own `web`. The plan must
+        /// create `S` or say that it depends on how the tenant resolves
+        /// `web`.
+        #[test]
+        fn rev47_sec_override_inherited_does_not_silently_leave_out_the_rule_of_an_overridden_object(
+        ) {
+            let base = Scratch::new("rev47-sec-refs-override");
+            let sim = bare_tenant();
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": "web", "fqdn": "old.example.com"}),
+            );
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &rule_on("S", "deny", "web"),
+            );
+            sim.know(["web".to_string()]);
+            let dir = converted_with_its_own_web(&base);
+            let overriding = Limits {
+                override_inherited: true,
+                ..plain()
+            };
+            let plan = import_of(&sim, &dir, Mode::DryRun, &overriding);
+            assert!(plan.contains("create Existing/addresses/web\n"), "{plan}");
+            let created = plan.contains("create Existing/security-rules/S\n");
+            assert!(created || says(&plan, "S", "web"), "{plan}");
+        }
+
+        /// Finding 1 exists equally in the snippet path of item 41: a
+        /// snippet holds `S` (deny from `web`) and its own `web` with other
+        /// content than the device group's.
+        #[test]
+        fn rev47_sec_item41_a_snippet_rule_is_not_the_same_when_an_object_it_names_differs() {
+            let base = Scratch::new("rev47-sec-refs-snippet");
+            let sim = bare_tenant();
+            sim.add_snippet("snip");
+            sim.seed(
+                "addresses",
+                Home::snippet("snip"),
+                &json!({"name": "web", "fqdn": "old.example.com"}),
+            );
+            sim.seed(
+                "security-rules",
+                Home::snippet("snip"),
+                &rule_on("S", "deny", "web"),
+            );
+            sim.attach("ngfw-shared", "snip");
+            sim.know(["web".to_string()]);
+            let dir = converted_with_its_own_web(&base);
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            let created = plan.contains("create Existing/security-rules/S\n");
+            assert!(created || says(&plan, "S", "web"), "{plan}");
+        }
+
+        /// Finding 2 (new with item 47). `All` holds A to E as allow rules
+        /// and the device group holds A to E as deny rules. Only the first
+        /// one gets the note about other content: the prefix rule turns
+        /// every later rule into a plain create, with no word that `All`
+        /// holds a rule of that name with other content that the tenant
+        /// evaluates first (and that the API may refuse the name). A reader
+        /// of the plan takes B to E for clean.
+        #[test]
+        fn rev47_sec_every_rule_a_folder_above_holds_with_other_content_is_named() {
+            let base = Scratch::new("rev47-sec-later");
+            let sim = bare_tenant();
+            let names = ["A", "B", "C", "D", "E"];
+            for n in names {
+                sim.seed(
+                    "security-rules",
+                    Home::folder("All"),
+                    &rule_on(n, "allow", "any"),
+                );
+            }
+            let entries: String = names.iter().map(|n| rule_xml(n, "deny", "any")).collect();
+            let dir = written(&base, &config(&[], &pre(&entries)), &opts(Some("Existing")));
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            for n in names {
+                let noted = plan.lines().any(|l| {
+                    l.starts_with("? Existing/security-rules")
+                        && (l.contains(&format!("`{n}`")) || l.contains(&format!("/{n}:")))
+                });
+                assert!(
+                    noted,
+                    "`All` holds an allow rule named {n} above the converted deny, and no note \
+                     names it:\n{plan}"
+                );
+            }
+            let text = diff_in(&sim, &dir, &["Existing".to_string()]).1;
+            for n in ["B", "C", "D", "E"] {
+                assert!(
+                    !text.contains(&format!("D Existing/security-rules/{n} ")),
+                    "diff shows {n} as a plain delete although `All` holds a rule of that name \
+                     with other content:\n{text}"
+                );
+            }
+        }
+
+        /// Finding 3 (the same gap as kind 11 of item 41, repeated in the
+        /// new kind 21). The plan note for a rule a folder above holds with
+        /// other content names neither the folder nor the difference, so
+        /// the plan does not show that the rule the tenant evaluates is an
+        /// allow where the converted one is a deny. Item 42 gave a settings
+        /// object this for the same reason: nothing names a rule, so no
+        /// per-write note ever shows the diff.
+        #[test]
+        fn rev47_sec_the_note_for_other_content_names_the_folder_and_shows_the_difference() {
+            let base = Scratch::new("rev47-sec-note");
+            let sim = bare_tenant();
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &rule_on("T", "allow", "any"),
+            );
+            let dir = written(
+                &base,
+                &config(&[], &pre(&rule_xml("T", "deny", "any"))),
+                &opts(Some("Existing")),
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            let note = plan
+                .lines()
+                .find(|l| l.starts_with("? Existing/security-rules") && l.contains("`T`"))
+                .unwrap_or_else(|| panic!("{plan}"));
+            assert!(note.contains("folder `All`"), "{plan}");
+            assert!(plan.contains("-action: deny"), "{plan}");
+            assert!(plan.contains("+action: allow"), "{plan}");
+        }
+
+        /// Finding 4 (the same in item 41). With `--override-inherited` the
+        /// converted deny `T` is created in the folder, and the plan has no
+        /// note at all: not that the allow rule `T` of `All` still runs
+        /// first (for a rule the flag overrides nothing), and not that the
+        /// API was never seen to take a rule under a name a folder above
+        /// holds. Both are said only in the plan WITHOUT the flag.
+        #[test]
+        fn rev47_sec_override_inherited_says_that_the_rule_above_still_runs_first() {
+            let base = Scratch::new("rev47-sec-override");
+            let sim = bare_tenant();
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &rule_on("T", "allow", "any"),
+            );
+            let dir = written(
+                &base,
+                &config(&[], &pre(&rule_xml("T", "deny", "any"))),
+                &opts(Some("Existing")),
+            );
+            let overriding = Limits {
+                override_inherited: true,
+                ..plain()
+            };
+            let plan = import_of(&sim, &dir, Mode::DryRun, &overriding);
+            assert!(
+                plan.contains("create Existing/security-rules/T\n"),
+                "{plan}"
+            );
+            let noted = plan.lines().any(|l| {
+                l.starts_with("? Existing/security-rules")
+                    && (l.contains("`T`") || l.contains("/T:"))
+            });
+            assert!(noted, "{plan}");
+        }
+    }
+
+    /// Bug review of item 47: a converted pre rule that a folder above
+    /// holds. Each test fails on the reviewed tree.
+    mod rev47_bugs {
+        use super::*;
+
+        fn rule(name: &str, action: &str) -> Value {
+            json!({"name": name, "action": action, "from": ["any"], "to": ["any"],
+                   "source": ["any"], "destination": ["any"], "application": ["any"],
+                   "service": ["any"]})
+        }
+
+        fn converted(base: &Scratch, rules: &[(&str, &str)]) -> std::path::PathBuf {
+            written(
+                base,
+                &config(&[], &rules_xml(rules)),
+                &opts(Some("Existing")),
+            )
+        }
+
+        /// The tenant's listing puts the rules of `All` above everything
+        /// of `Existing`, the marker of a snippet attached to `Existing`
+        /// included. `All` holds `R` with the converted content, so the
+        /// tenant already evaluates the converted policy first. The rule of
+        /// the same name in the snippet, with other content, sits below it
+        /// and must not be reported as the rule that is in effect.
+        #[test]
+        fn rev47_bug_a_rule_of_a_folder_above_wins_over_a_snippet_rule_below_it() {
+            let base = Scratch::new("rev47-bug-above-first");
+            let sim = bare_tenant();
+            sim.add_snippet("snip");
+            sim.attach("Existing", "snip");
+            sim.seed("security-rules", Home::snippet("snip"), &rule("R", "deny"));
+            sim.seed("security-rules", Home::folder("All"), &rule("R", "allow"));
+            let dir = converted(&base, &[("R", "allow")]);
+            let text = diff_in(&sim, &dir, &["Existing".to_string()]).1;
+            assert!(
+                !text.contains("so the converted rule's policy is not in the tenant"),
+                "{text}"
+            );
+            assert!(
+                text.contains(
+                    "= Existing/security-rules/R: already provided by folder `All` with the same \
+                     content\n"
+                ),
+                "{text}"
+            );
+        }
+
+        /// The reverse: `All` holds `R` with other content (deny) and the
+        /// snippet attached to `Existing`, whose marker is below the rules
+        /// of `All`, holds it with the converted content (allow). The
+        /// tenant evaluates the deny first, so the rule is not one "the
+        /// tenant already evaluates" with the same content, and its note
+        /// must not be a quiet one.
+        #[test]
+        fn rev47_bug_a_snippet_rule_below_a_folder_rule_of_other_content_is_not_the_same() {
+            let base = Scratch::new("rev47-bug-snippet-below");
+            let sim = bare_tenant();
+            sim.add_snippet("snip");
+            sim.attach("Existing", "snip");
+            sim.seed("security-rules", Home::snippet("snip"), &rule("R", "allow"));
+            sim.seed("security-rules", Home::folder("All"), &rule("R", "deny"));
+            let dir = converted(&base, &[("R", "allow")]);
+            let text = diff_in(&sim, &dir, &["Existing".to_string()]).1;
+            assert!(
+                !text.contains("= Existing/security-rules/R: already provided"),
+                "{text}"
+            );
+            let dry = import_of(&sim, &dir, Mode::DryRun, &plain());
+            assert!(
+                !dry.contains("already holds with the same content"),
+                "{dry}"
+            );
+        }
+
+        /// `rule_of_a_folder_above` walks the whole converted listing above
+        /// each rule and builds the written form of both rules at every
+        /// step, so a folder whose rules a folder above already holds costs
+        /// the square of its rule count (item 33 pins 3,000 objects under
+        /// 20 s; an import compares at least twice).
+        #[test]
+        fn rev47_bug_many_rules_a_folder_above_holds_are_compared_in_seconds() {
+            let base = Scratch::new("rev47-bug-scale");
+            let names: Vec<String> = (0..2000).map(|i| format!("r{i}")).collect();
+            let rules: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "allow")).collect();
+            let dir = converted(&base, &rules);
+            let sim = bare_tenant();
+            for (name, action) in &rules {
+                sim.seed("security-rules", Home::folder("All"), &rule(name, action));
+            }
+            let started = std::time::Instant::now();
+            let text = diff_in(&sim, &dir, &["Existing".to_string()]).1;
+            let took = started.elapsed();
+            let provided = text.lines().filter(|l| l.starts_with("= ")).count();
+            assert_eq!(provided, 2000, "the case must reach the prefix check");
+            assert!(
+                took < std::time::Duration::from_secs(20),
+                "diff of 2,000 rules a folder above holds took {took:?}"
+            );
+        }
+    }
+
+    /// Mutation review of item 47: the tests that kill the mutants of
+    /// `rule_provider`, `rule_of_a_folder_above`, `above_rule`, and the
+    /// note kinds of `provided_notes` that `above47` let live.
+    mod rev47_mut {
+        use super::*;
+
+        fn rule(name: &str, action: &str) -> Value {
+            json!({"name": name, "action": action, "from": ["any"], "to": ["any"],
+                   "source": ["any"], "destination": ["any"], "application": ["any"],
+                   "service": ["any"]})
+        }
+
+        /// `All` holds the given pre rules, in that order.
+        fn tenant(rules: &[(&str, &str)]) -> Sim {
+            let sim = bare_tenant();
+            for (name, action) in rules {
+                sim.seed("security-rules", Home::folder("All"), &rule(name, action));
+            }
+            sim
+        }
+
+        fn converted(base: &Scratch, rules: &[(&str, &str)]) -> std::path::PathBuf {
+            written(
+                base,
+                &config(&[], &rules_xml(rules)),
+                &opts(Some("Existing")),
+            )
+        }
+
+        fn diff_text(sim: &Sim, dir: &std::path::Path) -> String {
+            diff_in(sim, dir, &["Existing".to_string()]).1
+        }
+
+        fn plan(sim: &Sim, dir: &std::path::Path) -> String {
+            import_of(sim, dir, Mode::DryRun, &plain())
+        }
+
+        /// The plan notes of a rule a snippet holds still speak of the
+        /// snippet, and never of a folder above.
+        #[test]
+        fn rev47_mut_the_notes_of_a_snippet_rule_name_the_snippet() {
+            let base = Scratch::new("rev47-mut-snippet-notes");
+            let sim = tenant_with_snippet_rules();
+            let dir = converted(&base, &[("S", "allow"), ("T", "deny")]);
+            let dry = plan(&sim, &dir);
+            assert!(
+                dry.contains(
+                    "? Existing/security-rules: 1 object(s) (`S`) that a snippet attached to this \
+                     folder or a folder above already holds with the same content"
+                ),
+                "{dry}"
+            );
+            // Changed in the fix pass: a rule with other content has a note
+            // of its own that names its provider.
+            assert!(
+                dry.contains(
+                    "? Existing/security-rules: the rule `T`, which snippet `snip` holds with \
+                     other content"
+                ),
+                "{dry}"
+            );
+            assert!(!dry.contains("that a folder above"), "{dry}");
+            assert!(!dry.contains("which folder `"), "{dry}");
+        }
+
+        /// Three rules: the rules above a rule must be in the order of the
+        /// folders above among themselves too, not only before the rule.
+        #[test]
+        fn rev47_mut_the_rules_above_a_rule_are_in_the_tenants_order_too() {
+            let base = Scratch::new("rev47-mut-three");
+            let dir = converted(&base, &[("A", "allow"), ("B", "deny"), ("C", "allow")]);
+            // The same order: all three are provided.
+            let sim = tenant(&[("A", "allow"), ("B", "deny"), ("C", "allow")]);
+            let text = diff_text(&sim, &dir);
+            for name in ["A", "B", "C"] {
+                assert!(
+                    text.contains(&format!(
+                        "= Existing/security-rules/{name}: already provided by folder `All`"
+                    )),
+                    "{name}: {text}"
+                );
+            }
+            let dry = plan(&sim, &dir);
+            assert!(!dry.contains("create Existing/security-rules/"), "{dry}");
+            // `A` and `B` the other way round: `C` is below both on either
+            // side, and still the tenant would evaluate `B` before `A`.
+            let sim = tenant(&[("B", "deny"), ("A", "allow"), ("C", "allow")]);
+            let text = diff_text(&sim, &dir);
+            assert!(text.contains("= Existing/security-rules/A"), "{text}");
+            assert!(!text.contains("= Existing/security-rules/B"), "{text}");
+            assert!(!text.contains("= Existing/security-rules/C"), "{text}");
+            let dry = plan(&sim, &dir);
+            assert!(!dry.contains("create Existing/security-rules/A"), "{dry}");
+            assert!(dry.contains("create Existing/security-rules/B"), "{dry}");
+            assert!(dry.contains("create Existing/security-rules/C"), "{dry}");
+        }
+
+        /// A rule without a name above a rule (a snapshot edited by hand)
+        /// cannot be looked up, so the rule below it is not provided.
+        #[test]
+        fn rev47_mut_a_rule_below_a_nameless_rule_is_not_provided() {
+            let base = Scratch::new("rev47-mut-nameless");
+            let sim = tenant(&[("S", "allow")]);
+            let dir = converted(&base, &[("Top", "deny"), ("S", "allow")]);
+            let file = dir.join("Existing").join("security-rules.yaml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text.matches("  name: Top\n").count(), 1, "{text}");
+            std::fs::write(&file, text.replace("  name: Top\n", "")).unwrap();
+            let text = diff_text(&sim, &dir);
+            assert!(!text.contains("= Existing/security-rules/S"), "{text}");
+            assert!(text.contains("D Existing/security-rules/S"), "{text}");
+        }
+
+        const OVERRIDE: &str = "<pre-rulebase><application-override><rules><entry name='S'>\
+            <from><member>any</member></from><to><member>any</member></to>\
+            <source><member>any</member></source><destination><member>any</member></destination>\
+            <protocol>tcp</protocol><port>8080</port><application>web-browsing</application>\
+            </entry></rules></application-override></pre-rulebase>";
+
+        /// In a rulebase whose rules carry no content key (application
+        /// override rules) only the marker test tells a snippet's marker
+        /// from a rule: a converted rule of the marker's name is created.
+        #[test]
+        fn rev47_mut_a_marker_is_no_rule_in_a_rulebase_without_a_content_key() {
+            let base = Scratch::new("rev47-mut-marker");
+            let sim = bare_tenant();
+            sim.add_snippet("S");
+            sim.attach("All", "S");
+            let dir = written(&base, &config(&[], OVERRIDE), &opts(Some("Existing")));
+            let text = diff_text(&sim, &dir);
+            assert!(text.contains("D Existing/app-override-rules/S"), "{text}");
+            assert!(!text.contains("= Existing/app-override-rules/S"), "{text}");
+            assert!(!text.contains("~ Existing/app-override-rules/S"), "{text}");
+            let dry = plan(&sim, &dir);
+            assert!(
+                dry.contains("create Existing/app-override-rules/S"),
+                "{dry}"
+            );
+        }
+
+        /// A rule of a folder above without the content every rule of its
+        /// rulebase carries (a stub) provides nothing.
+        #[test]
+        fn rev47_mut_a_rule_without_content_above_is_no_provider() {
+            let base = Scratch::new("rev47-mut-stub");
+            let sim = bare_tenant();
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &json!({"name": "S", "description": "no content"}),
+            );
+            let dir = converted(&base, &[("S", "allow")]);
+            let text = diff_text(&sim, &dir);
+            assert!(text.contains("D Existing/security-rules/S"), "{text}");
+            assert!(!text.contains("~ Existing/security-rules/S"), "{text}");
+            assert!(!text.contains("= Existing/security-rules/S"), "{text}");
+            let dry = plan(&sim, &dir);
+            assert!(dry.contains("create Existing/security-rules/S"), "{dry}");
+        }
+
+        /// A marker of the rule's name that the listing holds before the
+        /// rule is passed over, and the rule behind it still provides.
+        #[test]
+        fn rev47_mut_a_marker_before_a_rule_of_its_name_does_not_hide_the_rule() {
+            let base = Scratch::new("rev47-mut-marker-first");
+            let sim = bare_tenant();
+            sim.add_snippet("S");
+            sim.attach("All", "S");
+            sim.seed(
+                "security-rules",
+                Home::folder("ngfw-shared"),
+                &rule("S", "allow"),
+            );
+            let dir = converted(&base, &[("S", "allow")]);
+            let text = diff_text(&sim, &dir);
+            assert!(
+                text.contains(
+                    "= Existing/security-rules/S: already provided by folder `ngfw-shared` with \
+                     the same content\n"
+                ),
+                "{text}"
+            );
+            let dry = plan(&sim, &dir);
+            assert!(!dry.contains("create Existing/security-rules/S"), "{dry}");
+        }
+
+        /// An item of a folder's rule listing that carries a `snippet` is
+        /// no rule of a folder above. (No tenant was seen to list a
+        /// snippet's rule in a folder listing; the model is made to.)
+        #[test]
+        fn rev47_mut_a_listed_item_with_a_snippet_is_no_rule_of_a_folder_above() {
+            let base = Scratch::new("rev47-mut-snippet-copy");
+            let sim = bare_tenant();
+            let mut copy = rule("S", "allow");
+            copy.as_object_mut()
+                .unwrap()
+                .insert("snippet".to_string(), Value::from("elsewhere"));
+            sim.seed("security-rules", Home::folder("All"), &copy);
+            let dir = converted(&base, &[("S", "allow")]);
+            let text = diff_text(&sim, &dir);
+            assert!(text.contains("D Existing/security-rules/S"), "{text}");
+            assert!(!text.contains("= Existing/security-rules/S"), "{text}");
         }
     }
 

@@ -2553,6 +2553,8 @@ struct Lookup<'s> {
     referrers: Option<Referrers>,
     /// The other providers of the settings object `provider` found last.
     also: Vec<Value>,
+    /// `provided_prefix` by folder, collection, and kind.
+    prefixes: HashMap<(String, &'static str, bool), BTreeSet<String>>,
 }
 
 /// The items of a comparison with a converted snapshot on side `conv`, with
@@ -2589,8 +2591,11 @@ fn provided_above(items: Vec<Item>, conv: Which, a: &Snapshot, b: &Snapshot) -> 
         locked,
         referrers: None,
         also: Vec::new(),
+        prefixes: HashMap::new(),
     };
     let mut out = Vec::with_capacity(items.len());
+    // The item each provided rule was, for `without_other_objects`.
+    let mut rules: Vec<(usize, Item)> = Vec::new();
     for item in items {
         let candidate = match (&item, conv) {
             (
@@ -2621,6 +2626,11 @@ fn provided_above(items: Vec<Item>, conv: Which, a: &Snapshot, b: &Snapshot) -> 
                     .as_str()
                     .is_some_and(|s| lookup.locked.contains(s));
                 let also = std::mem::take(&mut lookup.also);
+                let ordered =
+                    client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
+                if ordered {
+                    rules.push((out.len(), item.clone()));
+                }
                 out.push(Item::Provided {
                     place: place.clone(),
                     key: key.clone(),
@@ -2637,7 +2647,73 @@ fn provided_above(items: Vec<Item>, conv: Which, a: &Snapshot, b: &Snapshot) -> 
             _ => out.push(item),
         }
     }
+    without_other_objects(&mut lookup, &mut out, rules)?;
     Ok(out)
+}
+
+/// Takes back the provided rules whose text is the same and whose meaning
+/// is not: a rule with the same content as the other side's rule that names
+/// an object the other side provides with other content (or under a name a
+/// partner collection holds) would match what that side's object says, not
+/// what the converted one says. Such a rule is the item it was again, so an
+/// import handles it as any write that names such an object (held back,
+/// planned with `--use-inherited`, or created next to its own object with
+/// `--override-inherited`). A provided rule with the same content below it
+/// in the converted listing of its folder is taken back too, because it
+/// would otherwise be evaluated above a rule that was above it.
+fn without_other_objects(
+    lookup: &mut Lookup,
+    out: &mut [Item],
+    rules: Vec<(usize, Item)>,
+) -> Result<()> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let mut naming_other: BTreeSet<String> = BTreeSet::new();
+    for item in out.iter() {
+        if let Item::Provided {
+            same: false,
+            named_by,
+            ..
+        } = item
+        {
+            naming_other.extend(named_by.iter().cloned());
+        }
+    }
+    // The first rule to take back per place, by its index in the converted
+    // listing of the folder.
+    let mut first: HashMap<(String, &'static str), usize> = HashMap::new();
+    let mut at: Vec<Option<usize>> = Vec::with_capacity(rules.len());
+    for (index, _) in &rules {
+        let Item::Provided {
+            place, key, same, ..
+        } = &out[*index]
+        else {
+            at.push(None);
+            continue;
+        };
+        let name = key.object.name.as_deref().unwrap_or_default();
+        let listing = lookup.mine.get(&place.folder, place.collection)?;
+        let position = listing.and_then(|l| l.by_name.get(name)?.first().copied());
+        at.push(position);
+        let label = format!("{}/{}/{}", place.folder, place.collection, name);
+        if *same && naming_other.contains(&label) {
+            let entry = first
+                .entry((place.folder.clone(), place.collection))
+                .or_insert(usize::MAX);
+            *entry = (*entry).min(position.unwrap_or(0));
+        }
+    }
+    for ((index, was), position) in rules.into_iter().zip(at) {
+        let Item::Provided { place, same, .. } = &out[index] else {
+            continue;
+        };
+        let from = first.get(&(place.folder.clone(), place.collection));
+        if *same && from.is_some_and(|from| position.unwrap_or(0) >= *from) {
+            out[index] = was;
+        }
+    }
+    Ok(())
 }
 
 impl Lookup<'_> {
@@ -2948,9 +3024,11 @@ fn other_parents(side: &Snapshot) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
-/// The rule of `name` that a snippet attached to the folder of `place`, or
-/// to a folder above it, holds on the other side, with whether it is the
-/// same as `value` as a write sends it. A snippet holds one list of rules
+/// The rule of `name` that the other side already evaluates above the own
+/// rules of the folder of `place`, with whether it is the same as `value`
+/// as a write sends it: a rule of a snippet attached to the folder or to a
+/// folder above it, or a rule of a folder above, whichever that side lists first.
+/// For a snippet: a snippet holds one list of rules
 /// per rulebase path, under the pre collection, and its marker sits in the
 /// pre rulebase, so only a rule of a pre rulebase is looked up. A skipped
 /// rule is evaluated where the snippet's marker is, above the folder's own
@@ -2969,31 +3047,166 @@ fn rule_provider(
     if c.rulebase() != Some(client::Rulebase::Pre) {
         return Ok(None);
     }
-    let Some(found) = snippet_rule(lookup, place, c, name, value)? else {
-        return Ok(None);
+    let of_snippet = snippet_rule(lookup, place, c, name, value)?;
+    let above = above_rule(lookup, place, c, name, value)?;
+    // When a snippet and a folder above both hold a rule of the name, the
+    // one the other side lists first is the one it evaluates first.
+    let folder_first = match (&of_snippet, &above) {
+        (Some(s), Some(a)) => {
+            marker_index(lookup, place, c, &s.snippet)?.is_some_and(|marker| a.index < marker)
+        }
+        (None, Some(_)) => true,
+        _ => false,
     };
+    let (by, same) = match (folder_first, of_snippet, above) {
+        (true, _, Some(a)) => (a.by, a.same),
+        (false, Some(s), _) => (s.by, s.same),
+        _ => return Ok(None),
+    };
+    // A rule of this name with other content is said whatever is above it:
+    // it is never created without a word under a rule of its name.
+    if !same {
+        return Ok(Some((by, c.name, false)));
+    }
+    let key = (place.folder.clone(), c.name, folder_first);
+    if !lookup.prefixes.contains_key(&key) {
+        let names = provided_prefix(lookup, place, c, folder_first)?;
+        lookup.prefixes.insert(key.clone(), names);
+    }
+    match lookup.prefixes[&key].contains(name) {
+        true => Ok(Some((by, c.name, true))),
+        false => Ok(None),
+    }
+}
+
+/// The names of the rules at the top of the converted listing of the folder
+/// of `place` that the other side already evaluates in that order, with the
+/// same content: all in one snippet, or (`above`) all in the folders above.
+/// The other side's pre listing of a folder holds the rules of the folders
+/// above it first, in the order they are evaluated, and then the folder's
+/// own, so a rule of a folder above is evaluated above every rule the
+/// folder itself defines, as a snippet's rule is at the snippet's marker.
+/// A rule below one that is not provided this way would be evaluated above
+/// a rule that was above it, so the run ends at the first such rule; a run
+/// is never a mix of snippet rules and rules of folders above. It is
+/// computed once for a folder and collection (item 47 bug review: per rule
+/// it was quadratic).
+fn provided_prefix(
+    lookup: &mut Lookup,
+    place: &Place,
+    c: &'static Collection,
+    above: bool,
+) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
     let Some(own) = lookup.mine.get(&place.folder, c.name)? else {
-        return Ok(None);
+        return Ok(names);
     };
     let mut last: Option<usize> = None;
+    let mut snippet: Option<String> = None;
     for v in &own.items {
-        let Some(other) = v["name"].as_str() else {
-            return Ok(None);
+        let Some(name) = v["name"].as_str() else {
+            break;
         };
-        if other == name {
+        let index = match above {
+            true => match above_rule(lookup, place, c, name, v)? {
+                Some(m) if m.same => m.index,
+                _ => break,
+            },
+            false => match snippet_rule(lookup, place, c, name, v)? {
+                Some(m) if m.same && snippet.as_ref().is_none_or(|s| *s == m.snippet) => {
+                    snippet = Some(m.snippet);
+                    m.index
+                }
+                _ => break,
+            },
+        };
+        if last.is_some_and(|l| index <= l) {
             break;
         }
-        match snippet_rule(lookup, place, c, other, v)? {
-            Some(m) if m.same && m.snippet == found.snippet && last.is_none_or(|l| m.index > l) => {
-                last = Some(m.index)
-            }
-            _ => return Ok(None),
-        }
+        last = Some(index);
+        names.insert(name.to_string());
     }
-    if last.is_some_and(|l| found.index <= l) {
+    Ok(names)
+}
+
+/// Where the other side's listing for the folder of `place` holds the
+/// marker of `snippet`, which is where it evaluates that snippet's rules.
+fn marker_index(
+    lookup: &mut Lookup,
+    place: &Place,
+    c: &'static Collection,
+    snippet: &str,
+) -> Result<Option<usize>> {
+    let Some(folder) = lookup.listed_folder(&place.folder) else {
         return Ok(None);
+    };
+    let Some(listing) = lookup.other.get(&folder, c.name)? else {
+        return Ok(None);
+    };
+    let side = lookup.other.side;
+    let at = listing.by_name.get(snippet).map(Vec::as_slice);
+    let found = at
+        .unwrap_or_default()
+        .iter()
+        .find(|&&i| side.manifest.is_marker(&listing.items[i], &folder));
+    Ok(found.copied())
+}
+
+/// A rule of a folder above that `rule_provider` found in the
+/// other side's listing: its place in that listing, the rule, and whether
+/// it has the converted rule's content.
+struct AboveRule {
+    index: usize,
+    by: Value,
+    same: bool,
+}
+
+/// The rule of `name` that the other side lists for the folder of `place`
+/// and that a folder above defines. A snippet marker, a rule without the
+/// content every rule of its rulebase carries (a marker of a side without
+/// snippet data, or a stub), and the folder's own rule are no such rule.
+fn above_rule(
+    lookup: &mut Lookup,
+    place: &Place,
+    c: &'static Collection,
+    name: &str,
+    value: &Value,
+) -> Result<Option<AboveRule>> {
+    let Some(folder) = lookup.listed_folder(&place.folder) else {
+        return Ok(None);
+    };
+    let Some(listing) = lookup.other.get(&folder, c.name)? else {
+        return Ok(None);
+    };
+    let side = lookup.other.side;
+    let at = listing.by_name.get(name).map(Vec::as_slice);
+    for &index in at.unwrap_or_default() {
+        let by = &listing.items[index];
+        let marker = side.manifest.is_marker(by, &folder);
+        let stub = c.content_key.is_some_and(|key| by.get(key).is_none());
+        if marker || stub || by.get("snippet").is_some() {
+            continue;
+        }
+        // In the listing of the folder itself, its own rule is the same
+        // rule and not one above it.
+        let from = by["folder"].as_str().unwrap_or(folder.as_str());
+        if folder == place.folder && from == place.folder {
+            continue;
+        }
+        if snapshot::has_secret_field(by, c.secrets) {
+            return Ok(None);
+        }
+        let (Some(theirs), Some(ours)) = (written_form(c, by), written_form(c, value)) else {
+            return Ok(None);
+        };
+        let theirs = without_server_defaults(c.name, &theirs, &ours);
+        return Ok(Some(AboveRule {
+            index,
+            by: by.clone(),
+            same: theirs == ours,
+        }));
     }
-    Ok(Some((found.by, c.name, found.same)))
+    Ok(None)
 }
 
 /// A rule of a snippet that `rule_provider` found: the snippet, the rule's
@@ -4185,7 +4398,8 @@ pub fn render_listing(report: &Report, all: bool) -> String {
                     out.push_str(&named_by_line(named_by));
                 } else {
                     let c = client::collection_named(place.collection).map(|(_, c)| c);
-                    if c.is_some_and(|c| c.ordered) {
+                    let rule = c.is_some_and(|c| c.ordered);
+                    if rule {
                         out.push_str(&format!(
                             "~ {label}: {at} has a rule of this name with other content, which \
                              the tenant evaluates above this folder's own rules, so the converted \

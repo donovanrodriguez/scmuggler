@@ -588,9 +588,30 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
         // names it, so its notes speak of the policy and not of an
         // override (10 and up).
         let rule = client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
-        let kind = match rule {
-            true => kind + 10,
-            false => kind,
+        // Nothing names a rule, so one with other content gets a note of
+        // its own that says where the tenant's rule is and shows it.
+        if rule && !*same {
+            let from = diff::provided_by(by, *locked);
+            let text = format!(
+                "{}/{}: the rule `{}`, which {from} holds with other content; the tenant \
+                 evaluates that rule above this folder's own rules, and the converted rule is \
+                 not created, so its policy is not in the tenant (--override-inherited creates \
+                 it in this folder, below that rule, which still matches first; whether the API \
+                 takes a rule of a name that a snippet or a folder above holds was not tried). \
+                 The converted rule (-) against the tenant's (+):\n{}",
+                printable(&place.folder),
+                place.collection,
+                printable(key.object.name.as_deref().unwrap_or_default()),
+                diff::provided_diff(place.collection, value, by).trim_end()
+            );
+            settings.push((text, false));
+            continue;
+        }
+        // A rule of a folder above (20 and up) is no rule of a snippet.
+        let kind = match (rule, by["snippet"] == Value::Null) {
+            (true, true) => kind + 20,
+            (true, false) => kind + 10,
+            (false, _) => kind,
         };
         let entry = found
             .entry((place.folder.as_str(), place.collection, kind))
@@ -626,16 +647,10 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
                     _ => "",
                 }
             ),
-            11 | 14 => format!(
-                "{subject} that a snippet attached to this folder or a folder above holds with \
-                 other content{}; the tenant evaluates the snippet's rule of that name above this \
-                 folder's own rules, and the converted rule is not created, so its policy is not \
-                 in the tenant (--override-inherited creates it in this folder; whether the API \
-                 takes a rule of a name a snippet above holds was not tried)",
-                match kind {
-                    14 => " (predefined or read-only, so it can change with content updates)",
-                    _ => "",
-                }
+            20 => format!(
+                "{subject} that a folder above already holds with the same content, above this \
+                 folder's own rules and in the same order, so the tenant already evaluates them \
+                 there; not created"
             ),
             0 => format!(
                 "{subject} that the tenant already has in this folder, defined in a folder \
@@ -680,7 +695,7 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
                 )
             }
         };
-        notes.push((text, kind == 0 || kind == 10));
+        notes.push((text, kind == 0 || kind == 10 || kind == 20));
     }
     notes
 }
@@ -1185,18 +1200,36 @@ fn plan_pass(
     let mut report = diff::compare_selected(live, snap, &[], snippets, &in_scope, whole)?;
     // An object a folder above provides with other content overrides that
     // object when it is created; only `--override-inherited` asks for that.
+    let mut rules_below: Vec<String> = Vec::new();
     if inherited == Inherited::Override {
         for item in &mut report.items {
             if let Item::Provided {
                 place,
                 key,
                 value,
+                by,
+                locked,
                 by_collection,
                 same: false,
                 ..
             } = item
             {
                 if *by_collection == place.collection {
+                    let rule =
+                        client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
+                    if rule && key.object.folder == place.folder && key.object.snippet.is_none() {
+                        rules_below.push(format!(
+                            "{}/{}: the rule `{}` is created in this folder \
+                             (--override-inherited) although {} holds a rule of that name with \
+                             other content; the tenant evaluates that rule above this folder's \
+                             own rules, so it still matches first, and whether the API takes a \
+                             rule of a name that a snippet or a folder above holds was not tried",
+                            printable(&place.folder),
+                            place.collection,
+                            printable(key.object.name.as_deref().unwrap_or_default()),
+                            diff::provided_by(by, *locked)
+                        ));
+                    }
                     *item = Item::Added {
                         place: place.clone(),
                         key: key.clone(),
@@ -1241,6 +1274,7 @@ fn plan_pass(
         Which::B => snap.shown(),
     };
     let mut notes: Vec<String> = left_as_is;
+    notes.extend(rules_below);
     let mut quiet: BTreeMap<String, Quiet> = BTreeMap::new();
     for (note, same) in provided_notes {
         if same {
