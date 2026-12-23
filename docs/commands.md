@@ -710,7 +710,10 @@ was edited, cut off, written for a tenant with other credentials, or made by
 hand is refused, and so is one from another scmuggler version. If the client
 secret is rotated between the dry run and the apply, make the plan again.
 A file that is a symbolic link, or that group or others can write, is
-refused too. A dry run with `--plan-out` removes a plan file an earlier run
+refused too, and so is a file in a directory that group or others can write
+(unless the directory has the sticky bit, as `/tmp` has): whoever can write
+the directory could bring back a plan that was sent. Keep plan files in a
+directory only you can write. A dry run with `--plan-out` removes a plan file an earlier run
 left at that path before it reads the tenant, so a run that fails leaves no
 older plan behind; a file at that path that is no plan file is not touched,
 and the command stops.

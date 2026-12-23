@@ -2644,9 +2644,9 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         &mut report,
     )?;
     keep_needed(&containers, &mut own, &walked, &mut report);
-    warn_still_named(&containers, &own, still_named, &mut report);
     note_unused(&containers, &own, &mut report);
     place_dependents(&containers, &mut own, &mut report);
+    warn_still_named(&containers, &own, still_named, &mut report);
     rename_interfaces(&containers, &mut own, &mut report);
     link_profiles(&containers, &mut own, &mut report);
     substitute_predefined_profiles(&containers, &mut own, &mut report);
@@ -4730,11 +4730,22 @@ fn link_profiles(
 ) {
     let lines = lineages(containers);
     for (at, line) in lines.iter().enumerate() {
-        let dns: BTreeSet<String> = line
+        let mut dns: BTreeSet<String> = line
             .iter()
             .flat_map(|&i| own[i].get("dns-security-profiles").into_iter().flatten())
             .map(item_key)
             .collect();
+        // A profile `--exclude` left out is still named: the group then
+        // uses the tenant's profile of that name, as the warning says, and
+        // does not lose DNS security without a word.
+        for &i in line {
+            let prefix = format!("{}/dns-security-profiles/", containers[i].folder);
+            let left_out = report
+                .excluded
+                .iter()
+                .filter_map(|e| e.strip_prefix(&prefix));
+            dns.extend(left_out.map(str::to_string));
+        }
         let spy: BTreeSet<String> = line
             .iter()
             .flat_map(|&i| own[i].get("anti-spyware-profiles").into_iter().flatten())
@@ -4941,6 +4952,95 @@ fn named_by(collection: &str, item: &Value) -> Vec<(&'static [&'static str], Str
 /// an anti-spyware profile, and the categories of a URL category of type
 /// Category Match (a list of URLs names nothing a folder holds).
 const EXTRA_NAMES: &[(&str, &str, &[&str])] = &[
+    // A static route can give its destination and its next hop as an
+    // address object (PAN-OS; not checked against a tenant). A literal
+    // prefix or address names nothing.
+    (
+        "virtual-routers",
+        "routing_table.ip.static_route.destination",
+        &["addresses"],
+    ),
+    (
+        "virtual-routers",
+        "routing_table.ip.static_route.nexthop.ip_address",
+        &["addresses"],
+    ),
+    (
+        "virtual-routers",
+        "routing_table.ipv6.static_route.destination",
+        &["addresses"],
+    ),
+    (
+        "virtual-routers",
+        "routing_table.ipv6.static_route.nexthop.ipv6_address",
+        &["addresses"],
+    ),
+    (
+        "logical-routers",
+        "vrf.routing_table.ip.static_route.destination",
+        &["addresses"],
+    ),
+    (
+        "logical-routers",
+        "vrf.routing_table.ip.static_route.nexthop.ip_address",
+        &["addresses"],
+    ),
+    (
+        "logical-routers",
+        "vrf.routing_table.ipv6.static_route.destination",
+        &["addresses"],
+    ),
+    (
+        "logical-routers",
+        "vrf.routing_table.ipv6.static_route.nexthop.ipv6_address",
+        &["addresses"],
+    ),
+    // More places PAN-OS takes an address object by name (from memory of
+    // PAN-OS, as the static route rows; a literal address names nothing).
+    (
+        "pbf-rules",
+        "action.forward.nexthop.ip_address",
+        &["addresses"],
+    ),
+    (
+        "pbf-rules-post",
+        "action.forward.nexthop.ip_address",
+        &["addresses"],
+    ),
+    (
+        "virtual-routers",
+        "protocol.bgp.peer_group.peer.peer_address.ip",
+        &["addresses"],
+    ),
+    (
+        "virtual-routers",
+        "protocol.bgp.peer_group.peer.local_address.ip",
+        &["addresses"],
+    ),
+    (
+        "logical-routers",
+        "vrf.bgp.peer_group.peer.peer_address.ip",
+        &["addresses"],
+    ),
+    (
+        "logical-routers",
+        "vrf.bgp.peer_group.peer.local_address.ip",
+        &["addresses"],
+    ),
+    ("ike-gateways", "peer_address.ip", &["addresses"]),
+    ("ike-gateways", "local_address.ip", &["addresses"]),
+    // The User-ID include and exclude lists of a zone hold addresses and
+    // address groups (item 46 had taken them for users).
+    (
+        "zones",
+        "user_acl.include_list",
+        &["addresses", "address-groups"],
+    ),
+    (
+        "zones",
+        "user_acl.exclude_list",
+        &["addresses", "address-groups"],
+    ),
     ("profile-groups", "virus", &["wildfire-anti-virus-profiles"]),
     (
         "data-filtering-profiles",
@@ -5295,6 +5395,31 @@ fn exclude_objects(
         }
         v
     };
+    // What a name resolves to from a folder: the nearest object of one of
+    // the collections in the folder's line.
+    let resolve = |from: usize, targets: &[&'static str], name: &str| {
+        lines[from].iter().rev().find_map(|&j| {
+            targets.iter().find_map(|t| {
+                let at = by_name.get(&(j, *t, name.to_string()))?;
+                Some((j, *t, *at))
+            })
+        })
+    };
+    // Two objects of one name are the same for what names them when their
+    // text is the same and every name in them resolves to the same object
+    // from both folders (a group of the same members whose member is
+    // overridden below is another group).
+    let same_object = |a: (usize, &'static str, usize), b: (usize, &'static str, usize)| {
+        let (x, y) = (&own[a.0][a.1][a.2], &own[b.0][b.1][b.2]);
+        if without_folder(x) != without_folder(y) {
+            return false;
+        }
+        let mut wanted = named_by(a.1, x);
+        wanted.extend(named_in_expressions(a.1, x));
+        wanted
+            .iter()
+            .all(|(targets, name)| resolve(a.0, targets, name) == resolve(b.0, targets, name))
+    };
     let mut named = StillNamed::default();
     for (i, map) in own.iter().enumerate() {
         for (c, list) in map {
@@ -5331,6 +5456,32 @@ fn exclude_objects(
                         }
                         continue;
                     };
+                    // An object of the name in a folder below overrides the
+                    // one this item sees for the firewalls of that folder.
+                    // When it goes, they get the one above instead.
+                    for low in hits_in(&lowers[i]) {
+                        if !gone.contains(&low) {
+                            continue;
+                        }
+                        let next = lines[low.0].iter().rev().skip(1).find_map(|&k| {
+                            targets.iter().find_map(|u| {
+                                let at = by_name.get(&(k, *u, name.clone()))?;
+                                let hit = (k, own[k].get_key_value(u)?.0, *at);
+                                (!gone.contains(&(hit.0, *hit.1, hit.2))).then_some(hit)
+                            })
+                        });
+                        if let Some((k, u, at)) = next {
+                            if !same_object((k, *u, at), low) {
+                                let target = label(low.0, low.1, &own[low.0][low.1][low.2]);
+                                let now = label(k, u, &own[k][u][at]);
+                                named
+                                    .uncovered
+                                    .entry((target, now))
+                                    .or_default()
+                                    .insert(by.clone());
+                            }
+                        }
+                    }
                     if !gone.contains(&(j, t, at)) {
                         continue;
                     }
@@ -5339,7 +5490,7 @@ fn exclude_objects(
                         // The name now resolves to an object above.
                         Some(&(k, u, next)) => {
                             let now = &own[k][u][next];
-                            if without_folder(now) != without_folder(&own[j][t][at]) {
+                            if !same_object((k, u, next), (j, t, at)) {
                                 named
                                     .uncovered
                                     .entry((target, label(k, u, now)))
@@ -5373,12 +5524,15 @@ fn exclude_objects(
                 }
                 let filter = group["dynamic"]["filter"].as_str();
                 let tags = filter.and_then(filter_tags).unwrap_or_default();
-                if tags.iter().any(|tag| carried.contains(&tag.as_str())) {
-                    named.gone.entry(label(*j, t, member)).or_default().insert((
-                        i,
-                        *c,
-                        item_key(group),
-                    ));
+                // Only a group whose firewalls see the member loses it: the
+                // member is in the group's line, or below the group.
+                let sees = lines[i].contains(j) || lowers[i].contains(j);
+                if sees && tags.iter().any(|tag| carried.contains(&tag.as_str())) {
+                    named
+                        .members
+                        .entry(label(*j, t, member))
+                        .or_default()
+                        .insert((i, *c, item_key(group)));
                 }
             }
         }
@@ -5432,6 +5586,19 @@ fn exclude_objects(
     }
     excluded.sort();
     report.excluded = excluded;
+    let referrers = named
+        .gone
+        .values()
+        .chain(named.uncovered.values())
+        .chain(named.members.values());
+    let mut was = BTreeMap::new();
+    for by in referrers.flatten() {
+        let list = own[by.0].get(by.1).map(Vec::as_slice).unwrap_or_default();
+        if let Some(item) = list.iter().find(|v| item_key(v) == by.2) {
+            was.insert(by.clone(), item.clone());
+        }
+    }
+    named.was = was;
     Ok(named)
 }
 
@@ -5448,6 +5615,14 @@ struct StillNamed {
     /// in a folder above, which has other content and which the name now
     /// resolves to.
     uncovered: BTreeMap<(String, String), Referrers>,
+    /// By the label of an excluded address or address group: the dynamic
+    /// address groups that can see it and whose filter matches a tag it
+    /// carries.
+    members: BTreeMap<String, Referrers>,
+    /// Each referrer as it was when the objects were excluded, so that an
+    /// object of its name that a folder below defines itself is not taken
+    /// for it after `place_dependents` moved things.
+    was: BTreeMap<(usize, &'static str, String), Value>,
 }
 
 /// One warning for each excluded object that an object still in the
@@ -5458,18 +5633,48 @@ fn warn_still_named(
     named: StillNamed,
     report: &mut Report,
 ) {
+    let lines: Vec<Vec<usize>> = lineages(containers);
+    let lowers = lowers_of(&lines);
+    // The referrer itself, not another object of its name: the content is
+    // the one it had when the objects were excluded.
+    let holds = |i: usize, by: &(usize, &'static str, String)| {
+        let list = own[i].get(by.1).map(Vec::as_slice).unwrap_or_default();
+        // `place_dependents` gives a copy the folder it goes to.
+        let bare = |v: &Value| {
+            let mut v = v.clone();
+            if let Some(fields) = v.as_object_mut() {
+                fields.remove("folder");
+            }
+            v
+        };
+        let was = named.was.get(by).map(bare);
+        list.iter()
+            .any(|v| item_key(v) == by.2 && was.as_ref().is_some_and(|w| *w == bare(v)))
+    };
+    // A referrer is named where it is now: in its folder, or in the
+    // folders below that `place_dependents` moved it to. One that is not
+    // converted any more is not named.
     let shown = |by: &Referrers| -> Option<String> {
-        let by: Vec<String> = by
-            .iter()
-            .filter(|(i, c, key)| {
-                let list = own[*i].get(c).map(Vec::as_slice).unwrap_or_default();
-                list.iter().any(|v| item_key(v) == *key)
-            })
-            .map(|(i, c, key)| {
-                printable(&format!("{}/{c}/{}", containers[*i].folder, shown_key(key)))
-            })
-            .collect();
-        (!by.is_empty()).then(|| by.join(", "))
+        let mut labels: Vec<String> = Vec::new();
+        for referrer in by {
+            let (i, c, key) = referrer;
+            let at: Vec<usize> = match holds(*i, referrer) {
+                true => vec![*i],
+                false => lowers[*i]
+                    .iter()
+                    .copied()
+                    .filter(|&j| holds(j, referrer))
+                    .collect(),
+            };
+            for j in at {
+                labels.push(printable(&format!(
+                    "{}/{c}/{}",
+                    containers[j].folder,
+                    shown_key(key)
+                )));
+            }
+        }
+        (!labels.is_empty()).then(|| labels.join(", "))
     };
     for (target, by) in &named.gone {
         let Some(by) = shown(by) else { continue };
@@ -5477,6 +5682,15 @@ fn warn_still_named(
             "--exclude left out {}, which {by} still name(s); an import creates what names it \
              only when the tenant has an object of that name in that folder or above it, and \
              what names it then uses the tenant's object, whatever that holds",
+            printable(target)
+        ));
+    }
+    for (target, by) in &named.members {
+        let Some(by) = shown(by) else { continue };
+        report.warnings.push(format!(
+            "--exclude left out {}, which carries a tag that the filter of {by} matches, so \
+             that dynamic address group loses it as a member unless the tenant has an object \
+             with that tag",
             printable(target)
         ));
     }
@@ -5640,9 +5854,16 @@ fn reach(
                         for tag in &tags {
                             wanted.push((&["tags"], tag.clone()));
                         }
+                        // With `below`, only a member the group's firewalls
+                        // see counts: one in its line or below it.
+                        let sees = |j: usize| {
+                            below.is_none_or(|b| lines[i].contains(&j) || b[i].contains(&j))
+                        };
                         for tag in &tags {
                             for &at in tagged.get(tag).into_iter().flatten() {
-                                keep(at, &mut queue);
+                                if sees(at.0) {
+                                    keep(at, &mut queue);
+                                }
                             }
                         }
                     }
@@ -5681,10 +5902,12 @@ fn reach(
             });
             if let Some(at) = found {
                 keep(at, &mut queue);
-                continue;
+                // Without `below` the nearest object is the one: an
+                // override in a folder below is not looked for.
             }
-            // A name no container of the line defines: with `below`, every
-            // object of that name in a container below counts, because
+            // With `below`, every object of that name in a container below
+            // counts too: it overrides the name for the firewalls of that
+            // folder, and for a name no container of the line defines,
             // `place_dependents` later moves what names it down to them.
             for &j in below.map_or(&[][..], |b| &b[i]) {
                 for t in targets {
@@ -15740,12 +15963,21 @@ mod inherited33 {
 
         /// Neither a `=` nor a `~` line, and the create stays planned.
         fn assert_not_provided(sim: &Sim, dir: &std::path::Path) {
+            // Changed by the second review of item 42: settings above with a
+            // secret are never the same content, and the create that would
+            // take their place is not planned without `--override-inherited`
+            // (it was planned without a note).
             let (_, text) = diff_of(sim, dir);
             assert!(!text.contains("= Existing/service-settings"), "{text}");
-            assert!(!text.contains("~ Existing/service-settings"), "{text}");
+            assert!(text.contains("~ Existing/service-settings"), "{text}");
             assert!(!text.contains("example-secret-value"), "{text}");
             let plan = import_of(sim, dir, Mode::DryRun, &plain());
-            assert!(plan.contains("create Existing/service-settings"), "{plan}");
+            assert!(!plan.contains("create Existing/service-settings"), "{plan}");
+            assert!(!plan.contains("example-secret-value"), "{plan}");
+            assert!(
+                plan.contains("? Existing/service-settings: the tenant gives this folder"),
+                "{plan}"
+            );
         }
 
         /// The control of the three secret tests: without a secret the
@@ -15986,6 +16218,121 @@ mod inherited33 {
                 assert_eq!(asked, 1, "{}: {of_snippet:#?}", c.name);
             }
             assert_eq!(of_snippet.len(), 10, "{of_snippet:#?}");
+        }
+    }
+
+    // Second security review of the fix pass of item 42 (2026-12-23). Goes into
+    // `mod inherited33` of src/panorama.rs, right after `mod rev42_mut`.
+    mod rev2_sec {
+        use super::*;
+
+        /// One device group whose template sets the update server.
+        fn update_server() -> Element {
+            xml::parse(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'><reference-templates><member>T</member>\
+                 </reference-templates></entry></device-group><template><entry name='T'>\
+                 <config><devices><entry name='localhost.localdomain'><deviceconfig><system>\
+                 <update-server>updates.example.com</update-server></system></deviceconfig>\
+                 </entry></devices></config></entry></template></entry></devices></config>",
+            )
+            .unwrap()
+        }
+
+        /// The folder above gives the converted folder service settings that
+        /// hold a proxy password, so their content cannot be compared and
+        /// `provider` answers nothing. The converted settings object is then
+        /// planned as an ordinary create in the folder, where it takes the
+        /// place of the inherited one (proxy password included), and the plan
+        /// says nothing about the settings the folder inherits today: no note
+        /// names the provider, as the notes of item 42 do for every settings
+        /// object without a secret.
+        #[test]
+        fn rev2_sec_a_settings_create_over_inherited_settings_with_a_secret_is_noted() {
+            let base = Scratch::new("rev2-sec-settings-secret");
+            let sim = bare_tenant();
+            sim.seed(
+                "service-settings",
+                Home::folder("ngfw-shared"),
+                &json!({"services": {"update_server": "updates.example.com",
+                                     "secure_proxy_password": "example-secret-value"}}),
+            );
+            let dir = written(&base, &update_server(), &opts(Some("Existing")));
+            let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
+            assert!(!plan.contains("example-secret-value"), "{plan}");
+            let created = plan.contains("create Existing/service-settings");
+            let noted = plan.lines().any(|l| {
+                l.starts_with("? ")
+                    && l.contains("Existing/service-settings")
+                    && l.contains("ngfw-shared")
+            });
+            assert!(
+                !created || noted,
+                "the create over the inherited settings is planned without a note:\n{plan}"
+            );
+        }
+    }
+
+    // Third security review (fix pass of item 42, 2026-12-23). Goes into
+    // `mod inherited33` of src/panorama.rs, right after its `mod rev2_sec`.
+    mod rev3_sec {
+        use super::*;
+
+        /// One device group whose template sets the update server.
+        fn update_server() -> Element {
+            xml::parse(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'><reference-templates><member>T</member>\
+                 </reference-templates></entry></device-group><template><entry name='T'>\
+                 <config><devices><entry name='localhost.localdomain'><deviceconfig><system>\
+                 <update-server>updates.example.com</update-server></system></deviceconfig>\
+                 </entry></devices></config></entry></template></entry></devices></config>",
+            )
+            .unwrap()
+        }
+
+        /// Since the second review of item 42 a settings object over
+        /// inherited settings that hold a secret is not created without
+        /// `--override-inherited`, and the note shows the tenant's settings
+        /// with the placeholder. With the flag the create is planned and
+        /// that note is gone: the plan is the one line of the create, and
+        /// nothing says that the folder inherits a settings object today,
+        /// where it comes from, or that it holds a secret (a proxy
+        /// password) that the converted settings object does not carry. A
+        /// rule that `--override-inherited` creates over a provided rule
+        /// gets such a note; a settings object that takes the place of the
+        /// inherited one needs one at least when a secret goes with it. The
+        /// flag is given for the whole import, so it is no consent to this
+        /// one object.
+        #[test]
+        fn rev3_sec_an_override_of_inherited_settings_with_a_secret_says_so() {
+            let base = Scratch::new("rev3-sec-settings-secret-override");
+            let sim = bare_tenant();
+            sim.seed(
+                "service-settings",
+                Home::folder("ngfw-shared"),
+                &json!({"services": {"update_server": "updates.example.com",
+                                     "secure_proxy_password": "example-secret-value"}}),
+            );
+            let dir = written(&base, &update_server(), &opts(Some("Existing")));
+            let limits = Limits {
+                override_inherited: true,
+                ..plain()
+            };
+            let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
+            assert!(!plan.contains("example-secret-value"), "{plan}");
+            // The setup: the flag plans the create.
+            assert!(plan.contains("create Existing/service-settings"), "{plan}");
+            let noted = plan.lines().any(|l| {
+                (l.starts_with("? ") || l.starts_with("note:"))
+                    && l.contains("Existing/service-settings")
+                    && l.contains("ngfw-shared")
+            });
+            assert!(
+                noted,
+                "the create takes the place of inherited settings that hold a secret, and the \
+                 plan does not say so:\n{plan}"
+            );
         }
     }
 
@@ -19341,6 +19688,666 @@ mod needed33 {
                 e.contains("the conversion has no folder `No\\u{202e}where`"),
                 "{e}"
             );
+        }
+    }
+
+    // Second security review of the fix pass of item 46 (2026-12-23). Goes into
+    // `mod needed33` of src/panorama.rs, right after `mod rev46_mut`.
+    mod rev2_sec {
+        use super::*;
+
+        fn whole(exclude: &[&str]) -> Options {
+            Options {
+                shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+                exclude: exclude.iter().map(|e| e.to_string()).collect(),
+                ..Options::default()
+            }
+        }
+
+        fn unused(c: &Converted, folder: &str, collection: &'static str) -> Vec<String> {
+            let found = c.report.unused.get(&(folder.to_string(), collection));
+            found.into_iter().flatten().cloned().collect()
+        }
+
+        /// `shared` and one device group `DG` with the given content.
+        fn two(shared: &str, group: &str) -> Element {
+            xml::parse(&format!(
+                "<config><shared>{shared}</shared><devices><entry name='localhost.localdomain'>\
+                 <device-group><entry name='DG'>{group}</entry></device-group></entry></devices>\
+                 <readonly><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'/></device-group></entry></devices></readonly></config>"
+            ))
+            .unwrap()
+        }
+
+        fn ip(name: &str, value: &str) -> String {
+            format!("<entry name='{name}'><ip-netmask>{value}</ip-netmask></entry>")
+        }
+
+        fn warnings(c: &Converted) -> Vec<String> {
+            let text = c.report.render(true);
+            text.lines()
+                .filter(|l| l.starts_with("warning:"))
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// `shared` and the device group each define the address `a` (other
+        /// content) and the group `G` with the same text, `static: [a]`. The
+        /// group of the device group holds the device group's `a`, the
+        /// shared one the shared `a`. With the device group's `G` left out,
+        /// the rule `R` resolves `G` to the shared group, whose member is
+        /// the wide shared address. The comparison of the fix pass strips
+        /// only `folder`, finds the two groups equal, and prints no warning.
+        #[test]
+        fn rev2_sec_a_group_of_the_same_text_whose_members_differ_above_is_not_the_same_content() {
+            let shared = format!(
+                "<address>{}</address><address-group><entry name='G'><static>\
+                 <member>a</member></static></entry></address-group>",
+                ip("a", "10.0.0.0/8")
+            );
+            let group = format!(
+                "<address>{}</address><address-group><entry name='G'><static>\
+                 <member>a</member></static></entry></address-group>{}",
+                ip("a", "10.1.1.1/32"),
+                rule("R", &["G"], "")
+            );
+            let c = convert(&two(&shared, &group), &whole(&["DG/address-groups/G"])).unwrap();
+            assert_eq!(c.report.excluded, ["DG/address-groups/G"]);
+            let lines = warnings(&c);
+            let warned = lines
+                .iter()
+                .any(|l| l.contains("DG/address-groups/G") && l.contains("DG/security-rules/R"));
+            assert!(warned, "{}", c.report.render(true));
+        }
+
+        /// The device group overrides the shared address `X` with a narrow
+        /// one. The shared rule `SR` names `X`, and on the firewalls of the
+        /// device group that name is the device group's object (Panorama
+        /// resolves a name in the device group first, and the folder of the
+        /// device group lists its own `X` over the inherited one). Nothing
+        /// in the device group names `X`, so it is listed as unused, and
+        /// leaving it out gets no warning although the shared rule then
+        /// matches the wide shared address on those firewalls.
+        #[test]
+        fn rev2_sec_excluding_an_override_that_a_rule_above_names_warns() {
+            let shared = format!(
+                "<address>{}</address>{}",
+                ip("X", "10.0.0.0/8"),
+                rule("SR", &["X"], "")
+            );
+            let group = format!("<address>{}</address>", ip("X", "10.1.1.1/32"));
+            let c = convert(&two(&shared, &group), &whole(&["DG/addresses/X"])).unwrap();
+            let lines = warnings(&c);
+            assert!(
+                lines.iter().any(|l| l.contains("DG/addresses/X")),
+                "{}",
+                c.report.render(true)
+            );
+        }
+
+        /// The same override is listed as unused, which invites the operator
+        /// to leave it out.
+        #[test]
+        fn rev2_sec_an_override_that_a_rule_above_names_is_not_unused() {
+            let shared = format!(
+                "<address>{}</address>{}",
+                ip("X", "10.0.0.0/8"),
+                rule("SR", &["X"], "")
+            );
+            let group = format!("<address>{}</address>", ip("X", "10.1.1.1/32"));
+            let plain = convert(&two(&shared, &group), &whole(&[])).unwrap();
+            assert_eq!(
+                unused(&plain, "DG", "addresses"),
+                Vec::<String>::new(),
+                "{}",
+                plain.report.render(true)
+            );
+        }
+
+        /// A profile group gets its DNS security profile from `link_profiles`,
+        /// by the name of its anti-spyware profile, and only when the
+        /// conversion still holds that profile. With the DNS security
+        /// profile left out the group is written without `dns_security`, so
+        /// an import creates it whatever the tenant has and the rules that
+        /// use it lose DNS security. The warning says the opposite: that the
+        /// group is created only when the tenant has the profile and then
+        /// uses the tenant's.
+        #[test]
+        fn rev2_sec_a_group_does_not_lose_its_dns_security_without_a_word() {
+            let shared = "<profiles><spyware><entry name='S'><botnet-domains><sinkhole>\
+                 <ipv4-address>pan-sinkhole-default-ip</ipv4-address></sinkhole>\
+                 </botnet-domains></entry></spyware></profiles><profile-group>\
+                 <entry name='G'><spyware><member>S</member></spyware></entry></profile-group>\
+                 <pre-rulebase><security><rules><entry name='R'><from><member>any</member>\
+                 </from><to><member>any</member></to><source><member>any</member></source>\
+                 <destination><member>any</member></destination><application>\
+                 <member>any</member></application><service><member>any</member></service>\
+                 <action>allow</action><profile-setting><group><member>G</member></group>\
+                 </profile-setting></entry></rules></security></pre-rulebase>";
+            let plain = convert(&two(shared, ""), &whole(&[])).unwrap();
+            let group_of = |c: &Converted| -> Value {
+                c.files
+                    .iter()
+                    .filter(|(d, n, _)| d == "All" && *n == "profile-groups")
+                    .flat_map(|(_, _, items)| items)
+                    .find(|v| v["name"] == json!("G"))
+                    .expect("the group")
+                    .clone()
+            };
+            assert_eq!(group_of(&plain)["dns_security"], json!(["S"]));
+            let c = convert(&two(shared, ""), &whole(&["dns-security-profiles/S"])).unwrap();
+            let group = group_of(&c);
+            let text = c.report.render(false);
+            let names_it = group["dns_security"] == json!(["S"]);
+            let says_so = text.lines().any(|l| {
+                l.starts_with("warning:")
+                    && l.contains("profile-groups/G")
+                    && (l.contains("no DNS security") || l.contains("without"))
+            });
+            assert!(
+                names_it || says_so,
+                "the group names no DNS security profile ({group:?}) and the default output \
+                 does not say so:\n{text}"
+            );
+            let false_claim = text.lines().any(|l| {
+                l.starts_with("warning:")
+                    && l.contains("All/dns-security-profiles/S")
+                    && l.contains("only when the tenant has")
+            });
+            assert!(names_it || !false_claim, "{text}");
+        }
+
+        /// An address object that only a static route of a template's
+        /// virtual router names (as its destination and its next hop) is
+        /// in use: the router is config by itself. It is listed as unused,
+        /// and leaving it out gets no warning.
+        #[test]
+        fn rev2_sec_an_address_a_static_route_names_is_not_unused() {
+            let network = "<virtual-router><entry name='VR'><routing-table><ip><static-route>\
+                 <entry name='r1'><destination>NET-OBJ</destination><nexthop>\
+                 <ip-address>GW-OBJ</ip-address></nexthop></entry></static-route></ip>\
+                 </routing-table></entry></virtual-router>";
+            let shared = format!(
+                "<address>{}{}</address>",
+                ip("NET-OBJ", "192.168.50.0/24"),
+                ip("GW-OBJ", "10.0.0.1/32")
+            );
+            let root = xml::parse(&format!(
+                "<config><shared>{shared}</shared><devices>\
+                 <entry name='localhost.localdomain'><device-group><entry name='DG'>\
+                 <reference-templates><member>T</member></reference-templates></entry>\
+                 </device-group><template><entry name='T'><config>\
+                 <devices><entry name='localhost.localdomain'><network>{network}</network>\
+                 </entry></devices></config></entry></template></entry></devices><readonly>\
+                 <devices><entry name='localhost.localdomain'><device-group><entry name='DG'/>\
+                 </device-group></entry></devices></readonly></config>"
+            ))
+            .unwrap();
+            let c = convert(&root, &whole(&[])).unwrap();
+            let routers: Vec<&Value> = c
+                .files
+                .iter()
+                .filter(|(_, n, _)| *n == "virtual-routers")
+                .flat_map(|(_, _, items)| items)
+                .collect();
+            let text = crate::json::to_string(routers[0]);
+            assert!(
+                text.contains("GW-OBJ") && text.contains("NET-OBJ"),
+                "{text}"
+            );
+            assert_eq!(
+                unused(&c, "All", "addresses"),
+                Vec::<String>::new(),
+                "{}",
+                c.report.render(true)
+            );
+            let c = convert(&root, &whole(&["addresses/GW-OBJ"])).unwrap();
+            assert!(
+                warnings(&c)
+                    .iter()
+                    .any(|l| l.contains("All/addresses/GW-OBJ")),
+                "{}",
+                c.report.render(true)
+            );
+        }
+    }
+
+    /// Second review of the fix pass of item 46.
+    mod rev2_bugs {
+        use super::*;
+
+        fn whole(exclude: &[&str]) -> Options {
+            Options {
+                shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+                exclude: exclude.iter().map(|e| e.to_string()).collect(),
+                ..Options::default()
+            }
+        }
+
+        /// `shared` with `shared_more`, and the sibling device groups DG-A
+        /// and DG-B with the given children.
+        fn siblings(shared_more: &str, a: &str, b: &str) -> Element {
+            xml::parse(&format!(
+                "<config><shared>{shared_more}</shared><devices>\
+                 <entry name='localhost.localdomain'><device-group><entry name='DG-A'>{a}\
+                 </entry><entry name='DG-B'>{b}</entry></device-group></entry></devices>\
+                 <readonly><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG-A'/><entry name='DG-B'/></device-group></entry></devices>\
+                 </readonly></config>"
+            ))
+            .unwrap()
+        }
+
+        /// The dynamic address group `g-a` of DG-A names the tag `t-web`.
+        /// The address `b1` of the sibling DG-B carries that tag, and no
+        /// firewall of DG-A ever sees an address of DG-B, so `b1` is no
+        /// member of `g-a`. The member warning of `--exclude` looks at the
+        /// dynamic groups of every folder without asking whether the group
+        /// can see the address, and says that `g-a` still names `b1`.
+        #[test]
+        fn rev2_bug_a_dynamic_group_of_a_sibling_folder_does_not_lose_an_excluded_address() {
+            let root = siblings(
+                "<tag><entry name='t-web'/></tag>",
+                "<address-group><entry name='g-a'><dynamic><filter>'t-web'</filter></dynamic>\
+                 </entry></address-group>",
+                &format!("<address>{}</address>", addr("b1", "t-web")),
+            );
+            let c = convert(&root, &whole(&["DG-B/addresses/b1"])).unwrap();
+            assert_eq!(c.report.excluded, ["DG-B/addresses/b1"]);
+            let text = c.report.render(true);
+            let wrong: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("warning:") && l.contains("DG-A/address-groups/g-a"))
+                .collect();
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// The control: a group in the same folder does lose the member.
+        #[test]
+        fn rev2_bug_control_a_dynamic_group_of_the_same_folder_loses_the_excluded_address() {
+            let root = siblings(
+                "<tag><entry name='t-web'/></tag>",
+                "",
+                &format!(
+                    "<address>{}</address><address-group><entry name='g-b'><dynamic>\
+                     <filter>'t-web'</filter></dynamic></entry></address-group>",
+                    addr("b1", "t-web")
+                ),
+            );
+            let c = convert(&root, &whole(&["DG-B/addresses/b1"])).unwrap();
+            let text = c.report.render(true);
+            assert!(
+                text.lines().any(|l| l.starts_with("warning:")
+                    && l.contains("DG-B/addresses/b1")
+                    && l.contains("DG-B/address-groups/g-b")),
+                "{text}"
+            );
+        }
+
+        /// A profile group names the anti-spyware profile `S`, whose DNS
+        /// policies become the DNS security profile `S`, which
+        /// `link_profiles` gives the group. With that DNS security profile
+        /// excluded (the tenant has one), the warning says that the group
+        /// still names it and that an import uses the tenant's object. But
+        /// `link_profiles` runs later, finds no DNS security profile `S`
+        /// in the conversion, and writes the group without `dns_security`,
+        /// so an import creates a group with no DNS security at all. The
+        /// warning and the converted group must agree.
+        #[test]
+        fn rev2_bug_the_warning_about_an_excluded_dns_profile_agrees_with_the_group() {
+            let shared = "<profiles><spyware><entry name='S'><botnet-domains><sinkhole>\
+                 <ipv4-address>pan-sinkhole-default-ip</ipv4-address></sinkhole>\
+                 </botnet-domains></entry></spyware></profiles><profile-group>\
+                 <entry name='G'><spyware><member>S</member></spyware></entry></profile-group>\
+                 <pre-rulebase><security><rules><entry name='R'><from><member>any</member>\
+                 </from><to><member>any</member></to><source><member>any</member></source>\
+                 <destination><member>any</member></destination><application>\
+                 <member>any</member></application><service><member>any</member></service>\
+                 <action>allow</action><profile-setting><group><member>G</member></group>\
+                 </profile-setting></entry></rules></security></pre-rulebase>";
+            let root = xml::parse(&format!(
+                "<config><shared>{shared}</shared><devices>\
+                 <entry name='localhost.localdomain'><device-group/></entry></devices></config>"
+            ))
+            .unwrap();
+            // Without the exclusion the group gets the DNS security profile.
+            let plain = convert(&root, &whole(&[])).unwrap();
+            let group_of = |c: &Converted| -> Value {
+                c.files
+                    .iter()
+                    .filter(|(_, n, _)| *n == "profile-groups")
+                    .flat_map(|(_, _, items)| items)
+                    .find(|v| v["name"] == json!("G"))
+                    .expect("the group")
+                    .clone()
+            };
+            assert_eq!(group_of(&plain)["dns_security"], json!(["S"]));
+            let c = convert(&root, &whole(&["dns-security-profiles/S"])).unwrap();
+            let text = c.report.render(true);
+            let says_still_named = text.lines().any(|l| {
+                l.starts_with("warning:")
+                    && l.contains("All/dns-security-profiles/S")
+                    && l.contains("All/profile-groups/G still name(s)")
+            });
+            let names_it = group_of(&c)["dns_security"] == json!(["S"]);
+            assert_eq!(
+                says_still_named,
+                names_it,
+                "the warning says the group still names the DNS security profile and an import \
+                 uses the tenant's, and the converted group is {}\n{text}",
+                crate::json::to_string(&group_of(&c))
+            );
+        }
+
+        /// The template gives DG the interface `ethernet1/1`, its
+        /// subinterface `ethernet1/1.10`, and a zone on the subinterface.
+        /// With the interface excluded, `place_dependents` (which runs
+        /// after the warnings are written) does not convert the
+        /// subinterface, because no folder holds its parent. The warning
+        /// still names the subinterface as an object that names the
+        /// interface and says an import creates it when the tenant has the
+        /// interface, while the snapshot holds no such subinterface.
+        #[test]
+        fn rev2_bug_a_warning_names_no_object_that_is_not_converted_afterwards() {
+            let root = xml::parse(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'><reference-templates><member>T</member></reference-templates>\
+                 </entry></device-group><template><entry name='T'><config><devices>\
+                 <entry name='localhost.localdomain'><network><interface><ethernet>\
+                 <entry name='ethernet1/1'><layer3><units><entry name='ethernet1/1.10'>\
+                 <tag>10</tag></entry></units></layer3></entry></ethernet></interface></network>\
+                 <vsys><entry name='vsys1'><zone><entry name='z'><network><layer3>\
+                 <member>ethernet1/1.10</member></layer3></network></entry></zone></entry>\
+                 </vsys></entry></devices></config></entry></template></entry></devices>\
+                 <readonly><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'/></device-group></entry></devices></readonly></config>",
+            )
+            .unwrap();
+            let c = convert(&root, &whole(&["ethernet-interfaces/ethernet1/1"])).unwrap();
+            assert_eq!(c.report.excluded, ["DG/ethernet-interfaces/ethernet1/1"]);
+            let held = c
+                .files
+                .iter()
+                .filter(|(_, n, _)| *n == "layer3-subinterfaces")
+                .flat_map(|(_, _, items)| items)
+                .count();
+            assert_eq!(held, 0, "the subinterface is not converted");
+            let text = c.report.render(true);
+            let wrong: Vec<&str> = text
+                .lines()
+                .filter(|l| {
+                    l.starts_with("warning:")
+                        && l.contains("DG/layer3-subinterfaces/ethernet1/1.10 still name(s)")
+                })
+                .collect();
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// The same visibility question for the `unused:` report, which
+        /// `note_unused` builds with `reach` and a tag index over every
+        /// folder: the dynamic group `g-a` of DG-A, which a rule of DG-A
+        /// matches on, names the tag `t-web`, and the address `b1` of the
+        /// sibling DG-B carries it. Nothing that can see `b1` names it or
+        /// its tag, so it is unused, and the report counts it as used.
+        #[test]
+        fn rev2_bug_an_address_tagged_for_a_dynamic_group_of_a_sibling_folder_is_unused() {
+            let root = siblings(
+                "<tag><entry name='t-web'/></tag>",
+                &format!(
+                    "<address-group><entry name='g-a'><dynamic><filter>'t-web'</filter>\
+                     </dynamic></entry></address-group>{}",
+                    rule("R", &["g-a"], "")
+                ),
+                &format!("<address>{}</address>", addr("b1", "t-web")),
+            );
+            let c = convert(&root, &whole(&[])).unwrap();
+            let found = c.report.unused.get(&("DG-B".to_string(), "addresses"));
+            let unused: Vec<String> = found.into_iter().flatten().cloned().collect();
+            assert_eq!(unused, ["b1"], "{}", c.report.render(true));
+        }
+    }
+
+    // Third bug review (2026-12-23). Goes into `mod needed33` of
+    // src/panorama.rs, right after `mod rev2_bugs`.
+    mod rev3_bugs {
+        use super::*;
+
+        fn ip(name: &str, value: &str) -> String {
+            format!("<entry name='{name}'><ip-netmask>{value}</ip-netmask></entry>")
+        }
+
+        fn group(name: &str, member: &str) -> String {
+            format!("<entry name='{name}'><static><member>{member}</member></static></entry>")
+        }
+
+        fn rule_on(name: &str, destination: &str) -> String {
+            format!(
+                "<pre-rulebase><security><rules><entry name='{name}'><from><member>any</member>\
+                 </from><to><member>any</member></to><source><member>any</member></source>\
+                 <destination><member>{destination}</member></destination><application>\
+                 <member>any</member></application><service><member>any</member></service>\
+                 <action>allow</action></entry></rules></security></pre-rulebase>"
+            )
+        }
+
+        /// `shared` and one device group `DG` with the given content.
+        fn two(shared: &str, dg: &str) -> Element {
+            xml::parse(&format!(
+                "<config><shared>{shared}</shared><devices><entry name='localhost.localdomain'>\
+                 <device-group><entry name='DG'>{dg}</entry></device-group></entry></devices>\
+                 <readonly><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'/></device-group></entry></devices></readonly></config>"
+            ))
+            .unwrap()
+        }
+
+        /// The shared group `G` holds the shared address `a`, and nothing
+        /// names that group: the device group has its own group `G`, with
+        /// the member `b`, and its rule uses that one. With `a` excluded
+        /// and `--shared-needed`, the shared `G` is left out, so nothing
+        /// converted names `a` any more and no warning is due. Since the
+        /// fix pass `warn_still_named` looks for a referrer that left its
+        /// folder in the folders below, by collection and name alone,
+        /// finds the device group's own `G` there, and says that it still
+        /// names `a`, which it never did.
+        #[test]
+        fn rev3_bug_an_object_below_with_the_name_of_a_dropped_referrer_is_not_named() {
+            let root = two(
+                &format!(
+                    "<address>{}{}</address><address-group>{}</address-group>",
+                    ip("a", "10.0.0.1/32"),
+                    ip("b", "10.0.0.2/32"),
+                    group("G", "a")
+                ),
+                &format!(
+                    "<address-group>{}</address-group>{}",
+                    group("G", "b"),
+                    rule_on("R", "G")
+                ),
+            );
+            let opts = Options {
+                shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+                only_groups: vec!["DG".to_string()],
+                shared_needed: true,
+                exclude: vec!["addresses/a".to_string()],
+                ..Options::default()
+            };
+            let c = convert(&root, &opts).unwrap();
+            assert_eq!(c.report.excluded, ["All/addresses/a"]);
+            // The shared group is not converted, and the device group's
+            // group holds `b` alone.
+            assert!(own(&c, "All", "address-groups").is_empty());
+            let text = c.report.render(true);
+            let wrong: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("warning:") && l.contains("DG/address-groups/G"))
+                .collect();
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// The same without `--shared-needed`: the shared group `G` holds
+        /// the shared address `a` and the address `b`, which only the
+        /// device groups DG1 and DG2 define, so `place_dependents` moves
+        /// `G` down to them. DG2 has its own group `G`, with `b` alone,
+        /// and keeps it. With `a` excluded, the group that names `a` is
+        /// the copy in DG1. The warning also names the group of DG2,
+        /// which never held `a`.
+        #[test]
+        fn rev3_bug_a_folder_that_kept_its_own_object_is_not_named_for_a_moved_referrer() {
+            let shared = format!(
+                "<address>{}</address><address-group><entry name='G'><static>\
+                 <member>a</member><member>b</member></static></entry></address-group>",
+                ip("a", "10.0.0.1/32")
+            );
+            let dg1 = format!("<address>{}</address>", ip("b", "10.0.0.2/32"));
+            let dg2 = format!(
+                "<address>{}</address><address-group>{}</address-group>",
+                ip("b", "10.0.0.3/32"),
+                group("G", "b")
+            );
+            let root = xml::parse(&format!(
+                "<config><shared>{shared}</shared><devices><entry name='localhost.localdomain'>\
+                 <device-group><entry name='DG1'>{dg1}</entry><entry name='DG2'>{dg2}</entry>\
+                 </device-group></entry></devices><readonly><devices>\
+                 <entry name='localhost.localdomain'><device-group><entry name='DG1'/>\
+                 <entry name='DG2'/></device-group></entry></devices></readonly></config>"
+            ))
+            .unwrap();
+            let opts = Options {
+                shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+                exclude: vec!["addresses/a".to_string()],
+                ..Options::default()
+            };
+            let c = convert(&root, &opts).unwrap();
+            assert_eq!(c.report.excluded, ["All/addresses/a"]);
+            let text = c.report.render(true);
+            // The control: the moved copy is named.
+            assert!(
+                text.lines().any(|l| l.starts_with("warning:")
+                    && l.contains("All/addresses/a")
+                    && l.contains("DG1/address-groups/G")),
+                "{text}"
+            );
+            let wrong: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("warning:") && l.contains("DG2/address-groups/G"))
+                .collect();
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+    }
+
+    // Third security review (fix pass of item 46, 2026-12-23). Goes into
+    // `mod needed33` of src/panorama.rs, right before its `mod rev2_sec`.
+    mod rev3_sec {
+        use super::*;
+
+        fn whole(exclude: &[&str]) -> Options {
+            Options {
+                shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+                exclude: exclude.iter().map(|e| e.to_string()).collect(),
+                ..Options::default()
+            }
+        }
+
+        fn ip(name: &str, value: &str) -> String {
+            format!("<entry name='{name}'><ip-netmask>{value}</ip-netmask></entry>")
+        }
+
+        /// `shared` with four addresses and a PBF rule, and one device group
+        /// whose template holds a virtual router with a BGP peer, an IKE
+        /// gateway, and a zone.
+        fn config() -> Element {
+            let addresses: String = ["A-PBF", "A-BGP", "A-IKE", "A-ZONE"]
+                .iter()
+                .map(|n| ip(n, "10.0.0.1/32"))
+                .collect();
+            let shared = format!(
+                "<address>{addresses}</address><pre-rulebase><pbf><rules><entry name='P1'>\
+                 <from><zone><member>z1</member></zone></from><source><member>any</member>\
+                 </source><destination><member>any</member></destination><action><forward>\
+                 <egress-interface>ethernet1/1</egress-interface><nexthop>\
+                 <ip-address>A-PBF</ip-address></nexthop></forward></action></entry></rules>\
+                 </pbf></pre-rulebase>"
+            );
+            let network = "<virtual-router><entry name='VR'><protocol><bgp><peer-group>\
+                 <entry name='pg'><peer><entry name='p1'><peer-address><ip>A-BGP</ip>\
+                 </peer-address></entry></peer></entry></peer-group></bgp></protocol></entry>\
+                 </virtual-router><ike><gateway><entry name='GW'><peer-address><ip>A-IKE</ip>\
+                 </peer-address></entry></gateway></ike>";
+            let vsys = "<vsys><entry name='vsys1'><zone><entry name='Z'><network><layer3/>\
+                 </network><user-acl><include-list><member>A-ZONE</member></include-list>\
+                 </user-acl></entry></zone></entry></vsys>";
+            xml::parse(&format!(
+                "<config><shared>{shared}</shared><devices>\
+                 <entry name='localhost.localdomain'><device-group><entry name='DG'>\
+                 <reference-templates><member>T</member></reference-templates></entry>\
+                 </device-group><template><entry name='T'><config>\
+                 <devices><entry name='localhost.localdomain'><network>{network}</network>\
+                 {vsys}</entry></devices></config></entry></template></entry></devices>\
+                 <readonly><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'/></device-group></entry></devices></readonly></config>"
+            ))
+            .unwrap()
+        }
+
+        /// The names a converted object of `collection` holds, as text.
+        fn text_of(c: &Converted, collection: &str) -> String {
+            c.files
+                .iter()
+                .filter(|(_, n, _)| *n == collection)
+                .flat_map(|(_, _, items)| items)
+                .map(crate::json::to_string)
+                .collect()
+        }
+
+        /// The second review added the destination and next hop of a static
+        /// route to the fields the `unused:` list follows. Four more places
+        /// where a converted object holds the name of an address object are
+        /// still not followed, so an address that only one of them names is
+        /// listed as unused, which invites `--exclude`, and leaving it out
+        /// gets no warning: the next hop of a PBF rule, the peer address of
+        /// a BGP peer and of an IKE gateway, and the include list of a
+        /// zone's user identification ACL (whose members are addresses and
+        /// address groups, not users). That PAN-OS takes an address object
+        /// in these four places is from memory, as it is for the static
+        /// route rows of the second review; what the test pins is that the
+        /// converted objects hold these very names and the list calls the
+        /// addresses unused.
+        #[test]
+        fn rev3_sec_an_address_that_a_converted_object_holds_by_name_is_not_unused() {
+            let c = convert(&config(), &whole(&[])).unwrap();
+            // The setup: each name is in the converted object.
+            for (collection, name) in [
+                ("pbf-rules", "A-PBF"),
+                ("virtual-routers", "A-BGP"),
+                ("ike-gateways", "A-IKE"),
+                ("zones", "A-ZONE"),
+            ] {
+                let text = text_of(&c, collection);
+                assert!(text.contains(name), "{collection} lacks {name}: {text}");
+            }
+            let found = c.report.unused.get(&("All".to_string(), "addresses"));
+            let listed: Vec<String> = found.into_iter().flatten().cloned().collect();
+            assert_eq!(listed, Vec::<String>::new(), "{}", c.report.render(true));
+        }
+
+        /// And leaving one of them out names what still holds its name.
+        #[test]
+        fn rev3_sec_excluding_an_address_that_a_converted_object_holds_by_name_warns() {
+            for (value, by) in [
+                ("addresses/A-PBF", "P1"),
+                ("addresses/A-BGP", "VR"),
+                ("addresses/A-IKE", "GW"),
+                ("addresses/A-ZONE", "Z"),
+            ] {
+                let c = convert(&config(), &whole(&[value])).unwrap();
+                let text = c.report.render(true);
+                let warned = text
+                    .lines()
+                    .any(|l| l.starts_with("warning:") && l.contains(value) && l.contains(by));
+                assert!(warned, "no warning for {value}:\n{text}");
+            }
         }
     }
 

@@ -2954,7 +2954,14 @@ fn provider(
             let all: Vec<&Value> = std::iter::once(first).chain(rest).collect();
             let mut differs = Vec::with_capacity(all.len());
             for by in &all {
-                if snapshot::has_secret_field(by, c.secrets) {
+                let secret = snapshot::has_secret_field(by, c.secrets);
+                // A named object with a secret provides nothing: the
+                // secret note of the write applies. A settings object with
+                // one cannot be compared, so it counts as other content:
+                // a create would take its place, secret included, and that
+                // is never planned without a word (second review of item
+                // 42). Its written form holds the placeholder.
+                if secret && !single {
                     return Ok(None);
                 }
                 // An entry of a predefined catalog has no written form and
@@ -2962,7 +2969,7 @@ fn provider(
                 let Some(theirs) = written_form(c, by) else {
                     return Ok(None);
                 };
-                differs.push(theirs != ours);
+                differs.push(secret || theirs != ours);
             }
             let same = !differs.contains(&true);
             let locked = |v: &Value| {

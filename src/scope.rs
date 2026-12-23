@@ -526,6 +526,10 @@ pub struct TenantCollection {
     pub page_total: bool,
 }
 
+/// The `type` values of a browser application that a tenant can create;
+/// every other application is shipped content.
+const BROWSER_OWN_APPLICATIONS: &[&str] = &["custom", "private", "non-web", "localdesktopcustom"];
+
 /// A lock that depends on what an object holds: an object whose `key` is a
 /// list of names of objects of `of`, all of which have one of `values`
 /// under `field`, is never created, changed, or deleted. An empty list
@@ -535,7 +539,10 @@ pub struct MemberLock {
     pub key: &'static str,
     pub of: &'static str,
     pub field: &'static str,
-    pub values: &'static [&'static str],
+    /// The values of `field` that do not lock. Any other value, and a
+    /// member without the field, locks, so a value this version does not
+    /// know locks (second review of item 45).
+    pub open: &'static [&'static str],
     /// Why such an object is not written; part of the note.
     pub why: &'static str,
 }
@@ -3056,10 +3063,7 @@ pub static BROWSER: TenantApi = TenantApi {
             // without predefined content leaves it out (75,909 of 75,915
             // applications on one tenant).
             locked: &[
-                Lock::Other(
-                    "type",
-                    &["custom", "private", "non-web", "localdesktopcustom"],
-                ),
+                Lock::Other("type", BROWSER_OWN_APPLICATIONS),
                 Lock::Empty("type"),
             ],
             // Two catalog entries can have one name (26 names on that
@@ -3099,7 +3103,7 @@ pub static BROWSER: TenantApi = TenantApi {
                 key: "applications",
                 of: "applications",
                 field: "type",
-                values: &["catalog"],
+                open: BROWSER_OWN_APPLICATIONS,
                 why: "every application it holds is of the browser's catalog, as in the two \
                       groups the product manages itself, which no field tells apart from a \
                       group someone made, so scmuggler never writes such a group",
@@ -4694,7 +4698,7 @@ impl TenantCollection {
         !members.is_empty()
             && members.iter().all(|name| {
                 field_of(lock.of, name, lock.field)
-                    .is_some_and(|found| lock.values.contains(&found.as_str()))
+                    .is_none_or(|found| !lock.open.contains(&found.as_str()))
             })
     }
 }
@@ -7978,7 +7982,10 @@ mod tests {
                 (lock.key, lock.of, lock.field),
                 ("applications", "applications", "type")
             );
-            assert_eq!(lock.values, ["catalog"]);
+            assert_eq!(
+                lock.open,
+                ["custom", "private", "non-web", "localdesktopcustom"]
+            );
             let kind = |_: &str, name: &str, field: &str| -> Option<String> {
                 assert_eq!(field, "type");
                 match name {
@@ -7991,13 +7998,11 @@ mod tests {
             let group = |members: Value| json!({"name": "g", "applications": members});
             assert!(groups.locked_by_members(&group(json!(["docs", "mail"])), &kind));
             assert!(groups.locked_by_members(&group(json!(["docs"])), &kind));
-            for open in [
-                json!(["docs", "wiki"]),
-                json!(["docs", "unknown"]),
-                json!(["notes"]),
-                json!([]),
-                Value::Null,
-            ] {
+            // Changed by the second review of item 45: a member of the
+            // desktop catalog, and one whose type is not known, lock too.
+            assert!(groups.locked_by_members(&group(json!(["docs", "unknown"])), &kind));
+            assert!(groups.locked_by_members(&group(json!(["notes"])), &kind));
+            for open in [json!(["docs", "wiki"]), json!([]), Value::Null] {
                 assert!(
                     !groups.locked_by_members(&group(open.clone()), &kind),
                     "{open}"
@@ -9745,5 +9750,47 @@ mod fix34esec {
         .filter(|u| !is_secret_url(u))
         .collect();
         assert!(missed.is_empty(), "not taken for credentials: {missed:?}");
+    }
+
+    // Second security review of the fix pass of item 45 (2026-12-23). Goes at
+    // the end of src/scope.rs, inside its last test module (it names what it uses by
+    // full path, so any test module of the file will do).
+    mod rev2_sec {
+        use crate::json::json;
+
+        /// Since item 45 an application is shipped content unless its `type`
+        /// is one of the four a tenant can create, and a missing type locks
+        /// too. The member lock of the application groups still unlocks by a
+        /// list of the values known to be locked (`catalog` alone), against
+        /// the rule that an unknown value locks: a group whose applications
+        /// are all of the desktop catalog, or all without a type, is written.
+        #[test]
+        fn rev2_sec_a_group_of_only_shipped_applications_is_member_locked_whatever_their_type() {
+            let api = crate::scope::api("browser").unwrap();
+            let groups = api.collection("application-groups").unwrap();
+            let apps = api.collection("applications").unwrap();
+            let group = json!({"name": "G", "applications": ["A"]});
+            for app in [
+                json!({"name": "A", "type": "catalog"}),
+                json!({"name": "A", "type": "localdesktopcatalog"}),
+                json!({"name": "A"}),
+                json!({"name": "A", "type": "a-type-of-a-later-version"}),
+            ] {
+                assert!(apps.is_locked(&app), "{app:?} is shipped content");
+                let field_of = |_: &str, _: &str, field: &str| -> Option<String> {
+                    app.get(field)?.as_str().map(str::to_string)
+                };
+                assert!(
+                    groups.locked_by_members(&group, &field_of),
+                    "a group of only {app:?} is not member-locked"
+                );
+            }
+            // The control: a group with an application someone made.
+            let own = json!({"name": "A", "type": "private"});
+            let field_of = |_: &str, _: &str, field: &str| -> Option<String> {
+                own.get(field)?.as_str().map(str::to_string)
+            };
+            assert!(!groups.locked_by_members(&group, &field_of));
+        }
     }
 }

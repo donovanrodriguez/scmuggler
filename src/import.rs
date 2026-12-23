@@ -475,10 +475,14 @@ fn snapshot_lacks(why: &diff::Why) -> bool {
     use diff::Why;
     match why {
         Why::OnlyInOther(..) => true,
+        // A file that may be lost (`NoFile`) is no data the snapshot is known
+        // not to hold, so its note is shown.
+        Why::Collection(diff::NoData::Refused | diff::NoData::NotExported, side) => {
+            *side == Which::B
+        }
         Why::FolderNotSelected(side)
         | Why::FolderInNoSnippetExport(side)
         | Why::FolderBeforeDiscovery(side)
-        | Why::Collection(_, side)
         | Why::SnippetsNotExported(side)
         | Why::SnippetsNotConverted(side)
         | Why::SnippetsNotSelected(side)
@@ -1310,6 +1314,26 @@ fn plan_pass(
                 if *by_collection == place.collection {
                     let rule =
                         client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
+                    let single = client::collection_named(place.collection)
+                        .is_some_and(|(_, c)| c.identity == client::Identity::Single);
+                    if single {
+                        let secret = client::collection_named(place.collection)
+                            .is_some_and(|(_, c)| snapshot::has_secret_field(by, c.secrets));
+                        rules_below.push(format!(
+                            "{}/{}: the converted settings object is created in this folder \
+                             (--override-inherited) and takes the place of the settings the \
+                             folder gets from {} today{}",
+                            printable(&place.folder),
+                            place.collection,
+                            diff::provided_by(by, *locked),
+                            match secret {
+                                true =>
+                                    ", which hold a secret that the converted settings do not \
+                                     have",
+                                false => "",
+                            }
+                        ));
+                    }
                     if rule && key.object.folder == place.folder && key.object.snippet.is_none() {
                         rules_below.push(format!(
                             "{}/{}: the rule `{}` is created in this folder \
@@ -4680,7 +4704,11 @@ fn plan_tenant_api(
         // tenant side holds its full listing. A member such a snapshot
         // names that neither side holds counts as one of the lock's kind,
         // so the object is not written on a guess.
-        let mut members = live.tenant_listing(api, of)?.unwrap_or_default();
+        let listed = live.tenant_listing(api, of)?;
+        // The tenant's members were not listed in this run (the listing
+        // was refused or left out).
+        let unlisted = listed.is_none();
+        let mut members = listed.unwrap_or_default();
         members.extend(snap.tenant_listing(api, of)?.unwrap_or_default());
         // By key once: the listing can hold tens of thousands of members.
         let mut by_key: BTreeMap<String, &Value> = BTreeMap::new();
@@ -4690,14 +4718,24 @@ fn plan_tenant_api(
             }
         }
         let guess = snap.manifest().without_predefined.is_some();
-        let field_of = |_: &str, name: &str, field: &str| -> Option<String> {
-            match by_key.get(name) {
-                Some(found) => found.get(field)?.as_str().map(str::to_string),
-                None if guess && field == lock.field => lock.values.first().map(|v| v.to_string()),
-                None => None,
+        // A member no side holds: for an object of the tenant it locks (no
+        // value locks) when the tenant's members were not listed, because
+        // a delete names no member and nothing else would hold it back. For
+        // an object of the snapshot it is shipped content when the
+        // snapshot is without predefined content, and else a missing
+        // reference, which the reference check notes.
+        let field_of = |unresolved_locks: bool| {
+            let by_key = &by_key;
+            move |_: &str, name: &str, field: &str| -> Option<String> {
+                match by_key.get(name) {
+                    Some(found) => found.get(field)?.as_str().map(str::to_string),
+                    None if unresolved_locks => None,
+                    None => lock.open.first().map(|v| v.to_string()),
+                }
             }
         };
-        for side in [live, snap] {
+        for (side, unresolved_locks) in [(live, unlisted), (snap, guess)] {
+            let field_of = field_of(unresolved_locks);
             for item in side.tenant_listing(api, c)?.unwrap_or_default() {
                 if let (true, Some(name)) = (c.locked_by_members(&item, &field_of), c.key_of(&item))
                 {
@@ -10770,6 +10808,31 @@ mod tests {
             let text = report_brief(&plan, &applied);
             assert!(!text.contains("Applied before the stop"), "{text}");
             assert_eq!(text, format!("\n{}", report(&plan, &applied)));
+        }
+    }
+
+    // Second security review of the fix pass of item 43 (2026-12-23). Goes into
+    // `mod tests` of src/import.rs, next to the `rev43_*` review modules.
+    mod rev2_sec {
+        use super::*;
+
+        /// A snapshot from before item 11 that lacks a collection file gets
+        /// `Why::Collection(NoData::NoFile, ..)`: the file "may never have
+        /// been written or may be lost". When the snapshot is the side that
+        /// lacks it, part of the snapshot may be missing, so its rules or
+        /// objects are not written. The short plan counts that note under
+        /// "data of the tenant that the snapshot does not hold" and does not
+        /// show it.
+        #[test]
+        fn rev2_sec_a_file_the_snapshot_may_have_lost_is_not_a_quiet_note() {
+            let why = diff::Why::Collection(diff::NoData::NoFile, Which::B);
+            assert!(
+                !snapshot_lacks(&why),
+                "a collection file that may be lost is counted as needing nothing done"
+            );
+            // The control: a collection the snapshot's manifest leaves out.
+            let why = diff::Why::Collection(diff::NoData::NotExported, Which::B);
+            assert!(snapshot_lacks(&why));
         }
     }
 
@@ -26714,6 +26777,68 @@ mod tests {
             has(&out, &[&format!("? {label}: in the tenant and not in ")]);
             has(&out, &[&format!("; {why}, so it is left alone\n")]);
             assert!(!out.contains(&format!("delete {label}")), "{out}");
+        }
+
+        // Third security review (fix pass of items 42 to 46, 2026-12-23). Goes into
+        // `mod docs_review` of `mod tests` in src/import.rs, right before `mod rev45_sec`.
+        mod rev3_sec {
+            use super::*;
+
+            /// Since the second review of item 45 a member that neither side
+            /// holds counts as an application someone made when the snapshot
+            /// holds predefined content, because a write that names it is a
+            /// missing reference, which the reference check notes. A delete
+            /// names no member, so nothing stands in for the lock there: when
+            /// the tenant's applications listing is not available in this run
+            /// (the browser API is one no tenant was seen to answer, so any
+            /// failure of that listing only leaves it out) and the snapshot
+            /// holds neither the group nor its members, the tenant's group of
+            /// only catalog applications is not member-locked and its delete
+            /// is planned. A member of a tenant's group that cannot be looked
+            /// up must lock.
+            #[test]
+            fn rev3_sec_a_tenant_group_whose_members_cannot_be_looked_up_is_not_deleted() {
+                let label = "tenant browser/application-groups/example-catalog-group";
+                let base = Scratch::new("rev3-sec-browser-group-unresolved");
+                // The snapshot (with predefined content) of a tenant that has
+                // neither the group nor the catalog application it holds.
+                let without: Vec<Edit> = vec![
+                    (
+                        "applications",
+                        Box::new(|items| items.retain(|a| a["name"] != "example-catalog-app")),
+                    ),
+                    (
+                        "application-groups",
+                        Box::new(|items| items.retain(|g| g["name"] != "example-catalog-group")),
+                    ),
+                ];
+                let snap = exported(&base, "browser", &without);
+                // The target lists a private and a catalog application of one
+                // name, which makes its applications listing unusable, so the
+                // collection is left out of this run with a warning.
+                let unusable: Vec<Edit> = vec![(
+                    "applications",
+                    Box::new(|items| {
+                        let mut own = named(items, "name", "example-private-app").clone();
+                        set(&mut own, "name", json!("example-desktop-catalog-app"));
+                        set(
+                            &mut own,
+                            "id",
+                            json!("00000000-0000-4000-8000-000000000499"),
+                        );
+                        items.push(own);
+                    }),
+                )];
+                let out = planned(&snap, "browser", &unusable);
+                assert!(
+                    out.contains("? tenant browser/applications: not available in tenant:lab"),
+                    "the setup no longer makes the listing unavailable:\n{out}"
+                );
+                assert!(
+                    !out.contains(&format!("delete {label}")),
+                    "the delete of a group of only catalog applications is planned:\n{out}"
+                );
+            }
         }
 
         /// Security review of item 45: the lock of the browser's catalog

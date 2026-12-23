@@ -255,12 +255,13 @@ fn new_private_file(path: &Path) -> std::io::Result<std::fs::File> {
 pub fn prepare(path: &Path) -> Result<()> {
     let shown = printable(&path.display().to_string());
     let partial = partial_of(path, &shown)?;
+    // Said before the tenant is read, not at `--apply-plan`.
+    if let Some(why) = shared_directory(path) {
+        bail!("--plan-out {shown}: {why}");
+    }
     let at = std::fs::symlink_metadata(path).ok();
     if let Some(meta) = &at {
-        let plan = meta.is_file()
-            && meta.len() <= MAX_BYTES
-            && std::fs::read_to_string(path).is_ok_and(|text| opened(&text).is_ok());
-        if !plan {
+        if !is_plan_file(path, meta) {
             bail!(
                 "--plan-out {shown}: the path exists and is no plan file that scmuggler wrote, \
                  so it is not replaced; name another file"
@@ -278,6 +279,40 @@ pub fn prepare(path: &Path) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Why the directory of a plan file is no place for one: group or others
+/// can write it and it has no sticky bit, so someone else can put an older
+/// signed plan in the file's place or bring back one that was sent. `None`
+/// on other systems than Unix and for a directory that cannot be read.
+fn shared_directory(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        let mode = std::fs::metadata(dir).ok()?.permissions().mode();
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Some(
+                "group or others can write the directory of the plan file, so the file may \
+                 not be the one that was planned; keep plan files in a directory only you can \
+                 write (chmod go-w on the directory is enough)"
+                    .to_string(),
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    None
+}
+
+/// True for a regular file that reads as a plan file of scmuggler.
+fn is_plan_file(path: &Path, meta: &std::fs::Metadata) -> bool {
+    meta.is_file()
+        && meta.len() <= MAX_BYTES
+        && std::fs::read_to_string(path).is_ok_and(|text| opened(&text).is_ok())
 }
 
 /// Moves a plan file that is about to be sent to `<file>.sent`, so the same
@@ -299,8 +334,8 @@ pub fn consume(path: &Path) -> Result<()> {
 }
 
 /// Writes the plan file through a new file next to it, which is then moved
-/// into place, so a file that is there is replaced whole and a symbolic
-/// link at the path is replaced and never followed.
+/// into place, so an older plan file that is there is replaced whole. A
+/// symbolic link or any other file at the path is not replaced.
 pub fn write(path: &Path, plan: &Plan, planned_at: u64, key: &[u8]) -> Result<()> {
     let shown = printable(&path.display().to_string());
     let partial = partial_of(path, &shown)?;
@@ -315,12 +350,30 @@ pub fn write(path: &Path, plan: &Plan, planned_at: u64, key: &[u8]) -> Result<()
             file.write_all(text.as_bytes())?;
             file.sync_all()
         })
-        .and_then(|()| std::fs::rename(&partial, path));
+        .and_then(|()| put_in_place(&partial, path));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&partial);
         return Err(e).with_context(|| format!("--plan-out {shown}: cannot write the plan file"));
     }
     Ok(())
+}
+
+/// Moves the finished file to `path`. Only a plan file is replaced: a
+/// file of another kind that is there now appeared after `prepare` and is
+/// not scmuggler's. A hard link fails on an existing path; where the file
+/// system has no hard links, the path is checked and the file renamed.
+fn put_in_place(partial: &Path, path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if std::fs::hard_link(partial, path).is_ok() {
+        return std::fs::remove_file(partial);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !is_plan_file(path, &meta) => Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "a file that is no plan file appeared at the path",
+        )),
+        _ => std::fs::rename(partial, path),
+    }
 }
 
 /// A decoding failure, with the place in the file it is about.
@@ -614,12 +667,23 @@ pub fn read(path: &Path) -> Result<String> {
         if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
             bail!("--apply-plan {shown}: the file changed while it was opened");
         }
+        // A plan file has one name. A second one is a way to bring a sent
+        // plan back in a directory where others cannot rename files.
+        if opened.nlink() != 1 {
+            bail!(
+                "--apply-plan {shown}: the file has more than one name (a hard link), so it \
+                 may be a plan that was already sent; make the plan again"
+            );
+        }
         if opened.permissions().mode() & 0o022 != 0 {
             bail!(
                 "--apply-plan {shown}: group or others can write the file, so its operations \
                  may not be the ones that were planned; make the plan again"
             );
         }
+    }
+    if let Some(why) = shared_directory(path) {
+        bail!("--apply-plan {shown}: {why}");
     }
     if opened.len() > MAX_BYTES {
         bail!("--apply-plan {shown}: the file is larger than a plan file can be");
@@ -953,8 +1017,10 @@ mod tests {
         let base = Scratch::new("planfile");
         std::fs::create_dir_all(&*base).unwrap();
         let path = base.join("plan.json");
-        // A file that is there with another mode and content is replaced.
-        std::fs::write(&path, "old content that is longer than nothing").unwrap();
+        // An older plan file that is there with another mode is replaced.
+        // (Until the second review of item 44 this test had any content
+        // there; `write` now replaces only a plan file.)
+        write(&path, &plan(), 3, KEY).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         write(&path, &plan(), 7, KEY).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -978,13 +1044,15 @@ mod tests {
         let e = format!("{:#}", read(&link).unwrap_err());
         assert!(e.contains("no regular file"), "{e}");
         let before = std::fs::read_to_string(&path).unwrap();
-        write(&link, &plan(), 9, KEY).unwrap();
+        // Since the second review of item 44 a link at the path is not
+        // replaced either (it was): only a plan file is.
+        let e = format!("{:#}", write(&link, &plan(), 9, KEY).unwrap_err());
+        assert!(e.contains("no plan file appeared at the path"), "{e}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-        assert!(!std::fs::symlink_metadata(&link)
+        assert!(std::fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
             .is_symlink());
-        assert_eq!(claimed_time(&read(&link).unwrap()).unwrap(), 9);
         // A directory and a missing file.
         assert!(read(&base).is_err());
         assert!(read(&base.join("none.json")).is_err());
@@ -1235,6 +1303,114 @@ mod tests {
                 late.contains("the plan is 72 hour(s) old")
                     && late.contains("one older than 24 hours is not sent"),
                 "{late}"
+            );
+        }
+    }
+
+    // Second security review of the fix pass of item 44 (2026-12-23). Goes into
+    // `mod tests` of src/planfile.rs, at its end.
+    mod rev2_sec {
+        use super::*;
+
+        fn empty_plan() -> Plan {
+            Plan {
+                source: ("snapshot".to_string(), "1".to_string()),
+                target: ("tenant:lab".to_string(), "2".to_string()),
+                ops: Vec::new(),
+                notes: Vec::new(),
+                warnings: Vec::new(),
+                tenant_ids: TenantIds::new(),
+                info: Vec::new(),
+                quiet: BTreeMap::new(),
+            }
+        }
+
+        /// `prepare` runs before the tenant is read and `write` after it,
+        /// minutes later. A file that appears at the path in between and is
+        /// no plan file is replaced by `write`, although `prepare` promises
+        /// that scmuggler replaces only what it wrote.
+        #[test]
+        fn rev2_sec_write_does_not_replace_a_file_that_is_no_plan() {
+            let dir = crate::scratch::Scratch::new("rev2-sec-plan-write");
+            std::fs::create_dir_all(&*dir).unwrap();
+            let path = dir.join("plan.json");
+            prepare(&path).unwrap();
+            std::fs::write(&path, "my notes\n").unwrap();
+            let result = write(&path, &empty_plan(), 1, b"key");
+            let kept = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                result.is_err() && kept == "my notes\n",
+                "the file that was no plan file was replaced: {result:?}"
+            );
+        }
+
+        /// The plan file is moved to `<file>.sent` so that it is sent once.
+        /// In a directory that others can write (and that has no sticky bit)
+        /// another user can move `<file>.sent` back, or put an older signed
+        /// plan of the last 24 hours in the place of a new one, without
+        /// reading either file. `read` checks the mode of the file and not
+        /// of its directory, so such a plan is accepted.
+        #[cfg(unix)]
+        #[test]
+        fn rev2_sec_a_plan_in_a_directory_others_can_write_is_refused() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = crate::scratch::Scratch::new("rev2-sec-plan-dir");
+            let open = dir.join("open");
+            std::fs::create_dir_all(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let path = open.join("plan.json");
+            write(&path, &empty_plan(), 1, b"key").unwrap();
+            let read = read(&path);
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                read.is_err(),
+                "a plan file in a directory others can write was read"
+            );
+        }
+    }
+
+    // Third security review (fix pass of item 44, 2026-12-23). Goes into
+    // `mod tests` of src/planfile.rs, at its end, after `mod rev2_sec`.
+    mod rev3_sec {
+        use super::*;
+
+        fn empty_plan() -> Plan {
+            Plan {
+                source: ("snapshot".to_string(), "1".to_string()),
+                target: ("tenant:lab".to_string(), "2".to_string()),
+                ops: Vec::new(),
+                notes: Vec::new(),
+                warnings: Vec::new(),
+                tenant_ids: TenantIds::new(),
+                info: Vec::new(),
+                quiet: BTreeMap::new(),
+            }
+        }
+
+        /// `read` takes a plan from a directory with the sticky bit that
+        /// others can write (`/tmp`), because there another user can neither
+        /// rename nor remove the file. Another user can still make a hard
+        /// link there: where the kernel does not restrict links to files of
+        /// other users (Linux with `fs.protected_hardlinks=0`, the kernel's
+        /// own default, and macOS and the BSDs), `ln plan.json.sent
+        /// plan.json` brings a sent plan back without reading it, and the
+        /// link is a regular file of the owner with mode 600 that passes
+        /// every check of `read`. A plan file with more than one link is not
+        /// the file `write` left (it removes its second name).
+        #[cfg(unix)]
+        #[test]
+        fn rev3_sec_a_plan_file_with_a_second_link_is_refused() {
+            let dir = crate::scratch::Scratch::new("rev3-sec-plan-link");
+            std::fs::create_dir_all(&*dir).unwrap();
+            let path = dir.join("plan.json");
+            write(&path, &empty_plan(), 1, b"key").unwrap();
+            // The control: the file `write` left has one name and is read.
+            assert!(read(&path).is_ok());
+            consume(&path).unwrap();
+            std::fs::hard_link(dir.join("plan.json.sent"), &path).unwrap();
+            assert!(
+                read(&path).is_err(),
+                "a sent plan that a hard link brought back was read"
             );
         }
     }
