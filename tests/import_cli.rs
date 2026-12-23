@@ -500,3 +500,74 @@ fn rev44_mut_main_hands_the_plan_flags_to_the_import() {
         "src/main.rs no longer passes --plan-out to import::run_saving"
     );
 }
+
+/// Item 50: `--folder` names folders of the snapshot. A name it lacks fails
+/// before the config is read, a name it holds gets as far as the config, and
+/// the flag does not go with `--snippet`, `--apply-plan`, or a lone
+/// `--no-children`.
+#[test]
+fn the_folder_flag_is_checked_against_the_snapshot_before_the_config_is_read() {
+    let snap = fixture("snap_a");
+    let from = snap.to_str().unwrap();
+    let stderr = failure(&import(&[
+        "--tenant", "lab", "--from", from, "--folder", "Nope",
+    ]));
+    assert!(
+        stderr.contains("--folder `Nope` is no folder that") && stderr.contains("Folders: Shared"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("config"), "{stderr}");
+
+    let stderr = failure(&import(&[
+        "--tenant",
+        "lab",
+        "--from",
+        from,
+        "--folder",
+        "Shared",
+        "--no-children",
+    ]));
+    assert!(
+        stderr.contains("cannot read config file") && stderr.contains("config.toml"),
+        "{stderr}"
+    );
+
+    for args in [
+        vec!["--tenant", "lab", "--from", from, "--no-children"],
+        vec![
+            "--tenant",
+            "lab",
+            "--from",
+            from,
+            "--folder",
+            "Shared",
+            "--snippet",
+            "s",
+        ],
+        vec![
+            "--tenant",
+            "lab",
+            "--apply-plan",
+            "plan.json",
+            "--folder",
+            "Shared",
+        ],
+    ] {
+        let out = import(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+}
+
+/// `main` hands the two flags to the import as they were given; the wiring
+/// needs a tenant to observe, so this source scan pins the lines.
+#[test]
+fn main_passes_the_folder_flags_to_the_import() {
+    let main =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+    assert!(
+        main.contains(
+            "                    folders: &folders,\n                    exact_folders: no_children,\n"
+        ),
+        "src/main.rs no longer passes --folder and --no-children into import::Limits"
+    );
+}

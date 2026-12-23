@@ -761,6 +761,112 @@ impl Snapshot {
         self
     }
 
+    /// This snapshot limited to the folders `names` and, unless `exact`,
+    /// the folders below them, as an export with `--folder` would have
+    /// written it (`import --folder`, item 50): only those folders, the
+    /// names as its `filter`, the snippets attached to them or to a folder
+    /// above, and no tenant-level config. Which folder is below which comes
+    /// from the snapshot's folder definitions; the second value is false
+    /// when the folders below were wanted and the snapshot has none, so
+    /// only the named folders were taken. A name the snapshot does not
+    /// hold is an error that lists its folders.
+    pub fn only_folders(mut self, names: &[String], exact: bool) -> Result<(Self, bool)> {
+        if names.is_empty() {
+            return Ok((self, true));
+        }
+        if self.manifest.converted_from.is_some() {
+            bail!(
+                "--folder cannot take folders out of {}, which was converted from a Panorama \
+                 config: its folders hold copies of what the folders above them define. \
+                 Convert the device groups you want with `convert --device-group`",
+                self.shown
+            );
+        }
+        let mut kept: Vec<String> = Vec::new();
+        for name in names {
+            let found = self
+                .manifest
+                .folders
+                .iter()
+                .find(|e| e.name == *name || e.listed_as.as_deref() == Some(name.as_str()));
+            let Some(entry) = found else {
+                let all: Vec<String> = self
+                    .manifest
+                    .folders
+                    .iter()
+                    .map(|e| e.name.clone())
+                    .collect();
+                bail!(
+                    "--folder `{}` is no folder that {} holds; names are case-sensitive. \
+                     Folders: {}",
+                    printable(name),
+                    self.shown,
+                    printable(&all.join(", "))
+                );
+            };
+            if !kept.contains(&entry.name) {
+                kept.push(entry.name.clone());
+            }
+        }
+        let tree = self.folder_tree()?;
+        if let (false, Some(tree)) = (exact, &tree) {
+            for below in tree.below(&kept) {
+                if !kept.contains(&below) {
+                    kept.push(below);
+                }
+            }
+        }
+        // The snippets an export of these folders reads: the ones attached
+        // to one of them or to a folder above it, and the ones with a marker
+        // in a rule listing of one of them (which is how a snippet attached
+        // above shows in a snapshot without folder definitions).
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
+        if let Some(snippets) = &self.manifest.snippets {
+            for folder in &kept {
+                let line = match &tree {
+                    Some(tree) => tree.lineage(folder),
+                    None => vec![folder.as_str()],
+                };
+                for at in line {
+                    let attached = snippets.attached.get(at).into_iter().flatten();
+                    wanted.extend(attached.cloned());
+                }
+            }
+            let rulebases = client::all_collections()
+                .filter(|c| c.rulebase() == Some(client::Rulebase::Pre))
+                .filter(|c| self.manifest.may_hold(c.name));
+            for c in rulebases {
+                for folder in &kept {
+                    for item in self.listing(folder, c.name)?.unwrap_or_default() {
+                        if self.manifest.is_marker(&item, folder) {
+                            wanted.extend(item["name"].as_str().map(str::to_string));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(snippets) = &mut self.manifest.snippets {
+            snippets.exported.retain(|e| wanted.contains(&e.name));
+            snippets.skipped.retain(|name| wanted.contains(name));
+        }
+        self.manifest.folders.retain(|e| kept.contains(&e.name));
+        self.manifest.skipped_folders.retain(|f| kept.contains(f));
+        self.manifest.filter = self
+            .manifest
+            .folders
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        self.manifest.tenant = None;
+        // An export with `--folder` names no snippet: the snippets follow
+        // the folders.
+        self.manifest.snippet_filter = Vec::new();
+        self.left_out.clear();
+        self.filter_children = false;
+        self.covered_below.clear();
+        Ok((self, exact || tree.is_some()))
+    }
+
     pub fn with_lookup_only(mut self, folders: BTreeSet<String>) -> Self {
         self.lookup_only = folders;
         self

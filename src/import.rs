@@ -2751,6 +2751,28 @@ fn plan_pass(
     if deleting > 0 {
         let unchecked =
             format!("so references from it to the {deleting} object(s) to delete were not checked");
+        // An object of a collection that is stored under one folder (an
+        // auto VPN cluster under `All`) can name an object of a folder
+        // below it. A tenant side that was read for some folders only does
+        // not hold such a folder, so those references were not looked at.
+        let mut unread: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for c in client::all_collections().filter(|c| !c.refs.is_empty()) {
+            for folder in c.bound_to {
+                if tree.holds(folder) && live.manifest().folder(folder).is_none() {
+                    unread.entry(folder).or_default().push(c.name);
+                }
+            }
+        }
+        for (folder, collections) in unread {
+            notes.push(format!(
+                "{}: {} was not read for this folder, which this import does not cover, and \
+                 the collections that exist only there ({}) can name objects of the folders \
+                 below it, {unchecked}",
+                printable(folder),
+                live.shown(),
+                collections.join(", ")
+            ));
+        }
         for folder in &live.manifest().skipped_folders {
             notes.push(format!(
                 "{}: {} refused every request for this folder, {unchecked}",
@@ -6871,6 +6893,11 @@ pub struct Limits<'a> {
     /// Print the short forms of the plan, the progress, and the closing
     /// report (`render_brief`, `report_brief`); `-v` turns it off.
     pub brief: bool,
+    /// Import only these folders of the snapshot and, unless
+    /// `exact_folders` is set, the folders below them (`--folder`,
+    /// `--no-children`).
+    pub folders: &'a [String],
+    pub exact_folders: bool,
 }
 
 /// As `run_for` without `--collection`.
@@ -6892,6 +6919,8 @@ pub fn run(
         override_inherited: false,
         use_inherited: false,
         brief: false,
+        folders: &[],
+        exact_folders: false,
     };
     run_for(tenant_name, from, &limits, mode, connect, out, notices)
 }
@@ -6942,7 +6971,17 @@ pub fn run_saving(
         [] => None,
         names => Some(client::select_collections(names).map_err(crate::error::Error::msg)?),
     };
-    let snap = Snapshot::open(Path::new(from))?.renamed(&renames)?;
+    let (snap, with_children) =
+        Snapshot::open(Path::new(from))?.only_folders(limits.folders, limits.exact_folders)?;
+    if !with_children {
+        writeln!(
+            notices,
+            "note: {} does not record which folder is below which, so only the named folders \
+             are imported",
+            snap.shown()
+        )?;
+    }
+    let snap = snap.renamed(&renames)?;
     if let Some(path) = plan_out {
         crate::planfile::prepare(path)?;
     }
@@ -10969,6 +11008,8 @@ mod tests {
                     override_inherited: false,
                     use_inherited: false,
                     brief,
+                    folders: &[],
+                    exact_folders: false,
                 };
                 let (mut out, mut notices) = (Vec::new(), Vec::new());
                 run_for(
@@ -11341,6 +11382,8 @@ mod tests {
                 override_inherited: false,
                 use_inherited: false,
                 brief,
+                folders: &[],
+                exact_folders: false,
             };
             let mut out = Watched::new(t);
             let result = run_for(
@@ -11880,6 +11923,8 @@ mod tests {
                 override_inherited: false,
                 use_inherited: false,
                 brief,
+                folders: &[],
+                exact_folders: false,
             }
         }
 
@@ -12130,6 +12175,8 @@ mod tests {
                 override_inherited: false,
                 use_inherited: false,
                 brief: false,
+                folders: &[],
+                exact_folders: false,
             }
         }
 
@@ -18096,6 +18143,8 @@ mod tests {
                 override_inherited: false,
                 use_inherited: false,
                 brief: false,
+                folders: &[],
+                exact_folders: false,
             };
             let (mut out, mut notices) = (Vec::new(), Vec::new());
             let result = run_for(

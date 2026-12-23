@@ -215,9 +215,19 @@ enum Command {
         /// like `--apply`, or takes `--yes`
         #[arg(long, value_name = "FILE", group = "sends", conflicts_with_all = [
             "from", "map_folders", "collections", "snippets", "with_predefined",
-            "tenant_apis", "override_inherited", "use_inherited",
+            "tenant_apis", "override_inherited", "use_inherited", "folders",
         ])]
         apply_plan: Option<PathBuf>,
+        /// Import only this folder of the snapshot and every folder below
+        /// it (repeatable), as a snapshot that was exported with --folder
+        /// is imported: no tenant-level config, and no folder is created.
+        /// The name must match exactly
+        #[arg(long = "folder", value_name = "NAME", conflicts_with = "snippets")]
+        folders: Vec<String>,
+        /// Import only the folders --folder names, without the folders
+        /// below them
+        #[arg(long, requires = "folders")]
+        no_children: bool,
         /// Import a folder of the snapshot into a tenant folder with another
         /// name (repeatable): <folder in the snapshot>=<folder in the tenant>
         #[arg(long = "map-folder", value_name = "FROM=TO")]
@@ -614,6 +624,8 @@ fn run(command: Command, verbose: bool, load: &dyn Fn() -> Result<Config>) -> Re
             jobs,
             plan_out,
             apply_plan,
+            folders,
+            no_children,
         } => {
             let mut connect = |name: &str| {
                 let cfg = load()?;
@@ -658,6 +670,8 @@ fn run(command: Command, verbose: bool, load: &dyn Fn() -> Result<Config>) -> Re
                     override_inherited,
                     use_inherited,
                     brief: !verbose,
+                    folders: &folders,
+                    exact_folders: no_children,
                 },
                 mode,
                 plan_out.as_deref(),

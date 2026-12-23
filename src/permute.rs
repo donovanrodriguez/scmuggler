@@ -115,6 +115,8 @@ fn import_with(sim: &Sim, from: &Path, apply: bool, snippets: &[String]) -> Impo
         override_inherited: false,
         use_inherited: false,
         brief: false,
+        folders: &[],
+        exact_folders: false,
     };
     let mode = match apply {
         true => Mode::Apply(Consent::Yes),
@@ -4258,6 +4260,985 @@ mod folder_children {
     }
 }
 
+/// Roadmap item 50: `import --folder` takes some folders out of a snapshot
+/// and imports them as a snapshot that was exported with `--folder` is
+/// imported.
+mod import_folder {
+    use super::*;
+
+    fn put(sim: &Sim, folder: &str, name: &str) {
+        sim.know([name.to_string()]);
+        sim.seed(
+            "addresses",
+            Home::folder(folder),
+            &json!({"name": name, "fqdn": "host.example"}),
+        );
+    }
+
+    const TREE: &[(&str, &str)] = &[
+        ("All", ""),
+        ("Mid", "All"),
+        ("Leaf", "Mid"),
+        ("Side", "All"),
+    ];
+
+    fn source() -> Sim {
+        let sim = Sim::new(TREE);
+        put(&sim, "Mid", "in-mid");
+        put(&sim, "Leaf", "in-leaf");
+        put(&sim, "Side", "in-side");
+        sim
+    }
+
+    /// The target lacks what the source has in `Mid`, `Leaf`, and `Side`
+    /// and holds an object of its own in `Leaf` and in `Side`.
+    fn target() -> Sim {
+        let sim = Sim::new(TREE);
+        put(&sim, "Leaf", "extra-leaf");
+        put(&sim, "Side", "extra-side");
+        sim
+    }
+
+    fn import_folders(sim: &Sim, from: &Path, folders: &[&str], exact: bool) -> Imported {
+        let folders: Vec<String> = folders.iter().map(|f| f.to_string()).collect();
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &folders,
+            exact_folders: exact,
+        };
+        let result = import::run_for(
+            "x",
+            from.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            &mut connect_to(sim),
+            &mut out,
+            &mut notices,
+        );
+        Imported {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            notices: String::from_utf8(notices).unwrap(),
+        }
+    }
+
+    /// The operations of a plan, without the header and the notes.
+    fn operations(plan: &str) -> Vec<String> {
+        let op = |l: &&str| {
+            ["create ", "update ", "delete ", "move "]
+                .iter()
+                .any(|p| l.starts_with(p))
+        };
+        plan.lines().filter(op).map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_folder_of_a_full_snapshot_is_imported_like_an_export_of_that_folder() {
+        let whole = Scratch::new("permute-import-folder-whole");
+        export_to(&source(), &whole);
+        let part = Scratch::new("permute-import-folder-part");
+        let mut client = source().client();
+        export::export_with(&mut client, TSG, &part, &["Mid".to_string()], &[], &[])
+            .expect("the export works");
+
+        let from_part = import_into(&target(), &part, false);
+        from_part.result.as_ref().expect("the import works");
+        let run = import_folders(&target(), &whole, &["Mid"], false);
+        run.result.as_ref().expect("the import works");
+        let ops = operations(&run.out);
+        assert_eq!(
+            ops,
+            [
+                "create Mid/addresses/in-mid",
+                "create Leaf/addresses/in-leaf",
+                "delete Leaf/addresses/extra-leaf",
+            ],
+            "{}",
+            run.out
+        );
+        assert_eq!(ops, operations(&from_part.out));
+        // Nothing of the folder that was not named, and nothing of the
+        // tenant level, is planned or said to differ.
+        assert!(!run.out.contains("Side"), "{}", run.out);
+        assert!(!run.out.contains("tenant setup"), "{}", run.out);
+
+        // The named folder alone.
+        let run = import_folders(&target(), &whole, &["Mid"], true);
+        run.result.as_ref().expect("the import works");
+        assert_eq!(
+            operations(&run.out),
+            ["create Mid/addresses/in-mid"],
+            "{}",
+            run.out
+        );
+        assert!(!run.out.contains("extra-leaf"), "{}", run.out);
+
+        // Without the flag the whole snapshot is imported, as before.
+        let all = import_into(&target(), &whole, false);
+        assert!(
+            operations(&all.out).contains(&"delete Side/addresses/extra-side".to_string()),
+            "{}",
+            all.out
+        );
+    }
+
+    #[test]
+    fn a_folder_the_snapshot_lacks_is_an_error_before_the_tenant_is_read() {
+        let whole = Scratch::new("permute-import-folder-unknown");
+        export_to(&source(), &whole);
+        let tenant = target();
+        let run = import_folders(&tenant, &whole, &["Nope\u{1b}"], false);
+        let error = format!("{:#}", run.result.unwrap_err());
+        assert!(
+            error.contains("--folder `Nope\\u{1b}` is no folder that")
+                && error.contains("Folders: All, Mid, Leaf, Side"),
+            "{error}"
+        );
+        assert!(tenant.asked().is_empty(), "{:?}", tenant.asked());
+    }
+}
+
+// Goes into src/permute.rs, right after `mod import_folder { .. }`.
+/// Bug review of item 50: `import --folder` on a full snapshot against an
+/// import of a real `export --folder` snapshot, by the whole plan text.
+mod rev50_bugs {
+    use super::*;
+
+    const OTHER: &str = "other";
+    const TOP: &str = "top";
+    const LOOSE: &str = "loose";
+    const SHIPPED: &str = "shipped";
+
+    fn addr(name: &str, host: &str) -> Value {
+        json!({"name": name, "fqdn": host})
+    }
+
+    fn put(sim: &Sim, home: Home, name: &str, host: &str) {
+        sim.know([name.to_string()]);
+        sim.seed("addresses", home, &addr(name, host));
+    }
+
+    fn rule(name: &str, source: &str) -> Value {
+        let base = security_rules("r", &["inh"], 0).remove(0);
+        named(&with(&base, "source", strs(&[source])), name)
+    }
+
+    fn skeleton() -> Sim {
+        let sim = Sim::new(&[
+            ("All", ""),
+            ("Mid", "All"),
+            ("Leaf", "Mid"),
+            ("Side", "All"),
+        ]);
+        for (suffix, _) in PLACES.iter().take(1) {
+            for (collection, value) in pool(suffix) {
+                sim.know([value["name"].as_str().unwrap().to_string()]);
+                sim.seed(collection, home_of(suffix), &value);
+            }
+        }
+        sim.add_label("lab");
+        sim.describe("Mid", "the middle", "lab");
+        sim.add_snippet(SNIPPET);
+        sim.add_snippet(OTHER);
+        sim.add_snippet(TOP);
+        sim.add_snippet(LOOSE);
+        sim.add_predefined_snippet(SHIPPED);
+        sim
+    }
+
+    fn source() -> Sim {
+        let sim = skeleton();
+        sim.attach("All", SHIPPED);
+        sim.attach("All", TOP);
+        put(&sim, Home::snippet(SHIPPED), "in-shipped", "s.example");
+        put(&sim, Home::snippet(TOP), "in-top", "t.example");
+        put(&sim, Home::snippet(SNIPPET), "in-snip", "a.example");
+        put(&sim, Home::snippet(OTHER), "in-other", "o.example");
+        put(&sim, Home::snippet(LOOSE), "in-loose", "l.example");
+        put(&sim, Home::folder("All"), "in-all", "all.example");
+        put(&sim, Home::folder("Mid"), "in-mid", "mid.example");
+        put(&sim, Home::folder("Mid"), "mid-two", "mid2.example");
+        put(&sim, Home::folder("Leaf"), "in-leaf", "leaf.example");
+        put(&sim, Home::folder("Side"), "in-side", "side.example");
+        let seed = |home: Home, r: Value| sim.seed("security-rules", home, &r);
+        seed(Home::snippet(SNIPPET), rule("snip-rule", "in-snip"));
+        seed(Home::snippet(TOP), rule("top-rule", "in-top"));
+        seed(Home::folder("Mid"), rule("mid-a", "in-mid"));
+        sim.attach("Mid", SNIPPET);
+        seed(Home::folder("Mid"), rule("mid-b", "in-snip"));
+        seed(Home::folder("Mid"), rule("mid-c", "in-all"));
+        seed(Home::folder("Leaf"), rule("leaf-a", "in-leaf"));
+        seed(Home::folder("Leaf"), rule("leaf-b", "in-top"));
+        seed(Home::folder("Side"), rule("side-a", "in-side"));
+        sim.attach("Side", OTHER);
+        sim
+    }
+
+    /// The same tenant with other content in every place.
+    fn target() -> Sim {
+        let sim = skeleton();
+        sim.attach("All", SHIPPED);
+        sim.attach("All", TOP);
+        put(&sim, Home::snippet(SHIPPED), "in-shipped", "s.example");
+        put(&sim, Home::snippet(TOP), "in-top", "changed.example");
+        put(&sim, Home::snippet(SNIPPET), "in-snip", "changed.example");
+        put(&sim, Home::snippet(SNIPPET), "snip-extra", "x.example");
+        put(&sim, Home::snippet(OTHER), "other-extra", "x.example");
+        put(&sim, Home::snippet(LOOSE), "loose-extra", "x.example");
+        put(&sim, Home::folder("All"), "in-all", "changed.example");
+        put(&sim, Home::folder("All"), "all-extra", "x.example");
+        put(&sim, Home::folder("Mid"), "in-mid", "changed.example");
+        put(&sim, Home::folder("Mid"), "mid-extra", "x.example");
+        put(&sim, Home::folder("Leaf"), "leaf-extra", "x.example");
+        put(&sim, Home::folder("Side"), "side-extra", "x.example");
+        let seed = |home: Home, r: Value| sim.seed("security-rules", home, &r);
+        seed(Home::snippet(SNIPPET), rule("snip-other-rule", "in-snip"));
+        seed(Home::folder("Mid"), rule("mid-c", "in-all"));
+        seed(Home::folder("Mid"), rule("mid-a", "in-mid"));
+        sim.attach("Mid", SNIPPET);
+        seed(Home::folder("Mid"), rule("mid-x", "in-mid"));
+        seed(Home::folder("Leaf"), rule("leaf-x", "in-mid"));
+        seed(Home::folder("Side"), rule("side-x", "in-all"));
+        sim.attach("Side", OTHER);
+        sim
+    }
+
+    struct Flags<'a> {
+        folders: &'a [&'a str],
+        exact: bool,
+        map: &'a [&'a str],
+        collections: &'a [&'a str],
+        with_predefined: bool,
+    }
+
+    fn import_as(sim: &Sim, from: &Path, flags: &Flags) -> Imported {
+        let folders: Vec<String> = flags.folders.iter().map(|f| f.to_string()).collect();
+        let map: Vec<String> = flags.map.iter().map(|f| f.to_string()).collect();
+        let collections: Vec<String> = flags.collections.iter().map(|f| f.to_string()).collect();
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &map,
+            collections: &collections,
+            snippets: &[],
+            with_predefined: flags.with_predefined,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &folders,
+            exact_folders: flags.exact,
+        };
+        let result = import::run_for(
+            "x",
+            from.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            &mut connect_to(sim),
+            &mut out,
+            &mut notices,
+        );
+        let path = from.to_str().unwrap();
+        let clean = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap().replace(path, "<SNAP>");
+        Imported {
+            result,
+            out: clean(out),
+            notices: clean(notices),
+        }
+    }
+
+    /// Exports `source()` whole and with `--folder` for `folders`, imports
+    /// both into `target()` (the whole one with `import --folder`), and
+    /// returns the two runs: the narrowed one first.
+    fn both(
+        name: &str,
+        folders: &[&str],
+        exact: bool,
+        predefined: bool,
+        map: &[&str],
+        collections: &[&str],
+    ) -> (Imported, Imported) {
+        let whole = Scratch::new(&format!("permute-rev50-{name}-whole"));
+        let part = Scratch::new(&format!("permute-rev50-{name}-part"));
+        let only: Vec<String> = folders.iter().map(|f| f.to_string()).collect();
+        let run = |out: &Path, only: &[String]| {
+            let src = source();
+            let mut client = src.client();
+            match (exact && !only.is_empty(), predefined) {
+                (true, _) => export::export_exact_of(&mut client, TSG, out, only, &[]),
+                (false, true) => export::export_with(&mut client, TSG, out, only, &[], &[]),
+                (false, false) => export::export_default(&mut client, TSG, out, only, &[], &[]),
+            }
+            .expect("the export works");
+        };
+        run(&whole, &[]);
+        run(&part, &only);
+        let (first, second) = (target(), target());
+        let narrowed = import_as(
+            &first,
+            &whole,
+            &Flags {
+                folders,
+                exact,
+                map,
+                collections,
+                with_predefined: false,
+            },
+        );
+        let real = import_as(
+            &second,
+            &part,
+            &Flags {
+                folders: &[],
+                exact: false,
+                map,
+                collections,
+                with_predefined: false,
+            },
+        );
+        if narrowed.result.is_ok() && real.result.is_ok() {
+            assert_eq!(first.asked(), second.asked(), "the requests differ");
+        }
+        (narrowed, real)
+    }
+
+    fn same(narrowed: &Imported, real: &Imported) {
+        match (&narrowed.result, &real.result) {
+            (Ok(()), Ok(())) => {}
+            (Err(a), Err(b)) => {
+                assert_eq!(format!("{a:#}"), format!("{b:#}"));
+                return;
+            }
+            (a, b) => panic!("narrowed: {a:?}\nreal: {b:?}"),
+        }
+        assert!(
+            narrowed.out == real.out,
+            "--- import --folder of the whole snapshot\n{}\n--- import of export --folder\n{}",
+            narrowed.out,
+            real.out
+        );
+        assert!(
+            narrowed.notices == real.notices,
+            "--- notices, import --folder\n{}\n--- notices, export --folder\n{}",
+            narrowed.notices,
+            real.notices
+        );
+    }
+
+    #[test]
+    fn rev50_ok_equivalence_with_children_and_predefined_content() {
+        let (a, b) = both("kids-pre", &["Mid"], false, true, &[], &[]);
+        assert!(a.out.contains("create Mid/addresses/mid-two"), "{}", a.out);
+        same(&a, &b);
+    }
+
+    #[test]
+    fn rev50_ok_equivalence_with_children_without_predefined_content() {
+        let (a, b) = both("kids-def", &["Mid"], false, false, &[], &[]);
+        same(&a, &b);
+    }
+
+    #[test]
+    fn rev50_ok_equivalence_exact() {
+        let (a, b) = both("exact-pre", &["Mid"], true, true, &[], &[]);
+        same(&a, &b);
+    }
+
+    #[test]
+    fn rev50_ok_equivalence_of_a_leaf_a_side_and_two_folders() {
+        for (i, folders) in [
+            &["Leaf"][..],
+            &["Side"],
+            &["Side", "Leaf"],
+            &["Leaf", "Mid", "Mid"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (a, b) = both(&format!("sel{i}"), folders, false, false, &[], &[]);
+            same(&a, &b);
+        }
+    }
+
+    #[test]
+    fn rev50_ok_equivalence_with_map_folder_and_collection() {
+        let (a, b) = both("map", &["Mid"], true, true, &["Mid=Side"], &[]);
+        same(&a, &b);
+        let (a, b) = both("coll", &["Mid"], false, false, &[], &["addresses"]);
+        same(&a, &b);
+        let (a, b) = both("rules", &["Mid"], false, false, &[], &["security-rules"]);
+        same(&a, &b);
+    }
+    fn plain(folders: &'static [&'static str], exact: bool) -> Flags<'static> {
+        Flags {
+            folders,
+            exact,
+            map: &[],
+            collections: &[],
+            with_predefined: false,
+        }
+    }
+
+    /// A snapshot of `Mid`, `Side`, and the snippet `snip` (`export --folder
+    /// Mid --folder Side --snippet snip`), narrowed to one folder, against
+    /// an export of that folder alone.
+    fn from_a_snapshot_with_a_snippet_filter(name: &str, folder: &'static [&'static str]) {
+        let whole = Scratch::new(&format!("permute-rev50-{name}-whole"));
+        let part = Scratch::new(&format!("permute-rev50-{name}-part"));
+        let src = source();
+        let only = ["Mid".to_string(), "Side".to_string()];
+        export::export_with(&mut src.client(), TSG, &whole, &only, &[], &[SNIPPET])
+            .expect("the export works");
+        let src = source();
+        let only = [folder[0].to_string()];
+        export::export_exact_of(&mut src.client(), TSG, &part, &only, &[])
+            .expect("the export works");
+        let (first, second) = (target(), target());
+        let narrowed = import_as(&first, &whole, &plain(folder, true));
+        let real = import_as(&second, &part, &plain(&[], false));
+        same(&narrowed, &real);
+        assert_eq!(first.asked(), second.asked(), "the requests differ");
+    }
+
+    #[test]
+    fn rev50_bug_a_snapshot_with_a_snippet_filter_writes_into_no_snippet() {
+        from_a_snapshot_with_a_snippet_filter("sf-mid", &["Mid"]);
+    }
+
+    #[test]
+    fn rev50_bug_a_snapshot_with_a_snippet_filter_reads_no_other_folder() {
+        from_a_snapshot_with_a_snippet_filter("sf-side", &["Side"]);
+    }
+
+    /// A snapshot that is itself an export of `Mid` and below (it has no
+    /// folder definitions), narrowed to `Leaf`, and an export of `Leaf`.
+    fn leaf_of_a_folder_export(name: &str, exact: bool) -> (Imported, Imported) {
+        let whole = Scratch::new(&format!("permute-rev50-{name}-whole"));
+        let part = Scratch::new(&format!("permute-rev50-{name}-part"));
+        let only = ["Mid".to_string()];
+        export::export_with(&mut source().client(), TSG, &whole, &only, &[], &[])
+            .expect("the export works");
+        let only = ["Leaf".to_string()];
+        export::export_exact_of(&mut source().client(), TSG, &part, &only, &[])
+            .expect("the export works");
+        let narrowed = import_as(&target(), &whole, &plain(&["Leaf"], exact));
+        let real = import_as(&target(), &part, &plain(&[], false));
+        (narrowed, real)
+    }
+
+    /// An export of `Leaf` holds the snippets attached to `Mid` and `All`.
+    /// The narrowed snapshot must keep them too, although it has no tree to
+    /// say which folder is above `Leaf`.
+    #[test]
+    fn rev50_bug_a_folder_of_a_folder_export_keeps_the_snippets_from_above() {
+        let (narrowed, real) = leaf_of_a_folder_export("ff", true);
+        same(&narrowed, &real);
+    }
+
+    /// With the children wanted and no tree the note is printed once, and
+    /// with `--no-children` it is not; the operations are those of an
+    /// export of the folder.
+    #[test]
+    fn rev50_ok_the_note_is_printed_once_and_only_when_the_children_were_wanted() {
+        let ops = |run: &Imported| -> Vec<String> {
+            let lines = run.out.lines().filter(|l| !l.starts_with("? "));
+            lines
+                .filter(|l| !l.starts_with("plan: "))
+                .map(str::to_string)
+                .collect()
+        };
+        let note = "does not record which folder is below which";
+        let (narrowed, real) = leaf_of_a_folder_export("note", false);
+        assert_eq!(ops(&narrowed), ops(&real));
+        assert_eq!(
+            narrowed.notices.matches(note).count(),
+            1,
+            "{}",
+            narrowed.notices
+        );
+        let (narrowed, real) = leaf_of_a_folder_export("no-note", true);
+        assert_eq!(ops(&narrowed), ops(&real));
+        assert_eq!(
+            narrowed.notices.matches(note).count(),
+            0,
+            "{}",
+            narrowed.notices
+        );
+    }
+
+    /// The target lacks the named folder, or a folder below it.
+    #[test]
+    fn rev50_ok_a_target_without_the_folders() {
+        for (i, tree) in [
+            &[("All", ""), ("Side", "All")][..],
+            &[("All", ""), ("Mid", "All"), ("Side", "All")],
+            &[
+                ("All", ""),
+                ("Mid", "All"),
+                ("Leaf", "Mid"),
+                ("New", "Mid"),
+                ("Side", "All"),
+            ],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let whole = Scratch::new(&format!("permute-rev50-lack{i}-whole"));
+            let part = Scratch::new(&format!("permute-rev50-lack{i}-part"));
+            let only = ["Mid".to_string()];
+            export::export_default(&mut source().client(), TSG, &whole, &[], &[], &[])
+                .expect("the export works");
+            export::export_default(&mut source().client(), TSG, &part, &only, &[], &[])
+                .expect("the export works");
+            let make = || {
+                let sim = Sim::new(tree);
+                sim.add_snippet(SNIPPET);
+                put(&sim, Home::folder("All"), "in-all", "changed.example");
+                put(&sim, Home::folder("Side"), "side-extra", "x.example");
+                if i == 2 {
+                    put(&sim, Home::folder("New"), "in-new", "x.example");
+                }
+                sim
+            };
+            let (first, second) = (make(), make());
+            let narrowed = import_as(&first, &whole, &plain(&["Mid"], false));
+            let real = import_as(&second, &part, &plain(&[], false));
+            same(&narrowed, &real);
+            assert_eq!(first.asked(), second.asked(), "the requests differ");
+        }
+    }
+}
+
+/// Security review of roadmap item 50 (`import --folder`): the flag must
+/// never widen what an import writes, and must not check a delete less
+/// than the operator is told.
+mod rev50_sec {
+    use super::*;
+
+    fn put(sim: &Sim, home: Home, name: &str) {
+        sim.know([name.to_string()]);
+        sim.seed(
+            "addresses",
+            home,
+            &json!({"name": name, "fqdn": "host.example"}),
+        );
+    }
+
+    fn rule(name: &str, source: &str) -> Value {
+        let base = security_rules("r", &["inh"], 0).remove(0);
+        named(&with(&base, "source", strs(&[source])), name)
+    }
+
+    const TREE: &[(&str, &str)] = &[
+        ("All", ""),
+        ("Mid", "All"),
+        ("Leaf", "Mid"),
+        ("Side", "All"),
+    ];
+
+    /// A custom snippet attached to `Mid`, with an address and a rule in
+    /// the snippet and in each of `Mid` and `Leaf`, all named with `tag`.
+    fn world(tag: &str) -> Sim {
+        let sim = Sim::new(TREE);
+        sim.add_snippet("sm");
+        sim.attach("Mid", "sm");
+        for f in ["Mid", "Leaf"] {
+            put(&sim, Home::folder(f), &format!("{tag}-{f}"));
+        }
+        put(&sim, Home::snippet("sm"), &format!("{tag}-sm"));
+        sim.seed(
+            "security-rules",
+            Home::snippet("sm"),
+            &rule(&format!("{tag}-rule-sm"), &format!("{tag}-sm")),
+        );
+        sim
+    }
+
+    fn import_folders(sim: &Sim, from: &Path, folders: &[&str]) -> Imported {
+        let folders: Vec<String> = folders.iter().map(|f| f.to_string()).collect();
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &folders,
+            exact_folders: false,
+        };
+        let result = import::run_for(
+            "x",
+            from.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            &mut connect_to(sim),
+            &mut out,
+            &mut notices,
+        );
+        Imported {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            notices: String::from_utf8(notices).unwrap(),
+        }
+    }
+
+    fn operations(plan: &str) -> Vec<String> {
+        let op = |l: &&str| {
+            ["create ", "update ", "delete ", "move "]
+                .iter()
+                .any(|p| l.starts_with(p))
+        };
+        plan.lines().filter(op).map(str::to_string).collect()
+    }
+
+    /// `docs/commands.md` says of `import --folder`: "it writes into no
+    /// snippet". A snapshot that was exported with `--folder Mid --snippet
+    /// sm` keeps its `snippet_filter` through `Snapshot::only_folders`, so
+    /// the tenant is read for that snippet with its definition, the
+    /// narrowed snapshot still holds the snippet's files, and the plan of
+    /// `import --folder Mid` creates and DELETES inside the snippet.
+    #[test]
+    fn rev50_sec_a_folder_import_writes_into_no_snippet_of_a_snapshot_limited_with_snippet() {
+        let source = world("src");
+        let target = world("tgt");
+
+        // Control: from a snapshot of everything no snippet is written.
+        let whole = Scratch::new("rev50-sec-snippet-whole");
+        export_to(&source, &whole);
+        let run = import_folders(&target, &whole, &["Mid"]);
+        run.result.as_ref().expect("the import works");
+        let ops = operations(&run.out);
+        assert!(
+            ops.contains(&"delete Mid/addresses/tgt-Mid".to_string()),
+            "{}",
+            run.out
+        );
+        assert!(!ops.iter().any(|l| l.contains(" snippet ")), "{}", run.out);
+
+        let part = Scratch::new("rev50-sec-snippet-part");
+        let mut client = source.client();
+        export::export_with(&mut client, TSG, &part, &["Mid".to_string()], &[], &["sm"])
+            .expect("the export works");
+        let run = import_folders(&target, &part, &["Mid"]);
+        run.result.as_ref().expect("the import works");
+        let ops = operations(&run.out);
+        assert!(
+            ops.contains(&"delete Mid/addresses/tgt-Mid".to_string()),
+            "{}",
+            run.out
+        );
+        let in_snippets: Vec<&String> = ops.iter().filter(|l| l.contains(" snippet ")).collect();
+        assert!(
+            in_snippets.is_empty(),
+            "import --folder Mid plans operations in a snippet: {in_snippets:#?}"
+        );
+    }
+
+    /// An object of a collection that is stored under a folder above (an
+    /// auto VPN cluster, under `All`) names a logical router of `Mid`. An
+    /// import of the whole snapshot refuses the delete of that router. With
+    /// `--folder Mid` only `Mid` and the folders below it are read, the
+    /// cluster is never seen, and the delete is planned without a word.
+    /// The plan must fail as the whole import does, or say in a `?` note
+    /// that references from the folders above were not checked.
+    #[test]
+    fn rev50_sec_a_delete_that_an_object_stored_above_the_folder_names_is_not_planned_unchecked() {
+        let cluster = json!({
+            "name": "cl",
+            "gateways": [{"name": "gw", "logical_router": "lr"}],
+        });
+        let source = Sim::new(TREE);
+        source.know(["lr".to_string()]);
+        source.seed("auto-vpn-clusters", Home::folder("All"), &cluster);
+        let target = source.fork();
+        target.seed(
+            "logical-routers",
+            Home::folder("Mid"),
+            &json!({"name": "lr"}),
+        );
+        let whole = Scratch::new("rev50-sec-cluster-whole");
+        export_to(&source, &whole);
+
+        // Control: the import of the whole snapshot refuses the delete.
+        let all = import_into(&target, &whole, false);
+        let error = format!("{:#}", all.result.expect_err("the delete is refused"));
+        assert!(
+            error.contains("cannot delete Mid/logical-routers/lr")
+                && error.contains("All/auto-vpn-clusters/cl"),
+            "{error}"
+        );
+
+        let run = import_folders(&target, &whole, &["Mid"]);
+        let refused = match &run.result {
+            Err(e) => format!("{e:#}").contains("cannot delete Mid/logical-routers/lr"),
+            Ok(()) => false,
+        };
+        let noted = run
+            .notes()
+            .iter()
+            .any(|l| l.contains("not checked") || l.contains("auto-vpn-clusters"));
+        assert!(
+            refused || noted,
+            "the delete of a router that All/auto-vpn-clusters/cl names is planned with no \
+             refusal and no note:\n{}",
+            run.out
+        );
+    }
+}
+
+// Goes into src/permute.rs, right after the closing brace of `mod import_folder`.
+/// Mutation review of item 50 (`import --folder`): what the two tests of
+/// `import_folder` do not pin of `Snapshot::only_folders` and of its call.
+mod rev50_mut {
+    use super::*;
+
+    const TREE: &[(&str, &str)] = &[
+        ("All", ""),
+        ("Mid", "All"),
+        ("Leaf", "Mid"),
+        ("Side", "All"),
+    ];
+
+    fn put(sim: &Sim, home: Home, name: &str) {
+        sim.know([name.to_string()]);
+        sim.seed(
+            "addresses",
+            home,
+            &json!({"name": name, "fqdn": "host.example"}),
+        );
+    }
+
+    /// A snippet on the root, one on `Mid`, and one on `Side`, each with an
+    /// address, and an address in every folder but the root.
+    fn source() -> Sim {
+        let sim = Sim::new(TREE);
+        for (snippet, folder) in [("on-all", "All"), ("on-mid", "Mid"), ("on-side", "Side")] {
+            sim.add_snippet(snippet);
+            sim.attach(folder, snippet);
+            put(&sim, Home::snippet(snippet), &format!("of-{snippet}"));
+        }
+        put(&sim, Home::folder("Mid"), "in-mid");
+        put(&sim, Home::folder("Leaf"), "in-leaf");
+        put(&sim, Home::folder("Side"), "in-side");
+        sim
+    }
+
+    /// The source with other content in the snippets and the folders.
+    fn target() -> Sim {
+        let sim = Sim::new(TREE);
+        for (snippet, folder) in [("on-all", "All"), ("on-mid", "Mid"), ("on-side", "Side")] {
+            sim.add_snippet(snippet);
+            sim.attach(folder, snippet);
+            put(&sim, Home::snippet(snippet), &format!("extra-{snippet}"));
+        }
+        put(&sim, Home::folder("Leaf"), "extra-leaf");
+        put(&sim, Home::folder("Side"), "extra-side");
+        sim
+    }
+
+    fn import_folders(sim: &Sim, from: &Path, folders: &[&str], exact: bool) -> Imported {
+        let folders: Vec<String> = folders.iter().map(|f| f.to_string()).collect();
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &folders,
+            exact_folders: exact,
+        };
+        let result = import::run_for(
+            "x",
+            from.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            &mut connect_to(sim),
+            &mut out,
+            &mut notices,
+        );
+        Imported {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            notices: String::from_utf8(notices).unwrap(),
+        }
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    fn narrowed(dir: &Path, names: &[&str], exact: bool) -> (Snapshot, bool) {
+        Snapshot::open(dir)
+            .expect("the snapshot opens")
+            .only_folders(&strings(names), exact)
+            .expect("the folders are in the snapshot")
+    }
+
+    fn exported(snap: &Snapshot) -> Vec<&str> {
+        let snippets = snap.manifest().snippets.as_ref().expect("snippet data");
+        snippets.exported.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    fn folders(snap: &Snapshot) -> Vec<&str> {
+        let folders = snap.manifest().folders.iter();
+        folders.map(|e| e.name.as_str()).collect()
+    }
+
+    /// The whole plan (operations, notes, and count line) and the notices
+    /// of `import --folder Mid` from a full snapshot are those of an import
+    /// of `export --folder Mid`, in a tenant with snippets on the folder,
+    /// above it, and beside it. Only the name of the snapshot differs.
+    #[test]
+    fn rev50_mut_the_whole_plan_of_a_named_folder_is_that_of_an_export_of_it() {
+        let whole = Scratch::new("permute-rev50-mut-whole");
+        export_to(&source(), &whole);
+        let part = Scratch::new("permute-rev50-mut-part");
+        let mut client = source().client();
+        export::export_with(&mut client, TSG, &part, &strings(&["Mid"]), &[], &[])
+            .expect("the export works");
+
+        let from_part = import_into(&target(), &part, false);
+        from_part.result.as_ref().expect("the import works");
+        let run = import_folders(&target(), &whole, &["Mid"], false);
+        run.result.as_ref().expect("the import works");
+        let same = |text: &str, dir: &Path| text.replace(dir.to_str().unwrap(), "<snapshot>");
+        assert_eq!(same(&run.out, &whole), same(&from_part.out, &part));
+        assert!(run.out.contains("in-mid"), "{}", run.out);
+        assert!(!run.out.contains("on-side"), "{}", run.out);
+        // A snapshot with folder definitions gets no note about the
+        // folders below.
+        assert_eq!(same(&run.notices, &whole), same(&from_part.notices, &part));
+        assert!(
+            !run.notices
+                .contains("does not record which folder is below which"),
+            "{}",
+            run.notices
+        );
+    }
+
+    /// The narrowed manifest holds the snippets attached to a kept folder
+    /// or to a folder above it, and no other.
+    #[test]
+    fn rev50_mut_the_snippets_of_the_named_folders_and_of_the_folders_above_are_kept() {
+        let whole = Scratch::new("permute-rev50-mut-snippets");
+        export_to(&source(), &whole);
+        let (all, _) = narrowed(&whole, &[], false);
+        assert_eq!(exported(&all), ["on-all", "on-mid", "on-side"]);
+
+        let (snap, with_children) = narrowed(&whole, &["Leaf"], false);
+        assert!(with_children);
+        assert_eq!(folders(&snap), ["Leaf"]);
+        assert_eq!(exported(&snap), ["on-all", "on-mid"]);
+        assert_eq!(snap.manifest().filter, ["Leaf"]);
+        assert!(snap.manifest().tenant.is_none());
+
+        let (snap, _) = narrowed(&whole, &["Side"], true);
+        assert_eq!(exported(&snap), ["on-all", "on-side"]);
+
+        // A name given twice, and a folder named next to its parent, are
+        // one folder each.
+        let (snap, _) = narrowed(&whole, &["Mid", "Leaf", "Mid"], false);
+        assert_eq!(folders(&snap), ["Mid", "Leaf"]);
+        assert_eq!(snap.manifest().filter, ["Mid", "Leaf"]);
+    }
+
+    /// A folder can be named by the name the tenant's listing gives it, the
+    /// filter then holds its config name, and the skipped folders and
+    /// skipped snippets of the manifest are narrowed with the rest.
+    #[test]
+    fn rev50_mut_a_listed_name_and_the_skipped_entries_follow_the_named_folders() {
+        let whole = Scratch::new("permute-rev50-mut-listed");
+        export_to(&source(), &whole);
+        let mut manifest = snapshot::read_manifest(&whole).unwrap();
+        let mid = manifest.folders.iter_mut().find(|e| e.name == "Mid");
+        mid.unwrap().listed_as = Some("Listed Mid".to_string());
+        manifest.skipped_folders = strings(&["Gone", "Leaf"]);
+        manifest.folders.retain(|e| e.name != "Leaf");
+        let snippets = manifest.snippets.as_mut().unwrap();
+        snippets.exported.retain(|e| e.name == "on-all");
+        snippets.skipped = strings(&["on-mid", "on-side"]);
+        snapshot::write_manifest(&whole, &manifest).unwrap();
+        for dir in ["Leaf", "snippets/on-mid", "snippets/on-side"] {
+            let _ = std::fs::remove_dir_all(whole.join(dir));
+        }
+
+        let (snap, _) = narrowed(&whole, &["Listed Mid"], true);
+        assert_eq!(folders(&snap), ["Mid"]);
+        assert_eq!(snap.manifest().filter, ["Mid"]);
+        assert!(snap.manifest().skipped_folders.is_empty());
+        assert_eq!(exported(&snap), ["on-all"]);
+        assert_eq!(
+            snap.manifest().snippets.as_ref().unwrap().skipped,
+            ["on-mid"]
+        );
+    }
+
+    /// A converted snapshot is refused, before the tenant is asked anything.
+    #[test]
+    fn rev50_mut_a_converted_snapshot_is_refused_before_the_tenant_is_read() {
+        let whole = Scratch::new("permute-rev50-mut-converted");
+        export_to(&source(), &whole);
+        let mut manifest = snapshot::read_manifest(&whole).unwrap();
+        manifest.converted_from = Some("panorama".to_string());
+        snapshot::write_manifest(&whole, &manifest).unwrap();
+        let tenant = target();
+        let run = import_folders(&tenant, &whole, &["Mid"], false);
+        let error = format!("{:#}", run.result.unwrap_err());
+        assert!(
+            error.contains("--folder cannot take folders out of")
+                && error.contains("converted from a Panorama config"),
+            "{error}"
+        );
+        assert!(tenant.asked().is_empty(), "{:?}", tenant.asked());
+        // Without the flag the same snapshot gets past that point.
+        let run = import_folders(&tenant, &whole, &[], false);
+        let error = run
+            .result
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(!error.contains("--folder cannot"), "{error}");
+    }
+
+    /// A snapshot without folder definitions gives the named folders alone
+    /// and says so once; with the exact form nothing is said.
+    #[test]
+    fn rev50_mut_a_snapshot_without_a_tree_says_that_only_the_named_folders_are_imported() {
+        let part = Scratch::new("permute-rev50-mut-no-tree");
+        let mut client = source().client();
+        export::export_with(&mut client, TSG, &part, &strings(&["Mid"]), &[], &[])
+            .expect("the export works");
+        let note = "does not record which folder is below which, so only the named folders \
+                    are imported";
+
+        let (snap, with_children) = narrowed(&part, &["Mid"], false);
+        assert!(!with_children);
+        assert_eq!(folders(&snap), ["Mid"]);
+        let (_, with_children) = narrowed(&part, &["Mid"], true);
+        assert!(with_children);
+
+        let run = import_folders(&target(), &part, &["Mid"], false);
+        run.result.as_ref().expect("the import works");
+        assert_eq!(run.notices.matches(note).count(), 1, "{}", run.notices);
+        assert!(run.notices.contains("note: "), "{}", run.notices);
+        assert!(!run.out.contains("in-leaf"), "{}", run.out);
+
+        let run = import_folders(&target(), &part, &["Mid"], true);
+        run.result.as_ref().expect("the import works");
+        assert!(!run.notices.contains(note), "{}", run.notices);
+    }
+}
+
 /// Roadmap item 32: what SCM ships with is left out by default. The tenant
 /// has a predefined snippet attached to the root, with objects and a rule,
 /// next to a custom snippet and objects of its own that name the shipped
@@ -4363,6 +5344,8 @@ mod predefined {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         };
         let mode = match apply {
             true => Mode::Apply(Consent::Yes),

@@ -869,6 +869,31 @@ folder, the plan prints one `?` line and leaves it as it is. A child folder
 of the mapped folder that the tenant lacks is still created, below the
 target, and the plan prints that create.
 
+`--folder NAME` (repeatable) imports only that folder of the snapshot and
+every folder below it, and `--no-children` only the named folders:
+
+```
+scmuggler import --tenant lab --from ./snapshots/prod --folder "Branch Offices"
+scmuggler import --tenant lab --from ./snapshots/prod --folder "Branch Offices" --no-children
+```
+
+The result is what an import of `export --folder` gives. The plan covers
+the objects and rules of those folders. It holds nothing of the tenant
+level (labels, snippet and folder definitions, the product APIs), it
+creates no folder (a folder the tenant lacks gets a `?` line), and it writes
+into no snippet. The tenant is read for those folders and the folders below
+them. When the plan deletes something, a `?` line names each folder above
+that was not read and whose own collections can name objects below it (an
+auto VPN cluster under `All`, for example), because those references were
+not checked. Which folder is below which comes from the snapshot's folder
+definitions; a snapshot without them (one that was itself exported with
+`--folder`) gives the named folders alone, with a note on stderr. A name the
+snapshot does not hold is an error before the tenant is read. The names are
+the snapshot's own, so a `--map-folder` that renames one of them applies
+afterwards. `--folder` does not go together with `--snippet`, and a snapshot
+that `convert` wrote is refused: convert the device groups you want with
+`convert --device-group`.
+
 The body under a `create` or `update` line is the body of the request. Most
 collections carry the folder in that body. For the ones that send it as a
 query parameter or not at all, the body has no `folder` line and the

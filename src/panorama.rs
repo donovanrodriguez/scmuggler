@@ -9260,6 +9260,8 @@ mod tests {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -9301,6 +9303,8 @@ mod tests {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -9749,6 +9753,8 @@ mod tests {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -10835,6 +10841,8 @@ mod tests {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -10921,6 +10929,8 @@ mod tests {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -12644,6 +12654,8 @@ mod review25 {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -14092,6 +14104,8 @@ mod sec_review_1215 {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -14971,6 +14985,8 @@ mod inherited33 {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         }
     }
 
@@ -15170,6 +15186,8 @@ mod inherited33 {
             override_inherited: true,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
             ..plain()
         };
         let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
@@ -15485,6 +15503,8 @@ mod inherited33 {
             override_inherited: true,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
             ..plain()
         };
         let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
@@ -15596,6 +15616,8 @@ mod inherited33 {
             let used = Limits {
                 use_inherited: true,
                 brief: false,
+                folders: &[],
+                exact_folders: false,
                 ..plain()
             };
             let plan = import_of(&sim, &dir, Mode::DryRun, &used);
@@ -15818,6 +15840,8 @@ mod inherited33 {
                 Limits {
                     use_inherited: true,
                     brief: false,
+                    folders: &[],
+                    exact_folders: false,
                     ..plain()
                 },
             ] {
@@ -16647,6 +16671,8 @@ mod inherited33 {
                 Mode::DryRun,
                 &Limits {
                     brief: true,
+                    folders: &[],
+                    exact_folders: false,
                     ..plain()
                 },
             );
@@ -17527,6 +17553,8 @@ mod inherited33 {
             Limits {
                 use_inherited: true,
                 brief: false,
+                folders: &[],
+                exact_folders: false,
                 ..plain()
             }
         }
@@ -17666,6 +17694,8 @@ mod inherited33 {
             Limits {
                 use_inherited: true,
                 brief: false,
+                folders: &[],
+                exact_folders: false,
                 ..plain()
             }
         }
@@ -17800,6 +17830,8 @@ mod inherited33 {
         let limits = Limits {
             use_inherited: true,
             brief: false,
+            folders: &[],
+            exact_folders: false,
             ..plain()
         };
         let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
@@ -17824,6 +17856,8 @@ mod inherited33 {
             override_inherited: true,
             use_inherited: true,
             brief: false,
+            folders: &[],
+            exact_folders: false,
             ..plain()
         };
         let (mut out, mut notices) = (Vec::new(), Vec::new());
@@ -20888,6 +20922,8 @@ mod paths33 {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         };
         let run = |mode: Mode| {
             let (mut out, mut notices) = (Vec::new(), Vec::new());
@@ -20953,6 +20989,8 @@ mod paths33 {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         };
         let (mut out, mut notices) = (Vec::new(), Vec::new());
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
@@ -21140,6 +21178,8 @@ mod sec33_paths {
             override_inherited: false,
             use_inherited: false,
             brief: false,
+            folders: &[],
+            exact_folders: false,
         };
         let (mut out, mut notices) = (Vec::new(), Vec::new());
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
