@@ -452,6 +452,44 @@ pub struct Plan {
     /// Lines about what a planned request holds besides the body the plan
     /// prints. Each is printed as a `note:` line; none leaves anything out.
     pub info: Vec<String>,
+    /// The notes that ask nothing of the reader, by their text, with what
+    /// they are about. The short plan counts them and does not list them.
+    pub quiet: BTreeMap<String, Quiet>,
+}
+
+/// Why a note of a plan needs no action (`Plan::quiet`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Quiet {
+    /// Data the snapshot does not hold, which the comparison left out.
+    NotCompared,
+    /// Objects the tenant already has with the same content.
+    AlreadyThere,
+}
+
+/// True when `why` says that the snapshot of an import (side B) does not
+/// hold the data, so nothing of the snapshot was left out of the plan. Any
+/// other reason (the tenant did not list something, a folder was skipped or
+/// renamed, rule order was not recorded) may leave part of the snapshot
+/// unwritten and stays a note the short plan shows.
+fn snapshot_lacks(why: &diff::Why) -> bool {
+    use diff::Why;
+    match why {
+        Why::OnlyInOther(..) => true,
+        Why::FolderNotSelected(side)
+        | Why::FolderInNoSnippetExport(side)
+        | Why::FolderBeforeDiscovery(side)
+        | Why::Collection(_, side)
+        | Why::SnippetsNotExported(side)
+        | Why::SnippetsNotConverted(side)
+        | Why::SnippetsNotSelected(side)
+        | Why::SnippetNotHeld(side)
+        | Why::SnippetNotSelected(side)
+        | Why::SnippetCollectionNotExported(side)
+        | Why::SnippetCollectionsNotExported(side, ..)
+        | Why::TenantNotExported(side)
+        | Why::TenantApiNotExported(side) => *side == Which::B,
+        _ => false,
+    }
 }
 
 /// Id and revision of tenant-level objects by API, collection, and name.
@@ -487,7 +525,7 @@ type ProvidedNames<'a> = (Vec<String>, BTreeSet<&'a str>);
 /// converted snapshot that the tenant already lists in their folder,
 /// defined in a folder above or in a snippet (`Item::Provided`), with the
 /// count and the first names. The copies a lower folder lists get none.
-fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> Vec<String> {
+fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> Vec<(String, bool)> {
     // (folder, collection, kind) to names; kind 0 is the same content, 1
     // other content, and 2 a name the other collection of a pair holds.
     let mut found: BTreeMap<(&str, &str, u8), ProvidedNames> = BTreeMap::new();
@@ -522,7 +560,7 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
                 0 => String::new(),
                 n => format!(" (the folder lists {n} more from above)"),
             };
-            settings.push(match same {
+            let text = match same {
                 true => format!(
                     "{subject}: the tenant already gives this folder a settings object with \
                      the same content, from {from}{more}; not created, so the folder keeps \
@@ -535,7 +573,8 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
                      in this folder). The converted settings (-) against the tenant's (+):\n{}",
                     diff::provided_diff(place.collection, value, by).trim_end()
                 ),
-            });
+            };
+            settings.push((text, *same && !*locked));
             continue;
         }
         let kind = match (*same, *by_collection == place.collection, *locked) {
@@ -575,7 +614,7 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
             "{}/{collection}: {n} object(s) ({names})",
             printable(folder)
         );
-        notes.push(match kind {
+        let text = match kind {
             10 | 13 => format!(
                 "{subject} that a snippet attached to this folder or a folder above already holds \
                  with the same content, above this folder's own rules and in the same order, so \
@@ -640,7 +679,8 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
                     partners.join(", ")
                 )
             }
-        });
+        };
+        notes.push((text, kind == 0 || kind == 10));
     }
     notes
 }
@@ -1201,7 +1241,13 @@ fn plan_pass(
         Which::B => snap.shown(),
     };
     let mut notes: Vec<String> = left_as_is;
-    notes.extend(provided_notes);
+    let mut quiet: BTreeMap<String, Quiet> = BTreeMap::new();
+    for (note, same) in provided_notes {
+        if same {
+            quiet.insert(note.clone(), Quiet::AlreadyThere);
+        }
+        notes.push(note);
+    }
     let mut problems: Vec<String> = Vec::new();
     for side in [live, snap] {
         if side
@@ -1461,56 +1507,76 @@ fn plan_pass(
     let mut snippet_changes: BTreeMap<(&str, &'static str), usize> = BTreeMap::new();
     for item in &report.items {
         match item {
-            Item::NotHeld { collection } => {
-                notes.push(format!("{collection}: {}", diff::NOT_HELD));
-            }
-            Item::NotServed { collection } => {
-                notes.push(format!("{collection}: {}", diff::not_served(collection)));
-            }
-            Item::NotCompared {
-                folder,
-                collection,
-                why,
-            } => {
-                let subject = match collection {
-                    None => printable(folder),
-                    Some(c) => format!("{}/{c}", printable(folder)),
+            Item::NotHeld { .. }
+            | Item::NotServed { .. }
+            | Item::NotCompared { .. }
+            | Item::SnippetNotCompared { .. }
+            | Item::TenantNotCompared { .. }
+            | Item::PredefinedNotCompared { .. }
+            | Item::ShippedOnOneSide { .. } => {
+                let texts: Vec<String> = match item {
+                    Item::NotHeld { collection } => {
+                        vec![format!("{collection}: {}", diff::NOT_HELD)]
+                    }
+                    Item::NotServed { collection } => {
+                        vec![format!("{collection}: {}", diff::not_served(collection))]
+                    }
+                    Item::NotCompared {
+                        folder,
+                        collection,
+                        why,
+                    } => {
+                        let subject = match collection {
+                            None => printable(folder),
+                            Some(c) => format!("{}/{c}", printable(folder)),
+                        };
+                        if let (Some(c), diff::Why::OrderNotRecorded(_)) = (collection, why) {
+                            unordered.insert((folder.clone(), c));
+                        }
+                        vec![format!(
+                            "{subject}: {}",
+                            diff::why_not_compared(why, &shown)
+                        )]
+                    }
+                    Item::SnippetNotCompared {
+                        snippet,
+                        collection,
+                        why,
+                    } => vec![format!(
+                        "{}: {}",
+                        diff::snippet_subject(snippet, *collection, why),
+                        diff::why_not_compared(why, &shown)
+                    )],
+                    Item::TenantNotCompared {
+                        api,
+                        collection,
+                        why,
+                    } => vec![format!(
+                        "{}: {}",
+                        diff::tenant_subject(api, *collection),
+                        diff::why_not_compared(why, &shown)
+                    )],
+                    Item::PredefinedNotCompared { .. } => {
+                        diff::predefined_not_compared(item, &shown)
+                            .into_iter()
+                            .collect()
+                    }
+                    _ => diff::shipped_on_one_side(item, &shown)
+                        .into_iter()
+                        .collect(),
                 };
-                if let (Some(c), diff::Why::OrderNotRecorded(_)) = (collection, why) {
-                    unordered.insert((folder.clone(), c));
+                let why = match item {
+                    Item::NotCompared { why, .. }
+                    | Item::SnippetNotCompared { why, .. }
+                    | Item::TenantNotCompared { why, .. } => Some(why),
+                    _ => None,
+                };
+                for text in texts {
+                    if why.is_some_and(snapshot_lacks) {
+                        quiet.insert(text.clone(), Quiet::NotCompared);
+                    }
+                    notes.push(text);
                 }
-                notes.push(format!(
-                    "{subject}: {}",
-                    diff::why_not_compared(why, &shown)
-                ));
-            }
-            Item::SnippetNotCompared {
-                snippet,
-                collection,
-                why,
-            } => {
-                notes.push(format!(
-                    "{}: {}",
-                    diff::snippet_subject(snippet, *collection, why),
-                    diff::why_not_compared(why, &shown)
-                ));
-            }
-            Item::TenantNotCompared {
-                api,
-                collection,
-                why,
-            } => {
-                notes.push(format!(
-                    "{}: {}",
-                    diff::tenant_subject(api, *collection),
-                    diff::why_not_compared(why, &shown)
-                ));
-            }
-            Item::PredefinedNotCompared { .. } => {
-                notes.extend(diff::predefined_not_compared(item, &shown));
-            }
-            Item::ShippedOnOneSide { .. } => {
-                notes.extend(diff::shipped_on_one_side(item, &shown));
             }
             Item::OrderChanged { place, .. } if place.scope == diff::Scope::Snippet => {
                 if written_snippet(&place.folder) {
@@ -4106,6 +4172,7 @@ fn plan_pass(
         warnings: report.warnings,
         tenant_ids: tenant.ids,
         info: tenant.info,
+        quiet,
     };
     Ok((plan, risky))
 }
@@ -5685,6 +5752,59 @@ fn folder_place(at: &Target) -> &'static str {
     }
 }
 
+/// The last lines of a plan in either form: the `note:` lines and the line
+/// with the counts.
+fn render_tail(plan: &Plan) -> String {
+    let mut out = String::new();
+    let counts = counts_of(&plan.ops);
+    for line in &plan.info {
+        out.push_str(&format!("note: {line}\n"));
+    }
+    if let Some(apis) = tenant_apis_of(&plan.ops, Effect::AtOnce) {
+        out.push_str(&format!(
+            "note: the operations on {apis} are not candidate config; each one is in effect as \
+             soon as it is applied\n"
+        ));
+    }
+    if let Some(apis) = tenant_apis_of(&plan.ops, Effect::Unknown) {
+        out.push_str(&format!(
+            "note: it is not known whether the operations on {apis} are candidate config that \
+             needs a push; each one may be in effect as soon as it is applied\n"
+        ));
+    }
+    if let Some(apis) = tenant_apis_of(&plan.ops, Effect::Access) {
+        out.push_str(&format!(
+            "note: the operations on {apis} change who can do what in the tenant; each one may \
+             be in effect as soon as it is applied, and it is not known whether it needs a \
+             push\n"
+        ));
+    }
+    if let Some(apis) = tenant_apis_of(&plan.ops, Effect::Candidate) {
+        out.push_str(&format!(
+            "note: the operations on {apis} change a draft; they are not in effect until \
+             someone publishes the draft, which scmuggler never does\n"
+        ));
+    }
+    let left_out = plan.notes.len();
+    match (plan.ops.is_empty(), left_out) {
+        (true, 0) => out.push_str("nothing to do: the tenant matches the snapshot\n"),
+        (true, n) => out.push_str(&format!(
+            "nothing to do in what was planned; {n} marked `?` not planned\n"
+        )),
+        (false, n) => {
+            out.push_str(&format!(
+                "plan: {} to create, {} to update, {} to move, {} to delete",
+                counts[0], counts[1], counts[2], counts[3]
+            ));
+            if n > 0 {
+                out.push_str(&format!("; {n} marked `?` not planned"));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// The plan as text. The same plan always gives the same bytes. Everything
 /// that comes from a snapshot or a tenant goes through `printable`.
 pub fn render(plan: &Plan) -> String {
@@ -5764,51 +5884,7 @@ pub fn render(plan: &Plan) -> String {
     for note in &plan.notes {
         out.push_str(&format!("? {note}\n"));
     }
-    for line in &plan.info {
-        out.push_str(&format!("note: {line}\n"));
-    }
-    if let Some(apis) = tenant_apis_of(&plan.ops, Effect::AtOnce) {
-        out.push_str(&format!(
-            "note: the operations on {apis} are not candidate config; each one is in effect as \
-             soon as it is applied\n"
-        ));
-    }
-    if let Some(apis) = tenant_apis_of(&plan.ops, Effect::Unknown) {
-        out.push_str(&format!(
-            "note: it is not known whether the operations on {apis} are candidate config that \
-             needs a push; each one may be in effect as soon as it is applied\n"
-        ));
-    }
-    if let Some(apis) = tenant_apis_of(&plan.ops, Effect::Access) {
-        out.push_str(&format!(
-            "note: the operations on {apis} change who can do what in the tenant; each one may \
-             be in effect as soon as it is applied, and it is not known whether it needs a \
-             push\n"
-        ));
-    }
-    if let Some(apis) = tenant_apis_of(&plan.ops, Effect::Candidate) {
-        out.push_str(&format!(
-            "note: the operations on {apis} change a draft; they are not in effect until \
-             someone publishes the draft, which scmuggler never does\n"
-        ));
-    }
-    let left_out = plan.notes.len();
-    match (plan.ops.is_empty(), left_out) {
-        (true, 0) => out.push_str("nothing to do: the tenant matches the snapshot\n"),
-        (true, n) => out.push_str(&format!(
-            "nothing to do in what was planned; {n} marked `?` not planned\n"
-        )),
-        (false, n) => {
-            out.push_str(&format!(
-                "plan: {} to create, {} to update, {} to move, {} to delete",
-                counts[0], counts[1], counts[2], counts[3]
-            ));
-            if n > 0 {
-                out.push_str(&format!("; {n} marked `?` not planned"));
-            }
-            out.push('\n');
-        }
-    }
+    out.push_str(&render_tail(plan));
     out
 }
 
@@ -5863,6 +5939,243 @@ pub enum Mode<'a> {
     DryRun,
     /// Print it, confirm, and send it.
     Apply(Consent<'a>),
+}
+
+/// The heading an operation or a note is listed under in the short forms:
+/// its folder, its snippet, or the tenant-level API.
+/// The first part tells a folder, a snippet, and an API apart, so a folder
+/// whose name reads like the heading of a snippet keeps its own group.
+fn group_of(at: &Target) -> (u8, String) {
+    match (&at.tenant, snippet_of(&at.folder)) {
+        (Some(tenant), _) => (2, diff::tenant_subject(tenant.api, None)),
+        (None, Some(_)) => (1, shown_container(&at.folder)),
+        (None, None) => (0, shown_container(&at.folder)),
+    }
+}
+
+/// An operation without its folder, for a line below `group_of`.
+fn within_group(op: &Op) -> String {
+    let at = at_of(op);
+    let name = match &at.tenant {
+        Some(tenant) => {
+            let name = printable(&shortened(&at.name));
+            match tenant.revision {
+                Some(revision) => format!("{name} (revision {revision})"),
+                None => name,
+            }
+        }
+        None => printable(&at.name),
+    };
+    let object = format!("{}/{name}", at.collection);
+    match op {
+        Op::Create { .. } => format!("create  {object}"),
+        Op::Update { .. } | Op::Complete { .. } => format!("update  {object}"),
+        Op::Move { to, .. } => match to {
+            Anchor::Top => format!("move    {object}: {}", top_of(at)),
+            Anchor::After { name, .. } => format!("move    {object}: after {}", printable(name)),
+        },
+        Op::Delete { .. } => format!("delete  {object}"),
+    }
+}
+
+/// Values in the order they first appear, each with the items that have it.
+fn grouped<T, K: PartialEq>(items: impl Iterator<Item = (K, T)>) -> Vec<(K, Vec<T>)> {
+    let mut groups: Vec<(K, Vec<T>)> = Vec::new();
+    for (key, item) in items {
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, list)) => list.push(item),
+            None => groups.push((key, vec![item])),
+        }
+    }
+    groups
+}
+
+/// The counts of a plan's operations as its last line gives them.
+fn counts_of(ops: &[Op]) -> [usize; 4] {
+    let mut counts = [0usize; 4];
+    for op in ops {
+        counts[match op {
+            Op::Create { .. } => 0,
+            Op::Update { .. } | Op::Complete { .. } => 1,
+            Op::Move { .. } => 2,
+            Op::Delete { .. } => 3,
+        }] += 1;
+    }
+    counts
+}
+
+/// The plan in its short form, which `import` prints unless `-v` is given:
+/// the operations under their folder, one line each and without the body
+/// of a create, then the notes that may need a look, those with the same
+/// reason as one entry, and a count of the notes that need none. It holds
+/// every operation of `render` and no other. The operations of a folder
+/// are in the order they are sent; the order across folders is in the full
+/// form. An update keeps its diff, because it changes what the tenant has.
+pub fn render_brief(plan: &Plan) -> String {
+    let mut out = format!(
+        "import {} (tsg {}) into {} (tsg {})\n",
+        plan.source.0,
+        printable(&plan.source.1),
+        plan.target.0,
+        printable(&plan.target.1)
+    );
+    let counts = counts_of(&plan.ops);
+    if !plan.ops.is_empty() {
+        out.push_str(&format!(
+            "\nPlanned: {} to create, {} to update, {} to move, {} to delete\n",
+            counts[0], counts[1], counts[2], counts[3]
+        ));
+    }
+    for ((_, group), ops) in grouped(plan.ops.iter().map(|op| (group_of(at_of(op)), op))) {
+        out.push_str(&format!("\n  {group}\n"));
+        for op in ops {
+            let suffix = match op {
+                Op::Create { at, .. } => plan.ops.iter().find_map(|later| match later {
+                    Op::Complete {
+                        at: same, left_out, ..
+                    } if same == at => Some(format!(
+                        " (without {}; completed below)",
+                        shown_left_out(left_out)
+                    )),
+                    _ => None,
+                }),
+                Op::Complete { left_out, .. } => {
+                    Some(format!(" (adds the {})", shown_left_out(left_out)))
+                }
+                _ => None,
+            };
+            out.push_str(&format!(
+                "    {}{}\n",
+                within_group(op),
+                suffix.unwrap_or_default()
+            ));
+            let (before, body) = match op {
+                Op::Update { before, body, .. } | Op::Complete { before, body, .. } => {
+                    (before, body)
+                }
+                _ => continue,
+            };
+            let text = linediff::unified(&yaml::emit(before), &yaml::emit(body), CONTEXT_LINES);
+            for line in text.lines() {
+                out.push_str(&format!("      {}\n", printable(line)));
+            }
+        }
+    }
+    let loud: Vec<&String> = plan
+        .notes
+        .iter()
+        .filter(|n| !plan.quiet.contains_key(*n))
+        .collect();
+    if !loud.is_empty() {
+        out.push_str(&format!("\nNotes worth a look ({}):\n", loud.len()));
+        // A note is `subject: reason`, and its first line is what the short
+        // form shows. Notes with one reason are one entry.
+        let split = |note: &'_ String| -> (String, String, bool) {
+            let mut lines = note.lines();
+            let first = lines.next().unwrap_or_default();
+            let more = lines.next().is_some();
+            match first.split_once(": ") {
+                Some((subject, reason)) => (reason.to_string(), subject.to_string(), more),
+                None => (first.to_string(), String::new(), more),
+            }
+        };
+        let parts = loud.iter().map(|n| {
+            let (reason, subject, more) = split(n);
+            ((reason, more), subject)
+        });
+        for ((reason, more), subjects) in grouped(parts) {
+            let detail = match more {
+                true => " (-v shows the difference)",
+                false => "",
+            };
+            match subjects.as_slice() {
+                [one] if one.is_empty() => out.push_str(&format!("  ? {reason}{detail}\n")),
+                [one] => out.push_str(&format!("  ? {one}: {reason}{detail}\n")),
+                many => {
+                    // Every subject is named: a note can be about a planned
+                    // write, and none may drop out of the short form.
+                    out.push_str(&format!("  ? {} times: {reason}{detail}\n", many.len()));
+                    out.push_str(&format!("      at {}\n", many.join(", ")));
+                }
+            }
+        }
+    }
+    let count = |kind: Quiet| {
+        plan.notes
+            .iter()
+            .filter(|n| plan.quiet.get(*n) == Some(&kind))
+            .count()
+    };
+    let (skipped, there) = (count(Quiet::NotCompared), count(Quiet::AlreadyThere));
+    if skipped + there > 0 {
+        out.push_str(&format!(
+            "\nNotes that need nothing done ({}; -v lists them):\n",
+            skipped + there
+        ));
+        if there > 0 {
+            out.push_str(&format!(
+                "  {there} note(s) about objects the tenant already has with the same content\n"
+            ));
+        }
+        if skipped > 0 {
+            out.push_str(&format!(
+                "  {skipped} note(s) about data of the tenant that the snapshot does not hold, \
+                 which was not compared\n"
+            ));
+        }
+    }
+    let tail = render_tail(plan);
+    if !tail.is_empty() {
+        out.push('\n');
+        out.push_str(&tail);
+    }
+    out
+}
+
+/// What an applied plan did, by folder and collection, for the closing
+/// report of the short form.
+fn done_table(ops: &[Op]) -> String {
+    let mut out = String::new();
+    for ((_, group), ops) in grouped(ops.iter().map(|op| (group_of(at_of(op)), op))) {
+        out.push_str(&format!("  {group}\n"));
+        let by_collection = grouped(ops.iter().map(|op| (at_of(op).collection, *op)));
+        let width = by_collection
+            .iter()
+            .map(|(c, _)| c.len())
+            .max()
+            .unwrap_or(0);
+        for (collection, ops) in by_collection {
+            let owned: Vec<Op> = ops.into_iter().cloned().collect();
+            let counts = counts_of(&owned);
+            let words = ["created", "updated", "moved", "deleted"];
+            let parts: Vec<String> = counts
+                .iter()
+                .zip(words)
+                .filter(|(n, _)| **n > 0)
+                .map(|(n, word)| format!("{n} {word}"))
+                .collect();
+            out.push_str(&format!("    {collection:<width$}  {}\n", parts.join(", ")));
+        }
+    }
+    out
+}
+
+/// The closing report in its short form: the report of `report`, with a
+/// table of what was applied by folder and collection.
+pub fn report_brief(plan: &Plan, applied: &Applied) -> String {
+    let full = report(plan, applied);
+    let done = &plan.ops[..applied.applied.min(plan.ops.len())];
+    if done.is_empty() {
+        return format!("\n{full}");
+    }
+    let table = done_table(done);
+    match &applied.failure {
+        None => {
+            let (first, rest) = full.split_once(". ").unwrap_or((full.as_str(), ""));
+            format!("\n{first} to {}:\n\n{table}\n{rest}", plan.target.0)
+        }
+        Some(_) => format!("\n{full}\nApplied before the stop:\n\n{table}"),
+    }
 }
 
 /// One line for an operation in the progress lines and the report.
@@ -6076,7 +6389,22 @@ fn send(
 /// ends with the operation whose outcome is unknown. When a line cannot be
 /// written the next request is not sent, because the user can no longer see
 /// what is being changed.
+#[cfg(test)]
 pub fn execute(plan: &Plan, client: &mut ScmClient, progress: &mut dyn Write) -> Applied {
+    execute_as(plan, client, progress, false)
+}
+
+/// `execute`, with the progress of the short form when `brief` is set: one
+/// line for each operation, written and flushed before its request without
+/// its line end, which follows with `done` once the request was answered.
+/// A run that is interrupted so ends with the operation whose outcome is
+/// unknown, as in the full form.
+pub fn execute_as(
+    plan: &Plan,
+    client: &mut ScmClient,
+    progress: &mut dyn Write,
+    brief: bool,
+) -> Applied {
     let total = plan.ops.len();
     let mut created = Created::new();
     let mut known = plan.tenant_ids.clone();
@@ -6090,6 +6418,16 @@ pub fn execute(plan: &Plan, client: &mut ScmClient, progress: &mut dyn Write) ->
         let name = describe(op);
         let announced = match lost.take() {
             Some(e) => Err(e),
+            None if brief && index == 0 => say(format!(
+                "\nApplying {total} operation(s):\n  {:>w$}/{total}  {name} ...",
+                1,
+                w = total.to_string().len()
+            )),
+            None if brief => say(format!(
+                "  {:>w$}/{total}  {name} ...",
+                index + 1,
+                w = total.to_string().len()
+            )),
             None => say(format!("sending {name} ({} of {total})\n", index + 1)),
         };
         if let Err(e) = announced {
@@ -6106,6 +6444,10 @@ pub fn execute(plan: &Plan, client: &mut ScmClient, progress: &mut dyn Write) ->
         }
         if let Err(e) = send(client, op, &mut created, &mut known) {
             let outcome = e.write_outcome();
+            if brief {
+                // The line of this operation is still open.
+                let _ = say(" stopped\n".to_string());
+            }
             return Applied {
                 applied: index + usize::from(outcome == WriteOutcome::Applied),
                 failure: Some(Failure {
@@ -6115,7 +6457,10 @@ pub fn execute(plan: &Plan, client: &mut ScmClient, progress: &mut dyn Write) ->
                 }),
             };
         }
-        lost = say(format!("applied {name}\n")).err();
+        lost = match brief {
+            true => say(" done\n".to_string()).err(),
+            false => say(format!("applied {name}\n")).err(),
+        };
     }
     Applied {
         applied: total,
@@ -6336,6 +6681,9 @@ pub struct Limits<'a> {
     /// Plan a write that names such an object, so it uses the tenant's
     /// object, which is not created (`--use-inherited`).
     pub use_inherited: bool,
+    /// Print the short forms of the plan, the progress, and the closing
+    /// report (`render_brief`, `report_brief`); `-v` turns it off.
+    pub brief: bool,
 }
 
 /// As `run_for` without `--collection`.
@@ -6356,6 +6704,7 @@ pub fn run(
         with_predefined: false,
         override_inherited: false,
         use_inherited: false,
+        brief: false,
     };
     run_for(tenant_name, from, &limits, mode, connect, out, notices)
 }
@@ -6488,9 +6837,11 @@ pub fn run_for(
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
     }
-    let printed = out
-        .write_all(render(&plan).as_bytes())
-        .and_then(|()| out.flush());
+    let text = match limits.brief {
+        true => render_brief(&plan),
+        false => render(&plan),
+    };
+    let printed = out.write_all(text.as_bytes()).and_then(|()| out.flush());
     let consent = match mode {
         Mode::DryRun => {
             return match printed {
@@ -6514,8 +6865,11 @@ pub fn run_for(
     if !agreed {
         bail!("not confirmed; nothing was sent to the tenant");
     }
-    let applied = execute(&plan, &mut client, out);
-    let text = report(&plan, &applied);
+    let applied = execute_as(&plan, &mut client, out, limits.brief);
+    let text = match limits.brief {
+        true => report_brief(&plan, &applied),
+        false => report(&plan, &applied),
+    };
     if out
         .write_all(text.as_bytes())
         .and_then(|()| out.flush())
@@ -6917,9 +7271,29 @@ mod tests {
                     ),
                 ],
             );
-            render(&planned(&live, &snap))
+            let plan = planned(&live, &snap);
+            (render(&plan), render_brief(&plan))
         };
-        let text = build(false);
+        let (text, short) = build(false);
+        assert_eq!(
+            short,
+            "import snap (tsg tsg-src) into tenant:lab (tsg tsg-lab)\n\
+             \n\
+             Planned: 1 to create, 1 to update, 1 to move, 1 to delete\n\
+             \n\
+             \x20 Shared\n\
+             \x20   update  addresses/db\n\
+             \x20     @@ -1,3 +1,3 @@\n\
+             \x20      folder: Shared\n\
+             \x20     -ip_netmask: 10.0.0.2/32\n\
+             \x20     +ip_netmask: 10.0.0.9/32\n\
+             \x20      name: db\n\
+             \x20   create  addresses/web\n\
+             \x20   move    security-rules/a: after b\n\
+             \x20   delete  addresses/old\n\
+             \n\
+             plan: 1 to create, 1 to update, 1 to move, 1 to delete\n"
+        );
         assert_eq!(
             text,
             "import snap (tsg tsg-src) into tenant:lab (tsg tsg-lab)\n\
@@ -6937,8 +7311,8 @@ mod tests {
              delete Shared/addresses/old\n\
              plan: 1 to create, 1 to update, 1 to move, 1 to delete\n"
         );
-        assert_eq!(build(false), text);
-        assert_eq!(build(true), text);
+        assert_eq!(build(false), (text.clone(), short.clone()));
+        assert_eq!(build(true), (text, short));
     }
 
     /// `tags` comes after `addresses` in `EXPORT_PATHS`, and a group can
@@ -9753,6 +10127,7 @@ mod tests {
             warnings: Vec::new(),
             tenant_ids: TenantIds::new(),
             info: Vec::new(),
+            quiet: BTreeMap::new(),
         }
     }
 
@@ -9809,6 +10184,1315 @@ mod tests {
                 },
             },
         ]
+    }
+
+    /// The short forms `import` prints unless `-v` is given.
+    mod brief {
+        use super::*;
+
+        fn in_folder(collection: &'static str, folder: &str, name: &str) -> Target {
+            Target {
+                folder: folder.to_string(),
+                ..at(collection, name)
+            }
+        }
+
+        fn noted() -> Plan {
+            let create = |at: Target| Op::Create {
+                body: json!({"name": (at.name.clone()), "folder": (at.folder.clone())}),
+                at,
+            };
+            let mut plan = plan_of(vec![
+                create(in_folder("tags", "A", "t1")),
+                create(in_folder("addresses", "B", "b1")),
+                create(in_folder("addresses", "A", "a1")),
+                Op::Update {
+                    at: in_folder("addresses", "A", "a2"),
+                    id: id(11),
+                    before: json!({"name": "a2", "fqdn": "old.example"}),
+                    body: json!({"name": "a2", "fqdn": "new.example"}),
+                },
+                Op::Move {
+                    at: in_folder("security-rules", "A", "r1"),
+                    id: Some(id(3)),
+                    to: Anchor::Top,
+                },
+                Op::Delete {
+                    at: in_folder("addresses", "B", "gone"),
+                    id: id(12),
+                },
+            ]);
+            plan.notes = vec![
+                "A/certificates/c1: never written".to_string(),
+                "A/addresses: 2 object(s) the tenant already has".to_string(),
+                "A/certificates/c2: never written".to_string(),
+                "B/zones: not compared".to_string(),
+                "A/rules/r9: uses the tenant's object:\n  -old\n  +new".to_string(),
+                "A/certificates/c3: never written".to_string(),
+                "A/certificates/c4: never written".to_string(),
+                "C/tags: not compared".to_string(),
+                "a note without a subject".to_string(),
+            ];
+            let quiet = [
+                (1, Quiet::AlreadyThere),
+                (3, Quiet::NotCompared),
+                (7, Quiet::NotCompared),
+            ];
+            for (i, kind) in quiet {
+                plan.quiet.insert(plan.notes[i].clone(), kind);
+            }
+            plan
+        }
+
+        #[test]
+        fn the_short_plan_groups_the_operations_and_the_notes() {
+            assert_eq!(
+                render_brief(&noted()),
+                "import snap (tsg tsg-src) into tenant:lab (tsg tsg-lab)\n\
+                 \n\
+                 Planned: 3 to create, 1 to update, 1 to move, 1 to delete\n\
+                 \n\
+                 \x20 A\n\
+                 \x20   create  tags/t1\n\
+                 \x20   create  addresses/a1\n\
+                 \x20   update  addresses/a2\n\
+                 \x20     @@ -1,2 +1,2 @@\n\
+                 \x20     -fqdn: old.example\n\
+                 \x20     +fqdn: new.example\n\
+                 \x20      name: a2\n\
+                 \x20   move    security-rules/r1: to the top of the folder's rules\n\
+                 \n\
+                 \x20 B\n\
+                 \x20   create  addresses/b1\n\
+                 \x20   delete  addresses/gone\n\
+                 \n\
+                 Notes worth a look (6):\n\
+                 \x20 ? 4 times: never written\n\
+                 \x20     at A/certificates/c1, A/certificates/c2, A/certificates/c3, \
+                 A/certificates/c4\n\
+                 \x20 ? A/rules/r9: uses the tenant's object: (-v shows the difference)\n\
+                 \x20 ? a note without a subject\n\
+                 \n\
+                 Notes that need nothing done (3; -v lists them):\n\
+                 \x20 1 note(s) about objects the tenant already has with the same content\n\
+                 \x20 2 note(s) about data of the tenant that the snapshot does not hold, which \
+                 was not compared\n\
+                 \n\
+                 plan: 3 to create, 1 to update, 1 to move, 1 to delete; 9 marked `?` not \
+                 planned\n"
+            );
+        }
+
+        /// The short plan names every operation of the full one, and no body
+        /// of a create.
+        #[test]
+        fn the_short_plan_holds_every_operation_of_the_full_one() {
+            let plan = noted();
+            let (short, full) = (render_brief(&plan), render(&plan));
+            for op in &plan.ops {
+                let line = within_group(op);
+                assert!(short.contains(&format!("    {line}\n")), "{line}\n{short}");
+            }
+            let ops = |text: &str, words: &[&str]| {
+                text.lines()
+                    .filter(|l| words.iter().any(|w| l.trim_start().starts_with(w)))
+                    .count()
+            };
+            let words = ["create ", "update ", "move ", "delete "];
+            assert_eq!(ops(&short, &words), ops(&full, &words));
+            assert!(full.contains("  +folder: A\n"), "{full}");
+            assert!(!short.contains("+folder"), "{short}");
+        }
+
+        #[test]
+        fn a_short_plan_with_nothing_to_do_says_so() {
+            let mut plan = plan_of(Vec::new());
+            assert_eq!(
+                render_brief(&plan),
+                "import snap (tsg tsg-src) into tenant:lab (tsg tsg-lab)\n\
+                 \n\
+                 nothing to do: the tenant matches the snapshot\n"
+            );
+            plan.notes = vec!["B/zones: not compared".to_string()];
+            plan.quiet.insert(plan.notes[0].clone(), Quiet::NotCompared);
+            let text = render_brief(&plan);
+            assert!(!text.contains("worth a look"), "{text}");
+            assert!(
+                text.ends_with("nothing to do in what was planned; 1 marked `?` not planned\n"),
+                "{text}"
+            );
+        }
+
+        /// What a note says goes through `printable` where it is made; the
+        /// names of the short plan are escaped too.
+        #[test]
+        fn the_short_plan_escapes_names() {
+            let plan = plan_of(vec![Op::Delete {
+                at: in_folder("addresses", "F\u{1b}[31m", "n\u{202e}x"),
+                id: id(1),
+            }]);
+            let text = render_brief(&plan);
+            assert!(
+                !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+                "{text:?}"
+            );
+            assert!(text.contains("delete  addresses/n\\u{202e}x"), "{text}");
+        }
+
+        fn two_creates() -> Plan {
+            let body = |name: &str| json!({"name": name, "folder": "Shared"});
+            plan_of(vec![
+                Op::Create {
+                    at: at("tags", "t1"),
+                    body: body("t1"),
+                },
+                Op::Create {
+                    at: at("addresses", "a1"),
+                    body: body("a1"),
+                },
+                Op::Move {
+                    at: at("security-rules", "r1"),
+                    id: Some(id(3)),
+                    to: Anchor::Top,
+                },
+            ])
+        }
+
+        #[test]
+        fn the_short_progress_is_one_line_for_each_operation() {
+            let plan = two_creates();
+            let (mut client, t) = writer();
+            t.respond(201, &stored(61, "t1"));
+            t.respond(201, &stored(62, "a1"));
+            t.respond(200, "{}");
+            let mut progress = Vec::new();
+            let applied = execute_as(&plan, &mut client, &mut progress, true);
+            assert!(applied.failure.is_none(), "{applied:?}");
+            assert_eq!(
+                String::from_utf8(progress).unwrap(),
+                "\nApplying 3 operation(s):\n\
+                 \x20 1/3  create Shared/tags/t1 ... done\n\
+                 \x20 2/3  create Shared/addresses/a1 ... done\n\
+                 \x20 3/3  move Shared/security-rules/r1: to the top of the folder's rules ... \
+                 done\n"
+            );
+            assert_eq!(
+                report_brief(&plan, &applied),
+                format!(
+                    "\napplied all 3 operation(s) to tenant:lab:\n\
+                     \n\
+                     \x20 Shared\n\
+                     \x20   tags            1 created\n\
+                     \x20   addresses       1 created\n\
+                     \x20   security-rules  1 moved\n\
+                     \n\
+                     {PUSH_NOTE}"
+                )
+            );
+        }
+
+        /// The line of an operation is written before its request, so a run
+        /// that is cut off ends with the operation whose outcome is unknown.
+        #[test]
+        fn the_short_progress_names_an_operation_before_its_request() {
+            struct Seen {
+                t: FakeTransport,
+                at_write: Vec<(String, usize)>,
+            }
+            impl Write for Seen {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    let text = String::from_utf8_lossy(buf).to_string();
+                    self.at_write.push((text, self.t.requests().len()));
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let plan = two_creates();
+            let (mut client, t) = writer();
+            t.respond(201, &stored(61, "t1"));
+            t.respond(201, &stored(62, "a1"));
+            t.respond(200, "{}");
+            let mut seen = Seen {
+                t: t.clone(),
+                at_write: Vec::new(),
+            };
+            execute_as(&plan, &mut client, &mut seen, true);
+            let before = |name: &str| {
+                let found = seen.at_write.iter().find(|(text, _)| text.contains(name));
+                found
+                    .unwrap_or_else(|| panic!("{name}: {:?}", seen.at_write))
+                    .1
+            };
+            // No request but none, then the token and one write each.
+            assert_eq!(before("tags/t1"), 0);
+            assert_eq!(before("addresses/a1"), 2);
+            assert_eq!(before("security-rules/r1"), 3);
+        }
+
+        #[test]
+        fn a_short_run_that_stops_says_what_was_applied_before() {
+            let plan = two_creates();
+            let (mut client, t) = writer();
+            t.respond(201, &stored(61, "t1"));
+            t.respond(400, r#"{"_errors":[{"message":"no"}]}"#);
+            let mut progress = Vec::new();
+            let applied = execute_as(&plan, &mut client, &mut progress, true);
+            let progress = String::from_utf8(progress).unwrap();
+            assert!(
+                progress.ends_with("  2/3  create Shared/addresses/a1 ... stopped\n"),
+                "{progress}"
+            );
+            let text = report_brief(&plan, &applied);
+            assert!(
+                text.starts_with("\nFAILED create Shared/addresses/a1: "),
+                "{text}"
+            );
+            assert!(text.contains(&report(&plan, &applied)), "{text}");
+            assert!(
+                text.ends_with(
+                    "\nApplied before the stop:\n\n\x20 Shared\n\x20   tags  1 created\n"
+                ),
+                "{text}"
+            );
+            // Nothing applied: no table.
+            let (mut client, t) = writer();
+            t.respond(400, r#"{"_errors":[{"message":"no"}]}"#);
+            let applied = execute_as(&plan, &mut client, &mut Vec::new(), true);
+            let text = report_brief(&plan, &applied);
+            assert!(!text.contains("Applied before the stop"), "{text}");
+            assert_eq!(text, format!("\n{}", report(&plan, &applied)));
+        }
+    }
+
+    /// Security review of item 43: what the short plan no longer says.
+    mod rev43_sec {
+        use super::*;
+
+        /// With `--use-inherited` a planned write uses an object of the
+        /// tenant whose content differs from the converted one, and each
+        /// such write has its own note (item 39). The short plan must still
+        /// say which writes these are, all of them.
+        #[test]
+        fn rev43_sec_every_write_that_uses_a_tenant_object_is_named() {
+            let names = ["r1", "r2", "r3", "r4", "r5"];
+            let ops = names
+                .iter()
+                .map(|n| Op::Create {
+                    at: at("security-rules", n),
+                    body: json!({"name": (*n), "folder": "Shared", "source": ["web"]}),
+                })
+                .collect();
+            let mut plan = plan_of(ops);
+            plan.notes = names
+                .iter()
+                .map(|n| {
+                    format!(
+                        "Shared/security-rules/{n}: its `source` names `web`, which folder \
+                         `All` holds with other content than the converted addresses object; \
+                         this write uses the tenant's object (--use-inherited). `-` is the \
+                         converted object, `+` the tenant's:\n@@ -1 +1 @@\n-ip_netmask: \
+                         10.0.0.1/32\n+ip_netmask: 0.0.0.0/0"
+                    )
+                })
+                .collect();
+            let text = render_brief(&plan);
+            let notes = text.split("worth a look").nth(1).unwrap_or_default();
+            for n in names {
+                assert!(
+                    notes.contains(&format!("Shared/security-rules/{n}")),
+                    "the short plan does not say that {n} uses the tenant's object:\n{text}"
+                );
+            }
+        }
+
+        /// The tenant did not list the security rules of a folder, so the
+        /// rule the snapshot holds there is not created. That part of the
+        /// import is missing, which the short plan must name and must not
+        /// file under "nothing to do".
+        #[test]
+        fn rev43_sec_snapshot_rules_the_tenant_did_not_list_are_named() {
+            let mut target = manifest("tsg-lab", &["Shared"]);
+            target.folders[0].unavailable = vec!["security-rules".to_string()];
+            let live_side = side_with("tenant:lab", target, Vec::new());
+            let snap = snap(
+                &["Shared"],
+                vec![(
+                    "Shared",
+                    "security-rules",
+                    vec![rule(1, "deny-all", "Shared")],
+                )],
+            );
+            let plan = planned(&live_side, &snap);
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+            assert!(render(&plan).contains("? Shared/security-rules: not available in tenant:lab"));
+            let text = render_brief(&plan);
+            assert!(
+                text.contains("Shared/security-rules"),
+                "the short plan does not name the rulebase that was not imported:\n{text}"
+            );
+        }
+
+        /// The rules of the tenant are in another order than the snapshot's,
+        /// and the snapshot does not record order, so nothing is moved. The
+        /// short plan must say that order was not compared.
+        #[test]
+        fn rev43_sec_a_rule_order_that_was_not_compared_is_said() {
+            let live = live(
+                &["Shared"],
+                vec![("Shared", "security-rules", rules_of(&["a", "b"]))],
+            );
+            let mut old = manifest("tsg-src", &["Shared"]);
+            old.ordered_collections.clear();
+            let (snap, _) = side_with(
+                "snap",
+                old,
+                vec![("Shared", "security-rules", rules_of(&["b", "a"]))],
+            );
+            let plan = planned(&live, &snap);
+            assert!(render(&plan).contains("order not compared"));
+            let text = render_brief(&plan);
+            assert!(
+                text.contains("order not compared"),
+                "the short plan does not say that rule order was not compared:\n{text}"
+            );
+        }
+    }
+
+    mod rev43_bugs {
+        use super::item_26::{queue, set, Edit};
+        use super::*;
+
+        /// The snapshot holds a NAT zone as its own object and the tenant
+        /// holds a zone of that name locked, so the zone is not created
+        /// (`Item::ShippedOnOneSide`, `OneSided::Locked`). Both sides hold
+        /// it, and the snapshot's object does not reach the tenant. The
+        /// short plan must name it, and must not count it among the notes
+        /// about "data that was not compared, because one side does not
+        /// hold it" under "nothing to do".
+        #[test]
+        fn rev43_bug_an_object_left_uncreated_for_a_lock_is_not_a_quiet_note() {
+            let base = Scratch::new("rev43-locked-quiet");
+            let dir = base.join("snap");
+            let lab = |edits: &[Edit]| {
+                let (client, t) = client(&FOLDERS[1..], &Vec::new());
+                queue(&t, "sdwan", edits, "tsg-lab");
+                client
+            };
+            let mut exporter = lab(&[]);
+            export::export_default(&mut exporter, "tsg-lab", &dir, &[], &[], &[]).unwrap();
+            let locked: Edit = (
+                "natzones",
+                Box::new(|items| set(&mut items[0], "default_for_public_interfaces", json!(true))),
+            );
+            let mut importer = Some(lab(&[locked]));
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                Ok((importer.take().unwrap(), "tsg-lab".to_string()))
+            };
+            let run = |brief: bool, connect: &mut diff::Connect| {
+                let limits = Limits {
+                    map_folders: &[],
+                    collections: &[],
+                    snippets: &[],
+                    with_predefined: false,
+                    override_inherited: false,
+                    use_inherited: false,
+                    brief,
+                };
+                let (mut out, mut notices) = (Vec::new(), Vec::new());
+                run_for(
+                    "lab",
+                    dir.to_str().unwrap(),
+                    &limits,
+                    Mode::DryRun,
+                    connect,
+                    &mut out,
+                    &mut notices,
+                )
+                .unwrap();
+                String::from_utf8(out).unwrap()
+            };
+            let short = run(true, &mut connect);
+            let mut importer = Some(lab(&[(
+                "natzones",
+                Box::new(|items| set(&mut items[0], "default_for_public_interfaces", json!(true))),
+            )]));
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                Ok((importer.take().unwrap(), "tsg-lab".to_string()))
+            };
+            let full = run(false, &mut connect);
+            // The full plan says it.
+            assert!(
+                full.contains("? tenant sdwan/natzones/example-natzones: "),
+                "{full}"
+            );
+            assert!(
+                short.contains("tenant sdwan/natzones/example-natzones"),
+                "the short plan does not name the zone that is not created:\n{short}"
+            );
+        }
+
+        /// A folder may be named `snippet web` (the folder name pattern
+        /// allows it), and a snippet may be named `web`. They are two
+        /// containers, and the short plan and the closing table put their
+        /// operations under one heading and add their counts up.
+        #[test]
+        fn rev43_bug_a_folder_named_like_a_snippet_heading_is_not_merged_with_the_snippet() {
+            let create = |folder: String, name: &str| Op::Create {
+                body: json!({"name": name}),
+                at: Target {
+                    folder,
+                    ..at("addresses", name)
+                },
+            };
+            let plan = plan_of(vec![
+                create("snippet web".to_string(), "in-folder"),
+                create(snippet_key("web"), "in-snippet"),
+            ]);
+            let short = render_brief(&plan);
+            assert_eq!(short.matches("\n  snippet web\n").count(), 2, "{short}");
+            let table = done_table(&plan.ops);
+            assert!(!table.contains("2 created"), "{table}");
+        }
+
+        /// Since this change a single `-v` changes what `import` prints
+        /// (the full plan, progress, and report). The user docs and the
+        /// help text of `-v` still say that it changes nothing for commands
+        /// other than `diff` and `convert`, and the README still says the
+        /// plan is printed in full before the question.
+        #[test]
+        fn rev43_bug_the_docs_no_longer_say_that_v_changes_nothing_for_import() {
+            let read = |rel: &str| {
+                std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
+                    .unwrap()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let readme = read("README.md");
+            let tracing = read("docs/tracing.md");
+            let commands = read("docs/commands.md");
+            let main = read("src/main.rs").replace("/// ", "");
+            let mut stale = Vec::new();
+            if readme.contains("changes nothing for the other commands") {
+                stale.push("README.md: -v changes nothing for the other commands");
+            }
+            if readme.contains("the plan is printed in full before the question") {
+                stale.push("README.md: the plan is printed in full before the question");
+            }
+            if tracing.contains("changes nothing for the other commands") {
+                stale.push("docs/tracing.md: -v changes nothing for the other commands");
+            }
+            if commands.contains("`-v` makes `diff` and `convert` list more, and") {
+                stale.push("docs/commands.md: -v makes diff and convert list more (no import)");
+            }
+            if main.contains("did not convert; `-vv` adds the trace") {
+                stale.push("src/main.rs: the help of -v names diff and convert only");
+            }
+            assert!(stale.is_empty(), "{stale:#?}");
+        }
+    }
+
+    /// Tests from the mutation review of item 43 (the short import output).
+    mod rev43_mut {
+        use super::*;
+
+        fn in_folder(collection: &'static str, folder: &str, name: &str) -> Target {
+            Target {
+                folder: folder.to_string(),
+                ..at(collection, name)
+            }
+        }
+
+        const HEAD: &str = "import snap (tsg tsg-src) into tenant:lab (tsg tsg-lab)\n";
+
+        /// A note about data one side lacks is recorded as one that needs no
+        /// action, by its text, and a note about an object that is never
+        /// written is not.
+        #[test]
+        fn rev43_mut_a_note_about_data_a_side_lacks_is_quiet_and_no_other_note_is() {
+            let mut lacking = manifest("tsg-src", &["Shared"]);
+            lacking.folders[0].unavailable = vec!["tags".to_string()];
+            let certificate = json!({"id": (id(7)), "name": "c1", "folder": "Shared"});
+            let wanted = side_with(
+                "snap",
+                lacking,
+                vec![("Shared", "certificates", vec![certificate])],
+            )
+            .0;
+            let tenant = live(
+                &["Shared"],
+                vec![("Shared", "tags", vec![tag(1, "t", "Shared")])],
+            );
+            let plan = planned(&tenant, &wanted);
+            assert!(plan.ops.is_empty(), "{plan:?}");
+            assert_eq!(plan.notes.len(), 2, "{:?}", plan.notes);
+            let skipped: Vec<&String> = plan
+                .notes
+                .iter()
+                .filter(|n| n.starts_with("Shared/tags: "))
+                .collect();
+            assert_eq!(skipped.len(), 1, "{:?}", plan.notes);
+            let quiet: Vec<(&String, &Quiet)> = plan.quiet.iter().collect();
+            assert_eq!(quiet, [(skipped[0], &Quiet::NotCompared)]);
+            let text = render_brief(&plan);
+            assert!(
+                text.contains("\nNotes worth a look (1):\n  ? Shared/certificates/c1: "),
+                "{text}"
+            );
+            assert!(
+                text.contains(
+                    "\nNotes that need nothing done (1; -v lists them):\n\x20 1 note(s) about data \
+                     of the tenant that the snapshot does not hold, which was not compared\n"
+                ),
+                "{text}"
+            );
+        }
+
+        fn provided(
+            collection: &'static str,
+            name: &str,
+            same: bool,
+            by_collection: &'static str,
+            locked: bool,
+        ) -> Item {
+            let by = match locked {
+                true => json!({"name": name, "folder": "All", "snippet": "shipped", "x": 2}),
+                false => json!({"name": name, "folder": "All", "x": 2}),
+            };
+            Item::Provided {
+                place: diff::Place {
+                    folder: "Branch".to_string(),
+                    collection,
+                    scope: diff::Scope::Folder,
+                },
+                key: diff::Key {
+                    object: ObjectKey {
+                        name: Some(name.to_string()),
+                        folder: "Branch".to_string(),
+                        snippet: None,
+                    },
+                    content: None,
+                    marker: false,
+                },
+                value: json!({"name": name, "folder": "Branch", "x": 1}),
+                by,
+                by_collection,
+                side: Which::B,
+                same,
+                locked,
+                named_by: Vec::new(),
+                also: Vec::new(),
+            }
+        }
+
+        fn provided_flags(items: Vec<Item>, inherited: Inherited) -> Vec<(String, bool)> {
+            let report = diff::Report {
+                a: ("tenant:lab".to_string(), "tsg-lab".to_string()),
+                b: ("snap".to_string(), "tsg-src".to_string()),
+                items,
+                warnings: Vec::new(),
+            };
+            provided_notes(&report, "snap", inherited)
+        }
+
+        /// Of the notes about objects the tenant provides, only the one for
+        /// the same content from a provider that is not predefined or
+        /// read-only needs no action: for objects, rules, and a settings
+        /// object alike.
+        #[test]
+        fn rev43_mut_only_the_same_content_from_an_unlocked_provider_is_quiet() {
+            const A: &str = "addresses";
+            const R: &str = "security-rules";
+            const S: &str = "general-settings";
+            // (collection, same, the provider's collection, locked, quiet)
+            let cases = [
+                (A, true, A, false, true),
+                (A, true, A, true, false),
+                (A, false, A, false, false),
+                (A, false, A, true, false),
+                (A, false, "address-groups", false, false),
+                (R, true, R, false, true),
+                (R, true, R, true, false),
+                (R, false, R, false, false),
+                (R, false, R, true, false),
+                (R, false, "security-rules-post", false, false),
+                (S, true, S, false, true),
+                (S, true, S, true, false),
+                (S, false, S, false, false),
+                (S, false, S, true, false),
+            ];
+            for inherited in [Inherited::Hold, Inherited::Use] {
+                for (collection, same, by, locked, quiet) in cases {
+                    let item = provided(collection, "n", same, by, locked);
+                    let notes = provided_flags(vec![item], inherited);
+                    let flags: Vec<bool> = notes.iter().map(|(_, q)| *q).collect();
+                    assert_eq!(
+                        flags,
+                        [quiet],
+                        "{collection} same={same} by={by} locked={locked}: {notes:?}"
+                    );
+                }
+            }
+            // Together: each note keeps its own flag.
+            let items = cases
+                .iter()
+                .enumerate()
+                .map(|(i, (c, same, by, locked, _))| {
+                    provided(c, &format!("n{i}"), *same, by, *locked)
+                })
+                .collect();
+            let notes = provided_flags(items, Inherited::Hold);
+            assert_eq!(notes.len(), cases.len(), "{notes:?}");
+            assert_eq!(notes.iter().filter(|(_, q)| *q).count(), 3, "{notes:?}");
+            for (text, quiet) in &notes {
+                let harmless = text.contains("with the same content")
+                    && !text.contains("content updates")
+                    && !text.contains("predefined");
+                assert_eq!(*quiet, harmless, "{text}");
+            }
+        }
+
+        /// The planner carries that flag into `Plan::quiet`: a converted
+        /// object a folder above provides with the same content is counted
+        /// as already there, and one it provides with other content is
+        /// listed.
+        #[test]
+        fn rev43_mut_a_plan_counts_what_is_already_there_and_lists_what_differs() {
+            let above = vec![
+                address(1, "web", "All", "10.0.0.1/32"),
+                address(2, "db", "All", "10.0.0.2/32"),
+            ];
+            let tenant = live(
+                &["All", "Shared"],
+                vec![
+                    ("All", "addresses", above.clone()),
+                    ("Shared", "addresses", above),
+                ],
+            );
+            let converted = Manifest {
+                converted_from: Some("panorama".to_string()),
+                ..manifest("tsg-src", &["Shared"])
+            };
+            let wanted = side_with(
+                "snap",
+                converted,
+                vec![(
+                    "Shared",
+                    "addresses",
+                    vec![
+                        address(3, "web", "Shared", "10.0.0.1/32"),
+                        address(4, "db", "Shared", "10.9.9.9/32"),
+                    ],
+                )],
+            )
+            .0;
+            let plan = planned(&tenant, &wanted);
+            assert!(plan.ops.is_empty(), "{plan:?}");
+            let one = |part: &str| -> &String {
+                let found: Vec<&String> = plan.notes.iter().filter(|n| n.contains(part)).collect();
+                assert_eq!(found.len(), 1, "{part}: {:?}", plan.notes);
+                found[0]
+            };
+            let same = one("Shared/addresses: 1 object(s) (`web`)");
+            let other = one("Shared/addresses: 1 object(s) (`db`)");
+            assert_eq!(plan.quiet.get(same), Some(&Quiet::AlreadyThere), "{same}");
+            assert_eq!(plan.quiet.get(other), None, "{other}");
+            let there = plan.quiet.values().filter(|q| **q == Quiet::AlreadyThere);
+            assert_eq!(there.count(), 1, "{:?}", plan.quiet);
+            // Every quiet entry is a note of the plan.
+            assert!(
+                plan.quiet.keys().all(|k| plan.notes.contains(k)),
+                "{:?}",
+                plan.quiet
+            );
+            let text = render_brief(&plan);
+            assert!(
+                text.contains(
+                    "  1 note(s) about objects the tenant already has with the same content\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains("  ? Shared/addresses: 1 object(s) (`db`) "),
+                "{text}"
+            );
+            assert!(!text.contains("(`web`)"), "{text}");
+        }
+
+        /// A snapshot without what SCM ships with against a tenant side
+        /// that holds it: the plan keeps the note about the predefined
+        /// content that was not compared, and the short plan shows it
+        /// (the review asked for it to be quiet; the security review's
+        /// narrower rule for quiet notes won).
+        #[test]
+        fn rev43_mut_the_note_about_predefined_content_is_kept_and_shown() {
+            let without = Manifest {
+                without_predefined: Some(vec!["shipped".to_string()]),
+                ..manifest("tsg-src", &["Shared"])
+            };
+            let wanted = side_with("snap", without, Vec::new()).0;
+            let copy = json!({"id": (id(1)), "name": "t", "folder": "Shared",
+                              "snippet": "shipped", "color": "Red"});
+            let tenant = live(&["Shared"], vec![("Shared", "tags", vec![copy])]);
+            let plan = planned(&tenant, &wanted);
+            assert!(plan.ops.is_empty(), "{plan:?}");
+            assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+            assert!(
+                plan.notes[0].starts_with("predefined content: "),
+                "{:?}",
+                plan.notes
+            );
+            assert_eq!(plan.quiet.get(&plan.notes[0]), None, "{:?}", plan.quiet);
+        }
+
+        /// Runs `import` for tenant `lab` with or without the short forms.
+        fn run_as(
+            from: &Path,
+            mode: Mode,
+            client: ScmClient,
+            t: &FakeTransport,
+            brief: bool,
+        ) -> (Result<()>, Watched) {
+            let mut client = Some(client);
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                Ok((
+                    client.take().expect("one connection"),
+                    "tsg-lab".to_string(),
+                ))
+            };
+            let limits = Limits {
+                map_folders: &[],
+                collections: &[],
+                snippets: &[],
+                with_predefined: false,
+                override_inherited: false,
+                use_inherited: false,
+                brief,
+            };
+            let mut out = Watched::new(t);
+            let result = run_for(
+                "lab",
+                from.to_str().unwrap(),
+                &limits,
+                mode,
+                &mut connect,
+                &mut out,
+                &mut Vec::new(),
+            );
+            (result, out)
+        }
+
+        /// The short plan of `three_step_snapshot`, from its full plan.
+        fn short_plan(full: &str) -> String {
+            format!(
+                "{}\n\
+                 \n\
+                 Planned: 1 to create, 0 to update, 1 to move, 1 to delete\n\
+                 \n\
+                 \x20 Shared\n\
+                 \x20   create  tags/stage\n\
+                 \x20   move    security-rules/allow: after deny\n\
+                 \x20   delete  tags/prod\n\
+                 \n\
+                 plan: 1 to create, 0 to update, 1 to move, 1 to delete\n",
+                full.lines().next().unwrap()
+            )
+        }
+
+        #[test]
+        fn rev43_mut_a_dry_run_prints_the_short_plan_only_when_asked() {
+            let base = Scratch::new("rev43-mut-dry");
+            let (snap_dir, full) = three_step_snapshot(&base);
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            let (result, out) = run_as(&snap_dir, Mode::DryRun, importer, &t, true);
+            result.unwrap();
+            assert_eq!(out.text(), short_plan(&full));
+            assert!(full.contains("+color: Red\n"), "{full}");
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            let (result, out) = run_as(&snap_dir, Mode::DryRun, importer, &t, false);
+            result.unwrap();
+            assert_eq!(out.text(), full);
+            assert_eq!(writes_sent(&t), 0);
+        }
+
+        /// With the short forms the plan, the progress, and the report are
+        /// all short, and each operation is on the output before its request.
+        #[test]
+        fn rev43_mut_a_short_apply_is_short_in_plan_progress_and_report() {
+            let base = Scratch::new("rev43-mut-apply");
+            let (snap_dir, full) = three_step_snapshot(&base);
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            t.respond(201, &stored(50, "stage"));
+            t.respond(200, "{}");
+            t.respond(200, "");
+            let mode = Mode::Apply(Consent::Yes);
+            let (result, out) = run_as(&snap_dir, mode, importer, &t, true);
+            result.unwrap();
+            let plan = short_plan(&full);
+            let first =
+                format!("{plan}\nApplying 3 operation(s):\n\x20 1/3  create Shared/tags/stage ...");
+            assert_eq!(
+                out.text(),
+                format!(
+                    "{first} done\n\
+                     \x20 2/3  move Shared/security-rules/allow: after deny ... done\n\
+                     \x20 3/3  delete Shared/tags/prod ... done\n\
+                     \n\
+                     applied all 3 operation(s) to tenant:lab:\n\
+                     \n\
+                     \x20 Shared\n\
+                     \x20   tags            1 created, 1 deleted\n\
+                     \x20   security-rules  1 moved\n\
+                     \n\
+                     {PUSH_NOTE}"
+                )
+            );
+            assert_eq!(out.writes_sent_by(plan.len()), 0);
+            assert_eq!(out.writes_sent_by(first.len()), 0);
+            assert_eq!(out.writes_sent_by(first.len() + " done\n".len()), 1);
+            assert_eq!(writes_sent(&t), 3);
+        }
+
+        /// Without them all three are the full forms, also through `Limits`.
+        #[test]
+        fn rev43_mut_a_full_apply_is_full_in_plan_progress_and_report() {
+            let base = Scratch::new("rev43-mut-full");
+            let (snap_dir, full) = three_step_snapshot(&base);
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            t.respond(201, &stored(50, "stage"));
+            t.respond(200, "{}");
+            t.respond(200, "");
+            let mode = Mode::Apply(Consent::Yes);
+            let (result, out) = run_as(&snap_dir, mode, importer, &t, false);
+            result.unwrap();
+            assert_eq!(
+                out.text(),
+                format!(
+                    "{full}sending create Shared/tags/stage (1 of 3)\n\
+                     applied create Shared/tags/stage\n\
+                     sending move Shared/security-rules/allow: after deny (2 of 3)\n\
+                     applied move Shared/security-rules/allow: after deny\n\
+                     sending delete Shared/tags/prod (3 of 3)\n\
+                     applied delete Shared/tags/prod\n\
+                     applied all 3 operation(s). {PUSH_NOTE}"
+                )
+            );
+        }
+
+        #[test]
+        fn rev43_mut_a_short_apply_that_stops_closes_its_line_and_lists_what_was_applied() {
+            let base = Scratch::new("rev43-mut-stop");
+            let (snap_dir, full) = three_step_snapshot(&base);
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            t.respond(201, &stored(50, "stage"));
+            t.respond(409, r#"{"_errors":[{"code":"E016","message":"conflict"}]}"#);
+            let mode = Mode::Apply(Consent::Yes);
+            let (result, out) = run_as(&snap_dir, mode, importer, &t, true);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "the import stopped at operation 2 of 3: 1 applied, 1 failed and was not applied, \
+                 1 not sent"
+            );
+            let move_path = format!("/config/security/v1/security-rules/{}:move", id(3));
+            assert_eq!(
+                out.text(),
+                format!(
+                    "{}\nApplying 3 operation(s):\n\
+                     \x20 1/3  create Shared/tags/stage ... done\n\
+                     \x20 2/3  move Shared/security-rules/allow: after deny ... stopped\n\
+                     \n\
+                     FAILED move Shared/security-rules/allow: after deny: POST {move_path}: HTTP \
+                     409: {{\"_errors\":[{{\"code\":\"E016\",\"message\":\"conflict\"}}]}}\n\
+                     applied 1 of 3 operation(s); 1 failed and was not applied; 1 not sent\n\
+                     not sent: delete Shared/tags/prod\n\
+                     {PUSH_NOTE}\n\
+                     Applied before the stop:\n\
+                     \n\
+                     \x20 Shared\n\
+                     \x20   tags  1 created\n",
+                    short_plan(&full)
+                )
+            );
+            assert_eq!(writes_sent(&t), 2);
+        }
+
+        /// The command asks for the short forms unless `-v` is given. The
+        /// plan of `import` cannot be printed without a tenant, so this
+        /// pins the two lines of `src/main.rs`.
+        #[test]
+        fn rev43_mut_the_command_is_short_unless_verbose() {
+            let main = include_str!("main.rs");
+            assert_eq!(main.matches("let verbose = cli.trace > 0;").count(), 1);
+            assert_eq!(
+                main.matches("match run(cli.command, verbose, &load)")
+                    .count(),
+                1
+            );
+            assert_eq!(main.matches("brief: !verbose,").count(), 1);
+            assert_eq!(main.matches("brief:").count(), 1);
+        }
+
+        fn deletes(n: u32) -> Plan {
+            plan_of(
+                (1..=n)
+                    .map(|i| Op::Delete {
+                        at: at("services", &format!("s{i}")),
+                        id: id(i),
+                    })
+                    .collect(),
+            )
+        }
+
+        /// A progress line of the short form that cannot be written stops
+        /// the run before the next request, as in the full form: the line of
+        /// an operation, and the `done` of the one before it, also when the
+        /// output takes the next write again.
+        #[test]
+        fn rev43_mut_a_lost_line_of_the_short_progress_stops_the_next_request() {
+            for (lost, sent, failed_at) in [(0, 0, 0), (1, 1, 1), (2, 1, 1), (3, 2, 2)] {
+                let plan = deletes(3);
+                let (mut client, t) = writer();
+                t.respond(200, "").respond(200, "").respond(200, "");
+                let mut progress = FailsOnce { at: lost, seen: 0 };
+                let applied = execute_as(&plan, &mut client, &mut progress, true);
+                assert_eq!(applied.applied, sent, "write {lost}");
+                let failure = applied.failure.expect("the run stops");
+                assert_eq!(
+                    (failure.index, failure.outcome),
+                    (failed_at, WriteOutcome::NotApplied),
+                    "write {lost}"
+                );
+                assert_eq!(
+                    failure.message,
+                    "request not sent: the progress output could not be written (broken pipe)"
+                );
+                assert_eq!(writes_sent_after_token(&t), sent, "write {lost}");
+            }
+            // The last `done` alone is lost: everything was applied.
+            let plan = deletes(1);
+            let (mut client, t) = writer();
+            t.respond(200, "");
+            let mut progress = ClosesAfter {
+                left: 1,
+                text: String::new(),
+            };
+            let applied = execute_as(&plan, &mut client, &mut progress, true);
+            assert!(applied.failure.is_none(), "{applied:?}");
+            assert_eq!(applied.applied, 1);
+            assert_eq!(
+                progress.text,
+                "\nApplying 1 operation(s):\n\x20 1/1  delete Shared/services/s1 ..."
+            );
+        }
+
+        /// The numbers of the short progress line up, and the heading is
+        /// written once.
+        #[test]
+        fn rev43_mut_the_short_progress_pads_the_number_to_the_width_of_the_total() {
+            let plan = deletes(10);
+            let (mut client, t) = writer();
+            for _ in 0..10 {
+                t.respond(200, "");
+            }
+            let mut progress = Vec::new();
+            let applied = execute_as(&plan, &mut client, &mut progress, true);
+            assert!(applied.failure.is_none(), "{applied:?}");
+            let mut wanted = "\nApplying 10 operation(s):\n".to_string();
+            for i in 1..=10 {
+                wanted.push_str(&format!(
+                    "  {i:>2}/10  delete Shared/services/s{i} ... done\n"
+                ));
+            }
+            assert!(wanted.contains("\n   1/10  delete") && wanted.contains("\n  10/10  delete"));
+            assert_eq!(String::from_utf8(progress).unwrap(), wanted);
+        }
+
+        /// An operation whose answer could not be read counts as applied, so
+        /// it is in the table of a run that stopped at it.
+        #[test]
+        fn rev43_mut_an_applied_operation_with_an_unread_answer_is_in_the_table() {
+            let body = |name: &str| json!({"name": name, "folder": "Shared"});
+            let plan = plan_of(vec![
+                Op::Create {
+                    at: at("tags", "t1"),
+                    body: body("t1"),
+                },
+                Op::Create {
+                    at: at("addresses", "a1"),
+                    body: body("a1"),
+                },
+                Op::Delete {
+                    at: at("services", "s1"),
+                    id: id(9),
+                },
+            ]);
+            let (mut client, t) = writer();
+            t.respond(201, &stored(61, "t1"));
+            t.respond(201, "no json");
+            let mut progress = Vec::new();
+            let applied = execute_as(&plan, &mut client, &mut progress, true);
+            let failure = applied.failure.as_ref().expect("the run stops");
+            assert_eq!(
+                (applied.applied, failure.index, failure.outcome),
+                (2, 1, WriteOutcome::Applied)
+            );
+            let text = report_brief(&plan, &applied);
+            assert!(
+                text.starts_with("\nUNREAD create Shared/addresses/a1: "),
+                "{text}"
+            );
+            assert!(
+                text.ends_with(
+                    "\nApplied before the stop:\n\
+                     \n\
+                     \x20 Shared\n\
+                     \x20   tags       1 created\n\
+                     \x20   addresses  1 created\n"
+                ),
+                "{text}"
+            );
+        }
+
+        /// One operation of every kind in two folders, and the update that
+        /// completes a create.
+        fn every_kind() -> Plan {
+            let create = |at: Target| Op::Create {
+                body: json!({"name": (at.name.clone()), "folder": (at.folder.clone())}),
+                at,
+            };
+            plan_of(vec![
+                create(in_folder("tags", "A", "t1")),
+                create(in_folder("addresses", "B", "b1")),
+                create(in_folder("virtual-routers", "A", "vr")),
+                create(in_folder("addresses", "A", "a1")),
+                Op::Complete {
+                    at: in_folder("virtual-routers", "A", "vr"),
+                    left_out: vec![(
+                        "routing_table.ip.static_route.nexthop.next_vr",
+                        vec!["b".to_string()],
+                    )],
+                    before: json!({"name": "vr"}),
+                    body: json!({"name": "vr", "x": 1}),
+                },
+                Op::Update {
+                    at: in_folder("addresses", "A", "a2"),
+                    id: id(11),
+                    before: json!({"name": "a2", "fqdn": "old.example"}),
+                    body: json!({"name": "a2", "fqdn": "new.example"}),
+                },
+                Op::Move {
+                    at: in_folder("security-rules", "A", "r1"),
+                    id: Some(id(3)),
+                    to: Anchor::Top,
+                },
+                Op::Delete {
+                    at: in_folder("addresses", "B", "gone"),
+                    id: id(12),
+                },
+                Op::Update {
+                    at: in_folder("tags", "B", "t9"),
+                    id: id(13),
+                    before: json!({"name": "t9", "color": "Red"}),
+                    body: json!({"name": "t9", "color": "Blue"}),
+                },
+            ])
+        }
+
+        /// The table of the short report counts each kind under its own
+        /// word, by folder and then by collection, and the update that
+        /// completes a create is an update.
+        #[test]
+        fn rev43_mut_the_table_counts_every_kind_by_folder_and_collection() {
+            let plan = every_kind();
+            let applied = Applied {
+                applied: plan.ops.len(),
+                failure: None,
+            };
+            assert_eq!(
+                report_brief(&plan, &applied),
+                format!(
+                    "\napplied all 9 operation(s) to tenant:lab:\n\
+                     \n\
+                     \x20 A\n\
+                     \x20   tags             1 created\n\
+                     \x20   virtual-routers  1 created, 1 updated\n\
+                     \x20   addresses        1 created, 1 updated\n\
+                     \x20   security-rules   1 moved\n\
+                     \x20 B\n\
+                     \x20   addresses  1 created, 1 deleted\n\
+                     \x20   tags       1 updated\n\
+                     \n\
+                     {PUSH_NOTE}"
+                )
+            );
+        }
+
+        /// The short plan shows the update that completes a create as an
+        /// update with its diff, and counts it as one.
+        #[test]
+        fn rev43_mut_the_short_plan_shows_a_completing_update_with_its_diff() {
+            assert_eq!(
+                render_brief(&every_kind()),
+                format!(
+                    "{HEAD}\
+                     \n\
+                     Planned: 4 to create, 3 to update, 1 to move, 1 to delete\n\
+                     \n\
+                     \x20 A\n\
+                     \x20   create  tags/t1\n\
+                     \x20   create  virtual-routers/vr (without \
+                     routing_table.ip.static_route.nexthop.next_vr entries that name b; \
+                     completed below)\n\
+                     \x20   create  addresses/a1\n\
+                     \x20   update  virtual-routers/vr (adds the \
+                     routing_table.ip.static_route.nexthop.next_vr entries that name b)\n\
+                     \x20     @@ -1 +1,2 @@\n\
+                     \x20      name: vr\n\
+                     \x20     +x: 1\n\
+                     \x20   update  addresses/a2\n\
+                     \x20     @@ -1,2 +1,2 @@\n\
+                     \x20     -fqdn: old.example\n\
+                     \x20     +fqdn: new.example\n\
+                     \x20      name: a2\n\
+                     \x20   move    security-rules/r1: to the top of the folder's rules\n\
+                     \n\
+                     \x20 B\n\
+                     \x20   create  addresses/b1\n\
+                     \x20   delete  addresses/gone\n\
+                     \x20   update  tags/t9\n\
+                     \x20     @@ -1,2 +1,2 @@\n\
+                     \x20     -color: Red\n\
+                     \x20     +color: Blue\n\
+                     \x20      name: t9\n\
+                     \n\
+                     plan: 4 to create, 3 to update, 1 to move, 1 to delete\n"
+                )
+            );
+        }
+
+        /// How the short plan words its notes: a reason may hold a colon, a
+        /// note with more lines is no entry with one of one line, two and
+        /// three subjects are all named, and each count of the notes that
+        /// need no action has its own line.
+        #[test]
+        fn rev43_mut_the_notes_of_the_short_plan_are_split_and_counted_exactly() {
+            let mut plan = plan_of(Vec::new());
+            plan.notes = [
+                "A/x: held back: its member names b",
+                "A/r1: differs",
+                "A/r2: differs\n  -a\n  +b",
+                "P/a: never written",
+                "P/b: never written",
+                "P/c: never written",
+                "Q/a: left alone: nothing names it",
+                "Q/b: left alone: nothing names it",
+                "A/addresses: 2 object(s) the tenant already has",
+            ]
+            .map(str::to_string)
+            .to_vec();
+            plan.quiet
+                .insert(plan.notes[8].clone(), Quiet::AlreadyThere);
+            assert_eq!(
+                render_brief(&plan),
+                format!(
+                    "{HEAD}\
+                     \n\
+                     Notes worth a look (8):\n\
+                     \x20 ? A/x: held back: its member names b\n\
+                     \x20 ? A/r1: differs\n\
+                     \x20 ? A/r2: differs (-v shows the difference)\n\
+                     \x20 ? 3 times: never written\n\
+                     \x20     at P/a, P/b, P/c\n\
+                     \x20 ? 2 times: left alone: nothing names it\n\
+                     \x20     at Q/a, Q/b\n\
+                     \n\
+                     Notes that need nothing done (1; -v lists them):\n\
+                     \x20 1 note(s) about objects the tenant already has with the same content\n\
+                     \n\
+                     nothing to do in what was planned; 9 marked `?` not planned\n"
+                )
+            );
+            let mut plan = plan_of(Vec::new());
+            plan.notes = vec![
+                "B/zones: not compared".to_string(),
+                "C/tags: not compared".to_string(),
+            ];
+            for note in plan.notes.clone() {
+                plan.quiet.insert(note, Quiet::NotCompared);
+            }
+            assert_eq!(
+                render_brief(&plan),
+                format!(
+                    "{HEAD}\
+                     \n\
+                     Notes that need nothing done (2; -v lists them):\n\
+                     \x20 2 note(s) about data of the tenant that the snapshot does not hold, \
+                     which was not compared\n\
+                     \n\
+                     nothing to do in what was planned; 2 marked `?` not planned\n"
+                )
+            );
+        }
+
+        /// Everything the short plan takes from a snapshot or a tenant is
+        /// escaped: the rule a move goes below, the lines of an update's
+        /// diff, and the name of a tenant-level object, which is also cut
+        /// and keeps its revision under the heading of its API.
+        #[test]
+        fn rev43_mut_the_short_plan_escapes_anchors_diffs_and_tenant_names() {
+            let long = "p\u{1b}".repeat(LABEL_CHARS);
+            let plan = plan_of(vec![
+                Op::Move {
+                    at: at("security-rules", "r1"),
+                    id: Some(id(3)),
+                    to: Anchor::After {
+                        name: "r\u{1b}[2J".to_string(),
+                        id: Some(id(4)),
+                    },
+                },
+                Op::Update {
+                    at: at("addresses", "a2"),
+                    id: id(11),
+                    before: json!({"name": "a2", "description": "plain"}),
+                    body: json!({"name": "a2", "description": "zero\u{200b}width"}),
+                },
+                Op::Delete {
+                    at: Target {
+                        collection: "profiles",
+                        folder: String::new(),
+                        name: long.clone(),
+                        tenant: Some(TenantAt {
+                            api: "airs",
+                            revision: Some(2),
+                            within: None,
+                        }),
+                    },
+                    id: id(5),
+                },
+            ]);
+            let text = render_brief(&plan);
+            assert!(
+                !text.contains('\u{1b}') && !text.contains('\u{200b}'),
+                "{text:?}"
+            );
+            assert!(
+                text.contains("    move    security-rules/r1: after r\\u{1b}[2J\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("      +description: zero\\u{200b}width\n"),
+                "{text}"
+            );
+            let cut = "p\\u{1b}".repeat(LABEL_CHARS / 2);
+            assert!(
+                text.contains(&format!(
+                    "\n\x20 tenant airs\n\x20   delete  profiles/{cut}... (revision 2)\n"
+                )),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -15696,6 +17380,7 @@ mod tests {
                 with_predefined: false,
                 override_inherited: false,
                 use_inherited: false,
+                brief: false,
             };
             let (mut out, mut notices) = (Vec::new(), Vec::new());
             let result = run_for(
@@ -20249,6 +21934,7 @@ mod tests {
                 warnings: Vec::new(),
                 tenant_ids: TenantIds::new(),
                 info: Vec::new(),
+                quiet: BTreeMap::new(),
             };
             let t = FakeTransport::default();
             t.respond(200, &token_body("tok", 900));

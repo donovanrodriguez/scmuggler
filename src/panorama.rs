@@ -8350,6 +8350,7 @@ mod tests {
             with_predefined: false,
             override_inherited: false,
             use_inherited: false,
+            brief: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -8390,6 +8391,7 @@ mod tests {
             with_predefined: false,
             override_inherited: false,
             use_inherited: false,
+            brief: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -8837,6 +8839,7 @@ mod tests {
             with_predefined: false,
             override_inherited: false,
             use_inherited: false,
+            brief: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -9922,6 +9925,7 @@ mod tests {
             with_predefined: false,
             override_inherited: false,
             use_inherited: false,
+            brief: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -10007,6 +10011,7 @@ mod tests {
             with_predefined: false,
             override_inherited: false,
             use_inherited: false,
+            brief: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -11729,6 +11734,7 @@ mod review25 {
             with_predefined: false,
             override_inherited: false,
             use_inherited: false,
+            brief: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -13176,6 +13182,7 @@ mod sec_review_1215 {
             with_predefined: false,
             override_inherited: false,
             use_inherited: false,
+            brief: false,
         };
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
         let result = import::run_for(
@@ -14054,6 +14061,7 @@ mod inherited33 {
             with_predefined: false,
             override_inherited: false,
             use_inherited: false,
+            brief: false,
         }
     }
 
@@ -14236,6 +14244,7 @@ mod inherited33 {
         let limits = Limits {
             override_inherited: true,
             use_inherited: false,
+            brief: false,
             ..plain()
         };
         let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
@@ -14550,6 +14559,7 @@ mod inherited33 {
         let limits = Limits {
             override_inherited: true,
             use_inherited: false,
+            brief: false,
             ..plain()
         };
         let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
@@ -14660,6 +14670,7 @@ mod inherited33 {
             assert!(plan.contains("Existing/motd-banner-settings"), "{plan}");
             let used = Limits {
                 use_inherited: true,
+                brief: false,
                 ..plain()
             };
             let plan = import_of(&sim, &dir, Mode::DryRun, &used);
@@ -14881,6 +14892,7 @@ mod inherited33 {
                 plain(),
                 Limits {
                     use_inherited: true,
+                    brief: false,
                     ..plain()
                 },
             ] {
@@ -15163,6 +15175,7 @@ mod inherited33 {
         fn use_limits() -> Limits<'static> {
             Limits {
                 use_inherited: true,
+                brief: false,
                 ..plain()
             }
         }
@@ -15301,6 +15314,7 @@ mod inherited33 {
         fn using() -> Limits<'static> {
             Limits {
                 use_inherited: true,
+                brief: false,
                 ..plain()
             }
         }
@@ -15434,6 +15448,7 @@ mod inherited33 {
         );
         let limits = Limits {
             use_inherited: true,
+            brief: false,
             ..plain()
         };
         let plan = import_of(&sim, &dir, Mode::DryRun, &limits);
@@ -15457,6 +15472,7 @@ mod inherited33 {
         let both = Limits {
             override_inherited: true,
             use_inherited: true,
+            brief: false,
             ..plain()
         };
         let (mut out, mut notices) = (Vec::new(), Vec::new());
@@ -16690,6 +16706,7 @@ mod paths33 {
             with_predefined: false,
             override_inherited: false,
             use_inherited: false,
+            brief: false,
         };
         let run = |mode: Mode| {
             let (mut out, mut notices) = (Vec::new(), Vec::new());
@@ -16754,6 +16771,7 @@ mod paths33 {
             with_predefined: false,
             override_inherited: false,
             use_inherited: false,
+            brief: false,
         };
         let (mut out, mut notices) = (Vec::new(), Vec::new());
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
@@ -16940,6 +16958,7 @@ mod sec33_paths {
             with_predefined: false,
             override_inherited: false,
             use_inherited: false,
+            brief: false,
         };
         let (mut out, mut notices) = (Vec::new(), Vec::new());
         let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));

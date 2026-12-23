@@ -3,8 +3,8 @@
 This page describes the `-vv`, `-vvv`, `-vvvv`, and `--trace-file` flags, what
 a trace line holds at each level, what no level writes, and what to check
 before you share a trace. A single `-v` is no trace: it makes `diff` print
-its `?` and `=` lines and `convert` list the parts it did not convert, and
-changes nothing for the other commands.
+its `?` and `=` lines, `import` print its full plan, progress, and report, and
+`convert` list the parts it did not convert.
 
 When a command fails against an API, a trace of its HTTP requests shows what
 was asked and what came back. Every command takes `-v`, and the trace starts

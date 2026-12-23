@@ -46,8 +46,9 @@ struct Cli {
     config: Option<PathBuf>,
     /// Verbose output, and from -vv on a trace of every HTTP request on
     /// stderr, one line each behind `trace:`. `-v` lists what `diff` left
-    /// out (the `?` and `=` lines) and what `convert` did not convert;
-    /// `-vv` adds the trace with method, URL, status, and whether it was a
+    /// out (the `?` and `=` lines), prints the full plan, progress, and
+    /// report of `import`, and lists what `convert` left unconverted. `-vv`
+    /// adds the trace with method, URL, status, and whether it was a
     /// retry; `-vvv` adds header names and the shape of each body (key
     /// names, types, array lengths) without config values; `-vvvv` writes
     /// the bodies in full, without the values scmuggler knows as secrets.
@@ -406,7 +407,8 @@ fn main() -> ExitCode {
         let all = cli.trace > 0;
         return diff_status(a, b, limits, ((*jobs).into(), tenant_apis), all, &load);
     }
-    match run(cli.command, &load) {
+    let verbose = cli.trace > 0;
+    match run(cli.command, verbose, &load) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Error: {e:?}");
@@ -502,7 +504,7 @@ fn import_mode<'a>(
     }
 }
 
-fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
+fn run(command: Command, verbose: bool, load: &dyn Fn() -> Result<Config>) -> Result<()> {
     match command {
         Command::Tenants => {
             for t in load()?.tenant_names() {
@@ -612,6 +614,7 @@ fn run(command: Command, load: &dyn Fn() -> Result<Config>) -> Result<()> {
                     with_predefined,
                     override_inherited,
                     use_inherited,
+                    brief: !verbose,
                 },
                 mode,
                 &mut connect,

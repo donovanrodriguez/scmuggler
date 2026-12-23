@@ -6,7 +6,7 @@ and sample output: `tenants`, `check`, `probe`, `folders`, `export`, `diff`,
 
 `scmuggler --help` lists the commands, a command's own help (`scmuggler export
 --help`, for example) shows its flags, and `scmuggler --version` prints the
-version. `-v` makes `diff` and `convert` list more, and `-vv` and up trace
+version. `-v` makes `diff`, `import`, and `convert` list more, and `-vv` and up trace
 the HTTP requests of any command (see [Request tracing](tracing.md)). Every command
 except `tenants`, `convert`, and a `diff` of two directories contacts the
 tenant, and only `import --apply` changes anything there.
@@ -631,8 +631,46 @@ scmuggler import --tenant lab --from ./pano-east --use-inherited
 scmuggler import --tenant lab --from ./snapshots/prod --jobs 2
 ```
 
+Without `-v` the plan is short: the operations under their folder, one line
+each, then the `?` notes that may need a look, and a count of the notes that
+need none.
+
 ```
 $ scmuggler import --tenant lab --from ./snapshots/prod
+import ./snapshots/prod (tsg 1111111111) into tenant:lab (tsg 2222222222)
+
+Planned: 1 to create, 1 to update, 1 to move, 1 to delete
+
+  Shared
+    update  addresses/db
+      @@ -1,3 +1,3 @@
+       folder: Shared
+      -ip_netmask: 10.0.0.2/32
+      +ip_netmask: 10.0.0.9/32
+       name: db
+    create  addresses/web
+    move    security-rules/a: after b
+    delete  addresses/old
+
+plan: 1 to create, 1 to update, 1 to move, 1 to delete
+```
+
+The short plan holds every operation. It leaves out the body of each create,
+and it shows the operations of a folder together, in the order they are sent
+within that folder. An update keeps its diff, because it changes an object
+the tenant has. Notes with the same reason are one entry with a count and the
+every place, a note with a diff shows its first line, and two kinds of note
+are only counted: objects the tenant already has with the same content, and
+data of the tenant that the snapshot does not hold. A note about something of
+the snapshot that was not written is always shown.
+
+`scmuggler -v import --tenant lab --from ./snapshots/prod` prints the full
+plan: every operation in the order it is sent, each create with its body, and
+every `?` note with its details. Read it before an apply whose creates you
+have not seen.
+
+```
+$ scmuggler -v import --tenant lab --from ./snapshots/prod
 import ./snapshots/prod (tsg 1111111111) into tenant:lab (tsg 2222222222)
 update Shared/addresses/db
   @@ -1,3 +1,3 @@

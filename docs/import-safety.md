@@ -72,13 +72,21 @@ plan says so in a `?` line and keeps the delete. Read those lines before you con
 
 An apply works like this:
 
-- The plan is printed in full before the question and before the first write
-  request. If the plan cannot be written to stdout, nothing is sent.
+- The plan is printed before the question and before the first write
+  request, in the form the dry run prints: the short form, or with `-v` the
+  full form with the body of every create. Both name every operation. If the
+  plan cannot be written to stdout, nothing is sent.
 - Each operation is sent once. A write is never repeated after a server error
   or a network error. The one repeat is after HTTP 401, with a fresh token.
-- A `sending <operation> (N of M)` line is printed before each request and
-  `applied <operation>` after it, so the output of a run that is interrupted
-  ends with the operation whose outcome is unknown.
+- One line per operation (`N/M  <operation> ...`) is printed before its
+  request and ends with `done` after it, so the output of a run that is
+  interrupted ends with the operation whose outcome is unknown. With `-v`
+  these are a `sending <operation> (N of M)` line and an `applied
+  <operation>` line.
+- The closing report has a table of the operations that were applied, by
+  folder and collection (created, updated, moved, deleted), also when the
+  run stopped part way. It counts operations: an object that is created in
+  two steps counts as one create and one update.
 - The first failure stops the run. The report names the failed operation as
   `FAILED` (not applied), `UNKNOWN` (a server error or a lost connection, so
   check the tenant), or `UNREAD` (applied, but the answer could not be read),

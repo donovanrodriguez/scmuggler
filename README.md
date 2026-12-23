@@ -147,8 +147,9 @@ The [exit codes](docs/commands.md#exit-codes) are listed with the commands.
 ## Safety
 
 - `import` without `--apply` changes nothing. With `--apply` the plan is
-  printed in full before the question and before the first write request,
-  and exactly that plan is sent.
+  printed before the question and before the first write request, and
+  exactly that plan is sent. The plan names every operation; `-v` adds the
+  body of each create.
 - scmuggler never pushes config. The changes are candidate config until you
   review and push them in SCM. AI Security changes are the exception: they
   are in effect as soon as they are applied.
@@ -166,8 +167,9 @@ an apply ends, and what an apply does not protect against.
 
 When a command fails against an API, a trace of its HTTP requests shows what
 was asked and what came back. Every command takes `-v`. A single `-v` makes
-`diff` print the `?` and `=` lines it leaves out by default and `convert` list
-what it did not convert, and changes nothing for the other commands; from
+`diff` print the `?` and `=` lines it leaves out by default, `import` print
+its full plan, progress, and report, and `convert` list what it did not
+convert; from
 `-vv` on it adds a trace of the requests, up to `-vvvv`, and `--trace-file`
 writes the trace to a file:
 
