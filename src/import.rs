@@ -540,6 +540,7 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
             value,
             by,
             also,
+            names_other,
             ..
         } = item
         else {
@@ -590,6 +591,49 @@ fn provided_notes(report: &diff::Report, shown: &str, inherited: Inherited) -> V
         let rule = client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
         // Nothing names a rule, so one with other content gets a note of
         // its own that says where the tenant's rule is and shows it.
+        if let (true, Some(objects)) = (rule, names_other) {
+            let text = format!(
+                "{}/{}: the rule `{}`, which {} already holds with the same content, {}; the \
+                 tenant's rule uses the tenant's objects, as --use-inherited asks, and the \
+                 converted rule is not created",
+                printable(&place.folder),
+                place.collection,
+                printable(key.object.name.as_deref().unwrap_or_default()),
+                diff::provided_by(by, *locked),
+                diff::names_other_text(objects)
+            );
+            // The rule is no write, so no note of a write shows how the
+            // tenant's object differs: this one does.
+            let mut text = text;
+            for o in objects.iter().filter(|o| !o.partner()) {
+                let found = report.items.iter().find_map(|i| match i {
+                    Item::Provided {
+                        place: at,
+                        key,
+                        value,
+                        by,
+                        locked,
+                        ..
+                    } if at.folder == place.folder
+                        && at.collection == o.collection
+                        && key.object.name.as_deref() == Some(o.name.as_str()) =>
+                    {
+                        Some((value, by, *locked))
+                    }
+                    _ => None,
+                });
+                if let Some((value, by, locked)) = found {
+                    text.push_str(&format!(
+                        ". The converted `{}` (-) against the tenant's (+), from {}:\n{}",
+                        printable(&o.name),
+                        diff::provided_by(by, locked),
+                        diff::provided_diff(o.collection, value, by).trim_end()
+                    ));
+                }
+            }
+            settings.push((text, false));
+            continue;
+        }
         if rule && !*same {
             let from = diff::provided_by(by, *locked);
             let text = format!(
@@ -1200,7 +1244,56 @@ fn plan_pass(
     let mut report = diff::compare_selected(live, snap, &[], snippets, &in_scope, whole)?;
     // An object a folder above provides with other content overrides that
     // object when it is created; only `--override-inherited` asks for that.
+    // A rule the tenant holds with the same text that names an object the
+    // tenant holds with other content is provided only when the tenant's
+    // objects are accepted; otherwise it is a rule to plan like any other.
     let mut rules_below: Vec<String> = Vec::new();
+    for item in &mut report.items {
+        let Item::Provided {
+            place,
+            key,
+            value,
+            by,
+            locked,
+            same,
+            names_other,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let Some(objects) = names_other else {
+            continue;
+        };
+        // `--use-inherited` does not accept a name the partner collection
+        // holds, so a rule that names one is planned like any other.
+        let accepted = inherited == Inherited::Use && !objects.iter().any(|o| o.partner());
+        if accepted && objects.is_empty() {
+            *same = true;
+            *names_other = None;
+        } else if !accepted {
+            if inherited == Inherited::Override {
+                rules_below.push(format!(
+                    "{}/{}: the rule `{}` is created in this folder (--override-inherited) \
+                     although {} holds a rule of that name with the same content, {}; the \
+                     tenant evaluates that rule above this folder's own rules, so it still \
+                     matches first, and whether the API takes a rule of a name that a snippet \
+                     or a folder above holds was not tried",
+                    printable(&place.folder),
+                    place.collection,
+                    printable(key.object.name.as_deref().unwrap_or_default()),
+                    diff::provided_by(by, *locked),
+                    diff::names_other_text(objects)
+                ));
+            }
+            *item = Item::Added {
+                place: place.clone(),
+                key: key.clone(),
+                value: value.clone(),
+                position: None,
+            };
+        }
+    }
     if inherited == Inherited::Override {
         for item in &mut report.items {
             if let Item::Provided {
@@ -10998,6 +11091,7 @@ mod tests {
                 locked,
                 named_by: Vec::new(),
                 also: Vec::new(),
+                names_other: None,
             }
         }
 

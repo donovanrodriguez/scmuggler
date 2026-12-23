@@ -1933,6 +1933,24 @@ pub const NO_SNIPPET_COLLECTION: &str =
 /// What a `?` line says about a selected collection neither side holds.
 pub const NOT_HELD: &str = "neither side holds this collection, not compared";
 
+/// An object a provided rule names that the other side holds otherwise:
+/// its collection on the converted side, its name, and the collection the
+/// other side holds the name in (another one for a partner clash).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OtherObject {
+    pub collection: &'static str,
+    pub name: String,
+    pub held_in: &'static str,
+}
+
+impl OtherObject {
+    /// The other side holds the name in the partner collection, which
+    /// `--use-inherited` does not accept.
+    pub fn partner(&self) -> bool {
+        self.collection != self.held_in
+    }
+}
+
 /// One line (or block) of a diff report.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -2029,6 +2047,15 @@ pub enum Item {
         /// For a settings object: the other objects the folder lists from
         /// above next to `by`.
         also: Vec<Value>,
+        /// For a rule the other side holds with the same content (`same`
+        /// is then false all the same): the objects it names that the
+        /// other side provides with other content or in the partner
+        /// collection, so the
+        /// other side's rule does not mean what the converted one means.
+        /// Empty for a rule that is only below such a rule in its folder.
+        /// An import takes such a rule as provided only when the tenant's
+        /// objects are accepted (`--use-inherited`).
+        names_other: Option<Vec<OtherObject>>,
     },
     /// The rules of each side from top to bottom, one line per rule.
     OrderChanged {
@@ -2594,8 +2621,8 @@ fn provided_above(items: Vec<Item>, conv: Which, a: &Snapshot, b: &Snapshot) -> 
         prefixes: HashMap::new(),
     };
     let mut out = Vec::with_capacity(items.len());
-    // The item each provided rule was, for `without_other_objects`.
-    let mut rules: Vec<(usize, Item)> = Vec::new();
+    // The provided rules, for `without_other_objects`.
+    let mut rules: Vec<usize> = Vec::new();
     for item in items {
         let candidate = match (&item, conv) {
             (
@@ -2629,7 +2656,7 @@ fn provided_above(items: Vec<Item>, conv: Which, a: &Snapshot, b: &Snapshot) -> 
                 let ordered =
                     client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
                 if ordered {
-                    rules.push((out.len(), item.clone()));
+                    rules.push(out.len());
                 }
                 out.push(Item::Provided {
                     place: place.clone(),
@@ -2642,6 +2669,7 @@ fn provided_above(items: Vec<Item>, conv: Which, a: &Snapshot, b: &Snapshot) -> 
                     locked,
                     named_by,
                     also,
+                    names_other: None,
                 })
             }
             _ => out.push(item),
@@ -2651,66 +2679,81 @@ fn provided_above(items: Vec<Item>, conv: Which, a: &Snapshot, b: &Snapshot) -> 
     Ok(out)
 }
 
-/// Takes back the provided rules whose text is the same and whose meaning
-/// is not: a rule with the same content as the other side's rule that names
-/// an object the other side provides with other content (or under a name a
-/// partner collection holds) would match what that side's object says, not
-/// what the converted one says. Such a rule is the item it was again, so an
-/// import handles it as any write that names such an object (held back,
-/// planned with `--use-inherited`, or created next to its own object with
-/// `--override-inherited`). A provided rule with the same content below it
-/// in the converted listing of its folder is taken back too, because it
-/// would otherwise be evaluated above a rule that was above it.
-fn without_other_objects(
-    lookup: &mut Lookup,
-    out: &mut [Item],
-    rules: Vec<(usize, Item)>,
-) -> Result<()> {
+/// Marks the provided rules whose text is the same and whose meaning is
+/// not (`Item::Provided::names_other`): a rule with the same content as the
+/// other side's rule that names an object the other side provides with
+/// other content (or under a name a partner collection holds) matches what
+/// that side's object says, not what the converted one says. A provided
+/// rule with the same content below it in the converted listing of its
+/// folder is marked too, because it would be evaluated above a rule that
+/// was above it once that rule is created.
+fn without_other_objects(lookup: &mut Lookup, out: &mut [Item], rules: Vec<usize>) -> Result<()> {
     if rules.is_empty() {
         return Ok(());
     }
-    let mut naming_other: BTreeSet<String> = BTreeSet::new();
+    let mut naming_other: BTreeMap<String, BTreeSet<OtherObject>> = BTreeMap::new();
     for item in out.iter() {
         if let Item::Provided {
+            place,
+            key,
+            by_collection,
             same: false,
             named_by,
             ..
         } = item
         {
-            naming_other.extend(named_by.iter().cloned());
+            // A copy a lower folder lists is the same object again.
+            let object = OtherObject {
+                collection: place.collection,
+                name: key.object.name.clone().unwrap_or_default(),
+                held_in: by_collection,
+            };
+            for referrer in named_by {
+                let entry = naming_other.entry(referrer.clone()).or_default();
+                entry.insert(object.clone());
+            }
         }
     }
-    // The first rule to take back per place, by its index in the converted
+    // The first rule to mark per place, by its index in the converted
     // listing of the folder.
     let mut first: HashMap<(String, &'static str), usize> = HashMap::new();
-    let mut at: Vec<Option<usize>> = Vec::with_capacity(rules.len());
-    for (index, _) in &rules {
+    let mut at: Vec<(usize, String)> = Vec::with_capacity(rules.len());
+    for index in &rules {
         let Item::Provided {
             place, key, same, ..
         } = &out[*index]
         else {
-            at.push(None);
+            at.push((0, String::new()));
             continue;
         };
         let name = key.object.name.as_deref().unwrap_or_default();
         let listing = lookup.mine.get(&place.folder, place.collection)?;
         let position = listing.and_then(|l| l.by_name.get(name)?.first().copied());
-        at.push(position);
+        let position = position.unwrap_or(0);
         let label = format!("{}/{}/{}", place.folder, place.collection, name);
-        if *same && naming_other.contains(&label) {
+        if *same && naming_other.contains_key(&label) {
             let entry = first
                 .entry((place.folder.clone(), place.collection))
                 .or_insert(usize::MAX);
-            *entry = (*entry).min(position.unwrap_or(0));
+            *entry = (*entry).min(position);
         }
+        at.push((position, label));
     }
-    for ((index, was), position) in rules.into_iter().zip(at) {
-        let Item::Provided { place, same, .. } = &out[index] else {
+    for (index, (position, label)) in rules.into_iter().zip(at) {
+        let Item::Provided {
+            place,
+            same,
+            names_other,
+            ..
+        } = &mut out[index]
+        else {
             continue;
         };
         let from = first.get(&(place.folder.clone(), place.collection));
-        if *same && from.is_some_and(|from| position.unwrap_or(0) >= *from) {
-            out[index] = was;
+        if *same && from.is_some_and(|from| position >= *from) {
+            *same = false;
+            let objects = naming_other.get(&label);
+            *names_other = Some(objects.into_iter().flatten().cloned().collect());
         }
     }
     Ok(())
@@ -4381,11 +4424,19 @@ pub fn render_listing(report: &Report, all: bool) -> String {
                 same,
                 locked,
                 named_by,
+                names_other,
                 ..
             } => {
                 let label = label(place, key);
                 let at = provided_by(by, *locked);
-                if *same {
+                if let Some(objects) = names_other {
+                    out.push_str(&format!(
+                        "~ {label}: {at} has a rule of this name with the same content, {}; \
+                         an import plans it like any rule of this folder unless --use-inherited \
+                         is given\n",
+                        names_other_text(objects)
+                    ));
+                } else if *same {
                     out.push_str(&format!(
                         "= {label}: already provided by {at} with the same content\n"
                     ));
@@ -4534,6 +4585,38 @@ pub fn short_names(names: &[String], most: usize) -> String {
         shown.push(format!("and {} more", names.len() - most));
     }
     shown.join(", ")
+}
+
+/// Why a rule the other side holds with the same content is not taken as
+/// provided (`Item::Provided::names_other`).
+pub fn names_other_text(objects: &[OtherObject]) -> String {
+    if objects.is_empty() {
+        return "but a rule above it in this folder is not taken as provided".to_string();
+    }
+    let mut parts = Vec::new();
+    let other: Vec<String> = objects
+        .iter()
+        .filter(|o| !o.partner())
+        .map(|o| format!("`{}` ({})", printable(&o.name), o.collection))
+        .collect();
+    if !other.is_empty() {
+        parts.push(format!(
+            "{}, which the tenant holds with other content than the converted one",
+            other.join(", ")
+        ));
+    }
+    for o in objects.iter().filter(|o| o.partner()) {
+        parts.push(format!(
+            "`{}`, which the tenant holds in {} where the converted one is in {}",
+            printable(&o.name),
+            o.held_in,
+            o.collection
+        ));
+    }
+    format!(
+        "but it names {}, so the tenant's rule does not mean the same",
+        parts.join(", and ")
+    )
 }
 
 /// Where the object of an `Item::Provided` is defined, as its line says it.
@@ -5448,6 +5531,7 @@ mod tests {
             locked: false,
             named_by: Vec::new(),
             also: Vec::new(),
+            names_other: None,
         };
         let report = Report {
             a: ("left".to_string(), "1".to_string()),

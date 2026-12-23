@@ -16338,6 +16338,36 @@ mod inherited33 {
             };
             let plan = import_of(&sim, &dir, Mode::DryRun, &using);
             assert!(says(&plan, "S", "web"), "{plan}");
+            // Added after a read-only run on a customer tenant: with
+            // `--use-inherited` the rule the tenant already holds is not
+            // created a second time; the note says whose object it uses.
+            assert!(
+                !plan.contains("create Existing/security-rules/S\n"),
+                "{plan}"
+            );
+            assert!(
+                plan.contains(
+                    "? Existing/security-rules: the rule `S`, which folder `All` already holds \
+                     with the same content, but it names `web` (addresses), which the tenant \
+                     holds with other content than the converted one, so the tenant's rule does \
+                     not mean the same; the tenant's rule uses the tenant's objects, as \
+                     --use-inherited asks, and the converted rule is not created. The converted `web` \
+                     (-) against the tenant's (+), from folder `All`:\n"
+                ),
+                "{plan}"
+            );
+            assert!(
+                plan.contains("create Existing/security-rules/N\n"),
+                "{plan}"
+            );
+            let text = diff_in(&sim, &dir, &["Existing".to_string()]).1;
+            assert!(
+                text.contains(
+                    "~ Existing/security-rules/S: folder `All` has a rule of this name with the \
+                     same content, but it names `web` (addresses)"
+                ),
+                "{text}"
+            );
         }
 
         /// Finding 1 with `--override-inherited`: the converted `web` is
@@ -16817,6 +16847,328 @@ mod inherited33 {
             let text = diff_text(&sim, &dir);
             assert!(text.contains("D Existing/security-rules/S"), "{text}");
             assert!(!text.contains("= Existing/security-rules/S"), "{text}");
+        }
+    }
+
+    /// Bug review of the second fix pass of item 47 (`names_other`: a rule
+    /// the tenant holds with the same text that names an object the tenant
+    /// holds with other content is marked and not turned back into an add
+    /// inside `diff`). Every test here fails on the reviewed tree; none was
+    /// fixed.
+    mod rev47b_bugs {
+        use super::*;
+
+        fn rule_on(name: &str, action: &str, source: &str) -> Value {
+            json!({"name": name, "action": action, "from": ["any"], "to": ["any"],
+                   "source": [source], "destination": ["any"], "application": ["any"],
+                   "service": ["any"]})
+        }
+
+        fn rule_xml(name: &str, action: &str, source: &str) -> String {
+            format!(
+                "<entry name='{name}'><from><member>any</member></from><to><member>any\
+                 </member></to><source><member>{source}</member></source><destination><member>\
+                 any</member></destination><application><member>any</member></application>\
+                 <service><member>any</member></service><action>{action}</action></entry>"
+            )
+        }
+
+        fn pre(entries: &str) -> String {
+            format!("<pre-rulebase><security><rules>{entries}</rules></security></pre-rulebase>")
+        }
+
+        fn using() -> Limits<'static> {
+            Limits {
+                use_inherited: true,
+                ..plain()
+            }
+        }
+
+        /// Finding 1. The device group `DG` (folder `Existing`) defines the
+        /// address `web`, and its child group `DG-C` holds the rule `S`
+        /// (deny from `web`). `All` of the tenant holds `web` with other
+        /// content and the same rule `S`. `web` is an `Item::Provided` of
+        /// other content at `Existing` and again, as the copy the lower
+        /// folder lists, at `DG-C`, and `named_by` of both names the rule,
+        /// so `without_other_objects` pushes the object twice and the `~`
+        /// line of `diff` and the note of `import --use-inherited` name
+        /// `web` twice.
+        #[test]
+        fn rev47b_bug_an_object_a_lower_folder_lists_as_a_copy_is_named_once() {
+            let base = Scratch::new("rev47b-bug-twice");
+            let sim = bare_tenant();
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": "web", "fqdn": "old.example.com"}),
+            );
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &rule_on("S", "deny", "web"),
+            );
+            sim.know(["web".to_string()]);
+            let root = xml::parse(&format!(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'><address><entry name='web'><fqdn>web.example.com</fqdn></entry>\
+                 </address></entry><entry name='DG-C'>{}</entry></device-group></entry></devices>\
+                 <readonly><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'/><entry name='DG-C'><parent-dg>DG</parent-dg></entry>\
+                 </device-group></entry></devices></readonly></config>",
+                pre(&rule_xml("S", "deny", "web"))
+            ))
+            .unwrap();
+            let dir = written(&base, &root, &opts(Some("Existing")));
+            let text = diff_of(&sim, &dir).1;
+            let line = text
+                .lines()
+                .find(|l| l.starts_with("~ DG-C/security-rules/S:"))
+                .unwrap_or_else(|| panic!("no line for the marked rule:\n{text}"));
+            assert!(
+                line.contains("but it names `web` (addresses), which the tenant holds"),
+                "{line}"
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &using());
+            let note = plan
+                .lines()
+                .find(|l| l.starts_with("? DG-C/security-rules: the rule `S`"))
+                .unwrap_or_else(|| panic!("no note for the marked rule:\n{plan}"));
+            assert!(
+                note.contains("but it names `web` (addresses), which the tenant holds"),
+                "{note}"
+            );
+        }
+
+        /// Finding 2. With `--override-inherited` a marked rule is turned
+        /// into a plain add before the loop that writes the note about a
+        /// rule created under a name a folder above holds, so `S` is
+        /// created in the folder with no `?` line at all: not that `All`
+        /// holds a rule `S` that the tenant evaluates first (and that
+        /// matches the tenant's `web`, old.example.com), and not that the
+        /// API was never seen to take a rule under such a name. A rule of
+        /// other content gets that note
+        /// (`rev47_sec_override_inherited_says_that_the_rule_above_still_runs_first`).
+        #[test]
+        fn rev47b_bug_override_inherited_says_that_the_marked_rule_above_still_runs_first() {
+            let base = Scratch::new("rev47b-bug-override");
+            let sim = bare_tenant();
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": "web", "fqdn": "old.example.com"}),
+            );
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &rule_on("S", "deny", "web"),
+            );
+            sim.know(["web".to_string()]);
+            let xml = pre(&rule_xml("S", "deny", "web"));
+            let dir = written(&base, &config(&["web"], &xml), &opts(Some("Existing")));
+            let overriding = Limits {
+                override_inherited: true,
+                ..plain()
+            };
+            let plan = import_of(&sim, &dir, Mode::DryRun, &overriding);
+            assert!(
+                plan.contains("create Existing/security-rules/S\n"),
+                "{plan}"
+            );
+            let noted = plan.lines().any(|l| {
+                l.starts_with("? Existing/security-rules")
+                    && (l.contains("`S`") || l.contains("/S:"))
+            });
+            assert!(
+                noted,
+                "S is created under the name of a rule of `All` that still runs first, and no \
+                 note says so:\n{plan}"
+            );
+        }
+
+        /// Finding 3. The tenant holds `web` as an address GROUP in `All`
+        /// (the partner collection of `addresses`) and the rule `S` that
+        /// names it; the device group holds an address `web` and the same
+        /// rule. `--use-inherited` does not accept a name the partner
+        /// collection holds (a write that names it stays held back), but
+        /// the marked rule is taken as provided with a note that says the
+        /// tenant holds `web` (addresses) "with other content" and that the
+        /// flag asks for the tenant's object. The tenant holds no address
+        /// `web`; the lines must name the collection that holds the name.
+        #[test]
+        fn rev47b_bug_a_name_the_partner_collection_holds_is_not_called_other_content() {
+            let base = Scratch::new("rev47b-bug-partner");
+            let sim = bare_tenant();
+            sim.seed(
+                "address-groups",
+                Home::folder("All"),
+                &json!({"name": "web", "dynamic": {"filter": "'t'"}}),
+            );
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &rule_on("S", "deny", "web"),
+            );
+            sim.know(["web".to_string()]);
+            let xml = pre(&rule_xml("S", "deny", "web"));
+            let dir = written(&base, &config(&["web"], &xml), &opts(Some("Existing")));
+            let text = diff_in(&sim, &dir, &["Existing".to_string()]).1;
+            let line = text
+                .lines()
+                .find(|l| l.starts_with("~ Existing/security-rules/S:"))
+                .unwrap_or_else(|| panic!("no line for the marked rule:\n{text}"));
+            assert!(line.contains("address-groups"), "{line}");
+            let plan = import_of(&sim, &dir, Mode::DryRun, &using());
+            assert!(
+                !plan.contains("create Existing/security-rules/S\n"),
+                "{plan}"
+            );
+            let note = plan
+                .lines()
+                .find(|l| l.starts_with("? ") && l.contains("security-rules") && l.contains("S"))
+                .unwrap_or_else(|| panic!("no note for the rule:\n{plan}"));
+            assert!(
+                !plan.contains("as --use-inherited asks"),
+                "--use-inherited does not accept an address group under the name of an \
+                 address:\n{note}\n{plan}"
+            );
+        }
+    }
+
+    /// Security review of the second form of item 47's fix
+    /// (`Item::Provided::names_other`). Every test here fails on the
+    /// reviewed tree; none was fixed.
+    mod rev47b_sec {
+        use super::*;
+
+        fn rule_on(name: &str, action: &str, source: &str) -> Value {
+            json!({"name": name, "action": action, "from": ["any"], "to": ["any"],
+                   "source": [source], "destination": ["any"], "application": ["any"],
+                   "service": ["any"]})
+        }
+
+        fn rule_xml(name: &str, action: &str, source: &str) -> String {
+            format!(
+                "<entry name='{name}'><from><member>any</member></from><to><member>any\
+                 </member></to><source><member>{source}</member></source><destination><member>\
+                 any</member></destination><application><member>any</member></application>\
+                 <service><member>any</member></service><action>{action}</action></entry>"
+            )
+        }
+
+        fn pre(entries: &str) -> String {
+            format!("<pre-rulebase><security><rules>{entries}</rules></security></pre-rulebase>")
+        }
+
+        fn using() -> Limits<'static> {
+            Limits {
+                use_inherited: true,
+                ..plain()
+            }
+        }
+
+        /// The note lines of a plan about the rule `S`.
+        fn about_s(plan: &str) -> Vec<&str> {
+            plan.lines()
+                // Widened in the fix pass: a rule that names a name the
+                // partner collection holds is held back, and that note
+                // names the rule by its path.
+                .filter(|l| {
+                    l.starts_with("? ")
+                        && (l.contains("the rule `S`") || l.contains("security-rules/S:"))
+                })
+                .collect()
+        }
+
+        /// Finding 1. With `--use-inherited` the rule `S` is not created and
+        /// its note names `web`, but nothing in the plan shows how the
+        /// tenant's `web` differs from the converted one. Item 39 gave every
+        /// write that uses a tenant object of other content a note with the
+        /// provider and the unified diff, because the operator accepts the
+        /// tenant's object only knowing what it is. Before this change `S`
+        /// was such a write (and before item 47 too). Now it is no write, so
+        /// that note is gone, and the grouped note about `web` has no diff
+        /// either: the plan says "other content" twice and never which.
+        #[test]
+        fn rev47b_sec_use_inherited_shows_how_the_object_of_a_skipped_rule_differs() {
+            let base = Scratch::new("rev47b-sec-diff");
+            let sim = bare_tenant();
+            sim.seed(
+                "addresses",
+                Home::folder("All"),
+                &json!({"name": "web", "fqdn": "old.example.com"}),
+            );
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &rule_on("S", "deny", "web"),
+            );
+            sim.know(["web".to_string()]);
+            let xml = pre(&rule_xml("S", "deny", "web"));
+            let dir = written(&base, &config(&["web"], &xml), &opts(Some("Existing")));
+            let plan = import_of(&sim, &dir, Mode::DryRun, &using());
+            assert!(
+                !plan.contains("create Existing/security-rules/S\n"),
+                "{plan}"
+            );
+            assert_eq!(about_s(&plan).len(), 1, "{plan}");
+            assert!(
+                plan.contains("old.example.com"),
+                "the tenant's rule S denies from the tenant's `web`, and the plan never shows \
+                 what that address is (the full plan, as -v prints it):\n{plan}"
+            );
+        }
+
+        /// Finding 2. The tenant holds `web` as an address GROUP in `All`,
+        /// the converted config as an address. `--use-inherited` accepts a
+        /// tenant object of other content in the same collection and never a
+        /// name the partner collection holds (item 39: such a write stays
+        /// held back, with a note that names the other collection). The note
+        /// of the skipped rule says the tenant holds `web` (addresses) "with
+        /// other content" and that the tenant's rule uses the tenant's
+        /// objects "as --use-inherited asks", which the flag does not ask
+        /// for an object of another kind. Without the flag the held-back
+        /// note names `address-groups`.
+        #[test]
+        fn rev47b_sec_use_inherited_says_when_the_tenants_object_is_of_another_kind() {
+            let base = Scratch::new("rev47b-sec-partner");
+            let sim = bare_tenant();
+            sim.seed(
+                "address-groups",
+                Home::folder("All"),
+                &json!({"name": "web", "static": ["somewhere"]}),
+            );
+            sim.seed(
+                "security-rules",
+                Home::folder("All"),
+                &rule_on("S", "deny", "web"),
+            );
+            sim.know(["web".to_string()]);
+            let xml = pre(&rule_xml("S", "deny", "web"));
+            let dir = written(&base, &config(&["web"], &xml), &opts(Some("Existing")));
+            let held = import_of(&sim, &dir, Mode::DryRun, &plain());
+            assert!(
+                held.lines().any(|l| l.starts_with("? ")
+                    && l.contains("security-rules/S:")
+                    && l.contains("address-groups")),
+                "control: without the flag the note names the other collection:\n{held}"
+            );
+            let plan = import_of(&sim, &dir, Mode::DryRun, &using());
+            assert!(
+                !plan.contains("create Existing/security-rules/S\n"),
+                "{plan}"
+            );
+            let notes = about_s(&plan);
+            assert!(
+                notes.iter().any(|l| l.contains("address-groups")),
+                "the note of the skipped rule does not say that the tenant's `web` is an \
+                 address group:\n{plan}"
+            );
+            assert!(
+                !notes
+                    .iter()
+                    .any(|l| l.contains("as --use-inherited asks") && !l.contains("address-groups")),
+                "{plan}"
+            );
         }
     }
 
