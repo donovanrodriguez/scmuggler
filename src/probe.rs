@@ -6,7 +6,7 @@
 //! echo request values such as the folder name. Review error lines before
 //! sharing the output.
 
-use crate::client::{ClientError, ScmClient, EXPORT_PATHS, FOLDERS_PATH};
+use crate::client::{Answer, ClientError, ScmClient, EXPORT_PATHS, FOLDERS_PATH, SHAPED_PATHS};
 use crate::config::Config;
 use crate::error::{bail, Result};
 use crate::folders;
@@ -62,10 +62,84 @@ pub fn probe(client: &mut ScmClient, folder: &str, out: &mut dyn Write) -> Resul
         )?);
     }
 
+    // The collections of another shape, each asked as an export asks it:
+    // only in a folder that has it, and without paging parameters for a
+    // bare list or a single object (the device settings answer HTTP 500
+    // when those are sent).
+    // The folder the listing calls `Prisma Access` is `Shared`, which is
+    // the name the registry binds a collection to.
+    let config_name = match folder == folders::SHARED_LISTED_AS {
+        true => folders::SHARED,
+        false => folder,
+    };
+    let mut elsewhere: Vec<String> = Vec::new();
+    for c in SHAPED_PATHS {
+        if !c.serves(config_name) {
+            elsewhere.push(format!("{} ({})", c.name, c.bound_to.join(", ")));
+            continue;
+        }
+        let mut q = vec![("folder", c.folder_query(folder, listed))];
+        q.extend_from_slice(c.query);
+        if c.answer == Answer::Paged {
+            q.extend([("limit", "1"), ("offset", "0")]);
+            let result = client.get_json(c.path, &q);
+            tally(report(out, c.name, c.path, &q, result, false)?);
+            continue;
+        }
+        let result = client.get_json_or_nothing(c.path, &q);
+        tally(report_shaped(out, c.name, c.path, &q, result)?);
+    }
+    if !elsewhere.is_empty() {
+        writeln!(
+            out,
+            "\n{} collection(s) exist only in other folders and were not asked: {}",
+            elsewhere.len(),
+            elsewhere.join(", ")
+        )?;
+    }
+
     if failed > 0 {
         bail!("probe: {failed} of {endpoints} endpoints failed");
     }
     Ok(())
+}
+
+/// Writes the report of an endpoint whose answer is a bare list or one
+/// object, and returns whether the request succeeded. An answer of another
+/// form than these two is shown by its type and is no failure of the probe:
+/// the probe says what the API answers.
+fn report_shaped(
+    out: &mut dyn Write,
+    label: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    result: Result<Option<Value>, ClientError>,
+) -> std::io::Result<bool> {
+    writeln!(out, "\n{label}\n  GET {path}?{}", http::encode_pairs(query))?;
+    match result {
+        Err(e) => {
+            writeln!(out, "  error: {e}")?;
+            return Ok(false);
+        }
+        Ok(None) => writeln!(out, "  top-level: (no object: HTTP 204)")?,
+        Ok(Some(Value::Array(items))) => {
+            writeln!(out, "  top-level: array of {}", items.len())?;
+            match items.first() {
+                Some(first) => writeln!(out, "  item fields: {}", describe_fields(first))?,
+                None => writeln!(out, "  item fields: (no items returned)")?,
+            }
+        }
+        Ok(Some(body @ Value::Object(_))) => {
+            writeln!(out, "  top-level: one object")?;
+            let fields = describe_fields(&body);
+            match fields.is_empty() {
+                true => writeln!(out, "  fields: (none)")?,
+                false => writeln!(out, "  fields: {fields}")?,
+            }
+        }
+        Ok(Some(other)) => writeln!(out, "  top-level: {}", type_name(&other))?,
+    }
+    Ok(true)
 }
 
 /// Writes one endpoint's report and returns whether the request succeeded.
@@ -266,7 +340,10 @@ mod tests {
         let mut out = Vec::new();
         let err = probe(&mut client, "Shared", &mut out).unwrap_err();
         let out = String::from_utf8(out).unwrap();
-        let total = 1 + EXPORT_PATHS.len();
+        // Since item 49 the shaped collections the folder has are asked too
+        // (the fake transport answers them with the empty answer).
+        let shaped = SHAPED_PATHS.iter().filter(|c| c.serves("Shared")).count();
+        let total = 1 + EXPORT_PATHS.len() + shaped;
         assert_eq!(
             err.to_string(),
             format!("probe: 1 of {total} endpoints failed")
@@ -468,5 +545,183 @@ mod tests {
         assert!(out.contains(r"HTTP 503: down\u{1b}[31m\u{2066}"), "{out:?}");
         let unsafe_char = |c: char| c != '\n' && crate::text::is_unsafe_for_terminal(c);
         assert!(!out.chars().any(unsafe_char), "{out:?}");
+    }
+
+    /// Item 49: the collections of another shape are probed too, each in
+    /// the form its answer has, and only for a folder that has them.
+    mod shaped {
+        use super::*;
+        use crate::client::SHAPED_PATHS;
+
+        /// Probes `folder` with the given answers for some shaped
+        /// collections and the empty answer of its shape for the others.
+        fn probed(
+            t: &FakeTransport,
+            folder: &str,
+            answers: &[(&'static str, u16, String)],
+        ) -> (Result<()>, String) {
+            for c in SHAPED_PATHS.iter().filter(|c| c.serves(folder)) {
+                let empty = match c.answer {
+                    Answer::Paged => json!({"data": [], "limit": 1, "offset": 0, "total": 0}),
+                    Answer::Bare => json!([]),
+                    Answer::Object => json!({}),
+                };
+                match answers.iter().find(|(name, ..)| *name == c.name) {
+                    Some((name, status, body)) => t.respond_shaped_for(name, *status, body),
+                    None => t.respond_shaped_for(c.name, 200, &empty.to_string()),
+                };
+            }
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond(200, &folders_body());
+            for _ in 0..EXPORT_PATHS.len() {
+                t.respond(200, &page(json!({"name": "x"})));
+            }
+            let mut client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            let mut out = Vec::new();
+            let result = probe(&mut client, folder, &mut out);
+            (result, String::from_utf8(out).unwrap())
+        }
+
+        #[test]
+        fn a_folder_is_asked_for_the_shaped_collections_it_has_in_their_own_form() {
+            let t = FakeTransport::default();
+            let answers = [
+                (
+                    "service-settings",
+                    200,
+                    json!([{"id": "1", "folder": "Mobile Users",
+                            "services": {"secure_proxy_password": "example-secret-value"}}])
+                    .to_string(),
+                ),
+                (
+                    "mobile-agent-global-settings",
+                    200,
+                    json!({"agent_version": "6.2.1", "manual_gateway": {"region": []}}).to_string(),
+                ),
+            ];
+            let (result, out) = probed(&t, "Mobile Users", &answers);
+            result.unwrap();
+            // A bare list: its length and the fields of its first item.
+            assert!(
+                out.contains(
+                    "\nservice-settings\n  GET /config/device/v1/service-settings?folder=Mobile%20Users\n  \
+                     top-level: array of 1\n  item fields: folder: string, id: string, services: "
+                ),
+                "{out}"
+            );
+            // One object: its fields, with no value.
+            assert!(
+                out.contains(
+                    "\nmobile-agent-global-settings\n  GET \
+                     /config/mobile-agent/v1/global-settings?folder=Mobile%20Users\n  top-level: \
+                     one object\n  fields: agent_version: string, manual_gateway: "
+                ),
+                "{out}"
+            );
+            assert!(!out.contains("example-secret-value"), "{out}");
+            assert!(!out.contains("6.2.1"), "{out}");
+            // A bare or one-object collection is asked without paging, and a
+            // paged one of another shape with it.
+            let urls: Vec<String> = t.shaped_requests().iter().map(|r| r.url.clone()).collect();
+            let asked: Vec<&crate::client::Collection> = SHAPED_PATHS
+                .iter()
+                .filter(|c| c.serves("Mobile Users"))
+                .collect();
+            assert_eq!(urls.len(), asked.len());
+            assert!(urls
+                .iter()
+                .any(|u| u.ends_with("/service-settings?folder=Mobile%20Users")));
+            assert!(urls.iter().any(|u| u.ends_with(
+                "/mobile-agent/v1/agent-profiles?folder=Mobile%20Users&limit=1&offset=0"
+            )));
+            // What only other folders have is not asked and is counted.
+            assert!(
+                !urls.iter().any(|u| u.contains("/remote-networks")),
+                "{urls:?}"
+            );
+            let skipped = SHAPED_PATHS.len() - asked.len();
+            assert!(
+                out.contains(&format!(
+                    "\n{skipped} collection(s) exist only in other folders and were not asked: "
+                )),
+                "{out}"
+            );
+            assert!(out.contains("remote-networks (Remote Networks)"), "{out}");
+        }
+
+        #[test]
+        fn an_answer_without_a_settings_object_is_no_failure_and_a_refusal_is() {
+            let t = FakeTransport::default();
+            // HTTP 204 with no body: the folder has no such object.
+            let answers = [
+                ("auto-vpn-settings", 204, String::new()),
+                ("auto-vpn-clusters", 500, "boom".to_string()),
+            ];
+            let (result, out) = probed(&t, "All", &answers);
+            let asked = SHAPED_PATHS.iter().filter(|c| c.serves("All")).count();
+            let total = 1 + EXPORT_PATHS.len() + asked;
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!("probe: 1 of {total} endpoints failed")
+            );
+            assert!(
+                out.contains("\nauto-vpn-settings\n  GET /config/network/v1/auto-vpn-settings?folder=All\n  top-level: (no object: HTTP 204)\n"),
+                "{out}"
+            );
+            assert!(
+                out.contains("error: GET /config/network/v1/auto-vpn-clusters: HTTP 500"),
+                "{out}"
+            );
+        }
+
+        /// A collection that knows `Shared` by its listed name is asked
+        /// with it, as the standard ones are.
+        #[test]
+        fn a_shaped_collection_is_asked_by_the_listed_folder_name() {
+            let t = FakeTransport::default();
+            let (result, _) = probed(&t, "Shared", &[]);
+            result.unwrap();
+            let urls: Vec<String> = t.shaped_requests().iter().map(|r| r.url.clone()).collect();
+            assert!(
+                urls.iter()
+                    .any(|u| u
+                        .ends_with("/config/device/v1/general-settings?folder=Prisma%20Access")),
+                "{urls:?}"
+            );
+            assert!(
+                urls.iter()
+                    .any(|u| u.ends_with("/authentication-portals?folder=Shared&limit=1&offset=0")),
+                "{urls:?}"
+            );
+        }
+    }
+
+    /// Bug review of item 49.
+    mod rev49_bugs {
+        use super::*;
+
+        /// `--folder "Prisma Access"` is the folder `Shared` under the name
+        /// the folders listing gives it (export and diff take both names).
+        /// The collections bound to `Shared` are skipped for it, and the
+        /// closing line says they exist only in another folder.
+        #[test]
+        fn rev49_bug_the_listed_name_of_shared_is_asked_for_what_shared_has() {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900));
+            t.respond(200, &folders_body());
+            for _ in 0..EXPORT_PATHS.len() {
+                t.respond(200, &page(json!({"name": "x"})));
+            }
+            let mut client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            let mut out = Vec::new();
+            probe(&mut client, "Prisma Access", &mut out).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            let urls: Vec<String> = t.shaped_requests().iter().map(|r| r.url.clone()).collect();
+            assert!(
+                urls.iter().any(|u| u.contains("/internal-dns-servers?")),
+                "{urls:?}"
+            );
+            assert!(!out.contains("internal-dns-servers (Shared)"), "{out}");
+        }
     }
 }

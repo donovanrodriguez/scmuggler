@@ -2786,6 +2786,20 @@ impl ScmClient {
         parse_body(Method::Get, path, &resp)
     }
 
+    /// As `get_json`, with `None` for HTTP 204 without a body, which is how
+    /// a tenant answers for a settings object it does not have.
+    pub fn get_json_or_nothing(
+        &mut self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Option<Value>, ClientError> {
+        let resp = self.send(Method::Get, path, query, None)?;
+        if resp.status == 204 && resp.body.is_empty() {
+            return Ok(None);
+        }
+        parse_body(Method::Get, path, &resp).map(Some)
+    }
+
     /// Creates `object` in `folder` and returns the object the server stored,
     /// which carries the new `id`.
     ///

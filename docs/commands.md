@@ -41,6 +41,14 @@ instead. It does not print config values. The exceptions are those paging
 numbers, the names of config folders, and the server's text on an error line,
 so read the output before you share it. It exits with 1 when any endpoint failed.
 
+The collections of another shape are asked too, each as an export asks it:
+a bare list and a single settings object without paging parameters, and a
+collection that exists only in some folders only when `--folder` names one
+of them. For a bare list the report gives its length and the fields of its
+first item, for a settings object its fields, and `(no object: HTTP 204)`
+when the tenant has none. The last line lists the collections that exist
+only in other folders and were not asked.
+
 ```
 scmuggler probe --tenant prod                    # collections of the folder Shared
 scmuggler probe --tenant prod --folder "Mobile Users"
