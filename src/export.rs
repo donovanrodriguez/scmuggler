@@ -75,6 +75,9 @@ struct Staging {
     /// Parent directories that did not exist before, deepest first.
     parents: Vec<PathBuf>,
     keep: bool,
+    /// While the directory exists, a Ctrl-C asks for a stop and does not
+    /// end the process, so the directory is removed on the way out.
+    _graceful: crate::interrupt::Graceful,
 }
 
 impl Staging {
@@ -105,6 +108,7 @@ impl Staging {
             made: false,
             parents: Vec::new(),
             keep: false,
+            _graceful: crate::interrupt::Graceful::begin(),
         };
         let failed = || {
             format!(
@@ -312,6 +316,14 @@ fn export_into(
         true => entries_to_keep(out, previous.as_ref(), &staging.path)?,
         false => Vec::new(),
     };
+    // A stop that came after the last request: the snapshot is whole, but
+    // the user asked to stop, so `--out` stays as it was.
+    if client.interrupted() {
+        bail!(
+            "interrupted (Ctrl-C) before the snapshot was put in place; {} is unchanged",
+            crate::text::printable(&out.display().to_string())
+        );
+    }
     replace_dir(&staging.path, out, &keep)?;
     staging.keep = true;
     Ok(ids)
@@ -345,6 +357,13 @@ pub fn write_built(
         true => entries_to_keep(out, previous.as_ref(), &staging.path)?,
         false => Vec::new(),
     };
+    // A stop that was asked for while the files were written.
+    if crate::interrupt::Interrupt::of_the_process().requested() {
+        bail!(
+            "interrupted before the snapshot was put in place; {} is unchanged",
+            crate::text::printable(&out.display().to_string())
+        );
+    }
     replace_dir(&staging.path, out, &keep)?;
     staging.keep = true;
     Ok(())
@@ -2736,6 +2755,18 @@ fn rfc3339_utc(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 51: a read that was not sent because the run was interrupted
+    /// is never a reason to leave a collection out and go on.
+    #[test]
+    fn an_interrupted_read_is_no_soft_failure() {
+        let e = ClientError::Interrupted {
+            method: crate::http::Method::Get,
+            path: "/x".to_string(),
+        };
+        assert!(!is_soft(&e));
+    }
+
     use crate::json::json;
 
     /// `write_nonempty` refuses to write one collection file twice, where

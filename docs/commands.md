@@ -276,10 +276,10 @@ Exporting into a directory that already holds a snapshot follows these rules:
 - An existing snapshot directory that its owner cannot write to (mode 555,
   for example) is refused before the tenant is read, because the entries it
   keeps could not be moved into the new snapshot.
-- No signal is handled. An export that is interrupted or killed leaves
-  `<out>.partial-<pid>` behind with tenant config in it, and a later run
-  does not remove it, so delete it by hand. The `.gitignore` of this
-  repository covers `*.partial-*/` and `*.old-*/`.
+- An export that is killed leaves `<out>.partial-<pid>` behind with tenant
+  config in it, and a later run does not remove it, so delete it by hand.
+  The `.gitignore` of this repository covers `*.partial-*/` and
+  `*.old-*/`.
 - When a swap could not move a kept entry into the new snapshot, the
   previous entries stay in `<out>.old-<pid>` and the error names it. A later
   export into the same `--out` stops before it asks for a token while that

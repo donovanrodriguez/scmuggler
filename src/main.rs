@@ -7,6 +7,7 @@ mod export;
 mod folders;
 mod http;
 mod import;
+mod interrupt;
 mod json;
 mod linediff;
 mod panorama;
@@ -410,6 +411,7 @@ fn main() -> ExitCode {
             eprintln!("{}", trace_values_warning(cli.trace_file.as_deref()));
         }
     }
+    interrupt::install();
     let config = cli.config.clone();
     let load = move || config::load(config.as_deref());
     if let Command::Diff {

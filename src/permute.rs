@@ -5239,6 +5239,653 @@ mod rev50_mut {
     }
 }
 
+/// Roadmap item 51: a run that is interrupted winds down. An export removes
+/// its staging directory and leaves the snapshot it would have replaced, and
+/// an apply stops before its next operation and prints its report.
+mod interrupted {
+    use super::*;
+    use crate::auth::test_support::{authenticator, FakeClock};
+    use crate::http::{HttpError, Request, Response, Transport};
+    use crate::interrupt::Interrupt;
+    use std::cell::Cell;
+
+    /// A tenant that asks for a stop once it has answered `left` requests
+    /// that `counts` accepts, as a Ctrl-C at that moment does.
+    struct Stopping {
+        sim: Sim,
+        stop: Interrupt,
+        left: Cell<usize>,
+        counts: fn(&Request) -> bool,
+    }
+
+    impl Transport for Stopping {
+        fn send(&self, req: &Request) -> std::result::Result<Response, HttpError> {
+            let answer = self.sim.send(req);
+            if (self.counts)(req) {
+                if self.left.get() == 1 {
+                    self.stop.request();
+                }
+                self.left.set(self.left.get().saturating_sub(1));
+            }
+            answer
+        }
+    }
+
+    fn stopping(sim: &Sim, after: usize, counts: fn(&Request) -> bool) -> ScmClient {
+        let stop = Interrupt::new();
+        let transport = Stopping {
+            sim: sim.clone(),
+            stop: stop.clone(),
+            left: Cell::new(after),
+            counts,
+        };
+        ScmClient::new(Box::new(transport), authenticator(&FakeClock::new())).with_interrupt(stop)
+    }
+
+    fn put(sim: &Sim, folder: &str, name: &str) {
+        sim.know([name.to_string()]);
+        sim.seed(
+            "addresses",
+            Home::folder(folder),
+            &json!({"name": name, "fqdn": "host.example"}),
+        );
+    }
+
+    fn tenant() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        put(&sim, "Mid", "one");
+        put(&sim, "Mid", "two");
+        put(&sim, "Mid", "three");
+        sim
+    }
+
+    fn listing(req: &Request) -> bool {
+        req.method == Method::Get && req.url.contains("/config/objects/")
+    }
+
+    fn write(req: &Request) -> bool {
+        req.method != Method::Get && req.url.contains("/config/")
+    }
+
+    #[test]
+    fn an_interrupted_export_leaves_the_previous_snapshot_and_no_staging_directory() {
+        let sim = tenant();
+        let dir = Scratch::new("permute-interrupted-export");
+        export_to(&sim, &dir);
+        let before = files_of(&dir);
+        put(&sim, "Mid", "later");
+
+        let mut client = stopping(&sim, 5, listing);
+        let error = export::export_of(&mut client, TSG, &dir, &[], &[]).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("interrupted"), "{error}");
+        assert_eq!(files_of(&dir), before);
+        let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+        let siblings: Vec<String> = std::fs::read_dir(dir.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&name) && *n != name)
+            .collect();
+        assert!(siblings.is_empty(), "{siblings:?}");
+        // No request went out after the one that was under way: the five
+        // listings that were counted and nothing of the same kind later.
+        let asked = sim
+            .asked()
+            .iter()
+            .filter(|u| u.contains("/config/objects/"))
+            .count();
+        assert_eq!(asked, 5 + before_listings(&sim, &dir));
+    }
+
+    /// The object listings the first export of `tenant()` sent, which the
+    /// model also holds in `asked`.
+    fn before_listings(_: &Sim, _: &Path) -> usize {
+        let sim = tenant();
+        let dir = Scratch::new("permute-interrupted-count");
+        export_to(&sim, &dir);
+        sim.asked()
+            .iter()
+            .filter(|u| u.contains("/config/objects/"))
+            .count()
+    }
+
+    #[test]
+    fn an_interrupted_apply_stops_before_its_next_operation_and_reports() {
+        let dir = Scratch::new("permute-interrupted-apply");
+        export_to(&tenant(), &dir);
+        let target = Sim::new(&[("All", ""), ("Mid", "All")]);
+        target.know(["one".to_string(), "two".to_string(), "three".to_string()]);
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let mut first = true;
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            // The stop comes with the first write of the apply.
+            assert!(std::mem::take(&mut first), "one client");
+            Ok((stopping(&target, 1, write), TSG.to_string()))
+        };
+        let result = import::run_for(
+            "x",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::Apply(Consent::Yes),
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert!(result.is_err(), "{out}");
+        assert_eq!(target.written().len(), 1, "{out}");
+        assert!(out.contains("applied create Mid/addresses/one\n"), "{out}");
+        assert!(
+            out.contains(
+                "FAILED create Mid/addresses/three: request not sent: the run was interrupted \
+                 (Ctrl-C)"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("applied 1 of 3 operation(s); 1 failed and was not applied; 1 not sent"),
+            "{out}"
+        );
+        assert!(out.contains("not sent: create Mid/addresses/two"), "{out}");
+    }
+}
+
+// Goes into src/permute.rs, right after `mod interrupted { ... }`.
+/// Review of item 51 (bugs).
+mod rev51_bugs {
+    use super::*;
+    use crate::auth::test_support::{authenticator, FakeClock};
+    use crate::http::{HttpError, Request, Response, Transport};
+    use crate::interrupt::Interrupt;
+    use std::cell::Cell;
+
+    /// A tenant that asks for a stop once it has answered `left` writes.
+    struct Stopping {
+        sim: Sim,
+        stop: Interrupt,
+        left: Cell<usize>,
+    }
+
+    impl Transport for Stopping {
+        fn send(&self, req: &Request) -> std::result::Result<Response, HttpError> {
+            let answer = self.sim.send(req);
+            if req.method != Method::Get && req.url.contains("/config/") {
+                if self.left.get() == 1 {
+                    self.stop.request();
+                }
+                self.left.set(self.left.get().saturating_sub(1));
+            }
+            answer
+        }
+    }
+
+    /// A rule that changes its rulebase is deleted right before it is
+    /// created again, and the planner keeps every other write out from
+    /// between the two so that no failure elsewhere leaves the tenant
+    /// without the rule. A stop that is asked for while the delete is
+    /// under way is no failure of the create: a run that winds down must
+    /// not choose that one gap to stop in, or a Ctrl-C at the wrong moment
+    /// removes a rule (a deny rule, say) from the tenant.
+    #[test]
+    fn rev51_bug_a_stop_does_not_fall_between_the_delete_and_the_create_of_one_rule() {
+        let base = security_rules("r", &["inh"], 0).remove(0);
+        let rule = named(&with(&base, "source", strs(&["any"])), "deny-all");
+        let folders = [("All", ""), ("Mid", "All")];
+        let source = Sim::new(&folders);
+        source.seed("security-rules-post", Home::folder("Mid"), &rule);
+        let target = Sim::new(&folders);
+        target.seed("security-rules", Home::folder("Mid"), &rule);
+        let dir = Scratch::new("permute-rev51-pair");
+        export_to(&source, &dir);
+
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            let stop = Interrupt::new();
+            let transport = Stopping {
+                sim: target.clone(),
+                stop: stop.clone(),
+                left: Cell::new(1),
+            };
+            let client = ScmClient::new(Box::new(transport), authenticator(&FakeClock::new()))
+                .with_interrupt(stop);
+            Ok((client, TSG.to_string()))
+        };
+        let _ = import::run_for(
+            "x",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::Apply(Consent::Yes),
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let out = String::from_utf8(out).unwrap();
+        // The plan is the pair, delete first.
+        assert!(
+            out.contains("applied delete Mid/security-rules/deny-all\n"),
+            "{out}"
+        );
+        let pre = target.order("security-rules", &Home::folder("Mid"));
+        let post = target.order("security-rules-post", &Home::folder("Mid"));
+        assert!(
+            pre.iter().chain(&post).any(|n| n == "deny-all"),
+            "the stop left the tenant without the rule:\n{out}"
+        );
+    }
+}
+
+// Goes into src/permute.rs right after `mod interrupted { ... }` (security review of item 51).
+/// Security review of item 51. A rule that changes its rulebase is deleted
+/// right before it is created again, and the planner keeps every other
+/// write out from between the two, so that nothing but a refusal of the
+/// create itself can leave the tenant without the rule. A Ctrl-C that
+/// arrives while the delete is under way must not stop the run between
+/// the two: the user asked to stop, not to lose a rule.
+mod rev51_sec {
+    use super::*;
+    use crate::auth::test_support::{authenticator, FakeClock};
+    use crate::http::{HttpError, Request, Response, Transport};
+    use crate::interrupt::Interrupt;
+    use std::cell::Cell;
+
+    /// A tenant that asks for a stop while it answers its first write.
+    struct Stopping {
+        sim: Sim,
+        stop: Interrupt,
+        seen: Cell<bool>,
+    }
+
+    impl Transport for Stopping {
+        fn send(&self, req: &Request) -> std::result::Result<Response, HttpError> {
+            let answer = self.sim.send(req);
+            if req.method != Method::Get && req.url.contains("/config/") && !self.seen.get() {
+                self.seen.set(true);
+                self.stop.request();
+            }
+            answer
+        }
+    }
+
+    #[test]
+    fn rev51_sec_an_interrupt_during_the_delete_of_a_rulebase_change_does_not_lose_the_rule() {
+        let (pre, post) = ("security-rules", "security-rules-post");
+        let base = security_rules("r", &["inh"], 0).remove(0);
+        let world = |moved_to: &str| {
+            let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+            sim.seed(pre, Home::folder("Mid"), &named(&base, "stays-pre"));
+            sim.seed(post, Home::folder("Mid"), &named(&base, "stays-post"));
+            sim.seed(moved_to, Home::folder("Mid"), &named(&base, "moved"));
+            sim
+        };
+        let dir = Scratch::new("permute-rev51-sec-rulebase");
+        export_to(&world(post), &dir);
+        let target = world(pre);
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            let stop = Interrupt::new();
+            let transport = Stopping {
+                sim: target.clone(),
+                stop: stop.clone(),
+                seen: Cell::new(false),
+            };
+            let client = ScmClient::new(Box::new(transport), authenticator(&FakeClock::new()))
+                .with_interrupt(stop);
+            Ok((client, TSG.to_string()))
+        };
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let _ = import::run_for(
+            "x",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::Apply(Consent::Yes),
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let out = String::from_utf8(out).unwrap();
+        // The plan is the pair, and the stop came with the delete.
+        assert!(
+            out.contains("applied delete Mid/security-rules/moved\n"),
+            "{out}"
+        );
+        let held = |collection: &str| {
+            target
+                .order(collection, &Home::folder("Mid"))
+                .iter()
+                .any(|name| name == "moved")
+        };
+        assert!(
+            held(pre) || held(post),
+            "the interrupt left the tenant without the rule `moved`:\n{out}"
+        );
+    }
+}
+
+/// Mutation review of item 51: the places where a stop lands that
+/// `mod interrupted` does not reach. The helpers repeat the ones of that
+/// module, which are private to it.
+mod rev51_mut {
+    use super::*;
+    use crate::auth::test_support::{authenticator, FakeClock};
+    use crate::http::{HttpError, Request, Response, Transport};
+    use crate::interrupt::Interrupt;
+    use std::cell::Cell;
+
+    /// A tenant that asks for a stop once it has answered `left` requests
+    /// that `counts` accepts.
+    struct Stopping {
+        sim: Sim,
+        stop: Interrupt,
+        left: Cell<usize>,
+        counts: fn(&Request) -> bool,
+    }
+
+    impl Transport for Stopping {
+        fn send(&self, req: &Request) -> std::result::Result<Response, HttpError> {
+            let answer = self.sim.send(req);
+            if (self.counts)(req) {
+                if self.left.get() == 1 {
+                    self.stop.request();
+                }
+                self.left.set(self.left.get().saturating_sub(1));
+            }
+            answer
+        }
+    }
+
+    fn stopping(sim: &Sim, after: usize, counts: fn(&Request) -> bool) -> ScmClient {
+        let stop = Interrupt::new();
+        let transport = Stopping {
+            sim: sim.clone(),
+            stop: stop.clone(),
+            left: Cell::new(after),
+            counts,
+        };
+        ScmClient::new(Box::new(transport), authenticator(&FakeClock::new())).with_interrupt(stop)
+    }
+
+    fn put(sim: &Sim, folder: &str, name: &str) {
+        sim.know([name.to_string()]);
+        sim.seed(
+            "addresses",
+            Home::folder(folder),
+            &json!({"name": name, "fqdn": "host.example"}),
+        );
+    }
+
+    fn tenant() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        put(&sim, "Mid", "one");
+        put(&sim, "Mid", "two");
+        put(&sim, "Mid", "three");
+        sim
+    }
+
+    /// A tenant with the folders of `tenant()` and none of its objects.
+    fn empty() -> Sim {
+        let target = Sim::new(&[("All", ""), ("Mid", "All")]);
+        target.know(["one".to_string(), "two".to_string(), "three".to_string()]);
+        target
+    }
+
+    fn read(req: &Request) -> bool {
+        req.method == Method::Get
+    }
+
+    fn write(req: &Request) -> bool {
+        req.method != Method::Get && req.url.contains("/config/")
+    }
+
+    /// Every GET the model answered. `Sim::asked` holds only some of them.
+    fn count_reads(run: impl FnOnce(ScmClient), sim: &Sim) -> usize {
+        // A stop that never comes: `left` counts down from the top.
+        let stop = Interrupt::new();
+        let counter = std::rc::Rc::new(Cell::new(0usize));
+        struct Counting(Sim, std::rc::Rc<Cell<usize>>);
+        impl Transport for Counting {
+            fn send(&self, req: &Request) -> std::result::Result<Response, HttpError> {
+                if req.method == Method::Get {
+                    self.1.set(self.1.get() + 1);
+                }
+                self.0.send(req)
+            }
+        }
+        let transport = Counting(sim.clone(), counter.clone());
+        run(
+            ScmClient::new(Box::new(transport), authenticator(&FakeClock::new()))
+                .with_interrupt(stop),
+        );
+        counter.get()
+    }
+
+    /// The entries next to `dir` whose names start with its name: a staging
+    /// or backup directory an export left behind.
+    fn leftovers(dir: &Path) -> Vec<String> {
+        let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+        std::fs::read_dir(dir.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&name) && *n != name)
+            .collect()
+    }
+
+    /// `import --apply --yes` of `dir` through `client`, in the full or the
+    /// short form.
+    fn apply(dir: &Path, client: ScmClient, brief: bool) -> (Result<()>, String) {
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief,
+            folders: &[],
+            exact_folders: false,
+        };
+        let mut client = Some(client);
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            Ok((client.take().expect("one client"), TSG.to_string()))
+        };
+        let result = import::run_for(
+            "x",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::Apply(Consent::Yes),
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    /// The reads of the pull an apply of `dir` into `empty()` makes.
+    fn reads_of_the_pull(dir: &Path) -> usize {
+        let target = empty();
+        let mut writes = 0;
+        let reads = count_reads(
+            |client| {
+                let (result, out) = apply(dir, client, false);
+                result.unwrap_or_else(|e| panic!("{e:#}\n{out}"));
+                writes = out.matches("\napplied create ").count();
+            },
+            &target,
+        );
+        assert_eq!(writes, 3);
+        reads
+    }
+
+    /// A stop that comes with the answer to the last read of an export: no
+    /// request is refused, so only the check before the swap sees it. The
+    /// snapshot in `--out` stays, and the staging directory goes.
+    #[test]
+    fn rev51_mut_a_stop_after_the_last_read_of_an_export_leaves_out_as_it_was() {
+        let sim = tenant();
+        let dir = Scratch::new("rev51-mut-export-last-read");
+        export_to(&sim, &dir);
+        let before = files_of(&dir);
+        put(&sim, "Mid", "later");
+
+        // How many reads the export sends, from the same state into a
+        // directory that holds the same snapshot.
+        let other = Scratch::new("rev51-mut-count-of-an-export");
+        export_to(&tenant(), &other);
+        let reads = count_reads(
+            |mut client| {
+                export::export_of(&mut client, TSG, &other, &[], &[]).expect("the export works");
+            },
+            &sim.fork(),
+        );
+        assert!(reads > 5, "{reads}");
+        assert_ne!(files_of(&other), before);
+
+        let mut client = stopping(&sim, reads, read);
+        let error = export::export_of(&mut client, TSG, &dir, &[], &[]).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.starts_with("interrupted (Ctrl-C) before the snapshot was put in place; "),
+            "{error}"
+        );
+        assert!(error.ends_with(" is unchanged"), "{error}");
+        assert!(!error.contains("request not sent"), "{error}");
+        assert_eq!(files_of(&dir), before);
+        assert_eq!(leftovers(&dir), [""; 0]);
+
+        // The count is exact: a stop one read later never comes, and the
+        // export replaces the snapshot.
+        let mut client = stopping(&sim, reads + 1, read);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).expect("no stop, no failure");
+        assert_eq!(files_of(&dir), files_of(&other));
+        assert_eq!(leftovers(&dir), [""; 0]);
+    }
+
+    /// A stop that comes while the tenant is read for an apply, with the
+    /// answer to the last read: the plan is printed, no operation is sent,
+    /// and the report says so for the first one.
+    #[test]
+    fn rev51_mut_an_apply_interrupted_before_its_first_operation_sends_nothing() {
+        let dir = Scratch::new("rev51-mut-apply-before-first");
+        export_to(&tenant(), &dir);
+        let reads = reads_of_the_pull(&dir);
+
+        let target = empty();
+        let (result, out) = apply(&dir, stopping(&target, reads, read), false);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("operation 1 of 3"), "{error}");
+        assert_eq!(target.written().len(), 0, "{out}");
+        assert!(!out.contains("\nsending "), "{out}");
+        assert!(!out.contains("\napplied create "), "{out}");
+        assert!(
+            out.contains(
+                "FAILED create Mid/addresses/one: request not sent: the run was interrupted \
+                 (Ctrl-C)\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("applied 0 of 3 operation(s); 1 failed and was not applied; 2 not sent"),
+            "{out}"
+        );
+        assert!(
+            out.contains("not sent: create Mid/addresses/three"),
+            "{out}"
+        );
+        assert!(out.contains("not sent: create Mid/addresses/two"), "{out}");
+    }
+
+    /// A stop that comes while the last operation is under way stops
+    /// nothing: every operation was applied, and the run ends well.
+    #[test]
+    fn rev51_mut_a_stop_during_the_last_operation_is_a_whole_apply() {
+        let dir = Scratch::new("rev51-mut-apply-last");
+        export_to(&tenant(), &dir);
+        for brief in [false, true] {
+            let target = empty();
+            let (result, out) = apply(&dir, stopping(&target, 3, write), brief);
+            result.unwrap_or_else(|e| panic!("{e:#}\n{out}"));
+            assert_eq!(target.written().len(), 3, "{out}");
+            assert!(out.contains("applied all 3 operation(s)"), "{out}");
+            assert!(!out.contains("interrupted"), "{out}");
+            assert!(!out.contains("FAILED"), "{out}");
+        }
+    }
+
+    /// The short form of an apply that is interrupted while its second
+    /// operation is under way: that operation's line is closed with
+    /// `done`, no line is opened for the third, and the short report names
+    /// the third as not sent and lists what was applied.
+    #[test]
+    fn rev51_mut_a_brief_apply_that_is_interrupted_closes_its_line_and_reports() {
+        let dir = Scratch::new("rev51-mut-apply-brief");
+        export_to(&tenant(), &dir);
+        let target = empty();
+        let (result, out) = apply(&dir, stopping(&target, 2, write), true);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("operation 3 of 3"), "{error}");
+        assert_eq!(target.written().len(), 2, "{out}");
+        assert!(
+            out.contains(
+                "\nApplying 3 operation(s):\n  1/3  create Mid/addresses/one ... done\n  \
+                 2/3  create Mid/addresses/three ... done\n"
+            ),
+            "{out}"
+        );
+        // No line was opened for the operation that was not sent.
+        assert!(!out.contains("3/3"), "{out}");
+        assert!(!out.contains(" stopped\n"), "{out}");
+        assert!(!out.contains("... \n"), "{out}");
+        assert!(
+            out.contains(
+                "FAILED create Mid/addresses/two: request not sent: the run was interrupted \
+                 (Ctrl-C)\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("applied 2 of 3 operation(s); 1 failed and was not applied; 0 not sent"),
+            "{out}"
+        );
+        let (_, table) = out
+            .split_once("\nApplied before the stop:\n")
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(table.contains("Mid"), "{table}");
+        assert!(table.contains("addresses"), "{table}");
+    }
+}
+
 /// Roadmap item 32: what SCM ships with is left out by default. The tenant
 /// has a predefined snippet attached to the root, with objects and a rule,
 /// next to a custom snippet and objects of its own that name the shipped

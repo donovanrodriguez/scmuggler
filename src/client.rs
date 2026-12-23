@@ -2058,6 +2058,12 @@ pub enum ClientError {
     /// The caller passed something that cannot be sent. Nothing reached the
     /// network.
     BadArgument(String),
+    /// A read request that was not sent, because the run was asked to
+    /// stop (`interrupt::Interrupt`).
+    Interrupted {
+        method: Method,
+        path: String,
+    },
     /// Pagination did not add up, so the listing would be incomplete or wrong.
     Pagination {
         path: String,
@@ -2110,6 +2116,10 @@ impl fmt::Display for ClientError {
                  header, and the config file has no `region` for this tenant"
             )?,
             ClientError::BadArgument(msg) => write!(f, "request not sent: {msg}")?,
+            ClientError::Interrupted { method, path } => write!(
+                f,
+                "{method} {path}: request not sent: the run was interrupted (Ctrl-C)"
+            )?,
             ClientError::Pagination { path, msg } => write!(f, "GET {path}: pagination: {msg}")?,
         }
         match self.write_outcome() {
@@ -2228,6 +2238,10 @@ pub struct ScmClient {
     /// The tenant's region from the config file, for the APIs that need
     /// it in a header (`TenantApi::region_header`).
     region: Option<String>,
+    /// Whether the run was asked to stop (Ctrl-C). A read request is then
+    /// not sent; a write is, because whoever sends writes stops between
+    /// operations (`import::execute_as`).
+    interrupt: crate::interrupt::Interrupt,
     /// The tenant-level APIs `--tenant-api` names: a pull reads only these
     /// and the setup API, each whatever the subscription says. Empty:
     /// every API is considered.
@@ -2261,6 +2275,7 @@ impl ScmClient {
         client.workers = Some(Box::new(|| {
             worker_transport().map(|t| Box::new(t) as Box<dyn Transport>)
         }));
+        client.interrupt = crate::interrupt::Interrupt::of_the_process();
         Ok(client)
     }
 
@@ -2293,11 +2308,24 @@ impl ScmClient {
         self.auth.derived_key("scmuggler plan file v1")
     }
 
+    /// True once the run was asked to stop.
+    pub fn interrupted(&self) -> bool {
+        self.interrupt.requested()
+    }
+
+    /// A client that stops for `interrupt` (tests).
+    #[cfg(test)]
+    pub fn with_interrupt(mut self, interrupt: crate::interrupt::Interrupt) -> Self {
+        self.interrupt = interrupt;
+        self
+    }
+
     pub fn new(transport: Box<dyn Transport>, auth: Authenticator) -> Self {
         Self {
             transport,
             auth,
             workers: None,
+            interrupt: crate::interrupt::Interrupt::new(),
             jobs: DEFAULT_JOBS,
             prefetched: std::collections::HashMap::new(),
             page_size: PAGE_SIZE,
@@ -2434,6 +2462,9 @@ impl ScmClient {
         let Some(factory) = &self.workers else {
             return Ok(());
         };
+        if self.interrupt.requested() {
+            return Ok(());
+        }
         if listings.len() < 2 {
             return Ok(());
         }
@@ -2450,7 +2481,7 @@ impl ScmClient {
                 format!("{BASE_URL}{}?{}", c.path, http::encode_pairs(&query))
             })
             .collect();
-        let answers = fetch_ahead(factory, self.jobs, &token, &urls);
+        let answers = fetch_ahead(factory, self.jobs, &token, &urls, &self.interrupt);
         self.prefetched.clear();
         self.prefetched.extend(answers);
         Ok(())
@@ -2462,11 +2493,15 @@ impl ScmClient {
         let Some(factory) = &self.workers else {
             return Ok(());
         };
+        // Nothing is fetched ahead for a run that was asked to stop.
+        if self.interrupt.requested() {
+            return Ok(());
+        }
         if urls.len() < 2 {
             return Ok(());
         }
         let token = self.auth.token(self.transport.as_ref())?;
-        let answers = fetch_ahead(factory, self.jobs, &token, &urls);
+        let answers = fetch_ahead(factory, self.jobs, &token, &urls, &self.interrupt);
         self.prefetched.clear();
         self.prefetched.extend(answers);
         Ok(())
@@ -4253,6 +4288,12 @@ impl ScmClient {
         } else {
             format!("{base}{path}?{}", http::encode_pairs(query))
         };
+        if method == Method::Get && self.interrupt.requested() {
+            return Err(ClientError::Interrupted {
+                method,
+                path: path.to_string(),
+            });
+        }
         let mut retried = false;
         let mut session_calls = 0;
         loop {
@@ -4384,6 +4425,7 @@ fn fetch_ahead(
     jobs: usize,
     token: &str,
     urls: &[String],
+    stop: &crate::interrupt::Interrupt,
 ) -> Vec<(String, Result<Response, HttpError>)> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let answers = std::sync::Mutex::new(Vec::new());
@@ -4394,6 +4436,10 @@ fn fetch_ahead(
                     return;
                 };
                 loop {
+                    // A run that was asked to stop sends no further read.
+                    if stop.requested() {
+                        return;
+                    }
                     let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(url) = urls.get(at) else {
                         return;
@@ -6271,6 +6317,59 @@ mod tests {
         }
     }
 
+    /// Item 51: the worker threads that fetch listings ahead stop taking
+    /// URLs once a stop was asked for.
+    #[test]
+    fn nothing_is_fetched_ahead_once_a_stop_was_asked_for() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        struct Counting(Arc<AtomicUsize>);
+        impl Transport for Counting {
+            fn send(&self, _: &Request) -> Result<Response, HttpError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(HttpError::Network("no answer".to_string()))
+            }
+        }
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counter = sent.clone();
+        let factory: TransportFactory =
+            Box::new(move || Ok(Box::new(Counting(counter.clone())) as Box<dyn Transport>));
+        let urls: Vec<String> = (0..20).map(|i| format!("https://x.example/{i}")).collect();
+        let stop = crate::interrupt::Interrupt::new();
+        assert_eq!(fetch_ahead(&factory, 4, "tok", &urls, &stop).len(), 20);
+        assert_eq!(sent.load(Ordering::SeqCst), 20);
+        stop.request();
+        assert!(fetch_ahead(&factory, 4, "tok", &urls, &stop).is_empty());
+        assert_eq!(sent.load(Ordering::SeqCst), 20);
+    }
+
+    /// Item 51: once a stop was asked for, a read is not sent, not even
+    /// its token request, and a write still is: whoever sends writes stops
+    /// between operations.
+    #[test]
+    fn an_interrupted_client_sends_no_read_and_still_sends_a_write() {
+        let t = FakeTransport::default();
+        let stop = crate::interrupt::Interrupt::new();
+        let mut c = client(&t, 200).with_interrupt(stop.clone());
+        stop.request();
+        assert!(c.interrupted());
+        let col = collection_named("addresses");
+        let err = c.list_collection(col, "Shared").unwrap_err();
+        assert!(matches!(err, ClientError::Interrupted { .. }), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "GET /config/objects/v1/addresses: request not sent: the run was interrupted (Ctrl-C)"
+        );
+        assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+        assert!(c.get_json("/config/setup/v1/folders", &[]).is_err());
+        assert!(t.requests().is_empty());
+
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(201, &json!({"id": ID, "name": "a"}).to_string());
+        c.create(col, "Shared", &address()).unwrap();
+        assert_eq!(t.requests().len(), 2);
+    }
+
     #[test]
     fn a_failed_token_request_before_a_write_sends_no_write() {
         for (write, _) in writes() {
@@ -6549,6 +6648,26 @@ mod tests {
 
     /// The answers fetched ahead go through the same handling as answers
     /// received in order: paging, refusal, 401, and transport errors.
+    // Goes into the `mod tests` of src/client.rs, in the module that holds
+    // `client_with_workers` and `of`, after
+    // `prefetched_first_pages_are_used_once_and_everything_else_is_sent_in_order`.
+    /// Review of item 51: once a stop was asked for, a prefetch of
+    /// listings sends nothing, not even a token request, as `prefetch_urls`
+    /// and a read in order do.
+    #[test]
+    fn rev51_bug_a_prefetch_after_a_stop_sends_no_token_request() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let (c, workers) = client_with_workers(&t, 3);
+        let stop = crate::interrupt::Interrupt::new();
+        let mut c = c.with_interrupt(stop.clone());
+        stop.request();
+        c.prefetch(&[(of("tags"), "Shared"), (of("addresses"), "Shared")])
+            .unwrap();
+        assert!(workers.seen.lock().unwrap().is_empty());
+        assert!(t.requests().is_empty(), "{:?}", t.requests().len());
+    }
+
     #[test]
     fn prefetched_first_pages_are_used_once_and_everything_else_is_sent_in_order() {
         let t = FakeTransport::default();
@@ -10898,6 +11017,41 @@ mod tests {
             );
         }
 
+        /// Mutation review of item 51: once a stop was asked for, the reads
+        /// by id of a listing are not handed to the worker threads: no
+        /// worker transport is made and no token is asked for, and the
+        /// first read in order is refused.
+        #[test]
+        fn rev51_mut_no_worker_is_started_for_details_once_a_stop_was_asked_for() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+            let folders = scope::SETUP.collection(scope::SETUP_FOLDERS).unwrap();
+            let t = FakeTransport::default();
+            let made = Arc::new(AtomicUsize::new(0));
+            let counter = made.clone();
+            let stop = crate::interrupt::Interrupt::new();
+            let mut c = client(&t, 200)
+                .with_workers(
+                    Box::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Ok(Box::new(Workers::default()) as Box<dyn Transport>)
+                    }),
+                    2,
+                )
+                .with_interrupt(stop.clone());
+            stop.request();
+            let mut items = vec![
+                json!({"id": UUID_A, "name": "A", "parent": ""}),
+                json!({"id": UUID_B, "name": "B", "parent": "A"}),
+            ];
+            let err = c
+                .tenant_details(&scope::SETUP, folders, &mut items)
+                .unwrap_err();
+            assert!(matches!(err, ClientError::Interrupted { .. }), "{err:?}");
+            assert_eq!(made.load(Ordering::SeqCst), 0);
+            assert!(t.all_requests().is_empty());
+        }
+
         #[test]
         fn a_bare_list_of_a_snippet_is_asked_without_paging() {
             let t = FakeTransport::default();
@@ -11698,6 +11852,31 @@ mod tests {
             assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
             assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
             assert_eq!(t.api_requests("log-forwarding").len(), 1);
+        }
+
+        /// Mutation review of item 51: an update that reads its object
+        /// first (for the etag) is not sent when that read is refused
+        /// because of a stop, and the error says that nothing was applied.
+        #[test]
+        fn rev51_mut_an_update_whose_read_is_interrupted_is_not_sent() {
+            let t = FakeTransport::default();
+            let stop = crate::interrupt::Interrupt::new();
+            let mut c = product_client(&t, 2).with_interrupt(stop.clone());
+            let email = of(&LOG_FORWARDING, "email-profiles");
+            let body = json!({"destination": {"displayName": "e"}, "logtypes": []});
+            stop.request();
+            let err = c
+                .tenant_update(&LOG_FORWARDING, email, PROFILE, "e", &body)
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "GET /logging-service/logforwarding/v1/email-profiles/{PROFILE}: request \
+                     not sent: the run was interrupted (Ctrl-C)"
+                )
+            );
+            assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+            assert!(t.all_requests().is_empty(), "no read, no token, and no PUT");
         }
 
         #[test]

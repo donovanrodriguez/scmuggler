@@ -294,7 +294,7 @@ fn read_manifest(manifest: &str) -> Manifest {
 
 /// The crates the dependency table in CLAUDE.md lists. A new direct
 /// dependency fails this test until it is added here and there.
-const ALLOWED: [&str; 2] = ["clap", "reqwest"];
+const ALLOWED: [&str; 3] = ["clap", "ctrlc", "reqwest"];
 
 /// The keys of a dependency entry that take the crate from somewhere other
 /// than crates.io: a local path, a git repository, another registry, or a

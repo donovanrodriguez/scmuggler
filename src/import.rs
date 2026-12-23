@@ -4402,6 +4402,22 @@ fn missing_rule(plan: &Plan, failure: &Failure) -> Option<String> {
     }
 }
 
+/// True when operation `index` is the second half of something the
+/// operation before it began, so a stop that was asked for waits one more
+/// operation: the create of a rule or of a port's new holder right after
+/// the delete that made room for it, and the update that completes an
+/// object that was created without some of its entries.
+fn completes_a_pair(plan: &Plan, index: usize) -> bool {
+    let not_sent = Failure {
+        index,
+        outcome: WriteOutcome::NotApplied,
+        message: String::new(),
+    };
+    matches!(plan.ops.get(index), Some(Op::Complete { .. }))
+        || missing_rule(plan, &not_sent).is_some()
+        || port_holder(plan, &not_sent).is_some()
+}
+
 /// For a run that stopped at `failure`: the holder of a value the API takes
 /// once along a folder's line (a port) that the run deleted right before the
 /// create that needed the value, when that create did not go through. The
@@ -6623,7 +6639,21 @@ pub fn execute_as(
             .and_then(|()| progress.flush())
     };
     let mut lost: Option<std::io::Error> = None;
+    // A Ctrl-C while operations are sent asks for a stop and does not end
+    // the process: the run stops before its next operation, and the
+    // report says what was applied.
+    let _graceful = crate::interrupt::Graceful::begin();
     for (index, op) in plan.ops.iter().enumerate() {
+        if client.interrupted() && !completes_a_pair(plan, index) {
+            return Applied {
+                applied: index,
+                failure: Some(Failure {
+                    index,
+                    outcome: WriteOutcome::NotApplied,
+                    message: "request not sent: the run was interrupted (Ctrl-C)".to_string(),
+                }),
+            };
+        }
         let name = describe(op);
         let announced = match lost.take() {
             Some(e) => Err(e),

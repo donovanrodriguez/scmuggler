@@ -630,3 +630,70 @@ fn rev46_mut_exclude_leaves_an_object_out_of_the_snapshot() {
     );
     assert!(!bad.exists());
 }
+
+// Goes at the end of tests/convert_cli.rs (security review of item 51).
+/// Security review of item 51. A signal that the parent set to "ignore"
+/// (`nohup`, or a background job of a shell script, whose SIGINT is ignored)
+/// stays ignored: installing the handler must not take that protection away,
+/// or a hangup of the terminal ends a `nohup scmuggler import --apply` in the
+/// middle of its plan. The run here is `convert` reading from a FIFO nobody
+/// writes to, so it stays alive until it is killed and touches no tenant.
+#[cfg(unix)]
+mod rev51_sec {
+    use super::*;
+    use std::time::Duration;
+
+    fn survives(signal: &str) -> bool {
+        let base = scratch(&format!("rev51-sec-{signal}"));
+        let fifo = base.join("in.xml");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let empty = base.join("no-config");
+        std::fs::create_dir_all(&empty).unwrap();
+        // The shell ignores the signal and then becomes scmuggler, as
+        // `nohup` does for SIGHUP.
+        let script = format!("trap '' {signal}; exec \"$0\" convert --from \"$1\" --out \"$2\"");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .arg(env!("CARGO_BIN_EXE_scmuggler"))
+            .arg(&fifo)
+            .arg(base.join("out"))
+            .env("XDG_CONFIG_HOME", &empty)
+            .env("HOME", &empty)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(child.try_wait().unwrap().is_none(), "the run ended early");
+        let sent = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(child.id().to_string())
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        std::thread::sleep(Duration::from_millis(700));
+        let alive = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        alive
+    }
+
+    #[test]
+    fn rev51_sec_a_hangup_the_parent_ignored_stays_ignored() {
+        assert!(
+            survives("HUP"),
+            "SIGHUP ended a run that was started with it ignored"
+        );
+    }
+
+    #[test]
+    fn rev51_sec_an_interrupt_the_parent_ignored_stays_ignored() {
+        assert!(
+            survives("INT"),
+            "SIGINT ended a run that was started with it ignored"
+        );
+    }
+}
