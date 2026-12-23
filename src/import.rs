@@ -6715,6 +6715,7 @@ pub fn run(
 /// and an `--apply` that cannot be confirmed fails before that. Until the
 /// plan is printed and confirmed only list requests are sent. Warnings of
 /// the comparison go to `notices`.
+#[cfg(test)]
 pub fn run_for(
     tenant_name: &str,
     from: &str,
@@ -6724,6 +6725,25 @@ pub fn run_for(
     out: &mut dyn Write,
     notices: &mut dyn Write,
 ) -> Result<()> {
+    run_saving(tenant_name, from, limits, mode, None, connect, out, notices)
+}
+
+/// `run_for`, which for a dry run with `plan_out` also writes the plan to
+/// that file once it was printed (`import --plan-out`), for `run_saved`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_saving(
+    tenant_name: &str,
+    from: &str,
+    limits: &Limits,
+    mode: Mode,
+    plan_out: Option<&Path>,
+    connect: &mut diff::Connect,
+    out: &mut dyn Write,
+    notices: &mut dyn Write,
+) -> Result<()> {
+    if plan_out.is_some() && !matches!(mode, Mode::DryRun) {
+        bail!("--plan-out saves the plan of a dry run and cannot be given with --apply");
+    }
     if matches!(mode, Mode::Apply(Consent::Unavailable)) {
         bail!(
             "--apply needs a confirmation: pass --yes, or run it with stdin, stdout, and \
@@ -6736,6 +6756,9 @@ pub fn run_for(
         names => Some(client::select_collections(names).map_err(crate::error::Error::msg)?),
     };
     let snap = Snapshot::open(Path::new(from))?.renamed(&renames)?;
+    if let Some(path) = plan_out {
+        crate::planfile::prepare(path)?;
+    }
     if let (false, Some(named)) = (limits.snippets.is_empty(), &named) {
         if client::snippet_collections(named).is_empty() {
             bail!("{}", diff::NO_SNIPPET_COLLECTION);
@@ -6837,11 +6860,122 @@ pub fn run_for(
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
     }
-    let text = match limits.brief {
-        true => render_brief(&plan),
-        false => render(&plan),
+    if let (Some(path), Mode::DryRun) = (plan_out, &mode) {
+        print_plan(&plan, limits.brief, out).context("write the plan")?;
+        crate::planfile::write(path, &plan, now_secs(), &client.plan_key())?;
+        let _ = writeln!(
+            notices,
+            "plan written to {}; `scmuggler import --tenant {} --apply-plan {}` sends exactly \
+             these operations, within {} hours and without reading the tenant again",
+            printable(&path.display().to_string()),
+            printable(tenant_name),
+            printable(&path.display().to_string()),
+            crate::planfile::MAX_AGE_SECS / 3600
+        );
+        return Ok(());
+    }
+    finish(&plan, mode, &mut client, limits.brief, None, out, notices)
+}
+
+/// Seconds since the Unix epoch.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn print_plan(plan: &Plan, brief: bool, out: &mut dyn Write) -> std::io::Result<()> {
+    let text = match brief {
+        true => render_brief(plan),
+        false => render(plan),
     };
-    let printed = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+    out.write_all(text.as_bytes()).and_then(|()| out.flush())
+}
+
+/// Sends the plan of the file `path` to the tenant `tenant_name`
+/// (`import --apply-plan`): the operations a dry run with `--plan-out`
+/// printed, in that order, without reading the tenant again. The file must
+/// be for this tenant (by `tsg_id`) and at most `planfile::MAX_AGE_SECS`
+/// old, and the plan is printed and confirmed as for `--apply`. The checks
+/// of the planner are not run again, so a change made in the tenant since
+/// the plan was made is not seen: a write that no longer fits is refused by
+/// the API and stops the run, and an update overwrites such a change.
+pub fn run_saved(
+    tenant_name: &str,
+    path: &Path,
+    consent: Consent,
+    brief: bool,
+    connect: &mut diff::Connect,
+    out: &mut dyn Write,
+    notices: &mut dyn Write,
+) -> Result<()> {
+    if matches!(consent, Consent::Unavailable) {
+        bail!(
+            "--apply-plan needs a confirmation: pass --yes, or run it with stdin, stdout, and \
+             stderr on a terminal to be asked. Nothing was sent to the tenant"
+        );
+    }
+    let text = crate::planfile::read(path)?;
+    let shown = printable(&path.display().to_string());
+    let in_file = || format!("--apply-plan {shown}");
+    // The time in the file is not verified yet; it only saves the token
+    // request for a file that is too old either way.
+    let claimed = crate::planfile::claimed_time(&text).with_context(in_file)?;
+    if let Some(why) = crate::planfile::too_old(claimed, now_secs()) {
+        bail!("{why}. Nothing was sent to the tenant");
+    }
+    let (mut client, tsg_id) = connect(tenant_name)?;
+    let saved = crate::planfile::decode(&text, &client.plan_key()).with_context(in_file)?;
+    if let Some(why) = crate::planfile::too_old(saved.planned_at, now_secs()) {
+        bail!("{why}. Nothing was sent to the tenant");
+    }
+    let mut plan = saved.plan;
+    if plan.target.1 != tsg_id {
+        bail!(
+            "the plan was made for {} (tsg {}), and tenant {} has tsg {}. Nothing was sent to \
+             the tenant",
+            printable(&plan.target.0),
+            printable(&plan.target.1),
+            printable(tenant_name),
+            printable(&tsg_id)
+        );
+    }
+    // The plan names the tenant it is sent to, whatever name it was made
+    // under.
+    plan.target.0 = format!("tenant:{}", printable(tenant_name));
+    let age = now_secs().saturating_sub(saved.planned_at) / 60;
+    let _ = writeln!(
+        notices,
+        "note: this plan was made {age} minute(s) ago and is sent as it was saved; the tenant \
+         is not read again, so a change made there since is not seen. The plan file is moved \
+         to {shown}.sent before the first request, so it is sent once"
+    );
+    let consume = || crate::planfile::consume(path);
+    finish(
+        &plan,
+        Mode::Apply(consent),
+        &mut client,
+        brief,
+        Some(&consume),
+        out,
+        notices,
+    )
+}
+
+/// Prints `plan`, and with `Mode::Apply` confirms and sends it and prints
+/// the closing report. `before_send` runs after the confirmation and before
+/// the first request, and its failure ends the run with nothing sent.
+fn finish(
+    plan: &Plan,
+    mode: Mode,
+    client: &mut ScmClient,
+    brief: bool,
+    before_send: Option<&dyn Fn() -> Result<()>>,
+    out: &mut dyn Write,
+    notices: &mut dyn Write,
+) -> Result<()> {
+    let printed = print_plan(plan, brief, out);
     let consent = match mode {
         Mode::DryRun => {
             return match printed {
@@ -6859,23 +6993,26 @@ pub fn run_for(
     }
     let agreed = match consent {
         Consent::Yes => true,
-        Consent::Ask(input) => confirmed(&plan, input, notices)?,
+        Consent::Ask(input) => confirmed(plan, input, notices)?,
         Consent::Unavailable => false,
     };
     if !agreed {
         bail!("not confirmed; nothing was sent to the tenant");
     }
-    let applied = execute_as(&plan, &mut client, out, limits.brief);
-    let text = match limits.brief {
-        true => report_brief(&plan, &applied),
-        false => report(&plan, &applied),
+    if let Some(ready) = before_send {
+        ready().context("nothing was sent to the tenant")?;
+    }
+    let applied = execute_as(plan, client, out, brief);
+    let text = match brief {
+        true => report_brief(plan, &applied),
+        false => report(plan, &applied),
     };
     if out
         .write_all(text.as_bytes())
         .and_then(|()| out.flush())
         .is_err()
     {
-        let _ = notices.write_all(unseen_report(&plan, &applied, &text).as_bytes());
+        let _ = notices.write_all(unseen_report(plan, &applied, &text).as_bytes());
     }
     match &applied.failure {
         None => Ok(()),
@@ -11491,6 +11628,350 @@ mod tests {
                     "\n\x20 tenant airs\n\x20   delete  profiles/{cut}... (revision 2)\n"
                 )),
                 "{text}"
+            );
+        }
+    }
+
+    /// `import --plan-out` and `import --apply-plan`.
+    mod saved_plan {
+        use super::*;
+        use crate::planfile;
+
+        fn limits(brief: bool) -> Limits<'static> {
+            Limits {
+                map_folders: &[],
+                collections: &[],
+                snippets: &[],
+                with_predefined: false,
+                override_inherited: false,
+                use_inherited: false,
+                brief,
+            }
+        }
+
+        /// The key the test clients sign a plan file with.
+        pub(super) fn key() -> [u8; 32] {
+            writer().0.plan_key()
+        }
+
+        pub(super) fn read_plan(path: &Path) -> planfile::Saved {
+            planfile::decode(&planfile::read(path).unwrap(), &key()).unwrap()
+        }
+
+        /// A dry run of `three_step_snapshot` that saves its plan.
+        fn saved(base: &Scratch) -> (std::path::PathBuf, String, String) {
+            let (snap_dir, full) = three_step_snapshot(base);
+            let path = base.join("plan.json");
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            let mut importer = Some(importer);
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                Ok((importer.take().unwrap(), "tsg-lab".to_string()))
+            };
+            let (mut out, mut notices) = (Vec::new(), Vec::new());
+            run_saving(
+                "lab",
+                snap_dir.to_str().unwrap(),
+                &limits(false),
+                Mode::DryRun,
+                Some(&path),
+                &mut connect,
+                &mut out,
+                &mut notices,
+            )
+            .unwrap();
+            assert_eq!(writes_sent(&t), 0);
+            assert_eq!(String::from_utf8(out).unwrap(), full);
+            (path, full, String::from_utf8(notices).unwrap())
+        }
+
+        fn apply_saved(
+            path: &Path,
+            tsg: &str,
+            consent: Consent,
+            client: ScmClient,
+        ) -> (Result<()>, String, String, bool) {
+            let mut client = Some(client);
+            let mut asked = false;
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                asked = true;
+                Ok((client.take().unwrap(), tsg.to_string()))
+            };
+            let (mut out, mut notices) = (Vec::new(), Vec::new());
+            let result = run_saved(
+                "lab",
+                path,
+                consent,
+                false,
+                &mut connect,
+                &mut out,
+                &mut notices,
+            );
+            (
+                result,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(notices).unwrap(),
+                asked,
+            )
+        }
+
+        #[test]
+        fn a_saved_plan_is_sent_as_it_was_printed_without_reading_the_tenant() {
+            let base = Scratch::new("saved-plan");
+            let (path, full, notices) = saved(&base);
+            assert!(
+                notices.contains("plan written to ") && notices.contains("--apply-plan"),
+                "{notices}"
+            );
+            let (applier, t) = writer();
+            t.respond(201, &stored(50, "stage"));
+            t.respond(200, "{}");
+            t.respond(200, "");
+            let (result, out, notices, _) = apply_saved(&path, "tsg-lab", Consent::Yes, applier);
+            result.unwrap();
+            assert_eq!(
+                out,
+                format!(
+                    "{full}sending create Shared/tags/stage (1 of 3)\n\
+                     applied create Shared/tags/stage\n\
+                     sending move Shared/security-rules/allow: after deny (2 of 3)\n\
+                     applied move Shared/security-rules/allow: after deny\n\
+                     sending delete Shared/tags/prod (3 of 3)\n\
+                     applied delete Shared/tags/prod\n\
+                     applied all 3 operation(s). {PUSH_NOTE}"
+                )
+            );
+            assert!(
+                notices.contains("the tenant is not read again"),
+                "{notices}"
+            );
+            // The token and the three writes, and no list request.
+            let sent = t.requests();
+            assert_eq!(sent.len(), 4, "{sent:?}");
+            assert!(sent[1..].iter().all(|r| r.method != Method::Get));
+            let (_, _, body) = &bodies(&t)[0];
+            assert!(body.contains("\"name\":\"stage\""), "{body}");
+        }
+
+        /// A signed plan file stays valid for a day, and nothing marks it as
+        /// sent: the same file is sent a second time.
+        #[test]
+        fn rev44b_sec_a_saved_plan_that_was_sent_is_not_sent_a_second_time() {
+            let base = Scratch::new("rev44b-sec-replay");
+            let (path, _, _) = saved(&base);
+            let (applier, t) = writer();
+            t.respond(201, &stored(50, "stage"));
+            t.respond(200, "{}");
+            t.respond(200, "");
+            let (result, _, _, _) = apply_saved(&path, "tsg-lab", Consent::Yes, applier);
+            result.unwrap();
+            // The same command again, as from the shell history.
+            let (applier, t) = writer();
+            t.respond(201, &stored(51, "stage"));
+            t.respond(200, "{}");
+            t.respond(200, "");
+            let (result, _, _, _) = apply_saved(&path, "tsg-lab", Consent::Yes, applier);
+            assert!(
+                result.is_err(),
+                "a plan that was already sent was accepted again"
+            );
+            // The file was moved aside before the first run sent anything, so
+            // the second run finds no plan and asks for no token.
+            assert!(t.requests().is_empty(), "{:?}", t.requests());
+            assert!(!path.exists());
+            assert!(path.with_file_name("plan.json.sent").exists());
+        }
+
+        #[test]
+        fn a_saved_plan_for_another_tenant_or_an_old_one_is_not_sent() {
+            let base = Scratch::new("saved-plan-guards");
+            let (path, _, _) = saved(&base);
+            let (applier, t) = writer();
+            let (result, out, _, _) = apply_saved(&path, "tsg-other", Consent::Yes, applier);
+            let e = result.unwrap_err().to_string();
+            assert!(
+                e.contains("the plan was made for tenant:lab (tsg tsg-lab), and tenant lab has tsg tsg-other")
+                    && e.contains("Nothing was sent"),
+                "{e}"
+            );
+            assert_eq!(out, "");
+            assert_eq!(t.requests().len(), 0);
+            // The same plan, saved two days ago: refused before a connection.
+            let plan = read_plan(&path).plan;
+            let old = now_secs() - 2 * planfile::MAX_AGE_SECS;
+            planfile::write(&path, &plan, old, &key()).unwrap();
+            let (applier, t) = writer();
+            let (result, out, _, asked) = apply_saved(&path, "tsg-lab", Consent::Yes, applier);
+            let e = result.unwrap_err().to_string();
+            assert!(
+                e.contains("48 hour(s) old") && e.contains("Nothing was sent"),
+                "{e}"
+            );
+            assert!(!asked);
+            assert_eq!((out.as_str(), t.requests().len()), ("", 0));
+        }
+
+        #[test]
+        fn a_saved_plan_needs_a_confirmation_like_an_apply() {
+            let base = Scratch::new("saved-plan-consent");
+            let (path, full, _) = saved(&base);
+            let (applier, t) = writer();
+            let (result, out, _, asked) =
+                apply_saved(&path, "tsg-lab", Consent::Unavailable, applier);
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("--apply-plan needs a confirmation"), "{e}");
+            assert!(!asked && out.is_empty());
+            assert_eq!(t.requests().len(), 0);
+            // Asked and refused: the plan is printed and nothing is sent.
+            let (applier, t) = writer();
+            let mut input: &[u8] = b"n\n";
+            let (result, out, notices, _) =
+                apply_saved(&path, "tsg-lab", Consent::Ask(&mut input), applier);
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("not confirmed; nothing was sent"), "{e}");
+            assert_eq!(out, full);
+            assert!(notices.contains("Apply these 3 operation(s)"), "{notices}");
+            assert_eq!(t.requests().len(), 0);
+        }
+
+        #[test]
+        fn a_plan_is_saved_by_a_dry_run_only_and_after_it_was_printed() {
+            let base = Scratch::new("saved-plan-apply");
+            let (snap_dir, _) = three_step_snapshot(&base);
+            let path = base.join("plan.json");
+            let run = |mode: Mode, out: &mut dyn Write| {
+                let (importer, t) = client(FOLDERS, &tenant_items());
+                let mut importer = Some(importer);
+                let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                    Ok((importer.take().unwrap(), "tsg-lab".to_string()))
+                };
+                let result = run_saving(
+                    "lab",
+                    snap_dir.to_str().unwrap(),
+                    &limits(true),
+                    mode,
+                    Some(&path),
+                    &mut connect,
+                    out,
+                    &mut Vec::new(),
+                );
+                (result, t.requests().len())
+            };
+            let (result, requests) = run(Mode::Apply(Consent::Yes), &mut Vec::new());
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("--plan-out saves the plan of a dry run"), "{e}");
+            assert_eq!(requests, 0);
+            assert!(!path.exists());
+            // A plan that cannot be printed is not saved.
+            struct Closed;
+            impl Write for Closed {
+                fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let (result, _) = run(Mode::DryRun, &mut Closed);
+            assert!(result.is_err());
+            assert!(!path.exists());
+            let (result, _) = run(Mode::DryRun, &mut Vec::new());
+            result.unwrap();
+            let saved = read_plan(&path);
+            assert_eq!(saved.plan.ops.len(), 3);
+            assert!(now_secs() - saved.planned_at < 60);
+        }
+    }
+
+    /// Bug review of item 44.
+    mod rev44_bugs {
+        use super::*;
+        use crate::planfile;
+
+        fn limits() -> Limits<'static> {
+            Limits {
+                map_folders: &[],
+                collections: &[],
+                snippets: &[],
+                with_predefined: false,
+                override_inherited: false,
+                use_inherited: false,
+                brief: false,
+            }
+        }
+
+        /// A dry run with `--plan-out` that fails (here: the tenant cannot
+        /// be reached) leaves the plan file of an earlier dry run at the
+        /// path. That file is still young enough, so the `--apply-plan`
+        /// command the user meant for the new plan sends the earlier one.
+        #[test]
+        fn rev44_bug_a_dry_run_that_fails_leaves_no_earlier_plan_at_the_path() {
+            let base = Scratch::new("rev44-stale-plan");
+            let (snap_dir, _) = three_step_snapshot(&base);
+            let path = base.join("plan.json");
+            let run = |reachable: bool| {
+                let (importer, _t) = client(FOLDERS, &tenant_items());
+                let mut importer = Some(importer);
+                let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                    if !reachable {
+                        bail!("the tenant cannot be reached");
+                    }
+                    Ok((importer.take().unwrap(), "tsg-lab".to_string()))
+                };
+                run_saving(
+                    "lab",
+                    snap_dir.to_str().unwrap(),
+                    &limits(),
+                    Mode::DryRun,
+                    Some(&path),
+                    &mut connect,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )
+            };
+            run(true).unwrap();
+            assert_eq!(saved_plan::read_plan(&path).plan.ops.len(), 3);
+            // The second dry run makes no plan.
+            assert!(run(false).is_err());
+            assert!(
+                planfile::read(&path).is_err(),
+                "the dry run failed and made no plan, and {} still holds the plan of the run \
+                 before it, which --apply-plan would send",
+                path.display()
+            );
+        }
+
+        /// A `--plan-out` path that can never be written (its directory
+        /// does not exist) is found only after the tenant was read, which
+        /// takes minutes on a large tenant; `export` checks its `--out`
+        /// before the token request.
+        #[test]
+        fn rev44_bug_a_plan_out_path_that_cannot_be_written_fails_before_the_tenant_is_read() {
+            let base = Scratch::new("rev44-plan-out-path");
+            let (snap_dir, _) = three_step_snapshot(&base);
+            let path = base.join("no-such-directory").join("plan.json");
+            let (importer, t) = client(FOLDERS, &tenant_items());
+            let mut importer = Some(importer);
+            let mut asked = false;
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                asked = true;
+                Ok((importer.take().unwrap(), "tsg-lab".to_string()))
+            };
+            let result = run_saving(
+                "lab",
+                snap_dir.to_str().unwrap(),
+                &limits(),
+                Mode::DryRun,
+                Some(&path),
+                &mut connect,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            let e = format!("{:#}", result.unwrap_err());
+            assert!(e.contains("--plan-out"), "{e}");
+            assert!(
+                !asked && t.requests().is_empty(),
+                "the tenant was read ({} requests) before the path was found unusable: {e}",
+                t.requests().len()
             );
         }
     }

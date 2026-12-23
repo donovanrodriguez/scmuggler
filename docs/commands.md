@@ -629,6 +629,9 @@ scmuggler import --tenant lab --from ./snapshots/prod --with-predefined
 scmuggler import --tenant lab --from ./pano-east --override-inherited
 scmuggler import --tenant lab --from ./pano-east --use-inherited
 scmuggler import --tenant lab --from ./snapshots/prod --jobs 2
+scmuggler import --tenant lab --from ./snapshots/prod --plan-out ./prod.plan.json
+scmuggler import --tenant lab --apply-plan ./prod.plan.json
+scmuggler import --tenant lab --apply-plan ./prod.plan.json --yes
 ```
 
 Without `-v` the plan is short: the operations under their folder, one line
@@ -663,6 +666,47 @@ every place, a note with a diff shows its first line, and two kinds of note
 are only counted: objects the tenant already has with the same content, and
 data of the tenant that the snapshot does not hold. A note about something of
 the snapshot that was not written is always shown.
+
+### Saved plans
+
+A dry run with `--plan-out <FILE>` also writes its plan to a file, and
+`import --tenant <name> --apply-plan <FILE>` sends that plan: the same
+operations with the same bodies, in the same order, so what was reviewed is
+what is sent. The tenant is not read again, which saves the time of the
+read (minutes on a large tenant). `--apply-plan` prints the plan and asks
+for a `y` like `--apply`, or takes `--yes`, and it takes none of the flags
+that shape a plan (`--from`, `--collection`, `--snippet`, `--map-folder`,
+and the like).
+
+Because the tenant is not read again, a change made there after the plan was
+made is not seen. A write that no longer fits (a name that is now taken, an
+object that is gone or is now referenced) is refused by the API and stops
+the run, and an update overwrites a change made to that object in between.
+For that reason a plan is refused when it is more than 24 hours old, and
+when it was made for another tenant (by `tsg_id`). Make the plan and apply
+it close together.
+
+The file holds the planned config and the ids the tenant gave its objects.
+It holds no secret, because a write with a secret is never planned, and it
+is written with mode 600. The rules of the planner are not run again for a
+saved plan, so the file is signed: scmuggler writes a signature
+(HMAC-SHA256) made with a key it derives from the tenant's client secret,
+and `--apply-plan` accepts a file only when that signature fits. A file that
+was edited, cut off, written for a tenant with other credentials, or made by
+hand is refused, and so is one from another scmuggler version. If the client
+secret is rotated between the dry run and the apply, make the plan again.
+A file that is a symbolic link, or that group or others can write, is
+refused too. A dry run with `--plan-out` removes a plan file an earlier run
+left at that path before it reads the tenant, so a run that fails leaves no
+older plan behind; a file at that path that is no plan file is not touched,
+and the command stops.
+
+A plan is sent once. After the confirmation and before the first request,
+`--apply-plan` moves the file to `<FILE>.sent`, so running the same command
+again finds no plan. This also holds for a run that stops part way: make a
+new plan for what is left. Keep a plan file as private as the tenant's
+config: it holds that config, and its signature lets someone who has the
+file test guesses of the client secret offline.
 
 `scmuggler -v import --tenant lab --from ./snapshots/prod` prints the full
 plan: every operation in the order it is sent, each create with its body, and

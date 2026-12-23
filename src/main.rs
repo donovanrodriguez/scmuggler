@@ -12,6 +12,7 @@ mod linediff;
 mod panorama;
 #[cfg(test)]
 mod permute;
+mod planfile;
 mod probe;
 mod reqwest_transport;
 mod retry;
@@ -19,6 +20,7 @@ mod scope;
 #[cfg(test)]
 mod scratch;
 mod sdwan;
+mod sha256;
 #[cfg(test)]
 mod sim;
 mod snapshot;
@@ -200,8 +202,22 @@ enum Command {
         #[arg(long)]
         tenant: String,
         /// Snapshot directory to import from
-        #[arg(long)]
-        from: String,
+        #[arg(long, required_unless_present = "apply_plan")]
+        from: Option<String>,
+        /// With a dry run: also write the plan to this file, for a later
+        /// `--apply-plan`. The file holds the planned config and is written
+        /// with mode 600
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["apply", "apply_plan"])]
+        plan_out: Option<PathBuf>,
+        /// Send the plan a dry run saved with `--plan-out`, exactly as it
+        /// was printed then, without reading the tenant again. The plan
+        /// must be for this tenant and at most 24 hours old. Asks for a `y`
+        /// like `--apply`, or takes `--yes`
+        #[arg(long, value_name = "FILE", group = "sends", conflicts_with_all = [
+            "from", "map_folders", "collections", "snippets", "with_predefined",
+            "tenant_apis", "override_inherited", "use_inherited",
+        ])]
+        apply_plan: Option<PathBuf>,
         /// Import a folder of the snapshot into a tenant folder with another
         /// name (repeatable): <folder in the snapshot>=<folder in the tenant>
         #[arg(long = "map-folder", value_name = "FROM=TO")]
@@ -249,10 +265,10 @@ enum Command {
         /// the first operation that fails and reports what was applied.
         /// Without this flag, prints the plan only and sends nothing but
         /// list requests. Config is never pushed
-        #[arg(long)]
+        #[arg(long, group = "sends")]
         apply: bool,
-        /// With --apply, send the plan without asking
-        #[arg(long, requires = "apply")]
+        /// With --apply or --apply-plan, send the plan without asking
+        #[arg(long, requires = "sends")]
         yes: bool,
         /// List requests sent at the same time while a folder is read, from
         /// 1 to 8. Each of them goes over a connection that stays open for
@@ -587,6 +603,8 @@ fn run(command: Command, verbose: bool, load: &dyn Fn() -> Result<Config>) -> Re
             apply,
             yes,
             jobs,
+            plan_out,
+            apply_plan,
         } => {
             let mut connect = |name: &str| {
                 let cfg = load()?;
@@ -603,8 +621,24 @@ fn run(command: Command, verbose: bool, load: &dyn Fn() -> Result<Config>) -> Re
                 std::io::stdout().is_terminal(),
                 std::io::stderr().is_terminal(),
             );
+            if let Some(path) = apply_plan {
+                let consent = match import_mode(true, yes, interactive, &mut input) {
+                    import::Mode::Apply(consent) => consent,
+                    import::Mode::DryRun => import::Consent::Unavailable,
+                };
+                return import::run_saved(
+                    &tenant,
+                    &path,
+                    consent,
+                    !verbose,
+                    &mut connect,
+                    &mut std::io::stdout().lock(),
+                    &mut std::io::stderr(),
+                );
+            }
             let mode = import_mode(apply, yes, interactive, &mut input);
-            import::run_for(
+            let from = from.unwrap_or_default();
+            import::run_saving(
                 &tenant,
                 &from,
                 &import::Limits {
@@ -617,6 +651,7 @@ fn run(command: Command, verbose: bool, load: &dyn Fn() -> Result<Config>) -> Re
                     brief: !verbose,
                 },
                 mode,
+                plan_out.as_deref(),
                 &mut connect,
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr(),

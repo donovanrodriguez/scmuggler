@@ -163,6 +163,13 @@ impl Authenticator {
         out
     }
 
+    /// A key for `purpose` that only the holder of the client secret can
+    /// compute: HMAC-SHA256 of the purpose under the secret. The secret
+    /// itself never leaves this type.
+    pub fn derived_key(&self, purpose: &str) -> [u8; 32] {
+        crate::sha256::hmac(self.client_secret.expose().as_bytes(), purpose.as_bytes())
+    }
+
     /// Drops the cached token. Call this after the API answers 401.
     pub fn invalidate(&mut self) {
         self.cached = None;

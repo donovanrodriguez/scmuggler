@@ -92,6 +92,10 @@ An apply works like this:
   check the tenant), or `UNREAD` (applied, but the answer could not be read),
   then gives the counts and one `not sent:` line per remaining operation.
 - Nothing is rolled back. Run the import again and it plans what is left.
+- `--apply-plan` sends a plan that a dry run saved with `--plan-out`, as it
+  was printed then and without reading the tenant again. It is refused for
+  another tenant and after 24 hours. See
+  [Saved plans](commands.md#saved-plans).
 - An object that a plan creates in two steps (a router that names another
   router of the same plan) lacks some entries between its create and the
   update that adds them. When a run stops there, the report names the

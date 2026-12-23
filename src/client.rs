@@ -2284,6 +2284,12 @@ impl ScmClient {
         Ok(client)
     }
 
+    /// The key a plan file of this tenant is signed with
+    /// (`src/planfile.rs`), derived from its client secret.
+    pub fn plan_key(&self) -> [u8; 32] {
+        self.auth.derived_key("scmuggler plan file v1")
+    }
+
     pub fn new(transport: Box<dyn Transport>, auth: Authenticator) -> Self {
         Self {
             transport,

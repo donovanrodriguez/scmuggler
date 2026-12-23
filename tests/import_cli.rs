@@ -335,3 +335,168 @@ fn mut33_main_passes_override_inherited_to_the_import() {
         "src/main.rs no longer passes override_inherited into import::Limits"
     );
 }
+
+fn usage_error(args: &[&str]) -> String {
+    let out = import(args);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// `--apply-plan` takes the place of `--from` and of every flag that
+/// shapes a plan, and `--plan-out` belongs to a dry run.
+#[test]
+fn the_saved_plan_flags_take_only_what_fits_them() {
+    let snap = fixture("snap_a");
+    let snap = snap.to_str().unwrap();
+    let e = usage_error(&["--tenant", "lab", "--apply-plan", "p.json", "--from", snap]);
+    assert!(e.contains("--from") && e.contains("--apply-plan"), "{e}");
+    let with = ["--tenant", "lab", "--apply-plan", "p.json"];
+    for extra in [
+        &["--apply"][..],
+        &["--collection", "tags"],
+        &["--snippet", "s"],
+        &["--map-folder", "A=B"],
+        &["--use-inherited"],
+        &["--override-inherited"],
+        &["--with-predefined"],
+        &["--plan-out", "q.json"],
+    ] {
+        let args: Vec<&str> = with.iter().chain(extra).copied().collect();
+        let e = usage_error(&args);
+        assert!(e.contains("cannot be used with"), "{extra:?}: {e}");
+    }
+    let e = usage_error(&[
+        "--tenant",
+        "lab",
+        "--from",
+        snap,
+        "--apply",
+        "--plan-out",
+        "p.json",
+    ]);
+    assert!(e.contains("cannot be used with"), "{e}");
+    // Neither `--from` nor `--apply-plan`.
+    let e = usage_error(&["--tenant", "lab"]);
+    assert!(e.contains("--from"), "{e}");
+}
+
+/// A plan file that is missing, or that is no plan, ends the command before
+/// the config is read; without `--yes` and a terminal nothing is read.
+#[test]
+fn a_bad_plan_file_fails_before_the_config_is_read() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("import-cli-plan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let missing = dir.join("missing.json");
+    let e = failure(&import(&[
+        "--tenant",
+        "lab",
+        "--apply-plan",
+        missing.to_str().unwrap(),
+        "--yes",
+    ]));
+    assert!(
+        e.contains("--apply-plan") && e.contains("missing.json"),
+        "{e}"
+    );
+    assert!(!e.contains("config"), "{e}");
+    let junk = dir.join("junk.json");
+    std::fs::write(&junk, "{\"not\": \"a plan\"}").unwrap();
+    let e = failure(&import(&[
+        "--tenant",
+        "lab",
+        "--apply-plan",
+        junk.to_str().unwrap(),
+        "--yes",
+    ]));
+    assert!(
+        e.contains("the plan file is not one scmuggler wrote"),
+        "{e}"
+    );
+    let e = failure(&import(&[
+        "--tenant",
+        "lab",
+        "--apply-plan",
+        junk.to_str().unwrap(),
+    ]));
+    assert!(e.contains("--apply-plan needs a confirmation"), "{e}");
+}
+
+/// `--plan-out` on a dry run gets as far as the config.
+#[test]
+fn plan_out_gets_as_far_as_the_config() {
+    let snap = fixture("snap_a");
+    let out = import(&[
+        "--tenant",
+        "lab",
+        "--from",
+        snap.to_str().unwrap(),
+        "--plan-out",
+        "p.json",
+    ]);
+    let e = failure(&out);
+    assert!(e.contains("config"), "{e}");
+}
+
+/// Mutation review of item 44: `--apply-plan` takes no `--tenant-api`,
+/// which would shape a plan and not a saved one.
+#[test]
+fn rev44_mut_apply_plan_takes_no_tenant_api() {
+    let e = usage_error(&[
+        "--tenant",
+        "lab",
+        "--apply-plan",
+        "p.json",
+        "--tenant-api",
+        "airs",
+    ]);
+    assert!(
+        e.contains("cannot be used with") && e.contains("--tenant-api"),
+        "{e}"
+    );
+}
+
+/// Mutation review of item 44: `--yes` belongs to `--apply` or
+/// `--apply-plan`. A dry run that saves its plan sends nothing, so `--yes`
+/// next to `--plan-out` alone is a usage error and writes no file.
+#[test]
+fn rev44_mut_yes_with_plan_out_alone_is_a_usage_error() {
+    let snap = fixture("snap_a");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("import-cli-rev44");
+    std::fs::create_dir_all(&dir).unwrap();
+    let plan = dir.join("never.json");
+    let e = usage_error(&[
+        "--tenant",
+        "lab",
+        "--from",
+        snap.to_str().unwrap(),
+        "--plan-out",
+        plan.to_str().unwrap(),
+        "--yes",
+    ]);
+    assert!(e.contains("--apply"), "{e}");
+    assert!(!plan.exists());
+}
+
+/// Mutation review of item 44: `main` hands the tenant, the plan file, the
+/// consent, and the short form to `import::run_saved`, and the `--plan-out`
+/// path to `import::run_saving`. Both need a tenant to observe (the plan is
+/// printed and saved only after the connection), so this source scan pins
+/// the lines, as the scan of `--override-inherited` does.
+#[test]
+fn rev44_mut_main_hands_the_plan_flags_to_the_import() {
+    let main =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+    assert!(
+        main.contains(
+            "                return import::run_saved(\n                    &tenant,\n                    \
+             &path,\n                    consent,\n                    !verbose,\n"
+        ),
+        "src/main.rs no longer passes the tenant, the plan file, the consent, and !verbose to \
+         import::run_saved"
+    );
+    assert!(
+        main.contains("                mode,\n                plan_out.as_deref(),\n"),
+        "src/main.rs no longer passes --plan-out to import::run_saving"
+    );
+}
