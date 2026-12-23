@@ -1268,6 +1268,59 @@ those parts and fields with the reason:
 scmuggler convert --from panorama-running.xml --out ./pano-snapshot --verbose
 ```
 
+### Leave objects out, and see what nothing uses
+
+`--exclude` (repeatable) leaves one object out of the conversion:
+`<collection>/<name>` in every folder that holds it, or
+`<folder>/<collection>/<name>` in one converted folder. The name is the one
+in the Panorama config, and a settings object goes by `settings`. A value
+that matches no object is an error, so a typing mistake is not missed.
+
+```bash
+scmuggler convert --from panorama-running.xml --out ./pano-east --exclude security-rules/old-test-rule
+scmuggler convert --from panorama-running.xml --out ./pano-east --exclude DG-EAST/service-settings/settings --exclude addresses/legacy-host
+```
+
+A value is read as `<collection>/<name>` first; when that matches nothing
+and its first part is a converted folder, it is read as
+`<folder>/<collection>/<name>`. The folder is the converted folder's name,
+after `--map-device-group` and `--device-group-prefix`. An antivirus and a
+WildFire analysis profile of one name are one object, under
+`wildfire-anti-virus-profiles`.
+
+The output lists what was left out (`excluded:`), and warns where leaving
+something out changes what the rest does:
+
+- A rule that is left out gets a `warning:` with its action: it is not in
+  the converted policy, and what it matched falls to the rules below it.
+- When a converted object still names an excluded one, a `warning:` names
+  both. An import creates the object that names it only when the tenant has
+  an object of that name in that folder or above it, and it then uses the
+  tenant's object, whatever that holds.
+- When the name now resolves to another object of the conversion (a device
+  group's object was left out and `shared` has one of that name with other
+  content), the `warning:` names that object.
+- A dynamic address group whose filter names a tag gets a `warning:` when
+  the tag, or an address that carries it, is left out.
+
+Two more lines help decide what to leave out:
+
+- `unused:` counts the objects that nothing in use names, and `--verbose`
+  lists them by folder and collection. In use is a converted rule, other
+  config (an interface, a zone, a settings object), and whatever they name;
+  an object that only unused objects name is unused too. It covers the
+  kinds that do something only when they are named (addresses, groups,
+  services, tags, profiles, profile groups, server profiles, and the like).
+  A name is followed through reference fields, tags, the tags of a dynamic
+  address group's filter, the HIP objects and tags in the expressions of
+  dynamic user groups and HIP profiles, and variables. A few fields are not
+  followed, and a rule that was not converted names nothing, so check an
+  object before you leave it out.
+- `certificates:` lists the certificates of each folder and whether a
+  converted object names them through a field the conversion follows. A
+  certificate is converted without its private key and an import never
+  writes one, so the tenant must already have the ones that are used.
+
 Most of them have no SCM equivalent: Panorama's own settings, administrators
 and their password hashes, log collectors, plugins, license authorization
 codes, device assignments, reports, the default intrazone and interzone

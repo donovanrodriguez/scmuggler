@@ -2180,6 +2180,10 @@ pub struct Options {
     /// path but the first one when that one is the root, the shared folder,
     /// or the device-group parent.
     pub create_parents: bool,
+    /// Objects to leave out of the conversion (`--exclude`):
+    /// `<collection>/<name>` for every folder, or
+    /// `<folder>/<collection>/<name>` for one converted folder.
+    pub exclude: Vec<String>,
 }
 
 impl Options {
@@ -2251,6 +2255,15 @@ pub struct Report {
     /// With `--shared-needed`: the objects of a folder above a selected one
     /// that nothing kept names, by folder and collection.
     pub needed_left_out: BTreeMap<(String, &'static str), BTreeSet<String>>,
+    /// The objects of `REFERENCED_KINDS` that no converted rule or object
+    /// names through a field the conversion follows, by folder and
+    /// collection (certificates apart, in `certificates`).
+    pub unused: BTreeMap<(String, &'static str), BTreeSet<String>>,
+    /// The converted certificates by folder, each with whether a converted
+    /// object names it.
+    pub certificates: BTreeMap<String, Vec<(String, bool)>>,
+    /// What `--exclude` left out, as `<folder>/<collection>/<name>`.
+    pub excluded: Vec<String>,
 }
 
 impl Report {
@@ -2351,6 +2364,62 @@ impl Report {
                 printable(folder),
                 names.join(", ")
             ));
+        }
+        if !self.excluded.is_empty() {
+            let names: Vec<String> = self.excluded.iter().map(|n| printable(n)).collect();
+            out.push_str(&format!(
+                "excluded: {} object(s) left out with --exclude: {}\n",
+                names.len(),
+                names.join(", ")
+            ));
+        }
+        for (folder, certs) in &self.certificates {
+            let list = |named: bool| -> String {
+                let names: Vec<String> = certs
+                    .iter()
+                    .filter(|(_, n)| *n == named)
+                    .map(|(name, _)| format!("`{}`", printable(name)))
+                    .collect();
+                match names.is_empty() {
+                    true => "none".to_string(),
+                    false => names.join(", "),
+                }
+            };
+            out.push_str(&format!(
+                "certificates: folder `{}` holds {} certificate(s), converted without their \
+                 private keys, and an import never writes a certificate, so the tenant must \
+                 have the ones that are used. Named by converted objects: {}. Not named \
+                 through a field the conversion follows: {}\n",
+                printable(folder),
+                certs.len(),
+                list(true),
+                list(false)
+            ));
+        }
+        let unused: usize = self.unused.values().map(BTreeSet::len).sum();
+        if unused > 0 && !verbose {
+            out.push_str(&format!(
+                "unused: {unused} object(s) that nothing in use names through a field the \
+                 conversion follows (--verbose lists them; check one before you leave it out \
+                 with --exclude)\n"
+            ));
+        }
+        if verbose {
+            for ((folder, collection), names) in &self.unused {
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|n| format!("`{}`", printable(n)))
+                    .collect();
+                out.push_str(&format!(
+                    "unused: {}/{collection}: nothing in use names {} through a field the \
+                     conversion follows. In use is a converted rule, other config, and what \
+                     they name; an object only unused objects name is unused too. A few \
+                     fields and expressions are not followed, and a rule that was not \
+                     converted names nothing, so check before you leave one out\n",
+                    printable(folder),
+                    names.join(", ")
+                ));
+            }
         }
         for line in &self.notes {
             out.push_str(&format!("note: {line}\n"));
@@ -2567,7 +2636,16 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         }
         own.push(items);
     }
+    let still_named = exclude_objects(
+        &containers,
+        &mut own,
+        &mut walked,
+        &opts.exclude,
+        &mut report,
+    )?;
     keep_needed(&containers, &mut own, &walked, &mut report);
+    warn_still_named(&containers, &own, still_named, &mut report);
+    note_unused(&containers, &own, &mut report);
     place_dependents(&containers, &mut own, &mut report);
     rename_interfaces(&containers, &mut own, &mut report);
     link_profiles(&containers, &mut own, &mut report);
@@ -4816,9 +4894,9 @@ fn substitute_predefined_profiles(
 }
 
 /// What an item names, as the collections the name can be in and the name:
-/// its registry reference fields, `tag`, and `$` variable names. An
-/// anti-spyware profile also names the DNS security profile of its name,
-/// which `link_profiles` gives the groups that name the profile.
+/// its registry reference fields, `tag`, and `$` variable names. A profile
+/// group also names the DNS security profile of the name of each of its
+/// anti-spyware profiles, which `link_profiles` gives it later.
 fn named_by(collection: &str, item: &Value) -> Vec<(&'static [&'static str], String)> {
     const TAGS: &[&str] = &["tags"];
     const DNS: &[&str] = &["dns-security-profiles"];
@@ -4838,8 +4916,12 @@ fn named_by(collection: &str, item: &Value) -> Vec<(&'static [&'static str], Str
             .into_iter()
             .map(|n| (VARIABLE_TARGETS, n.to_string())),
     );
-    if collection == "anti-spyware-profiles" {
-        out.push((DNS, item_key(item)));
+    // `link_profiles` later gives a profile group the DNS security profile
+    // of each anti-spyware profile it names.
+    if collection == "profile-groups" {
+        let mut spyware = Vec::new();
+        strings_below(item, &["spyware"], &mut spyware);
+        out.extend(spyware.into_iter().map(|n| (DNS, n.to_string())));
     }
     for (c, field, to) in EXTRA_NAMES {
         if *c == collection {
@@ -4876,7 +4958,114 @@ const EXTRA_NAMES: &[(&str, &str, &[&str])] = &[
         &["external-dynamic-lists"],
     ),
     ("url-categories", "list", &["url-categories"]),
+    // The management profile and the address objects of an interface, and
+    // the certificate of an IKE gateway: the registry follows the profile
+    // only for an ethernet interface and none of the others.
+    (
+        "aggregate-interfaces",
+        "layer3.interface_management_profile",
+        MANAGEMENT_PROFILES,
+    ),
+    (
+        "layer3-subinterfaces",
+        "interface_management_profile",
+        MANAGEMENT_PROFILES,
+    ),
+    (
+        "vlan-interfaces",
+        "interface_management_profile",
+        MANAGEMENT_PROFILES,
+    ),
+    (
+        "loopback-interfaces",
+        "interface_management_profile",
+        MANAGEMENT_PROFILES,
+    ),
+    (
+        "tunnel-interfaces",
+        "interface_management_profile",
+        MANAGEMENT_PROFILES,
+    ),
+    ("ethernet-interfaces", "layer3.ip.name", ADDRESSES),
+    ("aggregate-interfaces", "layer3.ip.name", ADDRESSES),
+    ("layer3-subinterfaces", "ip.name", ADDRESSES),
+    ("vlan-interfaces", "ip.name", ADDRESSES),
+    ("loopback-interfaces", "ip.name", ADDRESSES),
+    ("tunnel-interfaces", "ip.name", ADDRESSES),
+    (
+        "ike-gateways",
+        "authentication.certificate.local_certificate.local_certificate_name",
+        CERTIFICATES,
+    ),
+    // Certificates and certificate profiles that the registry does not
+    // follow, each read in the shape of its mapping.
+    (
+        "certificate-profiles",
+        "ca_certificates.ocsp_verify_cert",
+        CERTIFICATES,
+    ),
+    (
+        "authentication-profiles",
+        "method.saml_idp.request_signing_certificate",
+        CERTIFICATES,
+    ),
+    (
+        "ssl-decryption-settings",
+        "ssl_decrypt.root_ca_exclude_list",
+        CERTIFICATES,
+    ),
+    (
+        "hip-objects",
+        "certificate.criteria.certificate_profile",
+        CERTIFICATE_PROFILES,
+    ),
+    (
+        "radius-server-profiles",
+        "protocol.EAP_TTLS_with_PAP.radius_cert_profile",
+        CERTIFICATE_PROFILES,
+    ),
+    (
+        "radius-server-profiles",
+        "protocol.PEAP_MSCHAPv2.radius_cert_profile",
+        CERTIFICATE_PROFILES,
+    ),
+    (
+        "radius-server-profiles",
+        "protocol.PEAP_with_GTC.radius_cert_profile",
+        CERTIFICATE_PROFILES,
+    ),
+    (
+        "ethernet-interfaces",
+        "layer3.ddns_config.ddns_cert_profile",
+        CERTIFICATE_PROFILES,
+    ),
+    (
+        "aggregate-interfaces",
+        "layer3.ddns_config.ddns_cert_profile",
+        CERTIFICATE_PROFILES,
+    ),
+    (
+        "layer3-subinterfaces",
+        "ddns_config.ddns_cert_profile",
+        CERTIFICATE_PROFILES,
+    ),
+    (
+        "vlan-interfaces",
+        "ddns_config.ddns_cert_profile",
+        CERTIFICATE_PROFILES,
+    ),
+    (
+        "url-access-profiles",
+        "mlav_category_exception",
+        &["url-categories", "external-dynamic-lists"],
+    ),
 ];
+
+const CERTIFICATES: &[&str] = &["certificates"];
+const CERTIFICATE_PROFILES: &[&str] = &["certificate-profiles"];
+
+const MANAGEMENT_PROFILES: &[&str] = &["interface-management-profiles"];
+const ADDRESSES: &[&str] = &["addresses"];
 
 /// The custom signatures each kind of security profile uses by severity
 /// and not by name, with the profile-group field that names that kind.
@@ -4936,39 +5125,471 @@ fn filter_tags(filter: &str) -> Option<Vec<String>> {
     (depth == 0 && !tags.is_empty()).then_some(tags)
 }
 
-/// With `--shared-needed`: of the objects the `ROLE_NEEDED` folders define
-/// in their own Panorama element (the first `walked` items of each
-/// collection), keeps the ones that a kept item names, transitively, and
-/// drops the rest. Rules, settings objects, and template items are kept
-/// and are roots, as is everything of the other folders. A name resolves
-/// in the folder of the item that names it or the nearest folder above. A
-/// kept dynamic address group keeps the tags its filter names and every
-/// address and address group of a needed folder in its line that carries
-/// one of them.
-fn keep_needed(
+/// The collections whose objects do something only when another object
+/// or a rule names them: objects, profiles, and server profiles. An object
+/// of another collection (a rule, an interface, a zone, a router, a
+/// settings object) is config by itself.
+const REFERENCED_KINDS: &[&str] = &[
+    "addresses",
+    "address-groups",
+    "services",
+    "service-groups",
+    "tags",
+    "regions",
+    "schedules",
+    "certificates",
+    "certificate-profiles",
+    "application-filters",
+    "application-groups",
+    "applications",
+    "external-dynamic-lists",
+    "url-categories",
+    "hip-objects",
+    "hip-profiles",
+    "dynamic-user-groups",
+    "syslog-server-profiles",
+    "http-server-profiles",
+    "log-forwarding-profiles",
+    "kerberos-server-profiles",
+    "ldap-server-profiles",
+    "radius-server-profiles",
+    "saml-server-profiles",
+    "tacacs-server-profiles",
+    "authentication-profiles",
+    "authentication-sequences",
+    "interface-management-profiles",
+    "zone-protection-profiles",
+    "ike-crypto-profiles",
+    "ipsec-crypto-profiles",
+    "qos-profiles",
+    "anti-spyware-profiles",
+    "vulnerability-protection-profiles",
+    "wildfire-anti-virus-profiles",
+    "dns-security-profiles",
+    "file-blocking-profiles",
+    "url-access-profiles",
+    "data-objects",
+    "data-filtering-profiles",
+    "decryption-profiles",
+    "dos-protection-profiles",
+    "profile-groups",
+];
+
+/// One `--exclude` value: the folder it is limited to, the collection, and
+/// the name of the object.
+fn exclusion(value: &str) -> Result<(Option<&str>, &'static str, &str)> {
+    let known = |name: &str| client::collection_named(name).map(|(_, c)| c.name);
+    let (first, rest) = value.split_once('/').unwrap_or((value, ""));
+    if let Some(collection) = known(first) {
+        if !rest.is_empty() {
+            return Ok((None, collection, rest));
+        }
+    }
+    let (second, name) = rest.split_once('/').unwrap_or((rest, ""));
+    match (known(second), name.is_empty()) {
+        (Some(collection), false) => Ok((Some(first), collection, name)),
+        _ => bail!(
+            "--exclude `{}` is not <collection>/<name> or <folder>/<collection>/<name> with a \
+             collection scmuggler knows",
+            printable(value)
+        ),
+    }
+}
+
+/// Takes the objects `--exclude` names out of the conversion, before
+/// anything is derived from them. A value that matches no object is an
+/// error, so a typing mistake does not go unseen. Each object that is left
+/// out is listed, and a warning names the converted objects that name it:
+/// an import creates those only when the tenant has an object of that name.
+fn exclude_objects(
     containers: &[Container],
     own: &mut [BTreeMap<&'static str, Vec<Value>>],
-    walked: &[BTreeMap<&'static str, usize>],
+    walked: &mut [BTreeMap<&'static str, usize>],
+    values: &[String],
+    report: &mut Report,
+) -> Result<StillNamed> {
+    if values.is_empty() {
+        return Ok(StillNamed::default());
+    }
+    let mut gone: HashSet<(usize, &'static str, usize)> = HashSet::new();
+    for value in values {
+        // A value is read as `<collection>/<name>` first. When that names
+        // nothing and the value also reads as `<folder>/<collection>/<name>`
+        // (a folder named like a collection), that reading is tried.
+        let mut readings = vec![exclusion(value)?];
+        if let (None, _, rest) = readings[0] {
+            let first = value.split('/').next().unwrap_or_default();
+            let known = |n: &str| client::collection_named(n).map(|(_, c)| c.name);
+            if let Some((second, name)) = rest.split_once('/') {
+                if let (Some(collection), false) = (known(second), name.is_empty()) {
+                    readings.push((Some(first), collection, name));
+                }
+            }
+        }
+        let mut found = false;
+        for (folder, collection, name) in &readings {
+            if folder.is_some_and(|f| !containers.iter().any(|c| c.folder == f)) {
+                continue;
+            }
+            for (i, container) in containers.iter().enumerate() {
+                if folder.is_some_and(|f| f != container.folder) {
+                    continue;
+                }
+                let Some((collection, list)) = own[i].get_key_value(collection) else {
+                    continue;
+                };
+                for (idx, item) in list.iter().enumerate() {
+                    if shown_key(&item_key(item)) == *name {
+                        found = true;
+                        gone.insert((i, *collection, idx));
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        if found {
+            continue;
+        }
+        if let [(Some(folder), ..)] = readings.as_slice() {
+            if !containers.iter().any(|c| c.folder == *folder) {
+                bail!(
+                    "--exclude `{}`: the conversion has no folder `{}`",
+                    printable(value),
+                    printable(folder)
+                );
+            }
+        }
+        bail!(
+            "--exclude `{}` matches no converted object; names are case-sensitive and are \
+             the names of the Panorama config",
+            printable(value)
+        );
+    }
+    // What names an object that goes. A name resolves as an import
+    // resolves it, in the folder of what names it and then the folders
+    // above, and when no folder of that line defines it, in the folders
+    // below, where `place_dependents` later moves what names it.
+    let lines: Vec<Vec<usize>> = lineages(containers);
+    let lowers = lowers_of(&lines);
+    let mut by_name: HashMap<(usize, &str, String), usize> = HashMap::new();
+    for (i, map) in own.iter().enumerate() {
+        for (c, list) in map {
+            for (idx, item) in list.iter().enumerate() {
+                by_name.entry((i, c, item_key(item))).or_insert(idx);
+            }
+        }
+    }
+    let label = |i: usize, c: &str, item: &Value| {
+        format!(
+            "{}/{c}/{}",
+            containers[i].folder,
+            shown_key(&item_key(item))
+        )
+    };
+    let without_folder = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("folder");
+        }
+        v
+    };
+    let mut named = StillNamed::default();
+    for (i, map) in own.iter().enumerate() {
+        for (c, list) in map {
+            for (idx, item) in list.iter().enumerate() {
+                if gone.contains(&(i, *c, idx)) {
+                    continue;
+                }
+                let by = (i, *c, item_key(item));
+                let mut wanted = named_by(c, item);
+                wanted.extend(named_in_expressions(c, item));
+                for (targets, name) in wanted {
+                    let hits_in = |folders: &[usize]| -> Vec<(usize, &'static str, usize)> {
+                        let mut hits = Vec::new();
+                        for &j in folders {
+                            for t in targets {
+                                let at = by_name.get(&(j, *t, name.clone()));
+                                if let (Some(at), Some((t, _))) = (at, own[j].get_key_value(t)) {
+                                    hits.push((j, *t, *at));
+                                }
+                            }
+                        }
+                        hits
+                    };
+                    let nearest_first: Vec<usize> = lines[i].iter().rev().copied().collect();
+                    let above = hits_in(&nearest_first);
+                    let Some(&(j, t, at)) = above.first() else {
+                        // Defined only below: each object of that name that
+                        // goes is one the mover of this item would need.
+                        for (j, t, at) in hits_in(&lowers[i]) {
+                            if gone.contains(&(j, t, at)) {
+                                let target = label(j, t, &own[j][t][at]);
+                                named.gone.entry(target).or_default().insert(by.clone());
+                            }
+                        }
+                        continue;
+                    };
+                    if !gone.contains(&(j, t, at)) {
+                        continue;
+                    }
+                    let target = label(j, t, &own[j][t][at]);
+                    match above.iter().find(|hit| !gone.contains(hit)) {
+                        // The name now resolves to an object above.
+                        Some(&(k, u, next)) => {
+                            let now = &own[k][u][next];
+                            if without_folder(now) != without_folder(&own[j][t][at]) {
+                                named
+                                    .uncovered
+                                    .entry((target, label(k, u, now)))
+                                    .or_default()
+                                    .insert(by.clone());
+                            }
+                        }
+                        None => {
+                            named.gone.entry(target).or_default().insert(by.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A dynamic address group loses the members that go: an address or an
+    // address group that carries a tag its filter names.
+    for (j, t, at) in &gone {
+        if !["addresses", "address-groups"].contains(t) {
+            continue;
+        }
+        let member = &own[*j][*t][*at];
+        let mut carried = Vec::new();
+        strings_below(member, &["tag"], &mut carried);
+        for (i, map) in own.iter().enumerate() {
+            let groups = map.get_key_value("address-groups");
+            for (idx, group) in groups.iter().flat_map(|(_, l)| l.iter().enumerate()) {
+                let (c, _) = groups.expect("some, or no group");
+                if gone.contains(&(i, *c, idx)) {
+                    continue;
+                }
+                let filter = group["dynamic"]["filter"].as_str();
+                let tags = filter.and_then(filter_tags).unwrap_or_default();
+                if tags.iter().any(|tag| carried.contains(&tag.as_str())) {
+                    named.gone.entry(label(*j, t, member)).or_default().insert((
+                        i,
+                        *c,
+                        item_key(group),
+                    ));
+                }
+            }
+        }
+    }
+    // A rule that goes changes the policy by itself, whatever names it.
+    let mut rules: Vec<String> = Vec::new();
+    for (j, t, at) in &gone {
+        let is_rule = client::collection_named(t).is_some_and(|(_, c)| c.rulebase().is_some());
+        if !is_rule {
+            continue;
+        }
+        let rule = &own[*j][*t][*at];
+        let action = match rule["action"].as_str() {
+            Some(action) => format!(" (action {})", printable(action)),
+            None => String::new(),
+        };
+        rules.push(format!(
+            "--exclude left out the rule {}{action}, so it is not in the converted policy, and \
+             what it matched falls to the rules below it",
+            printable(&label(*j, t, rule))
+        ));
+    }
+    rules.sort();
+    report.warnings.extend(rules);
+    let mut excluded: Vec<String> = Vec::new();
+    for (i, map) in own.iter_mut().enumerate() {
+        for (c, list) in map.iter_mut() {
+            let mut at = 0;
+            let own_items = walked[i].get(c).copied().unwrap_or(0);
+            let mut own_gone = 0;
+            list.retain(|item| {
+                let idx = at;
+                at += 1;
+                if !gone.contains(&(i, *c, idx)) {
+                    return true;
+                }
+                if idx < own_items {
+                    own_gone += 1;
+                }
+                excluded.push(format!(
+                    "{}/{c}/{}",
+                    containers[i].folder,
+                    shown_key(&item_key(item))
+                ));
+                false
+            });
+            if let Some(count) = walked[i].get_mut(c) {
+                *count -= own_gone;
+            }
+        }
+    }
+    excluded.sort();
+    report.excluded = excluded;
+    Ok(named)
+}
+
+/// What names an object: its container, collection, and key.
+type Referrers = BTreeSet<(usize, &'static str, String)>;
+
+/// The objects `--exclude` left out that a converted object still names.
+#[derive(Default)]
+struct StillNamed {
+    /// By the label of the excluded object: what names it, when no object
+    /// of that name is left for it in the conversion.
+    gone: BTreeMap<String, Referrers>,
+    /// By the labels of the excluded object and of the object of that name
+    /// in a folder above, which has other content and which the name now
+    /// resolves to.
+    uncovered: BTreeMap<(String, String), Referrers>,
+}
+
+/// One warning for each excluded object that an object still in the
+/// conversion names (`--shared-needed` may have left a referrer out since).
+fn warn_still_named(
+    containers: &[Container],
+    own: &[BTreeMap<&'static str, Vec<Value>>],
+    named: StillNamed,
     report: &mut Report,
 ) {
-    let needed: Vec<bool> = containers
-        .iter()
-        .map(|c| report.roles.get(&c.folder).copied() == Some(ROLE_NEEDED))
-        .collect();
-    if !needed.contains(&true) {
-        return;
-    }
-    // Rules, settings objects, and log match lists act by themselves.
-    let kept_whole = |c: &str| {
-        c.ends_with("-match-list")
-            || client::collection_named(c).is_none_or(|(_, c)| {
-                c.rulebase().is_some() || c.identity == client::Identity::Single
+    let shown = |by: &Referrers| -> Option<String> {
+        let by: Vec<String> = by
+            .iter()
+            .filter(|(i, c, key)| {
+                let list = own[*i].get(c).map(Vec::as_slice).unwrap_or_default();
+                list.iter().any(|v| item_key(v) == *key)
             })
+            .map(|(i, c, key)| {
+                printable(&format!("{}/{c}/{}", containers[*i].folder, shown_key(key)))
+            })
+            .collect();
+        (!by.is_empty()).then(|| by.join(", "))
     };
-    let candidate = |i: usize, c: &str, idx: usize| {
-        needed[i] && idx < walked[i].get(c).copied().unwrap_or(0) && !kept_whole(c)
-    };
+    for (target, by) in &named.gone {
+        let Some(by) = shown(by) else { continue };
+        report.warnings.push(format!(
+            "--exclude left out {}, which {by} still name(s); an import creates what names it \
+             only when the tenant has an object of that name in that folder or above it, and \
+             what names it then uses the tenant's object, whatever that holds",
+            printable(target)
+        ));
+    }
+    for ((target, now), by) in &named.uncovered {
+        let Some(by) = shown(by) else { continue };
+        report.warnings.push(format!(
+            "--exclude left out {}, which {by} still name(s); the name now resolves to {}, \
+             which has other content, so what names it uses that object",
+            printable(target),
+            printable(now)
+        ));
+    }
+}
+
+/// Records the objects of `REFERENCED_KINDS` that nothing converted names:
+/// everything else is a root, and a name is followed as `reach` follows
+/// it. A certificate is recorded apart, named or not, because an import
+/// never writes one.
+fn note_unused(
+    containers: &[Container],
+    own: &[BTreeMap<&'static str, Vec<Value>>],
+    report: &mut Report,
+) {
     let lines: Vec<Vec<usize>> = lineages(containers);
+    let lowers = lowers_of(&lines);
+    let found = reach(
+        own,
+        &lines,
+        |_, c, _| !REFERENCED_KINDS.contains(&c),
+        |_| true,
+        Some(&lowers),
+    );
+    for (i, container) in containers.iter().enumerate() {
+        for (c, list) in &own[i] {
+            if !REFERENCED_KINDS.contains(c) {
+                continue;
+            }
+            for (idx, item) in list.iter().enumerate() {
+                let used = found.kept.contains(&(i, *c, idx));
+                let name = shown_key(&item_key(item)).to_string();
+                if *c == "certificates" {
+                    report
+                        .certificates
+                        .entry(container.folder.clone())
+                        .or_default()
+                        .push((name, used));
+                } else if !used {
+                    report
+                        .unused
+                        .entry((container.folder.clone(), *c))
+                        .or_default()
+                        .insert(name);
+                }
+            }
+        }
+    }
+}
+
+/// For each container, the containers below it, from their lineages.
+fn lowers_of(lines: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut lowers: Vec<Vec<usize>> = vec![Vec::new(); lines.len()];
+    for (d, line) in lines.iter().enumerate() {
+        for &a in line.iter().filter(|&&a| a != d) {
+            lowers[a].push(d);
+        }
+    }
+    lowers
+}
+
+/// What an item names through an expression, next to `named_by`: the tags
+/// of a dynamic address group's filter, and the HIP objects and tags in
+/// the filter of a dynamic user group or the match of a HIP profile, as
+/// `reach` follows them. Nothing for an expression that cannot be read.
+fn named_in_expressions(collection: &str, item: &Value) -> Vec<(&'static [&'static str], String)> {
+    const TAGS: &[&str] = &["tags"];
+    const WORDS: &[&str] = &["hip-objects", "tags"];
+    let (text, targets) = match collection {
+        "address-groups" => (item["dynamic"]["filter"].as_str(), TAGS),
+        "dynamic-user-groups" => (item["filter"].as_str(), WORDS),
+        "hip-profiles" => (item["match"].as_str(), WORDS),
+        _ => (None, TAGS),
+    };
+    let words = text.and_then(filter_tags).unwrap_or_default();
+    words.into_iter().map(|w| (targets, w)).collect()
+}
+
+/// What `reach` found.
+struct Reach {
+    /// The items that are roots or that a kept item names, transitively,
+    /// as (container, collection, index).
+    kept: HashSet<(usize, &'static str, usize)>,
+    /// The dynamic address groups whose filter was read.
+    dynamic: BTreeSet<String>,
+    /// The dynamic address groups whose filter could not be read.
+    unreadable: BTreeSet<String>,
+    /// The dynamic user groups and HIP profiles whose expression could not
+    /// be read.
+    unreadable_expressions: BTreeSet<String>,
+}
+
+/// The items that `root` names and everything they name, transitively,
+/// through `named_by`, the tags of a dynamic address group's filter (which
+/// also keep the addresses and address groups that carry one, in the
+/// containers `tagged_in` accepts), and the HIP objects and tags in the
+/// expressions of dynamic user groups and HIP profiles. A name resolves in
+/// the container of the item that names it or the nearest one above.
+fn reach(
+    own: &[BTreeMap<&'static str, Vec<Value>>],
+    lines: &[Vec<usize>],
+    root: impl Fn(usize, &str, usize) -> bool,
+    tagged_in: impl Fn(usize) -> bool,
+    below: Option<&[Vec<usize>]>,
+) -> Reach {
     let mut by_name: HashMap<(usize, &str, String), usize> = HashMap::new();
     let mut kept: HashSet<(usize, &'static str, usize)> = HashSet::new();
     let mut queue: Vec<(usize, &'static str, usize)> = Vec::new();
@@ -4976,7 +5597,7 @@ fn keep_needed(
         for (c, list) in map {
             for (idx, item) in list.iter().enumerate() {
                 by_name.entry((i, c, item_key(item))).or_insert(idx);
-                if !candidate(i, c, idx) {
+                if root(i, c, idx) {
                     kept.insert((i, c, idx));
                     queue.push((i, c, idx));
                 }
@@ -4986,7 +5607,7 @@ fn keep_needed(
     // The addresses and address groups of the needed folders by the tags
     // they carry, for the filters of dynamic address groups.
     let mut tagged: HashMap<String, Vec<(usize, &'static str, usize)>> = HashMap::new();
-    for (j, map) in own.iter().enumerate().filter(|(j, _)| needed[*j]) {
+    for (j, map) in own.iter().enumerate().filter(|(j, _)| tagged_in(*j)) {
         for (coll, list) in map
             .iter()
             .filter(|(c, _)| ["addresses", "address-groups"].contains(c))
@@ -5060,9 +5681,74 @@ fn keep_needed(
             });
             if let Some(at) = found {
                 keep(at, &mut queue);
+                continue;
+            }
+            // A name no container of the line defines: with `below`, every
+            // object of that name in a container below counts, because
+            // `place_dependents` later moves what names it down to them.
+            for &j in below.map_or(&[][..], |b| &b[i]) {
+                for t in targets {
+                    let at = by_name.get(&(j, *t, name.clone()));
+                    if let (Some(at), Some((t, _))) = (at, own[j].get_key_value(t)) {
+                        keep((j, *t, *at), &mut queue);
+                    }
+                }
             }
         }
     }
+    Reach {
+        kept,
+        dynamic,
+        unreadable,
+        unreadable_expressions,
+    }
+}
+
+/// With `--shared-needed`: of the objects the `ROLE_NEEDED` folders define
+/// in their own Panorama element (the first `walked` items of each
+/// collection), keeps the ones that a kept item names, transitively, and
+/// drops the rest. Rules, settings objects, and template items are kept
+/// and are roots, as is everything of the other folders. A name resolves
+/// in the folder of the item that names it or the nearest folder above. A
+/// kept dynamic address group keeps the tags its filter names and every
+/// address and address group of a needed folder in its line that carries
+/// one of them.
+fn keep_needed(
+    containers: &[Container],
+    own: &mut [BTreeMap<&'static str, Vec<Value>>],
+    walked: &[BTreeMap<&'static str, usize>],
+    report: &mut Report,
+) {
+    let needed: Vec<bool> = containers
+        .iter()
+        .map(|c| report.roles.get(&c.folder).copied() == Some(ROLE_NEEDED))
+        .collect();
+    if !needed.contains(&true) {
+        return;
+    }
+    // Rules, settings objects, and log match lists act by themselves.
+    let kept_whole = |c: &str| {
+        c.ends_with("-match-list")
+            || client::collection_named(c).is_none_or(|(_, c)| {
+                c.rulebase().is_some() || c.identity == client::Identity::Single
+            })
+    };
+    let candidate = |i: usize, c: &str, idx: usize| {
+        needed[i] && idx < walked[i].get(c).copied().unwrap_or(0) && !kept_whole(c)
+    };
+    let lines: Vec<Vec<usize>> = lineages(containers);
+    let Reach {
+        mut kept,
+        dynamic,
+        unreadable,
+        unreadable_expressions,
+    } = reach(
+        own,
+        &lines,
+        |i, c, idx| !candidate(i, c, idx),
+        |j| needed[j],
+        None,
+    );
     // A custom signature is used by every profile of its kind whose rules
     // cover its severity, so the signatures of the needed folders stay
     // whole when a kept object uses a profile of that kind.
@@ -16297,6 +16983,1168 @@ mod needed33 {
         names
     }
 
+    /// Review of item 46: failing tests for what the bug review found.
+    mod rev46_bugs {
+        use super::*;
+
+        fn whole(exclude: &[&str]) -> Options {
+            Options {
+                shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+                exclude: exclude.iter().map(|e| e.to_string()).collect(),
+                ..Options::default()
+            }
+        }
+
+        /// `shared`, and one device group `DG` that references the
+        /// template `T`: `shared` and `group` are the children of those
+        /// elements, `tshared` and `network` the children of the
+        /// template's `config/shared` and `network`.
+        fn cfg(shared: &str, group: &str, tshared: &str, network: &str) -> Element {
+            xml::parse(&format!(
+                "<config><shared>{shared}</shared><devices><entry name='localhost.localdomain'>\
+                 <device-group><entry name='DG'><reference-templates><member>T</member>\
+                 </reference-templates>{group}</entry></device-group><template>\
+                 <entry name='T'><config><shared>{tshared}</shared><devices>\
+                 <entry name='localhost.localdomain'><network>{network}</network></entry>\
+                 </devices></config></entry></template></entry></devices><readonly><devices>\
+                 <entry name='localhost.localdomain'><device-group><entry name='DG'/>\
+                 </device-group></entry></devices></readonly></config>"
+            ))
+            .unwrap()
+        }
+
+        fn unused(c: &Converted, collection: &str) -> Vec<String> {
+            let found = c
+                .report
+                .unused
+                .iter()
+                .filter(|((_, n), _)| *n == collection);
+            found.flat_map(|(_, names)| names.iter().cloned()).collect()
+        }
+
+        /// An interface management profile that a loopback interface (or a
+        /// tunnel, VLAN, or aggregate interface, or a subinterface) names
+        /// is converted into that interface's `interface_management_profile`
+        /// and is in use. `named_by` follows that field only as
+        /// `layer3.interface_management_profile` of an ethernet interface,
+        /// so the report calls the profile unused and points at --exclude.
+        #[test]
+        fn rev46_bug_a_management_profile_a_loopback_interface_names_is_not_unused() {
+            let root = cfg(
+                "",
+                "",
+                "",
+                "<interface><loopback><units><entry name='loopback.1'>\
+                 <interface-management-profile>M</interface-management-profile></entry></units>\
+                 </loopback></interface><profiles><interface-management-profile>\
+                 <entry name='M'><ping>yes</ping></entry></interface-management-profile>\
+                 </profiles>",
+            );
+            let c = convert(&root, &whole(&[])).unwrap();
+            // The converted interface does name the profile.
+            let names_it = c.files.iter().any(|(_, n, items)| {
+                *n == "loopback-interfaces"
+                    && items
+                        .iter()
+                        .any(|v| v["interface_management_profile"] == json!("M"))
+            });
+            assert!(names_it, "the loopback interface names M");
+            assert_eq!(
+                unused(&c, "interface-management-profiles"),
+                Vec::<String>::new(),
+                "{}",
+                c.report.render(true)
+            );
+        }
+
+        /// An address object that an interface takes its IP address from
+        /// (`<ip><entry name='fw-ip'/></ip>`, which PAN-OS allows) is
+        /// named by the converted interface and is reported as unused.
+        #[test]
+        fn rev46_bug_an_address_an_interface_takes_its_ip_from_is_not_unused() {
+            let root = cfg(
+                "",
+                &format!("<address>{}</address>", addr("fw-ip", "")),
+                "",
+                "<interface><loopback><units><entry name='loopback.1'><ip>\
+                 <entry name='fw-ip'/></ip></entry></units></loopback></interface>",
+            );
+            let c = convert(&root, &whole(&[])).unwrap();
+            let names_it = c.files.iter().any(|(_, n, items)| {
+                *n == "loopback-interfaces"
+                    && items.iter().any(|v| v["ip"][0]["name"] == json!("fw-ip"))
+            });
+            assert!(names_it, "the loopback interface names fw-ip");
+            assert_eq!(
+                unused(&c, "addresses"),
+                Vec::<String>::new(),
+                "{}",
+                c.report.render(true)
+            );
+        }
+
+        /// The certificate an IKE gateway authenticates with
+        /// (`authentication.certificate.local_certificate`) is named by a
+        /// converted object, and the `certificates:` line says `Not named`.
+        #[test]
+        fn rev46_bug_the_certificate_of_an_ike_gateway_is_listed_as_named() {
+            let root = cfg(
+                "",
+                "",
+                "<certificate><entry name='vpn-cert'><common-name>vpn</common-name></entry>\
+                 </certificate>",
+                "<ike><gateway><entry name='GW'><authentication><certificate>\
+                 <local-certificate><name>vpn-cert</name></local-certificate></certificate>\
+                 </authentication><peer-address><ip>203.0.113.9</ip></peer-address></entry>\
+                 </gateway></ike>",
+            );
+            let c = convert(&root, &whole(&[])).unwrap();
+            let names_it = c.files.iter().any(|(_, n, items)| {
+                *n == "ike-gateways"
+                    && items.iter().any(|v| {
+                        v["authentication"]["certificate"]["local_certificate"]
+                            ["local_certificate_name"]
+                            == json!("vpn-cert")
+                    })
+            });
+            assert!(names_it, "the gateway names the certificate");
+            let certs: Vec<&(String, bool)> = c.report.certificates.values().flatten().collect();
+            assert_eq!(certs, [&("vpn-cert".to_string(), true)]);
+        }
+
+        /// A device group overrides a shared address of the same name, and
+        /// its rule names it. With the group's own object excluded the
+        /// name still resolves, in the conversion itself: the group's file
+        /// lists the copy of the shared address. The warning says that an
+        /// import creates the rule only when the tenant has such an object.
+        #[test]
+        fn rev46_bug_a_name_that_still_resolves_in_a_folder_above_gets_no_warning() {
+            let root = cfg(
+                &format!("<address>{}</address>", addr("web", "")),
+                &format!(
+                    "<address>{}</address>{}",
+                    addr("web", ""),
+                    rule("R", &["web"], "")
+                ),
+                "",
+                "",
+            );
+            let c = convert(&root, &whole(&["DG/addresses/web"])).unwrap();
+            assert_eq!(c.report.excluded, ["DG/addresses/web"]);
+            // The folder of the rule still lists an address `web`.
+            let file = c
+                .files
+                .iter()
+                .find(|(d, n, _)| d == "DG" && *n == "addresses")
+                .unwrap();
+            assert!(file.2.iter().any(|v| v["name"] == json!("web")));
+            let text = c.report.render(true);
+            assert!(!text.contains("--exclude left out"), "{text}");
+        }
+
+        /// A profile group names an anti-spyware profile with DNS
+        /// policies, from which a DNS security profile of its name is
+        /// converted. With the anti-spyware profile excluded,
+        /// `link_profiles` (which runs after `note_unused`) still gives
+        /// the group that DNS security profile, so the profile is named by
+        /// a converted object in the snapshot and is reported as unused.
+        #[test]
+        fn rev46_bug_the_dns_profile_a_group_ends_up_naming_is_not_unused() {
+            let shared = "<profiles><spyware><entry name='S'><botnet-domains><sinkhole>\
+                 <ipv4-address>pan-sinkhole-default-ip</ipv4-address></sinkhole>\
+                 </botnet-domains></entry></spyware></profiles><profile-group>\
+                 <entry name='G'><spyware><member>S</member></spyware></entry></profile-group>\
+                 <pre-rulebase><security><rules><entry name='R'><from><member>any</member>\
+                 </from><to><member>any</member></to><source><member>any</member></source>\
+                 <destination><member>any</member></destination><application>\
+                 <member>any</member></application><service><member>any</member></service>\
+                 <action>allow</action><profile-setting><group><member>G</member></group>\
+                 </profile-setting></entry></rules></security></pre-rulebase>";
+            let root = cfg(shared, "", "", "");
+            let c = convert(&root, &whole(&["anti-spyware-profiles/S"])).unwrap();
+            let group = c
+                .files
+                .iter()
+                .filter(|(_, n, _)| *n == "profile-groups")
+                .flat_map(|(_, _, items)| items)
+                .find(|v| v["name"] == json!("G"))
+                .expect("the group");
+            assert_eq!(group["dns_security"], json!(["S"]), "the group names it");
+            assert_eq!(
+                unused(&c, "dns-security-profiles"),
+                Vec::<String>::new(),
+                "{}",
+                c.report.render(true)
+            );
+        }
+
+        /// The DNS security profile converted from an anti-spyware profile
+        /// can be excluded. The anti-spyware profile holds no field that
+        /// names it (only `link_profiles` puts it into a group), so its
+        /// create does not depend on the tenant having that DNS security
+        /// profile, which is what the warning says.
+        #[test]
+        fn rev46_bug_an_excluded_dns_profile_gives_no_warning_about_its_spyware_profile() {
+            let shared = "<profiles><spyware><entry name='S'><botnet-domains><sinkhole>\
+                 <ipv4-address>pan-sinkhole-default-ip</ipv4-address></sinkhole>\
+                 </botnet-domains></entry></spyware></profiles>";
+            let root = cfg(shared, "", "", "");
+            let c = convert(&root, &whole(&["dns-security-profiles/S"])).unwrap();
+            assert_eq!(c.report.excluded, ["All/dns-security-profiles/S"]);
+            let text = c.report.render(true);
+            assert!(
+                !text.contains("which All/anti-spyware-profiles/S still name(s)"),
+                "{text}"
+            );
+        }
+
+        /// With `--shared-needed` the warning names a referrer that
+        /// `keep_needed` then leaves out: the group `g-chain` of `shared`
+        /// is named by nothing the selection keeps, so no converted object
+        /// names the excluded address.
+        #[test]
+        fn rev46_bug_a_warning_names_no_object_that_shared_needed_leaves_out() {
+            let opts = Options {
+                exclude: vec!["addresses/a-chain".to_string()],
+                ..needed(&["DG-B"])
+            };
+            let c = convert(&tree("'t-dyn'", ""), &opts).unwrap();
+            assert_eq!(own(&c, "All", "address-groups"), Vec::<String>::new());
+            let text = c.report.render(true);
+            assert!(!text.contains("All/address-groups/g-chain still"), "{text}");
+        }
+
+        /// The docs say `<folder>/<collection>/<name>` leaves an object out
+        /// in one converted folder. For a folder whose name is a
+        /// collection name (a device group called `tags`) the value is
+        /// read as collection `tags` and name `addresses/x`, and fails.
+        #[test]
+        fn rev46_bug_an_object_of_a_folder_named_like_a_collection_can_be_excluded() {
+            let root = xml::parse(&format!(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='tags'><address>{}</address></entry></device-group></entry>\
+                 </devices></config>",
+                addr("x", "")
+            ))
+            .unwrap();
+            let c = convert(&root, &whole(&["tags/addresses/x"]));
+            let c = c
+                .map_err(|e| format!("{e:#}"))
+                .expect("the value names tags/addresses/x");
+            assert_eq!(c.report.excluded, ["tags/addresses/x"]);
+        }
+
+        /// The verbose `unused:` line says that a filter of a dynamic
+        /// group is not followed, while `reach` follows the filter of a
+        /// dynamic address group (and the docs say so).
+        #[test]
+        fn rev46_bug_the_unused_line_does_not_say_dynamic_filters_are_not_followed() {
+            let c = convert(&tree("'t-dyn'", ""), &whole(&[])).unwrap();
+            // `a-dyn` and `t-dyn` are used only through the filter.
+            assert!(!unused(&c, "addresses").contains(&"a-dyn".to_string()));
+            assert!(!unused(&c, "tags").contains(&"t-dyn".to_string()));
+            let text = c.report.render(true);
+            assert!(
+                !text.contains("a filter of a dynamic group and a few profile fields are not"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Item 46: `--exclude`, and the objects nothing names.
+    mod exclude46 {
+        use super::*;
+
+        fn whole(exclude: &[&str]) -> Options {
+            Options {
+                shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+                exclude: exclude.iter().map(|e| e.to_string()).collect(),
+                ..Options::default()
+            }
+        }
+
+        fn refused(exclude: &[&str]) -> String {
+            let result = convert(&tree("'t-dyn'", ""), &whole(exclude));
+            format!("{:#}", result.err().expect("an error"))
+        }
+
+        #[test]
+        fn an_excluded_object_is_left_out_and_listed() {
+            let c = convert(
+                &tree("'t-dyn'", ""),
+                &whole(&[
+                    "addresses/a-unused",
+                    "DG-A/security-rules/R",
+                    "tags/t-unused",
+                ]),
+            )
+            .unwrap();
+            assert!(!own(&c, "All", "addresses").contains(&"a-unused".to_string()));
+            assert!(own(&c, "All", "addresses").contains(&"a-used".to_string()));
+            assert_eq!(own(&c, "DG-A", "security-rules"), Vec::<String>::new());
+            assert_eq!(own(&c, "DG-B", "security-rules"), ["RB"]);
+            assert_eq!(
+                c.report.excluded,
+                [
+                    "All/addresses/a-unused",
+                    "All/tags/t-unused",
+                    "DG-A/security-rules/R"
+                ]
+            );
+            // No file below lists a copy of what was left out.
+            for (dir, collection, items) in &c.files {
+                for item in items {
+                    let gone = *collection == "addresses" && item["name"] == "a-unused";
+                    assert!(!gone, "{dir}/{collection}");
+                }
+            }
+            let text = c.report.render(false);
+            assert!(
+                text.contains(
+                    "excluded: 3 object(s) left out with --exclude: All/addresses/a-unused, \
+                     All/tags/t-unused, DG-A/security-rules/R\n"
+                ),
+                "{text}"
+            );
+            // Nothing named them, so no warning says that something still
+            // names one. The rule that went gets a warning of its own.
+            assert!(!text.contains("still name(s)"), "{text}");
+            assert!(
+                text.contains(
+                    "warning: --exclude left out the rule DG-A/security-rules/R (action allow), \
+                     so it is not in the converted policy, and what it matched falls to the \
+                     rules below it\n"
+                ),
+                "{text}"
+            );
+        }
+
+        /// A value with a folder leaves the object of that folder out and
+        /// keeps the one of the same name elsewhere.
+        #[test]
+        fn a_folder_limits_an_exclusion_to_that_folder() {
+            let c = convert(&tree("'t-dyn'", ""), &whole(&["DG-B/addresses/own-b"])).unwrap();
+            assert_eq!(own(&c, "DG-B", "addresses"), Vec::<String>::new());
+            assert_eq!(own(&c, "DG-A", "addresses"), ["own-a"]);
+            assert_eq!(c.report.excluded, ["DG-B/addresses/own-b"]);
+            // The rule of that folder still names it.
+            let text = c.report.render(false);
+            assert!(
+                text.contains(
+                    "warning: --exclude left out DG-B/addresses/own-b, which \
+                     DG-B/security-rules/RB still name(s); an import creates what names it only \
+                     when the tenant has an object of that name in that folder or above it, and \
+                     what names it then uses the tenant's object, whatever that holds\n"
+                ),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_value_that_matches_nothing_or_has_no_form_is_an_error() {
+            assert!(refused(&["addresses/nope"]).contains("matches no converted object"));
+            assert!(refused(&["addresses/A-USED"]).contains("matches no converted object"));
+            assert!(refused(&["DG-A/addresses/own-b"]).contains("matches no converted object"));
+            assert!(refused(&["Nowhere/addresses/own-a"])
+                .contains("the conversion has no folder `Nowhere`"));
+            for bad in [
+                "a-used",
+                "addresses/",
+                "no-such/a-used",
+                "DG-A/no-such/x",
+                "",
+            ] {
+                let e = refused(&[bad]);
+                assert!(
+                    e.contains("is not <collection>/<name> or <folder>/<collection>/<name>"),
+                    "{bad}: {e}"
+                );
+            }
+            // An escape in a value does not reach the terminal.
+            let e = refused(&["addresses/x\u{1b}[2J"]);
+            assert!(!e.contains('\u{1b}'), "{e:?}");
+        }
+
+        /// A name may hold a slash, as an interface does, and a settings
+        /// object goes by `settings`.
+        #[test]
+        fn a_name_with_a_slash_and_a_settings_object_can_be_excluded() {
+            assert_eq!(
+                exclusion("ethernet-interfaces/ethernet1/1").unwrap(),
+                (None, "ethernet-interfaces", "ethernet1/1")
+            );
+            assert_eq!(
+                exclusion("DG/ethernet-interfaces/ethernet1/1").unwrap(),
+                (Some("DG"), "ethernet-interfaces", "ethernet1/1")
+            );
+            assert_eq!(
+                exclusion("DG/service-settings/settings").unwrap(),
+                (Some("DG"), "service-settings", "settings")
+            );
+            // A folder may be named like a collection.
+            assert_eq!(
+                exclusion("tags/addresses/x").unwrap(),
+                (None, "tags", "addresses/x")
+            );
+        }
+
+        /// With `--shared-needed` the objects above are kept by what names
+        /// them, counted from the first of them; an exclusion among them
+        /// does not shift that.
+        #[test]
+        fn an_exclusion_does_not_shift_what_shared_needed_keeps() {
+            let opts = Options {
+                exclude: vec!["addresses/a-used".to_string()],
+                ..needed(&["DG-A"])
+            };
+            let c = convert(&tree("'t-dyn' or t-none", ""), &opts).unwrap();
+            assert_eq!(own(&c, "All", "addresses"), ["a-chain", "a-dyn", "a-rule"]);
+            assert_eq!(own(&c, "DG-P", "addresses"), ["p-used"]);
+            assert_eq!(own(&c, "DG-P", "loopback-interfaces").len(), 1);
+            let text = c.report.render(false);
+            assert!(
+                text.contains(
+                    "--exclude left out All/addresses/a-used, which DG-A/security-rules/R"
+                ),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn the_objects_nothing_names_are_reported() {
+            let c = convert(&tree("'t-dyn'", ""), &whole(&[])).unwrap();
+            let unused = |folder: &str, collection: &'static str| -> Vec<String> {
+                let found = c.report.unused.get(&(folder.to_string(), collection));
+                found.into_iter().flatten().cloned().collect()
+            };
+            // `a-dyn` carries the tag of a dynamic group a rule names;
+            // `a-chain` is in a group a rule names; `a-other` and its tag
+            // `t-other` hang on nothing.
+            assert_eq!(unused("All", "addresses"), ["a-other", "a-unused"]);
+            assert_eq!(unused("All", "tags"), ["t-other", "t-unused"]);
+            assert_eq!(unused("All", "address-groups"), Vec::<String>::new());
+            assert_eq!(unused("DG-P", "addresses"), ["p-unused"]);
+            assert_eq!(unused("DG-A", "addresses"), Vec::<String>::new());
+            // A rule and an interface are config by themselves.
+            assert!(c.report.unused.keys().all(|(_, collection)| {
+                !collection.contains("rules") && !collection.contains("interfaces")
+            }));
+            let short = c.report.render(false);
+            assert!(
+                short.contains(
+                    "unused: 5 object(s) that nothing in use names through a field the \
+                     conversion follows (--verbose lists them; check one before you leave it \
+                     out with --exclude)\n"
+                ),
+                "{short}"
+            );
+            let full = c.report.render(true);
+            assert!(
+                full.contains(
+                    "unused: All/addresses: nothing in use names `a-other`, `a-unused` \
+                     through a field the conversion follows"
+                ),
+                "{full}"
+            );
+            assert!(!full.contains("unused: 5 object(s)"), "{full}");
+        }
+
+        /// What an excluded rule alone named becomes unused.
+        #[test]
+        fn what_only_an_excluded_rule_named_is_unused() {
+            let c = convert(&tree("'t-dyn'", ""), &whole(&["DG-A/security-rules/R"])).unwrap();
+            let names = &c.report.unused[&("DG-A".to_string(), "addresses")];
+            assert!(names.contains("own-a"), "{names:?}");
+        }
+
+        /// The certificates of a folder are listed with whether a converted
+        /// object names them, because an import never writes one.
+        #[test]
+        fn certificates_are_listed_by_whether_something_names_them() {
+            let root = xml::parse(
+                "<config><shared><certificate><entry name='used'><common-name>a</common-name>\
+                 </entry><entry name='spare'><common-name>b</common-name></entry></certificate>\
+                 <ssl-tls-service-profile><entry name='tls'><certificate>used</certificate>\
+                 </entry></ssl-tls-service-profile></shared><devices>\
+                 <entry name='localhost.localdomain'/></devices></config>",
+            )
+            .unwrap();
+            let c = convert(&root, &whole(&[])).unwrap();
+            assert_eq!(
+                c.report.certificates["All"],
+                [("used".to_string(), true), ("spare".to_string(), false)]
+            );
+            assert!(c
+                .report
+                .unused
+                .keys()
+                .all(|(_, collection)| *collection != "certificates"));
+            let text = c.report.render(false);
+            assert!(
+                text.contains(
+                    "certificates: folder `All` holds 2 certificate(s), converted without \
+                     their private keys, and an import never writes a certificate, so the \
+                     tenant must have the ones that are used. Named by converted objects: \
+                     `used`. Not named through a field the conversion follows: `spare`\n"
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    /// Security review of item 46.
+    mod rev46_sec {
+        use super::*;
+
+        fn whole(exclude: &[&str]) -> Options {
+            Options {
+                shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+                exclude: exclude.iter().map(|e| e.to_string()).collect(),
+                ..Options::default()
+            }
+        }
+
+        fn unused(c: &Converted, folder: &str, collection: &'static str) -> Vec<String> {
+            let found = c.report.unused.get(&(folder.to_string(), collection));
+            found.into_iter().flatten().cloned().collect()
+        }
+
+        /// `shared` and one device group `DG` that references the template
+        /// `T`, whose `config/shared` and network config are given.
+        fn with_template(shared: &str, group: &str, t_shared: &str, t_network: &str) -> Element {
+            xml::parse(&format!(
+                "<config><shared>{shared}</shared><devices>\
+                 <entry name='localhost.localdomain'><device-group><entry name='DG'>\
+                 <reference-templates><member>T</member></reference-templates>{group}</entry>\
+                 </device-group><template><entry name='T'><config><shared>{t_shared}</shared>\
+                 <devices><entry name='localhost.localdomain'><network>{t_network}</network>\
+                 </entry></devices></config></entry></template></entry></devices><readonly>\
+                 <devices><entry name='localhost.localdomain'><device-group><entry name='DG'/>\
+                 </device-group></entry></devices></readonly></config>"
+            ))
+            .unwrap()
+        }
+
+        /// `a-dyn` is a member of the dynamic group `g-dyn` through its tag,
+        /// and the rule `R` matches on `g-dyn`. `reach` knows that (the
+        /// address is not `unused`), but the warning of `--exclude` follows
+        /// `named_by` alone, so leaving the address out shrinks the group a
+        /// rule matches on without a word.
+        #[test]
+        fn rev46_sec_excluding_a_member_of_a_dynamic_group_gets_a_warning() {
+            let plain = convert(&tree("'t-dyn'", ""), &whole(&[])).unwrap();
+            assert!(!unused(&plain, "All", "addresses").contains(&"a-dyn".to_string()));
+            let c = convert(&tree("'t-dyn'", ""), &whole(&["addresses/a-dyn"])).unwrap();
+            let text = c.report.render(true);
+            let warned = text.lines().any(|l| {
+                l.starts_with("warning:")
+                    && l.contains("All/addresses/a-dyn")
+                    && l.contains("g-dyn")
+            });
+            assert!(warned, "{text}");
+        }
+
+        /// The same for the tag itself: the filter of `g-dyn` names `t-dyn`
+        /// and the warning names only the address that carries the tag.
+        #[test]
+        fn rev46_sec_excluding_a_tag_a_dynamic_filter_names_warns_about_the_group() {
+            let c = convert(&tree("'t-dyn'", ""), &whole(&["tags/t-dyn"])).unwrap();
+            let text = c.report.render(true);
+            let warned = text.lines().any(|l| {
+                l.starts_with("warning:") && l.contains("All/tags/t-dyn") && l.contains("g-dyn")
+            });
+            assert!(warned, "{text}");
+        }
+
+        /// The device group overrides the shared address `X` with a narrow
+        /// one, and its rule matches on `X`. With the group's `X` left out
+        /// the snapshot still holds the shared `X`, which the folder lists
+        /// as a copy, so an import creates the rule and it matches the
+        /// shared (wider) object. The warning says the opposite: that the
+        /// rule is created only when the tenant has an object of that name.
+        #[test]
+        fn rev46_sec_an_exclusion_that_uncovers_an_object_above_says_so() {
+            let root = xml::parse(&format!(
+                "<config><shared><address><entry name='X'><ip-netmask>10.0.0.0/8</ip-netmask>\
+                 </entry></address></shared><devices><entry name='localhost.localdomain'>\
+                 <device-group><entry name='DG'><address><entry name='X'>\
+                 <ip-netmask>10.1.1.1/32</ip-netmask></entry></address>{}</entry>\
+                 </device-group></entry></devices><readonly><devices>\
+                 <entry name='localhost.localdomain'><device-group><entry name='DG'/>\
+                 </device-group></entry></devices></readonly></config>",
+                rule("R", &["X"], "")
+            ))
+            .unwrap();
+            let c = convert(&root, &whole(&["DG/addresses/X"])).unwrap();
+            // The file of DG still lists an `X`: the copy of the shared one.
+            let file = c
+                .files
+                .iter()
+                .find(|(d, n, _)| d == "DG" && *n == "addresses")
+                .unwrap();
+            assert!(file.2.iter().any(|v| v["name"] == "X"));
+            let text = c.report.render(true);
+            let line = text
+                .lines()
+                .find(|l| l.starts_with("warning:") && l.contains("DG/addresses/X"))
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(line.contains("All/addresses/X"), "{line}");
+            assert!(!line.contains("only when the tenant has"), "{line}");
+        }
+
+        /// A loopback interface names an interface management profile. The
+        /// registry follows that field for ethernet interfaces only, so the
+        /// profile is listed as `unused`, and leaving it out gets no warning.
+        #[test]
+        fn rev46_sec_a_management_profile_a_loopback_names_is_not_unused() {
+            let network = "<interface><loopback><units><entry name='loopback.1'>\
+                           <interface-management-profile>MGMT</interface-management-profile>\
+                           </entry></units></loopback></interface><profiles>\
+                           <interface-management-profile><entry name='MGMT'><ping>yes</ping>\
+                           <permitted-ip><entry name='10.0.0.0/8'/></permitted-ip></entry>\
+                           </interface-management-profile></profiles>";
+            let c = convert(&with_template("", "", "", network), &whole(&[])).unwrap();
+            let loopbacks: Vec<&Value> = c
+                .files
+                .iter()
+                .filter(|(_, n, _)| *n == "loopback-interfaces")
+                .flat_map(|(_, _, items)| items)
+                .collect();
+            assert!(
+                loopbacks
+                    .iter()
+                    .any(|l| l["interface_management_profile"] == "MGMT"),
+                "{loopbacks:?}"
+            );
+            let all: Vec<_> = c.report.unused.iter().collect();
+            assert!(
+                c.report
+                    .unused
+                    .iter()
+                    .all(|((_, collection), _)| *collection != "interface-management-profiles"),
+                "{all:?}"
+            );
+        }
+
+        #[test]
+        fn rev46_sec_excluding_a_management_profile_a_loopback_names_gets_a_warning() {
+            let network = "<interface><loopback><units><entry name='loopback.1'>\
+                           <interface-management-profile>MGMT</interface-management-profile>\
+                           </entry></units></loopback></interface><profiles>\
+                           <interface-management-profile><entry name='MGMT'><ping>yes</ping>\
+                           </entry></interface-management-profile></profiles>";
+            let c = convert(
+                &with_template("", "", "", network),
+                &whole(&["interface-management-profiles/MGMT"]),
+            )
+            .unwrap();
+            let text = c.report.render(true);
+            assert!(text.contains("--exclude left out"), "{text}");
+        }
+
+        /// A log forwarding profile of `shared` sends to a syslog server
+        /// profile that the template of `DG` defines. `place_dependents`
+        /// (which runs after `note_unused`) moves the forwarding profile to
+        /// `DG`, where it names the server profile; but names are resolved
+        /// upward only and before that move, so the server profile is listed
+        /// as `unused` and its exclusion gets no warning.
+        #[test]
+        fn rev46_sec_a_template_object_named_from_above_is_not_unused() {
+            // A rule uses the forwarding profile. (The review's form had no
+            // rule, so the profile was unused itself, and the server profile
+            // that only an unused object names is unused too.)
+            let logged = rule("R", &["any"], "").replace(
+                "<action>allow</action>",
+                "<action>allow</action><log-setting>LFP</log-setting>",
+            );
+            let shared = format!(
+                "<log-settings><profiles><entry name='LFP'><match-list>\
+                 <entry name='all'><log-type>traffic</log-type><filter>All Logs</filter>\
+                 <send-syslog><member>SYS</member></send-syslog></entry></match-list>\
+                 </entry></profiles></log-settings>{logged}"
+            );
+            let t_shared = "<log-settings><syslog><entry name='SYS'><server><entry name='s1'>\
+                            <server>192.0.2.80</server></entry></server></entry></syslog>\
+                            </log-settings>";
+            let c = convert(&with_template(&shared, "", t_shared, ""), &whole(&[])).unwrap();
+            // The forwarding profile ends up in DG, next to the server
+            // profile it sends to.
+            let profiles: Vec<&Value> = c
+                .files
+                .iter()
+                .filter(|(d, n, _)| d == "DG" && *n == "log-forwarding-profiles")
+                .flat_map(|(_, _, items)| items)
+                .collect();
+            assert!(
+                profiles
+                    .iter()
+                    .any(|p| p["folder"] == "DG" && p["match_list"][0]["send_syslog"][0] == "SYS"),
+                "{profiles:?}"
+            );
+            let all: Vec<_> = c.report.unused.iter().collect();
+            assert!(
+                c.report
+                    .unused
+                    .iter()
+                    .all(|((_, collection), _)| *collection != "syslog-server-profiles"),
+                "{all:?}"
+            );
+        }
+
+        #[test]
+        fn rev46_sec_excluding_a_template_object_named_from_above_gets_a_warning() {
+            let shared = "<log-settings><profiles><entry name='LFP'><match-list>\
+                          <entry name='all'><log-type>traffic</log-type><filter>All Logs</filter>\
+                          <send-syslog><member>SYS</member></send-syslog></entry></match-list>\
+                          </entry></profiles></log-settings>";
+            let t_shared = "<log-settings><syslog><entry name='SYS'><server><entry name='s1'>\
+                            <server>192.0.2.80</server></entry></server></entry></syslog>\
+                            </log-settings>";
+            let c = convert(
+                &with_template(shared, "", t_shared, ""),
+                &whole(&["syslog-server-profiles/SYS"]),
+            )
+            .unwrap();
+            let text = c.report.render(true);
+            assert!(text.contains("--exclude left out"), "{text}");
+        }
+
+        /// The certificate an IKE gateway authenticates with is in use, and
+        /// the `certificates:` line says `Not named`.
+        #[test]
+        fn rev46_sec_the_certificate_of_an_ike_gateway_is_named() {
+            let t_shared = "<certificate><entry name='vpn-cert'><common-name>vpn</common-name>\
+                            </entry></certificate>";
+            let network = "<ike><gateway><entry name='GW'><authentication><certificate>\
+                           <local-certificate><name>vpn-cert</name></local-certificate>\
+                           </certificate></authentication><peer-address><ip>198.51.100.1</ip>\
+                           </peer-address></entry></gateway></ike>";
+            let c = convert(&with_template("", "", t_shared, network), &whole(&[])).unwrap();
+            let gateways: Vec<&Value> = c
+                .files
+                .iter()
+                .filter(|(_, n, _)| *n == "ike-gateways")
+                .flat_map(|(_, _, items)| items)
+                .collect();
+            assert!(
+                gateways.iter().any(|g| {
+                    g["authentication"]["certificate"]["local_certificate"]
+                        ["local_certificate_name"]
+                        == "vpn-cert"
+                }),
+                "{gateways:?}"
+            );
+            let certs: Vec<&(String, bool)> = c.report.certificates.values().flatten().collect();
+            assert_eq!(certs, [&("vpn-cert".to_string(), true)]);
+        }
+
+        /// Leaving a deny rule out makes the converted policy allow what
+        /// Panorama denied. The output lists the rule among the excluded
+        /// objects, in the same line and words as an unused address, and
+        /// no `warning:` line says that a rule is gone from the policy.
+        #[test]
+        fn rev46_sec_an_excluded_rule_gets_a_warning_of_its_own() {
+            let deny = rule("DENY-BAD", &["a-used"], "").replace("allow", "deny");
+            let root = xml::parse(&format!(
+                "<config><shared><address>{}</address>{deny}</shared><devices>\
+                 <entry name='localhost.localdomain'/></devices></config>",
+                addr("a-used", "")
+            ))
+            .unwrap();
+            let c = convert(&root, &whole(&["security-rules/DENY-BAD"])).unwrap();
+            assert_eq!(c.report.excluded, ["All/security-rules/DENY-BAD"]);
+            let text = c.report.render(false);
+            let said = text
+                .lines()
+                .any(|l| l.starts_with("warning:") && l.contains("DENY-BAD"));
+            assert!(said, "{text}");
+        }
+    }
+
+    /// Mutation review of item 46.
+    mod rev46_mut {
+        use super::*;
+
+        fn whole(exclude: &[&str]) -> Options {
+            Options {
+                shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+                exclude: exclude.iter().map(|e| e.to_string()).collect(),
+                ..Options::default()
+            }
+        }
+
+        fn refused(exclude: &[&str]) -> String {
+            let result = convert(&tree("'t-dyn'", ""), &whole(exclude));
+            format!("{:#}", result.err().expect("an error"))
+        }
+
+        fn unused(c: &Converted, folder: &str, collection: &'static str) -> Vec<String> {
+            let found = c.report.unused.get(&(folder.to_string(), collection));
+            found.into_iter().flatten().cloned().collect()
+        }
+
+        /// A tag of the name `t-used` in DG-A too, which the rule of DG-A
+        /// then means.
+        const OWN_TAG: &str = "<tag><entry name='t-used'><color>color1</color></entry></tag>";
+
+        /// A bidi override, which XML allows in a name and a terminal must
+        /// not get.
+        const RLO: char = '\u{202e}';
+
+        #[test]
+        fn rev46_mut_a_value_with_a_folder_needs_a_name() {
+            let e = format!("{:#}", exclusion("DG-A/addresses/").unwrap_err());
+            assert!(e.contains("is not <collection>/<name> or"), "{e}");
+            let e = refused(&["DG-A/addresses/"]);
+            assert!(e.contains("is not <collection>/<name> or"), "{e}");
+        }
+
+        /// A settings object has no name, and `settings` is the word for it.
+        #[test]
+        fn rev46_mut_a_settings_object_is_left_out_by_the_word_settings() {
+            let root = xml::parse(
+                "<config><shared><ssl-decrypt><forward-trust-certificate><rsa>CA</rsa>\
+                 </forward-trust-certificate></ssl-decrypt></shared><devices>\
+                 <entry name='localhost.localdomain'/></devices></config>",
+            )
+            .unwrap();
+            let kept = convert(&root, &whole(&[])).unwrap();
+            let held = |c: &Converted| {
+                c.files
+                    .iter()
+                    .any(|(_, n, items)| *n == "ssl-decryption-settings" && !items.is_empty())
+            };
+            assert!(held(&kept));
+            let c = convert(&root, &whole(&["ssl-decryption-settings/settings"])).unwrap();
+            assert!(!held(&c));
+            assert_eq!(c.report.excluded, ["All/ssl-decryption-settings/settings"]);
+            let c = convert(&root, &whole(&["All/ssl-decryption-settings/settings"])).unwrap();
+            assert!(!held(&c));
+        }
+
+        /// A rule that is left out with the address it names is no reason
+        /// for a warning about that address.
+        #[test]
+        fn rev46_mut_a_referrer_that_is_left_out_too_gets_no_warning() {
+            let c = convert(
+                &tree("'t-dyn'", ""),
+                &whole(&["DG-B/addresses/own-b", "DG-B/security-rules/RB"]),
+            )
+            .unwrap();
+            assert_eq!(
+                c.report.excluded,
+                ["DG-B/addresses/own-b", "DG-B/security-rules/RB"]
+            );
+            let text = c.report.render(true);
+            assert!(!text.contains("still name(s)"), "{text}");
+        }
+
+        /// A name resolves in the nearest folder: the rule of DG-A means
+        /// the tag of DG-A, so the tag of the same name above is not named
+        /// by it, for the warning and for the unused list.
+        #[test]
+        fn rev46_mut_a_name_means_the_object_of_the_nearest_folder() {
+            let c = convert(&tree("'t-dyn'", OWN_TAG), &whole(&[])).unwrap();
+            assert_eq!(unused(&c, "All", "tags"), ["t-other", "t-unused", "t-used"]);
+            assert_eq!(unused(&c, "DG-A", "tags"), Vec::<String>::new());
+
+            let c = convert(&tree("'t-dyn'", OWN_TAG), &whole(&["All/tags/t-used"])).unwrap();
+            assert_eq!(c.report.excluded, ["All/tags/t-used"]);
+            let text = c.report.render(true);
+            assert!(!text.contains("--exclude left out"), "{text}");
+
+            let c = convert(&tree("'t-dyn'", OWN_TAG), &whole(&["DG-A/tags/t-used"])).unwrap();
+            assert_eq!(c.report.excluded, ["DG-A/tags/t-used"]);
+            let text = c.report.render(true);
+            assert!(
+                text.contains(
+                    "warning: --exclude left out DG-A/tags/t-used, which DG-A/security-rules/R \
+                     still name(s);"
+                ),
+                "{text}"
+            );
+        }
+
+        /// A value without a folder leaves the object out of every folder
+        /// that holds it, and the list is sorted.
+        #[test]
+        fn rev46_mut_a_value_without_a_folder_covers_every_folder_and_the_list_is_sorted() {
+            let c = convert(&tree("'t-dyn'", OWN_TAG), &whole(&["tags/t-used"])).unwrap();
+            assert_eq!(c.report.excluded, ["All/tags/t-used", "DG-A/tags/t-used"]);
+            assert!(!own(&c, "All", "tags").contains(&"t-used".to_string()));
+            assert_eq!(own(&c, "DG-A", "tags"), Vec::<String>::new());
+
+            let c = convert(
+                &tree("'t-dyn'", ""),
+                &whole(&[
+                    "addresses/p-unused",
+                    "addresses/own-b",
+                    "addresses/own-a",
+                    "addresses/a-unused",
+                ]),
+            )
+            .unwrap();
+            assert_eq!(
+                c.report.excluded,
+                [
+                    "All/addresses/a-unused",
+                    "DG-A/addresses/own-a",
+                    "DG-B/addresses/own-b",
+                    "DG-P/addresses/p-unused"
+                ]
+            );
+        }
+
+        /// With `--shared-needed` only a folder's own objects are kept by
+        /// what names them, counted from the first; its template objects
+        /// stay. An exclusion of an own object lowers that count by one and
+        /// an exclusion of a template object leaves it.
+        #[test]
+        fn rev46_mut_an_exclusion_keeps_the_line_between_own_and_template_objects() {
+            let root = xml::parse(&format!(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG-P'><reference-templates><member>T-P</member>\
+                 </reference-templates><log-settings><syslog><entry name='own-1'><server/>\
+                 </entry><entry name='own-2'><server/></entry></syslog></log-settings></entry>\
+                 <entry name='DG-A'>{}</entry></device-group><template><entry name='T-P'>\
+                 <config><shared><log-settings><syslog><entry name='tpl-1'><server/></entry>\
+                 <entry name='tpl-2'><server/></entry></syslog></log-settings></shared>\
+                 </config></entry></template></entry></devices><readonly><devices>\
+                 <entry name='localhost.localdomain'><device-group><entry name='DG-P'/>\
+                 <entry name='DG-A'><parent-dg>DG-P</parent-dg></entry></device-group></entry>\
+                 </devices></readonly></config>",
+                rule("R", &["any"], "")
+            ))
+            .unwrap();
+            let with = |exclude: &[&str]| {
+                let opts = Options {
+                    exclude: exclude.iter().map(|e| e.to_string()).collect(),
+                    ..needed(&["DG-A"])
+                };
+                let c = convert(&root, &opts).unwrap();
+                own(&c, "DG-P", "syslog-server-profiles")
+            };
+            assert_eq!(with(&[]), ["tpl-1", "tpl-2"]);
+            assert_eq!(with(&["syslog-server-profiles/own-1"]), ["tpl-1", "tpl-2"]);
+            assert_eq!(with(&["syslog-server-profiles/tpl-1"]), ["tpl-2"]);
+            assert_eq!(
+                with(&[
+                    "syslog-server-profiles/own-2",
+                    "syslog-server-profiles/tpl-2"
+                ]),
+                ["tpl-1"]
+            );
+        }
+
+        /// `--exclude` works before `--shared-needed` decides what is
+        /// needed, and the unused list is made after it.
+        #[test]
+        fn rev46_mut_an_exclusion_comes_before_shared_needed_and_the_unused_list_after() {
+            let opts = Options {
+                exclude: vec!["DG-A/security-rules/R".to_string()],
+                ..needed(&["DG-A"])
+            };
+            let c = convert(&tree("'t-dyn'", ""), &opts).unwrap();
+            assert_eq!(own(&c, "All", "addresses"), ["a-rule"]);
+            assert_eq!(own(&c, "DG-P", "addresses"), Vec::<String>::new());
+
+            let c = convert(&tree("'t-dyn'", ""), &needed(&["DG-A"])).unwrap();
+            assert!(own(&c, "All", "addresses").contains(&"a-used".to_string()));
+            let above: Vec<_> = c
+                .report
+                .unused
+                .iter()
+                .filter(|((folder, _), _)| folder == "All" || folder == "DG-P")
+                .collect();
+            assert!(above.is_empty(), "{above:?}");
+        }
+
+        /// Services, service groups, and profile groups are kinds that do
+        /// something only when they are named.
+        #[test]
+        fn rev46_mut_services_and_profile_groups_nothing_names_are_unused() {
+            let more = "<service><entry name='s-unused'><protocol><tcp><port>80</port></tcp>\
+                        </protocol></entry><entry name='s-member'><protocol><tcp><port>81</port>\
+                        </tcp></protocol></entry></service><service-group>\
+                        <entry name='sg-unused'><members><member>s-member</member></members>\
+                        </entry></service-group><profile-group><entry name='pg-unused'>\
+                        <url-filtering><member>default</member></url-filtering></entry>\
+                        </profile-group>";
+            let c = convert(&tree("'t-dyn'", more), &whole(&[])).unwrap();
+            assert_eq!(own(&c, "DG-A", "services"), ["s-member", "s-unused"]);
+            assert_eq!(own(&c, "DG-A", "profile-groups"), ["pg-unused"]);
+            assert_eq!(unused(&c, "DG-A", "services"), ["s-member", "s-unused"]);
+            assert_eq!(unused(&c, "DG-A", "service-groups"), ["sg-unused"]);
+            assert_eq!(unused(&c, "DG-A", "profile-groups"), ["pg-unused"]);
+        }
+
+        /// Every kind is a collection of the registry that is no rulebase
+        /// and no settings object, and is listed once.
+        #[test]
+        fn rev46_mut_every_referenced_kind_is_a_named_collection_that_is_no_rulebase() {
+            let mut seen = BTreeSet::new();
+            for kind in REFERENCED_KINDS {
+                let (_, c) = client::collection_named(kind).expect(kind);
+                assert!(c.rulebase().is_none(), "{kind}");
+                assert!(c.identity != client::Identity::Single, "{kind}");
+                assert!(seen.insert(*kind), "{kind} twice");
+            }
+            for kind in [
+                "addresses",
+                "address-groups",
+                "services",
+                "service-groups",
+                "tags",
+                "certificates",
+                "profile-groups",
+                "log-forwarding-profiles",
+                "url-access-profiles",
+            ] {
+                assert!(REFERENCED_KINDS.contains(&kind), "{kind}");
+            }
+        }
+
+        /// The report lines of a report that holds nothing of item 46, and
+        /// the words for an empty certificate list.
+        #[test]
+        fn rev46_mut_the_report_says_nothing_about_what_it_does_not_hold() {
+            for verbose in [false, true] {
+                let text = Report::default().render(verbose);
+                assert!(!text.contains("excluded:"), "{text}");
+                assert!(!text.contains("unused:"), "{text}");
+                assert!(!text.contains("certificates:"), "{text}");
+            }
+            let mut report = Report::default();
+            report
+                .certificates
+                .insert("A".to_string(), vec![("c1".to_string(), true)]);
+            report
+                .certificates
+                .insert("B".to_string(), vec![("c2".to_string(), false)]);
+            let text = report.render(false);
+            assert!(
+                text.contains("folder `A` holds 1 certificate(s),"),
+                "{text}"
+            );
+            assert!(
+                text.contains(
+                    "Named by converted objects: `c1`. Not named through a field the \
+                     conversion follows: none\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains(
+                    "Named by converted objects: none. Not named through a field the \
+                     conversion follows: `c2`\n"
+                ),
+                "{text}"
+            );
+        }
+
+        /// The short report counts the unused objects and names none, and
+        /// the count is of objects, not of places.
+        #[test]
+        fn rev46_mut_the_short_report_counts_unused_objects_and_lists_none() {
+            let mut report = Report::default();
+            report.unused.insert(
+                ("All".to_string(), "addresses"),
+                ["a".to_string(), "b".to_string()].into(),
+            );
+            report
+                .unused
+                .insert(("All".to_string(), "tags"), ["t".to_string()].into());
+            let short = report.render(false);
+            assert!(
+                short.contains("unused: 3 object(s) that nothing in use names"),
+                "{short}"
+            );
+            assert!(!short.contains("unused: All/"), "{short}");
+            assert!(!short.contains("In use is"), "{short}");
+            let full = report.render(true);
+            assert!(full.contains("unused: All/addresses: nothing in use names `a`, `b` "));
+            assert!(full.contains("unused: All/tags: nothing in use names `t` "));
+            assert!(!full.contains("object(s) that nothing"), "{full}");
+        }
+
+        /// A name from the config goes through `printable` in each of the
+        /// three report blocks.
+        #[test]
+        fn rev46_mut_names_in_the_report_blocks_are_escaped() {
+            let name = format!("x{RLO}y");
+            let mut report = Report::default();
+            report.excluded.push(format!("All/addresses/{name}"));
+            let folder = format!("F{RLO}");
+            report
+                .certificates
+                .insert(folder.clone(), vec![(name.clone(), false)]);
+            report
+                .unused
+                .insert((folder, "addresses"), [name.clone()].into());
+            let text = report.render(true);
+            assert!(!text.contains(RLO), "{text:?}");
+            assert!(
+                text.contains("certificates: folder `F\\u{202e}` holds"),
+                "{text}"
+            );
+            assert!(
+                text.contains("unused: F\\u{202e}/addresses: nothing"),
+                "{text}"
+            );
+            assert!(
+                text.contains("--exclude: All/addresses/x\\u{202e}y\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("conversion follows: `x\\u{202e}y`\n"),
+                "{text}"
+            );
+            assert!(text.contains("names `x\\u{202e}y` through"), "{text}");
+        }
+
+        /// A name from the config or from the command line goes through
+        /// `printable` in the warning and in each error.
+        #[test]
+        fn rev46_mut_names_in_the_warning_and_the_errors_are_escaped() {
+            let address = format!("a{RLO}b");
+            let rule_name = format!("R{RLO}");
+            let root = xml::parse(&format!(
+                "<config><shared><address>{}</address>{}</shared><devices>\
+                 <entry name='localhost.localdomain'/></devices></config>",
+                addr(&address, ""),
+                rule(&rule_name, &[&address], "")
+            ))
+            .unwrap();
+            let value = format!("addresses/{address}");
+            let c = convert(&root, &whole(&[&value])).unwrap();
+            let text = c.report.render(true);
+            assert!(!text.contains(RLO), "{text:?}");
+            assert!(
+                text.contains(
+                    "warning: --exclude left out All/addresses/a\\u{202e}b, which \
+                     All/security-rules/R\\u{202e} still name(s);"
+                ),
+                "{text}"
+            );
+            for bad in [
+                format!("{RLO}"),
+                format!("no{RLO}/x"),
+                format!("No{RLO}where/addresses/own-a"),
+                format!("addresses/x{RLO}"),
+                format!("DG-A/addresses/x{RLO}"),
+            ] {
+                let e = refused(&[&bad]);
+                assert!(!e.contains(RLO), "{e:?}");
+                assert!(e.contains("\\u{202e}"), "{e}");
+            }
+            let e = refused(&[&format!("No{RLO}where/addresses/own-a")]);
+            assert!(
+                e.contains("the conversion has no folder `No\\u{202e}where`"),
+                "{e}"
+            );
+        }
+    }
+
     #[test]
     fn only_what_the_selection_and_the_kept_rules_name_is_kept_above() {
         let c = convert(&tree("'t-dyn' or t-none", ""), &needed(&["DG-A"])).unwrap();
@@ -16533,11 +18381,19 @@ mod needed33 {
         assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
     }
 
-    /// Mutation review: an anti-spyware profile names the DNS security
-    /// profile of its name, and a `$` value names a variable.
+    /// Mutation review: a profile group names the DNS security profile of
+    /// the name of its anti-spyware profile, and a `$` value names a
+    /// variable. (Until item 46 the anti-spyware profile itself named that
+    /// DNS security profile; the group does, because `link_profiles` gives
+    /// the profile to the group.)
     #[test]
     fn mut33_a_spyware_profile_names_its_dns_profile_and_a_dollar_value_a_variable() {
         let named = named_by("anti-spyware-profiles", &json!({"name": "AS"}));
+        assert!(
+            !named.iter().any(|(to, _)| *to == ["dns-security-profiles"]),
+            "{named:?}"
+        );
+        let named = named_by("profile-groups", &json!({"name": "G", "spyware": ["AS"]}));
         assert!(
             named
                 .iter()

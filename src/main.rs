@@ -342,6 +342,13 @@ enum Command {
         /// profile groups, tags, and the tags of dynamic address groups
         #[arg(long, requires = "device_groups", conflicts_with = "device_group_only")]
         shared_needed: bool,
+        /// Leave an object out of the conversion (repeatable):
+        /// <collection>/<name> for every folder, or
+        /// <folder>/<collection>/<name> for one converted folder. The name
+        /// is the one in the Panorama config (`settings` for a settings
+        /// object). A value that matches nothing is an error
+        #[arg(long = "exclude", value_name = "OBJECT")]
+        exclude: Vec<String>,
         /// List every part and field of the config that was not converted,
         /// with the reason
         #[arg(long)]
@@ -573,6 +580,7 @@ fn run(command: Command, verbose: bool, load: &dyn Fn() -> Result<Config>) -> Re
             device_groups,
             device_group_only,
             shared_needed,
+            exclude,
             verbose,
         } => panorama::run(
             &from,
@@ -587,6 +595,7 @@ fn run(command: Command, verbose: bool, load: &dyn Fn() -> Result<Config>) -> Re
                 selected_only: device_group_only,
                 shared_needed,
                 create_parents,
+                exclude,
             },
             verbose,
         ),

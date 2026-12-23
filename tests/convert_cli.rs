@@ -574,3 +574,59 @@ fn rev40v_mut_v_lists_what_convert_did_not_convert() {
     );
     assert!(!one_v.contains("run with --verbose"), "{one_v}");
 }
+
+/// Mutation review of item 46: `--exclude` reaches the conversion from the
+/// command line, once per value, and a value that matches nothing fails the
+/// command before anything is written.
+#[test]
+fn rev46_mut_exclude_leaves_an_object_out_of_the_snapshot() {
+    let base = scratch("rev46-exclude");
+    let from = fixture();
+    let convert = |out: &Path, more: &[&str]| {
+        let mut args = vec![
+            "convert",
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        args.extend(more);
+        run(&args)
+    };
+    let addresses = |out: &Path| std::fs::read_to_string(out.join("All/addresses.yaml")).unwrap();
+    let whole = base.join("whole");
+    let result = convert(&whole, &[]);
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert!(!text(&result.stderr).contains("excluded:"));
+    assert!(addresses(&whole).contains("H-192.0.2.10"));
+
+    let part = base.join("part");
+    let result = convert(
+        &part,
+        &[
+            "--exclude",
+            "addresses/H-192.0.2.10",
+            "--exclude",
+            "All/tags/BLOCK",
+        ],
+    );
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    let stderr = text(&result.stderr);
+    assert!(
+        stderr.contains(
+            "excluded: 2 object(s) left out with --exclude: All/addresses/H-192.0.2.10, \
+             All/tags/BLOCK\n"
+        ),
+        "{stderr}"
+    );
+    assert!(!addresses(&part).contains("H-192.0.2.10"));
+
+    let bad = base.join("bad");
+    let result = convert(&bad, &["--exclude", "addresses/no-such-address"]);
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(
+        text(&result.stderr).contains("matches no converted object"),
+        "{result:?}"
+    );
+    assert!(!bad.exists());
+}
