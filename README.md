@@ -182,9 +182,10 @@ or from Panorama. [Limitations](docs/limitations.md) has the full list.
   missing local user with a new random password and writes the passwords
   to a file only you can read. It does not create or update the other
   objects and says so in the plan.
-- A certificate is exported and created with its private key, and never
-  updated: one that differs is reported and left. A key the API refuses to
-  export stays behind.
+- A leaf certificate is exported and created with its private key. The
+  API never gives out the key of a CA certificate, so that key has to come
+  from a file (see below). A certificate is never updated: one that
+  differs is reported and left.
 - When an object is left out, what names it is left out too, each with a
   line in the plan, so an apply does not stop at a refused request. Run the
   import again after you created the missing object.
@@ -208,12 +209,16 @@ complete.
   private key encrypted under Panorama's master key, which scmuggler cannot
   read, so `convert` carries the certificate without its key. Before the
   move, export every certificate that needs its key from Panorama with the
-  key and a passphrase (PEM), and import those into the SCM folder by hand.
-  A key is needed for decryption (forward trust and inbound inspection), TLS
-  service profiles, IKE gateways, and GlobalProtect.
-- **Certificates whose key cannot be exported.** The export warns about
-  them. Import each into the target tenant with its key before the rest,
-  because what names it needs the key.
+  key (PEM). `import --apply` asks for those key files, one certificate
+  after the other, when it runs at a terminal without `--yes`. It asks for
+  certificates used for decryption (forward trust and inbound inspection),
+  TLS service profiles, and GlobalProtect cookies. A certificate that only
+  an IKE gateway uses is not asked for; import that one with its key in SCM
+  before the import.
+- **CA certificates between SCM tenants.** SCM gives out the private key
+  of a leaf certificate and never the key of a CA certificate, so have the
+  key files of your CAs (the forward trust CA, for one) ready in the same
+  way.
 - **Local user passwords.** An import gives each local user it creates a
   new random password and names the file it wrote them to. Hand the
   passwords out or reset them, and delete the file.

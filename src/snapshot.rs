@@ -433,19 +433,48 @@ pub fn holds_key_block(v: &Value) -> bool {
 /// What is masked wherever an object is printed: a kept secret, or a text
 /// with a private key inside.
 fn is_printed_masked(v: &Value) -> bool {
-    is_kept_secret(v) || holds_key_block(v) || is_new_password(v)
+    is_kept_secret(v) || holds_key_block(v) || is_new_password(v) || supplied_text(v).is_some()
 }
 
 /// What a side that keeps no secrets never hands out, and what only a
 /// client that was told to may send: a sendable secret, or a text with a
 /// private key inside.
 fn is_guarded(v: &Value) -> bool {
-    is_sendable_secret(v) || holds_key_block(v)
+    is_sendable_secret(v) || holds_key_block(v) || supplied_text(v).is_some()
 }
 
 /// A passphrase for an exported private key, from 12 random bytes.
 pub fn key_passphrase(random: &[u8; 12]) -> String {
     format!("{PASSPHRASE_PREFIX}{}", crate::sha256::hex(random))
+}
+
+/// How a secret begins that the user gave during this run (the passphrase
+/// of a key file): the prefix and the hex of its bytes. No snapshot file
+/// is read with it; it exists so that such a text is masked like every
+/// other secret and can be told from a text of the snapshot.
+pub const SUPPLIED_PREFIX: &str = "scms1-";
+
+/// `text` in the form of a secret the user gave during this run.
+pub fn supplied(text: &str) -> String {
+    format!("{SUPPLIED_PREFIX}{}", crate::sha256::hex(text.as_bytes()))
+}
+
+/// The text of a secret in the form `supplied` makes, or `None`.
+pub fn supplied_text(v: &Value) -> Option<String> {
+    let hex = v.as_str()?.strip_prefix(SUPPLIED_PREFIX)?.as_bytes();
+    if hex.is_empty() || hex.len() % 2 != 0 {
+        return None;
+    }
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let bytes: Option<Vec<u8>> = hex
+        .chunks(2)
+        .map(|pair| Some(digit(pair[0])? * 16 + digit(pair[1])?))
+        .collect();
+    String::from_utf8(bytes?).ok()
 }
 
 /// True for a secret a write may carry as the snapshot holds it: the
@@ -1808,8 +1837,14 @@ fn without_keys(text: &str) -> String {
             }
         }
     }
-    let needles = [KEY_BEGIN, PASSPHRASE_PREFIX, KEY_BASE64, PASSWORD_PREFIX];
-    let mut known = [None, None, None, None];
+    let needles = [
+        KEY_BEGIN,
+        PASSPHRASE_PREFIX,
+        KEY_BASE64,
+        PASSWORD_PREFIX,
+        SUPPLIED_PREFIX,
+    ];
+    let mut known = [None, None, None, None, None];
     let mut out = String::with_capacity(text.len());
     let (mut copied, mut from) = (0, 0);
     loop {
@@ -1828,6 +1863,13 @@ fn without_keys(text: &str) -> String {
             0 => key_block(&text[at..]),
             1 => passphrase_run(&text[at..]),
             3 => made_run(&text[at..], PASSWORD_PREFIX, PASSWORD_HEX),
+            4 => {
+                let hex = text[at + SUPPLIED_PREFIX.len()..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                    .count();
+                (hex >= 2).then_some(SUPPLIED_PREFIX.len() + hex)
+            }
             _ => Some(
                 text[at..]
                     .bytes()

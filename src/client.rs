@@ -933,6 +933,55 @@ pub struct Keyed {
     pub passphrase: &'static str,
 }
 
+/// The fields through which an object uses a certificate with its private
+/// key (decryption, TLS termination, cookie encryption): collection and
+/// path. A certificate that only such a field names needs its key; one a
+/// certificate profile names as a CA does not. **spec** field names read
+/// with PAN-OS semantics.
+pub const KEY_USERS: &[(&str, &str)] = &[
+    ("tls-service-profiles", "certificate"),
+    (
+        "decryption-rules",
+        "type.ssl_inbound_inspection.certificates",
+    ),
+    (
+        "decryption-rules-post",
+        "type.ssl_inbound_inspection.certificates",
+    ),
+    (
+        "ssl-decryption-settings",
+        "ssl_decrypt.forward_trust_certificate.rsa",
+    ),
+    (
+        "ssl-decryption-settings",
+        "ssl_decrypt.forward_trust_certificate.ecdsa",
+    ),
+    (
+        "ssl-decryption-settings",
+        "ssl_decrypt.forward_untrust_certificate.rsa",
+    ),
+    (
+        "ssl-decryption-settings",
+        "ssl_decrypt.forward_untrust_certificate.ecdsa",
+    ),
+    (
+        "agent-profiles",
+        "authentication_override.cookie_encrypt_decrypt_cert",
+    ),
+    (
+        "agent-profiles",
+        "authentication_override.accept_cookie.cookie_encrypt_decrypt_cert",
+    ),
+    (
+        "tunnel-profiles",
+        "authentication_override.cookie_encrypt_decrypt_cert",
+    ),
+    (
+        "tunnel-profiles",
+        "authentication_override.accept_cookie.cookie_encrypt_decrypt_cert",
+    ),
+];
+
 const CERTIFICATE_KEYS: Keyed = Keyed {
     export: ":export",
     import: ":import",
@@ -963,8 +1012,10 @@ impl Keyed {
         match (object.get(self.key), object.get(self.passphrase)) {
             (None, None) => None,
             (Some(key), Some(passphrase)) => {
-                let short = passphrase
-                    .as_str()
+                let typed = crate::snapshot::supplied_text(passphrase);
+                let short = typed
+                    .as_deref()
+                    .or(passphrase.as_str())
                     .is_some_and(|p| !p.is_empty() && p.len() <= 31);
                 match (crate::snapshot::is_key_block(key), short) {
                     (false, _) => Some("the private key is no PEM private key block"),
@@ -988,10 +1039,10 @@ impl Keyed {
             }
             _ => {}
         }
-        if object
-            .get(self.passphrase)
-            .is_some_and(crate::snapshot::is_key_passphrase)
-        {
+        // A passphrase scmuggler made, or one the user gave in this run.
+        if object.get(self.passphrase).is_some_and(|p| {
+            crate::snapshot::is_key_passphrase(p) || crate::snapshot::supplied_text(p).is_some()
+        }) {
             keys.push(self.passphrase);
         }
         keys
@@ -3123,8 +3174,13 @@ impl ScmClient {
         sent.insert("certificate_file".to_string(), encoded(public));
         match (text(keyed.key), text(keyed.passphrase)) {
             (Some(key), Some(passphrase)) => {
+                // A passphrase the user typed travels in its runtime form.
+                let typed = crate::snapshot::supplied_text(&Value::from(passphrase));
                 sent.insert("key_file".to_string(), encoded(key));
-                sent.insert("passphrase".to_string(), Value::from(passphrase));
+                sent.insert(
+                    "passphrase".to_string(),
+                    Value::from(typed.as_deref().unwrap_or(passphrase)),
+                );
             }
             (None, None) => {}
             _ => return Err(bad("a private key and its passphrase come together")),
@@ -7413,6 +7469,21 @@ mod tests {
         assert_eq!(body(3), json!({"format": "pem", "passphrase": PASS}));
         assert_eq!(reqs[5].method, Method::Delete);
         assert_eq!(reqs.len(), 6, "a refused export sends nothing");
+        // A passphrase the user typed in this run is sent as typed.
+        let t2 = FakeTransport::default();
+        t2.respond(200, &token_body("tok-1", 900))
+            .respond(200, "{}");
+        let typed = json!({"name": "a", "public_key": PEM, "private_key": KEY,
+                           "passphrase": (crate::snapshot::supplied("Typed Pass 9"))});
+        client(&t2, 200)
+            .with_stored_secrets(true)
+            .create(certs, "Shared", &typed)
+            .unwrap();
+        let sent = json::parse_bytes(&t2.requests()[1].body).unwrap();
+        assert_eq!(sent["passphrase"], "Typed Pass 9");
+        let long = json!({"name": "a", "public_key": PEM, "private_key": KEY,
+                          "passphrase": (crate::snapshot::supplied(&"x".repeat(32)))});
+        assert!(write_refusal(certs, "Shared", &long).is_some());
         // A client that was not told to send secrets refuses the key.
         let mut closed = client(&t, 200);
         assert!(closed.create(certs, "Shared", &keyed).is_err());

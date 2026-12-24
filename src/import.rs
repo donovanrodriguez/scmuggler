@@ -7056,7 +7056,7 @@ pub fn run_saving(
     tenant_name: &str,
     from: &str,
     limits: &Limits,
-    mode: Mode,
+    mut mode: Mode,
     plan_out: Option<&Path>,
     connect: &mut diff::Connect,
     out: &mut dyn Write,
@@ -7217,6 +7217,19 @@ pub fn run_saving(
         live = live.with_snippet_rules(read);
         plan = plan_with(&live, &snap, &ids, &tree, scope, over)?;
     }
+    // Private keys the snapshot does not hold: at a terminal, from the files
+    // the user names when asked.
+    let asked = match &mut mode {
+        Mode::Apply(Consent::Ask(input)) => Some(&mut **input),
+        _ => None,
+    };
+    let supplied =
+        supply_keys(&mut plan, &snap, asked, notices).context("nothing was sent to the tenant")?;
+    if supplied > 0 {
+        // A key the user gave in this run is sent also for a snapshot that
+        // holds no secrets: nothing of the snapshot is in it.
+        client = client.with_stored_secrets(true);
+    }
     note_stored_secrets(&mut plan);
     note_keys(&mut plan);
     note_new_passwords(&mut plan);
@@ -7253,7 +7266,20 @@ fn sends_stored_secret(op: &Op) -> bool {
 /// Says in the plan how many operations send a stored secret, and that
 /// another tenant stored them when the snapshot is not of the target.
 fn note_stored_secrets(plan: &mut Plan) {
-    let sending = plan.ops.iter().filter(|op| sends_stored_secret(op)).count();
+    // A key the user gave from a file in this run is no secret of the
+    // snapshot; its passphrase is in the runtime form.
+    let from_a_file = |op: &Op| match op {
+        Op::Create { at, body } if at.tenant.is_none() => client::collection_named(at.collection)
+            .and_then(|(_, c)| c.keyed)
+            .and_then(|k| body.get(k.passphrase))
+            .is_some_and(|p| snapshot::supplied_text(p).is_some()),
+        _ => false,
+    };
+    let sending = plan
+        .ops
+        .iter()
+        .filter(|op| sends_stored_secret(op) && !from_a_file(op))
+        .count();
     if sending == 0 {
         return;
     }
@@ -7270,6 +7296,252 @@ fn note_stored_secrets(plan: &mut Plan) {
                 .to_string(),
         );
     }
+}
+
+/// The names of the objects of a keyed collection that the snapshot uses
+/// through a field that needs the private key (`client::KEY_USERS`), in
+/// any folder or snippet it holds.
+fn names_used_with_key(snap: &Snapshot) -> Result<BTreeSet<String>> {
+    let mut used = BTreeSet::new();
+    let manifest = snap.manifest();
+    let mut containers: Vec<String> = manifest.folders.iter().map(|f| f.name.clone()).collect();
+    if let Some(snippets) = &manifest.snippets {
+        containers.extend(snippets.exported.iter().map(|e| snippet_key(&e.name)));
+    }
+    for container in &containers {
+        for (collection, field) in client::KEY_USERS {
+            let stored = client::collection_named(collection)
+                .and_then(|(_, c)| c.snippet_collection())
+                .map_or(*collection, |c| c.name);
+            let name = match snippet_of(container) {
+                Some(_) => stored,
+                None => collection,
+            };
+            let Some(items) = listing_of(snap, container, name).unwrap_or(None) else {
+                continue;
+            };
+            for item in &items {
+                let mut found = Vec::new();
+                strings_at(item, field, &mut found);
+                used.extend(found.into_iter().map(str::to_string));
+            }
+        }
+    }
+    Ok(used)
+}
+
+/// The text of a key file: a regular file of at most 1 MiB, checked and
+/// read through one handle, so that a FIFO or a device is never read and a
+/// file that grows is not read past the limit.
+fn read_key_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // `O_NONBLOCK`, so that the open does not wait for the writer of a
+    // FIFO. The numbers are those of the `libc` crate, as in `trace.rs`.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(0o4000);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(0x4);
+    }
+    let file = open.open(path)?;
+    if !file.metadata()?.is_file() {
+        bail!("it is no regular file");
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        bail!("it is larger than 1 MiB");
+    }
+    String::from_utf8(bytes).map_err(|_| crate::error::Error::msg("it is no text file"))
+}
+
+/// Reads one line from `input` without its line end.
+fn read_line(input: &mut dyn BufRead) -> Result<String> {
+    let mut line = String::new();
+    input.read_line(&mut line).context("read the answer")?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Reads a passphrase from the terminal with the echo off where `stty`
+/// can turn it off (Unix). A test build leaves the terminal alone.
+fn read_passphrase(input: &mut dyn BufRead, notices: &mut dyn Write) -> Result<String> {
+    // A fixed path, so that no `stty` planted in `PATH` is run.
+    let stty = ["/usr/bin/stty", "/bin/stty"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file());
+    let quiet = !cfg!(test)
+        && stty.is_some_and(|stty| {
+            std::process::Command::new(stty)
+                .arg("-echo")
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+    if !quiet {
+        write!(notices, "(it will be shown as you type) ")
+            .and_then(|()| notices.flush())
+            .context("write the question")?;
+    }
+    let line = read_line(input);
+    if let (true, Some(stty)) = (quiet, stty) {
+        let _ = std::process::Command::new(stty).arg("echo").status();
+        let _ = writeln!(notices);
+    }
+    line
+}
+
+/// `body` with the private key of the file at `path` and a passphrase for
+/// it: one in the runtime form around a passphrase scmuggler makes for an
+/// unencrypted key, or around the one the user types for an encrypted key.
+/// An error says what is wrong with the file or the passphrase and quotes
+/// neither.
+fn key_from_file(
+    path: &Path,
+    keyed: client::Keyed,
+    collection: &str,
+    container: &str,
+    body: &Value,
+    input: &mut dyn BufRead,
+    notices: &mut dyn Write,
+) -> Result<Value> {
+    let shown = printable(&path.display().to_string());
+    let text = read_key_file(path).with_context(|| format!("cannot read {shown}"))?;
+    let Some(key) = snapshot::key_block_in(&text) else {
+        bail!("{shown} holds no PEM private key block");
+    };
+    if key.starts_with("-----BEGIN OPENSSH") {
+        bail!("{shown} holds a key in the OpenSSH form; convert it to PEM (PKCS#8) first");
+    }
+    // The older PEM form says in a header that the key is encrypted.
+    let encrypted =
+        key.starts_with("-----BEGIN ENCRYPTED") || key.contains("Proc-Type: 4,ENCRYPTED");
+    let passphrase = match encrypted {
+        false => snapshot::key_passphrase(&crate::export::random_bytes()?),
+        true => {
+            write!(notices, "Passphrase of the key in {shown}: ")
+                .and_then(|()| notices.flush())
+                .context("write the question")?;
+            let typed = read_passphrase(input, notices)?;
+            if typed.is_empty() || typed.len() > 31 {
+                bail!(
+                    "the API takes a passphrase of 1 to 31 bytes; encrypt the key under such \
+                     a passphrase, or give it unencrypted"
+                );
+            }
+            typed
+        }
+    };
+    let mut with_key = body.clone();
+    if let Some(fields) = with_key.as_object_mut() {
+        fields.insert(keyed.key.to_string(), Value::from(key));
+        fields.insert(
+            keyed.passphrase.to_string(),
+            Value::from(snapshot::supplied(&passphrase)),
+        );
+    }
+    // What the client would refuse must not reach a printed plan.
+    let refused = client::collection_named(collection)
+        .and_then(|(_, c)| client::write_refusal_in(c, container_of(container), &with_key));
+    if refused.is_some() {
+        bail!("the key in {shown} cannot be sent: it is no complete PEM private key of at most 64 KiB");
+    }
+    Ok(with_key)
+}
+
+/// Puts the private key of a file into each certificate the plan creates
+/// without one and that the snapshot uses with its key, in plan order,
+/// from the file the user names when asked at a terminal. The export of
+/// the API never holds the key of a CA certificate (seen live), and a
+/// converted Panorama config holds none at all. An unencrypted key is sent
+/// under a passphrase scmuggler makes; for an encrypted one the user gives
+/// the passphrase. Without a terminal nothing is asked. Returns how many
+/// certificates got a key.
+fn supply_keys<'x>(
+    plan: &mut Plan,
+    snap: &Snapshot,
+    asked: Option<&mut (dyn BufRead + 'x)>,
+    notices: &mut dyn Write,
+) -> Result<usize> {
+    let Some(input) = asked else {
+        return Ok(0);
+    };
+    let keyed = |at: &Target| match at.tenant {
+        Some(_) => None,
+        None => client::collection_named(at.collection).and_then(|(_, c)| c.keyed),
+    };
+    let bare: Vec<usize> = plan
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match op {
+            Op::Create { at, body } => keyed(at).filter(|k| body.get(k.key).is_none()).map(|_| i),
+            _ => None,
+        })
+        .collect();
+    if bare.is_empty() {
+        return Ok(0);
+    }
+    let used = names_used_with_key(snap)?;
+    let mut supplied = 0;
+    for i in bare {
+        let Op::Create { at, .. } = &plan.ops[i] else {
+            continue;
+        };
+        let Some(keyed) = keyed(at) else { continue };
+        if !used.contains(&at.name) {
+            continue;
+        }
+        let label = target_label(at);
+        let (collection, container) = (at.collection, at.folder.clone());
+        let mut first = true;
+        // Asked again after a path or passphrase that does not work, so
+        // that a typing mistake does not cost the read of the tenant.
+        let with_key = loop {
+            let question = match first {
+                true => format!(
+                    "{label} is used with its private key, and the snapshot holds no key for \
+                     it. Path of a PEM file with the key (empty to create it without a key): "
+                ),
+                false => "Path of a PEM file with the key (empty to go on without): ".to_string(),
+            };
+            first = false;
+            write!(notices, "{question}")
+                .and_then(|()| notices.flush())
+                .context("write the question")?;
+            let answer = read_line(input)?;
+            let typed = answer.trim().trim_matches(['"', '\'']);
+            if typed.is_empty() {
+                break None;
+            }
+            let path = match (typed.strip_prefix("~/"), std::env::var_os("HOME")) {
+                (Some(rest), Some(home)) => Path::new(&home).join(rest),
+                _ => std::path::PathBuf::from(typed),
+            };
+            let Op::Create { body, .. } = &plan.ops[i] else {
+                break None;
+            };
+            match key_from_file(&path, keyed, collection, &container, body, input, notices) {
+                Ok(with_key) => break Some(with_key),
+                Err(why) => writeln!(notices, "{why:#}").context("write the answer")?,
+            }
+        };
+        if let (Some(with_key), Op::Create { body, .. }) = (with_key, &mut plan.ops[i]) {
+            *body = with_key;
+            supplied += 1;
+        }
+    }
+    Ok(supplied)
 }
 
 /// A new random password in the form `snapshot::new_password` makes.
@@ -7455,9 +7727,10 @@ fn note_keys(plan: &mut Plan) {
         }
         plan.info.push(format!(
             "{} certificate(s) are created without a private key, because the snapshot holds \
-             none for them ({names}); when something needs the key of one, import that \
-             certificate with its key in the tenant first, because a certificate is never \
-             updated",
+             none for them ({names}); the API never gives out the key of a CA certificate. \
+             An apply from a snapshot at a terminal (without --yes) asks for the key file of each one that \
+             something uses with its key. A certificate is \
+             never updated, so one that is created without its key has to be deleted first",
             bare.len()
         ));
     }
@@ -30420,6 +30693,445 @@ mod tests {
                 brief(&plan),
                 plan.notes
             );
+        }
+    }
+
+    /// Item 57: private keys from files, for certificates whose key the
+    /// snapshot does not hold.
+    mod keys57 {
+        use super::*;
+
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        const PLAIN: &str = "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----";
+        const ENCRYPTED: &str =
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nCCCC\n-----END ENCRYPTED PRIVATE KEY-----";
+
+        /// A plan that creates a CA the TLS profile uses with its key, and
+        /// a certificate nothing uses, both without a key.
+        fn setup() -> (Plan, Snapshot) {
+            let f = "Shared";
+            let cert = |n: u32, name: &str| with(named(n, name, f), json!({"public_key": PEM}));
+            let files: Files = vec![
+                (f, "certificates", vec![cert(1, "trust"), cert(2, "spare")]),
+                (
+                    f,
+                    "tls-service-profiles",
+                    vec![
+                        json!({"id": (id(3)), "name": "tls", "folder": f, "certificate": "trust"}),
+                    ],
+                ),
+            ];
+            let wanted = snap(&[f], files);
+            let plan = planned(&live(&[f], Vec::new()), &wanted);
+            (plan, wanted)
+        }
+
+        fn file(dir: &Scratch, name: &str, text: &str) -> std::path::PathBuf {
+            std::fs::create_dir_all(&**dir).unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+
+        fn body_of<'p>(plan: &'p Plan, name: &str) -> &'p Value {
+            plan.ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::Create { at, body } if at.name == name => Some(body),
+                    _ => None,
+                })
+                .unwrap()
+        }
+
+        /// At a terminal the import asks only for the certificate that is
+        /// used with its key. An unencrypted key goes out under a
+        /// passphrase scmuggler makes, and nothing prints key or path
+        /// content.
+        #[test]
+        fn a_terminal_is_asked_for_the_key_file_of_a_certificate_that_needs_one() {
+            let dir = Scratch::new("keys57-ask");
+            let path = file(&dir, "trust.key", &format!("junk before\n{PLAIN}\n"));
+            let (mut plan, wanted) = setup();
+            let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+            let mut notices = Vec::new();
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
+            assert_eq!(got, 1);
+            let asked = String::from_utf8(notices).unwrap();
+            assert!(asked.contains("Shared/certificates/trust is used with its private key"));
+            assert!(!asked.contains("spare"), "{asked}");
+            let trust = body_of(&plan, "trust");
+            assert_eq!(trust["private_key"], PLAIN);
+            let made = snapshot::supplied_text(&trust["passphrase"]).unwrap();
+            assert!(snapshot::is_key_passphrase(&Value::from(made)));
+            assert!(body_of(&plan, "spare").get("private_key").is_none());
+            let text = render(&plan);
+            assert!(!text.contains("BBBB") && !text.contains("scmk1-"), "{text}");
+            assert!(text.contains("+private_key: <secret>"), "{text}");
+            let certs = collection_named("certificates").1;
+            assert!(client::write_refusal(certs, "Shared", trust).is_none());
+        }
+
+        /// An empty answer leaves the certificate without a key, and
+        /// without a terminal nothing is asked.
+        #[test]
+        fn an_empty_answer_and_a_run_without_a_terminal_supply_nothing() {
+            let (mut plan, wanted) = setup();
+            let mut input = std::io::Cursor::new("\n".to_string());
+            let mut notices = Vec::new();
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
+            assert_eq!(got, 0);
+            assert!(body_of(&plan, "trust").get("private_key").is_none());
+            let mut notices = Vec::new();
+            assert_eq!(
+                supply_keys(&mut plan, &wanted, None, &mut notices).unwrap(),
+                0
+            );
+            assert!(notices.is_empty());
+        }
+
+        /// An encrypted key needs its passphrase, which travels in the
+        /// runtime form and is sent as typed. One over 31 characters and
+        /// an encrypted key without a terminal are refused.
+        #[test]
+        fn an_encrypted_key_takes_a_typed_passphrase_of_at_most_31_characters() {
+            let dir = Scratch::new("keys57-encrypted");
+            let path = file(&dir, "trust.enc", ENCRYPTED);
+            let (mut plan, wanted) = setup();
+            let mut input = std::io::Cursor::new(format!("{}\nTyped Pass 9\n", path.display()));
+            let mut notices = Vec::new();
+            supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
+            let trust = body_of(&plan, "trust").clone();
+            assert_eq!(trust["private_key"], ENCRYPTED);
+            assert_eq!(
+                snapshot::supplied_text(&trust["passphrase"]).as_deref(),
+                Some("Typed Pass 9")
+            );
+            let text = format!("{}{}", render(&plan), String::from_utf8(notices).unwrap());
+            assert!(
+                !text.contains("Typed Pass 9") && !text.contains("CCCC"),
+                "{text}"
+            );
+            assert!(!text.contains(snapshot::SUPPLIED_PREFIX), "{text}");
+
+            let (mut plan, wanted) = setup();
+            let long = "x".repeat(32);
+            let mut input = std::io::Cursor::new(format!("{}\n{long}\n", path.display()));
+            let mut notices = Vec::new();
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
+            assert_eq!(got, 0);
+            let said = String::from_utf8(notices).unwrap();
+            assert!(
+                said.contains("1 to 31 bytes") && !said.contains(&long),
+                "{said}"
+            );
+            assert!(body_of(&plan, "trust").get("private_key").is_none());
+        }
+
+        /// A missing file and a file without a key are said and asked
+        /// again; the certificate stays without a key when the user then
+        /// gives up.
+        #[test]
+        fn a_wrong_key_file_is_said_and_asked_again() {
+            let dir = Scratch::new("keys57-wrong");
+            for (path, needle) in [
+                (dir.join("missing.key"), "cannot read"),
+                (
+                    file(&dir, "empty.key", PEM),
+                    "holds no PEM private key block",
+                ),
+            ] {
+                let (mut plan, wanted) = setup();
+                let mut input = std::io::Cursor::new(format!("{}\n\n", path.display()));
+                let mut notices = Vec::new();
+                let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
+                assert_eq!(got, 0);
+                let said = String::from_utf8(notices).unwrap();
+                assert!(said.contains(needle), "{said}");
+                assert!(said.contains("empty to go on without"), "{said}");
+            }
+        }
+
+        /// Security review of item 57.
+        mod rev57_sec {
+            use super::*;
+
+            /// A key file path is read whatever it is. The size check asks
+            /// `metadata`, which says 0 for a FIFO (and for a device), so
+            /// the 1 MiB limit does not hold there and the read has no
+            /// bound of its own: 2 MiB from a FIFO are read and taken.
+            #[cfg(unix)]
+            #[test]
+            fn rev57_sec_a_key_file_that_is_no_regular_file_is_not_read_past_the_limit() {
+                let dir = Scratch::new("rev57-sec-fifo");
+                std::fs::create_dir_all(&*dir).unwrap();
+                let path = dir.join("key.fifo");
+                let made = std::process::Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+                let to = path.clone();
+                let writer = std::thread::spawn(move || {
+                    use std::io::Write as _;
+                    let mut f = std::fs::OpenOptions::new().write(true).open(&to).unwrap();
+                    let _ = f.write_all("a".repeat(2 * 1024 * 1024).as_bytes());
+                    let _ = f.write_all(PLAIN.as_bytes());
+                });
+                let (mut plan, wanted) = setup();
+                let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+                let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new());
+                writer.join().unwrap();
+                // Since the bug review a bad file is said and asked again,
+                // so the call ends without a key and without an error.
+                assert!(
+                    matches!(got, Ok(0)),
+                    "a FIFO was read past 1 MiB and its key taken: {got:?}"
+                );
+                assert!(body_of(&plan, "trust").get("private_key").is_none());
+            }
+
+            /// `supply_keys` puts into the plan what the client refuses
+            /// (`is_key_block`: at most 64 KiB), so the plan is printed and
+            /// confirmed, the operations before the certificate are sent,
+            /// and the run then stops at a request that is never sent.
+            #[test]
+            fn rev57_sec_a_supplied_key_the_client_refuses_is_an_error_before_the_plan() {
+                let dir = Scratch::new("rev57-sec-large");
+                let big = format!(
+                    "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+                    "B".repeat(70_000)
+                );
+                let path = file(&dir, "big.key", &big);
+                let (mut plan, wanted) = setup();
+                let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+                let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new());
+                let certs = collection_named("certificates").1;
+                let refused = client::write_refusal(certs, "Shared", body_of(&plan, "trust"));
+                assert!(
+                    got.is_err() || refused.is_none(),
+                    "the plan holds a create the client refuses in the middle of an apply: \
+                     {refused:?}"
+                );
+            }
+
+            /// Where `stty` cannot turn the echo off (it is missing, or it
+            /// fails), the passphrase is typed in the open and nothing says
+            /// so. A test build never runs `stty`, which is that case.
+            #[test]
+            fn rev57_sec_the_user_is_told_when_the_passphrase_will_be_shown() {
+                let mut input = std::io::Cursor::new("Typed Pass 9\n".to_string());
+                let mut notices = Vec::new();
+                let typed = read_passphrase(&mut input, &mut notices).unwrap();
+                assert_eq!(typed, "Typed Pass 9");
+                let said = String::from_utf8(notices).unwrap();
+                assert!(
+                    !said.trim().is_empty() && !said.contains("Typed Pass 9"),
+                    "nothing tells the user that the echo is on: {said:?}"
+                );
+            }
+
+            /// Control (sound): the runtime form in a snapshot file, with
+            /// or without kept secrets, is never handed out, so a file
+            /// cannot set a passphrase through it.
+            #[test]
+            fn rev57_sec_ok_the_runtime_form_in_a_snapshot_is_never_sent() {
+                let f = "Shared";
+                let cert = with(
+                    named(3, "new", f),
+                    json!({"public_key": PEM, "private_key": ENCRYPTED,
+                           "passphrase": (snapshot::supplied("From A File 1"))}),
+                );
+                for keeps in [true, false] {
+                    let mut m = manifest("tsg-src", &[f]);
+                    m.secrets_kept = keeps;
+                    let wanted =
+                        side_with("snap", m, vec![(f, "certificates", vec![cert.clone()])])
+                            .0
+                            .secrets_as(keeps);
+                    let (tenant_side, ids) = live(&[f], vec![(f, "certificates", vec![])]);
+                    let mut plan = planned(&(tenant_side.secrets_as(keeps), ids), &wanted);
+                    assert!(plan.ops.is_empty(), "{keeps}: {:?}", plan.ops);
+                    let got = supply_keys(&mut plan, &wanted, None, &mut Vec::new()).unwrap();
+                    assert_eq!(got, 0);
+                    let text = render(&plan);
+                    assert!(!text.contains("scms1-") && !text.contains("CCCC"), "{text}");
+                }
+            }
+
+            /// Control (sound): after a key was supplied for a snapshot
+            /// without kept secrets the client may send guarded forms, and
+            /// no other operation of that plan holds one.
+            #[test]
+            fn rev57_sec_ok_no_other_operation_holds_a_guarded_form() {
+                let f = "Shared";
+                let stored = format!("-AQ=={}", "A".repeat(72));
+                let files: Files = vec![
+                    (
+                        f,
+                        "certificates",
+                        vec![with(named(1, "trust", f), json!({"public_key": PEM}))],
+                    ),
+                    (
+                        f,
+                        "tls-service-profiles",
+                        vec![
+                            json!({"id": (id(4)), "name": "tls", "folder": f, "certificate": "trust"}),
+                        ],
+                    ),
+                    (
+                        f,
+                        "addresses",
+                        vec![with(
+                            named(2, "a", f),
+                            json!({"fqdn": "a.example", "description": (stored.clone())}),
+                        )],
+                    ),
+                    (
+                        f,
+                        "radius-server-profiles",
+                        vec![with(
+                            named(3, "r", f),
+                            json!({"server": [{"name": "s", "secret": (stored.clone())}]}),
+                        )],
+                    ),
+                ];
+                let wanted = snap(&[f], files);
+                let mut plan = planned(&live(&[f], Vec::new()), &wanted);
+                let dir = Scratch::new("rev57-sec-other");
+                let path = file(&dir, "k", PLAIN);
+                let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+                let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new());
+                assert_eq!(got.unwrap(), 1);
+                for op in &plan.ops {
+                    if let Op::Create { at, body } = op {
+                        assert!(
+                            at.name == "trust" || !snapshot::holds_stored_secret(body),
+                            "{} holds a guarded form",
+                            at.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bug review of item 57 (the prompt path).
+    mod rev57_bugs {
+        use super::*;
+
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        const PLAIN: &str = "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----";
+        /// A traditional (PEM encrypted) RSA key: the label does not say
+        /// ENCRYPTED, the headers do.
+        const LEGACY: &str = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\
+             DEK-Info: AES-256-CBC,0123456789ABCDEF0123456789ABCDEF\n\nDDDD\n\
+             -----END RSA PRIVATE KEY-----";
+
+        fn setup() -> (Plan, Snapshot) {
+            let f = "Shared";
+            let cert = |n: u32, name: &str| with(named(n, name, f), json!({"public_key": PEM}));
+            let files: Files = vec![
+                (f, "certificates", vec![cert(1, "trust")]),
+                (
+                    f,
+                    "tls-service-profiles",
+                    vec![
+                        json!({"id": (id(3)), "name": "tls", "folder": f, "certificate": "trust"}),
+                    ],
+                ),
+            ];
+            let wanted = snap(&[f], files);
+            let plan = planned(&live(&[f], Vec::new()), &wanted);
+            (plan, wanted)
+        }
+
+        fn file(dir: &Scratch, name: &str, text: &str) -> std::path::PathBuf {
+            std::fs::create_dir_all(&**dir).unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+
+        fn trust(plan: &Plan) -> &Value {
+            plan.ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::Create { at, body } if at.name == "trust" => Some(body),
+                    _ => None,
+                })
+                .unwrap()
+        }
+
+        /// A key encrypted in the traditional PEM way is encrypted although
+        /// its label is `RSA PRIVATE KEY`. Its passphrase is asked for; it
+        /// never goes out under a passphrase scmuggler made up.
+        #[test]
+        fn rev57_bug_a_legacy_encrypted_key_is_not_sent_under_a_made_passphrase() {
+            let dir = Scratch::new("rev57-legacy");
+            let path = file(&dir, "trust.key", LEGACY);
+            let (mut plan, wanted) = setup();
+            let mut input = std::io::Cursor::new(format!("{}\nTyped Pass 9\n", path.display()));
+            let mut notices = Vec::new();
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices);
+            if got.is_err() {
+                return; // refusing such a key is right too
+            }
+            let body = trust(&plan);
+            assert!(
+                !snapshot::is_key_passphrase(&body["passphrase"]),
+                "a made passphrase cannot open an encrypted key"
+            );
+            assert_eq!(
+                snapshot::supplied_text(&body["passphrase"]).as_deref(),
+                Some("Typed Pass 9")
+            );
+        }
+
+        /// A key from a file is no secret of the snapshot, so the plan must
+        /// not say that it is sent in the form the snapshot holds it, nor
+        /// that another tenant stored it.
+        #[test]
+        fn rev57_bug_a_key_from_a_file_is_not_called_a_secret_of_the_snapshot() {
+            let dir = Scratch::new("rev57-note");
+            let path = file(&dir, "trust.key", PLAIN);
+            let (mut plan, wanted) = setup();
+            let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new());
+            assert_eq!(got.unwrap(), 1);
+            note_stored_secrets(&mut plan);
+            let info = plan.info.join("\n");
+            assert!(!info.contains("the form the snapshot holds it"), "{info}");
+            assert!(!info.contains("stored by another tenant"), "{info}");
+        }
+
+        /// A mistyped path at the terminal is asked again. Ending the
+        /// import there throws away the whole read of the tenant.
+        #[test]
+        fn rev57_bug_a_mistyped_path_is_asked_again() {
+            let dir = Scratch::new("rev57-typo");
+            let path = file(&dir, "trust.key", PLAIN);
+            let (mut plan, wanted) = setup();
+            let mut input = std::io::Cursor::new(format!(
+                "{}\n{}\n",
+                dir.join("trsut.key").display(),
+                path.display()
+            ));
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new());
+            assert_eq!(got.ok(), Some(1));
+        }
+
+        /// Control: a plan with a key from a file survives the plan file.
+        #[test]
+        fn rev57_ok_a_supplied_key_round_trips_through_a_plan_file() {
+            let dir = Scratch::new("rev57-planfile");
+            let path = file(&dir, "trust.key", PLAIN);
+            let (mut plan, wanted) = setup();
+            let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+            supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new()).unwrap();
+            let text = crate::planfile::encode(&plan, 1, b"k");
+            let saved = crate::planfile::decode(&text, b"k").unwrap();
+            assert_eq!(trust(&saved.plan), trust(&plan));
+            assert!(saved.plan.ops.iter().any(sends_stored_secret));
         }
     }
 }

@@ -404,11 +404,23 @@ and gave its key out again.
   the key of each certificate it has (one request each), so the next plan
   names a certificate that lacks a key the snapshot holds; delete it in the
   tenant and run the import again.
-- A snapshot without the key of a certificate (one made before keys were
-  exported, a converted Panorama config, or a key the API would not give)
-  creates the certificate without a key, and the plan lists those
-  certificates in a `note:` line. Import one that needs its key into the
-  tenant with the key first.
+- The API gives out the key of a leaf certificate and never the key of a CA
+  certificate (seen on a lab tenant with a CA that SCM generated itself),
+  and a converted Panorama config holds no key at all. So a snapshot can
+  lack a key the certificate has, and the plan lists the certificates it
+  creates without a key in a `note:` line.
+- For those, give the key as a PEM file. An `import --apply` at a terminal
+  (without `--yes`) asks, in plan order, for the path of the key file of
+  each certificate that the snapshot uses with its key (decryption, TLS
+  service profiles, GlobalProtect cookies), and for the passphrase when
+  the key is encrypted (1 to 31 characters, as the API takes it). An empty
+  answer creates the certificate without a key. A path or passphrase that
+  does not work is said and asked again. A run with `--yes`, and an
+  `--apply-plan`, ask nothing and create those certificates without a key.
+
+  The key file may hold other text around the key (a certificate, for
+  example). On a lab tenant a CA created this way could sign afterwards,
+  and one created without its key could not.
 - An export goes on without the key of a certificate when the API refuses
   that one export, and prints one warning with the count.
 

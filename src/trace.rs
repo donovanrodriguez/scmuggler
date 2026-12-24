@@ -616,18 +616,29 @@ fn without_credentials<'b>(body: &'b [u8], hidden: &[String]) -> std::borrow::Co
 }
 
 /// The strings of eight or more characters that a request body holds
-/// under a key whose name contains one of `SECRET_WORDS`, at any depth.
+/// under a key whose name contains one of `SECRET_WORDS`, at any depth,
+/// and every string under a key whose name holds `pass`: a passphrase the
+/// user typed for a key file can be one character long.
 fn sent_secrets(v: &Value, under_secret: bool, out: &mut Vec<String>) {
+    sent_secrets_from(v, if under_secret { 8 } else { usize::MAX }, out)
+}
+
+fn sent_secrets_from(v: &Value, least: usize, out: &mut Vec<String>) {
     match v {
-        Value::String(s) if under_secret && s.len() >= 8 => out.push(s.clone()),
+        Value::String(s) if !s.is_empty() && s.len() >= least => out.push(s.clone()),
         Value::Array(members) => members
             .iter()
-            .for_each(|m| sent_secrets(m, under_secret, out)),
+            .for_each(|m| sent_secrets_from(m, least, out)),
         Value::Object(map) => {
             for (key, inner) in map.iter() {
                 let lower = key.to_lowercase();
                 let named = SECRET_WORDS.iter().any(|word| lower.contains(word));
-                sent_secrets(inner, under_secret || named, out);
+                let inner_least = match (lower.contains("pass"), named) {
+                    (true, _) => 1,
+                    (false, true) => least.min(8),
+                    (false, false) => least,
+                };
+                sent_secrets_from(inner, inner_least, out);
             }
         }
         _ => {}
@@ -2420,6 +2431,42 @@ mod rev52_sec {
     impl Transport for Canned {
         fn send(&self, _: &Request) -> std::result::Result<Response, HttpError> {
             Ok(self.0.lock().unwrap().pop_front().expect("an answer"))
+        }
+    }
+
+    /// Item 57: a passphrase the user typed for a key file has 1 to 31
+    /// characters, and `sent_secrets` hides only strings of eight or more.
+    /// The API words a refusal with part of the request (seen live for the
+    /// key file), so a short passphrase it echoes is in `error_text` at
+    /// every level and in the level-3 `response_body`.
+    #[test]
+    fn rev57_sec_a_short_typed_passphrase_that_the_api_echoes_is_not_traced() {
+        let sent = json!({"folder": "All", "name": "c", "format": "pem",
+            "certificate_file": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCg==",
+            "key_file": "TFMwdExTMUNSVWRKVGlCRlRrTlNXVkJVUlVRPQ==", "passphrase": "Zq7!xW"});
+        let body = json!({"_errors": [{"code": "API_I00035", "message": "Invalid Request Payload",
+            "details": ["\"passphrase\" is invalid, value: Zq7!xW"]}]})
+        .to_string();
+        for level in 1..=3 {
+            let out = Shared::default();
+            let sink = Sink::to(Box::new(out.clone()), level, "");
+            let answers = VecDeque::from([Response {
+                status: 400,
+                headers: Vec::new(),
+                body: body.clone().into_bytes(),
+            }]);
+            let t = Traced::new(Canned(M::new(answers)), Some(sink));
+            let req = Request::post(
+                "https://api.strata.paloaltonetworks.com/config/identity/v1/certificates:import",
+            )
+            .header("Authorization", "Bearer tok-1")
+            .json(&sent);
+            t.send(&req).unwrap();
+            let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                !text.contains("Zq7!xW"),
+                "level {level}: the trace holds the typed passphrase: {text}"
+            );
         }
     }
 
