@@ -2,7 +2,8 @@
 
 This page describes every command of scmuggler with its flags, examples,
 and sample output: `tenants`, `check`, `probe`, `folders`, `export`, `diff`,
-`import`, and `convert`. The exit codes are at the end.
+`import`, and `convert`. The config file comes first and the exit codes are
+at the end.
 
 `scmuggler --help` lists the commands, a command's own help (`scmuggler export
 --help`, for example) shows its flags, and `scmuggler --version` prints the
@@ -10,6 +11,29 @@ version. `-v` makes `diff`, `import`, and `convert` list more, and `-vv` and up 
 the HTTP requests of any command (see [Request tracing](tracing.md)). Every command
 except `tenants`, `convert`, and a `diff` of two directories contacts the
 tenant, and only `import --apply` changes anything there.
+
+## Config file
+
+The config file is `~/.config/scmuggler/config.toml`, or
+`$XDG_CONFIG_HOME/scmuggler/config.toml` when that variable holds an
+absolute path, on every operating system. `-c <FILE>` or `--config <FILE>`
+on any command reads another file. It holds one table per tenant with its
+`tsg_id`, `client_id`, and `client_secret`, and optionally `region`, the
+region the tenant was set up in (`americas`, `europe`, `de`, `uk`, and so
+on), which the ZTNA Connector API and the compliance framework API want.
+Without it those two products are not asked and are recorded as not
+available, with a warning.
+
+On Linux and macOS scmuggler refuses a config file that holds a secret when
+group or others can read it, or when its directory can be written by group
+or others; other systems are not checked. A file holds a secret when any
+key name in it contains `secret`. Secrets are read from this file only,
+never from the environment, and a `client_secret_env` key is an error.
+
+The file is read with a small TOML parser: `[tenants.<name>]` tables, quoted
+string values, and comments. Arrays, inline tables, multi-line strings,
+floats, and dates are errors anywhere in the file. An error names the file,
+the line, and the column, and never quotes the file.
 
 ## tenants
 

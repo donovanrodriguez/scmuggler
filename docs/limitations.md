@@ -450,7 +450,7 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - Rate limits of the API were not observed, also not with four requests at a
   time. Apart from the predefined regions, no listing on the lab tenant held
   more than 200 items, which is one page.
-- Nine product APIs are built from their specs alone and were never checked
+- Six product APIs are built from their specs alone and were never checked
   against a tenant (see [Products built from the specs alone](tenant-level.md#products-built-from-the-specs-alone)). A failure of
   a list request to one of them, an HTTP 5xx or an unreadable answer
   included, leaves that part out of a new snapshot with a warning instead

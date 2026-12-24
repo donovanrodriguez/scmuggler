@@ -15,47 +15,51 @@ _#######`   ###.
           '"
 ```
 
-scmuggler smuggles Palo Alto Strata Cloud Manager (SCM) configs across tenant
-borders. It exports a tenant's config to a directory of YAML files, compares two
-snapshots or live tenants, and imports a snapshot into another tenant. It
-also converts a Panorama config into a snapshot. Next to the folder config it
-handles tenant-level config such as the AI Security (Prisma AIRS) profiles
-and custom topics (see [Tenant-level config](docs/tenant-level.md)).
+scmuggler moves Palo Alto Strata Cloud Manager (SCM) configuration between
+tenants. It exports a tenant to a directory of YAML files, compares
+snapshots and live tenants, imports a snapshot into another tenant, and
+converts a Panorama config into a snapshot.
 
-## Build and install
+## Features
 
-scmuggler is built from source with Cargo. You need:
+- **Export** a whole tenant, or named folders or snippets, to plain YAML
+  that diffs well in git (keep such a repository private, because a
+  snapshot holds secrets).
+- **Diff** two snapshots, a snapshot and a live tenant, or two tenants.
+- **Import** a snapshot into a tenant. A dry run prints the plan; `--apply`
+  prints the same plan, asks, and then sends it.
+- **Convert** a Panorama running or candidate config (XML) into a snapshot
+  that `diff` and `import` read.
+- Covers folder and snippet config (objects, policy, network, identity,
+  device settings, Prisma Access) and tenant-level products such as AI
+  Security, Enterprise DLP, and Prisma SD-WAN. See
+  [Coverage](docs/coverage.md).
+- Keeps the secrets the API returns and the private keys of leaf
+  certificates, and reads Panorama secrets that are under the default
+  master key. [Limitations](#limitations) says what cannot be carried.
 
-- a Rust toolchain with Cargo, for example from <https://rustup.rs>. Rust 1.88
-  is the oldest version that works (the dependencies need it); the tests
-  pass with 1.88 and with 1.100 on Linux.
-- a C compiler (`gcc` or `clang`), because the TLS library's cryptography
-  (aws-lc-rs) is compiled from C. On Linux with GCC it builds without CMake
-  and without other system libraries.
-- network access to crates.io for the first build, which downloads the
-  dependencies.
+## Install
+
+You need a Rust toolchain (1.88 or newer, from <https://rustup.rs>) and a C
+compiler, which the TLS library needs.
 
 ```
 git clone https://github.com/donovanrodriguez/scmuggler.git
 cd scmuggler
-cargo build --release          # the binary is target/release/scmuggler
-./target/release/scmuggler --version
-cargo install --path .         # optional: install into ~/.cargo/bin
+cargo install --path .
+scmuggler --version
 ```
 
-The release binary is about 8 MB and needs nothing else at run time but the
-system's CA certificates. To update, pull and build again. `cargo test` runs
-the test suite, which never contacts a tenant.
+`cargo build --release` leaves the binary in `target/release/scmuggler` if
+you would rather not install it.
 
-## Setup
+## Configuration
 
-1. Create a service account for each tenant and assign it a role, as
-   described at <https://pan.dev/scm/docs/service-accounts/>. Record the
-   client secret when it is shown, because it cannot be read again. Which
-   role is the smallest one that works was not determined.
-2. Copy `config.example.toml` to `~/.config/scmuggler/config.toml`, or to
-   `$XDG_CONFIG_HOME/scmuggler/config.toml` when that variable holds an
-   absolute path. Fill in each tenant's TSG ID, client ID, and client secret:
+1. Create a service account for each tenant and give it a role
+   (<https://pan.dev/scm/docs/service-accounts/>). Record the client secret
+   when it is shown.
+2. Copy `config.example.toml` to `~/.config/scmuggler/config.toml` and fill
+   in each tenant:
 
    ```toml
    [tenants.prod]
@@ -64,50 +68,27 @@ the test suite, which never contacts a tenant.
    client_secret = "..."
    ```
 
-   The same location is used on every operating system. To use another file,
-   pass `-c <FILE>` or `--config <FILE>` to any command.
-
-   A tenant may also have `region = "americas"` (or `europe`, `de`, `uk`, and
-   so on): the region the tenant was set up in. The ZTNA Connector API and
-   the compliance framework API want it in the `x-panw-region` header, and
-   scmuggler does not look it up (the Aggregate Monitoring APIs list the
-   tenant hierarchy with its region). Without it those two products are not
-   asked and are recorded as not available, with a warning.
-3. Make the file readable by you alone: `chmod 600` it. On Linux and macOS
-   scmuggler refuses a config file that holds a secret (any key whose name
-   contains `secret`) when group or others can read it, or when its
-   directory can be written by group or others; other systems are not
-   checked. Secrets are read from this file only, never from the environment,
-   and never go into this repository.
+3. Run `chmod 600` on the file. scmuggler refuses a config file with a
+   secret that others can read.
 4. Check the credentials with `scmuggler check --tenant prod`.
 
-The config file is read with a small TOML parser. It accepts
-`[tenants.<name>]` tables, quoted string values, and comments. Arrays, inline
-tables, multi-line strings, floats, and dates are errors anywhere in the file,
-also under a key scmuggler does not use. An error names the file, the line,
-and the column, and never quotes the file.
+Secrets are read from this file only. Two products also need the tenant's
+`region` in it; see [Config file](docs/commands.md#config-file).
 
-## Quick start
+## Usage
 
 ```
-scmuggler check --tenant prod                                  # check the credentials
 scmuggler folders --tenant prod                                # list the folders
-scmuggler export --tenant prod --out ./snapshots/prod          # every folder
-scmuggler diff ./snapshots/prod ./snapshots/lab                # two snapshots
+scmuggler export --tenant prod --out ./snapshots/prod          # export every folder
+scmuggler diff ./snapshots/prod ./snapshots/lab                # compare two snapshots
 scmuggler diff ./snapshots/prod tenant:prod                    # snapshot against the live tenant
 scmuggler import --tenant lab --from ./snapshots/prod          # print the plan, change nothing
 scmuggler import --tenant lab --from ./snapshots/prod --apply  # print the plan, ask, then write
-scmuggler convert --from panorama-running.xml --out ./pano-snapshot  # Panorama XML to a snapshot
+scmuggler convert --from panorama-running.xml --out ./pano     # Panorama XML to a snapshot
 ```
 
-An export leaves out what SCM ships with (predefined and read-only snippets
-and their objects, predefined DLP patterns, posture checks, and the like),
-which cannot be written through the API. `scmuggler export --tenant prod
---out ./snapshots/prod-full --with-predefined` keeps it; see
-[Predefined content](docs/commands.md#predefined-content).
-
 A `diff` prints one line per added (`A`), modified (`M`), and deleted (`D`)
-object, with a unified diff for a modified one:
+object:
 
 ```
 $ scmuggler diff ./snapshots/a ./snapshots/b
@@ -123,140 +104,96 @@ D Shared/addresses/db-01
 3 difference(s)
 ```
 
-## Commands
+| Command | Purpose |
+|---|---|
+| [`tenants`](docs/commands.md#tenants) | List the tenants in the config file |
+| [`check`](docs/commands.md#check) | Request a token for a tenant |
+| [`probe`](docs/commands.md#probe) | Ask each endpoint once and print the shape of the answer |
+| [`folders`](docs/commands.md#folders) | Print the tenant's folders as a tree |
+| [`export`](docs/commands.md#export) | Write a snapshot of the tenant |
+| [`diff`](docs/commands.md#diff) | Compare two snapshots or tenants |
+| [`import`](docs/commands.md#import) | Make a tenant match a snapshot |
+| [`convert`](docs/commands.md#convert) | Convert a Panorama config into a snapshot |
 
-`scmuggler --help` lists the commands, a command's own help (`scmuggler export
---help`, for example) shows its flags, and `scmuggler --version` prints the
-version. Every command except `tenants`, `convert`, and a `diff` of two
-directories contacts the tenant, and only `import --apply` changes anything
-there.
-
-| Command | Purpose | Details |
-|---|---|---|
-| `tenants` | Lists the tenant names in the config file | [tenants](docs/commands.md#tenants) |
-| `check` | Requests an OAuth2 token for a tenant and prints how long it is valid | [check](docs/commands.md#check) |
-| `probe` | Sends one small read request to each endpoint and prints the shape of the response | [probe](docs/commands.md#probe) |
-| `folders` | Prints the tenant's config folders as a tree | [folders](docs/commands.md#folders) |
-| `export` | Writes a snapshot of the tenant into a directory | [export](docs/commands.md#export) |
-| `diff` | Compares two sides, each a snapshot directory or `tenant:<name>` | [diff](docs/commands.md#diff) |
-| `import` | Makes a tenant match a snapshot; a dry run without `--apply` | [import](docs/commands.md#import) |
-| `convert` | Converts a Panorama config into a snapshot directory | [convert](docs/commands.md#convert) |
-
-The [exit codes](docs/commands.md#exit-codes) are listed with the commands.
+`scmuggler export --help` shows the flags of `export`, and so on for each
+command. `-v` gives more output, and `-vv` and above add a trace of the
+HTTP requests
+([Request tracing](docs/tracing.md)).
 
 ## Safety
 
-- `import` without `--apply` changes nothing. With `--apply` the plan is
-  printed before the question and before the first write request, and
-  exactly that plan is sent. The plan names every operation; `-v` adds the
-  body of each create.
-- scmuggler never pushes config. The changes are candidate config until you
-  review and push them in SCM. AI Security changes are the exception: they
-  are in effect as soon as they are applied.
+- `import` changes nothing without `--apply`, and `--apply` sends exactly
+  the plan it printed.
+- scmuggler never pushes config. Folder and snippet config is candidate
+  config until you push it in SCM. AI Security changes take effect when
+  they are applied, and for most other tenant-level products it is not
+  known whether a push is needed. The plan says which applies.
 - `import` never deletes a folder, a snippet, or a label.
-- A snapshot holds the tenant's secrets (the form SCM stores them in,
-  plain texts of secret fields, private keys, local user password hashes,
-  and tenant-level secret fields), so
-  treat it like the tenant's config (see
-  [Secrets](docs/commands.md#secrets)). `diff` and `import` never print
-  them.
-- The server certificate is always checked against the operating system's
-  trust store and against the host name. There is no option to skip the
-  check.
+- A snapshot and a saved plan hold the tenant's secrets. Treat them like the
+  tenant's config. `diff` and `import` never print a secret.
+- TLS certificates are always verified.
 
-[Import safety](docs/import-safety.md) describes what a plan leaves out, how
-an apply ends, and what an apply does not protect against.
+See [Import safety](docs/import-safety.md) for what a plan leaves out and
+how an apply ends.
 
-## Limitations
-
-These are the limits that matter most for a move from one tenant to another
-or from Panorama. [Limitations](docs/limitations.md) has the full list.
-
-- Nothing has been imported into a second tenant yet. Every round trip so
-  far went back into the tenant it was exported from, so it is not known
-  whether a tenant accepts the encrypted secrets (`-AQ==...`) that another
-  tenant stored.
-- Some secrets cannot be read through the API and are never in a snapshot:
-  the pre-shared key of a Prisma SD-WAN IPsec profile, a secret a listing
-  only flags as present, and the password of a local user (the snapshot
-  holds its hash, which the API does not take back). `import` creates a
-  missing local user with a new random password and writes the passwords
-  to a file only you can read. It does not create or update the other
-  objects and says so in the plan.
-- A leaf certificate is exported and created with its private key. The
-  API never gives out the key of a CA certificate, so that key has to come
-  from a file (see below). A certificate is never updated: one that
-  differs is reported and left.
-- When an object is left out, what names it is left out too, each with a
-  line in the plan, so an apply does not stop at a refused request. Run the
-  import again after you created the missing object.
-- Three collections are exported and never written, because a change
-  provisions infrastructure or the API gives no usable write request (the
-  shared infrastructure settings, for example).
-- NAT, PBF, DoS protection, SD-WAN, and packet broker rules cannot be
-  reordered through the API. A new rulebase is created in order; a
-  different order among existing rules is reported and left.
-- Devices, device onboarding, and licenses are not moved, and scmuggler
-  never pushes config.
-- Six product APIs were built from their specs alone, because the test
-  tenant has no license for them ([Coverage](docs/coverage.md)).
-
-## Preparation outside scmuggler
+## Prepare a migration
 
 Some things have to be collected or set up by hand before an import can be
 complete.
 
-- **Panorama secrets and private keys.** A Panorama config holds its
-  secrets and private keys encrypted under its master key. `convert` reads
-  the ones under the default master key and carries them into the snapshot,
-  so an import sends them. With another master key they cannot be read:
-  have the clear secrets ready, and export each certificate that needs its
-  key from Panorama with the key (PEM). `import --apply` asks for those key
-  files, one certificate after the other, when it runs at a terminal
-  without `--yes`. It asks for certificates used for decryption, TLS
-  service profiles, and GlobalProtect cookies; import a certificate that
-  only an IKE gateway uses with its key in SCM first.
-- **CA certificates between SCM tenants.** SCM gives out the private key
-  of a leaf certificate and never the key of a CA certificate, so have the
-  key files of your CAs (the forward trust CA, for one) ready in the same
-  way.
-- **Local user passwords.** An import gives each local user it creates a
-  new random password and names the file it wrote them to. Hand the
-  passwords out or reset them, and delete the file.
-- **SD-WAN IPsec keys and other secrets the API hides.** Take the values
-  from your own records, or plan to set a new key on both ends of each
-  tunnel.
+- **Panorama secrets and private keys.** `convert` reads the secrets and
+  private keys that are under Panorama's default master key and carries
+  them into the snapshot. With another master key they cannot be read: have
+  the clear secrets ready, and export each certificate that needs its key
+  from Panorama with the key (PEM).
+- **CA certificates.** SCM gives out the private key of a leaf certificate
+  but never the key of a CA certificate, so have the key files of your CAs
+  ready (the forward trust CA, for one).
+- **Key files at import.** `import --apply` asks for a key file for each
+  certificate it creates without a key, when the snapshot uses that
+  certificate for decryption, a TLS service profile, or GlobalProtect
+  cookies and the command runs at a terminal without `--yes`. With `--yes`,
+  or with an empty answer, the certificate is created without its key. Import a certificate that only an IKE gateway uses with its key
+  in SCM first.
+- **Local user passwords.** The API never returns a password, so an import
+  gives each local user it creates a new random password and names the file
+  it wrote them to. Hand the passwords out or reset them, and delete the
+  file.
+- **Secrets the API hides.** The pre-shared key of a Prisma SD-WAN IPsec
+  profile, for example, is never returned. Take such values from your own
+  records, or plan to set a new key on both ends of each tunnel. `import`
+  does not write such an object and says so in the plan.
 - **Access.** Each tenant needs a service account whose role covers what
   you move, and the target tenant needs the licenses for the products in
-  the snapshot. Two product APIs also need the tenant's `region` in the
-  config file ([Tenant-level config](docs/tenant-level.md)).
+  the snapshot.
 - **Folders and firewalls.** The Prisma Access folders exist only once the
   product is set up, and firewalls are onboarded and moved into their
-  folders in SCM. A port that a folder above already assigns cannot be
-  assigned again below it; `import` reports such an interface.
+  folders in SCM.
 - **A backup and a review.** Export the target tenant before an apply, read
   the plan, and review and push the candidate config in SCM afterwards.
 
-## Troubleshooting
+## Limitations
 
-When a command fails against an API, a trace of its HTTP requests shows what
-was asked and what came back. Every command takes `-v`. A single `-v` makes
-`diff` print the `?` and `=` lines it leaves out by default, `import` print
-its full plan, progress, and report, and `convert` list what it did not
-convert; from
-`-vv` on it adds a trace of the requests, up to `-vvvv`, and `--trace-file`
-writes the trace to a file:
+- Nothing has been imported into a second tenant yet. Every round trip so
+  far went back into the tenant it was exported from, so it is not known
+  whether a tenant accepts the encrypted secrets another tenant stored.
+- A leaf certificate is created with its private key, and a CA certificate
+  gets its key only from a file you name. No certificate is ever updated:
+  one that differs is reported and left.
+- When an object is left out, what names it is left out too, each with a
+  line in the plan. Run the import again after you created the missing
+  object.
+- NAT, PBF, DoS protection, SD-WAN, and packet broker rules cannot be
+  reordered through the API. A new rulebase is created in order; another
+  order among existing rules is reported and left.
+- Three collections are exported and never written: the shared
+  infrastructure settings, URL admin override, and SaaS tenant
+  restrictions.
+- Devices, device onboarding, and licenses are not moved.
+- Six product APIs were built from their specs alone, because the test
+  tenant has no license for them.
 
-```bash
-scmuggler export --tenant lab --out ./snapshot -vv
-scmuggler export --tenant lab --out ./snapshot -vvv --trace-file ./trace.jsonl
-scmuggler import --tenant lab --from ./snapshot -vvvv --trace-file ./trace.jsonl
-```
-
-A trace of `-vv` or `-vvv` holds no config value, but it does hold names, so
-read the file once before you send it. A trace of `-vvvv` holds tenant config;
-use it for your own debugging. No level writes a token.
-[Request tracing](docs/tracing.md) has the details.
+[Limitations](docs/limitations.md) has the full list.
 
 ## Documentation
 
@@ -266,17 +203,15 @@ use it for your own debugging. No level writes a token.
   tested against a real tenant
 - [Snapshot format](docs/snapshot-format.md): the manifest, the collection
   files, and the YAML subset
-- [Collections](docs/collections.md): the collections of the config API,
-  settings objects, and folder and snippet definitions
-- [Tenant-level config](docs/tenant-level.md): AI Security, the other
-  tenant-level products, and the products built from the specs alone
-- [Import safety](docs/import-safety.md): what a plan never contains and how
-  an apply runs
+- [Collections](docs/collections.md): the collections of the config API
+- [Tenant-level config](docs/tenant-level.md): AI Security and the other
+  tenant-level products
+- [Import safety](docs/import-safety.md): what a plan never contains and
+  how an apply runs
 - [Request tracing](docs/tracing.md): the trace flags and what is safe to
   share
 - [Network access](docs/network.md): hosts, TLS, proxies, timeouts, and
   retries
-- [Limitations](docs/limitations.md): the known limits
 
 ## Development
 
@@ -286,7 +221,8 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-The tests open no network connection and need no tenant. About 80 of them
-run export, diff, and import against a model of the API with generated
-rules and objects; they take most of the test time (about 100 s of CPU time,
-spread over the test threads).
+The tests open no network connection and need no tenant.
+
+## License
+
+scmuggler is released under the MIT license. See [LICENSE](LICENSE).

@@ -197,7 +197,7 @@ What differs from the products above:
   holds for a browser user group without a `provider`. The lab tenant's only source is
   `Predefined`; what type a source someone made has was not seen.
 - The ZTNA Connector and the compliance frameworks need `region` in the
-  config file (see [Setup](../README.md#setup)). scmuggler does not look it
+  config file (see [Config file](commands.md#config-file)). scmuggler does not look it
   up; the Aggregate Monitoring APIs list the tenant hierarchy with it.
 - Where a listing names another object by its id, a snapshot holds that
   object's name, and an import puts the id of the target tenant back. A
