@@ -4405,6 +4405,316 @@ mod import_folder {
     }
 }
 
+/// Item 52: an export keeps the stored form of a secret (the command
+/// always does; a test client is told to), a
+/// diff sees a change of it without showing it, and only the import of
+/// such a snapshot sends it.
+mod secrets52 {
+    use super::*;
+
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+    const OTHER: &str =
+        "-AQ==CCCCCCCCCCCCCCCCCCCCCCCCCCC=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=";
+    const RADIUS: &str = "radius-server-profiles";
+
+    fn radius(secret: &str) -> Value {
+        json!({"name": "r", "protocol": {"PAP": {}},
+               "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": secret}]})
+    }
+
+    fn source() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(RADIUS, Home::folder("Mid"), &radius(STORED));
+        sim.seed(
+            "local-users",
+            Home::folder("Mid"),
+            &json!({"name": "u", "password": "********"}),
+        );
+        sim.seed(
+            "bgp-auth-profiles",
+            Home::folder("Mid"),
+            &json!({"name": "typed", "secret": "plain text"}),
+        );
+        sim
+    }
+
+    fn export_keeping(sim: &Sim, out: &Path, keep: bool) -> Result<()> {
+        let mut client = sim.client().with_stored_secrets(keep);
+        export::export_of(&mut client, TSG, out, &[], &[]).map(|_| ())
+    }
+
+    fn all_text(dir: &Path) -> String {
+        let mut text = String::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for entry in std::fs::read_dir(&d).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => dirs.push(path),
+                    false => text.push_str(&std::fs::read_to_string(&path).unwrap()),
+                }
+            }
+        }
+        text
+    }
+
+    fn set_secret(sim: &Sim, secret: &str) {
+        sim.edit(|objects| {
+            for o in objects.iter_mut().filter(|o| o.path.ends_with(RADIUS)) {
+                o.value = radius(secret).as_object().unwrap().clone();
+            }
+        });
+    }
+
+    fn sent_bodies(sim: &Sim) -> String {
+        sim.written()
+            .iter()
+            .filter_map(|w| w.body.as_ref().map(Value::to_string))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_default_export_holds_the_placeholder_and_one_with_secrets_the_stored_form() {
+        let base = Scratch::new("secrets52-export");
+        let sim = source();
+        let plain = base.join("plain");
+        export_keeping(&sim, &plain, false).unwrap();
+        let text = all_text(&plain);
+        assert!(!text.contains("-AQ=="), "{text}");
+        assert!(!text.contains("secrets: kept") && !text.contains(snapshot::SECRETS_MARKER));
+        assert!(text.contains(snapshot::SECRET_PLACEHOLDER));
+
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true).unwrap();
+        let profile =
+            std::fs::read_to_string(kept.join("Mid").join(format!("{RADIUS}.yaml"))).unwrap();
+        assert!(profile.contains(STORED), "{profile}");
+        let manifest = std::fs::read_to_string(kept.join("manifest.yaml")).unwrap();
+        assert!(manifest.contains("secrets: kept\n"), "{manifest}");
+        assert!(manifest.contains(snapshot::SECRETS_MARKER), "{manifest}");
+        // A mask and a text that is no stored form are never kept.
+        let text = all_text(&kept);
+        assert!(
+            !text.contains("********") && !text.contains("plain text"),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches(snapshot::SECRET_PLACEHOLDER).count(),
+            2,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_with_secrets_is_imported_with_them_and_the_plan_shows_none() {
+        let base = Scratch::new("secrets52-import");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true).unwrap();
+        let target = sim.emptied();
+        let done = import_into(&target, &kept, true);
+        done.result.as_ref().unwrap();
+        assert!(
+            !done.out.contains("-AQ==") && !done.notices.contains("-AQ=="),
+            "{}",
+            done.out
+        );
+        assert!(
+            done.out
+                .contains(&format!("+    secret: {}", snapshot::SECRET_SHOWN)),
+            "{}",
+            done.out
+        );
+        assert!(
+            done.out
+                .contains("note: 1 operation(s) send a secret in the form the snapshot holds it"),
+            "{}",
+            done.out
+        );
+        assert!(
+            !done.out.contains("stored by another tenant"),
+            "{}",
+            done.out
+        );
+        let sent = sent_bodies(&target);
+        assert!(sent.contains(STORED), "{sent}");
+        assert!(
+            !sent.contains(snapshot::SECRET_PLACEHOLDER) && !sent.contains("********"),
+            "{sent}"
+        );
+        // The user and the typed secret are still never written.
+        assert!(
+            done.out.contains("? Mid/local-users/u: it holds a secret"),
+            "{}",
+            done.out
+        );
+        assert!(
+            done.out
+                .contains("? Mid/bgp-auth-profiles/typed: it holds a secret"),
+            "{}",
+            done.out
+        );
+        let after = diff_of(&kept, &target);
+        assert!(!after.contains("radius"), "{after}");
+    }
+
+    #[test]
+    fn a_changed_secret_is_a_difference_that_shows_neither_value() {
+        let base = Scratch::new("secrets52-diff");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true).unwrap();
+        assert!(diff_of(&kept, &sim).contains("no differences"));
+        set_secret(&sim, OTHER);
+        let text = diff_of(&kept, &sim);
+        assert!(text.contains(&format!("M Mid/{RADIUS}/r\n")), "{text}");
+        assert!(
+            text.contains(&format!("-    secret: {}", snapshot::SECRET_SHOWN)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("+    secret: {}", snapshot::SECRET_SHOWN_CHANGED)),
+            "{text}"
+        );
+        assert!(!text.contains("-AQ=="), "{text}");
+        let plan = import_into(&sim, &kept, false);
+        assert!(
+            plan.out.contains(&format!("update Mid/{RADIUS}/r\n")),
+            "{}",
+            plan.out
+        );
+        assert!(!plan.out.contains("-AQ=="), "{}", plan.out);
+        assert!(sim.written().is_empty());
+    }
+
+    #[test]
+    fn a_default_snapshot_sees_no_changed_secret_and_sends_none() {
+        let base = Scratch::new("secrets52-default");
+        let sim = source();
+        let plain = base.join("plain");
+        export_keeping(&sim, &plain, false).unwrap();
+        set_secret(&sim, OTHER);
+        assert!(diff_of(&plain, &sim).contains("no differences"));
+        let target = sim.emptied();
+        let done = import_into(&target, &plain, true);
+        done.result.as_ref().unwrap();
+        assert!(
+            done.out
+                .contains(&format!("? Mid/{RADIUS}/r: it holds a secret")),
+            "{}",
+            done.out
+        );
+        assert!(!sent_bodies(&target).contains("-AQ=="));
+    }
+
+    /// A stored form typed into a snapshot that does not say it keeps
+    /// secrets is the placeholder to every reader.
+    #[test]
+    fn a_stored_form_typed_into_a_default_snapshot_is_never_sent() {
+        let base = Scratch::new("secrets52-typed");
+        let sim = source();
+        let plain = base.join("plain");
+        export_keeping(&sim, &plain, false).unwrap();
+        let file = plain.join("Mid").join(format!("{RADIUS}.yaml"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(snapshot::SECRET_PLACEHOLDER));
+        let quoted = format!("\"{}\"", snapshot::SECRET_PLACEHOLDER);
+        let typed = match text.contains(&quoted) {
+            true => text.replace(&quoted, &format!("\"{OTHER}\"")),
+            false => text.replace(snapshot::SECRET_PLACEHOLDER, &format!("\"{OTHER}\"")),
+        };
+        assert!(typed.contains(OTHER), "{typed}");
+        std::fs::write(&file, typed).unwrap();
+        assert!(diff_of(&plain, &sim).contains("no differences"));
+        let target = sim.emptied();
+        let done = import_into(&target, &plain, true);
+        done.result.as_ref().unwrap();
+        assert!(
+            done.out
+                .contains(&format!("? Mid/{RADIUS}/r: it holds a secret")),
+            "{}",
+            done.out
+        );
+        assert!(!sent_bodies(&target).contains("-AQ=="));
+        assert!(!done.out.contains("-AQ=="), "{}", done.out);
+    }
+
+    #[test]
+    fn a_snapshot_with_secrets_and_one_without_compare_without_them() {
+        let base = Scratch::new("secrets52-mixed");
+        let sim = source();
+        let (kept, plain) = (base.join("kept"), base.join("plain"));
+        export_keeping(&sim, &kept, true).unwrap();
+        set_secret(&sim, OTHER);
+        export_keeping(&sim, &plain, false).unwrap();
+        for (a, b) in [(&kept, &plain), (&plain, &kept)] {
+            let mut out = Vec::new();
+            let mut none = |_: &str| -> Result<(ScmClient, String)> { unreachable!() };
+            diff::run_in(
+                a.to_str().unwrap(),
+                b.to_str().unwrap(),
+                &[],
+                &[],
+                &[],
+                &mut none,
+                &mut out,
+            )
+            .unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                text.contains("no differences") && !text.contains("-AQ=="),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_that_was_not_told_to_refuses_a_stored_secret_before_anything_is_sent() {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        let (_, c) = client::collection_named(RADIUS).unwrap();
+        let object = radius(STORED);
+        let e = sim
+            .client()
+            .create_in(c, client::Container::Folder("Mid"), &object)
+            .unwrap_err();
+        assert!(e.to_string().contains("stored secret"), "{e}");
+        assert!(sim.written().is_empty() && sim.asked().is_empty());
+        sim.client()
+            .with_stored_secrets(true)
+            .create_in(c, client::Container::Folder("Mid"), &object)
+            .unwrap();
+        assert_eq!(sim.written().len(), 1);
+        // The placeholder is refused either way.
+        let e = sim
+            .client()
+            .with_stored_secrets(true)
+            .create_in(
+                c,
+                client::Container::Folder("Mid"),
+                &radius(snapshot::SECRET_PLACEHOLDER),
+            )
+            .unwrap_err();
+        assert!(e.to_string().contains("secret field"), "{e}");
+    }
+
+    #[test]
+    fn a_plan_for_another_tenant_says_that_its_secrets_were_stored_elsewhere() {
+        let base = Scratch::new("secrets52-other");
+        let sim = source();
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let plan = import_into(&sim.emptied(), &kept, false);
+        assert!(
+            plan.out.contains("stored by another tenant"),
+            "{}",
+            plan.out
+        );
+    }
+}
+
 // Goes into src/permute.rs, right after `mod import_folder { .. }`.
 /// Bug review of item 50: `import --folder` on a full snapshot against an
 /// import of a real `export --folder` snapshot, by the whole plan text.
@@ -6515,5 +6825,502 @@ mod fix34b {
             "the problem line does not say to change the device's object in the tenant: {text}"
         );
         assert!(!text.contains("007951000"), "{text}");
+    }
+}
+
+/// Bug review of item 52.
+mod rev52_bugs {
+    use super::*;
+
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+    const OTHER: &str =
+        "-AQ==CCCCCCCCCCCCCCCCCCCCCCCCCCC=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=";
+
+    /// A snapshot of the one folder `Mobile Users` that keeps secrets and
+    /// holds `profiles` as its agent profiles, in that order.
+    fn agent_snapshot(dir: &Path, profiles: &[Value]) {
+        let m = snapshot::Manifest {
+            tsg_id: TSG.to_string(),
+            exported_at: "2026-12-23T00:00:00Z".to_string(),
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            folders: vec![snapshot::FolderEntry::plain("Mobile Users")],
+            skipped_folders: Vec::new(),
+            filter: Vec::new(),
+            ordered_collections: vec!["agent-profiles".to_string()],
+            collections: vec!["agent-profiles".to_string()],
+            before_discovery: false,
+            snippets: None,
+            tenant: None,
+            converted_from: None,
+            snippet_filter: Vec::new(),
+            without_predefined: None,
+            secrets_kept: true,
+            files: None,
+        };
+        std::fs::create_dir_all(dir.join("Mobile Users")).unwrap();
+        snapshot::write_manifest(dir, &m).unwrap();
+        snapshot::write_collection(&dir.join("Mobile Users"), "agent-profiles", profiles).unwrap();
+    }
+
+    /// The order listing of a rulebase-like collection prints the key of
+    /// two entries that share a label as JSON, and the key of an entry
+    /// without a name is its whole content. `agent-profiles` is ordered and
+    /// has secret paths, so a stored secret is printed by `diff`.
+    #[test]
+    fn rev52_the_order_listing_of_nameless_entries_prints_no_stored_secret() {
+        let base = Scratch::new("rev52-order");
+        let one = json!({"folder": "Mobile Users", "agent_ui": {"passcode": STORED}});
+        let two = json!({"folder": "Mobile Users", "agent_ui": {"passcode": OTHER}});
+        let (a, b) = (base.join("a"), base.join("b"));
+        agent_snapshot(&a, &[one.clone(), two.clone()]);
+        agent_snapshot(&b, &[two, one]);
+        let mut out = Vec::new();
+        let mut none = |_: &str| -> Result<(ScmClient, String)> { unreachable!() };
+        diff::run_in(
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            &[],
+            &[],
+            &[],
+            &mut none,
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("order changed"), "{text}");
+        assert!(!text.contains("-AQ=="), "{text}");
+    }
+
+    /// In a snapshot that keeps secrets, an object whose secret the API
+    /// lists in another form (a local user) is still left to the user. The
+    /// note must not say that a snapshot never contains a secret.
+    #[test]
+    fn rev52_the_note_for_an_unwritable_secret_does_not_say_a_snapshot_never_holds_one() {
+        let base = Scratch::new("rev52-note");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "local-users",
+            Home::folder("Mid"),
+            &json!({"name": "u", "password": "********"}),
+        );
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &kept, &[], &[]).unwrap();
+        let plan = import_into(&sim.emptied(), &kept, false);
+        assert!(
+            plan.out.contains("? Mid/local-users/u: it holds a secret"),
+            "{}",
+            plan.out
+        );
+        assert!(
+            !plan.out.contains("which a snapshot never contains"),
+            "{}",
+            plan.out
+        );
+    }
+
+    /// `diff tenant:a tenant:b` reads neither side with its stored
+    /// secrets, so two tenants that differ only in a secret compare as
+    /// equal, with no note, while the docs say that `diff` reports a
+    /// changed secret.
+    #[test]
+    fn rev52_two_tenants_that_differ_in_a_secret_are_not_reported_as_equal() {
+        let radius = |secret: &str| {
+            json!({"name": "r", "protocol": {"PAP": {}},
+                   "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": secret}]})
+        };
+        let one = Sim::new(&[("All", ""), ("Mid", "All")]);
+        one.seed(
+            "radius-server-profiles",
+            Home::folder("Mid"),
+            &radius(STORED),
+        );
+        let two = Sim::new(&[("All", ""), ("Mid", "All")]);
+        two.seed(
+            "radius-server-profiles",
+            Home::folder("Mid"),
+            &radius(OTHER),
+        );
+        let mut connect = |name: &str| -> Result<(ScmClient, String)> {
+            Ok(match name {
+                "one" => (one.client(), TSG.to_string()),
+                _ => (two.client(), "999".to_string()),
+            })
+        };
+        let mut out = Vec::new();
+        diff::run_in(
+            "tenant:one",
+            "tenant:two",
+            &[],
+            &[],
+            &[],
+            &mut connect,
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("-AQ=="), "{text}");
+        assert!(
+            text.contains("M Mid/radius-server-profiles/r\n"),
+            "two tenants with different secrets compare as equal:\n{text}"
+        );
+    }
+
+    /// The user docs and the module comment of the plan file still state
+    /// the rules of before item 52.
+    #[test]
+    fn rev52_the_docs_do_not_state_the_secret_rules_of_before() {
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let commands = flat(include_str!("../docs/commands.md"));
+        for stale in [
+            "a value in a secret field is never sent, whatever it is",
+            "`import` cannot see that a secret differs between the snapshot and the tenant",
+            "an update is not planned either when the tenant's object has a secret and the \
+             snapshot's object lacks the field",
+        ] {
+            assert!(!commands.contains(stale), "docs/commands.md: {stale}");
+        }
+        let planfile = flat(&include_str!("planfile.rs").replace("//!", ""));
+        assert!(
+            !planfile.contains("It holds no secret"),
+            "src/planfile.rs says a plan file holds no secret"
+        );
+    }
+}
+
+// Goes into src/permute.rs, after `mod secrets52 { .. }`.
+/// Mutation review of item 52 (stored secrets): what the tests of the
+/// change did not tell from a mutant.
+mod rev52_mut {
+    use super::*;
+
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+    const OTHER: &str =
+        "-AQ==CCCCCCCCCCCCCCCCCCCCCCCCCCC=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=";
+    const RADIUS: &str = "radius-server-profiles";
+
+    fn radius(secret: &str) -> Value {
+        json!({"name": "r", "protocol": {"PAP": {}},
+               "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": secret}]})
+    }
+
+    fn source() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(RADIUS, Home::folder("Mid"), &radius(STORED));
+        sim
+    }
+
+    /// A tenant whose one object with a secret is in a snippet attached to
+    /// `Mid`.
+    fn snippet_source() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet(SNIPPET);
+        sim.attach("Mid", SNIPPET);
+        sim.seed(RADIUS, Home::snippet(SNIPPET), &radius(STORED));
+        sim
+    }
+
+    fn export_keeping(sim: &Sim, out: &Path, keep: bool) {
+        let mut client = sim.client().with_stored_secrets(keep);
+        export::export_of(&mut client, TSG, out, &[], &[]).unwrap();
+    }
+
+    fn set_secret(sim: &Sim, secret: &str) {
+        sim.edit(|objects| {
+            for o in objects.iter_mut().filter(|o| o.path.ends_with(RADIUS)) {
+                o.value = radius(secret).as_object().unwrap().clone();
+            }
+        });
+    }
+
+    fn sent_bodies(sim: &Sim) -> String {
+        sim.written()
+            .iter()
+            .filter_map(|w| w.body.as_ref().map(Value::to_string))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Puts `secret` in place of the placeholder in a collection file.
+    fn type_secret(file: &Path, secret: &str) {
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(text.contains(snapshot::SECRET_PLACEHOLDER), "{text}");
+        let quoted = format!("\"{}\"", snapshot::SECRET_PLACEHOLDER);
+        let typed = match text.contains(&quoted) {
+            true => text.replace(&quoted, &format!("\"{secret}\"")),
+            false => text.replace(snapshot::SECRET_PLACEHOLDER, &format!("\"{secret}\"")),
+        };
+        assert!(typed.contains(secret), "{typed}");
+        std::fs::write(file, typed).unwrap();
+    }
+
+    /// `diff a b` of two snapshot directories.
+    fn diff_dirs(a: &Path, b: &Path) -> String {
+        let mut out = Vec::new();
+        let mut none = |_: &str| -> Result<(ScmClient, String)> { unreachable!() };
+        diff::run_in(
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            &[],
+            &[],
+            &[],
+            &mut none,
+            &mut out,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn limits(brief: bool) -> Limits<'static> {
+        Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief,
+            folders: &[],
+            exact_folders: false,
+        }
+    }
+
+    /// The command's own client is the only place that asks for stored
+    /// secrets in an export, and no test can call it without a tenant, so
+    /// the line is pinned in the source.
+    #[test]
+    fn rev52_mut_the_export_command_asks_for_stored_secrets() {
+        let source = include_str!("export.rs");
+        let start = source.find("\npub fn run(").expect("export::run");
+        let end = start
+            + source[start..]
+                .find("\n}\n")
+                .expect("the end of export::run");
+        let run = &source[start..end];
+        assert!(run.contains("ScmClient::connect(tenant)"), "{run}");
+        assert!(run.contains(".with_stored_secrets(true)"), "{run}");
+    }
+
+    /// The objects of a snippet keep their stored secrets in an export
+    /// that keeps them, as the objects of a folder do.
+    #[test]
+    fn rev52_mut_an_export_keeps_the_stored_secrets_of_a_snippet_too() {
+        let base = Scratch::new("rev52-mut-snippet-export");
+        let sim = snippet_source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        let file = kept
+            .join("snippets")
+            .join(SNIPPET)
+            .join(format!("{RADIUS}.yaml"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(STORED), "{text}");
+        assert!(diff_of(&kept, &sim).contains("no differences"));
+        let plain = base.join("plain");
+        export_keeping(&sim, &plain, false);
+        let file = plain
+            .join("snippets")
+            .join(SNIPPET)
+            .join(format!("{RADIUS}.yaml"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !text.contains("-AQ==") && text.contains(snapshot::SECRET_PLACEHOLDER),
+            "{text}"
+        );
+    }
+
+    /// A stored form typed into the snippet file of a snapshot that does
+    /// not say it keeps secrets is the placeholder to `diff` and `import`.
+    #[test]
+    fn rev52_mut_a_stored_form_typed_into_a_snippet_file_of_a_default_snapshot_is_hidden() {
+        let base = Scratch::new("rev52-mut-snippet-typed");
+        let sim = snippet_source();
+        let plain = base.join("plain");
+        export_keeping(&sim, &plain, false);
+        let file = plain
+            .join("snippets")
+            .join(SNIPPET)
+            .join(format!("{RADIUS}.yaml"));
+        type_secret(&file, OTHER);
+        let text = diff_of(&plain, &sim);
+        assert!(
+            text.contains("no differences") && !text.contains("-AQ=="),
+            "{text}"
+        );
+        let target = sim.emptied();
+        let done = import_into(&target, &plain, true);
+        done.result.as_ref().unwrap();
+        assert!(!done.out.contains("-AQ=="), "{}", done.out);
+        assert!(!sent_bodies(&target).contains("-AQ=="));
+    }
+
+    /// A snapshot without `secrets: kept` hands out no stored form, also
+    /// one typed into it, when the other side keeps secrets.
+    #[test]
+    fn rev52_mut_a_stored_form_typed_into_a_default_snapshot_is_hidden_from_a_snapshot_with_secrets(
+    ) {
+        let base = Scratch::new("rev52-mut-typed-mixed");
+        let sim = source();
+        let (kept, plain) = (base.join("kept"), base.join("plain"));
+        export_keeping(&sim, &kept, true);
+        export_keeping(&sim, &plain, false);
+        type_secret(&plain.join("Mid").join(format!("{RADIUS}.yaml")), OTHER);
+        for (a, b) in [(&kept, &plain), (&plain, &kept)] {
+            let text = diff_dirs(a, b);
+            assert!(
+                text.contains("no differences") && !text.contains("-AQ=="),
+                "{text}"
+            );
+        }
+    }
+
+    /// The body `diff` prints for an object without a name shows no
+    /// stored secret.
+    #[test]
+    fn rev52_mut_the_printed_body_of_a_nameless_object_shows_no_stored_secret() {
+        let base = Scratch::new("rev52-mut-nameless");
+        let sim = source();
+        let (a, b) = (base.join("a"), base.join("b"));
+        export_keeping(&sim, &a, true);
+        export_keeping(&sim, &b, true);
+        let file = b.join("Mid").join(format!("{RADIUS}.yaml"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("  name: r\n"), "{text}");
+        std::fs::write(&file, text.replace("  name: r\n", "")).unwrap();
+        let text = diff_dirs(&a, &b);
+        assert!(
+            text.contains(&format!("A Mid/{RADIUS}/(no name)\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("  +    secret: {}\n", snapshot::SECRET_SHOWN)),
+            "{text}"
+        );
+        assert!(!text.contains("-AQ=="), "{text}");
+    }
+
+    /// The short plan shows a changed secret as a change and prints
+    /// neither value, the note counts an update that sends a secret, and
+    /// the update is sent with the snapshot's stored form.
+    #[test]
+    fn rev52_mut_an_update_of_a_secret_is_shown_without_it_in_both_plan_forms_and_sent() {
+        let base = Scratch::new("rev52-mut-update");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        set_secret(&sim, OTHER);
+        for brief in [true, false] {
+            let (mut out, mut notices) = (Vec::new(), Vec::new());
+            import::run_for(
+                "x",
+                kept.to_str().unwrap(),
+                &limits(brief),
+                Mode::DryRun,
+                &mut connect_to(&sim),
+                &mut out,
+                &mut notices,
+            )
+            .unwrap();
+            let text = String::from_utf8(out).unwrap() + &String::from_utf8(notices).unwrap();
+            assert!(!text.contains("-AQ=="), "brief {brief}: {text}");
+            assert!(
+                text.contains(&format!("-    secret: {}", snapshot::SECRET_SHOWN)),
+                "brief {brief}: {text}"
+            );
+            assert!(
+                text.contains(&format!("+    secret: {}", snapshot::SECRET_SHOWN_CHANGED)),
+                "brief {brief}: {text}"
+            );
+            assert!(
+                text.contains(
+                    "note: 1 operation(s) send a secret in the form the snapshot holds it"
+                ),
+                "brief {brief}: {text}"
+            );
+        }
+        assert!(sim.written().is_empty());
+        let done = import_into(&sim, &kept, true);
+        done.result.as_ref().unwrap();
+        assert!(!done.out.contains("-AQ=="), "{}", done.out);
+        let sent = sent_bodies(&sim);
+        assert!(sent.contains(STORED) && !sent.contains(OTHER), "{sent}");
+        assert!(diff_of(&kept, &sim).contains("no differences"));
+    }
+
+    /// A snapshot with secrets that is imported into a folder of another
+    /// name (`--map-folder`) still sends them.
+    #[test]
+    fn rev52_mut_a_renamed_folder_of_a_snapshot_with_secrets_keeps_them() {
+        let base = Scratch::new("rev52-mut-renamed");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        let target = Sim::new(&[("All", ""), ("Other", "All")]);
+        let map = ["Mid=Other".to_string()];
+        let limits = Limits {
+            map_folders: &map,
+            ..limits(false)
+        };
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        import::run_for(
+            "x",
+            kept.to_str().unwrap(),
+            &limits,
+            Mode::Apply(Consent::Yes),
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(&format!("create Other/{RADIUS}/r")), "{out}");
+        assert!(!out.contains("-AQ=="), "{out}");
+        assert!(sent_bodies(&target).contains(STORED));
+    }
+
+    /// A plan saved from a snapshot with secrets (`--plan-out`) is sent
+    /// with them by `--apply-plan`, and neither run prints one.
+    #[test]
+    fn rev52_mut_a_saved_plan_of_a_snapshot_with_secrets_is_sent_with_them() {
+        let base = Scratch::new("rev52-mut-saved");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        let target = sim.emptied();
+        let path = base.join("plan.json");
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        import::run_saving(
+            "x",
+            kept.to_str().unwrap(),
+            &limits(false),
+            Mode::DryRun,
+            Some(&path),
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        )
+        .unwrap();
+        assert!(target.written().is_empty());
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        import::run_saved(
+            "x",
+            &path,
+            Consent::Yes,
+            false,
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap() + &String::from_utf8(notices).unwrap();
+        assert!(!text.contains("-AQ=="), "{text}");
+        assert!(
+            text.contains(&format!("+    secret: {}", snapshot::SECRET_SHOWN)),
+            "{text}"
+        );
+        assert!(sent_bodies(&target).contains(STORED));
+        assert!(diff_of(&kept, &target).contains("no differences"));
     }
 }

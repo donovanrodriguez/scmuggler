@@ -505,7 +505,7 @@ pub type TenantIds = BTreeMap<(&'static str, &'static str, String), scope::Known
 fn body(c: &Collection, value: &Value) -> Option<Value> {
     // `canonicalize` leaves out an object of the predefined catalog in a
     // collection that drops such objects, which no write may carry.
-    let mut body = snapshot::canonicalize(vec![value.clone()], c).pop()?;
+    let mut body = snapshot::canonicalize_keeping(vec![value.clone()], c, true).pop()?;
     if let Some(fields) = body.as_object_mut() {
         for key in NOT_WRITTEN {
             fields.remove(*key);
@@ -2269,8 +2269,9 @@ fn plan_pass(
         let unwritable = |body: &Value| {
             if snapshot::has_secret_field(body, c.secrets) {
                 return Some(format!(
-                    "{label}: it holds a secret, which a snapshot never contains, so a write \
-                     would be incomplete; not planned (create or change it by hand)"
+                    "{label}: it holds a secret that the snapshot does not have in a form that \
+                     can be sent, so a write would be incomplete; not planned (create or change \
+                     it by hand)"
                 ));
             }
             client::write_refusal_in(c, container_of(&at.folder), body).map(|why| {
@@ -5065,8 +5066,9 @@ fn plan_tenant_api(
             }
             if c.has_secret(wanted) {
                 notes.push(format!(
-                    "{label}: it holds a secret, which a snapshot never contains, so a write \
-                     would be incomplete; not planned (create or change it by hand)"
+                    "{label}: it holds a secret that the snapshot does not have in a form that \
+                     can be sent, so a write would be incomplete; not planned (create or change \
+                     it by hand)"
                 ));
                 continue;
             }
@@ -6067,7 +6069,7 @@ pub fn render(plan: &Plan) -> String {
                     folder_place(at),
                     reduced.unwrap_or_default()
                 ));
-                out.push_str(&indented(&yaml::emit(body), "+"));
+                out.push_str(&indented(&yaml::emit(&snapshot::masked(body)), "+"));
             }
             Op::Complete {
                 at,
@@ -6081,7 +6083,9 @@ pub fn render(plan: &Plan) -> String {
                     folder_place(at),
                     shown_left_out(left_out)
                 ));
-                let text = linediff::unified(&yaml::emit(before), &yaml::emit(body), CONTEXT_LINES);
+                let (before, body) = snapshot::shown_pair(before, body);
+                let text =
+                    linediff::unified(&yaml::emit(&before), &yaml::emit(&body), CONTEXT_LINES);
                 out.push_str(&indented(&text, ""));
             }
             Op::Update {
@@ -6089,7 +6093,9 @@ pub fn render(plan: &Plan) -> String {
             } => {
                 counts[1] += 1;
                 out.push_str(&format!("update {label}{}\n", folder_place(at)));
-                let text = linediff::unified(&yaml::emit(before), &yaml::emit(body), CONTEXT_LINES);
+                let (before, body) = snapshot::shown_pair(before, body);
+                let text =
+                    linediff::unified(&yaml::emit(&before), &yaml::emit(&body), CONTEXT_LINES);
                 out.push_str(&indented(&text, ""));
             }
             Op::Move { to, .. } => {
@@ -6280,7 +6286,8 @@ pub fn render_brief(plan: &Plan) -> String {
                 }
                 _ => continue,
             };
-            let text = linediff::unified(&yaml::emit(before), &yaml::emit(body), CONTEXT_LINES);
+            let (before, body) = snapshot::shown_pair(before, body);
+            let text = linediff::unified(&yaml::emit(&before), &yaml::emit(&body), CONTEXT_LINES);
             for line in text.lines() {
                 out.push_str(&format!("      {}\n", printable(line)));
             }
@@ -7072,7 +7079,11 @@ pub fn run_saving(
         predefined: limits.with_predefined || snap.manifest().without_predefined.is_none(),
     }
     .with_snippets(limited);
-    let (mut client, tsg_id) = connect(tenant_name)?;
+    let (client, tsg_id) = connect(tenant_name)?;
+    // A snapshot with stored secrets is compared with the tenant's stored
+    // secrets, and only its import may send that form.
+    let keeps_secrets = snap.keeps_secrets();
+    let mut client = client.with_stored_secrets(keeps_secrets);
     // A tenant-level API the snapshot does not hold has nothing to compare
     // and nothing to plan, and its listing can be long (the application
     // catalog of the browser), so it is not read, also when `--tenant-api`
@@ -7093,7 +7104,8 @@ pub fn run_saving(
     let ids = std::mem::take(&mut pulled.ids);
     let tree = std::mem::take(&mut pulled.tree);
     let mut live = Snapshot::pulled(&format!("tenant:{tenant_name}"), pulled)
-        .asked_for_folders(!wanted.is_empty());
+        .asked_for_folders(!wanted.is_empty())
+        .secrets_as(keeps_secrets);
     let snap = snap.with_config_names(&listed_names(&renames, live.manifest()))?;
     // A target given by its config name is defined under its listed name.
     let listed: Vec<(String, String)> = renames
@@ -7134,6 +7146,7 @@ pub fn run_saving(
         live = live.with_snippet_rules(read);
         plan = plan_with(&live, &snap, &ids, &tree, scope, over)?;
     }
+    note_stored_secrets(&mut plan);
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
     }
@@ -7152,6 +7165,38 @@ pub fn run_saving(
         return Ok(());
     }
     finish(&plan, mode, &mut client, limits.brief, None, out, notices)
+}
+
+/// True for an operation whose body carries a secret in its stored form.
+fn sends_stored_secret(op: &Op) -> bool {
+    match op {
+        Op::Create { body, .. } | Op::Update { body, .. } | Op::Complete { body, .. } => {
+            snapshot::holds_stored_secret(body)
+        }
+        _ => false,
+    }
+}
+
+/// Says in the plan how many operations send a stored secret, and that
+/// another tenant stored them when the snapshot is not of the target.
+fn note_stored_secrets(plan: &mut Plan) {
+    let sending = plan.ops.iter().filter(|op| sends_stored_secret(op)).count();
+    if sending == 0 {
+        return;
+    }
+    plan.info.push(format!(
+        "{sending} operation(s) send a secret in the form the snapshot holds it; the plan \
+         shows `{}` in its place",
+        snapshot::SECRET_SHOWN
+    ));
+    if plan.source.1 != plan.target.1 {
+        plan.info.push(
+            "the snapshot's secrets were stored by another tenant, and it was never verified \
+             that a tenant can read a secret another tenant stored; check each of these objects \
+             after the import"
+                .to_string(),
+        );
+    }
 }
 
 /// Seconds since the Unix epoch.
@@ -7202,8 +7247,11 @@ pub fn run_saved(
     if let Some(why) = crate::planfile::too_old(claimed, now_secs()) {
         bail!("{why}. Nothing was sent to the tenant");
     }
-    let (mut client, tsg_id) = connect(tenant_name)?;
+    let (client, tsg_id) = connect(tenant_name)?;
     let saved = crate::planfile::decode(&text, &client.plan_key()).with_context(in_file)?;
+    // The file is signed, so a stored secret in it was planned from a
+    // snapshot that holds secrets.
+    let mut client = client.with_stored_secrets(saved.plan.ops.iter().any(sends_stored_secret));
     if let Some(why) = crate::planfile::too_old(saved.planned_at, now_secs()) {
         bail!("{why}. Nothing was sent to the tenant");
     }
@@ -7376,6 +7424,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            secrets_kept: false,
             files: None,
         }
     }
@@ -11372,6 +11421,7 @@ mod tests {
         fn rev43_mut_the_note_about_predefined_content_is_kept_and_shown() {
             let without = Manifest {
                 without_predefined: Some(vec!["shipped".to_string()]),
+                secrets_kept: false,
                 ..manifest("tsg-src", &["Shared"])
             };
             let wanted = side_with("snap", without, Vec::new()).0;
@@ -16034,8 +16084,8 @@ mod tests {
             let note = match never {
                 true => format!("? {f}/{}/{name}: scmuggler never writes {}", c.name, c.name),
                 false => format!(
-                    "? {f}/{}/{name}: it holds a secret, which a snapshot never contains, so a \
-                     write would be incomplete; not planned",
+                    "? {f}/{}/{name}: it holds a secret that the snapshot does not have in a \
+                     form that can be sent, so a write would be incomplete; not planned",
                     c.name
                 ),
             };
@@ -16607,6 +16657,7 @@ mod tests {
                 converted_from: Some("panorama".to_string()),
                 snippet_filter: Vec::new(),
                 without_predefined: None,
+                secrets_kept: false,
                 files: None,
                 ..manifest("tsg-src", &[F])
             };
@@ -17588,6 +17639,7 @@ mod tests {
                 converted_from: Some("panorama".to_string()),
                 snippet_filter: Vec::new(),
                 without_predefined: None,
+                secrets_kept: false,
                 files: None,
                 ..manifest("tsg-src", &["All", F])
             };
@@ -24170,6 +24222,65 @@ mod tests {
         }
     }
 
+    /// Security review of item 52 (stored secrets). Each test fails as
+    /// long as the finding it names stands.
+    mod rev52_sec {
+        use super::item_26::{exported, lab, Edit};
+        use super::*;
+
+        const STORED: &str =
+            "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+
+        /// Tenant-level secrets are not part of item 52: a snapshot holds
+        /// the placeholder there and an object with a value at such a path
+        /// is never written. A text in the stored form, typed into the
+        /// tenant-level file of any snapshot (this one has no
+        /// `secrets: kept`), is no longer taken for a secret by
+        /// `TenantCollection::has_secret`, so the planner plans the write
+        /// where it printed the note before.
+        #[test]
+        fn rev52_sec_a_stored_form_typed_into_a_tenant_level_file_is_never_planned() {
+            let base = Scratch::new("rev52-sec-tenant-level");
+            let snap = exported(&base, "log-forwarding", &[], "tsg-src");
+            let file = snap.join("tenant/log-forwarding/syslog-profiles.yaml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains(snapshot::SECRET_PLACEHOLDER), "{text}");
+            assert!(!std::fs::read_to_string(snap.join("manifest.yaml"))
+                .unwrap()
+                .contains("secrets:"));
+            let quoted = format!("\"{}\"", snapshot::SECRET_PLACEHOLDER);
+            let stored = format!("\"{STORED}\"");
+            let edited = match text.contains(&quoted) {
+                true => text.replace(&quoted, &stored),
+                false => text.replace(snapshot::SECRET_PLACEHOLDER, &stored),
+            };
+            std::fs::write(&file, edited).unwrap();
+            // The tenant lacks the profile, so the import would create it.
+            let gone: Vec<Edit> = vec![("syslog-profiles", Box::new(|items| items.clear()))];
+            let (importer, t) = lab("log-forwarding", &gone);
+            t.respond_api(
+                "log-forwarding",
+                201,
+                "\"00000000-0000-0000-0000-0000000000e9\"",
+            );
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            let sent: Vec<_> = t
+                .api_requests("log-forwarding")
+                .iter()
+                .filter(|r| r.method != Method::Get)
+                .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                .collect();
+            assert!(
+                out.contains(
+                    "? tenant log-forwarding/syslog-profiles/example-syslog: it holds a secret"
+                ) && sent.is_empty()
+                    && result.is_ok(),
+                "result: {:?}\nsent: {sent:?}\n{out}",
+                result.as_ref().map_err(|e| format!("{e:#}"))
+            );
+        }
+    }
+
     /// The product APIs of item 26: plans and applies through the fake
     /// transport.
     mod item_26 {
@@ -24591,8 +24702,8 @@ mod tests {
             result.unwrap();
             assert!(
                 out.contains(
-                    "? tenant log-forwarding/syslog-profiles/example-syslog: it holds a secret, \
-                     which a snapshot never contains"
+                    "? tenant log-forwarding/syslog-profiles/example-syslog: it holds a secret \
+                     that the snapshot does not have in a form that can be sent"
                 ),
                 "{out}"
             );
@@ -25277,8 +25388,8 @@ mod tests {
                     "create tenant adns/connection-sources/example-new-source\n",
                     "+profile_id: example-profile\n",
                     "delete tenant adns/misconfigured-domains/typo.example.com\n",
-                    "? tenant adns/edls/example-edl: it holds a secret, which a snapshot never \
-                     contains, so a write would be incomplete; not planned",
+                    "? tenant adns/edls/example-edl: it holds a secret that the snapshot does not have in a form that \
+                     can be sent, so a write would be incomplete; not planned",
                     "? tenant adns/profiles/example-default-profile: a predefined or default DNS \
                      profile, which scmuggler never changes; not planned\n",
                     "? tenant adns/security-policy-rules/example-rule: scmuggler never changes a \
@@ -29681,6 +29792,94 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Mutation review of item 52 (stored secrets): the update that
+    /// completes a create in two steps.
+    mod rev52_mut {
+        use super::*;
+
+        const STORED: &str =
+            "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+
+        /// A create without its routes and the update that adds them, for
+        /// an object that holds a stored secret next to them.
+        fn two_steps() -> Plan {
+            let whole = json!({"name": "lr", "password": STORED, "routes": ["other"]});
+            let reduced = json!({"name": "lr", "password": STORED});
+            plan_of(vec![
+                Op::Create {
+                    at: at("logical-routers", "lr"),
+                    body: reduced.clone(),
+                },
+                Op::Complete {
+                    at: at("logical-routers", "lr"),
+                    left_out: vec![("routes", vec!["other".to_string()])],
+                    before: reduced,
+                    body: whole,
+                },
+            ])
+        }
+
+        #[test]
+        fn rev52_mut_the_completing_update_of_a_plan_shows_no_stored_secret() {
+            let plan = two_steps();
+            for (form, text) in [("full", render(&plan)), ("short", render_brief(&plan))] {
+                assert!(!text.contains("-AQ=="), "{form}: {text}");
+                assert!(
+                    text.contains(&format!("password: {}", snapshot::SECRET_SHOWN)),
+                    "{form}: {text}"
+                );
+                assert!(
+                    !text.contains(snapshot::SECRET_SHOWN_CHANGED),
+                    "{form}: {text}"
+                );
+            }
+        }
+
+        #[test]
+        fn rev52_mut_the_note_counts_every_kind_of_operation_that_sends_a_stored_secret() {
+            let mut plan = two_steps();
+            note_stored_secrets(&mut plan);
+            assert!(
+                plan.info[0].starts_with("2 operation(s) send a secret"),
+                "{:?}",
+                plan.info
+            );
+            assert!(
+                plan.info
+                    .iter()
+                    .any(|i| i.contains("stored by another tenant")),
+                "{:?}",
+                plan.info
+            );
+            let update = Op::Update {
+                at: at("logical-routers", "lr"),
+                id: "11111111-2222-3333-4444-555555555555".to_string(),
+                before: json!({"name": "lr", "password": "<secret not exported>"}),
+                body: json!({"name": "lr", "password": STORED}),
+            };
+            let delete = Op::Delete {
+                at: at("logical-routers", "gone"),
+                id: "11111111-2222-3333-4444-555555555556".to_string(),
+            };
+            let mut plan = plan_of(vec![update, delete]);
+            plan.target.1 = plan.source.1.clone();
+            note_stored_secrets(&mut plan);
+            assert_eq!(plan.info.len(), 1, "{:?}", plan.info);
+            assert!(
+                plan.info[0].starts_with("1 operation(s) send a secret"),
+                "{:?}",
+                plan.info
+            );
+            // A plan that sends none says nothing.
+            let mut plan = plan_of(vec![Op::Create {
+                at: at("tags", "t"),
+                body: json!({"name": "t"}),
+            }]);
+            note_stored_secrets(&mut plan);
+            assert!(plan.info.is_empty(), "{:?}", plan.info);
         }
     }
 }

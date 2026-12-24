@@ -97,8 +97,9 @@ command again with `-vvv --trace-file <FILE>` and send that file.
 A trace of `-vvvv` holds tenant config, and scmuggler prints one warning that
 says so. These values are replaced by `<hidden>`:
 
-- Every value at a place scmuggler knows as a secret, the same places a
-  snapshot holds `<secret not exported>` at. The request URL says which
+- Every value at a place scmuggler knows as a secret, the places a
+  snapshot holds a stored secret or `<secret not exported>` at, and every
+  text in the stored form of a secret wherever a server echoes it. The request URL says which
   collection a body belongs to. For a URL scmuggler does not know, the
   secret places of every collection are hidden.
 - The value under every key whose name contains `secret`, `password`,

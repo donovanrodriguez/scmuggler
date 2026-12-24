@@ -111,7 +111,9 @@ What the lab tenant showed for these collections:
   lists them for every folder, so a segment that is defined in a lower
   folder is not exported.
 
-These fields hold a secret and are written as `<secret not exported>`:
+These fields hold a secret. A value the API lists in its stored form
+(`-AQ==...`) is kept, and any other value there is written as
+`<secret not exported>`:
 
 | Collection | Fields |
 |---|---|

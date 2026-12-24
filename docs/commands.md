@@ -133,9 +133,10 @@ snippets were read for more than their rules it sent 2,086 requests in about
 The API's rate limit is not documented; no request was refused for its rate
 in these runs. Lower the number if you see `retrying` lines.
 
-A snapshot never holds a secret. The API returns passwords and keys in a
-hashed or encrypted form, and export writes `<secret not exported>` in their
-place. [Collections](collections.md) says which fields this covers.
+A snapshot holds the secrets the API lists in its stored, encrypted form
+(see [Secrets](#secrets)). Any other value in a secret field is written as
+`<secret not exported>`. [Collections](collections.md) says which fields
+are secret fields.
 
 An export of every folder also reads the config that belongs to no folder.
 That is the AI Security (Prisma AIRS) config, written to
@@ -346,6 +347,44 @@ An export limited with `--folder` or `--collection` reads the tenant's
 snippets listing as well (one more request), because that listing says which
 snippets are predefined.
 
+### Secrets
+
+An export keeps the secrets of folder and snippet objects in the form SCM
+stores them, a string that starts with `-AQ==`. They sit in the collection
+files like every other field.
+
+On a lab tenant the API listed that form for the secrets of RADIUS, TACACS+,
+and LDAP server profiles, BGP auth profiles, and the pre-shared key of an
+IKE gateway, and it stored the form unchanged when a create or an update
+sent it back. So a snapshot can restore them:
+
+- `diff` of a snapshot against its tenant reports a changed secret as a
+  modified object. The output shows `<secret>` and `<secret, changed>` in
+  place of the values.
+- `import` creates and updates objects that hold a secret and sends the
+  stored form. The plan says how many operations do so.
+
+What is not exported:
+
+- A value the API lists in another form becomes `<secret not exported>`,
+  and `import` leaves such an object to you with a note. The password of a
+  local user is one: the listing shows asterisks, and the hash the API gives
+  for a single user is not accepted back as a password.
+- The private key of a certificate. The API's certificate export returned
+  the certificate without its key on the lab tenant, and its PKCS12 export
+  failed. The certificate itself is in `certificates.yaml`.
+- Secrets of tenant-level products (log forwarding tokens, Prisma SD-WAN
+  keys, and the like).
+
+The stored form is accepted by the API in place of the secret and holds an
+unsalted SHA-1 of it, so a snapshot is as sensitive as the tenant's config.
+Whether one tenant can read a secret that another tenant stored was never
+tested; an import into another tenant says so in its plan.
+
+A snapshot from an earlier version holds `<secret not exported>` in those
+places and is read as before. A scmuggler from before this change refuses a
+snapshot that holds secrets.
+
 ### Licensed products and --tenant-api
 
 Before it reads the tenant-level products, an export (and a tenant side of
@@ -450,8 +489,10 @@ a comparison of nothing does not read as `no differences`. Without
 other side holds and the tenant-level config, so a snapshot from an older
 version is compared for what it has. `--jobs` works as for `export`.
 
-`diff` cannot see a changed secret. Both sides hold `<secret not exported>`
-where a password or key is, so two objects that differ only in a secret
+`diff` reports a changed secret as a modified object and prints `<secret>`
+and `<secret, changed>` in place of the values. Against a snapshot from an
+earlier version, which holds `<secret not exported>` where a password or key
+is, secrets are not compared, so two objects that differ only in a secret
 compare as equal.
 
 `A` is an object only the second side has, `D` one only the first side has,
@@ -954,17 +995,15 @@ may delete, because the delete check needs them. A snapshot that holds
 when the snapshot itself is small or old, because any object can carry a
 tag. `--jobs N` works as for `export`.
 
-Two kinds of object are never written. An object that holds a secret (a local
-user, a server profile with a bind password or shared secret, an IKE gateway
-with a pre-shared key, and so on) gets a `?` line for a create or an update,
-because the snapshot holds `<secret not exported>` where the secret was and
-scmuggler does not send that text as a value. Create or change such an object
-by hand. A delete of one is planned like any other. The same holds when you
-type a secret into a snapshot file: a value in a secret field is never sent,
-whatever it is, and an update is not planned either when the tenant's object
-has a secret and the snapshot's object lacks the field, because the update
-would remove it. `import` cannot see that a secret differs between the
-snapshot and the tenant. Certificates are never written at all, because a
+Two kinds of object are never written. An object whose snapshot copy holds
+`<secret not exported>` (a local user, any object in a snapshot from an
+earlier version, a secret the API lists in a form it does not take back)
+gets a `?` line for a create or an update, because scmuggler does not send
+that text as a value. An object whose secret the snapshot holds in the
+stored form is written with it. Create or change the others
+by hand. A delete of one is planned like any other. A value typed into a
+secret field of a snapshot file is never sent unless it is in the stored
+form and the snapshot is one that holds secrets. Certificates are never written at all, because a
 certificate comes with a private key that no listing returns.
 
 About half of the collections know the folder `Shared` only under the name

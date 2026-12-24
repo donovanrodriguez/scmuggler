@@ -238,6 +238,35 @@ pub const PREDEFINED_MARKER: &str = "Without_Predefined";
 /// never exported.
 pub const FILES_MARKER: &str = "Empty_Files_Left_Out";
 
+/// The `api` of the `tenant` entry that every manifest with `secrets: kept`
+/// holds. As the markers above, it is no plain name, so a scmuggler that
+/// does not know the key refuses the manifest: its export would put the
+/// placeholder over the stored secrets, and its `diff` would print them.
+pub const SECRETS_MARKER: &str = "Secrets_Kept";
+
+/// The value of the manifest key `secrets` in a snapshot that holds the
+/// stored form of secrets (every export keeps them). The key has no other
+/// value.
+pub const SECRETS_KEPT: &str = "kept";
+
+/// How the config API lists a secret it stores encrypted. Seen live on
+/// 2026-12-23: a create and a PUT that carry this form store it unchanged.
+pub const STORED_SECRET_PREFIX: &str = "-AQ==";
+
+/// True for a string in the stored form of a secret: the prefix and then
+/// base64 text. No other form at a secret path is ever kept or sent.
+pub fn is_stored_secret(v: &Value) -> bool {
+    v.as_str()
+        .and_then(|s| s.strip_prefix(STORED_SECRET_PREFIX))
+        .is_some_and(|rest| {
+            rest.len() >= 28
+                && rest.len() <= 4096
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        })
+}
+
 /// The value of the manifest key `predefined` in a snapshot that leaves
 /// out what SCM ships with. The key has no other value.
 pub const PREDEFINED_LEFT_OUT: &str = "left_out";
@@ -393,6 +422,11 @@ pub struct Manifest {
     /// content: one written with `--with-predefined`, by a version from
     /// before the key, or by `convert`.
     pub without_predefined: Option<Vec<String>>,
+    /// True for a snapshot that holds secrets in the form the API stores
+    /// them (an export; key `secrets: kept` with the marker
+    /// `SECRETS_MARKER`). Only such a snapshot is read with those values,
+    /// and only its import sends them.
+    pub secrets_kept: bool,
     /// `Some` for a snapshot that writes a collection file only when it
     /// holds an item (the default since the change after item 34), with the
     /// path of every collection file it wrote (`<dir>/<collection>.yaml`
@@ -475,6 +509,10 @@ impl Manifest {
             m.insert("files".into(), strings(files));
             markers.push(marker(FILES_MARKER));
         }
+        if self.secrets_kept {
+            m.insert("secrets".into(), SECRETS_KEPT.into());
+            markers.push(marker(SECRETS_MARKER));
+        }
         let tenant: Option<Vec<TenantEntry>> = match (&self.tenant, markers.is_empty()) {
             (t, true) => t.clone(),
             (Some(t), false) => Some(t.iter().cloned().chain(markers).collect()),
@@ -510,7 +548,15 @@ impl Manifest {
             .get("folders")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|e| e.as_str().is_some()));
-        let (tenant, [marked, limited, without, listed]) = tenant_from(v)?;
+        let (tenant, [marked, limited, without, listed, kept]) = tenant_from(v)?;
+        let secrets_kept = match v.get("secrets") {
+            None => false,
+            Some(mode) if mode.as_str() == Some(SECRETS_KEPT) => true,
+            Some(_) => bail!(
+                "\"secrets\" has a value this version of scmuggler does not know (it knows \
+                 `{SECRETS_KEPT}`)"
+            ),
+        };
         let without_predefined = match (v.get("predefined"), v.get("predefined_snippets")) {
             (None, None) => None,
             (None, Some(_)) => bail!(
@@ -541,6 +587,7 @@ impl Manifest {
         let m = Manifest {
             without_predefined,
             files,
+            secrets_kept,
             snippet_filter: match v.get("snippet_filter") {
                 None => Vec::new(),
                 Some(list) => {
@@ -647,6 +694,23 @@ impl Manifest {
             ),
             _ => {}
         }
+        if m.secrets_kept && m.converted_from.is_some() {
+            bail!(
+                "the manifest has `secrets` and `converted_from`; a converted snapshot holds no \
+                 secret that SCM stored"
+            );
+        }
+        match (m.secrets_kept, kept) {
+            (true, false) => bail!(
+                "the manifest has `secrets` and lacks the `tenant` entry `{SECRETS_MARKER}` \
+                 that every snapshot with secrets holds; export again"
+            ),
+            (false, true) => bail!(
+                "the manifest has the `tenant` entry `{SECRETS_MARKER}` and lacks `secrets`, so \
+                 it cannot be told whether the snapshot holds stored secrets; export again"
+            ),
+            _ => {}
+        }
         check_folders(&m.folders)?;
         check_snippets(&m)?;
         check_tenant(&m)?;
@@ -719,9 +783,9 @@ impl Manifest {
 /// with `--snippet` (`SNIPPET_MARKER`) and the one of an export without
 /// predefined content (`PREDEFINED_MARKER`) after it, in the order of
 /// `MARKERS`; a list that held only markers reads as no `tenant` key.
-fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 4])> {
+fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 5])> {
     let Some(list) = v.get("tenant") else {
-        return Ok((None, [false; 4]));
+        return Ok((None, [false; 5]));
     };
     let shape = "a mapping with a string \"api\", a list of strings \"collections\", and, when \
                  present, a list of strings \"unavailable\"";
@@ -742,7 +806,7 @@ fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 4])> {
         })();
         found.push(entry.with_context(|| format!("tenant[{i}] is not {shape}"))?);
     }
-    let mut seen = [false; 4];
+    let mut seen = [false; 5];
     for (marker, seen) in MARKERS.into_iter().zip(&mut seen) {
         let marked = found.iter().filter(|e| e.api == marker).count();
         if marked > 1 {
@@ -765,11 +829,12 @@ fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 4])> {
 
 /// The `tenant` entries that are no API: each marks a manifest key that an
 /// older reader must not ignore.
-const MARKERS: [&str; 4] = [
+const MARKERS: [&str; 5] = [
     CONVERTED_MARKER,
     SNIPPET_MARKER,
     PREDEFINED_MARKER,
     FILES_MARKER,
+    SECRETS_MARKER,
 ];
 
 /// An API's name becomes a directory name under `tenant/`, so it may hold
@@ -1067,7 +1132,18 @@ const PREDEFINED_SNIPPET: &str = "predefined-snippet";
 /// depth, and, unless the collection is `ordered`, sorts the items. An
 /// ordered collection (a rulebase) keeps the order the server listed it in,
 /// because that order is part of the config.
-pub fn canonicalize(mut items: Vec<Value>, c: &Collection) -> Vec<Value> {
+pub fn canonicalize(items: Vec<Value>, c: &Collection) -> Vec<Value> {
+    canonicalize_keeping(items, c, false)
+}
+
+/// As `canonicalize`; with `keep_secrets` a value at a `secrets` path
+/// stays when it is in the stored form (`is_stored_secret`). Every other
+/// value there is still replaced by the placeholder.
+pub fn canonicalize_keeping(
+    mut items: Vec<Value>,
+    c: &Collection,
+    keep_secrets: bool,
+) -> Vec<Value> {
     if c.drop_predefined {
         items.retain(|i| i.get("snippet").and_then(Value::as_str) != Some(PREDEFINED_SNIPPET));
     }
@@ -1084,7 +1160,7 @@ pub fn canonicalize(mut items: Vec<Value>, c: &Collection) -> Vec<Value> {
             }
         }
         if !c.secrets.is_empty() {
-            hide_secrets(item, &mut Vec::new(), c.secrets);
+            hide_below(item, &mut Vec::new(), c.secrets, None, keep_secrets);
         }
         sort_sets(item, &mut Vec::new(), c.sets);
     }
@@ -1216,7 +1292,7 @@ fn name_of(map: &json::Map) -> Option<String> {
 /// each member is replaced, so the number of entries stays visible. A
 /// `null` stays, because it is no secret.
 fn hide_secrets<'a>(v: &'a mut Value, path: &mut Vec<&'a str>, secrets: &[&str]) {
-    hide_below(v, path, secrets, None);
+    hide_below(v, path, secrets, None, false);
 }
 
 fn hide_below<'a>(
@@ -1224,15 +1300,17 @@ fn hide_below<'a>(
     path: &mut Vec<&'a str>,
     secrets: &[&str],
     owner: Option<&str>,
+    keep: bool,
 ) {
     if !path.is_empty() && secrets.iter().any(|s| secret_here(s, path, owner, v)) {
+        let stays = |m: &Value| matches!(m, Value::Null) || (keep && is_stored_secret(m));
         match v {
-            Value::Null => {}
             Value::Array(members) => {
-                for m in members.iter_mut().filter(|m| !matches!(m, Value::Null)) {
+                for m in members.iter_mut().filter(|m| !stays(m)) {
                     *m = Value::from(SECRET_PLACEHOLDER);
                 }
             }
+            _ if stays(v) => {}
             _ => *v = Value::from(SECRET_PLACEHOLDER),
         }
         return;
@@ -1242,13 +1320,13 @@ fn hide_below<'a>(
             let name = name_of(map);
             for (k, child) in map.iter_mut() {
                 path.push(k);
-                hide_below(child, path, secrets, name.as_deref());
+                hide_below(child, path, secrets, name.as_deref(), keep);
                 path.pop();
             }
         }
         Value::Array(members) => {
             for m in members {
-                hide_below(m, path, secrets, owner);
+                hide_below(m, path, secrets, owner, keep);
             }
         }
         _ => {}
@@ -1266,6 +1344,7 @@ pub fn hide_secret_values(v: &mut Value, secrets: &[&str]) {
 /// For each pattern in `secrets`, whether `v` has a value at a path it
 /// matches. Any value counts, also a `null`, the placeholder, and a text
 /// someone wrote into a snapshot by hand.
+#[cfg(test)]
 pub fn secret_hits(v: &Value, secrets: &[&str]) -> Vec<bool> {
     fn walk<'a>(
         v: &'a Value,
@@ -1308,13 +1387,209 @@ pub fn secret_hits(v: &Value, secrets: &[&str]) -> Vec<bool> {
     hits
 }
 
-/// True when `v` has a value at one of the `secrets` paths of its
-/// collection. A write of such an object would send the placeholder, a
-/// `null`, or a hand-written text as the secret, so nothing writes it. A
-/// field elsewhere that happens to hold the placeholder text does not
-/// count.
+/// Calls `f` with every value at a `secrets` path of `v`: each member of
+/// an array there, and the array itself when it is empty.
+fn secret_places<'a>(v: &'a Value, secrets: &[&str], f: &mut dyn FnMut(&'a Value)) {
+    fn walk<'a>(
+        v: &'a Value,
+        path: &mut Vec<&'a str>,
+        secrets: &[&str],
+        owner: Option<&str>,
+        f: &mut dyn FnMut(&'a Value),
+    ) {
+        if !path.is_empty() && secrets.iter().any(|s| secret_here(s, path, owner, v)) {
+            match v {
+                Value::Array(members) if !members.is_empty() => members.iter().for_each(f),
+                _ => f(v),
+            }
+            return;
+        }
+        match v {
+            Value::Object(map) => {
+                let name = name_of(map);
+                for (k, child) in map.iter() {
+                    path.push(k);
+                    walk(child, path, secrets, name.as_deref(), f);
+                    path.pop();
+                }
+            }
+            Value::Array(members) => {
+                for m in members {
+                    walk(m, path, secrets, owner, f);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !secrets.is_empty() {
+        walk(v, &mut Vec::new(), secrets, None, f);
+    }
+}
+
+/// True when `v` has, at one of the `secrets` paths of its collection, a
+/// value that is not in the stored form (`is_stored_secret`): the
+/// placeholder, a `null`, or a hand-written text. A write of such an
+/// object would send that as the secret, so nothing writes it. A value in
+/// the stored form is in memory only for a snapshot with `secrets: kept`
+/// and a tenant read for one (`canonicalize_keeping`), and can be sent
+/// back. A field elsewhere that happens to hold the placeholder text does
+/// not count.
 pub fn has_secret_field(v: &Value, secrets: &[&str]) -> bool {
-    secret_hits(v, secrets).contains(&true)
+    let mut found = false;
+    secret_places(v, secrets, &mut |at| found |= !is_stored_secret(at));
+    found
+}
+
+/// The stored secrets `v` holds at the `secrets` paths, in walk order.
+#[cfg(test)]
+pub fn stored_secrets<'a>(v: &'a Value, secrets: &[&str]) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    secret_places(v, secrets, &mut |at| {
+        if is_stored_secret(at) {
+            found.extend(at.as_str());
+        }
+    });
+    found
+}
+
+/// What a printed object shows in place of a stored secret.
+pub const SECRET_SHOWN: &str = "<secret>";
+/// The same, on the new side of a comparison whose old side holds another
+/// secret at that place.
+pub const SECRET_SHOWN_CHANGED: &str = "<secret, changed>";
+
+fn stored_anywhere<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) if is_stored_secret(v) => out.push(s),
+        Value::Array(members) => members.iter().for_each(|m| stored_anywhere(m, out)),
+        Value::Object(map) => map.values().for_each(|m| stored_anywhere(m, out)),
+        _ => {}
+    }
+}
+
+fn mask_stored(v: &mut Value, token: &mut dyn FnMut() -> &'static str) {
+    match v {
+        Value::String(_) if is_stored_secret(v) => *v = Value::from(token()),
+        Value::Array(members) => members.iter_mut().for_each(|m| mask_stored(m, token)),
+        Value::Object(map) => map.values_mut().for_each(|m| mask_stored(m, token)),
+        _ => {}
+    }
+}
+
+/// True when a string anywhere in `v` is in the stored form of a secret.
+pub fn holds_stored_secret(v: &Value) -> bool {
+    let mut found = Vec::new();
+    stored_anywhere(v, &mut found);
+    !found.is_empty()
+}
+
+/// `v` as it may be printed: every string in the stored form of a secret,
+/// wherever it sits, is `SECRET_SHOWN`. Nothing that prints an object (a
+/// diff, a plan) shows a stored secret.
+pub fn masked(v: &Value) -> Value {
+    let mut out = v.clone();
+    mask_stored(&mut out, &mut || SECRET_SHOWN);
+    out
+}
+
+/// The stored secrets of `v` with the place of each: the object keys from
+/// `v` down, and for a member of a list its `name` when it has one, or
+/// else its index.
+fn stored_by_place<'a>(v: &'a Value, place: &mut Vec<String>, out: &mut Vec<(String, &'a str)>) {
+    match v {
+        Value::String(s) if is_stored_secret(v) => out.push((place.join("\u{0}"), s)),
+        Value::Array(members) => {
+            for (i, m) in members.iter().enumerate() {
+                let part = m.get("name").and_then(Value::as_str);
+                place.push(part.map_or(format!("#{i}"), |n| format!("={n}")));
+                stored_by_place(m, place, out);
+                place.pop();
+            }
+        }
+        Value::Object(map) => {
+            for (k, m) in map.iter() {
+                place.push(k.clone());
+                stored_by_place(m, place, out);
+                place.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The two sides of a printed change. A stored secret of `after` is
+/// `SECRET_SHOWN_CHANGED` when `before` holds another stored secret at
+/// that place, so a change of a secret is a visible line that shows
+/// neither value. A secret at a place `before` has none at is new and is
+/// `SECRET_SHOWN`, as is one that stayed the same.
+pub fn shown_pair(before: &Value, after: &Value) -> (Value, Value) {
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    stored_by_place(before, &mut Vec::new(), &mut old);
+    stored_by_place(after, &mut Vec::new(), &mut new);
+    let changed: Vec<bool> = new
+        .iter()
+        .map(|(place, secret)| old.iter().any(|(p, s)| p == place && s != secret))
+        .collect();
+    let mut index = 0;
+    let mut out = after.clone();
+    mask_stored(&mut out, &mut || {
+        index += 1;
+        match changed.get(index - 1) {
+            Some(true) => SECRET_SHOWN_CHANGED,
+            _ => SECRET_SHOWN,
+        }
+    });
+    (masked(before), out)
+}
+
+/// `text` with every run in the stored form of a secret replaced by
+/// `SECRET_SHOWN`, for text that is no parsed value (a server answer, a
+/// trace line, a key printed as JSON).
+pub fn masked_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(STORED_SECRET_PREFIX) {
+        let tail = &rest[at + STORED_SECRET_PREFIX.len()..];
+        let run = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            .count();
+        out.push_str(&rest[..at]);
+        match run >= 16 {
+            true => out.push_str(SECRET_SHOWN),
+            false => out.push_str(&rest[at..at + STORED_SECRET_PREFIX.len() + run]),
+        }
+        rest = &tail[run..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// True when `v` has any value at one of the `secrets` paths: the strict
+/// form of `has_secret_field`, for config whose secrets are never kept
+/// (the tenant-level collections).
+pub fn has_any_secret_value(v: &Value, secrets: &[&str]) -> bool {
+    let mut found = false;
+    secret_places(v, secrets, &mut |_| found = true);
+    found
+}
+
+/// `v` as a side that keeps secrets hands it out: a stored secret at a
+/// `secrets` path stays, and every other value there is the placeholder,
+/// as `canonicalize_keeping` leaves it.
+pub fn keep_stored_only(v: &mut Value, secrets: &[&str]) {
+    if !secrets.is_empty() {
+        hide_below(v, &mut Vec::new(), secrets, None, true);
+    }
+}
+
+/// `v` as a side that keeps no secrets hands it out: the placeholder at
+/// every `secrets` path, and in place of every string in the stored form
+/// wherever it sits, so that such a text (one a Panorama config encrypted
+/// under its own key, or one typed by hand) is never sent.
+pub fn without_stored(v: &mut Value, secrets: &[&str]) {
+    hide_secret_values(v, secrets);
+    mask_stored(v, &mut || SECRET_PLACEHOLDER);
 }
 
 /// Sorts the members of every array whose path is in `sets`. `path` holds
@@ -2797,6 +3072,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            secrets_kept: false,
             files: None,
         };
         write_manifest(&dir, &m).unwrap();
@@ -2964,6 +3240,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            secrets_kept: false,
             files: None,
         };
         let dir = scratch_dir("manifest");
@@ -3703,6 +3980,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            secrets_kept: false,
             files: None,
         }
     }
@@ -3894,6 +4172,95 @@ mod tests {
     /// names the locked snippets it left out. The marker entry makes a
     /// reader from before the key refuse the manifest: it would report the
     /// predefined objects of the other side as added or deleted.
+    #[test]
+    fn a_manifest_with_secrets_round_trips_with_its_key_and_marker() {
+        let mut m = manifest_with_folders(&["Shared"]);
+        let text = yaml::emit(&m.to_value());
+        assert!(
+            !text.contains("secrets:") && !text.contains(SECRETS_MARKER),
+            "{text}"
+        );
+        m.secrets_kept = true;
+        let text = yaml::emit(&m.to_value());
+        assert!(text.contains("secrets: kept\n"), "{text}");
+        let marker = format!("  - api: {SECRETS_MARKER}\n    collections: []\n");
+        assert!(text.contains(&marker), "{text}");
+        let parse = |t: &str| Manifest::from_value(&yaml::parse(t).unwrap());
+        assert_eq!(parse(&text).unwrap(), m);
+        let e = parse(&text.replace("secrets: kept\n", "")).unwrap_err();
+        assert!(format!("{e:#}").contains(SECRETS_MARKER), "{e:#}");
+        let e = parse(&text.replace(SECRETS_MARKER, "airs")).unwrap_err();
+        assert!(format!("{e:#}").contains(SECRETS_MARKER), "{e:#}");
+        let e = parse(&text.replace("secrets: kept", "secrets: all")).unwrap_err();
+        assert!(format!("{e:#}").contains("secrets"), "{e:#}");
+    }
+
+    #[test]
+    fn only_the_stored_form_of_a_secret_is_kept_and_only_when_asked() {
+        let (_, c) = crate::client::collection_named("bgp-auth-profiles").unwrap();
+        let stored = format!("{STORED_SECRET_PREFIX}{}", "Ab+/".repeat(12));
+        for (value, is_stored) in [
+            (Value::from(stored.clone()), true),
+            (Value::from("-AQ==short"), false),
+            (
+                Value::from(format!("{STORED_SECRET_PREFIX}{}", "a b ".repeat(12))),
+                false,
+            ),
+            (Value::from(format!("x{stored}")), false),
+            (Value::from("********"), false),
+            (Value::from(SECRET_PLACEHOLDER), false),
+            (Value::from(7), false),
+        ] {
+            assert_eq!(is_stored_secret(&value), is_stored, "{value:?}");
+            let item = json!({"name": "p", "folder": "All", "secret": (value.clone())});
+            let hidden = canonicalize(vec![item.clone()], c).remove(0);
+            assert_eq!(
+                hidden["secret"],
+                Value::from(SECRET_PLACEHOLDER),
+                "{value:?}"
+            );
+            let kept = canonicalize_keeping(vec![item.clone()], c, true).remove(0);
+            let expected = if is_stored {
+                value.clone()
+            } else {
+                Value::from(SECRET_PLACEHOLDER)
+            };
+            assert_eq!(kept["secret"], expected, "{value:?}");
+            assert_eq!(has_secret_field(&item, c.secrets), !is_stored, "{value:?}");
+            assert_eq!(
+                stored_secrets(&item, c.secrets).len(),
+                usize::from(is_stored)
+            );
+        }
+        let null = json!({"name": "p", "secret": null});
+        assert!(has_secret_field(&null, c.secrets));
+        assert!(!has_secret_field(&json!({"name": "p"}), c.secrets));
+    }
+
+    #[test]
+    fn a_printed_object_shows_no_stored_secret() {
+        let one = format!("{STORED_SECRET_PREFIX}{}", "A".repeat(40));
+        let two = format!("{STORED_SECRET_PREFIX}{}", "B".repeat(40));
+        let v = json!({"name": "p", "note": (one.clone()), "server": [{"secret": (one.clone())}, {"secret": (two.clone())}]});
+        let text = masked(&v).to_string();
+        assert!(!text.contains(STORED_SECRET_PREFIX), "{text}");
+        assert_eq!(text.matches(SECRET_SHOWN).count(), 3, "{text}");
+        assert!(holds_stored_secret(&v) && !holds_stored_secret(&masked(&v)));
+        let changed = json!({"name": "p", "note": (one.clone()), "server": [{"secret": (one.clone())}, {"secret": (one.clone())}]});
+        let (before, after) = shown_pair(&v, &changed);
+        assert_eq!(before, masked(&v));
+        assert_eq!(after["server"][0]["secret"], Value::from(SECRET_SHOWN));
+        assert_eq!(
+            after["server"][1]["secret"],
+            Value::from(SECRET_SHOWN_CHANGED)
+        );
+        let fewer = json!({"name": "p", "server": [{"secret": (one.clone())}]});
+        let (_, after) = shown_pair(&v, &fewer);
+        assert_eq!(after["server"][0]["secret"], Value::from(SECRET_SHOWN));
+        let (_, same) = shown_pair(&v, &v);
+        assert_eq!(same, masked(&v));
+    }
+
     #[test]
     fn a_manifest_without_predefined_content_round_trips_with_its_key_and_marker() {
         let mut m = manifest_with_folders(&["Shared"]);
@@ -4204,6 +4571,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            secrets_kept: false,
             files: None,
         };
         write_manifest_marked(&dir, &m, true).unwrap();
@@ -4681,5 +5049,156 @@ mod rev35sec {
             loaded.is_err(),
             "a file list without `collections` loads, so every missing file reads as empty"
         );
+    }
+}
+
+/// Bug review of item 52.
+#[cfg(test)]
+mod rev52_bugs {
+    use super::*;
+    use crate::json::json;
+
+    /// A secret that did not change is not marked as changed because
+    /// another entry with a secret was added or removed next to it.
+    #[test]
+    fn rev52_an_unchanged_secret_is_not_marked_changed_when_an_entry_is_added() {
+        let one = format!("{STORED_SECRET_PREFIX}{}", "A".repeat(40));
+        let two = format!("{STORED_SECRET_PREFIX}{}", "B".repeat(40));
+        let before = json!({"name": "r", "server": [{"name": "s1", "secret": (one.clone())}]});
+        let after = json!({"name": "r", "server": [
+            {"name": "s1", "secret": (one.clone())},
+            {"name": "s2", "secret": (two.clone())}]});
+        let (old, new) = shown_pair(&before, &after);
+        assert_eq!(old["server"][0]["secret"], Value::from(SECRET_SHOWN));
+        // The secret of s1 is the same on both sides.
+        assert_eq!(new["server"][0]["secret"], Value::from(SECRET_SHOWN));
+        let text = crate::linediff::unified(&crate::yaml::emit(&old), &crate::yaml::emit(&new), 3);
+        assert!(!text.contains("-    secret: <secret>"), "{text}");
+        // And the other way round, when an entry goes.
+        let (_, new) = shown_pair(&after, &before);
+        assert_eq!(new["server"][0]["secret"], Value::from(SECRET_SHOWN));
+    }
+}
+
+/// Security review of item 52 (stored secrets). Each test fails as long as
+/// the finding it names stands.
+#[cfg(test)]
+mod rev52_sec {
+    use super::*;
+
+    /// A snapshot that `convert` made holds no secret SCM stored: a
+    /// Panorama config encrypts its secrets under its own master key, in
+    /// the same `-AQ==` form, and `convert` writes the placeholder. A
+    /// manifest with `converted_from` and `secrets: kept` (both with their
+    /// markers) is a contradiction that loads all the same, and an import
+    /// of it sends every `-AQ==` text at a secret path of its files, which
+    /// can only be Panorama's or typed by hand.
+    #[test]
+    fn rev52_sec_a_converted_manifest_that_claims_stored_secrets_does_not_load() {
+        let m = Manifest {
+            tsg_id: "panorama".to_string(),
+            exported_at: "2026-12-23T00:00:00Z".to_string(),
+            tool_version: "0".to_string(),
+            folders: vec![FolderEntry {
+                name: "DG".to_string(),
+                dir: "DG".to_string(),
+                listed_as: None,
+                unavailable: Vec::new(),
+            }],
+            skipped_folders: Vec::new(),
+            filter: vec!["DG".to_string()],
+            ordered_collections: Vec::new(),
+            collections: vec!["ike-gateways".to_string()],
+            before_discovery: false,
+            snippets: None,
+            tenant: Some(Vec::new()),
+            converted_from: Some("panorama".to_string()),
+            snippet_filter: Vec::new(),
+            without_predefined: None,
+            secrets_kept: false,
+            files: None,
+        };
+        let plain = m.to_value();
+        assert!(Manifest::from_value(&plain).is_ok(), "the control");
+        let claims = Manifest {
+            secrets_kept: true,
+            ..m
+        };
+        let loaded = Manifest::from_value(&claims.to_value());
+        assert!(
+            loaded.is_err(),
+            "a converted manifest with `secrets: kept` loads, so its import would send the \
+             `-AQ==` texts of a Panorama config"
+        );
+    }
+}
+
+/// Mutation review of item 52 (stored secrets): the cases the tests of the
+/// change did not tell from a mutant.
+#[cfg(test)]
+mod rev52_mut {
+    use super::*;
+    use crate::json::json;
+
+    fn stored(len: usize) -> String {
+        format!("{STORED_SECRET_PREFIX}{}", "A".repeat(len))
+    }
+
+    /// The bounds of the stored form: 28 to 4096 characters after the
+    /// prefix.
+    #[test]
+    fn rev52_mut_the_stored_form_has_28_to_4096_characters_after_its_prefix() {
+        for (len, is_stored) in [(27, false), (28, true), (4096, true), (4097, false)] {
+            assert_eq!(
+                is_stored_secret(&Value::from(stored(len))),
+                is_stored,
+                "{len} characters after the prefix"
+            );
+        }
+    }
+
+    /// A list at a secret path is handled member by member: a stored form
+    /// stays when secrets are kept, a `null` always, and nothing else.
+    #[test]
+    fn rev52_mut_the_members_of_a_list_at_a_secret_path_are_kept_one_by_one() {
+        let secrets = &["keys"];
+        let item = json!({"name": "p", "keys": [(stored(40)), "typed", null]});
+        let mut kept = item.clone();
+        hide_below(&mut kept, &mut Vec::new(), secrets, None, true);
+        assert_eq!(
+            kept["keys"],
+            json!([(stored(40)), SECRET_PLACEHOLDER, null])
+        );
+        let mut hidden = item.clone();
+        hide_below(&mut hidden, &mut Vec::new(), secrets, None, false);
+        assert_eq!(
+            hidden["keys"],
+            json!([SECRET_PLACEHOLDER, SECRET_PLACEHOLDER, null])
+        );
+        // The stored member alone does not make the object writable.
+        assert!(has_secret_field(&item, secrets));
+        assert_eq!(stored_secrets(&item, secrets), [stored(40).as_str()]);
+    }
+
+    /// An empty list at a secret path is still a value there, as it was
+    /// before stored secrets were kept, so the object is not written.
+    #[test]
+    fn rev52_mut_an_empty_list_at_a_secret_path_still_counts_as_a_secret_field() {
+        let secrets = &["keys"];
+        assert!(has_secret_field(&json!({"name": "p", "keys": []}), secrets));
+        assert!(stored_secrets(&json!({"name": "p", "keys": []}), secrets).is_empty());
+    }
+
+    /// One value that is no stored form is enough, wherever it sits among
+    /// the stored ones.
+    #[test]
+    fn rev52_mut_one_secret_that_is_no_stored_form_counts_wherever_it_sits() {
+        let secrets = &["server.secret"];
+        let object = |first: &str, second: &str| json!({"name": "r", "server": [{"name": "a", "secret": first}, {"name": "b", "secret": second}]});
+        let one = stored(40);
+        assert!(has_secret_field(&object("typed", &one), secrets));
+        assert!(has_secret_field(&object(&one, "typed"), secrets));
+        assert!(!has_secret_field(&object(&one, &one), secrets));
+        assert_eq!(stored_secrets(&object(&one, "typed"), secrets).len(), 1);
     }
 }

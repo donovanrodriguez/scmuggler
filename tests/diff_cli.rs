@@ -3135,3 +3135,43 @@ fn the_default_output_leaves_out_the_question_lines_and_counts_them() {
         .unwrap()
         .ends_with(")\nno differences\n"));
 }
+
+/// Mutation review of item 52: a snapshot with stored secrets against one
+/// without gets one note on stderr that names each side in its role, and
+/// two snapshots of one kind get none.
+#[test]
+fn rev52_mut_a_note_says_which_side_holds_stored_secrets_when_only_one_does() {
+    let kept_manifest = format!(
+        "{}secrets: kept\ntenant:\n  - api: Secrets_Kept\n    collections: []\n",
+        manifest("\"1111111111\"", "Shared")
+    );
+    let with_secrets = |name: &str| {
+        let dir = scratch_snapshot(name, Some("- name: t\n"));
+        std::fs::write(dir.join("manifest.yaml"), &kept_manifest).unwrap();
+        dir
+    };
+    let kept = with_secrets("rev52-mut-kept");
+    let kept_too = with_secrets("rev52-mut-kept-too");
+    let plain = scratch_snapshot("rev52-mut-plain", Some("- name: t\n"));
+    let plain_too = scratch_snapshot("rev52-mut-plain-too", Some("- name: t\n"));
+    let note = format!(
+        "note: {} holds stored secrets and {} does not, so secrets are not compared",
+        kept.display(),
+        plain.display()
+    );
+    for (a, b) in [(&kept, &plain), (&plain, &kept)] {
+        let out = run_diff(a, b);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&note), "{stderr}");
+    }
+    for (a, b) in [(&kept, &kept_too), (&plain, &plain_too)] {
+        let out = run_diff(a, b);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("stored secrets"), "{stderr}");
+    }
+    for dir in [kept, kept_too, plain, plain_too] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

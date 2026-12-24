@@ -31,10 +31,12 @@ pub fn run(
         .with_snippets(snippets)
         .without_children(exact)
         .with_predefined(with_predefined);
+    // An export keeps the secrets the API lists in their stored form.
     run_with(Path::new(out), &tenant.tsg_id, only, &wanted, || {
         Ok(ScmClient::connect(tenant)?
             .with_jobs(jobs)
-            .with_tenant_apis(tenant_apis))
+            .with_tenant_apis(tenant_apis)
+            .with_stored_secrets(true))
     })?;
     eprintln!("snapshot written to {out}");
     Ok(())
@@ -805,6 +807,7 @@ pub fn pull(
     purpose: Purpose,
 ) -> Result<Pulled> {
     let collections = wanted.collections.as_slice();
+    let keep_secrets = client.stored_secrets();
     let named_apis = client.tenant_apis().to_vec();
     let whole = wanted.tenant_level;
     // A snippet is read for the selected collections that exist in one.
@@ -1219,7 +1222,7 @@ pub fn pull(
                         false => ids.record(c.name, name, &items),
                     }
                     let inferred = inferred_rules(&items, inferred, &is_marker);
-                    let mut items = snapshot::canonicalize(items, c);
+                    let mut items = snapshot::canonicalize_keeping(items, c, keep_secrets);
                     if let Some(shipped) = unwritten {
                         items.retain(|item| !shipped.folder_item(item));
                     }
@@ -1508,7 +1511,7 @@ pub fn pull(
                     items.retain(|i| i.get("snippet").and_then(Value::as_str) == Some(name));
                     let devices = drop_device_items(&mut items).len();
                     ids.record(c.name, "", &items);
-                    let items = snapshot::canonicalize(items, c);
+                    let items = snapshot::canonicalize_keeping(items, c, keep_secrets);
                     eprintln!("{}", items.len());
                     let place = format!("snippet {shown}");
                     if let Some(w) = device_warning(&place, c.name, devices) {
@@ -1656,6 +1659,7 @@ pub fn pull(
             converted_from: None,
             snippet_filter: only_snippets.clone(),
             without_predefined: locked_snippets,
+            secrets_kept: keep_secrets,
             files: None,
         },
         files,
@@ -4770,6 +4774,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            secrets_kept: false,
             files: None,
         };
         assert_eq!(
@@ -6804,6 +6809,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            secrets_kept: false,
             files: None,
         };
         let pick = |names: &[&str]| -> Vec<&'static Collection> {

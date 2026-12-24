@@ -248,6 +248,8 @@ impl Sink {
             line.push_str(&format!(",{}:{value}", Value::from(key)));
         }
         line.push_str("}\n");
+        // A stored secret is never traced, wherever a server echoes it.
+        let line = crate::snapshot::masked_text(&line);
         let written = state
             .out
             .as_mut()
@@ -2362,5 +2364,83 @@ mod fix34c_bug {
         );
         let url = json!({"u": "user:pw@feeds.example/l.txt"});
         assert!(!hidden(&url).to_string().contains("pw@"));
+    }
+}
+
+/// Security review of item 52 (stored secrets). Each test fails as long as
+/// the finding it names stands.
+#[cfg(test)]
+mod rev52_sec {
+    use super::*;
+    use crate::json::json;
+    use std::collections::VecDeque;
+    use std::sync::Mutex as M;
+
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<M<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Canned(M<VecDeque<Response>>);
+    impl Transport for Canned {
+        fn send(&self, _: &Request) -> std::result::Result<Response, HttpError> {
+            Ok(self.0.lock().unwrap().pop_front().expect("an answer"))
+        }
+    }
+
+    /// Since item 52 a write carries a stored secret. The config API words
+    /// a refusal with the refused value inside the message text (seen live:
+    /// `'$ethernet1_1.102' is invalid`, `ip-address $INTERNAL-GW is an
+    /// invalid ipv4/v6 address`), so a refused secret comes back in a
+    /// string that is at no secret path. `ScmClient::send_with` takes the
+    /// stored secrets of the sent body out of the `ClientError`
+    /// (`stored_secrets_anywhere`); the trace does not, so `error_text`
+    /// (every level, `-vv` included, on stderr or in the trace file) and
+    /// the level-3 `response_body` hold the secret.
+    #[test]
+    fn rev52_sec_an_error_answer_that_names_the_sent_stored_secret_is_not_traced() {
+        let sent = json!({"folder": "All", "name": "r", "protocol": {"PAP": {}},
+            "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": STORED}]});
+        let bodies = [
+            json!({"_errors": [{"code": "API_I00013", "message": "Invalid Object",
+                "details": {"errorType": "Invalid Object", "message": [
+                    (format!("server -> s1 -> secret '{STORED}' is invalid"))]}}],
+                "_request_id": "x"})
+            .to_string(),
+            format!("<html><pre>secret '{STORED}' is invalid</pre></html>"),
+        ];
+        for level in 1..=3 {
+            for body in &bodies {
+                let out = Shared::default();
+                let sink = Sink::to(Box::new(out.clone()), level, "");
+                let answers = VecDeque::from([Response {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: body.clone().into_bytes(),
+                }]);
+                let t = Traced::new(Canned(M::new(answers)), Some(sink));
+                let req = Request::post(
+                    "https://api.strata.paloaltonetworks.com/config/identity/v1/radius-server-profiles",
+                )
+                .header("Authorization", "Bearer tok-1")
+                .json(&sent);
+                t.send(&req).unwrap();
+                let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+                assert!(
+                    !text.contains("BBBBBBBBBBBBBBBBBBBB"),
+                    "level {level}: the trace holds the stored secret the request sent: {text}"
+                );
+            }
+        }
     }
 }

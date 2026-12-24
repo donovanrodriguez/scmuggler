@@ -230,11 +230,15 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   lab tenant that has those products. A tenant that answers one of them with
   an error scmuggler does not know as a refusal makes a default export fail;
   name the collections to read with `--collection` in that case.
-- An object that holds a secret is exported without it and is never created
-  or updated by `import`. Secret fields are found by a list per collection;
-  a secret in a field that list does not name would be exported. `diff` and
-  `import` cannot see that a secret changed, because both sides hold the
-  placeholder.
+- A snapshot keeps only the secrets the API lists in its stored form
+  (`-AQ==...`), for folder and snippet objects. Local user passwords,
+  certificate private keys, and the secrets of tenant-level products are not
+  exported, and an object with such a secret is never created or updated by
+  `import`. The round trip of the stored form was tested on one lab tenant
+  for five kinds of object, into the same tenant; an import into another
+  tenant was not. Secret fields are found by a list per collection.
+- Against a snapshot from an earlier version, which holds placeholders,
+  `diff` and `import` cannot see that a secret changed.
 - Of the collections that know `Shared` as `Prisma Access`, a write to that
   folder was tried with one (log forwarding profiles).
 - A security profile rule whose action the API lists as an empty `action`

@@ -2249,6 +2249,11 @@ pub struct ScmClient {
     /// The tenant-level APIs the other side of a pull holds, when the
     /// pull is to read no other (`with_compared_apis`).
     compared_apis: Option<Vec<String>>,
+    /// Whether this run works with secrets in the form the API stores them
+    /// (`with_stored_secrets`): a pull keeps them, and a write may carry
+    /// them. Off unless an export was asked for them or the snapshot of a
+    /// diff or import holds them.
+    stored_secrets: bool,
     /// The access token with which the session call of an API was made
     /// (`TenantApi::session_path`), by API name.
     sessions: std::collections::HashMap<&'static str, String>,
@@ -2334,6 +2339,7 @@ impl ScmClient {
             region: None,
             tenant_apis: Vec::new(),
             compared_apis: None,
+            stored_secrets: false,
             sessions: std::collections::HashMap::new(),
             list_parent: None,
             schemas: std::collections::HashMap::new(),
@@ -2354,6 +2360,35 @@ impl ScmClient {
     pub fn with_compared_apis(mut self, names: Vec<String>) -> Self {
         self.compared_apis = Some(names);
         self
+    }
+
+    /// With `keep`, a pull keeps the secrets the API lists in their stored
+    /// form (`snapshot::is_stored_secret`) and a write may send that form
+    /// back. Without it, which is the default, a pull puts the placeholder
+    /// there and every write that carries such a value is refused before
+    /// anything is sent.
+    pub fn with_stored_secrets(mut self, keep: bool) -> Self {
+        self.stored_secrets = keep;
+        self
+    }
+
+    /// Whether `with_stored_secrets` was set.
+    pub fn stored_secrets(&self) -> bool {
+        self.stored_secrets
+    }
+
+    /// Refuses an object that carries a stored secret unless this run
+    /// works with them.
+    fn may_send(&self, collection: &Collection, object: &Value) -> Result<(), ClientError> {
+        let _ = collection;
+        if !self.stored_secrets && crate::snapshot::holds_stored_secret(object) {
+            return Err(ClientError::BadArgument(
+                "the object has a stored secret, which is sent only for a snapshot that holds \
+                 secrets"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// The APIs `with_compared_apis` limits a pull to.
@@ -2866,6 +2901,7 @@ impl ScmClient {
         if collection.address == Address::Whole || collection.server_named {
             return Err(no_request(collection, "create"));
         }
+        self.may_send(collection, object)?;
         let body = write_body_in(collection, container, object)?;
         if collection.address == Address::Name {
             named(body.get("name").and_then(Value::as_str))?;
@@ -2910,6 +2946,7 @@ impl ScmClient {
             return Err(no_request(collection, "update by id"));
         }
         let path = item_path(collection.path, id)?;
+        self.may_send(collection, object)?;
         let body = write_body_in(collection, container, object)?;
         let resp = self.send(Method::Put, &path, &[], Some(&body))?;
         parse_object(Method::Put, &path, &resp)
@@ -2928,6 +2965,7 @@ impl ScmClient {
         if collection.address != Address::Name {
             return Err(no_request(collection, "update by name"));
         }
+        self.may_send(collection, object)?;
         let body = write_body(collection, folder, object)?;
         named(body.get("name").and_then(Value::as_str))?;
         let query = [("folder", folder)];
@@ -2977,6 +3015,7 @@ impl ScmClient {
         if collection.address != Address::Whole {
             return Err(no_request(collection, "replace"));
         }
+        self.may_send(collection, object)?;
         let body = write_body(collection, folder, object)?;
         let resp = self.send(Method::Put, collection.path, &[], Some(&body))?;
         parse_object(Method::Put, collection.path, &resp)
@@ -4346,6 +4385,9 @@ impl ScmClient {
             let hidden = || {
                 let mut values = self.auth.hidden_values();
                 values.push(token.clone());
+                if let Some(sent) = body {
+                    stored_secrets_anywhere(sent, &mut values);
+                }
                 values
             };
             match resp.status {
@@ -4931,6 +4973,17 @@ fn no_request(collection: &Collection, what: &str) -> ClientError {
 /// a `null` nor a hand-written text is sent as a secret. The import planner
 /// leaves such objects out already; this is the second line. Messages never
 /// quote the object.
+/// Every string of `v`, at any depth, that is in the stored form of a
+/// secret, for hiding in a server answer that echoes the request.
+fn stored_secrets_anywhere(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) if crate::snapshot::is_stored_secret(v) => out.push(s.clone()),
+        Value::Array(members) => members.iter().for_each(|m| stored_secrets_anywhere(m, out)),
+        Value::Object(map) => map.values().for_each(|m| stored_secrets_anywhere(m, out)),
+        _ => {}
+    }
+}
+
 fn write_body(collection: &Collection, folder: &str, object: &Value) -> Result<Value, ClientError> {
     write_body_in(collection, Container::Folder(folder), object)
 }
@@ -14263,5 +14316,167 @@ mod fix34sec {
                 "a write into snippet `{name}` was not refused before sending: {got:?}"
             );
         }
+    }
+}
+
+/// Security review of item 52 (stored secrets). Each test fails as long as
+/// the finding it names stands.
+#[cfg(test)]
+mod rev52_sec {
+    use super::*;
+    use crate::auth::test_support::{authenticator, token_body, FakeClock};
+    use crate::http::fake::FakeTransport;
+    use crate::json::json;
+
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+
+    /// The client's own check of a tenant-level body (`tenant_body`, the
+    /// second line behind the planner) lets a stored-form text at a secret
+    /// path through, for a client that was never told to work with stored
+    /// secrets. Before item 52 any value there was refused.
+    #[test]
+    fn rev52_sec_the_client_refuses_a_tenant_level_body_with_a_stored_secret() {
+        let c = crate::scope::LOG_FORWARDING
+            .collections
+            .iter()
+            .find(|c| c.secrets.contains(&"destination.profileToken"))
+            .expect("a log forwarding collection with a token");
+        let typed = json!({"destination": {"displayName": "d", "profileToken": "typed by hand"}});
+        assert!(tenant_body(c, &typed).is_err(), "the control");
+        let stored = json!({"destination": {"displayName": "d", "profileToken": STORED}});
+        assert!(
+            tenant_body(c, &stored).is_err(),
+            "a tenant-level write body with a stored-form token passes the client's check"
+        );
+    }
+
+    /// A text in the stored form at a path the registry does not list as a
+    /// secret (a Panorama `-AQ==` value that `convert` carried over in a
+    /// field typed `s`, or a text typed into an older snapshot) is sent by a
+    /// client that was never told to work with stored secrets, while the
+    /// plan prints `<secret>` in its place (`snapshot::masked` masks by
+    /// form anywhere). `may_send` looks at the registry's secret paths
+    /// alone, so what is masked in the plan and what the gate holds back
+    /// are two different sets.
+    #[test]
+    fn rev52_sec_a_stored_form_outside_the_secret_paths_is_not_sent_without_the_gate() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.respond(
+            201,
+            r#"{"id": "00000000-0000-4000-8000-0000000000a1", "name": "a"}"#,
+        );
+        let mut c = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+        assert!(!c.stored_secrets());
+        let (_, addresses) = collection_named("addresses").unwrap();
+        let object = json!({"name": "a", "fqdn": "a.example.com", "description": STORED});
+        // What the plan shows of this object holds no trace of the value.
+        let shown = crate::snapshot::masked(&object).to_string();
+        assert!(!shown.contains("-AQ=="), "{shown}");
+        let result = c.create(addresses, "All", &object);
+        let sent: Vec<String> = t
+            .all_requests()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .filter(|body| body.contains(STORED))
+            .collect();
+        assert!(
+            result.is_err() && sent.is_empty(),
+            "a stored-form text was sent by a client without stored secrets: {sent:?}"
+        );
+    }
+}
+
+/// Mutation review of item 52 (stored secrets): the write requests besides
+/// a create, and a server answer that echoes a stored secret.
+#[cfg(test)]
+mod rev52_mut {
+    use super::*;
+    use crate::auth::test_support::{authenticator, token_body, FakeClock};
+    use crate::http::fake::FakeTransport;
+    use crate::json::json;
+
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+    const ID: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn client(t: &FakeTransport) -> ScmClient {
+        ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()))
+    }
+
+    fn radius() -> Value {
+        json!({"name": "r", "protocol": {"PAP": {}},
+               "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": STORED}]})
+    }
+
+    fn refused(e: &ClientError) -> bool {
+        matches!(e, ClientError::BadArgument(_)) && e.to_string().contains("stored secret")
+    }
+
+    #[test]
+    fn rev52_mut_an_update_by_id_refuses_a_stored_secret_unless_the_run_works_with_them() {
+        let (_, c) = collection_named("radius-server-profiles").unwrap();
+        let t = FakeTransport::default();
+        let e = client(&t)
+            .update_in(c, ID, Container::Folder("Mid"), &radius())
+            .unwrap_err();
+        assert!(refused(&e), "{e}");
+        assert!(t.all_requests().is_empty(), "something was sent");
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, &radius().to_string());
+        client(&t)
+            .with_stored_secrets(true)
+            .update_in(c, ID, Container::Folder("Mid"), &radius())
+            .unwrap();
+        let sent = t.requests();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1].method, Method::Put);
+        assert!(String::from_utf8_lossy(&sent[1].body).contains(STORED));
+    }
+
+    #[test]
+    fn rev52_mut_an_update_by_name_refuses_a_stored_secret_before_anything_is_sent() {
+        let (_, c) = collection_named("agent-profiles").unwrap();
+        assert_eq!(c.address, Address::Name);
+        let profile = json!({"name": "p", "agent_ui": {"passcode": STORED}});
+        let t = FakeTransport::default();
+        let e = client(&t)
+            .update_named(c, "Mobile Users", &profile)
+            .unwrap_err();
+        assert!(refused(&e), "{e}");
+        assert!(t.all_requests().is_empty(), "something was sent");
+    }
+
+    /// The one collection that is replaced whole and has a secret is never
+    /// written either way, so only the reason shows that the stored secret
+    /// is looked at first.
+    #[test]
+    fn rev52_mut_a_whole_object_replace_refuses_a_stored_secret_before_anything_is_sent() {
+        let (_, c) = collection_named("shared-infrastructure-settings").unwrap();
+        assert_eq!(c.address, Address::Whole);
+        let settings = json!({"api_key": STORED});
+        let t = FakeTransport::default();
+        let e = client(&t).replace(c, "Shared", &settings).unwrap_err();
+        assert!(refused(&e), "{e}");
+        assert!(t.all_requests().is_empty(), "something was sent");
+    }
+
+    /// A refusal that repeats the request must not put the stored secret
+    /// of that request into the error, wherever in the body it sat.
+    #[test]
+    fn rev52_mut_an_answer_that_echoes_the_request_shows_no_stored_secret() {
+        let (_, c) = collection_named("radius-server-profiles").unwrap();
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(400, &format!("secret {STORED} is invalid"));
+        let e = client(&t)
+            .with_stored_secrets(true)
+            .create_in(c, Container::Folder("Mid"), &radius())
+            .unwrap_err();
+        assert!(matches!(e, ClientError::Status { .. }), "{e:?}");
+        let text = format!("{e} {e:?}");
+        assert!(!text.contains("-AQ=="), "{text}");
+        assert!(text.contains("<hidden>"), "{text}");
     }
 }

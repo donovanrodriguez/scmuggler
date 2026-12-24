@@ -154,8 +154,10 @@ The [exit codes](docs/commands.md#exit-codes) are listed with the commands.
   review and push them in SCM. AI Security changes are the exception: they
   are in effect as soon as they are applied.
 - `import` never deletes a folder, a snippet, or a label.
-- A snapshot never holds a secret. Export writes `<secret not exported>` in
-  the place of passwords and keys.
+- A snapshot holds the tenant's secrets in the form SCM stores them, so
+  treat it like the tenant's config (see
+  [Secrets](docs/commands.md#secrets)). `diff` and `import` never print
+  them.
 - The server certificate is always checked against the operating system's
   trust store and against the host name. There is no option to skip the
   check.

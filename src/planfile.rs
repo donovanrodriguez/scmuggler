@@ -3,9 +3,9 @@
 //! The file holds what `import::execute_as` needs to send a plan and what
 //! the renderers need to print it: the operations in order with their
 //! bodies and the ids the tenant listed, the notes, and the ids of the
-//! tenant-level objects. It holds no secret: the planner never plans a
-//! write with a value at a secret path. It does hold tenant config (the
-//! bodies) and server ids, so it is written with mode 600.
+//! tenant-level objects. It holds tenant config (the bodies, with the
+//! stored secrets a snapshot holds) and server ids, so it is written with
+//! mode 600.
 //!
 //! A plan file is input that drives writes, and the rules of the planner
 //! are not run again when it is applied. The file is therefore signed:

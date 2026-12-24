@@ -146,6 +146,7 @@ impl Response {
     pub fn body_snippet_hiding(&self, hidden: &[String]) -> String {
         const MAX: usize = 300;
         let text = hide_values(&String::from_utf8_lossy(&self.body), hidden);
+        let text = crate::snapshot::masked_text(&text);
         match text.char_indices().nth(MAX) {
             Some((i, _)) => format!("{}...", printable(&text[..i])),
             None => printable(&text),

@@ -305,8 +305,12 @@ pub fn run_listing(
                 .any(|s| s.manifest.without_predefined.is_none()),
     }
     .with_snippets(&limited);
+    // A tenant side keeps the stored secrets when the snapshot it is
+    // compared with holds them, so a changed secret is a difference.
+    let keep_secrets = sides.iter().flatten().all(Snapshot::keeps_secrets);
     for ((slot, client), arg) in sides.iter_mut().zip(clients).zip([a, b]) {
-        if let Some((name, (mut client, tsg_id))) = client {
+        if let Some((name, (client, tsg_id))) = client {
+            let mut client = client.with_stored_secrets(keep_secrets);
             let pulled = export::pull(&mut client, &tsg_id, wanted, &reading, Purpose::Diff)
                 .with_context(|| format!("read tenant {}", printable(name)))?;
             let side = Snapshot::pulled(arg, pulled);
@@ -322,6 +326,18 @@ pub fn run_listing(
     };
     let a = a.covered_by(&b)?;
     let b = b.covered_by(&a)?;
+    let (a_keeps, b_keeps) = (a.keeps_secrets(), b.keeps_secrets());
+    if a_keeps != b_keeps {
+        let (with, without) = match a_keeps {
+            true => (&a.shown, &b.shown),
+            false => (&b.shown, &a.shown),
+        };
+        eprintln!(
+            "note: {with} holds stored secrets and {without} does not, so \
+             secrets are not compared"
+        );
+    }
+    let (a, b) = (a.secrets_as(b_keeps), b.secrets_as(a_keeps));
     let compared = match with_children {
         true => {
             let (compared, notes) = with_folders_below(&a, &b, only)?;
@@ -482,6 +498,12 @@ pub struct Snapshot {
     /// that the folder listings held (`Pulled::device_scoped`). No
     /// comparison sees them; the import's delete check does.
     device_scoped: Vec<crate::export::DeviceScoped>,
+    /// Whether the items of this side are handed out with the placeholder
+    /// at every secret path, whatever the files or the pull hold. Off only
+    /// for a side that keeps stored secrets (`Manifest::secrets_kept`)
+    /// while the side it is compared with keeps them too
+    /// (`secrets_as`).
+    hide_secrets: bool,
 }
 
 /// The keys of the tenant-level objects of one API a side left out, by
@@ -563,6 +585,7 @@ impl Snapshot {
             };
             left_out.insert(entry.api.clone(), recorded);
         }
+        let manifest_keeps = manifest.secrets_kept;
         Ok(Snapshot {
             shown,
             manifest,
@@ -572,10 +595,38 @@ impl Snapshot {
             lookup_only: BTreeSet::new(),
             tree: None,
             left_out,
+            hide_secrets: !manifest_keeps,
             filter_children,
             covered_below: BTreeSet::new(),
             device_scoped: Vec::new(),
         })
+    }
+
+    /// True when this side holds secrets in their stored form: a snapshot
+    /// that an export wrote with them, or a tenant read for one.
+    pub fn keeps_secrets(&self) -> bool {
+        self.manifest.secrets_kept
+    }
+
+    /// This side as it is compared with a side that keeps stored secrets
+    /// (`other_keeps`) or does not: the stored secrets stay only when both
+    /// sides keep them, so a side with the placeholder is never compared
+    /// with a side that holds the secret.
+    pub fn secrets_as(mut self, other_keeps: bool) -> Snapshot {
+        self.hide_secrets = !(self.manifest.secrets_kept && other_keeps);
+        self
+    }
+
+    /// `items` as this side hands them out (`hide_secrets`).
+    fn handed_out(&self, name: &str, mut items: Vec<Value>) -> Vec<Value> {
+        let secrets = client::collection_named(name).map_or(&[][..], |(_, c)| c.secrets);
+        for item in &mut items {
+            match self.hide_secrets {
+                true => snapshot::without_stored(item, secrets),
+                false => snapshot::keep_stored_only(item, secrets),
+            }
+        }
+        items
     }
 
     /// The folders this side lacks that are still in its scope: for a
@@ -692,6 +743,7 @@ impl Snapshot {
             (api, Recorded::Known(keys))
         });
         Snapshot {
+            hide_secrets: !pulled.manifest.secrets_kept,
             device_scoped: pulled.device_scoped,
             left_out: left_out.collect(),
             tree: Some(pulled.tree),
@@ -1156,6 +1208,7 @@ impl Snapshot {
             // folders covered below a filter.
             tree: None,
             left_out: self.left_out,
+            hide_secrets: self.hide_secrets,
             filter_children: self.filter_children,
             covered_below: BTreeSet::new(),
             device_scoped: self.device_scoped,
@@ -1166,6 +1219,12 @@ impl Snapshot {
     /// when it has no file for it. An unreadable or malformed file is an
     /// error.
     fn items(&self, entry: &FolderEntry, name: &str) -> Result<Option<Vec<Value>>> {
+        Ok(self
+            .items_as_held(entry, name)?
+            .map(|items| self.handed_out(name, items)))
+    }
+
+    fn items_as_held(&self, entry: &FolderEntry, name: &str) -> Result<Option<Vec<Value>>> {
         match &self.source {
             Source::Dir(root) => {
                 let held = self.manifest.may_hold(name)
@@ -1201,6 +1260,7 @@ impl Snapshot {
             }
             Source::Memory(files) => files.get(&(dir, name.to_string())).cloned(),
         };
+        let found = found.map(|items| self.handed_out(name, items));
         found.with_context(|| {
             format!(
                 "{}: manifest.yaml lists the snippet {}, but the snapshot has no {name} file \
@@ -4129,7 +4189,10 @@ fn order_lines(folder: &str, a: &Loaded, b: &Loaded) -> (Vec<String>, Vec<String
     let line = |k: &Key, with_key: bool| {
         let label = k.label(folder);
         if with_key {
-            format!("{label} {}\n", printable(&k.as_json(folder)))
+            format!(
+                "{label} {}\n",
+                printable(&snapshot::masked_text(&k.as_json(folder)))
+            )
         } else {
             label + "\n"
         }
@@ -4422,7 +4485,7 @@ pub fn render_listing(report: &Report, all: bool) -> String {
     let body = |key: &Key, value: &Value, sign: char| -> String {
         match key.content {
             None => String::new(),
-            Some(_) => yaml::emit(value)
+            Some(_) => yaml::emit(&snapshot::masked(value))
                 .lines()
                 .map(|l| format!("  {sign}{}\n", printable(l)))
                 .collect(),
@@ -4523,8 +4586,9 @@ pub fn render_listing(report: &Report, all: bool) -> String {
                 after,
             } => {
                 out.push_str(&format!("M {}\n", label(place, key)));
+                let (before, after) = snapshot::shown_pair(before, after);
                 let text =
-                    linediff::unified(&yaml::emit(before), &yaml::emit(after), CONTEXT_LINES);
+                    linediff::unified(&yaml::emit(&before), &yaml::emit(&after), CONTEXT_LINES);
                 out.push_str(&indented(&text, true));
             }
             Item::Provided {
@@ -4586,6 +4650,7 @@ pub fn render_listing(report: &Report, all: bool) -> String {
                         Which::A => (ours, theirs),
                         Which::B => (theirs, ours),
                     };
+                    let (before, after) = snapshot::shown_pair(&before, &after);
                     let text =
                         linediff::unified(&yaml::emit(&before), &yaml::emit(&after), CONTEXT_LINES);
                     out.push_str(&indented(&text, true));
@@ -4758,6 +4823,7 @@ pub fn provided_diff(collection: &str, converted: &Value, tenants: &Value) -> St
     };
     let ours = form(converted);
     let theirs = without_server_defaults(collection, &form(tenants), &ours);
+    let (ours, theirs) = snapshot::shown_pair(&ours, &theirs);
     let text = linediff::unified(&yaml::emit(&ours), &yaml::emit(&theirs), CONTEXT_LINES);
     text.lines()
         .map(|l| format!("  {}\n", printable(l)))
@@ -4773,7 +4839,7 @@ pub const NOT_WRITTEN: &[&str] = &["override_loc", "override_type"];
 /// object wherever they are defined. `None` for an item `canonicalize`
 /// leaves out (an entry of a predefined catalog), which no write sends.
 pub fn written_form(c: &Collection, value: &Value) -> Option<Value> {
-    let mut body = snapshot::canonicalize(vec![value.clone()], c).pop()?;
+    let mut body = snapshot::canonicalize_keeping(vec![value.clone()], c, true).pop()?;
     if let Some(fields) = body.as_object_mut() {
         for key in NOT_WRITTEN.iter().chain(&["folder", "snippet"]) {
             fields.remove(*key);
@@ -5318,6 +5384,7 @@ mod tests {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: None,
+            secrets_kept: false,
             files: None,
         };
         Snapshot::pulled(
@@ -7673,6 +7740,7 @@ mod tests {
                 converted_from: None,
                 snippet_filter: Vec::new(),
                 without_predefined: None,
+                secrets_kept: false,
                 files: None,
             };
             let mut files: Vec<(String, &'static str, Vec<Value>)> = EXPORT_PATHS
@@ -7918,6 +7986,7 @@ mod tests {
                 converted_from: None,
                 snippet_filter: Vec::new(),
                 without_predefined: None,
+                secrets_kept: false,
                 files: None,
             };
             Snapshot::pulled(
@@ -10114,6 +10183,44 @@ mod tests {
             assert!(result.unwrap(), "{out}");
         }
     }
+
+    /// Security review of item 52 (stored secrets). Each test fails as
+    /// long as the finding it names stands.
+    mod rev52_sec {
+        use super::*;
+
+        const STORED: &str =
+            "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+
+        /// `snapshot::masked` promises that nothing which prints an object
+        /// shows a text in the stored form, wherever it sits. The order
+        /// listing of an ordered collection bypasses it: when two keys
+        /// share a label (an object without a name next to one named
+        /// `(no name)`, or two objects without a name), each line carries
+        /// the key as compact JSON (`Key::as_json`), and the key of an
+        /// object without a name holds its whole content. The ordered
+        /// collection with secret paths is `agent-profiles`; a rulebase
+        /// shows the same with the text in any field.
+        #[test]
+        fn rev52_sec_the_order_listing_shows_no_stored_secret_of_a_nameless_object() {
+            let nameless = json!({"action": "allow", "description": STORED});
+            let named = json!({"name": "(no name)", "action": "deny"});
+            let r = json!({"name": "r", "action": "allow"});
+            let a = memory_of(
+                "left",
+                "security-rules",
+                vec![nameless.clone(), named.clone(), r.clone()],
+            );
+            let b = memory_of("right", "security-rules", vec![r, nameless, named]);
+            let report = compare(&a, &b, &[]).unwrap();
+            let text = render(&report);
+            assert!(text.contains("order changed"), "{text}");
+            assert!(
+                !text.contains("-AQ=="),
+                "the order listing prints a stored secret: {text}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -10159,6 +10266,7 @@ mod rev35 {
             converted_from: None,
             snippet_filter: Vec::new(),
             without_predefined: Some(Vec::new()),
+            secrets_kept: false,
             files: Some(Vec::new()),
         };
         // The control: the same snapshot in the older form, without a file
@@ -10174,6 +10282,60 @@ mod rev35 {
         assert!(
             result.is_err(),
             "tenant/airs is a link out of the snapshot and its left_out.yaml was read"
+        );
+    }
+}
+
+/// Mutation review of item 52 (stored secrets): the print sites of a
+/// provided object.
+#[cfg(test)]
+mod rev52_mut {
+    use super::*;
+    use crate::json::json;
+
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+    const OTHER: &str =
+        "-AQ==CCCCCCCCCCCCCCCCCCCCCCCCCCC=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=";
+
+    fn radius(secret: &str) -> Value {
+        json!({"name": "r", "folder": "Mid", "protocol": {"PAP": {}},
+               "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": secret}]})
+    }
+
+    /// The form a write sends keeps a stored secret, so two objects that
+    /// differ only in it are not the same, and holds the placeholder for
+    /// anything else at a secret path.
+    #[test]
+    fn rev52_mut_the_written_form_keeps_a_stored_secret_and_nothing_else_at_its_place() {
+        let (_, c) = client::collection_named("radius-server-profiles").unwrap();
+        let one = written_form(c, &radius(STORED)).unwrap();
+        let two = written_form(c, &radius(OTHER)).unwrap();
+        assert_eq!(one["server"][0]["secret"], Value::from(STORED));
+        assert_ne!(one, two);
+        let typed = written_form(c, &radius("typed")).unwrap();
+        assert_eq!(
+            typed["server"][0]["secret"],
+            Value::from(snapshot::SECRET_PLACEHOLDER)
+        );
+    }
+
+    /// The diff an import note prints of a converted object against the
+    /// tenant's shows that a secret differs and neither value.
+    #[test]
+    fn rev52_mut_the_diff_of_a_provided_object_shows_no_stored_secret() {
+        let text = provided_diff("radius-server-profiles", &radius(STORED), &radius(OTHER));
+        assert!(!text.contains("-AQ=="), "{text}");
+        assert!(
+            text.contains(&format!("-    secret: {}\n", snapshot::SECRET_SHOWN)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "+    secret: {}\n",
+                snapshot::SECRET_SHOWN_CHANGED
+            )),
+            "{text}"
         );
     }
 }
