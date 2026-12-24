@@ -8882,3 +8882,337 @@ mod rev59_mut {
         assert!(!text.contains("invented"), "{text}");
     }
 }
+
+/// Bug review of item 60: the three infrastructure collections end to end
+/// against the model tenant.
+#[cfg(test)]
+mod rev60_bugs {
+    use super::*;
+
+    const MU: &str = "Mobile Users";
+    const RN: &str = "Remote Networks";
+
+    fn tenant() -> Sim {
+        Sim::new(&[("All", ""), (MU, "All"), (RN, "All")])
+    }
+
+    fn allocation(mbps: u32) -> Value {
+        json!({"name": "region", "allocated_bandwidth": mbps, "spn_name_list": ["spn-1"]})
+    }
+
+    fn infra(dns: &str) -> Value {
+        json!({"name": "portal.example", "dns_servers": [{"name": "d", "primary": dns}]})
+    }
+
+    fn sent(sim: &Sim) -> Vec<(Method, String)> {
+        sim.written()
+            .iter()
+            .map(|w| (w.method, w.url.split("/v1/").nth(1).unwrap().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn rev60_bug_the_three_collections_are_updated_end_to_end() {
+        let source = tenant();
+        source.seed("bandwidth-allocations", Home::folder(RN), &allocation(100));
+        source.seed(
+            "mobile-agent-infrastructure-settings",
+            Home::folder(MU),
+            &infra("10.0.0.2"),
+        );
+        source.seed(
+            "mobile-agent-locations",
+            Home::folder(MU),
+            &json!({"region": [{"name": "americas", "locations": ["us-east-1"]}]}),
+        );
+        let target = tenant();
+        target.seed("bandwidth-allocations", Home::folder(RN), &allocation(50));
+        target.seed(
+            "mobile-agent-infrastructure-settings",
+            Home::folder(MU),
+            &infra("10.0.0.1"),
+        );
+        target.seed(
+            "mobile-agent-locations",
+            Home::folder(MU),
+            &json!({"region": [{"name": "americas", "locations": ["us-west-2"]}]}),
+        );
+        let dir = Scratch::new("permute-rev60-update");
+        export_to(&source, &dir);
+
+        let run = import_into(&target, &dir, true);
+
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}\n{}", run.out, run.notices));
+        assert!(
+            run.out.contains("applied all 3 operation(s)"),
+            "{}",
+            run.out
+        );
+        assert!(run.notes().is_empty(), "{:?}", run.notes());
+        check_writes(&target);
+        let mut requests = sent(&target);
+        requests.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            requests,
+            [
+                (Method::Put, "bandwidth-allocations".to_string()),
+                (
+                    Method::Put,
+                    "infrastructure-settings?folder=Mobile%20Users".to_string()
+                ),
+                (Method::Put, "locations?folder=Mobile%20Users".to_string()),
+            ]
+        );
+        let text = diff_of(&dir, &target);
+        assert!(text.ends_with("\nno differences\n"), "{text}");
+    }
+
+    #[test]
+    fn rev60_bug_a_bandwidth_allocation_is_created_end_to_end() {
+        let source = tenant();
+        source.seed("bandwidth-allocations", Home::folder(RN), &allocation(100));
+        let target = tenant();
+        let dir = Scratch::new("permute-rev60-create");
+        export_to(&source, &dir);
+
+        let run = import_into(&target, &dir, true);
+
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}\n{}", run.out, run.notices));
+        assert_eq!(
+            sent(&target),
+            [(Method::Post, "bandwidth-allocations".to_string())]
+        );
+        check_writes(&target);
+        // The SPN names are the server's: a create leaves them out, so the
+        // new allocation differs from the snapshot in that list alone.
+        let body = target.written()[0].body.clone().unwrap();
+        assert!(body.get("spn_name_list").is_none(), "{body:?}");
+        let again = import_into(&target, &dir, false);
+        assert!(again.out.contains("nothing to do"), "{}", again.out);
+    }
+
+    /// What is never created or deleted gets its note and nothing is sent.
+    #[test]
+    fn rev60_bug_what_is_not_created_or_deleted_is_noted_and_not_sent() {
+        let source = tenant();
+        let target = tenant();
+        target.seed("bandwidth-allocations", Home::folder(RN), &allocation(50));
+        target.seed(
+            "mobile-agent-infrastructure-settings",
+            Home::folder(MU),
+            &infra("10.0.0.1"),
+        );
+        let dir = Scratch::new("permute-rev60-none");
+        export_to(&source, &dir);
+        let run = import_into(&target, &dir, true);
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}\n{}", run.out, run.notices));
+        assert!(target.written().is_empty(), "{:?}", target.written());
+        assert_eq!(run.notes().len(), 2, "{:?}", run.notes());
+    }
+}
+
+/// The write shapes of roadmap item 60 against the model: a bandwidth
+/// allocation by name without a folder, the mobile user infrastructure
+/// settings by name with the folder in the query, and the locations
+/// replaced whole with the folder in the query.
+mod rev60_mut {
+    use super::*;
+
+    const MU: &str = "Mobile Users";
+    const RN: &str = "Remote Networks";
+    const BANDWIDTH: &str = "bandwidth-allocations";
+    const INFRA: &str = "mobile-agent-infrastructure-settings";
+    const LOCATIONS: &str = "mobile-agent-locations";
+
+    fn tenant() -> Sim {
+        Sim::new(&[("All", ""), (MU, "All"), (RN, "All")])
+    }
+
+    fn allocation(name: &str, mbps: u32) -> Value {
+        json!({"name": name, "allocated_bandwidth": mbps, "spn_name_list": ["spn"]})
+    }
+
+    fn infra(suffix: &str) -> Value {
+        json!({"name": "portal", "dns_servers": [{"name": "d", "dns_suffix": [suffix]}]})
+    }
+
+    fn locations(place: &str) -> Value {
+        json!({"region": [{"name": "americas", "locations": [place]}]})
+    }
+
+    fn seeded(mbps: u32, suffix: &str, place: &str) -> Sim {
+        let sim = tenant();
+        sim.seed(BANDWIDTH, Home::folder(RN), &allocation("region", mbps));
+        sim.seed(INFRA, Home::folder(MU), &infra(suffix));
+        sim.seed(LOCATIONS, Home::folder(MU), &locations(place));
+        sim
+    }
+
+    #[test]
+    fn rev60_mut_an_import_updates_the_three_infrastructure_collections_with_their_own_requests() {
+        let source = seeded(100, "b.example", "b");
+        let target = seeded(50, "a.example", "a");
+        target.seed(BANDWIDTH, Home::folder(RN), &allocation("extra", 10));
+        let dir = Scratch::new("permute-rev60-mut");
+        export_to(&source, &dir);
+
+        let run = import_into(&target, &dir, true);
+
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}\n{}", run.out, run.notices));
+        assert!(
+            run.out.contains("applied all 3 operation(s)"),
+            "{}",
+            run.out
+        );
+        assert_eq!(
+            run.notes(),
+            [
+                "? Remote Networks/bandwidth-allocations/extra: the snapshot holds no such \
+                 object, and removing an allocation removes the remote network capacity of its \
+                 region, so it is made by hand; not planned"
+            ]
+        );
+        check_writes(&target);
+        let sent: Vec<(Method, String, Value)> = target
+            .written()
+            .into_iter()
+            .map(|w| {
+                (
+                    w.method,
+                    w.url.split("/config/").nth(1).unwrap().to_string(),
+                    w.body.expect("a body"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (
+                    Method::Put,
+                    "deployment/v1/bandwidth-allocations".to_string(),
+                    allocation("region", 100)
+                ),
+                (
+                    Method::Put,
+                    "mobile-agent/v1/infrastructure-settings?folder=Mobile%20Users".to_string(),
+                    infra("b.example")
+                ),
+                (
+                    Method::Put,
+                    "mobile-agent/v1/locations?folder=Mobile%20Users".to_string(),
+                    locations("b")
+                ),
+            ]
+        );
+        // The tenant now differs from the snapshot only in the allocation
+        // that is never deleted.
+        let diff = diff_of(&dir, &target);
+        let lines: Vec<&str> = diff
+            .lines()
+            .filter(|l| {
+                ["A ", "M ", "D ", "O ", "? "]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+            })
+            .collect();
+        assert_eq!(lines, ["A Remote Networks/bandwidth-allocations/extra"]);
+        let again = import_into(&target, &dir, false);
+        again.result.as_ref().unwrap();
+        assert_eq!(again.notes().len(), 1, "{}", again.out);
+        assert!(
+            !again.out.lines().any(|l| {
+                ["create ", "update ", "delete "]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+            }),
+            "{}",
+            again.out
+        );
+    }
+
+    /// An entry of the infrastructure settings under another name is
+    /// neither created nor deleted, and nothing is sent.
+    #[test]
+    fn rev60_mut_an_infrastructure_entry_of_another_name_is_noted_and_nothing_is_sent() {
+        let source = tenant();
+        source.seed(
+            INFRA,
+            Home::folder(MU),
+            &json!({"name": "ours", "dns_servers": []}),
+        );
+        let target = tenant();
+        target.seed(
+            INFRA,
+            Home::folder(MU),
+            &json!({"name": "theirs", "dns_servers": []}),
+        );
+        let dir = Scratch::new("permute-rev60-mut-names");
+        export_to(&source, &dir);
+
+        let run = import_into(&target, &dir, true);
+
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}\n{}", run.out, run.notices));
+        let mut notes = run.notes();
+        notes.sort_unstable();
+        const WHY: &str = "a tenant has one such entry, which exists once Mobile Users is set \
+                           up, so it is only updated; not planned";
+        assert_eq!(
+            notes,
+            [
+                format!("? Mobile Users/{INFRA}/ours: the tenant holds no such object, and {WHY}"),
+                format!(
+                    "? Mobile Users/{INFRA}/theirs: the snapshot holds no such object, and {WHY}"
+                ),
+            ]
+        );
+        assert!(target.written().is_empty(), "{:?}", target.written());
+    }
+
+    /// The model keeps an object that is written by name without a folder
+    /// in the folder its collection is bound to, and still asks for the
+    /// folder of every other object that is written by name.
+    #[test]
+    fn rev60_mut_the_model_takes_the_bound_folder_only_where_a_write_names_none() {
+        use crate::http::{Request, Transport};
+        let sim = seeded(50, "a.example", "a");
+        sim.seed(
+            "tunnel-profiles",
+            Home::folder(MU),
+            &json!({"name": "tp", "os": ["any"]}),
+        );
+        let mut client = sim.client();
+        let of = |name: &str| client::collection_named(name).unwrap().1;
+        client
+            .update_named(of(BANDWIDTH), RN, &allocation("region", 75))
+            .unwrap();
+        let listed = client.list_collection(of(BANDWIDTH), RN).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["allocated_bandwidth"], json!(75));
+        let api = "https://api.strata.paloaltonetworks.com/config/mobile-agent/v1";
+        for (path, name) in [
+            ("tunnel-profiles", "tp"),
+            ("infrastructure-settings", "portal"),
+        ] {
+            let bare = format!("{api}/{path}");
+            let answer = sim
+                .send(&Request::put(&bare).json(&json!({"name": name})))
+                .unwrap();
+            assert_eq!(answer.status, 400, "{path} without a folder");
+            let with_folder = format!("{bare}?folder=Mobile%20Users");
+            let answer = sim
+                .send(&Request::put(&with_folder).json(&json!({"name": name})))
+                .unwrap();
+            assert_eq!(answer.status, 200, "{path} with its folder");
+        }
+    }
+}

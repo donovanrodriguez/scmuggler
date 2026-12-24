@@ -206,6 +206,13 @@ pub struct Collection {
     /// `Some` with the reason when the API has no request that changes an
     /// object of the collection; `import` notes a changed object.
     pub no_update: Option<&'static str>,
+    /// Why an object of the collection is never deleted, for the note.
+    pub no_delete: Option<&'static str>,
+    /// Why an object of the collection is never created, for the note.
+    pub no_create: Option<&'static str>,
+    /// Top-level keys the server assigns that an update must carry: an
+    /// update sends the tenant's value and a create leaves the key out.
+    pub server_kept: &'static [&'static str],
     /// The fields that name objects of other collections, besides `tag`,
     /// which names tags in every collection.
     pub refs: &'static [Reference],
@@ -358,6 +365,21 @@ impl Collection {
 
     const fn no_update(mut self, why: &'static str) -> Self {
         self.no_update = Some(why);
+        self
+    }
+
+    const fn no_delete(mut self, why: &'static str) -> Self {
+        self.no_delete = Some(why);
+        self
+    }
+
+    const fn server_kept(mut self, keys: &'static [&'static str]) -> Self {
+        self.server_kept = keys;
+        self
+    }
+
+    const fn no_create(mut self, why: &'static str) -> Self {
+        self.no_create = Some(why);
         self
     }
 
@@ -1074,6 +1096,9 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         keyed: None,
         new_secret: None,
         no_update: None,
+        no_delete: None,
+        no_create: None,
+        server_kept: &[],
         refs: &[],
         writes: Writes::Allowed,
         drop_predefined: false,
@@ -1127,6 +1152,20 @@ const NO_ADDRESS: &str =
     "the API changes it with a request that names neither an id nor the object";
 const PROVISIONS: &str =
     "a change provisions or removes Prisma Access infrastructure, so it is made by hand";
+/// Seen live on 2026-12-24: `PUT <path>` with the listed object and
+/// another `allocated_bandwidth` answers 200 with the object and the
+/// listing shows the change; a `POST` under the name of an allocation that
+/// exists is refused. The delete (a query with the name and the SPN names,
+/// spec only) was never sent.
+const BANDWIDTH_NO_DELETE: &str =
+    "removing an allocation removes the remote network capacity of its region, so it is made \
+     by hand";
+/// The mobile user infrastructure settings: one entry that the tenant has
+/// once Mobile Users is set up. Seen live on 2026-12-24: `PUT
+/// <path>?folder=Mobile Users` with the listed entry without `id` and
+/// `folder` answers 200 with the stored object.
+const ONE_PER_TENANT: &str =
+    "a tenant has one such entry, which exists once Mobile Users is set up, so it is only updated";
 const NO_UPDATE: &str = "it holds a password, and the API has no update request for it";
 
 const REMOTE_NETWORKS: &[&str] = &["Remote Networks"];
@@ -1946,7 +1985,13 @@ pub const SHAPED_PATHS: &[Collection] = &[
     )
     .bound_to(REMOTE_NETWORKS)
     .refs(&[to("qos.profile", &["qos-profiles"])])
-    .never_written(PROVISIONS),
+    .by_name()
+    .folder_in(FolderIn::Nowhere)
+    // Seen live on 2026-12-24: an update without `spn_name_list` answers
+    // HTTP 400 (`spn_name_list is required when update by region`). The
+    // names are the server's, so an update sends the tenant's list.
+    .server_kept(&["spn_name_list"])
+    .no_delete(BANDWIDTH_NO_DELETE),
     collection("remote-networks", "/config/deployment/v1/remote-networks")
         .bound_to(REMOTE_NETWORKS)
         .strip(&["details"])
@@ -2017,13 +2062,15 @@ pub const SHAPED_PATHS: &[Collection] = &[
         "portal_hostname.custom_domain.ssl_tls_service_profile",
         &["tls-service-profiles"],
     )])
-    .never_written(PROVISIONS),
+    .by_name()
+    .no_create(ONE_PER_TENANT)
+    .no_delete(ONE_PER_TENANT),
     mobile_agent(
         "mobile-agent-locations",
         "/config/mobile-agent/v1/locations",
     )
     .object()
-    .never_written(PROVISIONS),
+    .folder_in(FolderIn::Query),
     mobile_agent(
         "mobile-agent-global-settings",
         "/config/mobile-agent/v1/global-settings",
@@ -3271,7 +3318,10 @@ impl ScmClient {
         container: Container,
         object: &Value,
     ) -> Result<Value, ClientError> {
-        if collection.address == Address::Whole || collection.server_named {
+        if collection.address == Address::Whole
+            || collection.server_named
+            || collection.no_create.is_some()
+        {
             return Err(no_request(collection, "create"));
         }
         self.may_send(collection, object)?;
@@ -3344,11 +3394,16 @@ impl ScmClient {
         if collection.address != Address::Name {
             return Err(no_request(collection, "update by name"));
         }
+        outside_binding(collection, folder)?;
         self.may_send(collection, object)?;
         let body = write_body(collection, folder, object)?;
         named(body.get("name").and_then(Value::as_str))?;
-        let query = [("folder", folder)];
-        let resp = self.send(Method::Put, collection.path, &query, Some(&body))?;
+        // A collection that takes no folder names its object by name alone.
+        let query: &[(&str, &str)] = match collection.folder_in {
+            FolderIn::Query => &[("folder", folder)],
+            _ => &[],
+        };
+        let resp = self.send(Method::Put, collection.path, query, Some(&body))?;
         parse_stored(
             collection,
             Method::Put,
@@ -3370,6 +3425,9 @@ impl ScmClient {
         if collection.address != Address::Name {
             return Err(no_request(collection, "delete by name"));
         }
+        if collection.no_delete.is_some() {
+            return Err(no_request(collection, "delete"));
+        }
         if folder.is_empty() {
             return Err(ClientError::BadArgument(
                 "the folder name is empty".to_string(),
@@ -3382,8 +3440,8 @@ impl ScmClient {
     }
 
     /// Replaces the one object of a collection that has no create or delete
-    /// (`Address::Whole`): `PUT <collection path>` with the object and no
-    /// query. Seen live on 2026-12-14 for the three collections that use
+    /// (`Address::Whole`): `PUT <collection path>` with the object, and
+    /// the folder in the query where the collection takes it there. Seen live on 2026-12-14 for the three collections that use
     /// it.
     pub fn replace(
         &mut self,
@@ -3394,9 +3452,16 @@ impl ScmClient {
         if collection.address != Address::Whole {
             return Err(no_request(collection, "replace"));
         }
+        outside_binding(collection, folder)?;
         self.may_send(collection, object)?;
         let body = write_body(collection, folder, object)?;
-        let resp = self.send(Method::Put, collection.path, &[], Some(&body))?;
+        // The mobile user locations take the folder in the query (seen
+        // live on 2026-12-24).
+        let query: &[(&str, &str)] = match collection.folder_in {
+            FolderIn::Query => &[("folder", folder)],
+            _ => &[],
+        };
+        let resp = self.send(Method::Put, collection.path, query, Some(&body))?;
         parse_object(Method::Put, collection.path, &resp)
     }
 
@@ -3405,6 +3470,9 @@ impl ScmClient {
     /// the body is ignored. An object that is still referenced is a 409.
     pub fn delete(&mut self, collection: &Collection, id: &str) -> Result<(), ClientError> {
         never_written(collection)?;
+        if collection.no_delete.is_some() {
+            return Err(no_request(collection, "delete"));
+        }
         if collection.address != Address::Id {
             return Err(no_request(collection, "delete by id"));
         }
@@ -5329,6 +5397,18 @@ fn item_path(collection_path: &str, id: &str) -> Result<String, ClientError> {
 }
 
 /// Refuses any write to a collection the registry marks `Writes::Never`.
+/// Refuses a write that names its folder in the query for a folder the
+/// collection does not exist in: nothing else checks that folder.
+fn outside_binding(collection: &Collection, folder: &str) -> Result<(), ClientError> {
+    match collection.folder_in == FolderIn::Query && !collection.serves(folder) {
+        true => Err(ClientError::BadArgument(format!(
+            "{} does not exist in that folder",
+            collection.name
+        ))),
+        false => Ok(()),
+    }
+}
+
 fn never_written(collection: &Collection) -> Result<(), ClientError> {
     match collection.writes {
         Writes::Allowed => Ok(()),
@@ -9657,9 +9737,6 @@ mod tests {
                 "url-admin-override",
                 "autoscale",
                 "shared-infrastructure-settings",
-                "bandwidth-allocations",
-                "mobile-agent-infrastructure-settings",
-                "mobile-agent-locations",
             ]
         );
     }
@@ -10625,7 +10702,15 @@ mod tests {
                     false,
                 ),
                 ("internal-dns-servers", Paged, name, Id, Nowhere, pa, false),
-                ("bandwidth-allocations", Paged, name, Id, Body, rn, false),
+                (
+                    "bandwidth-allocations",
+                    Paged,
+                    name,
+                    Name,
+                    Nowhere,
+                    rn,
+                    false,
+                ),
                 ("remote-networks", Paged, name, Id, Body, rn, false),
                 ("sites", Paged, name, Id, Nowhere, rn, false),
                 ("service-connections", Paged, name, Id, Nowhere, sc, false),
@@ -10644,7 +10729,7 @@ mod tests {
                     "mobile-agent-infrastructure-settings",
                     Bare,
                     name,
-                    Id,
+                    Name,
                     Query,
                     mu,
                     false,
@@ -10654,7 +10739,7 @@ mod tests {
                     Object,
                     single,
                     Whole,
-                    Nowhere,
+                    Query,
                     mu,
                     false,
                 ),
@@ -11304,6 +11389,149 @@ mod tests {
             assert_eq!(with, ["bgp-routing"]);
         }
 
+        /// A bandwidth allocation is written by its name and names no
+        /// folder anywhere: the `PUT` and the `POST` go to the bare path.
+        #[test]
+        fn rev60_mut_a_bandwidth_allocation_is_written_by_name_without_a_folder() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let bandwidth = of("bandwidth-allocations");
+            let allocation = json!({
+                "name": "region",
+                "allocated_bandwidth": 100,
+                "spn_name_list": ["spn"]
+            });
+            t.respond_shaped(200, r#"{"name": "region"}"#);
+            c.update_named(bandwidth, "Remote Networks", &allocation)
+                .unwrap();
+            t.respond_shaped(201, r#"{"name": "region"}"#);
+            c.create(bandwidth, "Remote Networks", &allocation).unwrap();
+            let sent = t.shaped_requests();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].method, Method::Put);
+            assert_eq!(sent[1].method, Method::Post);
+            for request in &sent {
+                assert_eq!(
+                    request.url,
+                    format!("{API}/config/deployment/v1/bandwidth-allocations")
+                );
+                assert_eq!(
+                    body_text(request),
+                    r#"{"allocated_bandwidth":100,"name":"region","spn_name_list":["spn"]}"#
+                );
+                assert!(!request.retry_safe);
+            }
+        }
+
+        /// The mobile user infrastructure settings are updated by name
+        /// with the folder in the query and not in the body.
+        #[test]
+        fn rev60_mut_the_infrastructure_settings_are_put_by_name_with_the_folder_in_the_query() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let entry = json!({
+                "id": ID,
+                "name": "portal",
+                "folder": "Mobile Users",
+                "dns_servers": []
+            });
+            t.respond_shaped(200, r#"{"name": "portal"}"#);
+            c.update_named(
+                of("mobile-agent-infrastructure-settings"),
+                "Mobile Users",
+                &entry,
+            )
+            .unwrap();
+            let sent = t.shaped_requests();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].method, Method::Put);
+            assert_eq!(
+                sent[0].url,
+                format!(
+                    "{API}/config/mobile-agent/v1/infrastructure-settings?folder=Mobile%20Users"
+                )
+            );
+            assert_eq!(body_text(&sent[0]), r#"{"dns_servers":[],"name":"portal"}"#);
+            assert!(!sent[0].retry_safe);
+        }
+
+        /// The mobile user locations are one object that is replaced with
+        /// the folder in the query; the routing settings take none.
+        #[test]
+        fn rev60_mut_the_locations_are_replaced_with_the_folder_in_the_query() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let locations = json!({"region": [{"name": "americas", "locations": ["a"]}]});
+            t.respond_shaped(200, "{}");
+            c.replace(of("mobile-agent-locations"), "Mobile Users", &locations)
+                .unwrap();
+            let sent = t.shaped_requests();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].method, Method::Put);
+            assert_eq!(
+                sent[0].url,
+                format!("{API}/config/mobile-agent/v1/locations?folder=Mobile%20Users")
+            );
+            assert_eq!(
+                body_text(&sent[0]),
+                r#"{"region":[{"locations":["a"],"name":"americas"}]}"#
+            );
+            assert!(!sent[0].retry_safe);
+        }
+
+        /// rev60 security review: since item 60 `replace` puts its `folder`
+        /// argument into the query, and `update_named` reaches the
+        /// infrastructure settings. Neither checks the folder against the
+        /// folders the collection is bound to, so the client would send
+        /// the write for any folder name it is handed.
+        #[test]
+        fn rev60_sec_a_write_with_the_folder_in_the_query_is_refused_outside_the_bound_folder() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            t.respond_shaped(200, "{}");
+            let replaced = c.replace(
+                of("mobile-agent-locations"),
+                "Remote Networks",
+                &json!({"region": ["us-east-1"]}),
+            );
+            t.respond_shaped(200, r#"{"name": "portal.example"}"#);
+            let updated = c.update_named(
+                of("mobile-agent-infrastructure-settings"),
+                "Remote Networks",
+                &json!({"name": "portal.example", "dns_servers": []}),
+            );
+            let sent: Vec<String> = t
+                .all_requests()
+                .iter()
+                .map(|r| format!("{:?} {}", r.method, r.url))
+                .collect();
+            assert!(sent.is_empty(), "{sent:?}");
+            assert!(replaced.is_err() && updated.is_err());
+        }
+
+        /// rev60 security review: `no_delete` is checked by `delete_named`
+        /// alone. A collection that is addressed by id and marked
+        /// `no_delete` would still be deleted by `delete`.
+        #[test]
+        fn rev60_sec_a_delete_by_id_of_a_collection_that_is_never_deleted_is_refused() {
+            static KEPT: Collection =
+                collection("kept", "/config/objects/v1/addresses").no_delete("it is kept");
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            t.respond(200, "{}");
+            let result = c.delete(&KEPT, "00000000-0000-4000-8000-0000000000a1");
+            let sent: Vec<String> = t
+                .all_requests()
+                .iter()
+                .map(|r| format!("{:?} {}", r.method, r.url))
+                .collect();
+            assert!(sent.is_empty(), "{sent:?}");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "request not sent: kept has no delete request"
+            );
+        }
+
         #[test]
         fn only_an_empty_array_at_the_named_key_is_left_out_of_a_write() {
             let routing = of("bgp-routing");
@@ -11536,8 +11764,6 @@ mod tests {
                 "ssl-decryption-settings",
                 "url-admin-override",
                 "autoscale",
-                "bandwidth-allocations",
-                "mobile-agent-infrastructure-settings",
             ] {
                 let never =
                     format!("request not sent: {name} is a collection scmuggler never writes");
@@ -11547,10 +11773,20 @@ mod tests {
                 assert_eq!(update.to_string(), never);
                 assert_eq!(c.delete(of(name), ID).unwrap_err().to_string(), never);
             }
-            for name in ["shared-infrastructure-settings", "mobile-agent-locations"] {
-                let err = c.replace(of(name), "Shared", &o).unwrap_err();
-                assert!(err.to_string().ends_with("never writes"), "{err}");
-            }
+            let err = c
+                .replace(of("shared-infrastructure-settings"), "Shared", &o)
+                .unwrap_err();
+            assert!(err.to_string().ends_with("never writes"), "{err}");
+            // What is only updated has no create and no delete.
+            let infra = of("mobile-agent-infrastructure-settings");
+            let err = c.create(infra, "Mobile Users", &o).unwrap_err();
+            assert!(err.to_string().ends_with("has no create request"), "{err}");
+            let err = c.delete_named(infra, "Mobile Users", "a").unwrap_err();
+            assert!(err.to_string().ends_with("has no delete request"), "{err}");
+            let err = c
+                .delete_named(of("bandwidth-allocations"), "Remote Networks", "a")
+                .unwrap_err();
+            assert!(err.to_string().ends_with("has no delete request"), "{err}");
             assert!(t.all_requests().is_empty(), "not even a token request");
         }
 

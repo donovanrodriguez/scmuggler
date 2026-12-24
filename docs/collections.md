@@ -55,20 +55,29 @@ these ways, and scmuggler handles each as the table says.
 | Identity and decryption | `authentication-portals`, `ssl-decryption-settings` (never written), `url-admin-override` (never written) | settings object per folder |
 | Routing | `route-access-lists`, `route-prefix-lists` | named objects per folder |
 | Threat signatures | `anti-spyware-signatures`, and on request `vulnerability-protection-signatures` | identified by `threat_id`; the predefined vulnerability signatures are left out |
-| Prisma Access, folder `Remote Networks` | `remote-networks`, `sites`, `bandwidth-allocations` (never written) | named objects |
+| Prisma Access, folder `Remote Networks` | `remote-networks`, `sites`, `bandwidth-allocations` (updated and created, never deleted) | named objects |
 | Prisma Access, folder `Service Connections` | `service-connections`, `service-connection-groups`, `traffic-steering-rules` (ordered), `bgp-routing` (one object, replaced whole) | named objects and one settings object |
 | Prisma Access, folder `Shared` | `internal-dns-servers`, `shared-infrastructure-settings` (one object, never written) | named objects and one settings object |
-| Mobile agent, folder `Mobile Users` | `agent-profiles` (ordered), `tunnel-profiles` (ordered), `mobile-agent-authentication-settings` (ordered), `forwarding-profile-destinations`, `forwarding-profile-source-applications`, `forwarding-profile-user-locations`, `forwarding-profile-regional-and-custom-proxies`, `forwarding-profiles`, `mobile-agent-global-settings` (one object, replaced whole), `mobile-agent-infrastructure-settings` (never written), `mobile-agent-locations` (one object, never written) | named objects and settings objects |
+| Mobile agent, folder `Mobile Users` | `agent-profiles` (ordered), `tunnel-profiles` (ordered), `mobile-agent-authentication-settings` (ordered), `forwarding-profile-destinations`, `forwarding-profile-source-applications`, `forwarding-profile-user-locations`, `forwarding-profile-regional-and-custom-proxies`, `forwarding-profiles`, `mobile-agent-global-settings` (one object, replaced whole), `mobile-agent-infrastructure-settings` (one entry, only updated), `mobile-agent-locations` (one object, replaced whole) | named objects and settings objects |
 | Whole tenant, stored under `All` | `auto-vpn-clusters`, `auto-vpn-settings` (one object, replaced whole), `device-context-segments`, `device-context-segment-association` | named objects and one settings object |
 
-Eight collections are exported and compared and never written by `import`. A
+Five collections are exported and compared and never written by `import`. A
 difference in one of them is a `?` line in the plan that gives the reason.
 
 | Collection | Reason |
 |---|---|
 | `saas-tenant-restrictions`, `ssl-decryption-settings`, `autoscale` | the API changes them with a request that names neither an id nor the object |
 | `url-admin-override` | it holds a password, and the API has no update request for it |
-| `bandwidth-allocations`, `shared-infrastructure-settings`, `mobile-agent-infrastructure-settings`, `mobile-agent-locations` | a change provisions or removes Prisma Access infrastructure or capacity, so it is made by hand |
+| `shared-infrastructure-settings` | a change provisions or removes Prisma Access infrastructure, so it is made by hand |
+
+Three infrastructure collections are written in part. A bandwidth allocation
+is updated and created by its name and never deleted. The mobile user
+infrastructure settings are one entry per tenant that is only updated, and
+only when the snapshot's entry has the name of the tenant's, which is the
+portal host name, so between two tenants it gets a `?` line. The mobile user
+locations are one object that is replaced. On a lab tenant a bandwidth
+allocation and the infrastructure settings were changed and restored through
+`import`; the locations request was sent with the listed object only.
 
 The collections in this section were written to a real tenant on test
 objects: custom threat signatures, remote networks, sites, service
@@ -77,7 +86,7 @@ the mobile agent forwarding objects, tunnel and agent profiles, two device
 settings, the route lists, an authentication portal, and the device context
 collections, and the settings that exist once were changed and restored
 (see [Coverage](coverage.md#live-test-rounds)). Not written: auto VPN clusters, ten of the device settings,
-and the eight collections above. Treat an `import --apply` that touches a
+and the five collections above. Treat an `import --apply` that touches a
 remote network, a service connection, a site, or the mobile agent config
 with care, because such a change can provision infrastructure once it is
 pushed. The plan shows every operation before anything is sent.

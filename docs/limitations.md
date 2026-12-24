@@ -168,8 +168,9 @@ mislead.
   managed natively in AWS or Azure (local rulestacks) or by Panorama is not
   covered. An entry of the folder listing with a serial number, a model, or
   the device-only flag is never taken for a folder, whatever its type.
-- Of the settings, deployment, and mobile agent collections, eight are never
-  written at all and a mobile authentication setting is never created
+- Of the settings, deployment, and mobile agent collections, five are never
+  written at all, a bandwidth allocation is never deleted, the mobile user
+  infrastructure settings are only updated, and a mobile authentication setting is never created
   (see [Settings
 and other shapes](collections.md#settings-and-other-shapes)). A snapshot made before 2026-12-14 holds the id of a remote
   network inside each site, and `diff` shows such a site as modified until

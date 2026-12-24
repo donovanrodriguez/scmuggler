@@ -2073,6 +2073,32 @@ fn plan_pass(
             ));
             continue;
         }
+        if let (Kind::Create, Some(why)) = (kind, c.no_create) {
+            note_once(format!(
+                "{label}: the tenant holds no such object, and {why}; not planned"
+            ));
+            continue;
+        }
+        if let (Kind::Delete, Some(why)) = (kind, c.no_delete) {
+            note_once(format!(
+                "{label}: the snapshot holds no such object, and {why}; not planned"
+            ));
+            continue;
+        }
+        // A name that differs from another only in whitespace at an end
+        // reads as that other in a plan line.
+        if kind == Kind::Create
+            && c.address == Address::Name
+            && client::is_usable_name(&name)
+            && name != name.trim()
+        {
+            note_once(format!(
+                "{label}: its name begins or ends with whitespace, and a request for {} names \
+                 its object by name; not planned",
+                c.name
+            ));
+            continue;
+        }
         if c.address == Address::Name && !client::is_usable_name(&name) {
             note_once(format!(
                 "{label}: its name is empty, and a request for {} names its object by name; \
@@ -2530,6 +2556,13 @@ fn plan_pass(
                 if let (Some(key), Some(fields)) = (c.new_secret, body.as_object_mut()) {
                     fields.insert(key.to_string(), Value::from(fresh_password()));
                 }
+                // What the server assigns to an object of its own tenant is
+                // no part of a new object.
+                if let Some(fields) = body.as_object_mut() {
+                    for key in c.server_kept {
+                        fields.remove(*key);
+                    }
+                }
                 if let Some(note) = unwritable(&body) {
                     note_once(note);
                     // What names it is left out too, and says why.
@@ -2548,7 +2581,7 @@ fn plan_pass(
                     note_once(stub_note("updated"));
                     continue;
                 }
-                let (Some(old), Some(new)) = (body(c, before), body(c, after)) else {
+                let (Some(old), Some(mut new)) = (body(c, before), body(c, after)) else {
                     note_once(format!(
                         "{label}: an object of the predefined catalog (`snippet: {}`), which \
                          scmuggler never writes; not planned",
@@ -2556,6 +2589,17 @@ fn plan_pass(
                     ));
                     continue;
                 };
+                // A key the server assigns and an update must carry (seen
+                // live for the SPN names of a bandwidth allocation) goes
+                // out as the tenant has it, whatever the snapshot holds.
+                if let Some(fields) = new.as_object_mut() {
+                    for key in c.server_kept {
+                        match old.get(key) {
+                            Some(theirs) => fields.insert(key.to_string(), theirs.clone()),
+                            None => fields.remove(*key),
+                        };
+                    }
+                }
                 if old == new {
                     let empties = c
                         .unsent_when_empty
@@ -2565,6 +2609,7 @@ fn plan_pass(
                         .iter()
                         .chain(snapshot::STRIP_KEYS)
                         .chain(c.strip)
+                        .chain(c.server_kept)
                         .map(|k| k.to_string())
                         .chain(empties)
                         .collect();
@@ -21790,35 +21835,117 @@ mod tests {
             assert_eq!(ids, [id(1), id(2)]);
         }
 
+        /// A bandwidth allocation is updated and created by its name and
+        /// never deleted: an allocation the snapshot lacks gets a note.
         #[test]
-        fn a_collection_that_is_never_written_gets_a_note_and_no_operation() {
+        fn a_bandwidth_allocation_is_updated_and_created_and_never_deleted() {
             let c = "bandwidth-allocations";
             let allocation = |mbps: u32| json!({"name": "region", "allocated_bandwidth": mbps});
-            let plans = [
-                planned(
-                    &live(&[RN], vec![(RN, c, vec![allocation(50)])]),
-                    &snap(&[RN], vec![(RN, c, vec![allocation(100)])]),
-                ),
-                planned(
-                    &live(&[RN], Vec::new()),
-                    &snap(&[RN], vec![(RN, c, vec![allocation(100)])]),
-                ),
-                planned(
-                    &live(&[RN], vec![(RN, c, vec![allocation(50)])]),
-                    &snap(&[RN], Vec::new()),
-                ),
-            ];
-            for plan in &plans {
-                assert!(plan.ops.is_empty(), "{:?}", plan.ops);
-                assert_eq!(
-                    plan.notes,
-                    [
-                        "Remote Networks/bandwidth-allocations/region: scmuggler never writes \
-                      bandwidth-allocations (a change provisions or removes Prisma Access \
-                      infrastructure, so it is made by hand); not planned"
-                    ]
-                );
-            }
+            let update = planned(
+                &live(&[RN], vec![(RN, c, vec![allocation(50)])]),
+                &snap(&[RN], vec![(RN, c, vec![allocation(100)])]),
+            );
+            assert!(
+                matches!(&update.ops[..], [Op::Update { body, .. }]
+                    if body["allocated_bandwidth"] == json!(100) && body.get("folder").is_none()),
+                "{:?}",
+                update.ops
+            );
+            let create = planned(
+                &live(&[RN], Vec::new()),
+                &snap(&[RN], vec![(RN, c, vec![allocation(100)])]),
+            );
+            assert!(
+                matches!(&create.ops[..], [Op::Create { .. }]),
+                "{:?}",
+                create.ops
+            );
+            let delete = planned(
+                &live(&[RN], vec![(RN, c, vec![allocation(50)])]),
+                &snap(&[RN], Vec::new()),
+            );
+            assert!(delete.ops.is_empty(), "{:?}", delete.ops);
+            assert_eq!(
+                delete.notes,
+                [
+                    "Remote Networks/bandwidth-allocations/region: the snapshot holds no such \
+                     object, and removing an allocation removes the remote network capacity of \
+                     its region, so it is made by hand; not planned"
+                ]
+            );
+        }
+
+        /// The mobile user infrastructure settings are only updated: an
+        /// entry the tenant lacks is never created and one the snapshot
+        /// lacks is never deleted, each with its own note.
+        #[test]
+        fn rev60_mut_the_infrastructure_settings_are_updated_and_never_created_or_deleted() {
+            let c = "mobile-agent-infrastructure-settings";
+            let entry = |name: &str, suffix: &str| json!({"name": name, "folder": MU, "dns_servers": [{"name": "d", "dns_suffix": [suffix]}]});
+            let update = planned(
+                &live(&[MU], vec![(MU, c, vec![entry("portal", "a.example")])]),
+                &snap(&[MU], vec![(MU, c, vec![entry("portal", "b.example")])]),
+            );
+            assert_eq!(
+                op_lines(&update),
+                [format!(
+                    "update Mobile Users/{c}/portal (folder sent in the query)"
+                )]
+            );
+            assert!(update.notes.is_empty(), "{:?}", update.notes);
+            const WHY: &str = "a tenant has one such entry, which exists once Mobile Users is \
+                               set up, so it is only updated; not planned";
+            let create = planned(
+                &live(&[MU], Vec::new()),
+                &snap(&[MU], vec![(MU, c, vec![entry("portal", "a.example")])]),
+            );
+            assert!(create.ops.is_empty(), "{:?}", create.ops);
+            assert_eq!(
+                create.notes,
+                [format!(
+                    "Mobile Users/{c}/portal: the tenant holds no such object, and {WHY}"
+                )]
+            );
+            let delete = planned(
+                &live(&[MU], vec![(MU, c, vec![entry("portal", "a.example")])]),
+                &snap(&[MU], Vec::new()),
+            );
+            assert!(delete.ops.is_empty(), "{:?}", delete.ops);
+            assert_eq!(
+                delete.notes,
+                [format!(
+                    "Mobile Users/{c}/portal: the snapshot holds no such object, and {WHY}"
+                )]
+            );
+            // Between two tenants the entry has another name: both notes.
+            let other = planned(
+                &live(&[MU], vec![(MU, c, vec![entry("theirs", "a.example")])]),
+                &snap(&[MU], vec![(MU, c, vec![entry("ours", "a.example")])]),
+            );
+            assert!(other.ops.is_empty(), "{:?}", other.ops);
+            assert_eq!(other.notes.len(), 2, "{:?}", other.notes);
+        }
+
+        /// rev60 security review: a create allocates capacity, and a name
+        /// that differs from an allocation of the tenant only in
+        /// surrounding whitespace reads as that allocation in the plan
+        /// line. As for a folder or a snippet (item 34), such a create is
+        /// noted and not planned.
+        #[test]
+        fn rev60_sec_an_allocation_named_like_one_of_the_tenant_but_for_whitespace_is_not_created()
+        {
+            let c = "bandwidth-allocations";
+            let allocation = |name: &str, mbps: u32| json!({"name": name, "allocated_bandwidth": mbps, "spn_name_list": ["spn-a"]});
+            let plan = planned(
+                &live(&[RN], vec![(RN, c, vec![allocation("region", 50)])]),
+                &snap(&[RN], vec![(RN, c, vec![allocation("region ", 1000)])]),
+            );
+            assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+            assert!(
+                plan.notes.iter().any(|n| n.contains("whitespace")),
+                "{:?}",
+                plan.notes
+            );
         }
 
         /// A remote network names its IPsec tunnel, so the tunnel is

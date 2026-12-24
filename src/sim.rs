@@ -542,6 +542,11 @@ impl State {
             (Some(Value::String(f)), None, None) if !in_query => Home::Folder(f),
             (None, Some(Value::String(s)), None) if !in_query => Home::Snippet(s),
             (None, None, Some(f)) if in_query => Home::folder(f),
+            // A collection whose writes name no folder is kept in the
+            // folder it is bound to.
+            (None, None, None) if c.folder_in == FolderIn::Nowhere && !c.bound_to.is_empty() => {
+                Home::folder(c.bound_to[0])
+            }
             _ => return error(400, "API_I00035", "exactly one container is required"),
         };
         let known = match &home {
@@ -682,7 +687,13 @@ impl State {
         }
         match c.address {
             Address::Name => {
-                let Some(folder) = param(query, "folder") else {
+                // A collection whose writes name no folder (the bandwidth
+                // allocations) is kept in the folder it is bound to.
+                let folder = match (c.folder_in, c.bound_to.first()) {
+                    (FolderIn::Nowhere, Some(bound)) => Some(*bound),
+                    _ => param(query, "folder"),
+                };
+                let Some(folder) = folder else {
                     return error(400, "API_I00035", "folder is required");
                 };
                 let home = Home::folder(folder);
@@ -724,6 +735,12 @@ impl State {
                         "the model knows no folder for this object",
                     );
                 };
+                // Assumed from the listing, which refuses every folder but
+                // the bound one: a write that takes the folder in the
+                // query wants that folder.
+                if c.folder_in == FolderIn::Query && param(query, "folder") != Some(*folder) {
+                    return error(400, "API_I00035", "\"folder\" must be the bound folder");
+                }
                 let home = Home::folder(folder);
                 self.normalize(c.path, &mut value);
                 match self
@@ -1570,6 +1587,28 @@ mod tests {
 
     fn id_of(v: &Value) -> String {
         v["id"].as_str().expect("an id").to_string()
+    }
+
+    /// rev60 security review: the model files a whole-object `PUT` and a
+    /// by-name `PUT` without a folder under the bound folder whatever the
+    /// query says, so a request that carries another folder (or none where
+    /// the API wants one) looks applied. The listing of these collections
+    /// refuses every folder but the bound one ("Item 19 API facts").
+    #[test]
+    fn rev60_sec_the_model_refuses_a_put_for_a_folder_the_collection_is_not_bound_to() {
+        let sim = Sim::new(&[
+            ("All", ""),
+            ("Mobile Users", "All"),
+            ("Remote Networks", "All"),
+        ]);
+        let put = |query: &str| {
+            let url = format!("{API}/config/mobile-agent/v1/locations{query}");
+            let body = json!({"region": ["us-east-1"]});
+            sim.send(&Request::put(url).json(&body)).unwrap().status
+        };
+        assert_eq!(put("?folder=Mobile%20Users"), 200);
+        assert_ne!(put("?folder=Remote%20Networks"), 200, "another folder");
+        assert_ne!(put(""), 200, "no folder");
     }
 
     /// "Item 20 API facts": a create lands below the folder's last item,

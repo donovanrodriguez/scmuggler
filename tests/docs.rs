@@ -888,3 +888,18 @@ fn rev59_bug_the_docs_no_longer_say_that_a_listed_text_is_hidden() {
         "docs/limitations.md still says: {stale}"
     );
 }
+
+/// Bug review of item 60: the collection table of the user docs still
+/// calls two collections never written that `import` now writes.
+#[test]
+fn rev60_bug_the_docs_do_not_call_a_written_collection_never_written() {
+    for (file, text) in docs() {
+        for stale in [
+            "`mobile-agent-infrastructure-settings` (never written)",
+            "`mobile-agent-locations` (one object, never written)",
+            "`bandwidth-allocations` (never written)",
+        ] {
+            assert!(!text.contains(stale), "{file} still says {stale}");
+        }
+    }
+}
