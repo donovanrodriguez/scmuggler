@@ -303,10 +303,16 @@ impl Sink {
         let mut rules = Rules::of(&req.url);
         // An answer that echoes the request (a proxy or gateway error page)
         // can hold the credential the request carried.
-        let hidden = req
+        let mut hidden = req
             .header_value("authorization")
             .map(crate::http::credentials_of)
             .unwrap_or_default();
+        // And what the request body carried under a key named like a
+        // secret (the key file and passphrase of a certificate import):
+        // an API words a refusal with part of the request (seen live).
+        if let Ok(sent) = json::parse_bytes(&req.body) {
+            sent_secrets(&sent, false, &mut hidden);
+        }
         rules.credentials = hidden.clone();
         let answer = result
             .as_ref()
@@ -606,6 +612,25 @@ fn without_credentials<'b>(body: &'b [u8], hidden: &[String]) -> std::borrow::Co
     match shown == text {
         true => std::borrow::Cow::Borrowed(body),
         false => std::borrow::Cow::Owned(shown.into_bytes()),
+    }
+}
+
+/// The strings of eight or more characters that a request body holds
+/// under a key whose name contains one of `SECRET_WORDS`, at any depth.
+fn sent_secrets(v: &Value, under_secret: bool, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) if under_secret && s.len() >= 8 => out.push(s.clone()),
+        Value::Array(members) => members
+            .iter()
+            .for_each(|m| sent_secrets(m, under_secret, out)),
+        Value::Object(map) => {
+            for (key, inner) in map.iter() {
+                let lower = key.to_lowercase();
+                let named = SECRET_WORDS.iter().any(|word| lower.contains(word));
+                sent_secrets(inner, under_secret || named, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2395,6 +2420,56 @@ mod rev52_sec {
     impl Transport for Canned {
         fn send(&self, _: &Request) -> std::result::Result<Response, HttpError> {
             Ok(self.0.lock().unwrap().pop_front().expect("an answer"))
+        }
+    }
+
+    /// The certificate import sends the private key as base64 under
+    /// `key_file` and a passphrase, and the API words a refusal with part
+    /// of the request (seen live). `masked_text` knows a PEM key block and
+    /// a passphrase scmuggler made; it does not know the base64 of a key
+    /// file or a passphrase of another form, and the trace sits below the
+    /// client, which hides both by value. So `error_text` (every level)
+    /// and the level-3 `response_body` hold them.
+    #[test]
+    fn rev54_sec_an_import_refusal_that_echoes_the_key_file_or_passphrase_is_not_traced() {
+        let key = format!(
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\n{}\n-----END ENCRYPTED PRIVATE KEY-----\n",
+            "MIIFHDBOBgkqhkiG9w0BBQ0wQTApBgkqhkiG9w0BBQww".repeat(4)
+        );
+        let b64 = crate::http::base64_encode(key.as_bytes());
+        let sent = json!({"folder": "All", "name": "c", "format": "pem",
+            "certificate_file": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCg==",
+            "key_file": (b64.clone()), "passphrase": "Typed-Pass-Phrase-9"});
+        let bodies = [
+            json!({"_errors": [{"code": "API_I00035", "message": "Invalid Request Payload",
+                "details": [(format!("\"key_file\" is invalid, value: {b64}"))]}]})
+            .to_string(),
+            json!({"_errors": [{"code": "API_I00035", "message": "Invalid Request Payload",
+                "details": ["\"passphrase\" is invalid, value: Typed-Pass-Phrase-9"]}]})
+            .to_string(),
+        ];
+        for level in 1..=3 {
+            for body in &bodies {
+                let out = Shared::default();
+                let sink = Sink::to(Box::new(out.clone()), level, "");
+                let answers = VecDeque::from([Response {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: body.clone().into_bytes(),
+                }]);
+                let t = Traced::new(Canned(M::new(answers)), Some(sink));
+                let req = Request::post(
+                    "https://api.strata.paloaltonetworks.com/config/identity/v1/certificates:import",
+                )
+                .header("Authorization", "Bearer tok-1")
+                .json(&sent);
+                t.send(&req).unwrap();
+                let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+                assert!(
+                    !text.contains(&b64[..40]) && !text.contains("Typed-Pass-Phrase-9"),
+                    "level {level}: the trace holds what the import request sent: {text}"
+                );
+            }
         }
     }
 

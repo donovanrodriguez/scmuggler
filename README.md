@@ -180,8 +180,9 @@ or from Panorama. [Limitations](docs/limitations.md) has the full list.
   only flags as present, and the password of a local user (the snapshot
   holds its hash, which the API does not take back). `import` does not
   create or update these objects and says so in the plan.
-- Certificates are exported and compared and not yet written, and a
-  snapshot does not hold their private keys.
+- A certificate is exported and created with its private key, and never
+  updated: one that differs is reported and left. A key the API refuses to
+  export stays behind.
 - When an object is left out, an object that names it can still be sent,
   and the tenant then refuses it and the apply stops there. Run the import
   again after you created the missing object.
@@ -208,9 +209,9 @@ complete.
   key and a passphrase (PEM), and import those into the SCM folder by hand.
   A key is needed for decryption (forward trust and inbound inspection), TLS
   service profiles, IKE gateways, and GlobalProtect.
-- **Certificates between tenants.** Import the certificates into the target
-  tenant before the rest, because the profiles and rules that name them are
-  refused without them.
+- **Certificates whose key cannot be exported.** The export warns about
+  them. Import each into the target tenant with its key before the rest,
+  because what names it needs the key.
 - **Local user passwords.** Have new passwords ready and create the local
   users in the target tenant, or reset them after the import.
 - **SD-WAN IPsec keys and other secrets the API hides.** Take the values

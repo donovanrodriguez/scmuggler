@@ -2387,9 +2387,9 @@ impl Report {
             };
             out.push_str(&format!(
                 "certificates: folder `{}` holds {} certificate(s), converted without their \
-                 private keys, and an import never writes a certificate, so the tenant must \
-                 have the ones that are used. Named by converted objects: {}. Not named \
-                 through a field the conversion follows: {}\n",
+                 private keys, and an import creates each that way, so import the ones that \
+                 need a key into the tenant with the key first. Named by converted objects: \
+                 {}. Not named through a field the conversion follows: {}\n",
                 printable(folder),
                 certs.len(),
                 list(true),
@@ -8060,7 +8060,7 @@ mod tests {
 
     /// The collections a conversion fills that `import` never writes; it
     /// gives each difference a `?` note.
-    const NEVER_WRITTEN: &[&str] = &["certificates", "ssl-decryption-settings", "autoscale"];
+    const NEVER_WRITTEN: &[&str] = &["ssl-decryption-settings", "autoscale"];
 
     #[test]
     fn every_mapping_has_a_shape_that_parses_and_a_folder_collection() {
@@ -18835,6 +18835,39 @@ mod needed33 {
         }
     }
 
+    /// Bug review of item 54 (certificates with private keys).
+    mod rev54_bugs {
+        use super::*;
+
+        /// Since item 54 an import creates a certificate, from the
+        /// certificate alone when the snapshot holds no key. The line
+        /// `convert` prints about certificates must not say that an import
+        /// never writes one and that the tenant must already have them.
+        #[test]
+        fn rev54_bug_convert_does_not_say_that_an_import_never_writes_a_certificate() {
+            let root = xml::parse(
+                "<config><shared><certificate><entry name='used'><common-name>a</common-name>\
+                 </entry></certificate></shared><devices>\
+                 <entry name='localhost.localdomain'/></devices></config>",
+            )
+            .unwrap();
+            let options = Options {
+                shared_folder: DEFAULT_SHARED_FOLDER.to_string(),
+                ..Options::default()
+            };
+            let c = convert(&root, &options).unwrap();
+            let text = c.report.render(false);
+            assert!(
+                text.contains("certificates: folder `All` holds 1"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("an import never writes a certificate"),
+                "{text}"
+            );
+        }
+    }
+
     /// Item 46: `--exclude`, and the objects nothing names.
     mod exclude46 {
         use super::*;
@@ -19067,9 +19100,10 @@ mod needed33 {
             assert!(
                 text.contains(
                     "certificates: folder `All` holds 2 certificate(s), converted without \
-                     their private keys, and an import never writes a certificate, so the \
-                     tenant must have the ones that are used. Named by converted objects: \
-                     `used`. Not named through a field the conversion follows: `spare`\n"
+                     their private keys, and an import creates each that way, so import the \
+                     ones that need a key into the tenant with the key first. Named by \
+                     converted objects: `used`. Not named through a field the conversion \
+                     follows: `spare`\n"
                 ),
                 "{text}"
             );

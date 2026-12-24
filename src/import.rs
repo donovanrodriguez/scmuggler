@@ -2555,6 +2555,18 @@ fn plan_pass(
                     ));
                     continue;
                 }
+                if let Some(keyed) = c.keyed {
+                    let lost = matches!(old.get(keyed.key), Some(Value::Null))
+                        && new.get(keyed.key).is_some();
+                    if lost {
+                        note_once(format!(
+                            "{label}: the tenant holds it without a private key and the \
+                             snapshot holds the key; the API cannot add a key, so delete it in \
+                             the tenant and run the import again; not planned"
+                        ));
+                        continue;
+                    }
+                }
                 if let Some(note) = unwritable(&new) {
                     note_once(note);
                     continue;
@@ -2566,6 +2578,10 @@ fn plan_pass(
                         "{label}: the tenant's object holds a secret and the snapshot's does \
                          not, so an update would remove it; not planned (change it by hand)"
                     ));
+                    continue;
+                }
+                if let Some(why) = c.no_update {
+                    note_once(format!("{label}: it differs, and {why}; not planned"));
                     continue;
                 }
                 // The value the API takes once along a folder's line: an
@@ -7150,6 +7166,7 @@ pub fn run_saving(
         plan = plan_with(&live, &snap, &ids, &tree, scope, over)?;
     }
     note_stored_secrets(&mut plan);
+    note_keys(&mut plan);
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
     }
@@ -7199,6 +7216,50 @@ fn note_stored_secrets(plan: &mut Plan) {
              after the import"
                 .to_string(),
         );
+    }
+}
+
+/// Says in the plan which objects of a collection with private keys
+/// (certificates) are created without one, because the snapshot holds
+/// none for them, and how many are deleted with their key. A snapshot
+/// cannot tell an object without a key from one whose key it never got
+/// (an export that kept no secrets, a key the API refused, a converted
+/// Panorama config), and a created object is never updated.
+fn note_keys(plan: &mut Plan) {
+    let keyed = |at: &Target| match at.tenant {
+        Some(_) => None,
+        None => client::collection_named(at.collection).and_then(|(_, c)| c.keyed),
+    };
+    let (mut bare, mut deleted) = (Vec::new(), 0);
+    for op in &plan.ops {
+        match op {
+            Op::Create { at, body } => {
+                if keyed(at).is_some_and(|k| body.get(k.key).is_none()) {
+                    bare.push(printable(&at.name));
+                }
+            }
+            Op::Delete { at, .. } if keyed(at).is_some() => deleted += 1,
+            _ => {}
+        }
+    }
+    if !bare.is_empty() {
+        let more = bare.len().saturating_sub(5);
+        let mut names = bare[..bare.len().min(5)].join(", ");
+        if more > 0 {
+            names.push_str(&format!(", and {more} more"));
+        }
+        plan.info.push(format!(
+            "{} certificate(s) are created without a private key, because the snapshot holds \
+             none for them ({names}); when something needs the key of one, import that \
+             certificate with its key in the tenant first, because a certificate is never \
+             updated",
+            bare.len()
+        ));
+    }
+    if deleted > 0 {
+        plan.info.push(format!(
+            "{deleted} certificate(s) are deleted, and a private key goes with its certificate"
+        ));
     }
 }
 
@@ -7487,7 +7548,8 @@ mod tests {
                     .partition(|i| c.ordered && manifest.is_marker(i, &folder.name));
                 ids.record(c.name, &folder.name, &others);
                 ids.record_markers(c.name, &folder.name, &markers);
-                canonical.push((folder.dir.clone(), c.name, snapshot::canonicalize(items, c)));
+                let items = snapshot::canonicalize_keeping(items, c, manifest.secrets_kept);
+                canonical.push((folder.dir.clone(), c.name, items));
             }
         }
         let pulled = Pulled {
@@ -16150,32 +16212,131 @@ mod tests {
         }
     }
 
+    /// The carried keys of a certificate are masked by their form alone.
+    /// A snapshot that holds secrets may carry a passphrase its owner
+    /// typed (the client takes any of 1 to 31 characters), and the plan
+    /// prints it in the body of the create.
     #[test]
-    fn a_certificate_is_never_written() {
+    fn rev54_sec_a_typed_passphrase_is_not_printed_in_the_plan() {
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        const KEY: &str =
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nBBBB\n-----END ENCRYPTED PRIVATE KEY-----";
         let f = "Shared";
-        let cert = |n: u32, name: &str| with(named(n, name, f), json!({"common_name": name}));
-        let tenant: Files = vec![(f, "certificates", vec![cert(1, "old"), cert(2, "same")])];
+        let cert = with(
+            named(3, "new", f),
+            json!({"public_key": PEM, "private_key": KEY, "passphrase": "Typed-Pass-Phrase-9"}),
+        );
+        let mut kept = manifest("tsg-src", &[f]);
+        kept.secrets_kept = true;
+        let snap = side_with("snap", kept, vec![(f, "certificates", vec![cert])])
+            .0
+            .secrets_as(true);
+        let (tenant_side, ids) = live(&[f], vec![(f, "certificates", vec![])]);
+        let plan = planned(&(tenant_side.secrets_as(true), ids), &snap);
+        // A passphrase in another form than scmuggler's is the
+        // placeholder on every side, so the certificate is left with a
+        // note and nothing prints the passphrase.
+        assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+        let text = render(&plan);
+        assert!(!text.contains("Typed-Pass-Phrase-9"), "{text}");
+        assert!(
+            text.contains("? Shared/certificates/new: it holds a secret"),
+            "{text}"
+        );
+    }
+
+    /// A `public_key` that holds a private key block after the certificate
+    /// (a PEM bundle, the form the export action itself answers) is no key
+    /// block as a whole, so a snapshot WITHOUT kept secrets hands it out,
+    /// the plan creates the certificate, and the plan prints the key.
+    #[test]
+    fn rev54_sec_a_key_inside_public_key_is_neither_planned_nor_printed_without_kept_secrets() {
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----\nBBBBKEYBBBB\n-----END PRIVATE KEY-----";
+        let f = "Shared";
+        let cert = with(
+            named(3, "new", f),
+            json!({"public_key": (format!("{PEM}\n{KEY}\n"))}),
+        );
+        let snap = snap(&[f], vec![(f, "certificates", vec![cert])]).secrets_as(false);
+        let (tenant_side, ids) = live(&[f], vec![(f, "certificates", vec![])]);
+        let plan = planned(&(tenant_side.secrets_as(false), ids), &snap);
+        let text = render(&plan);
+        assert!(
+            !text.contains("BBBBKEYBBBB"),
+            "the plan prints the key: {text}"
+        );
+        for op in &plan.ops {
+            if let Op::Create { body, .. } = op {
+                assert!(
+                    !body.to_string().contains("PRIVATE KEY"),
+                    "a create from a snapshot without secrets carries a private key"
+                );
+            }
+        }
+    }
+
+    /// A certificate the tenant lacks is created (by the import request)
+    /// and one the snapshot lacks is deleted. One that differs is noted,
+    /// because the API has no update for it, and so is one without its PEM
+    /// text. The key and passphrase an export adds are no difference.
+    #[test]
+    fn a_certificate_is_created_and_deleted_and_never_updated() {
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        const KEY: &str =
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nBBBB\n-----END ENCRYPTED PRIVATE KEY-----";
+        let f = "Shared";
+        let cert = |n: u32, name: &str| with(named(n, name, f), json!({"public_key": PEM}));
+        let keyed = |n: u32, name: &str| {
+            with(
+                cert(n, name),
+                json!({"private_key": KEY, "passphrase": "scmk1-0123456789abcdef01234567"}),
+            )
+        };
+        let tenant: Files = vec![(
+            f,
+            "certificates",
+            vec![cert(1, "old"), cert(2, "same"), cert(4, "kept")],
+        )];
         let wanted: Files = vec![(
             f,
             "certificates",
             vec![
-                cert(3, "new"),
-                with(cert(2, "same"), json!({"common_name": "other"})),
+                keyed(3, "new"),
+                with(
+                    cert(2, "same"),
+                    json!({"public_key": (PEM.replace("AAAA", "CCCC"))}),
+                ),
+                keyed(4, "kept"),
+                with(named(5, "bare", f), json!({"common_name": "bare"})),
             ],
         )];
-        let plan = planned(&live(&[f], tenant), &snap(&[f], wanted));
-        assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+        let mut kept = manifest("tsg-src", &[f]);
+        kept.secrets_kept = true;
+        let snap = side_with("snap", kept, wanted).0.secrets_as(true);
+        let (tenant_side, ids) = live(&[f], tenant);
+        let plan = planned(&(tenant_side.secrets_as(true), ids), &snap);
+        eprintln!("{}", render(&plan));
+        let ops: Vec<String> = plan.ops.iter().map(describe).collect();
+        assert_eq!(
+            ops,
+            [
+                "create Shared/certificates/new",
+                "delete Shared/certificates/old"
+            ]
+        );
         let text = render(&plan);
-        for name in ["old", "same", "new"] {
-            assert!(
-                text.contains(&format!(
-                    "? Shared/certificates/{name}: scmuggler never writes certificates (a \
-                     certificate is generated or imported with its private key, which no \
-                     listing returns); not planned"
-                )),
-                "{text}"
-            );
-        }
+        assert!(
+            text.contains("? Shared/certificates/same: it differs, and the API has no request"),
+            "{text}"
+        );
+        assert!(
+            text.contains("? Shared/certificates/bare: a write request cannot carry this object"),
+            "{text}"
+        );
+        assert!(!text.contains("certificates/kept"), "{text}");
+        assert!(!text.contains("BBBB") && !text.contains("scmk1-"), "{text}");
+        assert!(text.contains("+private_key: <secret>"), "{text}");
     }
 
     #[test]
@@ -18476,7 +18637,7 @@ mod tests {
                 "{out}"
             );
             assert!(
-                out.contains("? Shared/certificates/c: scmuggler never writes certificates"),
+                out.contains("? Shared/certificates/c: a write request cannot carry this object"),
                 "{out}"
             );
             assert!(out.contains("applied all 1 operation(s)"), "{out}");
@@ -25037,6 +25198,41 @@ mod tests {
                     "? tenant log-forwarding/syslog-profiles/example-syslog: the tenant's object \
                      holds a secret and the snapshot's does not"
                 ),
+                "{out}"
+            );
+            assert!(writes(&t, "log-forwarding").is_empty(), "{out}");
+        }
+
+        /// An import never compares or sends a tenant-level secret, also
+        /// from a snapshot that holds them: a token that differs in the
+        /// tenant is no difference, and neither value is printed.
+        #[test]
+        fn rev53_mut_an_import_never_compares_a_tenant_level_secret() {
+            let base = Scratch::new("rev53-mut-import");
+            let dir = base.join("snap");
+            let (exporter, _) = lab_of("log-forwarding", &[], "tsg-lab");
+            let mut exporter = exporter.with_stored_secrets(true);
+            export::export(&mut exporter, "tsg-lab", &dir, &[]).unwrap();
+            let file =
+                std::fs::read_to_string(dir.join("tenant/log-forwarding/syslog-profiles.yaml"))
+                    .unwrap();
+            assert!(
+                file.contains("profileToken: example-secret-value"),
+                "{file}"
+            );
+            let tenant: Vec<Edit> = vec![(
+                "syslog-profiles",
+                Box::new(|items| {
+                    let destination = items[0].get_mut("destination").unwrap();
+                    set(destination, "profileToken", json!("another-token-value"));
+                }),
+            )];
+            let (importer, t) = lab("log-forwarding", &tenant);
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            result.unwrap();
+            assert!(!out.contains("syslog-profiles/example-syslog"), "{out}");
+            assert!(
+                !out.contains("example-secret-value") && !out.contains("another-token"),
                 "{out}"
             );
             assert!(writes(&t, "log-forwarding").is_empty(), "{out}");

@@ -188,6 +188,13 @@ pub struct Collection {
     /// user, seen live on 2026-12-23). A pull that keeps secrets reads each
     /// object by id for them.
     pub secrets_by_id: &'static [&'static str],
+    /// `Some` for a collection whose objects come with a private key that
+    /// only an export action returns and only an import action takes
+    /// (certificates).
+    pub keyed: Option<Keyed>,
+    /// `Some` with the reason when the API has no request that changes an
+    /// object of the collection; `import` notes a changed object.
+    pub no_update: Option<&'static str>,
     /// The fields that name objects of other collections, besides `tag`,
     /// which names tags in every collection.
     pub refs: &'static [Reference],
@@ -296,6 +303,16 @@ impl Collection {
 
     const fn secrets_by_id(mut self, keys: &'static [&'static str]) -> Self {
         self.secrets_by_id = keys;
+        self
+    }
+
+    const fn keyed(mut self, keyed: Keyed) -> Self {
+        self.keyed = Some(keyed);
+        self
+    }
+
+    const fn no_update(mut self, why: &'static str) -> Self {
+        self.no_update = Some(why);
         self
     }
 
@@ -834,8 +851,84 @@ const VIRTUAL_ROUTER_SECRETS: &[&str] = &[
     "protocol.rip.auth_profile.md5.key",
 ];
 
-const CERTIFICATES_READ_ONLY: &str =
-    "a certificate is generated or imported with its private key, which no listing returns";
+const CERTIFICATES_NO_UPDATE: &str =
+    "the API has no request that changes a certificate; delete it in the tenant and run the \
+     import again to replace it";
+
+/// How an object with a private key is exported and imported: `POST
+/// <path>/<id><export>` with `format: pem` and a passphrase answers the
+/// PEM text under `answer`, with an encrypted key block when the object
+/// has a key, and `POST <path><import>` creates the object from the
+/// base64 of the PEM text a listing holds under `public`, and of the key
+/// with its passphrase when the snapshot holds them (both seen live for
+/// certificates on 2026-12-24). A snapshot holds the key under `key` and
+/// the passphrase under `passphrase`; no listing has those two keys, so a
+/// comparison leaves them out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keyed {
+    pub export: &'static str,
+    pub import: &'static str,
+    pub answer: &'static str,
+    pub public: &'static str,
+    pub key: &'static str,
+    pub passphrase: &'static str,
+}
+
+const CERTIFICATE_KEYS: Keyed = Keyed {
+    export: ":export",
+    import: ":import",
+    answer: "certificate",
+    public: "public_key",
+    key: "private_key",
+    passphrase: "passphrase",
+};
+
+impl Keyed {
+    /// The keys only an export adds to an object.
+    pub fn carried(&self) -> [&'static str; 2] {
+        [self.key, self.passphrase]
+    }
+
+    /// Why an import request cannot carry `object`: it needs the PEM text
+    /// of the certificate, and a private key comes as an encrypted PEM
+    /// block with a passphrase of at most 31 characters (the API refuses a
+    /// longer one, seen live).
+    pub fn refusal(&self, object: &Value) -> Option<&'static str> {
+        let public = object.get(self.public).and_then(Value::as_str);
+        if !public.is_some_and(|pem| pem.contains("-----BEGIN CERTIFICATE-----")) {
+            return Some("the object holds no certificate in PEM form");
+        }
+        if public.is_some_and(|pem| pem.contains("PRIVATE KEY")) {
+            return Some("the certificate text holds a private key");
+        }
+        match (object.get(self.key), object.get(self.passphrase)) {
+            (None, None) => None,
+            (Some(key), Some(passphrase)) => {
+                let short = passphrase
+                    .as_str()
+                    .is_some_and(|p| !p.is_empty() && p.len() <= 31);
+                match (crate::snapshot::is_key_block(key), short) {
+                    (false, _) => Some("the private key is no PEM private key block"),
+                    (true, false) => Some("the passphrase of the private key is empty or too long"),
+                    (true, true) => None,
+                }
+            }
+            _ => Some("a private key and its passphrase come together"),
+        }
+    }
+
+    /// `object` without the keys only an export adds, as a listing holds
+    /// it.
+    pub fn as_listed(&self, object: &Value) -> Value {
+        let mut listed = object.clone();
+        if let Some(fields) = listed.as_object_mut() {
+            for key in self.carried() {
+                fields.remove(key);
+            }
+        }
+        listed
+    }
+}
 
 pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collection {
     Collection {
@@ -847,6 +940,8 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         sets: &[],
         secrets: &[],
         secrets_by_id: &[],
+        keyed: None,
+        no_update: None,
         refs: &[],
         writes: Writes::Allowed,
         drop_predefined: false,
@@ -1013,7 +1108,9 @@ pub const EXPORT_PATHS: &[Collection] = &[
     collection("regions", "/config/objects/v1/regions").without_predefined(),
     collection("schedules", "/config/objects/v1/schedules"),
     collection("certificates", "/config/identity/v1/certificates")
-        .never_written(CERTIFICATES_READ_ONLY),
+        .secrets(&["private_key", "passphrase"])
+        .keyed(CERTIFICATE_KEYS)
+        .no_update(CERTIFICATES_NO_UPDATE),
     collection(
         "certificate-profiles",
         "/config/identity/v1/certificate-profiles",
@@ -2071,6 +2168,10 @@ pub enum ClientError {
     /// The caller passed something that cannot be sent. Nothing reached the
     /// network.
     BadArgument(String),
+    /// An import of an object with a private key that the API refused.
+    /// It can leave the object behind without its key (seen live for a
+    /// certificate), so the outcome is not known.
+    KeyRefused(Box<ClientError>),
     /// A read request that was not sent, because the run was asked to
     /// stop (`interrupt::Interrupt`).
     Interrupted {
@@ -2129,6 +2230,11 @@ impl fmt::Display for ClientError {
                  header, and the config file has no `region` for this tenant"
             )?,
             ClientError::BadArgument(msg) => write!(f, "request not sent: {msg}")?,
+            ClientError::KeyRefused(inner) => write!(
+                f,
+                "{inner}. The API can leave the object behind without its private key when it \
+                 refuses the key; delete such an object in the tenant before the next run"
+            )?,
             ClientError::Interrupted { method, path } => write!(
                 f,
                 "{method} {path}: request not sent: the run was interrupted (Ctrl-C)"
@@ -2178,6 +2284,7 @@ impl ClientError {
             ClientError::InvalidJson { method, .. } if *method != Method::Get => {
                 WriteOutcome::Applied
             }
+            ClientError::KeyRefused(_) => WriteOutcome::Unknown,
             _ => WriteOutcome::NotApplied,
         }
     }
@@ -2255,6 +2362,10 @@ pub struct ScmClient {
     /// not sent; a write is, because whoever sends writes stops between
     /// operations (`import::execute_as`).
     interrupt: crate::interrupt::Interrupt,
+    /// True while a request under POST is sent that reads and changes
+    /// nothing (the export of a key): it is safe to repeat, and it is not
+    /// sent once a stop was asked for.
+    reading: bool,
     /// The tenant-level APIs `--tenant-api` names: a pull reads only these
     /// and the setup API, each whatever the subscription says. Empty:
     /// every API is considered.
@@ -2344,6 +2455,7 @@ impl ScmClient {
             auth,
             workers: None,
             interrupt: crate::interrupt::Interrupt::new(),
+            reading: false,
             jobs: DEFAULT_JOBS,
             prefetched: std::collections::HashMap::new(),
             page_size: PAGE_SIZE,
@@ -2869,6 +2981,90 @@ impl ScmClient {
         parse_body(Method::Get, path, &resp)
     }
 
+    /// The private key of one object of a `keyed` collection, as the
+    /// export action answers it under `passphrase`: the PEM block of the
+    /// encrypted key, or `None` for an object without a key. The request
+    /// changes nothing in the tenant and is sent once.
+    pub fn export_key(
+        &mut self,
+        collection: &Collection,
+        id: &str,
+        passphrase: &str,
+    ) -> Result<Option<String>, ClientError> {
+        let Some(keyed) = collection.keyed else {
+            return Err(no_request(collection, "export a key"));
+        };
+        if !is_uuid(id) {
+            return Err(ClientError::BadArgument(format!(
+                "POST {}/<id>{}: the id is not a UUID",
+                collection.path, keyed.export
+            )));
+        }
+        let path = format!("{}/{id}{}", collection.path, keyed.export);
+        let mut body = json::Map::new();
+        body.insert("format".to_string(), Value::from("pem"));
+        body.insert("passphrase".to_string(), Value::from(passphrase));
+        self.reading = true;
+        let sent = self.send(Method::Post, &path, &[], Some(&Value::Object(body)));
+        self.reading = false;
+        let resp = sent?;
+        let answer = parse_body(Method::Post, &path, &resp)?;
+        let text = answer.get(keyed.answer).and_then(Value::as_str);
+        Ok(text
+            .and_then(crate::snapshot::key_block_in)
+            .map(str::to_string))
+    }
+
+    /// Creates an object of a `keyed` collection with the import action,
+    /// from the write body of the object.
+    fn import_keyed(
+        &mut self,
+        collection: &Collection,
+        keyed: Keyed,
+        body: &Value,
+    ) -> Result<Value, ClientError> {
+        let bad = |msg: &str| ClientError::BadArgument(format!("{}: {msg}", collection.name));
+        let text = |key: &str| body.get(key).and_then(Value::as_str);
+        let public = text(keyed.public).ok_or_else(|| bad("the object holds no certificate"))?;
+        let mut sent = json::Map::new();
+        for key in ["name", "folder", "snippet"] {
+            if let Some(v) = body.get(key) {
+                sent.insert(key.to_string(), v.clone());
+            }
+        }
+        let encoded = |pem: &str| {
+            let mut pem = pem.trim().to_string();
+            pem.push('\n');
+            Value::from(crate::http::base64_encode(pem.as_bytes()))
+        };
+        sent.insert("format".to_string(), Value::from("pem"));
+        sent.insert("certificate_file".to_string(), encoded(public));
+        match (text(keyed.key), text(keyed.passphrase)) {
+            (Some(key), Some(passphrase)) => {
+                sent.insert("key_file".to_string(), encoded(key));
+                sent.insert("passphrase".to_string(), Value::from(passphrase));
+            }
+            (None, None) => {}
+            _ => return Err(bad("a private key and its passphrase come together")),
+        }
+        let path = format!("{}{}", collection.path, keyed.import);
+        let with_key = sent.contains_key("key_file");
+        let resp = match self.send(Method::Post, &path, &[], Some(&Value::Object(sent))) {
+            Err(e @ ClientError::Status { status, .. })
+                if with_key && (400..500).contains(&status) =>
+            {
+                return Err(ClientError::KeyRefused(Box::new(e)))
+            }
+            other => other?,
+        };
+        // The answer of an import was seen with HTTP 200; its body is not
+        // needed, because nothing addresses a new certificate by its id.
+        Ok(json::parse_bytes(&resp.body)
+            .ok()
+            .filter(|v| v.as_object().is_some())
+            .unwrap_or_else(|| Value::Object(json::Map::new())))
+    }
+
     /// The values of the `secrets_by_id` keys of one object, from
     /// `GET <path>/<id>`: each key the answer holds with a value that is
     /// no `null`. An id that is no UUID is refused before anything is sent.
@@ -2942,6 +3138,9 @@ impl ScmClient {
         }
         self.may_send(collection, object)?;
         let body = write_body_in(collection, container, object)?;
+        if let Some(keyed) = collection.keyed {
+            return self.import_keyed(collection, keyed, &body);
+        }
         if collection.address == Address::Name {
             named(body.get("name").and_then(Value::as_str))?;
         }
@@ -2981,6 +3180,9 @@ impl ScmClient {
         container: Container,
         object: &Value,
     ) -> Result<Value, ClientError> {
+        if collection.no_update.is_some() {
+            return Err(no_request(collection, "update"));
+        }
         if collection.address != Address::Id {
             return Err(no_request(collection, "update by id"));
         }
@@ -4366,7 +4568,7 @@ impl ScmClient {
         } else {
             format!("{base}{path}?{}", http::encode_pairs(query))
         };
-        if method == Method::Get && self.interrupt.requested() {
+        if (method == Method::Get || self.reading) && self.interrupt.requested() {
             return Err(ClientError::Interrupted {
                 method,
                 path: path.to_string(),
@@ -4408,6 +4610,10 @@ impl ScmClient {
             let req = match body {
                 Some(body) => req.json(body),
                 None => req,
+            };
+            let req = match self.reading {
+                true => req.retry_safe(),
+                false => req,
             };
             let ahead = match method {
                 Method::Get => self.prefetched.remove(&url),
@@ -5016,9 +5222,16 @@ fn no_request(collection: &Collection, what: &str) -> ClientError {
 /// secret, for hiding in a server answer that echoes the request.
 fn stored_secrets_anywhere(v: &Value, out: &mut Vec<String>) {
     match v {
-        Value::String(s) if crate::snapshot::is_stored_secret(v) => out.push(s.clone()),
+        Value::String(s) if crate::snapshot::is_sendable_secret(v) => out.push(s.clone()),
         Value::Array(members) => members.iter().for_each(|m| stored_secrets_anywhere(m, out)),
-        Value::Object(map) => map.values().for_each(|m| stored_secrets_anywhere(m, out)),
+        Value::Object(map) => {
+            // The base64 of a key file and its passphrase are secrets by
+            // their place in an import request.
+            for key in ["key_file", "passphrase"] {
+                out.extend(map.get(key).and_then(Value::as_str).map(str::to_string));
+            }
+            map.values().for_each(|m| stored_secrets_anywhere(m, out))
+        }
         _ => {}
     }
 }
@@ -5091,6 +5304,11 @@ fn write_body_in(
     }
     if crate::snapshot::has_secret_field(object, collection.secrets) {
         return bad("the object has a value in a secret field, which is never sent");
+    }
+    if let Some(keyed) = collection.keyed {
+        if let Some(why) = keyed.refusal(object) {
+            return bad(why);
+        }
     }
     let mut map = map.clone();
     map.remove("id");
@@ -6004,7 +6222,12 @@ mod tests {
 
     #[test]
     fn write_urls_for_every_export_collection() {
-        for c in EXPORT_PATHS.iter().filter(|c| c.writes == Writes::Allowed) {
+        // A keyed collection (certificates) has requests of its own, which
+        // `a_certificate_is_imported_with_its_key_and_exported_by_id` pins.
+        for c in EXPORT_PATHS
+            .iter()
+            .filter(|c| c.writes == Writes::Allowed && c.keyed.is_none())
+        {
             let t = FakeTransport::default();
             let object = json!({"name": "a"});
             t.respond(200, &token_body("tok-1", 900))
@@ -6975,19 +7198,65 @@ mod tests {
     fn the_client_refuses_writes_the_registry_forbids_before_anything_is_sent() {
         let t = FakeTransport::default();
         let mut c = client(&t, 200);
-        let cert = json!({"name": "a", "common_name": "a.example.com"});
+        let never = json!({"name": "a"});
         for refused in [
-            c.create(of("certificates"), "Shared", &cert).map(|_| ()),
-            c.update(of("certificates"), ID, "Shared", &cert)
+            c.create(of("saas-tenant-restrictions"), "Shared", &never)
                 .map(|_| ()),
-            c.delete(of("certificates"), ID),
+            c.update(of("saas-tenant-restrictions"), ID, "Shared", &never)
+                .map(|_| ()),
+            c.delete(of("saas-tenant-restrictions"), ID),
         ] {
             let err = refused.unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "request not sent: certificates is a collection scmuggler never writes"
+                "request not sent: saas-tenant-restrictions is a collection scmuggler never writes"
             );
         }
+        // A certificate is created by its import request and never
+        // updated. An object without the PEM text, a key without its
+        // passphrase, a key that is no PEM block, and a passphrase the API
+        // would refuse are all stopped here.
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        const KEY: &str =
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nBBBB\n-----END ENCRYPTED PRIVATE KEY-----";
+        let certs = of("certificates");
+        for (cert, why) in [
+            (
+                json!({"name": "a", "common_name": "a.example.com"}),
+                "no certificate",
+            ),
+            (
+                json!({"name": "a", "public_key": PEM, "private_key": KEY}),
+                "come together",
+            ),
+            (
+                json!({"name": "a", "public_key": PEM, "passphrase": "p"}),
+                "secret field",
+            ),
+            (
+                json!({"name": "a", "public_key": PEM, "private_key": "typed", "passphrase": "p"}),
+                "secret field",
+            ),
+            (
+                json!({"name": "a", "public_key": PEM, "private_key": KEY,
+                       "passphrase": "0123456789012345678901234567890x"}),
+                "secret field",
+            ),
+        ] {
+            let mut keeping = client(&t, 200).with_stored_secrets(true);
+            let err = keeping
+                .create(certs, "Shared", &cert)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(why), "{err}");
+            assert!(write_refusal(certs, "Shared", &cert).is_some());
+        }
+        let whole = json!({"name": "a", "public_key": PEM});
+        let err = c.update(certs, ID, "Shared", &whole).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "request not sent: certificates has no update request"
+        );
         let placeholder = crate::snapshot::SECRET_PLACEHOLDER;
         for secret in [json!(placeholder), json!(null), json!("typed by hand")] {
             let user = json!({"name": "u", "password": secret});
@@ -7008,6 +7277,122 @@ mod tests {
             .respond(201, &stored(&address()));
         let described = json!({"name": "h", "fqdn": "h.example.com", "description": placeholder});
         c.create(of("addresses"), "Shared", &described).unwrap();
+    }
+
+    /// The two requests of a keyed collection, as the lab tenant took them
+    /// on 2026-12-24: the import carries the base64 of the PEM texts, and
+    /// the export answers the key block after the certificate.
+    #[test]
+    fn a_certificate_is_imported_with_its_key_and_exported_by_id() {
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        const KEY: &str =
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nBBBB\n-----END ENCRYPTED PRIVATE KEY-----";
+        const PASS: &str = "scmk1-0123456789abcdef01234567";
+        let certs = of("certificates");
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, r#"{"id": "x", "name": "a"}"#)
+            .respond(200, r#"{"name": "b"}"#)
+            .respond(
+                200,
+                &json!({"certificate": (format!("{PEM}\n{KEY}\n"))}).to_string(),
+            )
+            .respond(200, &json!({"certificate": PEM}).to_string())
+            .respond(200, "");
+        let mut c = client(&t, 200).with_stored_secrets(true);
+        let keyed = json!({"name": "a", "common_name": "a", "public_key": PEM,
+                           "private_key": KEY, "passphrase": PASS});
+        c.create(certs, "Shared", &keyed).unwrap();
+        let plain = json!({"name": "b", "public_key": PEM});
+        c.create(certs, "Shared", &plain).unwrap();
+        assert_eq!(c.export_key(certs, ID, PASS).unwrap().as_deref(), Some(KEY));
+        assert_eq!(c.export_key(certs, ID, PASS).unwrap(), None);
+        c.delete(certs, ID).unwrap();
+        assert!(c.export_key(certs, "not-a-uuid", PASS).is_err());
+        assert!(c.export_key(of("tags"), ID, PASS).is_err());
+
+        let reqs = t.requests();
+        let body = |i: usize| json::parse_bytes(&reqs[i].body).unwrap();
+        let b64 = |text: &str| http::base64_encode(format!("{text}\n").as_bytes());
+        assert_eq!(reqs[1].method, Method::Post);
+        assert_eq!(reqs[1].url, format!("{API}{}:import", certs.path));
+        assert!(!reqs[1].retry_safe);
+        assert_eq!(
+            body(1),
+            json!({"name": "a", "folder": "Shared", "format": "pem",
+                   "certificate_file": (b64(PEM)), "key_file": (b64(KEY)), "passphrase": PASS})
+        );
+        assert_eq!(
+            body(2),
+            json!({"name": "b", "folder": "Shared", "format": "pem",
+                   "certificate_file": (b64(PEM))})
+        );
+        assert_eq!(reqs[3].url, format!("{API}{}/{ID}:export", certs.path));
+        assert_eq!(body(3), json!({"format": "pem", "passphrase": PASS}));
+        assert_eq!(reqs[5].method, Method::Delete);
+        assert_eq!(reqs.len(), 6, "a refused export sends nothing");
+        // A client that was not told to send secrets refuses the key.
+        let mut closed = client(&t, 200);
+        assert!(closed.create(certs, "Shared", &keyed).is_err());
+        assert_eq!(t.requests().len(), 6);
+    }
+
+    /// A client that was not told to send secrets refuses a key block
+    /// under `private_key`, and still sends one that sits inside
+    /// `public_key` after the certificate: `holds_stored_secret` and
+    /// `Keyed::refusal` look at whole strings only.
+    #[test]
+    fn rev54_sec_a_client_without_secrets_sends_no_private_key_inside_the_certificate_text() {
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----";
+        let certs = of("certificates");
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, r#"{"name": "a"}"#);
+        let mut closed = client(&t, 200);
+        let bundle = json!({"name": "a", "public_key": (format!("{PEM}\n{KEY}\n"))});
+        let sent = closed.create(certs, "Shared", &bundle);
+        let carried = t.requests().iter().any(|r| {
+            json::parse_bytes(&r.body)
+                .ok()
+                .and_then(|b| b["certificate_file"].as_str().map(str::to_string))
+                .and_then(|b64| http::base64_decode(&b64))
+                .is_some_and(|pem| String::from_utf8_lossy(&pem).contains("PRIVATE KEY"))
+        });
+        assert!(
+            sent.is_err() && !carried,
+            "a client without stored secrets sent a private key in certificate_file"
+        );
+    }
+
+    /// The certificate import words a refusal with part of the request
+    /// (seen live). The error hides the base64 of the key file only when
+    /// the answer holds all of it; a cut echo prints the start of the key.
+    #[test]
+    fn rev54_sec_a_cut_echo_of_the_key_file_is_not_printed_in_the_error() {
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        const PASS: &str = "scmk1-0123456789abcdef01234567";
+        let key = format!(
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\n{}\n-----END ENCRYPTED PRIVATE KEY-----",
+            "MIIFHDBOBgkqhkiG9w0BBQ0wQTApBgkqhkiG9w0BBQwwHAQI".repeat(8)
+        );
+        let b64 = http::base64_encode(format!("{key}\n").as_bytes());
+        let echoed = &b64[..120];
+        let certs = of("certificates");
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900)).respond(
+            400,
+            &json!({"_errors": [{"code": "API_I00035", "message": "Invalid Request Payload",
+                "details": [(format!("\"key_file\" is invalid, value: {echoed}"))]}]})
+            .to_string(),
+        );
+        let mut c = client(&t, 200).with_stored_secrets(true);
+        let cert = json!({"name": "a", "public_key": PEM, "private_key": key, "passphrase": PASS});
+        let err = c.create(certs, "Shared", &cert).unwrap_err().to_string();
+        assert!(
+            !err.contains(&b64[..40]),
+            "the error prints the base64 of the private key: {err}"
+        );
     }
 
     /// Every reference the registry declares, written out, so that a
@@ -9092,7 +9477,6 @@ mod tests {
         assert_eq!(
             never,
             [
-                "certificates",
                 "saas-tenant-restrictions",
                 "ssl-decryption-settings",
                 "url-admin-override",
@@ -11264,7 +11648,11 @@ mod tests {
                     json!({"name": "r"}),
                     "no write request for a snippet",
                 ),
-                ("certificates", json!({"name": "c"}), "never writes"),
+                (
+                    "saas-tenant-restrictions",
+                    json!({"name": "c"}),
+                    "never writes",
+                ),
             ];
             for (collection, object, needle) in cases {
                 let c_ = of(collection);
@@ -14517,5 +14905,139 @@ mod rev52_mut {
         let text = format!("{e} {e:?}");
         assert!(!text.contains("-AQ=="), "{text}");
         assert!(text.contains("<hidden>"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod rev53_mut {
+    use super::*;
+    use crate::auth::test_support::{authenticator, token_body, FakeClock};
+    use crate::http::fake::FakeTransport;
+    use crate::json::json;
+
+    const ID: &str = "11111111-2222-3333-4444-555555555555";
+    const HASH: &str = "$5$salt$bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn client(t: &FakeTransport) -> ScmClient {
+        ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()))
+    }
+
+    /// The read by id refuses an id that is no UUID before anything is
+    /// sent, gives the value of a key the answer holds, and gives nothing
+    /// for a key that is `null` or missing.
+    #[test]
+    fn rev53_mut_a_secret_by_id_needs_a_uuid_and_skips_a_null() {
+        let (_, c) = collection_named("local-users").unwrap();
+        assert_eq!(c.secrets_by_id, ["password"]);
+        let t = FakeTransport::default();
+        let e = client(&t).secrets_by_id(c, "../folders").unwrap_err();
+        assert!(matches!(e, ClientError::BadArgument(_)), "{e}");
+        assert!(t.all_requests().is_empty(), "something was sent");
+
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900)).respond(
+            200,
+            &json!({"id": ID, "name": "u", "password": HASH}).to_string(),
+        );
+        let found = client(&t).secrets_by_id(c, ID).unwrap();
+        assert_eq!(found, vec![("password", Value::from(HASH))]);
+        let sent = t.requests();
+        assert_eq!(sent[1].method, Method::Get);
+        assert!(
+            sent[1].url.ends_with(&format!("/local-users/{ID}")),
+            "{}",
+            sent[1].url
+        );
+
+        for answer in [
+            json!({"id": ID, "name": "u", "password": null}),
+            json!({"id": ID, "name": "u"}),
+        ] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(200, &answer.to_string());
+            let found = client(&t).secrets_by_id(c, ID).unwrap();
+            assert!(found.is_empty(), "{found:?}");
+        }
+    }
+}
+
+/// Bug review of item 54 (certificates with private keys).
+#[cfg(test)]
+mod rev54_bugs {
+    use super::*;
+    use crate::auth::test_support::{authenticator, token_body, FakeClock};
+    use crate::http::fake::FakeTransport;
+    use crate::json::json;
+
+    const ID: &str = "11111111-2222-3333-4444-555555555555";
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+    const KEY: &str =
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nBBBB\n-----END ENCRYPTED PRIVATE KEY-----";
+    const PASS: &str = "scmk1-0123456789abcdef01234567";
+
+    fn client(t: &FakeTransport) -> ScmClient {
+        ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()))
+    }
+
+    fn certs() -> &'static Collection {
+        collection_named("certificates").unwrap().1
+    }
+
+    /// The lab tenant answered a refused key import with HTTP 400 and
+    /// still created the certificate, without its key. The outcome of
+    /// such an answer is therefore not "not applied": the report must not
+    /// tell the user that nothing changed.
+    #[test]
+    fn rev54_bug_a_refused_key_import_is_not_reported_as_not_applied() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900)).respond(
+            400,
+            r#"{"_errors":[{"code":"API_I00013","message":"passphrase is invalid"}]}"#,
+        );
+        let mut c = client(&t).with_stored_secrets(true);
+        let cert = json!({"name": "a", "public_key": PEM, "private_key": KEY, "passphrase": PASS});
+        let err = c.create(certs(), "Shared", &cert).unwrap_err();
+        assert_eq!(t.requests().len(), 2, "the import was sent");
+        assert_ne!(
+            err.write_outcome(),
+            WriteOutcome::NotApplied,
+            "the API can leave the certificate behind without its key: {err}"
+        );
+    }
+
+    /// The export of a key reads and changes nothing. After a stop was
+    /// asked for it is not sent, like every other read of an export.
+    #[test]
+    fn rev54_bug_an_interrupted_export_asks_for_no_further_key() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, &json!({"certificate": PEM}).to_string());
+        let stop = crate::interrupt::Interrupt::new();
+        let mut c = client(&t).with_interrupt(stop.clone());
+        stop.request();
+        let result = c.export_key(certs(), ID, PASS);
+        assert!(
+            matches!(result, Err(ClientError::Interrupted { .. })),
+            "{result:?}"
+        );
+        assert!(t.requests().is_empty(), "{:?}", t.requests());
+    }
+
+    /// The export of a key is a read under the method POST: it is safe to
+    /// repeat, so a passing HTTP 502 or a lost connection must not end an
+    /// export that has read the tenant for minutes.
+    #[test]
+    fn rev54_bug_the_export_of_a_key_is_repeated_like_a_read() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900))
+            .respond(200, &json!({"certificate": PEM}).to_string());
+        client(&t).export_key(certs(), ID, PASS).unwrap();
+        let reqs = t.requests();
+        assert!(reqs[1].url.ends_with(":export"), "{}", reqs[1].url);
+        assert!(
+            reqs[1].retry_safe,
+            "a key export is sent once and never repeated"
+        );
     }
 }

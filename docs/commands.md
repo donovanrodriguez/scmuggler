@@ -378,6 +378,37 @@ Two more kinds of secret are in a snapshot and are not sent back by
   compares these values and prints `<secret>` in their place. `import`
   never writes a tenant-level object that has a value at a secret field.
 
+Certificates are exported with their private keys. For each certificate the
+export asks the API for the PEM form under a passphrase it makes up for that
+run (the API gives a key only encrypted under a passphrase). A certificate
+that has a key gets two more fields in `certificates.yaml`: `private_key`,
+the encrypted key, and `passphrase`. `import` creates a missing certificate
+with the API's certificate import, with the key when the snapshot holds it
+and from the certificate alone when it does not. On a lab tenant a
+certificate exported and imported this way was identical to the original
+and gave its key out again.
+
+- The two fields are no part of a comparison, because no listing holds them
+  and the API encrypts a key anew for every export. An export into a
+  directory that already holds the key of an unchanged certificate keeps
+  it, so the file does not change from run to run.
+- The API has no request that changes a certificate. One that differs from
+  the snapshot gets a `?` line; delete it in the tenant and run the import
+  again to replace it.
+- When the API refuses the import of a key, it can leave the certificate
+  behind without its key (seen with a passphrase that was too long). The
+  report says that the outcome is not known. An import asks the tenant for
+  the key of each certificate it has (one request each), so the next plan
+  names a certificate that lacks a key the snapshot holds; delete it in the
+  tenant and run the import again.
+- A snapshot without the key of a certificate (one made before keys were
+  exported, a converted Panorama config, or a key the API would not give)
+  creates the certificate without a key, and the plan lists those
+  certificates in a `note:` line. Import one that needs its key into the
+  tenant with the key first.
+- An export goes on without the key of a certificate when the API refuses
+  that one export, and prints one warning with the count.
+
 What is not exported:
 
 - A secret the API does not return. The pre-shared key of a Prisma SD-WAN
@@ -386,7 +417,8 @@ What is not exported:
   it. A listing that only flags a secret (`has_password`) is another.
 - Any other value at a secret field of a folder or snippet object, which
   becomes `<secret not exported>`.
-- The private key of a certificate. The certificate itself is in
+- The private key of a certificate whose key the API refuses to export.
+  The export warns with the count, and the certificate itself is in
   `certificates.yaml`.
 - A URL with credentials in a tenant-level object (a resolver list, an
   SD-WAN liveness probe), which stays hidden, and the serial numbers a
@@ -1021,8 +1053,8 @@ that text as a value. An object whose secret the snapshot holds in the
 stored form is written with it. Create or change the others
 by hand. A delete of one is planned like any other. A value typed into a
 secret field of a snapshot file is never sent unless it is in the stored
-form and the snapshot is one that holds secrets. Certificates are never written at all, because a
-certificate comes with a private key that no listing returns.
+form and the snapshot is one that holds secrets. A certificate is created with its private key when the
+snapshot holds the key (see [Secrets](#secrets)) and is never updated.
 
 About half of the collections know the folder `Shared` only under the name
 `Prisma Access`, and return that name in their objects. A snapshot holds
@@ -1411,8 +1443,9 @@ Two more lines help decide what to leave out:
   object before you leave it out.
 - `certificates:` lists the certificates of each folder and whether a
   converted object names them through a field the conversion follows. A
-  certificate is converted without its private key and an import never
-  writes one, so the tenant must already have the ones that are used.
+  certificate is converted without its private key, and an import creates
+  it that way, so a certificate that needs its key must be imported into
+  the tenant with the key by hand, before or in place of that create.
 
 Most of them have no SCM equivalent: Panorama's own settings, administrators
 and their password hashes, log collectors, plugins, license authorization

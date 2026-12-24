@@ -4573,6 +4573,61 @@ mod secrets52 {
         );
     }
 
+    /// A user that two folders list is read by id once, and both files
+    /// hold the hash.
+    #[test]
+    fn rev53_mut_a_user_two_folders_list_is_read_by_id_once() {
+        let base = Scratch::new("rev53-mut-once");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "local-users",
+            Home::folder("All"),
+            &json!({"name": "u", "password": "********"}),
+        );
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true).unwrap();
+        for folder in ["All", "Mid"] {
+            let users =
+                std::fs::read_to_string(kept.join(folder).join("local-users.yaml")).unwrap();
+            assert!(users.contains("password: $5$simsalt$"), "{folder}: {users}");
+        }
+        let by_id = sim
+            .asked()
+            .iter()
+            .filter(|url| url.contains("/local-users/"))
+            .count();
+        assert_eq!(by_id, 1, "{:?}", sim.asked());
+        // Without kept secrets nothing is read by id.
+        let plain_sim = sim.fork();
+        export_keeping(&plain_sim, &base.join("plain"), false).unwrap();
+        assert!(
+            !plain_sim
+                .asked()
+                .iter()
+                .any(|url| url.contains("/local-users/")),
+            "{:?}",
+            plain_sim.asked()
+        );
+    }
+
+    /// The user of a snippet gets its hash from the answer by id too.
+    #[test]
+    fn rev53_mut_a_user_of_a_snippet_is_read_by_id() {
+        let base = Scratch::new("rev53-mut-snippet");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet("s");
+        sim.seed(
+            "local-users",
+            Home::snippet("s"),
+            &json!({"name": "u", "password": "********"}),
+        );
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true).unwrap();
+        let users = std::fs::read_to_string(kept.join("snippets/s/local-users.yaml")).unwrap();
+        assert!(users.contains("password: $5$simsalt$"), "{users}");
+        assert!(!all_text(&kept).contains("********"));
+    }
+
     #[test]
     fn a_snapshot_with_secrets_is_imported_with_them_and_the_plan_shows_none() {
         let base = Scratch::new("secrets52-import");
@@ -7471,5 +7526,363 @@ mod rev53_bugs {
         plan.result.as_ref().unwrap();
         assert!(plan.notes().is_empty(), "{}", plan.out);
         assert!(plan.summary().starts_with("nothing to do"), "{}", plan.out);
+    }
+}
+
+/// Item 54: certificates with their private keys.
+mod certificates54 {
+    use super::*;
+
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+    const CA: &str = "-----BEGIN CERTIFICATE-----\nCCCC\n-----END CERTIFICATE-----";
+
+    fn source() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "certificates",
+            Home::folder("All"),
+            &json!({"name": "server", "public_key": PEM}),
+        );
+        sim.seed(
+            "certificates",
+            Home::folder("All"),
+            &json!({"name": "ca", "public_key": CA}),
+        );
+        sim.seed(
+            "tls-service-profiles",
+            Home::folder("Mid"),
+            &json!({"name": "tls", "certificate": "server"}),
+        );
+        sim.know(["server".to_string()]);
+        sim.give_key("server");
+        sim
+    }
+
+    fn export_keeping(sim: &Sim, out: &Path, keep: bool) {
+        let mut client = sim.client().with_stored_secrets(keep);
+        export::export_of(&mut client, TSG, out, &[], &[]).unwrap();
+    }
+
+    fn file(dir: &Path, folder: &str) -> String {
+        std::fs::read_to_string(dir.join(folder).join("certificates.yaml")).unwrap()
+    }
+
+    /// An export holds the encrypted key and the passphrase of a
+    /// certificate that has a key, and nothing more for one that has none.
+    /// The certificate is exported once although two folders list it, and
+    /// an export that keeps no secrets asks for no key.
+    #[test]
+    fn an_export_holds_the_key_of_a_certificate_that_has_one() {
+        let base = Scratch::new("cert54-export");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        for folder in ["All", "Mid"] {
+            let text = file(&kept, folder);
+            assert_eq!(text.matches("private_key: ").count(), 1, "{text}");
+            assert_eq!(text.matches("passphrase: scmk1-").count(), 1, "{text}");
+            assert!(text.contains("ENCRYPTED PRIVATE KEY"), "{text}");
+        }
+        let exports = |sim: &Sim| {
+            sim.written()
+                .iter()
+                .filter(|w| w.url.ends_with(":export"))
+                .count()
+        };
+        assert_eq!(exports(&sim), 2, "one request per certificate");
+
+        let plain_sim = source();
+        let plain = base.join("plain");
+        export_keeping(&plain_sim, &plain, false);
+        assert!(!file(&plain, "All").contains("private_key"));
+        assert_eq!(exports(&plain_sim), 0);
+    }
+
+    /// The API encrypts a key anew for every export. A second export into
+    /// the same directory keeps the key it already holds for an unchanged
+    /// certificate, so the snapshot stays byte-identical, and the tenant
+    /// diffs clean against it although no listing holds a key.
+    #[test]
+    fn a_second_export_keeps_the_bytes_and_the_tenant_diffs_clean() {
+        let base = Scratch::new("cert54-again");
+        let sim = source();
+        let dir = base.join("snap");
+        export_keeping(&sim, &dir, true);
+        let first = file(&dir, "All");
+        export_keeping(&sim, &dir, true);
+        assert_eq!(file(&dir, "All"), first);
+        let other = base.join("other");
+        export_keeping(&sim, &other, true);
+        assert_ne!(
+            file(&other, "All"),
+            first,
+            "another passphrase, another key text"
+        );
+        let same = diff_of(&dir, &sim);
+        assert!(same.contains("no differences"), "{same}");
+        let between = diff_of(&other, &sim);
+        assert!(between.contains("no differences"), "{between}");
+    }
+
+    /// An import creates the certificate with its key before the profile
+    /// that names it, prints neither key nor passphrase, and the tenant
+    /// then holds the key. The certificate without a key arrives too.
+    #[test]
+    fn an_import_creates_a_certificate_with_its_key() {
+        let base = Scratch::new("cert54-import");
+        let sim = source();
+        let dir = base.join("snap");
+        export_keeping(&sim, &dir, true);
+        let target = sim.emptied();
+        let done = import_into(&target, &dir, true);
+        done.result.as_ref().unwrap();
+        for text in [&done.out, &done.notices] {
+            assert!(
+                !text.contains("scmk1-") && !text.contains("ENCRYPTED"),
+                "{text}"
+            );
+        }
+        assert!(target.has_key("server") && !target.has_key("ca"));
+        let urls: Vec<String> = target.written().iter().map(|w| w.url.clone()).collect();
+        let at = |needle: &str| urls.iter().position(|u| u.contains(needle)).unwrap();
+        assert!(
+            at("certificates:import") < at("tls-service-profiles"),
+            "{urls:?}"
+        );
+        let after = diff_of(&dir, &target);
+        assert!(after.contains("no differences"), "{after}");
+        // The new tenant gives the key out again.
+        let again = base.join("again");
+        export_keeping(&target, &again, true);
+        assert_eq!(file(&again, "All").matches("private_key: ").count(), 1);
+    }
+
+    /// A snapshot without kept secrets (an older one) never sends a key
+    /// that someone typed into it: the certificate is left with a note.
+    #[test]
+    fn a_key_typed_into_a_snapshot_without_secrets_is_never_sent() {
+        let base = Scratch::new("cert54-typed");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        let plain = base.join("plain");
+        export_keeping(&sim, &plain, false);
+        std::fs::copy(
+            kept.join("All").join("certificates.yaml"),
+            plain.join("All").join("certificates.yaml"),
+        )
+        .unwrap();
+        let target = sim.emptied();
+        let done = import_into(&target, &plain, true);
+        assert!(
+            !target.written().iter().any(|w| {
+                w.body
+                    .as_ref()
+                    .is_some_and(|b| b.to_string().contains("key_file"))
+            }),
+            "{:?}",
+            done.out
+        );
+        assert!(!target.has_key("server"));
+    }
+}
+
+/// Bug review of item 54 (certificates with private keys).
+#[cfg(test)]
+mod rev54_bugs {
+    use super::*;
+
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+
+    fn exports(sim: &Sim) -> usize {
+        sim.written()
+            .iter()
+            .filter(|w| w.url.ends_with(":export"))
+            .count()
+    }
+
+    fn limits() -> Limits<'static> {
+        Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        }
+    }
+
+    /// A default export leaves out what SCM ships with, so it must not
+    /// ask the API for the private key of a certificate of a predefined
+    /// snippet that a folder lists: the copy is dropped right after.
+    #[test]
+    fn rev54_bug_no_key_is_exported_for_a_certificate_the_export_leaves_out() {
+        let base = Scratch::new("rev54-bug-shipped");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_predefined_snippet("shipped");
+        sim.attach("All", "shipped");
+        sim.seed(
+            "certificates",
+            Home::snippet("shipped"),
+            &json!({"name": "vendor-ca", "public_key": PEM}),
+        );
+        sim.give_key("vendor-ca");
+        let out = base.join("snap");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_default(&mut client, TSG, &out, &[], &[], &[]).unwrap();
+        let held = std::fs::read_to_string(out.join("All").join("certificates.yaml"));
+        assert!(
+            !held.is_ok_and(|text| text.contains("vendor-ca")),
+            "the shipped certificate is left out"
+        );
+        assert_eq!(exports(&sim), 0, "{:?}", sim.written());
+    }
+
+    /// A snippet certificate.
+    #[test]
+    fn rev54_ok_a_snippet_certificate_round_trips_with_its_key() {
+        let base = Scratch::new("rev54-x-snippet");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet("s");
+        sim.attach("Mid", "s");
+        sim.seed(
+            "certificates",
+            Home::snippet("s"),
+            &json!({"name": "in-snip", "public_key": PEM}),
+        );
+        sim.give_key("in-snip");
+        let dir = base.join("snap");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).unwrap();
+        assert_eq!(exports(&sim), 1, "{:?}", sim.written());
+        let target = sim.emptied();
+        let done = import_into(&target, &dir, true);
+        done.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}", done.out));
+        assert!(target.has_key("in-snip"), "{}", done.out);
+        let after = diff_of(&dir, &target);
+        assert!(after.contains("no differences"), "{after}");
+        let again = import_into(&target, &dir, false);
+        assert!(
+            again.summary().starts_with("nothing to do"),
+            "{}",
+            again.out
+        );
+    }
+
+    /// A saved plan.
+    #[test]
+    fn rev54_ok_a_saved_plan_sends_the_key() {
+        let base = Scratch::new("rev54-x-saved");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "certificates",
+            Home::folder("All"),
+            &json!({"name": "server", "public_key": PEM}),
+        );
+        sim.give_key("server");
+        let dir = base.join("snap");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).unwrap();
+        let target = sim.emptied();
+        let path = base.join("plan.json");
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        import::run_saving(
+            "x",
+            dir.to_str().unwrap(),
+            &limits(),
+            Mode::DryRun,
+            Some(&path),
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        )
+        .unwrap();
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        import::run_saved(
+            "x",
+            &path,
+            Consent::Yes,
+            false,
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap() + &String::from_utf8(notices).unwrap();
+        assert!(
+            !text.contains("scmk1-") && !text.contains("ENCRYPTED"),
+            "{text}"
+        );
+        assert!(target.has_key("server"), "{text}");
+    }
+
+    /// A snapshot that holds no key for a certificate cannot say whether
+    /// the certificate has one in its tenant (an export that keeps no
+    /// secrets, a snapshot from before keys were exported, a key the API
+    /// refused to give). The import creates the certificate without a
+    /// key, which nothing can repair but a delete by hand, so the plan
+    /// must say so.
+    #[test]
+    fn rev54_bug_a_certificate_created_without_a_key_is_said_in_the_plan() {
+        let base = Scratch::new("rev54-bug-keyless");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "certificates",
+            Home::folder("All"),
+            &json!({"name": "server", "public_key": PEM}),
+        );
+        sim.give_key("server");
+        let dir = base.join("plain");
+        let mut client = sim.client().with_stored_secrets(false);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).unwrap();
+        let target = sim.emptied();
+        let done = import_into(&target, &dir, false);
+        assert!(
+            done.out.contains("create All/certificates/server"),
+            "{}",
+            done.out
+        );
+        let text = format!("{}{}", done.out, done.notices);
+        assert!(
+            text.contains("private key") || text.contains("without its key"),
+            "the plan creates a certificate without its key and says nothing:\n{text}"
+        );
+    }
+
+    /// The API can leave a certificate behind without its key when it
+    /// refuses the key of an import (seen live). The next import must not
+    /// say that the tenant matches a snapshot that holds the key.
+    #[test]
+    fn rev54_bug_a_certificate_left_without_its_key_is_not_nothing_to_do() {
+        let base = Scratch::new("rev54-bug-half");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "certificates",
+            Home::folder("All"),
+            &json!({"name": "server", "public_key": PEM}),
+        );
+        sim.give_key("server");
+        let dir = base.join("snap");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).unwrap();
+        // The target holds the certificate as a refused key import left it.
+        let target = sim.emptied();
+        target.seed(
+            "certificates",
+            Home::folder("All"),
+            &json!({"name": "server", "public_key": PEM}),
+        );
+        assert!(!target.has_key("server"));
+        let done = import_into(&target, &dir, false);
+        let text = format!("{}{}", done.out, done.notices);
+        assert!(
+            !done.summary().starts_with("nothing to do") || text.contains("key"),
+            "the tenant's certificate has no key, the snapshot's has one, and the plan says:\n{text}"
+        );
     }
 }

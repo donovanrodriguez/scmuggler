@@ -4267,6 +4267,38 @@ fn diff_order(place: &Place, a: &Loaded, b: &Loaded, items: &mut Vec<Item>) {
     });
 }
 
+/// The secret paths of the collection of `place`. Whatever a printed
+/// object holds there is masked, whatever its form.
+fn secret_paths(place: &Place) -> &'static [&'static str] {
+    match place.scope {
+        Scope::Tenant => place.tenant_collection().map_or(&[][..], |c| c.secrets),
+        _ => client::collection_named(place.collection).map_or(&[][..], |(_, c)| c.secrets),
+    }
+}
+
+/// True when two objects of one key differ. The keys only an export adds
+/// to an object with a private key (`client::Keyed`) are no part of the
+/// comparison: no listing holds them, and the API encrypts a key anew for
+/// every export.
+fn differ(place: &Place, a: &Value, b: &Value) -> bool {
+    if a == b {
+        return false;
+    }
+    let keyed = match place.scope {
+        Scope::Tenant => None,
+        _ => client::collection_named(place.collection).and_then(|(_, c)| c.keyed),
+    };
+    match keyed {
+        // A `null` under the key is how the tenant side of an import says
+        // that the object was asked and has no key.
+        Some(keyed) => {
+            let lost = matches!(a.get(keyed.key), Some(Value::Null)) && b.get(keyed.key).is_some();
+            lost || keyed.as_listed(a) != keyed.as_listed(b)
+        }
+        None => true,
+    }
+}
+
 /// Added and modified objects in key order, then the deleted ones.
 /// `recorded` says which sides keep rule order, so that a place in the file
 /// means a place in the rulebase.
@@ -4288,7 +4320,7 @@ fn diff_collection(
                 value: vb.clone(),
                 position: position(b, recorded.1, k),
             }),
-            Some(va) if va != vb => items.push(Item::Modified {
+            Some(va) if differ(place, va, vb) => items.push(Item::Modified {
                 place: place.clone(),
                 key: k.clone(),
                 before: va.clone(),
@@ -4512,7 +4544,7 @@ pub fn render_listing(report: &Report, all: bool) -> String {
     // An object without a name has a label that says nothing, so its
     // content is printed under the line.
     let body = |place: &Place, key: &Key, value: &Value, sign: char| -> String {
-        let secrets = place.tenant_collection().map_or(&[][..], |c| c.secrets);
+        let secrets = secret_paths(place);
         match key.content {
             None => String::new(),
             Some(_) => yaml::emit(&snapshot::masked(&snapshot::disguised(value, secrets)))
@@ -4616,7 +4648,7 @@ pub fn render_listing(report: &Report, all: bool) -> String {
                 after,
             } => {
                 out.push_str(&format!("M {}\n", label(place, key)));
-                let secrets = place.tenant_collection().map_or(&[][..], |c| c.secrets);
+                let secrets = secret_paths(place);
                 let (before, after) = (
                     snapshot::disguised(before, secrets),
                     snapshot::disguised(after, secrets),
@@ -9673,6 +9705,220 @@ mod tests {
             // A snapshot without the secrets cannot see the change.
             let (result, out) = against(&plain, "another-token-value");
             assert!(result.unwrap(), "{out}");
+        }
+
+        fn rev53_export(dir: &Path, keep: bool) {
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let (exporter, t) = tenant.client(&["Shared"]);
+            let mut exporter = exporter.with_stored_secrets(keep);
+            fixtures::queue_all(&t);
+            export::export(&mut exporter, "tsg-lab", dir, &[]).unwrap();
+        }
+
+        fn rev53_tokens(side: &Snapshot) -> String {
+            let api = scope::api("log-forwarding").unwrap();
+            let c = api.collection("syslog-profiles").unwrap();
+            let items = side.tenant_listing(api, c).unwrap().unwrap();
+            Value::Array(items).to_string()
+        }
+
+        /// Two snapshot directories compare their tenant-level secrets
+        /// only when both hold them: against a snapshot without them, in
+        /// either order, there is no difference, and a snapshot whose
+        /// manifest says `kept` never has such a value read.
+        #[test]
+        fn rev53_mut_tenant_secrets_are_compared_only_when_both_snapshots_hold_them() {
+            let base = scratch("rev53-mut-dirs");
+            let (kept, plain, claims) =
+                (base.join("kept"), base.join("plain"), base.join("claims"));
+            rev53_export(&kept, true);
+            rev53_export(&plain, false);
+            // The files of a snapshot with every secret under a manifest
+            // that says only `kept`.
+            rev53_export(&claims, true);
+            let manifest = std::fs::read_to_string(claims.join("manifest.yaml")).unwrap();
+            assert!(manifest.contains("secrets: all\n"));
+            std::fs::write(
+                claims.join("manifest.yaml"),
+                manifest.replace("secrets: all\n", "secrets: kept\n"),
+            )
+            .unwrap();
+            let text = |p: &Path| p.to_str().unwrap().to_string();
+            for (a, b) in [
+                (&kept, &plain),
+                (&plain, &kept),
+                (&kept, &claims),
+                (&claims, &kept),
+            ] {
+                let (result, out) = run_with(&text(a), &text(b), &[], Vec::new());
+                assert!(result.unwrap(), "{out}");
+                assert!(!out.contains("syslog-profiles"), "{out}");
+            }
+            // The control: two snapshots that hold them are compared.
+            let syslog = kept.join("tenant/log-forwarding/syslog-profiles.yaml");
+            let file = std::fs::read_to_string(&syslog).unwrap();
+            let other = base.join("other");
+            rev53_export(&other, true);
+            std::fs::write(
+                other.join("tenant/log-forwarding/syslog-profiles.yaml"),
+                file.replace("example-secret-value", "another-token-value"),
+            )
+            .unwrap();
+            let (result, out) = run_with(&text(&kept), &text(&other), &[], Vec::new());
+            assert!(!result.unwrap(), "{out}");
+            assert!(
+                out.contains("M tenant log-forwarding/syslog-profiles/example-syslog\n"),
+                "{out}"
+            );
+            assert!(
+                !out.contains("-token-value") && !out.contains("example-secret"),
+                "{out}"
+            );
+        }
+
+        /// What a side hands out of its tenant-level secrets follows its
+        /// manifest when it is opened or pulled, the side it is compared
+        /// with after that, and stays so through a rename.
+        #[test]
+        fn rev53_mut_a_side_hands_out_tenant_secrets_by_its_manifest_and_its_partner() {
+            let base = scratch("rev53-mut-sides");
+            let (kept, claims) = (base.join("kept"), base.join("claims"));
+            rev53_export(&kept, true);
+            rev53_export(&claims, true);
+            let manifest = std::fs::read_to_string(claims.join("manifest.yaml")).unwrap();
+            std::fs::write(
+                claims.join("manifest.yaml"),
+                manifest.replace("secrets: all\n", "secrets: kept\n"),
+            )
+            .unwrap();
+            let holds = |side: &Snapshot| rev53_tokens(side).contains("example-secret-value");
+            let hides = |side: &Snapshot| {
+                let text = rev53_tokens(side);
+                text.contains(snapshot::SECRET_PLACEHOLDER) && !text.contains("example-secret")
+            };
+            let open = |dir: &Path| Snapshot::open(dir).unwrap();
+            assert!(open(&kept).holds_tenant_secrets() && holds(&open(&kept)));
+            assert!(!open(&claims).holds_tenant_secrets() && hides(&open(&claims)));
+            assert!(holds(&open(&kept).tenant_secrets_as(true)));
+            assert!(hides(&open(&kept).tenant_secrets_as(false)));
+            assert!(hides(&open(&claims).tenant_secrets_as(true)));
+            let renames = [("Shared".to_string(), "Elsewhere".to_string())];
+            assert!(holds(&open(&kept).renamed(&renames).unwrap()));
+            assert!(hides(
+                &open(&kept)
+                    .tenant_secrets_as(false)
+                    .renamed(&renames)
+                    .unwrap()
+            ));
+
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let pull = |keep: bool| {
+                let (client, t) = tenant.client(&["Shared"]);
+                let mut client = client.with_stored_secrets(keep);
+                fixtures::queue_all(&t);
+                let reading = export::Wanted::for_export(client::default_collections().collect());
+                let pulled =
+                    export::pull(&mut client, "tsg-lab", &[], &reading, Purpose::Diff).unwrap();
+                Snapshot::pulled("tenant:lab", pulled)
+            };
+            assert!(pull(true).holds_tenant_secrets() && holds(&pull(true)));
+            assert!(!pull(false).holds_tenant_secrets() && hides(&pull(false)));
+        }
+
+        /// A `private_key` that is not exactly one PEM block (the output of
+        /// `openssl pkcs12`, which starts with `Bag Attributes`, or a key
+        /// followed by its chain) is masked nowhere, because the carried
+        /// keys of a certificate are hidden by their form and not by their
+        /// place. `diff` prints it, and the passphrase next to it, in the
+        /// body of a changed certificate.
+        #[test]
+        fn rev54_sec_a_private_key_in_another_form_is_not_printed_by_diff() {
+            const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+            let key = "Bag Attributes\n    localKeyID: 01\nKey Attributes: <No Attributes>\n\
+                       -----BEGIN PRIVATE KEY-----\nBBBBKEYBBBB\n-----END PRIVATE KEY-----\n";
+            let place = Place {
+                folder: "Shared".to_string(),
+                collection: "certificates",
+                scope: Scope::Folder,
+            };
+            let cert = |pem: &str| {
+                json!({"name": "c", "folder": "Shared", "public_key": pem,
+                       "private_key": key, "passphrase": "Typed-Pass-Phrase-9"})
+            };
+            let key_of = Key {
+                object: ObjectKey {
+                    name: Some("c".to_string()),
+                    folder: "Shared".to_string(),
+                    snippet: None,
+                },
+                content: None,
+                marker: false,
+            };
+            let report = Report {
+                a: ("a".to_string(), "tsg-a".to_string()),
+                b: ("b".to_string(), "tsg-b".to_string()),
+                items: vec![Item::Modified {
+                    place,
+                    key: key_of,
+                    before: cert(PEM),
+                    after: cert(&PEM.replace('A', "C")),
+                }],
+                warnings: Vec::new(),
+            };
+            let out = render_listing(&report, true);
+            assert!(out.contains("M Shared/certificates/c"), "{out}");
+            assert!(!out.contains("BBBBKEYBBBB"), "{out}");
+            assert!(!out.contains("Typed-Pass-Phrase-9"), "{out}");
+        }
+
+        /// A tenant-level object without a name is printed under its line,
+        /// and what is at its secret paths is not.
+        #[test]
+        fn rev53_mut_the_body_of_a_nameless_tenant_object_shows_no_secret() {
+            let place = Place {
+                folder: "log-forwarding".to_string(),
+                collection: "syslog-profiles",
+                scope: Scope::Tenant,
+            };
+            assert!(place.tenant_collection().is_some());
+            let value = json!({"destination": {"port": 6514, "profileToken": "plain-token-value"}});
+            let key = Key {
+                object: ObjectKey {
+                    name: None,
+                    folder: String::new(),
+                    snippet: None,
+                },
+                content: Some((value.to_string(), 0)),
+                marker: false,
+            };
+            let item = |added: bool| match added {
+                true => Item::Added {
+                    place: place.clone(),
+                    key: key.clone(),
+                    value: value.clone(),
+                    position: None,
+                },
+                false => Item::Deleted {
+                    place: place.clone(),
+                    key: key.clone(),
+                    value: value.clone(),
+                    position: None,
+                },
+            };
+            let report = Report {
+                a: ("a".to_string(), "tsg-a".to_string()),
+                b: ("b".to_string(), "tsg-b".to_string()),
+                items: vec![item(true), item(false)],
+                warnings: Vec::new(),
+            };
+            let out = render_listing(&report, true);
+            assert!(out.contains("port: 6514"), "{out}");
+            assert!(!out.contains("plain-token-value"), "{out}");
+            assert!(
+                out.contains(&format!("+  profileToken: {}", snapshot::SECRET_SHOWN))
+                    && out.contains(&format!("-  profileToken: {}", snapshot::SECRET_SHOWN)),
+                "{out}"
+            );
         }
 
         /// A snapshot from before item 26 holds none of the product APIs, so

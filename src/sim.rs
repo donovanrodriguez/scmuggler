@@ -154,6 +154,8 @@ pub struct Written {
 }
 
 const LOCAL_USERS: &str = "/config/identity/v1/local-users";
+const CERTIFICATES: &str = "/config/identity/v1/certificates";
+const CERTIFICATE_IMPORT: &str = "/config/identity/v1/certificates:import";
 
 #[derive(Debug, Clone, Default)]
 struct State {
@@ -162,6 +164,8 @@ struct State {
     labels: Vec<Defined>,
     objects: Vec<Obj>,
     next_id: u32,
+    /// The ids of the certificates that hold a private key.
+    keys: BTreeSet<String>,
     /// Names the model takes for the names of objects when it meets them
     /// in a string of another object.
     universe: BTreeSet<String>,
@@ -772,6 +776,87 @@ impl State {
         answer(200, &self.render(&gone, None))
     }
 
+    /// `POST /certificates:import`, as seen live on 2026-12-24: the
+    /// certificate is created from the base64 of its PEM text, a key file
+    /// needs a passphrase, and a passphrase of more than 31 characters is
+    /// refused. The answer is the stored certificate with HTTP 200.
+    fn import_certificate(&mut self, body: &Value) -> Response {
+        let text = |key: &str| body.get(key).and_then(Value::as_str);
+        let decoded = |key: &str| {
+            text(key)
+                .and_then(crate::http::base64_decode)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        };
+        let Some(pem) = decoded("certificate_file").filter(|p| p.contains("BEGIN CERTIFICATE"))
+        else {
+            return error(400, "API_I00013", "certificate_file is invalid");
+        };
+        let key = decoded("key_file");
+        match (&key, text("passphrase")) {
+            (Some(_), None) => return error(400, "API_I00013", "passphrase is required"),
+            (Some(key), Some(p)) if p.len() > 31 || !key.contains("PRIVATE KEY") => {
+                return error(400, "API_I00013", "Node can be at most 31 characters")
+            }
+            _ => {}
+        }
+        let mut object = Map::new();
+        for field in ["name", "folder", "snippet"] {
+            if let Some(v) = body.get(field) {
+                object.insert(field.to_string(), v.clone());
+            }
+        }
+        object.insert("public_key".to_string(), Value::from(pem.trim()));
+        let mut created = self.create(CERTIFICATES, &[], &Value::Object(object));
+        if created.status == 201 {
+            created.status = 200;
+            let stored = crate::json::parse_bytes(&created.body).ok();
+            let id = stored
+                .as_ref()
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str);
+            if let (Some(id), Some(_)) = (id, key) {
+                self.keys.insert(id.to_string());
+            }
+        }
+        created
+    }
+
+    /// `POST /certificates/<id>:export`, as seen live: the PEM text of the
+    /// certificate, followed by an encrypted private key block when the
+    /// certificate holds a key and a passphrase was sent. A key without a
+    /// passphrase is refused.
+    fn export_certificate(&self, id: &str, body: &Value) -> Response {
+        let Some(found) = self
+            .objects
+            .iter()
+            .find(|o| o.path == CERTIFICATES && o.id == id)
+        else {
+            return error(404, "API_I00013", "Object Not Present");
+        };
+        let mut pem = found
+            .value
+            .get("public_key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if self.keys.contains(id) {
+            let Some(passphrase) = body.get("passphrase").and_then(Value::as_str) else {
+                return error(400, "API_I00013", "Passphrase is needed to include key");
+            };
+            // Another text for every passphrase, as an encrypted key is.
+            let digest = crate::sha256::hex(&crate::sha256::sha256(&[
+                id.as_bytes(),
+                passphrase.as_bytes(),
+            ]));
+            pem.push_str(&format!(
+                "\n-----BEGIN ENCRYPTED PRIVATE KEY-----\n{digest}\n-----END ENCRYPTED PRIVATE KEY-----"
+            ));
+        }
+        let mut exported = Map::new();
+        exported.insert("certificate".to_string(), Value::from(pem));
+        answer(200, &Value::Object(exported))
+    }
+
     /// `GET <path>/<id>`: the stored object. For a local user the answer
     /// holds a password hash where the listing shows a mask (seen live on
     /// 2026-12-23); the model derives one from the object, so the same
@@ -1087,6 +1172,12 @@ impl State {
         if let Some(found) = self.setup(req.method, path, &query, body.as_ref()) {
             return found;
         }
+        if path == CERTIFICATE_IMPORT && req.method == Method::Post {
+            return match body {
+                Some(body) => self.import_certificate(&body),
+                None => error(400, "API_I00035", "Invalid Request Payload"),
+            };
+        }
         let (base, id, action) = match client::all_collections().find(|c| c.path == path) {
             Some(c) => (c.path, None, None),
             None => {
@@ -1114,6 +1205,9 @@ impl State {
                 }
             },
             (Method::Get, Some(id), None, _) => self.read(base, id),
+            (Method::Post, Some(id), Some("export"), Some(body)) if base == CERTIFICATES => {
+                self.export_certificate(id, &body)
+            }
             (Method::Post, None, None, Some(body)) => self.create(base, &query, &body),
             (Method::Put, Some(id), None, Some(body)) => self.update(base, id, &body),
             (Method::Put, None, None, Some(body)) => self.update_at_path(c, &query, &body),
@@ -1341,6 +1435,31 @@ impl Sim {
     }
 
     /// Changes the stored objects in place.
+    /// Gives every certificate named `name` a private key, as one that was
+    /// imported with its key has.
+    pub fn give_key(&self, name: &str) {
+        let mut state = self.state.borrow_mut();
+        let ids: Vec<String> = state
+            .objects
+            .iter()
+            .filter(|o| {
+                o.path == CERTIFICATES && o.value.get("name").and_then(Value::as_str) == Some(name)
+            })
+            .map(|o| o.id.clone())
+            .collect();
+        state.keys.extend(ids);
+    }
+
+    /// True when a certificate named `name` holds a private key.
+    pub fn has_key(&self, name: &str) -> bool {
+        let state = self.state.borrow();
+        state.objects.iter().any(|o| {
+            o.path == CERTIFICATES
+                && o.value.get("name").and_then(Value::as_str) == Some(name)
+                && state.keys.contains(&o.id)
+        })
+    }
+
     pub fn edit(&self, change: impl FnOnce(&mut Vec<Obj>)) {
         change(&mut self.state.borrow_mut().objects);
     }

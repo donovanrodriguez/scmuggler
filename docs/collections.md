@@ -16,7 +16,7 @@ request.
 | Area | Collections |
 |---|---|
 | Objects | `addresses`, `address-groups`, `services`, `service-groups`, `tags`, `regions`, `schedules`, `application-filters`, `application-groups`, `external-dynamic-lists`, `url-categories`, `hip-objects`, `hip-profiles`, `dynamic-user-groups`, `syslog-server-profiles`, `http-server-profiles`, `log-forwarding-profiles`, `advanced-device-objects`, `application-tags`, `variables`, and on request `applications` |
-| Certificates and identity | `certificates` (never written), `certificate-profiles`, `ocsp-responders`, `scep-profiles`, `tls-service-profiles`, `kerberos-server-profiles`, `ldap-server-profiles`, `radius-server-profiles`, `saml-server-profiles`, `tacacs-server-profiles`, `mfa-servers`, `local-users`, `local-user-groups`, `authentication-profiles`, `authentication-sequences` |
+| Certificates and identity | `certificates`, `certificate-profiles`, `ocsp-responders`, `scep-profiles`, `tls-service-profiles`, `kerberos-server-profiles`, `ldap-server-profiles`, `radius-server-profiles`, `saml-server-profiles`, `tacacs-server-profiles`, `mfa-servers`, `local-users`, `local-user-groups`, `authentication-profiles`, `authentication-sequences` |
 | Log settings | `config-match-list`, `globalprotect-match-list`, `hipmatch-match-list`, `iptag-match-list`, `system-match-list`, `userid-match-list` |
 | Network | `interface-management-profiles`, `zone-protection-profiles`, `lldp-profiles`, `link-tags`, `ethernet-interfaces`, `aggregate-interfaces`, `layer2-subinterfaces`, `layer3-subinterfaces`, `vlan-interfaces`, `loopback-interfaces`, `tunnel-interfaces`, `dhcp-interfaces`, `zones`, `ike-crypto-profiles`, `ipsec-crypto-profiles`, `ike-gateways`, `ipsec-tunnels`, `gre-tunnels`, `dns-proxies`, `qos-profiles`, `network_packet_broker_profiles`, `bgp-auth-profiles`, `bgp-address-family-profiles`, `route-community-lists`, `route-path-access-lists`, `bgp-route-maps`, `bgp-route-map-redistributions`, `bgp-filtering-profiles`, `bgp-redistribution-profiles`, `ospf-auth-profiles`, `logical-routers`, `virtual-routers`, `sdwan-path-quality-profiles`, `sdwan-saas-quality-profiles`, `sdwan-error-correction-profiles`, `sdwan-traffic-distribution-profiles` |
 | Security | `anti-spyware-profiles`, `vulnerability-protection-profiles`, `wildfire-anti-virus-profiles`, `dns-security-profiles`, `file-blocking-profiles`, `url-access-profiles`, `data-objects`, `data-filtering-profiles`, `decryption-profiles`, `dos-protection-profiles`, `http-header-profiles`, `decryption-exclusions`, `profile-groups`, `saas-tenant-restrictions` (never written) |
@@ -61,12 +61,11 @@ these ways, and scmuggler handles each as the table says.
 | Mobile agent, folder `Mobile Users` | `agent-profiles` (ordered), `tunnel-profiles` (ordered), `mobile-agent-authentication-settings` (ordered), `forwarding-profile-destinations`, `forwarding-profile-source-applications`, `forwarding-profile-user-locations`, `forwarding-profile-regional-and-custom-proxies`, `forwarding-profiles`, `mobile-agent-global-settings` (one object, replaced whole), `mobile-agent-infrastructure-settings` (never written), `mobile-agent-locations` (one object, never written) | named objects and settings objects |
 | Whole tenant, stored under `All` | `auto-vpn-clusters`, `auto-vpn-settings` (one object, replaced whole), `device-context-segments`, `device-context-segment-association` | named objects and one settings object |
 
-Nine collections are exported and compared and never written by `import`. A
+Eight collections are exported and compared and never written by `import`. A
 difference in one of them is a `?` line in the plan that gives the reason.
 
 | Collection | Reason |
 |---|---|
-| `certificates` | a certificate comes with a private key, which no listing returns |
 | `saas-tenant-restrictions`, `ssl-decryption-settings`, `autoscale` | the API changes them with a request that names neither an id nor the object |
 | `url-admin-override` | it holds a password, and the API has no update request for it |
 | `bandwidth-allocations`, `shared-infrastructure-settings`, `mobile-agent-infrastructure-settings`, `mobile-agent-locations` | a change provisions or removes Prisma Access infrastructure or capacity, so it is made by hand |
@@ -78,7 +77,7 @@ the mobile agent forwarding objects, tunnel and agent profiles, two device
 settings, the route lists, an authentication portal, and the device context
 collections, and the settings that exist once were changed and restored
 (see [Coverage](coverage.md#live-test-rounds)). Not written: auto VPN clusters, ten of the device settings,
-and the nine collections above. Treat an `import --apply` that touches a
+and the eight collections above. Treat an `import --apply` that touches a
 remote network, a service connection, a site, or the mobile agent config
 with care, because such a change can provision infrastructure once it is
 pushed. The plan shows every operation before anything is sent.

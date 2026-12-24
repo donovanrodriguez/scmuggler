@@ -317,10 +317,126 @@ pub fn is_password_hash(v: &Value) -> bool {
     v.as_str().is_some_and(|s| hash_run(s) == Some(s.len()))
 }
 
+/// How a PEM block of a private key begins and ends. The certificate
+/// export of the config API answers a key as an `ENCRYPTED PRIVATE KEY`
+/// block (seen live on 2026-12-24).
+const KEY_BEGIN: &str = "-----BEGIN ";
+const KEY_LABEL: &str = "PRIVATE KEY-----";
+const KEY_END: &str = "-----END ";
+/// How the base64 of a PEM text begins (`-----BEGIN`), which is how an
+/// import request carries a certificate and its key. A server answer that
+/// echoes such a request, whole or cut short, shows none of it.
+const KEY_BASE64: &str = "LS0tLS1CRUdJTi";
+
+/// Where the PEM private key block that starts at the beginning of `text`
+/// ends: `-----BEGIN <words> PRIVATE KEY-----` up to the dashes that close
+/// its `-----END` line, or the whole text when it has no end line.
+fn key_block(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix(KEY_BEGIN)?;
+    // The words before `PRIVATE KEY` are upper-case letters and spaces, at
+    // most 32 of them, so the search is bounded.
+    let words = rest
+        .bytes()
+        .take(48)
+        .take_while(|b| b.is_ascii_uppercase() || *b == b' ')
+        .count();
+    let label = rest[..words].find("PRIVATE KEY").filter(|at| *at <= 32)?;
+    if !rest[label..].starts_with(KEY_LABEL) {
+        return None;
+    }
+    let body = KEY_BEGIN.len() + label + KEY_LABEL.len();
+    let Some(end) = text[body..].find(KEY_END) else {
+        return Some(text.len());
+    };
+    let closing = body + end + KEY_END.len();
+    Some(match text[closing..].find("-----") {
+        Some(dashes) => closing + dashes + 5,
+        None => text.len(),
+    })
+}
+
+/// The first PEM private key block in `text`, as the certificate export
+/// answers it after the certificate.
+pub fn key_block_in(text: &str) -> Option<&str> {
+    let mut from = 0;
+    while let Some(at) = text[from..].find(KEY_BEGIN) {
+        let start = from + at;
+        if let Some(run) = key_block(&text[start..]) {
+            return Some(&text[start..start + run]);
+        }
+        from = start + KEY_BEGIN.len();
+    }
+    None
+}
+
+/// True for a string that is one PEM private key block, at most 64 KiB.
+/// A snapshot keeps the encrypted key of a certificate in this form.
+pub fn is_key_block(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| {
+        let s = s.trim();
+        s.len() <= 65_536 && key_block(s) == Some(s.len())
+    })
+}
+
+/// How a passphrase that scmuggler made for a private key begins, so that
+/// it is found and masked like every other secret.
+pub const PASSPHRASE_PREFIX: &str = "scmk1-";
+// The certificate import takes a passphrase of at most 31 characters
+// (seen live on 2026-12-24: HTTP 400 for 32), so this is 30 in all.
+const PASSPHRASE_HEX: usize = 24;
+
+fn passphrase_run(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix(PASSPHRASE_PREFIX)?.as_bytes();
+    let hex = rest
+        .iter()
+        .take(PASSPHRASE_HEX)
+        .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        .count();
+    (hex == PASSPHRASE_HEX).then_some(PASSPHRASE_PREFIX.len() + PASSPHRASE_HEX)
+}
+
+/// True for a passphrase in the form `key_passphrase` makes.
+pub fn is_key_passphrase(v: &Value) -> bool {
+    v.as_str()
+        .is_some_and(|s| passphrase_run(s) == Some(s.len()))
+}
+
+/// True for a string that holds a PEM private key block anywhere, such as
+/// a certificate followed by its key. Such a text is masked when it is
+/// printed and is never handed out by a side that keeps no secrets.
+pub fn holds_key_block(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| key_block_in(s).is_some())
+}
+
+/// What is masked wherever an object is printed: a kept secret, or a text
+/// with a private key inside.
+fn is_printed_masked(v: &Value) -> bool {
+    is_kept_secret(v) || holds_key_block(v)
+}
+
+/// What a side that keeps no secrets never hands out, and what only a
+/// client that was told to may send: a sendable secret, or a text with a
+/// private key inside.
+fn is_guarded(v: &Value) -> bool {
+    is_sendable_secret(v) || holds_key_block(v)
+}
+
+/// A passphrase for an exported private key, from 12 random bytes.
+pub fn key_passphrase(random: &[u8; 12]) -> String {
+    format!("{PASSPHRASE_PREFIX}{}", crate::sha256::hex(random))
+}
+
+/// True for a secret a write may carry as the snapshot holds it: the
+/// stored form, the encrypted private key of a certificate, or the
+/// passphrase scmuggler made for one.
+pub fn is_sendable_secret(v: &Value) -> bool {
+    is_stored_secret(v) || is_key_block(v) || is_key_passphrase(v)
+}
+
 /// True for a value a snapshot keeps at a secret path of a folder or
-/// snippet object: the stored form, or a password hash.
+/// snippet object: a sendable secret, or a password hash.
 pub fn is_kept_secret(v: &Value) -> bool {
-    is_stored_secret(v) || is_password_hash(v)
+    is_sendable_secret(v) || is_password_hash(v)
 }
 
 /// The value of the manifest key `predefined` in a snapshot that leaves
@@ -1509,7 +1625,7 @@ fn secret_places<'a>(v: &'a Value, secrets: &[&str], f: &mut dyn FnMut(&'a Value
 /// not count.
 pub fn has_secret_field(v: &Value, secrets: &[&str]) -> bool {
     let mut found = false;
-    secret_places(v, secrets, &mut |at| found |= !is_stored_secret(at));
+    secret_places(v, secrets, &mut |at| found |= !is_sendable_secret(at));
     found
 }
 
@@ -1533,7 +1649,7 @@ pub const SECRET_SHOWN_CHANGED: &str = "<secret, changed>";
 
 fn stored_anywhere<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
     match v {
-        Value::String(s) if is_stored_secret(v) => out.push(s),
+        Value::String(s) if is_guarded(v) => out.push(s),
         Value::Array(members) => members.iter().for_each(|m| stored_anywhere(m, out)),
         Value::Object(map) => map.values().for_each(|m| stored_anywhere(m, out)),
         _ => {}
@@ -1541,7 +1657,7 @@ fn stored_anywhere<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
 }
 
 fn mask_stored(v: &mut Value, token: &mut dyn FnMut() -> &'static str) {
-    mask_where(v, &is_kept_secret, token);
+    mask_where(v, &is_printed_masked, token);
 }
 
 fn mask_where(
@@ -1580,7 +1696,7 @@ pub fn masked(v: &Value) -> Value {
 /// else its index.
 fn stored_by_place<'a>(v: &'a Value, place: &mut Vec<String>, out: &mut Vec<(String, &'a str)>) {
     match v {
-        Value::String(s) if is_kept_secret(v) => out.push((place.join("\u{0}"), s)),
+        Value::String(s) if is_printed_masked(v) => out.push((place.join("\u{0}"), s)),
         Value::Array(members) => {
             for (i, m) in members.iter().enumerate() {
                 let part = m.get("name").and_then(Value::as_str);
@@ -1645,7 +1761,69 @@ pub fn masked_text(text: &str) -> String {
         rest = &tail[run..];
     }
     out.push_str(rest);
-    without_hashes(&out)
+    without_keys(&without_hashes(&out))
+}
+
+/// `text` with every PEM private key block and every passphrase of
+/// `key_passphrase` replaced by `SECRET_SHOWN`. A block may be written
+/// with real line ends or with the `\n` of a JSON string.
+fn without_keys(text: &str) -> String {
+    // Where the next candidate of each kind starts, searched again only
+    // once the walk has passed it, so the whole is linear in the text.
+    fn next(
+        text: &str,
+        from: usize,
+        needle: &str,
+        known: &mut Option<Option<usize>>,
+    ) -> Option<usize> {
+        match known {
+            Some(Some(at)) if *at >= from => Some(*at),
+            Some(None) => None,
+            _ => {
+                let found = text[from..].find(needle).map(|at| from + at);
+                *known = Some(found);
+                found
+            }
+        }
+    }
+    let needles = [KEY_BEGIN, PASSPHRASE_PREFIX, KEY_BASE64];
+    let mut known = [None, None, None];
+    let mut out = String::with_capacity(text.len());
+    let (mut copied, mut from) = (0, 0);
+    loop {
+        let mut first: Option<(usize, usize)> = None;
+        for (kind, needle) in needles.iter().enumerate() {
+            if let Some(at) = next(text, from, needle, &mut known[kind]) {
+                if first.is_none_or(|(best, _)| at < best) {
+                    first = Some((at, kind));
+                }
+            }
+        }
+        let Some((at, kind)) = first else {
+            break;
+        };
+        let run = match kind {
+            0 => key_block(&text[at..]),
+            1 => passphrase_run(&text[at..]),
+            _ => Some(
+                text[at..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                    .count(),
+            ),
+        };
+        match run {
+            Some(run) => {
+                out.push_str(&text[copied..at]);
+                out.push_str(SECRET_SHOWN);
+                copied = at + run;
+                from = copied;
+            }
+            None => from = at + needles[kind].len(),
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 /// `text` with every password hash in it (`hash_run`) replaced by
@@ -1757,7 +1935,7 @@ pub fn keep_stored_only(v: &mut Value, secrets: &[&str]) {
 /// kept (`secrets: kept`), which holds the placeholder in their place.
 pub fn keep_sendable_only(v: &mut Value, secrets: &[&str]) {
     if !secrets.is_empty() {
-        hide_below(v, &mut Vec::new(), secrets, None, Some(&is_stored_secret));
+        hide_below(v, &mut Vec::new(), secrets, None, Some(&is_sendable_secret));
     }
 }
 
@@ -1769,7 +1947,7 @@ pub fn without_stored(v: &mut Value, secrets: &[&str]) {
     hide_secret_values(v, secrets);
     // Only the stored form: a text elsewhere that looks like a password
     // hash is ordinary content and no write sends a hash anyway.
-    mask_where(v, &is_stored_secret, &mut || SECRET_PLACEHOLDER);
+    mask_where(v, &is_guarded, &mut || SECRET_PLACEHOLDER);
 }
 
 /// Sorts the members of every array whose path is in `sets`. `path` holds
@@ -2443,6 +2621,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "certificates",
                 "external-dynamic-lists",
                 "http-server-profiles",
                 "scep-profiles",
@@ -4419,6 +4598,50 @@ mod tests {
         assert_eq!(after["password"], SECRET_SHOWN_CHANGED);
     }
 
+    /// The private key of a certificate and the passphrase scmuggler made
+    /// for it are secrets by their form: sendable, masked in an object
+    /// and in raw text (also with the `\n` of a JSON string), and replaced
+    /// by the placeholder on a side that keeps no secrets.
+    #[test]
+    fn a_private_key_and_its_passphrase_are_found_by_form() {
+        const KEY: &str =
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB\nxyz=\n-----END ENCRYPTED PRIVATE KEY-----";
+        let pass = key_passphrase(&[7u8; 12]);
+        assert_eq!(pass.len(), 30);
+        assert!(is_key_passphrase(&Value::from(pass.as_str())));
+        assert!(!is_key_passphrase(&Value::from("scmk1-short")));
+        assert!(!is_key_passphrase(&Value::from(format!("{pass}0"))));
+        let key = Value::from(KEY);
+        assert!(is_key_block(&key) && is_sendable_secret(&key) && is_kept_secret(&key));
+        for no in [
+            "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----",
+            "text -----BEGIN PRIVATE KEY-----\nAA\n-----END PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\nAA\n-----END PRIVATE KEY----- and more",
+        ] {
+            assert!(!is_key_block(&Value::from(no)), "{no}");
+        }
+        assert_eq!(
+            key_block_in(&format!(
+                "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----\n{KEY}\n"
+            )),
+            Some(KEY)
+        );
+        assert_eq!(key_block_in("-----BEGIN CERTIFICATE-----\nAA"), None);
+        let cert = json!({"name": "c", "private_key": KEY, "passphrase": (pass.as_str())});
+        let shown = masked(&cert);
+        assert_eq!(shown["private_key"], SECRET_SHOWN);
+        assert_eq!(shown["passphrase"], SECRET_SHOWN);
+        assert!(holds_stored_secret(&cert));
+        let line = format!("a {} b {pass} c -----BEGIN x", cert["private_key"]);
+        let out = masked_text(&line);
+        assert!(!out.contains("MIIB") && !out.contains(&pass), "{out}");
+        assert!(out.ends_with(" c -----BEGIN x"), "{out}");
+        let mut plain = cert.clone();
+        without_stored(&mut plain, &[]);
+        assert_eq!(plain["private_key"], SECRET_PLACEHOLDER);
+        assert_eq!(plain["passphrase"], SECRET_PLACEHOLDER);
+    }
+
     /// Tenant-level secrets are found by place: a printed object shows
     /// neither value and still says that one changed. A `null`, the
     /// placeholder, and a field elsewhere stay as they are.
@@ -5517,5 +5740,120 @@ mod rev53_bugs {
             assert_eq!(v["password"], SECRET_PLACEHOLDER);
             assert_eq!(v["description"], text);
         }
+    }
+}
+
+#[cfg(test)]
+mod rev53_mut {
+    use super::*;
+    use crate::json::json;
+
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+
+    /// The scheme of a hash is one to three letters or digits, its body
+    /// may hold a comma, the whole is 30 to 512 characters, and a text
+    /// that goes on after the hash is no hash.
+    #[test]
+    fn rev53_mut_the_bounds_of_a_password_hash() {
+        let body = |n: usize| "a".repeat(n);
+        let is = |text: String| is_password_hash(&Value::from(text));
+        assert!(is(format!("$y${}", body(40))), "a letter as the scheme");
+        assert!(is(format!("$2a${}", body(40))), "letters and digits");
+        assert!(is(format!("$abc${}", body(40))), "three characters");
+        assert!(!is(format!("$abcd${}", body(40))), "four characters");
+        assert!(
+            is(format!("$7$m=65536,t=3,p=4${}", body(30))),
+            "a comma in the parameters"
+        );
+        assert!(!is(format!("$5${}", body(26))), "29 characters");
+        assert!(is(format!("$5${}", body(27))), "30 characters");
+        assert!(is(format!("$5${}", body(509))), "512 characters");
+        assert!(!is(format!("$5${}", body(510))), "513 characters");
+        assert!(!is(format!("$5${} and more", body(40))), "text after it");
+        assert!(!is(format!("$5${}\n", body(40))), "a line end after it");
+    }
+
+    /// A value that is already in a kept form stays as it is, and a list
+    /// at a secret path stays a list with a token per member.
+    #[test]
+    fn rev53_mut_a_disguise_leaves_a_kept_form_and_keeps_a_list_a_list() {
+        let hash = format!("$5$salt${}", "b".repeat(43));
+        let v = json!({"name": "n", "key": STORED, "hash": (hash.clone()),
+                       "keys": ["one", null, "two", "one"]});
+        let d = disguised(&v, &["key", "hash", "keys"]);
+        assert_eq!(d["key"], STORED);
+        assert_eq!(d["hash"], hash.as_str());
+        let keys = d["keys"].as_array().expect("still a list");
+        assert_eq!(keys.len(), 4, "{d}");
+        assert_eq!(keys[1], Value::Null);
+        assert!(
+            is_stored_secret(&keys[0]) && is_stored_secret(&keys[2]),
+            "{d}"
+        );
+        assert_ne!(keys[0], keys[2]);
+        assert_eq!(keys[0], keys[3]);
+        assert!(!d.to_string().contains("one") && !d.to_string().contains("two"));
+    }
+}
+
+#[cfg(test)]
+mod rev54_sec {
+    use super::*;
+
+    /// `without_keys` searches the whole rest of the text for a key and
+    /// for a passphrase prefix at every candidate, and `key_block`
+    /// searches the whole rest for `PRIVATE KEY-----`, so a text of many
+    /// `-----BEGIN ` that holds no key costs the square of its length.
+    /// `masked_text` runs over every trace line (a level-3 body of up to
+    /// 64 MiB) and every quoted server answer.
+    #[test]
+    fn rev54_sec_masking_a_text_of_many_begin_lines_is_linear() {
+        let text = "-----BEGIN CERTIFICATE-----\\nAAAA\\n".repeat(20_000);
+        let started = std::time::Instant::now();
+        let out = masked_text(&text);
+        let took = started.elapsed();
+        assert_eq!(out, text);
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "masking {} bytes took {took:?}",
+            text.len()
+        );
+    }
+
+    /// The export answer as a level-3 trace line holds it (control).
+    #[test]
+    fn rev54_sec_ok_a_key_block_in_a_json_line_is_masked() {
+        let line = r#"{"response_body":{"certificate":"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN ENCRYPTED PRIVATE KEY-----\nBBBBKEY\n-----END ENCRYPTED PRIVATE KEY-----\n"}}"#;
+        let out = masked_text(line);
+        assert!(!out.contains("BBBBKEY") && out.contains("AAAA"), "{out}");
+        let multi = "é-----BEGIN é PRIVATE KEY-----é scmk1-é -----BEGIN ";
+        assert_eq!(masked_text(multi), multi);
+    }
+}
+
+/// Bug review of item 54 (certificates with private keys).
+#[cfg(test)]
+mod rev54_bugs {
+    use super::*;
+
+    /// `masked_text` runs over every trace line and every quoted server
+    /// answer. A text with many PEM begin lines and no key in it (a
+    /// listing of certificates, or a hostile answer) must be masked in
+    /// time linear in its length: each begin line may not cost a scan of
+    /// the rest of the text.
+    #[test]
+    fn rev54_bug_masking_a_text_with_many_begin_lines_is_linear() {
+        let text =
+            "-----BEGIN CERTIFICATE-----\\nAAAA\\n-----END CERTIFICATE-----\\n".repeat(10_000);
+        let started = std::time::Instant::now();
+        let out = masked_text(&text);
+        let took = started.elapsed();
+        assert_eq!(out, text);
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "{} bytes took {took:?}",
+            text.len()
+        );
     }
 }

@@ -531,6 +531,7 @@ fn write_snapshot(
     let mut pulled = pull(client, tsg_id, only, wanted, Purpose::Export { previous })?;
     if previous.is_some() {
         ensure_no_parent_dropped(held_in, &pulled.refused_parents)?;
+        reuse_keys(held_in, &mut pulled.files);
     }
     pulled.manifest.files = Some(write_nonempty(out, &pulled.files)?);
     if let Some(previous) = previous {
@@ -787,6 +788,160 @@ fn read_secrets_by_id(
     Ok(())
 }
 
+/// The private keys an export read for the objects of `keyed` collections
+/// (certificates), by collection and id, under one passphrase made for
+/// this run. A folder lists the certificates of the folders above it with
+/// the same ids, so each is exported once.
+struct KeysRead {
+    passphrase: String,
+    /// True for the tenant side of an import: an object without a key
+    /// gets a `null` under the key.
+    mark_keyless: bool,
+    keys: BTreeMap<(&'static str, String), Option<String>>,
+    refused: BTreeMap<&'static str, usize>,
+}
+
+impl KeysRead {
+    fn new(mark_keyless: bool) -> Result<Self> {
+        Ok(KeysRead {
+            mark_keyless,
+            passphrase: snapshot::key_passphrase(&random_bytes()?),
+            keys: BTreeMap::new(),
+            refused: BTreeMap::new(),
+        })
+    }
+
+    /// Puts the encrypted private key and the passphrase into each item
+    /// that has a key. An object without a key stays as listed. An export
+    /// the API refuses with HTTP 400 (a key that may not be exported)
+    /// leaves the object without its key and is counted for a warning.
+    fn read(
+        &mut self,
+        client: &mut ScmClient,
+        c: &Collection,
+        items: &mut [Value],
+        left_out: &dyn Fn(&Value) -> bool,
+    ) -> Result<()> {
+        let Some(keyed) = c.keyed else {
+            return Ok(());
+        };
+        for item in items.iter_mut().filter(|item| !left_out(item)) {
+            let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_string) else {
+                continue;
+            };
+            if !client::is_uuid(&id) {
+                continue;
+            }
+            let at = (c.name, id);
+            if !self.keys.contains_key(&at) {
+                let key = match client.export_key(c, &at.1, &self.passphrase) {
+                    Ok(key) => key,
+                    // Refused for this object: a key that may not be
+                    // exported (400), a service account that may only read
+                    // (403), or an object that went away since the listing
+                    // (404). The export goes on without that key.
+                    Err(ClientError::Status {
+                        status: 400 | 403 | 404,
+                        ..
+                    }) => {
+                        *self.refused.entry(c.name).or_default() += 1;
+                        None
+                    }
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("export the key of one object of {}", c.name))
+                    }
+                };
+                self.keys.insert(at.clone(), key);
+            }
+            match (item.as_object_mut(), self.keys.get(&at)) {
+                (Some(fields), Some(Some(key))) => {
+                    fields.insert(keyed.key.to_string(), Value::from(key.as_str()));
+                    fields.insert(
+                        keyed.passphrase.to_string(),
+                        Value::from(self.passphrase.as_str()),
+                    );
+                }
+                // For an import the tenant side says which of its objects
+                // were asked and have no key, so that one the API left
+                // behind without its key is told from one that matches.
+                (Some(fields), Some(None)) if self.mark_keyless => {
+                    fields.insert(keyed.key.to_string(), Value::Null);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.refused
+            .iter()
+            .map(|(name, count)| {
+                format!(
+                    "warning: the API refused to export {count} object(s) of {name}; each is in \
+                     this snapshot without its private key"
+                )
+            })
+            .collect()
+    }
+}
+
+/// Keeps the private key and passphrase the previous snapshot holds for a
+/// certificate that did not change. The API encrypts a key anew for every
+/// export, so without this two exports of one tenant state would differ
+/// in every certificate with a key.
+fn reuse_keys(previous: &Path, files: &mut [(String, &'static str, Vec<Value>)]) {
+    for (dir, name, items) in files.iter_mut() {
+        let Some(keyed) = client::collection_named(name).and_then(|(_, c)| c.keyed) else {
+            continue;
+        };
+        if !items.iter().any(|i| i.get(keyed.key).is_some()) {
+            continue;
+        }
+        let Ok(Some(before)) = snapshot::read_collection_in(previous, dir, name) else {
+            continue;
+        };
+        for item in items.iter_mut() {
+            let same = |old: &&Value| {
+                ["name", "folder", "snippet", keyed.public]
+                    .iter()
+                    .all(|key| old.get(key) == item.get(key))
+                    && snapshot::is_key_block(&old[keyed.key])
+                    && snapshot::is_key_passphrase(&old[keyed.passphrase])
+            };
+            if item.get(keyed.key).is_none() {
+                continue;
+            }
+            if let Some(old) = before.iter().find(same) {
+                let (key, passphrase) = (old[keyed.key].clone(), old[keyed.passphrase].clone());
+                if let Some(fields) = item.as_object_mut() {
+                    fields.insert(keyed.key.to_string(), key);
+                    fields.insert(keyed.passphrase.to_string(), passphrase);
+                }
+            }
+        }
+    }
+}
+
+/// 12 random bytes: from `/dev/urandom` where that exists, and otherwise
+/// from the keys the standard library seeds its hash maps with, which
+/// come from the operating system's random source too.
+fn random_bytes() -> Result<[u8; 12]> {
+    use std::hash::{BuildHasher, Hasher};
+    use std::io::Read;
+    let mut bytes = [0u8; 12];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    if read.is_err() {
+        for chunk in bytes.chunks_mut(4) {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u64(0);
+            chunk.copy_from_slice(&hasher.finish().to_le_bytes()[..chunk.len()]);
+        }
+    }
+    Ok(bytes)
+}
+
 fn drop_device_items(items: &mut Vec<Value>) -> Vec<Value> {
     let (dropped, kept) = std::mem::take(items)
         .into_iter()
@@ -851,6 +1006,15 @@ pub fn pull(
     let collections = wanted.collections.as_slice();
     let keep_secrets = client.stored_secrets();
     let mut secrets_read = SecretsById::new();
+    // Private keys are read for an export only: a comparison leaves them
+    // out, and each read is a request per object.
+    // An import reads them too, to see which of the tenant's objects lack
+    // a key the snapshot holds.
+    let mut keys_read = match (&purpose, keep_secrets) {
+        (Purpose::Export { .. }, true) => Some(KeysRead::new(false)?),
+        (Purpose::Import, true) => Some(KeysRead::new(true)?),
+        _ => None,
+    };
     let named_apis = client.tenant_apis().to_vec();
     let whole = wanted.tenant_level;
     // A snippet is read for the selected collections that exist in one.
@@ -1269,6 +1433,12 @@ pub fn pull(
                         read_secrets_by_id(client, c, &mut items, &mut secrets_read)
                             .with_context(|| format!("export folder `{shown}`"))?;
                     }
+                    if let Some(keys) = keys_read.as_mut() {
+                        // What the export leaves out anyway is not asked.
+                        let shipped = |item: &Value| unwritten.is_some_and(|s| s.folder_item(item));
+                        keys.read(client, c, &mut items, &shipped)
+                            .with_context(|| format!("export folder `{shown}`"))?;
+                    }
                     let mut items = snapshot::canonicalize_keeping(items, c, keep_secrets);
                     if let Some(shipped) = unwritten {
                         items.retain(|item| !shipped.folder_item(item));
@@ -1562,6 +1732,10 @@ pub fn pull(
                         read_secrets_by_id(client, c, &mut items, &mut secrets_read)
                             .with_context(|| format!("export snippet `{shown}`"))?;
                     }
+                    if let Some(keys) = keys_read.as_mut() {
+                        keys.read(client, c, &mut items, &|_| false)
+                            .with_context(|| format!("export snippet `{shown}`"))?;
+                    }
                     let items = snapshot::canonicalize_keeping(items, c, keep_secrets);
                     eprintln!("{}", items.len());
                     let place = format!("snippet {shown}");
@@ -1692,6 +1866,11 @@ pub fn pull(
             for c in entry.collections.iter().filter(|c| entry.holds(c)) {
                 keys.entry(c.clone()).or_default();
             }
+        }
+    }
+    if let Some(keys) = &keys_read {
+        for w in keys.warnings() {
+            warn(&mut warnings, w);
         }
     }
     Ok(Pulled {
@@ -12708,5 +12887,108 @@ mod fix34sec {
             text.contains("symbolic link"),
             "the check read the previous snapshot through a linked directory: {got:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod rev53_mut {
+    use super::*;
+    use crate::auth::test_support::{authenticator, token_body, FakeClock};
+    use crate::http::fake::FakeTransport;
+    use crate::json::json;
+
+    const ID: &str = "11111111-2222-3333-4444-555555555555";
+    const HASH: &str = "$5$salt$bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn client(t: &FakeTransport) -> ScmClient {
+        ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()))
+    }
+
+    /// An object the listing shows without the key, one without a UUID
+    /// id, and a collection without such keys cost no request and stay as
+    /// listed.
+    #[test]
+    fn rev53_mut_only_a_masked_object_with_a_uuid_is_read_by_id() {
+        let (_, users) = client::collection_named("local-users").unwrap();
+        let (_, tags) = client::collection_named("tags").unwrap();
+        let listed = vec![
+            json!({"id": ID, "name": "no-password"}),
+            json!({"id": "not-a-uuid", "name": "odd-id", "password": "********"}),
+            json!({"name": "no-id", "password": "********"}),
+        ];
+        let t = FakeTransport::default();
+        let mut items = listed.clone();
+        let mut read = SecretsById::new();
+        read_secrets_by_id(&mut client(&t), users, &mut items, &mut read).unwrap();
+        assert_eq!(items, listed);
+        assert!(t.all_requests().is_empty(), "{:?}", t.all_requests());
+        let mut items = vec![json!({"id": ID, "name": "t", "password": "x"})];
+        read_secrets_by_id(&mut client(&t), tags, &mut items, &mut read).unwrap();
+        assert!(t.all_requests().is_empty() && read.is_empty());
+    }
+
+    /// The answer by id replaces the mask, one answer serves every
+    /// listing of the object, and a `null` in the answer leaves the mask.
+    #[test]
+    fn rev53_mut_one_read_by_id_serves_every_listing_of_an_object() {
+        let (_, users) = client::collection_named("local-users").unwrap();
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900)).respond(
+            200,
+            &json!({"id": ID, "name": "u", "password": HASH}).to_string(),
+        );
+        let mut c = client(&t);
+        let mut read = SecretsById::new();
+        for _ in 0..2 {
+            let mut items = vec![json!({"id": ID, "name": "u", "password": "********"})];
+            read_secrets_by_id(&mut c, users, &mut items, &mut read).unwrap();
+            assert_eq!(items[0]["password"], HASH);
+        }
+        assert_eq!(t.requests().len(), 2, "{:?}", t.requests());
+
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900)).respond(
+            200,
+            &json!({"id": ID, "name": "u", "password": null}).to_string(),
+        );
+        let mut items = vec![json!({"id": ID, "name": "u", "password": "********"})];
+        read_secrets_by_id(&mut client(&t), users, &mut items, &mut SecretsById::new()).unwrap();
+        assert_eq!(items[0]["password"], "********");
+    }
+}
+
+/// Bug review of item 54 (certificates with private keys).
+#[cfg(test)]
+mod rev54_bugs {
+    use super::*;
+    use crate::auth::test_support::{authenticator, token_body, FakeClock};
+    use crate::http::fake::FakeTransport;
+    use crate::json::json;
+
+    const ID: &str = "11111111-2222-3333-4444-555555555555";
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+
+    /// A service account that may read and not export (HTTP 403), or a
+    /// certificate that went away after it was listed (HTTP 404), leaves
+    /// that certificate without its key, with the warning. It does not end
+    /// the whole export: until this change an export needed no more than
+    /// read access, and there is no flag that leaves the keys out.
+    #[test]
+    fn rev54_bug_a_key_export_that_is_refused_with_403_or_404_does_not_end_the_export() {
+        let (_, certs) = client::collection_named("certificates").unwrap();
+        for status in [403, 404] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900)).respond(
+                status,
+                r#"{"_errors":[{"code":"E","message":"refused"}],"_request_id":"x"}"#,
+            );
+            let mut client = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+            let mut keys = KeysRead::new(false).unwrap();
+            let mut items = vec![json!({"id": ID, "name": "c", "public_key": PEM})];
+            let result = keys.read(&mut client, certs, &mut items, &|_| false);
+            assert!(result.is_ok(), "HTTP {status}: {result:?}");
+            assert!(items[0].get("private_key").is_none());
+            assert_eq!(keys.warnings().len(), 1, "HTTP {status}");
+        }
     }
 }

@@ -168,7 +168,7 @@ mislead.
   managed natively in AWS or Azure (local rulestacks) or by Panorama is not
   covered. An entry of the folder listing with a serial number, a model, or
   the device-only flag is never taken for a folder, whatever its type.
-- Of the settings, deployment, and mobile agent collections, nine are never
+- Of the settings, deployment, and mobile agent collections, eight are never
   written at all, a mobile authentication setting is never created, and an
   agent profile is in practice never updated (see [Settings
 and other shapes](collections.md#settings-and-other-shapes)). A snapshot made before 2026-12-14 holds the id of a remote
@@ -235,8 +235,11 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   tenant-level objects it keeps what the API lists at their secret fields.
   Only the stored form is sent back by `import`: a local user and a
   tenant-level object with a secret are never created or updated.
-  Certificate private keys and secrets the API does not return (the
-  pre-shared key of a Prisma SD-WAN IPsec profile) are not exported. The
+  Secrets the API does not return (the pre-shared key of a Prisma SD-WAN
+  IPsec profile) are not exported. A certificate is exported with its
+  private key and created with it, which was tested on one lab tenant into
+  the same tenant; a certificate is never updated, and an export sends one
+  more request for each certificate. The
   round trip of the stored form was tested on one lab tenant for five kinds
   of object, into the same tenant; an import into another tenant was not.
   Secret fields are found by a list per collection.
