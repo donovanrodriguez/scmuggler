@@ -1133,7 +1133,7 @@ impl Snapshot {
                     if let Some(name) = folder.filter(|f| taken(f) && target(f) == *f) {
                         *inherited.entry(name.to_string()).or_default() += 1;
                     }
-                    let renamed = folder.map(&target).map(Value::from);
+                    let renamed = folder.map(target).map(Value::from);
                     if let (Some(to), Some(fields)) = (renamed, item.as_object_mut()) {
                         fields.insert("folder".to_string(), to);
                     }

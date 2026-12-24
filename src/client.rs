@@ -4500,7 +4500,7 @@ impl ScmClient {
                 first_query.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let resp = self.send_to(api.base_url, Method::Get, path, &borrowed, None)?;
             let detail = parse_body(Method::Get, path, &resp)?;
-            c.merge_detail(item, detail).map_err(&unreadable)?;
+            c.merge_detail(item, detail).map_err(unreadable)?;
             let Some(pages) = c.detail_pages else {
                 continue;
             };
