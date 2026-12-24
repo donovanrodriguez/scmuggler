@@ -22,3 +22,5 @@ sj-*-pano-*.xml
 
 # The maintainer's working notes: lab details, API findings, roadmap
 CLAUDE.md
+*.orig
+*.rej
