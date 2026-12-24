@@ -514,6 +514,7 @@ fn body(c: &Collection, value: &Value) -> Option<Value> {
         }
     }
     c.drop_refused_empties(&mut body);
+    c.keep_sent(&mut body);
     Some(body)
 }
 
@@ -2031,7 +2032,9 @@ fn plan_pass(
         let label = target_label(&at);
         // Only a collection that is addressed by id needs one.
         let id = |problems: &mut Vec<String>, verb: &str| match ids.get(c.name, &id_key(&object)) {
-            _ if c.address != Address::Id => Some(String::new()),
+            _ if c.address != Address::Id && !(c.delete_by_id && verb == "delete") => {
+                Some(String::new())
+            }
             IdLookup::Known(id) if !client::is_uuid(id) => {
                 problems.push(format!(
                     "cannot {verb} {label}: the id the tenant listed for it is not a UUID"
@@ -2084,6 +2087,16 @@ fn plan_pass(
             note_once(format!(
                 "{label}: the API changes {} by the folder that holds them, and scmuggler has \
                  no request for those of a snippet; not planned",
+                c.name
+            ));
+            continue;
+        }
+        // An object that is written by name has no request for a snippet
+        // (none was ever sent), also not the delete by id.
+        if c.address == Address::Name && in_snippet && kind == Kind::Delete {
+            note_once(format!(
+                "{label}: scmuggler has no delete request for an object of {} in a snippet; \
+                 not planned",
                 c.name
             ));
             continue;
@@ -2642,6 +2655,10 @@ fn plan_pass(
                         .chain(c.server_kept)
                         .map(|k| k.to_string())
                         .chain(empties)
+                        .chain((!c.only_sends.is_empty()).then(|| {
+                            let sent: Vec<&str> = c.only_sends.iter().map(|(k, _)| *k).collect();
+                            format!("every field but {}", sent.join(", "))
+                        }))
                         .collect();
                     note_once(format!(
                         "{label}: differs only in fields a write does not send ({}){}; not \
@@ -2744,6 +2761,19 @@ fn plan_pass(
                              tenant's is not; the update leaves the key out, because the API \
                              refuses an empty list there, and expects that to clear the list, \
                              which was never seen against a tenant (check the tenant afterwards)"
+                        ));
+                    }
+                }
+                // A key the request sends that the tenant holds and the
+                // snapshot lacks is left out of the request. What the API
+                // does with the tenant's value then was never seen.
+                for (key, _) in c.only_sends {
+                    if old.get(key).is_some() && new.get(key).is_none() {
+                        note_once(format!(
+                            "{label}: the snapshot has no `{key}` and the tenant has one; the \
+                             update leaves the key out, and whether the API then clears it or \
+                             refuses the request was never seen against a tenant (check the \
+                             tenant afterwards)"
                         ));
                     }
                 }
@@ -6770,7 +6800,9 @@ fn send(
             client.move_rule(c, &id, &to)
         }
         Op::Delete { at, id } => match (c.address, container_of(&at.folder)) {
-            (Address::Name, Container::Folder(folder)) => client.delete_named(c, folder, &at.name),
+            (Address::Name, Container::Folder(folder)) if !c.delete_by_id => {
+                client.delete_named(c, folder, &at.name)
+            }
             (Address::Folder, Container::Folder(folder)) => {
                 client.delete_in_folder(c, if id.is_empty() { folder } else { id })
             }
@@ -16788,6 +16820,11 @@ mod tests {
             }
             let name = c.key_of(&item).unwrap();
             let changed = with(item.clone(), json!({"description": "changed"}));
+            // A collection that sends only some keys never sends its
+            // secrets, so they keep no write from being planned.
+            if !c.only_sends.is_empty() {
+                continue;
+            }
             let never = matches!(c.writes, Writes::Never(_));
             let note = match never {
                 true => format!("? {f}/{}/{name}: scmuggler never writes {}", c.name, c.name),
@@ -22924,6 +22961,46 @@ mod tests {
             );
         }
 
+        /// Seen live: the `PUT` of the shared infrastructure settings
+        /// replaces nothing it is not given. A sent key that the tenant
+        /// holds and the snapshot lacks is left out of the request, and
+        /// whether that clears it was never seen, while the plan shows the
+        /// key as removed. As for `unsent_when_empty`, the update needs a
+        /// note that says so.
+        #[test]
+        fn rev63_bug_a_sent_key_the_snapshot_lacks_is_not_dropped_without_a_note() {
+            let f = "Shared";
+            let c = "shared-infrastructure-settings";
+            let settings = |asn: &str, blocks: Option<&str>| {
+                let mut v = json!({"folder": f, "infrastructure_subnet": "192.0.2.0/24",
+                                   "infra_bgp_as": asn});
+                if let Some(b) = blocks {
+                    let fields = v.as_object_mut().unwrap();
+                    fields.insert("connector_connector_blocks".to_string(), json!([b]));
+                }
+                v
+            };
+            let tenant = settings("65000", Some("198.51.100.0/24"));
+            let plan = planned(
+                &live(&[f], vec![(f, c, vec![tenant])]),
+                &snap(&[f], vec![(f, c, vec![settings("65001", None)])]),
+            );
+            let text = render(&plan);
+            assert!(text.contains("-connector_connector_blocks:"), "{text}");
+            let Some(Op::Update { body, .. }) = plan.ops.first() else {
+                panic!("an update: {text}");
+            };
+            assert_eq!(body.get("connector_connector_blocks"), None);
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.contains("connector_connector_blocks")),
+                "the plan shows the blocks as removed and sends a request that does not \
+                 name them, with no note: {:?}",
+                plan.notes
+            );
+        }
+
         /// The second line behind the planner's note: an update or a
         /// delete of such settings in a snippet is refused before anything
         /// is sent, with a message that says why.
@@ -23294,6 +23371,42 @@ mod tests {
 
         fn snippet_rule(n: u32, name: &str) -> Value {
             in_snippet(rule(n, name, "x"), "mine")
+        }
+
+        /// Security review of item 63: a SaaS tenant restriction of a
+        /// custom snippet that the snapshot lacks. Every operation of a
+        /// printed plan must be one the client sends, so the delete is
+        /// either sent by id or not planned; it must not stop the apply
+        /// at a request that is refused before it is sent.
+        #[test]
+        fn rev63_sec_a_planned_delete_of_a_snippet_restriction_is_not_refused_in_the_apply() {
+            let restriction = json!({
+                "id": (id(7)), "name": "r", "snippet": "mine", "domains": ["example.com"]
+            });
+            let mut live = base();
+            live.snippets = vec![(
+                "mine",
+                vec![
+                    ("saas-tenant-restrictions", vec![restriction]),
+                    ("tags", vec![snippet_tag(2, "gone", "Red")]),
+                ],
+            )];
+            let mut snap = base();
+            snap.snippets = vec![("mine", vec![])];
+            let plan = planned(&live, &snap);
+            let (mut client, t) = writer();
+            for _ in &plan.ops {
+                t.respond(200, "{}");
+            }
+            let applied = execute(&plan, &mut client, &mut Vec::new());
+            assert!(
+                applied.failure.is_none(),
+                "the plan {:?} with the notes {:?} stopped at operation {}: {}",
+                lines(&plan),
+                plan.notes,
+                applied.applied + 1,
+                report(&plan, &applied)
+            );
         }
 
         #[test]
@@ -24749,8 +24862,9 @@ mod tests {
             );
         }
 
-        /// No collection that is addressed by name or replaced whole exists
-        /// in a snippet, and the sender refuses such an operation itself.
+        /// The planner notes an object that is addressed by name in a
+        /// snippet (a SaaS tenant restriction is the one such collection a
+        /// snippet holds), and the sender refuses such an operation itself.
         #[test]
         fn an_update_or_delete_by_name_in_a_snippet_is_refused_before_anything_is_sent() {
             let named = client::default_collections()
@@ -24786,6 +24900,31 @@ mod tests {
                     assert!(t.all_requests().is_empty(), "{}", c.name);
                 }
             }
+        }
+
+        #[test]
+        fn rev63_bug_a_restriction_deleted_from_a_snippet_does_not_stop_the_apply() {
+            let c = "saas-tenant-restrictions";
+            let r = json!({"id": (id(7)), "name": "r", "snippet": "mine",
+                           "domains": ["login.example.com"]});
+            let mut live = base();
+            live.snippets = vec![("mine", vec![(c, vec![r])])];
+            let mut snap = base();
+            snap.snippets = vec![("mine", Vec::new())];
+            let plan = planned(&live, &snap);
+            // Either the delete is noted and left out, or it can be sent.
+            let (mut client, t) = writer();
+            t.respond(200, "{}");
+            let applied = execute(&plan, &mut client, &mut Vec::new());
+            assert!(
+                applied.failure.is_none(),
+                "a planned operation failed in the apply: {:?}",
+                applied.failure.map(|f| f.message)
+            );
+            assert!(
+                !plan.ops.is_empty() || !plan.notes.is_empty(),
+                "the difference is neither planned nor noted"
+            );
         }
 
         /// The rules of a folder the plan creates are created in the

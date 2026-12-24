@@ -53,23 +53,23 @@ these ways, and scmuggler handles each as the table says.
 | Area | Collections | Kind |
 |---|---|---|
 | Device settings | `authentication-settings`, `content-id-settings`, `device-redistribution-collector`, `general-settings`, `management-interface`, `motd-banner-settings`, `service-route`, `service-settings`, `session-settings`, `session-timeouts`, `tcp-settings`, `update-schedule`, `vpn-settings`, `autoscale` (written by folder) | settings object per folder |
-| Identity and decryption | `authentication-portals`, `ssl-decryption-settings` (written by folder), `url-admin-override` (never written) | settings object per folder |
+| Identity and decryption | `authentication-portals`, `ssl-decryption-settings` (written by folder), `url-admin-override` (created and deleted, never updated) | settings object per folder |
 | Routing | `route-access-lists`, `route-prefix-lists` | named objects per folder |
 | Threat signatures | `anti-spyware-signatures`, and on request `vulnerability-protection-signatures` | identified by `threat_id`; the predefined vulnerability signatures are left out |
 | Prisma Access, folder `Remote Networks` | `remote-networks`, `sites`, `bandwidth-allocations` (updated and created, never deleted) | named objects |
 | Prisma Access, folder `Service Connections` | `service-connections`, `service-connection-groups`, `traffic-steering-rules` (ordered), `bgp-routing` (one object, replaced whole) | named objects and one settings object |
-| Prisma Access, folder `Shared` | `internal-dns-servers`, `shared-infrastructure-settings` (one object, never written) | named objects and one settings object |
+| Prisma Access, folder `Shared` | `internal-dns-servers`, `shared-infrastructure-settings` (one object, updated in four fields) | named objects and one settings object |
 | Mobile agent, folder `Mobile Users` | `agent-profiles` (ordered), `tunnel-profiles` (ordered), `mobile-agent-authentication-settings` (ordered), `forwarding-profile-destinations`, `forwarding-profile-source-applications`, `forwarding-profile-user-locations`, `forwarding-profile-regional-and-custom-proxies`, `forwarding-profiles`, `mobile-agent-global-settings` (one object, replaced whole), `mobile-agent-infrastructure-settings` (one entry, only updated), `mobile-agent-locations` (one object, replaced whole) | named objects and settings objects |
 | Whole tenant, stored under `All` | `auto-vpn-clusters`, `auto-vpn-settings` (one object, replaced whole), `device-context-segments`, `device-context-segment-association` | named objects and one settings object |
 
-Three collections are exported and compared and never written by `import`. A
-difference in one of them is a `?` line in the plan that gives the reason.
+Every collection is written by `import` in some way. Three are written in
+a way of their own, each seen on a lab tenant:
 
-| Collection | Reason |
+| Collection | How it is written |
 |---|---|
-| `saas-tenant-restrictions` | the API changes it with a request that names neither an id nor the object |
-| `url-admin-override` | it holds a password, and the API has no update request for it |
-| `shared-infrastructure-settings` | a change provisions or removes Prisma Access infrastructure, so it is made by hand |
+| `saas-tenant-restrictions` | created, updated by its name, and deleted by its id |
+| `url-admin-override` | created and deleted; the API has no update request, so settings that differ get a `?` line that says to delete them in the tenant and run the import again |
+| `shared-infrastructure-settings` | only updated, and only in the infrastructure subnet, the BGP AS number, and the connector blocks; the other fields are the server's. A change provisions Prisma Access infrastructure once it is pushed |
 
 The decryption settings and the autoscale settings are settings that their
 folder names: `import` creates the settings of a folder that has none of its

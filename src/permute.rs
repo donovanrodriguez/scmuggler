@@ -9667,3 +9667,92 @@ mod final_bugs_a {
         );
     }
 }
+
+/// Bug review of item 63: the model tenant against the live facts of the
+/// three collections that item made writable.
+mod rev63_bugs {
+    use super::*;
+
+    const SAAS: &str = "saas-tenant-restrictions";
+    const INFRA: &str = "shared-infrastructure-settings";
+
+    fn restriction(domain: &str) -> Value {
+        json!({"name": "r", "domains": [domain]})
+    }
+
+    /// Seen live: a restriction is listed with its id, updated by name
+    /// with the folder in the body, and deleted by its id. The model must
+    /// take the three writes of an import, or no permutation test can
+    /// cover the collection.
+    #[test]
+    fn rev63_bug_the_model_takes_the_writes_of_a_saas_tenant_restriction() {
+        let folders = [("All", ""), ("Mid", "All")];
+        let source = Sim::new(&folders);
+        source.seed(SAAS, Home::folder("Mid"), &restriction("a.example"));
+        let created = Scratch::new("rev63-saas-created");
+        export_to(&source, &created);
+        let target = Sim::new(&folders);
+        let empty = Scratch::new("rev63-saas-empty");
+        export_to(&target, &empty);
+
+        let run = import_into(&target, &created, true);
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("create: {e:?}\n{}\n{}", run.out, run.notices));
+        assert!(diff_of(&created, &target).ends_with("\nno differences\n"));
+
+        source.edit(|objects| {
+            for o in objects.iter_mut().filter(|o| o.name() == "r") {
+                o.value.insert("domains".to_string(), json!(["b.example"]));
+            }
+        });
+        let changed = Scratch::new("rev63-saas-changed");
+        export_to(&source, &changed);
+        let run = import_into(&target, &changed, true);
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("update: {e:?}\n{}\n{}", run.out, run.notices));
+        assert!(diff_of(&changed, &target).ends_with("\nno differences\n"));
+
+        let run = import_into(&target, &empty, true);
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("delete: {e:?}\n{}\n{}", run.out, run.notices));
+        assert!(diff_of(&empty, &target).ends_with("\nno differences\n"));
+        check_writes(&target);
+    }
+
+    /// Seen live: the `PUT` of the shared infrastructure settings takes
+    /// four keys, two under hyphenated names, and answers the whole
+    /// object, so the server's own keys stay and a listing afterwards has
+    /// the listed names. An import of a changed AS number must therefore
+    /// end in a clean diff against the model too.
+    #[test]
+    fn rev63_bug_the_model_keeps_the_servers_keys_of_the_infrastructure_settings() {
+        let settings = |asn: &str| {
+            json!({"infrastructure_subnet": "192.0.2.0/24", "infra_bgp_as": asn,
+                   "connector_connector_blocks": ["198.51.100.0/24"],
+                   "loopback_ips": ["192.0.2.1"],
+                   "tunnel_monitor_ip_address": "192.0.2.2"})
+        };
+        let folders = [("All", ""), ("Shared", "All")];
+        let source = Sim::new(&folders);
+        source.seed(INFRA, Home::folder("Shared"), &settings("65001"));
+        let target = Sim::new(&folders);
+        target.seed(INFRA, Home::folder("Shared"), &settings("65000"));
+        let dir = Scratch::new("rev63-infra");
+        export_to(&source, &dir);
+
+        let run = import_into(&target, &dir, true);
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}\n{}", run.out, run.notices));
+        assert!(
+            run.out.contains("applied all 1 operation(s)"),
+            "{}",
+            run.out
+        );
+        let after = diff_of(&dir, &target);
+        assert!(after.ends_with("\nno differences\n"), "{after}");
+    }
+}

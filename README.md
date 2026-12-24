@@ -186,9 +186,8 @@ complete.
 - NAT, PBF, DoS protection, SD-WAN, and packet broker rules cannot be
   reordered through the API. A new rulebase is created in order; another
   order among existing rules is reported and left.
-- Three collections are exported and never written: the shared
-  infrastructure settings, URL admin override, and SaaS tenant
-  restrictions.
+- URL admin override settings can be created and deleted but not changed:
+  settings that differ are reported and left.
 - Devices, device onboarding, and licenses are not moved.
 - Six product APIs were built from their specs alone, because the test
   tenant has no license for them.

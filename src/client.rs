@@ -55,6 +55,9 @@ const MAX_PAGES: usize = 10_000;
 pub enum Writes {
     Allowed,
     /// Never written; the text says why and ends a `?` note of the plan.
+    // No collection is never written at present; the variant stays for a
+    // collection whose write the API does not describe.
+    #[allow(dead_code)]
     Never(&'static str),
 }
 
@@ -218,6 +221,13 @@ pub struct Collection {
     /// Top-level keys the server assigns that an update must carry: an
     /// update sends the tenant's value and a create leaves the key out.
     pub server_kept: &'static [&'static str],
+    /// True when an object that is updated by name is deleted by its id
+    /// (`DELETE <path>/<id>`), because the API has no delete by name.
+    pub delete_by_id: bool,
+    /// When not empty, the only top-level keys a write sends, each with
+    /// the name the request wants for it. Every other key of the object
+    /// is the server's own.
+    pub only_sends: &'static [(&'static str, &'static str)],
     /// The fields that name objects of other collections, besides `tag`,
     /// which names tags in every collection.
     pub refs: &'static [Reference],
@@ -383,6 +393,27 @@ impl Collection {
         self
     }
 
+    const fn deleted_by_id(mut self) -> Self {
+        self.delete_by_id = true;
+        self
+    }
+
+    const fn only_sends(mut self, keys: &'static [(&'static str, &'static str)]) -> Self {
+        self.only_sends = keys;
+        self
+    }
+
+    /// Removes from `body` every top-level key a write of this collection
+    /// does not send (`only_sends`). The keys keep their listed names.
+    pub fn keep_sent(&self, body: &mut Value) {
+        if self.only_sends.is_empty() {
+            return;
+        }
+        if let Some(fields) = body.as_object_mut() {
+            fields.retain(|key, _| self.only_sends.iter().any(|(listed, _)| listed == key));
+        }
+    }
+
     const fn no_create(mut self, why: &'static str) -> Self {
         self.no_create = Some(why);
         self
@@ -393,6 +424,7 @@ impl Collection {
         self
     }
 
+    #[allow(dead_code)]
     const fn never_written(mut self, why: &'static str) -> Self {
         self.writes = Writes::Never(why);
         self
@@ -1109,6 +1141,8 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         no_delete: None,
         no_create: None,
         server_kept: &[],
+        delete_by_id: false,
+        only_sends: &[],
         refs: &[],
         writes: Writes::Allowed,
         drop_predefined: false,
@@ -1158,10 +1192,30 @@ const fn rules(
 }
 
 // Item 19: reasons a collection is exported and compared but never written.
-const NO_ADDRESS: &str =
-    "the API changes it with a request that names neither an id nor the object";
-const PROVISIONS: &str =
-    "a change provisions or removes Prisma Access infrastructure, so it is made by hand";
+/// Seen live on 2026-12-24 for the shared infrastructure settings: `PUT
+/// <path>` takes `infrastructure_subnet`, `infra_bgp_as`, and the two
+/// connector block lists under hyphenated names (the listed underscore
+/// names are refused) and answers the whole object. A changed
+/// `infra_bgp_as` was stored and restored. The other listed keys are the
+/// server's (addresses it assigns, the API key, the notification URL,
+/// which is refused unless it is a non-empty text).
+const INFRASTRUCTURE_SENDS: &[(&str, &str)] = &[
+    ("infrastructure_subnet", "infrastructure_subnet"),
+    ("infra_bgp_as", "infra_bgp_as"),
+    ("connector_connector_blocks", "connector-connector-blocks"),
+    (
+        "connector_application_blocks",
+        "connector-application-blocks",
+    ),
+    (
+        "connector_connector_blocks_v6",
+        "connector-connector-blocks-v6",
+    ),
+    (
+        "connector_application_blocks_v6",
+        "connector-application-blocks-v6",
+    ),
+];
 /// Seen live on 2026-12-24: `PUT <path>` with the listed object and
 /// another `allocated_bandwidth` answers 200 with the object and the
 /// listing shows the change; a `POST` under the name of an allocation that
@@ -1176,7 +1230,8 @@ const BANDWIDTH_NO_DELETE: &str =
 /// `folder` answers 200 with the stored object.
 const ONE_PER_TENANT: &str =
     "a tenant has one such entry, which exists once Mobile Users is set up, so it is only updated";
-const NO_UPDATE: &str = "it holds a password, and the API has no update request for it";
+const NO_UPDATE: &str = "the API has no update request for it (seen live: HTTP 403); delete \
+     it in the tenant and run the import again to replace it";
 
 const REMOTE_NETWORKS: &[&str] = &["Remote Networks"];
 const SERVICE_CONNECTIONS: &[&str] = &["Service Connections"];
@@ -1751,7 +1806,15 @@ pub const EXPORT_PATHS: &[Collection] = &[
     )
     .by_listed_folder_name()
     .refs(&[to("saas_edl", &["external-dynamic-lists"])])
-    .never_written(NO_ADDRESS),
+    // Seen live on 2026-12-24: `POST` with the folder in the body creates
+    // one (201 with its id), `PUT <path>` with the folder and the name in
+    // the body replaces the one of that name (a key left out is gone; 404
+    // without the folder or for a name the folder lacks), `PUT <path>/<id>`
+    // answers 404, `DELETE <path>/<id>` deletes it, and a delete by name
+    // answers 404.
+    .by_name()
+    .folder_in(FolderIn::Body)
+    .deleted_by_id(),
     // Item 20. A variable is named like `$name`, and any string value of
     // another object can be that name (`import.rs` follows it). `used_in`
     // is computed by the server (and stays empty for a variable an address
@@ -1898,7 +1961,12 @@ pub const SHAPED_PATHS: &[Collection] = &[
     .by_listed_folder_name()
     .secrets(&["password"])
     .refs(&[to("ssl_tls_service_profile", &["tls-service-profiles"])])
-    .never_written(NO_UPDATE),
+    // Seen live on 2026-12-24: `POST` with the folder, a password, and a
+    // mode creates the settings (201; the password comes back in the
+    // stored form, with an id), a second `POST` answers "Object already
+    // exists", `PUT <path>` and `PUT <path>/<id>` answer 403, and `DELETE
+    // <path>/<id>` deletes them.
+    .no_update(NO_UPDATE),
     device_setting(
         "authentication-settings",
         "/config/device/v1/authentication-settings",
@@ -1982,7 +2050,7 @@ pub const SHAPED_PATHS: &[Collection] = &[
     .object()
     .bound_to(PRISMA_ACCESS)
     .secrets(&["api_key", "egress_ip_notification_url"])
-    .never_written(PROVISIONS),
+    .only_sends(INFRASTRUCTURE_SENDS),
     collection(
         "internal-dns-servers",
         "/config/deployment/v1/internal-dns-servers",
@@ -3447,7 +3515,7 @@ impl ScmClient {
         name: &str,
     ) -> Result<(), ClientError> {
         never_written(collection)?;
-        if collection.address != Address::Name {
+        if collection.address != Address::Name || collection.delete_by_id {
             return Err(no_request(collection, "delete by name"));
         }
         if collection.no_delete.is_some() {
@@ -3478,6 +3546,18 @@ impl ScmClient {
             return Err(no_request(collection, "replace"));
         }
         outside_binding(collection, folder)?;
+        // The object must be the one of this folder, also where the
+        // request itself carries no folder.
+        if matches!(object.get("folder"), Some(own) if own.as_str() != Some(folder)) {
+            return Err(ClientError::BadArgument(
+                "the object's folder field does not name the target folder".to_string(),
+            ));
+        }
+        // What the request does not take (the server's own keys, the
+        // secrets among them) is no part of the write.
+        let mut object = object.clone();
+        collection.keep_sent(&mut object);
+        let object = &object;
         self.may_send(collection, object)?;
         let body = write_body(collection, folder, object)?;
         // The mobile user locations take the folder in the query (seen
@@ -3541,7 +3621,7 @@ impl ScmClient {
         if collection.no_delete.is_some() {
             return Err(no_request(collection, "delete"));
         }
-        if collection.address != Address::Id {
+        if collection.address != Address::Id && !collection.delete_by_id {
             return Err(no_request(collection, "delete by id"));
         }
         let path = item_path(collection.path, id)?;
@@ -5597,7 +5677,12 @@ fn write_body_in(
             if is_locked_snippet_name(snippet) {
                 return bad("the snippet holds predefined objects, which are never written");
             }
-            if !collection.in_snippets() || collection.folder_in != FolderIn::Body {
+            // An object that is written by name was never written into a
+            // snippet, and its update names a folder.
+            if !collection.in_snippets()
+                || collection.folder_in != FolderIn::Body
+                || collection.address == Address::Name
+            {
                 return bad("the collection has no write request for a snippet");
             }
             if map.contains_key("folder") || map.contains_key("device") {
@@ -5636,6 +5721,20 @@ fn write_body_in(
     }
     let mut map = map.clone();
     map.remove("id");
+    if !collection.only_sends.is_empty() {
+        // Only these keys are the user's; each goes out under the name
+        // the request wants.
+        let mut sent = std::collections::BTreeMap::new();
+        for (listed, wire) in collection.only_sends {
+            if let Some(value) = map.get(*listed) {
+                sent.insert(wire.to_string(), value.clone());
+            }
+        }
+        if let Some(own) = map.get(own_key) {
+            sent.insert(own_key.to_string(), own.clone());
+        }
+        map = sent;
+    }
     match (collection.folder_in, container) {
         (FolderIn::Body, _) => {
             map.insert(own_key.to_string(), Value::from(name));
@@ -6551,6 +6650,7 @@ mod tests {
         for c in EXPORT_PATHS
             .iter()
             .filter(|c| c.writes == Writes::Allowed && c.keyed.is_none())
+            .filter(|c| c.address == Address::Id)
         {
             let t = FakeTransport::default();
             let object = json!({"name": "a"});
@@ -7523,17 +7623,31 @@ mod tests {
         let t = FakeTransport::default();
         let mut c = client(&t, 200);
         let never = json!({"name": "a"});
-        for refused in [
-            c.create(of("saas-tenant-restrictions"), "Shared", &never)
-                .map(|_| ()),
-            c.update(of("saas-tenant-restrictions"), ID, "Shared", &never)
-                .map(|_| ()),
-            c.delete(of("saas-tenant-restrictions"), ID),
+        // The requests the API was seen not to have for these collections.
+        for (refused, why) in [
+            (
+                c.update(of("saas-tenant-restrictions"), ID, "Shared", &never)
+                    .map(|_| ()),
+                "saas-tenant-restrictions has no update by id request",
+            ),
+            (
+                c.delete_named(of("saas-tenant-restrictions"), "Shared", "a"),
+                "saas-tenant-restrictions has no delete by name request",
+            ),
+            (
+                c.update(of("url-admin-override"), ID, "Shared", &never)
+                    .map(|_| ()),
+                "url-admin-override has no update request",
+            ),
+            (
+                c.create(of("shared-infrastructure-settings"), "Shared", &never)
+                    .map(|_| ()),
+                "shared-infrastructure-settings has no create request",
+            ),
         ] {
-            let err = refused.unwrap_err();
             assert_eq!(
-                err.to_string(),
-                "request not sent: saas-tenant-restrictions is a collection scmuggler never writes"
+                refused.unwrap_err().to_string(),
+                format!("request not sent: {why}")
             );
         }
         // A certificate is created by its import request and never
@@ -9813,14 +9927,8 @@ mod tests {
             .filter(|c| matches!(c.writes, Writes::Never(_)))
             .map(|c| c.name)
             .collect();
-        assert_eq!(
-            never,
-            [
-                "saas-tenant-restrictions",
-                "url-admin-override",
-                "shared-infrastructure-settings",
-            ]
-        );
+        // Since 2026-12-24 every collection is written in some way.
+        assert_eq!(never, Vec::<&str>::new());
     }
 
     #[test]
@@ -10908,8 +11016,14 @@ mod tests {
                     "vulnerability-protection-signatures" => Identity::Field("threat_id"),
                     _ => Identity::Name,
                 };
+                // The SaaS tenant restrictions are updated by name (seen
+                // live) and kept their rank among the standard ones.
+                let address = match c.delete_by_id {
+                    true => Name,
+                    false => Id,
+                };
                 let shape = (c.answer, c.identity, c.address, c.folder_in, c.bound_to);
-                assert_eq!(shape, (Paged, identity, Id, Body, any), "{}", c.name);
+                assert_eq!(shape, (Paged, identity, address, Body, any), "{}", c.name);
             }
             // A shaped collection is no rulebase and has no move request.
             assert!(SHAPED_PATHS
@@ -10953,6 +11067,9 @@ mod tests {
             }
             match c.address {
                 Address::Id => {}
+                Address::Name if c.delete_by_id => {
+                    words.push("updated by name; deleted by id".to_string())
+                }
                 Address::Name => words.push("written by name".to_string()),
                 Address::Whole => words.push("replaced whole".to_string()),
                 Address::Folder => words.push("written by folder".to_string()),
@@ -11506,6 +11623,123 @@ mod tests {
             }
         }
 
+        /// A SaaS tenant restriction is created with a `POST`, updated by
+        /// its name with the folder in the body, and deleted by its id
+        /// (seen live on 2026-12-24).
+        #[test]
+        fn a_saas_tenant_restriction_is_updated_by_name_and_deleted_by_id() {
+            let t = FakeTransport::default();
+            let mut c = client(&t, 200);
+            let saas = of("saas-tenant-restrictions");
+            let object = json!({"name": "r", "domains": ["example.com"], "id": ID});
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(201, r#"{"name": "r"}"#)
+                .respond(200, r#"{"name": "r"}"#)
+                .respond(200, "");
+            c.create(saas, "Mid", &object).unwrap();
+            c.update_named(saas, "Mid", &object).unwrap();
+            c.delete(saas, ID).unwrap();
+            let sent = &t.requests()[1..];
+            let path = format!("{API}/config/security/v1/saas-tenant-restrictions");
+            let seen: Vec<(Method, &str)> =
+                sent.iter().map(|r| (r.method, r.url.as_str())).collect();
+            assert_eq!(
+                seen,
+                [
+                    (Method::Post, path.as_str()),
+                    (Method::Put, path.as_str()),
+                    (Method::Delete, format!("{path}/{ID}").as_str()),
+                ]
+            );
+            for request in &sent[..2] {
+                assert_eq!(
+                    body_text(request),
+                    r#"{"domains":["example.com"],"folder":"Mid","name":"r"}"#
+                );
+                assert!(!request.retry_safe);
+            }
+        }
+
+        /// The URL admin override settings are created and deleted by id
+        /// and have no update, and the shared infrastructure settings send
+        /// only the keys the request takes, the connector blocks under
+        /// their hyphenated names (seen live on 2026-12-24).
+        #[test]
+        fn the_override_settings_have_no_update_and_the_infrastructure_sends_its_own_keys() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let uao = of("url-admin-override");
+            let settings = json!({"mode": {"transparent": {}}});
+            t.respond_shaped(201, r#"{"id": "x"}"#);
+            c.create(uao, "Mid", &settings).unwrap();
+            let err = c.update(uao, ID, "Mid", &settings).unwrap_err();
+            assert!(err.to_string().ends_with("has no update request"), "{err}");
+            t.respond_shaped(200, "");
+            c.delete(uao, ID).unwrap();
+            let infra = of("shared-infrastructure-settings");
+            let listed = json!({
+                "folder": "Shared",
+                "infrastructure_subnet": "192.0.2.0/24",
+                "infra_bgp_as": "65000",
+                "connector_connector_blocks": ["198.51.100.0/24"],
+                "connector_application_blocks": [],
+                "loopback_ips": ["192.0.2.1"],
+                "tunnel_monitor_ip_address": "192.0.2.2",
+                "api_key": (crate::snapshot::SECRET_PLACEHOLDER),
+                "egress_ip_notification_url": (crate::snapshot::SECRET_PLACEHOLDER)
+            });
+            t.respond_shaped(200, "{}");
+            c.replace(infra, "Shared", &listed).unwrap();
+            let sent = t.shaped_requests();
+            assert_eq!(sent.len(), 3);
+            assert_eq!(sent[0].method, Method::Post);
+            assert_eq!(
+                body_text(&sent[0]),
+                r#"{"folder":"Mid","mode":{"transparent":{}}}"#
+            );
+            assert_eq!(sent[1].method, Method::Delete);
+            assert!(sent[1].url.ends_with(&format!("/url-admin-override/{ID}")));
+            assert_eq!(sent[2].method, Method::Put);
+            assert_eq!(
+                sent[2].url,
+                format!("{API}/config/deployment/v1/shared-infrastructure-settings")
+            );
+            assert_eq!(
+                body_text(&sent[2]),
+                r#"{"connector-application-blocks":[],"connector-connector-blocks":["198.51.100.0/24"],"infra_bgp_as":"65000","infrastructure_subnet":"192.0.2.0/24"}"#
+            );
+        }
+
+        /// Security review of item 63: `replace` drops the keys a write
+        /// does not send before the body is checked, and `folder` is one
+        /// of them, so the check that an object's own folder names the
+        /// target no longer runs for the shared infrastructure settings.
+        /// The settings object of the routing settings is still refused.
+        #[test]
+        fn rev63_sec_infrastructure_settings_of_another_folder_are_not_sent() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let elsewhere = json!({"folder": "Mobile Users", "accept_route_over_SC": true});
+            let control = c.replace(of("bgp-routing"), "Service Connections", &elsewhere);
+            assert!(control.is_err(), "the control was sent");
+            let settings = json!({
+                "folder": "Mobile Users",
+                "infrastructure_subnet": "192.0.2.0/24",
+                "infra_bgp_as": "65000"
+            });
+            t.respond_shaped(200, "{}");
+            let sent = c.replace(of("shared-infrastructure-settings"), "Shared", &settings);
+            assert!(
+                sent.is_err(),
+                "settings that name another folder were sent: {:?}",
+                t.shaped_requests()
+                    .iter()
+                    .map(body_text)
+                    .collect::<Vec<_>>()
+            );
+            assert!(t.shaped_requests().is_empty());
+        }
+
         /// The mobile user infrastructure settings are updated by name
         /// with the folder in the query and not in the body.
         #[test]
@@ -11842,19 +12076,6 @@ mod tests {
                     format!("request not sent: {why}")
                 );
             }
-            for name in ["saas-tenant-restrictions", "url-admin-override"] {
-                let never =
-                    format!("request not sent: {name} is a collection scmuggler never writes");
-                let create = c.create(of(name), "Shared", &o).unwrap_err();
-                assert_eq!(create.to_string(), never);
-                let update = c.update(of(name), ID, "Shared", &o).unwrap_err();
-                assert_eq!(update.to_string(), never);
-                assert_eq!(c.delete(of(name), ID).unwrap_err().to_string(), never);
-            }
-            let err = c
-                .replace(of("shared-infrastructure-settings"), "Shared", &o)
-                .unwrap_err();
-            assert!(err.to_string().ends_with("never writes"), "{err}");
             // What is only updated has no create and no delete.
             let infra = of("mobile-agent-infrastructure-settings");
             let err = c.create(infra, "Mobile Users", &o).unwrap_err();
@@ -11974,6 +12195,10 @@ mod tests {
                     "saas-tenant-restrictions has no update by folder request",
                 ),
                 (
+                    c.delete_in_folder(of("url-admin-override"), "Shared"),
+                    "url-admin-override has no delete by folder request",
+                ),
+                (
                     c.delete_in_folder(of("addresses"), "Shared"),
                     "addresses has no delete by folder request",
                 ),
@@ -11983,7 +12208,7 @@ mod tests {
                 ),
                 (
                     c.delete_in_folder(of("saas-tenant-restrictions"), "Shared"),
-                    "saas-tenant-restrictions is a collection scmuggler never writes",
+                    "saas-tenant-restrictions has no delete by folder request",
                 ),
                 (
                     c.delete_in_folder(of("autoscale"), ""),
@@ -12251,7 +12476,7 @@ mod tests {
                 (
                     "saas-tenant-restrictions",
                     json!({"name": "c"}),
-                    "never writes",
+                    "no write request for a snippet",
                 ),
             ];
             for (collection, object, needle) in cases {
@@ -15507,18 +15732,24 @@ mod rev52_mut {
         assert!(t.all_requests().is_empty(), "something was sent");
     }
 
-    /// The one collection that is replaced whole and has a secret is never
-    /// written either way, so only the reason shows that the stored secret
-    /// is looked at first.
+    /// The one collection that is replaced whole and has a secret sends
+    /// only the keys its request takes (since 2026-12-24), so the stored
+    /// secret of the listed object is no part of the write.
     #[test]
-    fn rev52_mut_a_whole_object_replace_refuses_a_stored_secret_before_anything_is_sent() {
+    fn rev52_mut_a_whole_object_replace_never_carries_the_stored_secret() {
         let (_, c) = collection_named("shared-infrastructure-settings").unwrap();
         assert_eq!(c.address, Address::Whole);
-        let settings = json!({"api_key": STORED});
+        let settings = json!({"api_key": STORED, "infra_bgp_as": "65000"});
         let t = FakeTransport::default();
-        let e = client(&t).replace(c, "Shared", &settings).unwrap_err();
-        assert!(refused(&e), "{e}");
-        assert!(t.all_requests().is_empty(), "something was sent");
+        t.respond(200, &token_body("tok-1", 900));
+        t.respond_shaped(200, "{}");
+        client(&t).replace(c, "Shared", &settings).unwrap();
+        let sent = t.shaped_requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            String::from_utf8_lossy(&sent[0].body),
+            r#"{"infra_bgp_as":"65000"}"#
+        );
     }
 
     /// A refusal that repeats the request must not put the stored secret

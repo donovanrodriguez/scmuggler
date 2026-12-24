@@ -345,7 +345,9 @@ impl State {
         let mut item = o.value.clone();
         // The collections that are written by name or replaced whole list
         // no id (seen live).
-        if collection_at(o.path).is_none_or(|c| c.address == Address::Id) || o.path == AUTOSCALE {
+        if collection_at(o.path).is_none_or(|c| c.address == Address::Id || c.delete_by_id)
+            || o.path == AUTOSCALE
+        {
             item.insert("id".to_string(), Value::from(o.id.as_str()));
         }
         match (&o.home, folder) {
@@ -684,7 +686,7 @@ impl State {
             return error(400, "API_I00035", "Invalid Request Payload");
         };
         let mut value = fields.clone();
-        value.remove("folder");
+        let in_body = value.remove("folder");
         if value.contains_key("id") {
             return error(400, "API_I00035", "id is read-only");
         }
@@ -692,8 +694,11 @@ impl State {
             Address::Name => {
                 // A collection whose writes name no folder (the bandwidth
                 // allocations) is kept in the folder it is bound to.
+                // A SaaS tenant restriction names its folder in the body
+                // (seen live; without it the answer was 404).
                 let folder = match (c.folder_in, c.bound_to.first()) {
                     (FolderIn::Nowhere, Some(bound)) => Some(*bound),
+                    (FolderIn::Body, _) => in_body.as_ref().and_then(Value::as_str),
                     _ => param(query, "folder"),
                 };
                 let Some(folder) = folder else {
@@ -746,6 +751,26 @@ impl State {
                 }
                 let home = Home::folder(folder);
                 self.normalize(c.path, &mut value);
+                // A request that sends only some keys, under names of its
+                // own, changes those keys of the stored object and leaves
+                // the server's keys (seen live for the shared
+                // infrastructure settings, whose answer is the whole
+                // object).
+                if !c.only_sends.is_empty() {
+                    let stored = self
+                        .objects
+                        .iter()
+                        .find(|o| o.path == c.path && o.home == home)
+                        .map(|o| o.value.clone())
+                        .unwrap_or_default();
+                    let mut merged = stored;
+                    for (listed, wire) in c.only_sends {
+                        if let Some(sent) = value.get(*wire) {
+                            merged.insert(listed.to_string(), sent.clone());
+                        }
+                    }
+                    value = merged;
+                }
                 match self
                     .objects
                     .iter()
