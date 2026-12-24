@@ -1439,7 +1439,10 @@ pub fn pull(
                             .iter_mut()
                             .for_each(|item| snapshot::own_settings(item, name, here));
                     }
-                    if keep_secrets {
+                    // An import hands a hash out as the placeholder, which
+                    // is what the listing's mask becomes too, so it does
+                    // not ask for one.
+                    if keep_secrets && !descend {
                         read_secrets_by_id(client, c, &mut items, &mut secrets_read)
                             .with_context(|| format!("export folder `{shown}`"))?;
                     }
@@ -1743,7 +1746,10 @@ pub fn pull(
                     items.retain(|i| i.get("snippet").and_then(Value::as_str) == Some(name));
                     let devices = drop_device_items(&mut items).len();
                     ids.record(c.name, "", &items);
-                    if keep_secrets {
+                    // An import hands a hash out as the placeholder, which
+                    // is what the listing's mask becomes too, so it does
+                    // not ask for one.
+                    if keep_secrets && !descend {
                         read_secrets_by_id(client, c, &mut items, &mut secrets_read)
                             .with_context(|| format!("export snippet `{shown}`"))?;
                     }

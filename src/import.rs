@@ -1775,6 +1775,11 @@ fn plan_pass(
     let mut pending: Vec<Pending> = Vec::new();
     let mut noted: BTreeSet<String> = BTreeSet::new();
     let mut nameless: BTreeMap<Place, usize> = BTreeMap::new();
+    // The names of the own objects of a container in a collection of a
+    // side, read once per pass: asking the listing again for every item
+    // made a plan of many addresses quadratic.
+    type OwnNames = std::collections::HashMap<(bool, String, String, String), BTreeSet<String>>;
+    let own_names: std::cell::RefCell<OwnNames> = Default::default();
     // Changes seen in the listing of the folder that defines the object, and
     // changes seen only in the copy a folder below it lists.
     let mut at_home: BTreeSet<(&'static str, ObjectKey)> = BTreeSet::new();
@@ -2184,17 +2189,32 @@ fn plan_pass(
         // collection under this name. A snippet's own listing holds them
         // with `snippet` and no `folder`.
         let own = |side: &Snapshot, collection: &str| -> Result<bool> {
+            let cached = (
+                std::ptr::eq(side, live),
+                folder_key.clone(),
+                collection.to_string(),
+                place.folder.clone(),
+            );
+            if let Some(names) = own_names.borrow().get(&cached) {
+                return Ok(names.contains(name.as_str()));
+            }
             let listing = listing_of(side, &folder_key, collection)?.unwrap_or_default();
             let (here, elsewhere) = match in_snippet {
                 true => ("snippet", "folder"),
                 false => ("folder", "snippet"),
             };
-            Ok(listing.iter().any(|v| {
-                v.get("name").and_then(Value::as_str) == Some(name.as_str())
-                    && v.get(here).and_then(Value::as_str) == Some(place.folder.as_str())
-                    && v.get(elsewhere).is_none()
-                    && !side.manifest().is_marker(v, &place.folder)
-            }))
+            let names: BTreeSet<String> = listing
+                .iter()
+                .filter(|v| {
+                    v.get(here).and_then(Value::as_str) == Some(place.folder.as_str())
+                        && v.get(elsewhere).is_none()
+                        && !side.manifest().is_marker(v, &place.folder)
+                })
+                .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            let found = names.contains(name.as_str());
+            own_names.borrow_mut().insert(cached, names);
+            Ok(found)
         };
         // An object that the snapshot holds in one collection and the
         // tenant in another collection that shares its names (an address
@@ -6181,6 +6201,7 @@ fn render_tail(plan: &Plan) -> String {
 /// The plan as text. The same plan always gives the same bytes. Everything
 /// that comes from a snapshot or a tenant goes through `printable`.
 pub fn render(plan: &Plan) -> String {
+    let completed = completed_of(plan);
     let mut out = format!(
         "import {} (tsg {}) into {} (tsg {})\n",
         plan.source.0,
@@ -6201,15 +6222,13 @@ pub fn render(plan: &Plan) -> String {
                 counts[0] += 1;
                 // A create whose object a later update completes says what
                 // it leaves out.
-                let reduced = plan.ops.iter().find_map(|later| match later {
-                    Op::Complete {
-                        at: same, left_out, ..
-                    } if same == at => Some(format!(
-                        " (without {}; completed below)",
-                        shown_left_out(left_out)
-                    )),
-                    _ => None,
-                });
+                let reduced =
+                    completed
+                        .iter()
+                        .find(|(same, _)| *same == at)
+                        .map(|(_, left_out)| {
+                            format!(" (without {}; completed below)", shown_left_out(left_out))
+                        });
                 out.push_str(&format!(
                     "create {label}{}{}\n",
                     folder_place(at),
@@ -6381,6 +6400,19 @@ fn counts_of(ops: &[Op]) -> [usize; 4] {
     counts
 }
 
+/// The objects a later update of the plan completes, each with what its
+/// create leaves out. Usually none, so a create is checked against a short
+/// list and not against every operation.
+fn completed_of(plan: &Plan) -> Vec<(&Target, &[LeftOut])> {
+    plan.ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Complete { at, left_out, .. } => Some((at, left_out.as_slice())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The plan in its short form, which `import` prints unless `-v` is given:
 /// the operations under their folder, one line each and without the body
 /// of a create, then the notes that may need a look, those with the same
@@ -6389,6 +6421,7 @@ fn counts_of(ops: &[Op]) -> [usize; 4] {
 /// are in the order they are sent; the order across folders is in the full
 /// form. An update keeps its diff, because it changes what the tenant has.
 pub fn render_brief(plan: &Plan) -> String {
+    let completed = completed_of(plan);
     let mut out = format!(
         "import {} (tsg {}) into {} (tsg {})\n",
         plan.source.0,
@@ -6407,15 +6440,14 @@ pub fn render_brief(plan: &Plan) -> String {
         out.push_str(&format!("\n  {group}\n"));
         for op in ops {
             let suffix = match op {
-                Op::Create { at, .. } => plan.ops.iter().find_map(|later| match later {
-                    Op::Complete {
-                        at: same, left_out, ..
-                    } if same == at => Some(format!(
-                        " (without {}; completed below)",
-                        shown_left_out(left_out)
-                    )),
-                    _ => None,
-                }),
+                Op::Create { at, .. } => {
+                    completed
+                        .iter()
+                        .find(|(same, _)| *same == at)
+                        .map(|(_, left_out)| {
+                            format!(" (without {}; completed below)", shown_left_out(left_out))
+                        })
+                }
                 Op::Complete { left_out, .. } => {
                     Some(format!(" (adds the {})", shown_left_out(left_out)))
                 }
