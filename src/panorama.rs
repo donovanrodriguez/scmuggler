@@ -2751,6 +2751,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         snippet_filter: Vec::new(),
         without_predefined: None,
         secrets_kept: false,
+        tenant_secrets: false,
         files: None,
     };
     not_converted_outside(root, &mut report);
@@ -10740,6 +10741,7 @@ mod tests {
             snippet_filter: Vec::new(),
             without_predefined: None,
             secrets_kept: false,
+            tenant_secrets: false,
             files: None,
         };
         let pulled = Pulled {

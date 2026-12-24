@@ -183,6 +183,11 @@ pub struct Collection {
     /// `snapshot::SECRET_PLACEHOLDER` in place of each value, and `import`
     /// never creates or updates an object that carries the placeholder.
     pub secrets: &'static [&'static str],
+    /// Top-level keys among the secrets that the listing masks and the
+    /// answer to `GET <path>/<id>` holds (the password hash of a local
+    /// user, seen live on 2026-12-23). A pull that keeps secrets reads each
+    /// object by id for them.
+    pub secrets_by_id: &'static [&'static str],
     /// The fields that name objects of other collections, besides `tag`,
     /// which names tags in every collection.
     pub refs: &'static [Reference],
@@ -286,6 +291,11 @@ impl Collection {
 
     const fn secrets(mut self, secrets: &'static [&'static str]) -> Self {
         self.secrets = secrets;
+        self
+    }
+
+    const fn secrets_by_id(mut self, keys: &'static [&'static str]) -> Self {
+        self.secrets_by_id = keys;
         self
     }
 
@@ -836,6 +846,7 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         strip: &[],
         sets: &[],
         secrets: &[],
+        secrets_by_id: &[],
         refs: &[],
         writes: Writes::Allowed,
         drop_predefined: false,
@@ -1127,7 +1138,9 @@ pub const EXPORT_PATHS: &[Collection] = &[
             "mfa_vendor_type.rsa_securid_access_v1.rsa_accesskey",
         ])
         .refs(&[to("mfa_cert_profile", &["certificate-profiles"])]),
-    collection("local-users", "/config/identity/v1/local-users").secrets(&["password"]),
+    collection("local-users", "/config/identity/v1/local-users")
+        .secrets(&["password"])
+        .secrets_by_id(&["password"]),
     collection("local-user-groups", "/config/identity/v1/local-user-groups")
         .refs(&[to("user", &["local-users"])]),
     collection(
@@ -2854,6 +2867,32 @@ impl ScmClient {
     pub fn get_json(&mut self, path: &str, query: &[(&str, &str)]) -> Result<Value, ClientError> {
         let resp = self.send(Method::Get, path, query, None)?;
         parse_body(Method::Get, path, &resp)
+    }
+
+    /// The values of the `secrets_by_id` keys of one object, from
+    /// `GET <path>/<id>`: each key the answer holds with a value that is
+    /// no `null`. An id that is no UUID is refused before anything is sent.
+    pub fn secrets_by_id(
+        &mut self,
+        collection: &Collection,
+        id: &str,
+    ) -> Result<Vec<(&'static str, Value)>, ClientError> {
+        let path = format!("{}/{id}", collection.path);
+        if !is_uuid(id) {
+            return Err(ClientError::BadArgument(format!(
+                "GET {}/<id>: the id is not a UUID",
+                collection.path
+            )));
+        }
+        let answer = self.get_json(&path, &[])?;
+        Ok(collection
+            .secrets_by_id
+            .iter()
+            .filter_map(|key| match answer.get(key) {
+                None | Some(Value::Null) => None,
+                Some(v) => Some((*key, v.clone())),
+            })
+            .collect())
     }
 
     /// As `get_json`, with `None` for HTTP 204 without a body, which is how

@@ -745,6 +745,48 @@ fn warn(all: &mut Vec<String>, warning: String) {
 /// and returns them. Such an object belongs to one firewall and its
 /// `device` value is the serial number, which no snapshot holds. A
 /// `device` key that is `null`, empty, or `false` names no device.
+/// What `GET <path>/<id>` gave for the `secrets_by_id` keys of the objects
+/// read so far, by collection and id. A folder lists the objects of the
+/// folders above it with the same ids, so each object is read once.
+type SecretsById = BTreeMap<(&'static str, String), Vec<(&'static str, Value)>>;
+
+/// Puts into each item of a collection with `secrets_by_id` the values the
+/// answer by id holds for those keys, in place of what the listing shows
+/// there (a mask). An item without a UUID id, or without any of the keys,
+/// is left as listed, and so is a key the answer does not hold.
+fn read_secrets_by_id(
+    client: &mut ScmClient,
+    c: &Collection,
+    items: &mut [Value],
+    read: &mut SecretsById,
+) -> Result<()> {
+    if c.secrets_by_id.is_empty() {
+        return Ok(());
+    }
+    for item in items.iter_mut() {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let masked = c.secrets_by_id.iter().any(|key| item.get(key).is_some());
+        if !masked || !client::is_uuid(&id) {
+            continue;
+        }
+        let key = (c.name, id);
+        if !read.contains_key(&key) {
+            let found = client
+                .secrets_by_id(c, &key.1)
+                .with_context(|| format!("read the secret of one object of {}", c.name))?;
+            read.insert(key.clone(), found);
+        }
+        if let (Some(fields), Some(found)) = (item.as_object_mut(), read.get(&key)) {
+            for (name, value) in found {
+                fields.insert((*name).to_string(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn drop_device_items(items: &mut Vec<Value>) -> Vec<Value> {
     let (dropped, kept) = std::mem::take(items)
         .into_iter()
@@ -808,6 +850,7 @@ pub fn pull(
 ) -> Result<Pulled> {
     let collections = wanted.collections.as_slice();
     let keep_secrets = client.stored_secrets();
+    let mut secrets_read = SecretsById::new();
     let named_apis = client.tenant_apis().to_vec();
     let whole = wanted.tenant_level;
     // A snippet is read for the selected collections that exist in one.
@@ -1222,6 +1265,10 @@ pub fn pull(
                         false => ids.record(c.name, name, &items),
                     }
                     let inferred = inferred_rules(&items, inferred, &is_marker);
+                    if keep_secrets {
+                        read_secrets_by_id(client, c, &mut items, &mut secrets_read)
+                            .with_context(|| format!("export folder `{shown}`"))?;
+                    }
                     let mut items = snapshot::canonicalize_keeping(items, c, keep_secrets);
                     if let Some(shipped) = unwritten {
                         items.retain(|item| !shipped.folder_item(item));
@@ -1511,6 +1558,10 @@ pub fn pull(
                     items.retain(|i| i.get("snippet").and_then(Value::as_str) == Some(name));
                     let devices = drop_device_items(&mut items).len();
                     ids.record(c.name, "", &items);
+                    if keep_secrets {
+                        read_secrets_by_id(client, c, &mut items, &mut secrets_read)
+                            .with_context(|| format!("export snippet `{shown}`"))?;
+                    }
                     let items = snapshot::canonicalize_keeping(items, c, keep_secrets);
                     eprintln!("{}", items.len());
                     let place = format!("snippet {shown}");
@@ -1660,6 +1711,7 @@ pub fn pull(
             snippet_filter: only_snippets.clone(),
             without_predefined: locked_snippets,
             secrets_kept: keep_secrets,
+            tenant_secrets: keep_secrets,
             files: None,
         },
         files,
@@ -2147,7 +2199,7 @@ fn pull_tenant(
                             bail!("{}: {msg}", what());
                         }
                     };
-                    let mut items = c.canonicalize(current);
+                    let mut items = c.canonicalize_keeping(current, client.stored_secrets());
                     locked.insert(c.name, c.locked_names(&items));
                     if let Some(left_out) = left_out.as_deref_mut() {
                         let none = BTreeSet::new();
@@ -4775,6 +4827,7 @@ mod tests {
             snippet_filter: Vec::new(),
             without_predefined: None,
             secrets_kept: false,
+            tenant_secrets: false,
             files: None,
         };
         assert_eq!(
@@ -6810,6 +6863,7 @@ mod tests {
             snippet_filter: Vec::new(),
             without_predefined: None,
             secrets_kept: false,
+            tenant_secrets: false,
             files: None,
         };
         let pick = |names: &[&str]| -> Vec<&'static Collection> {

@@ -112,8 +112,8 @@ What the lab tenant showed for these collections:
   folder is not exported.
 
 These fields hold a secret. A value the API lists in its stored form
-(`-AQ==...`) is kept, and any other value there is written as
-`<secret not exported>`:
+(`-AQ==...`) is kept, and so is the password hash of a local user. Any
+other value there is written as `<secret not exported>`:
 
 | Collection | Fields |
 |---|---|

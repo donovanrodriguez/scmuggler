@@ -7105,8 +7105,11 @@ pub fn run_saving(
     let tree = std::mem::take(&mut pulled.tree);
     let mut live = Snapshot::pulled(&format!("tenant:{tenant_name}"), pulled)
         .asked_for_folders(!wanted.is_empty())
-        .secrets_as(keeps_secrets);
-    let snap = snap.with_config_names(&listed_names(&renames, live.manifest()))?;
+        .secrets_as(keeps_secrets)
+        .tenant_secrets_as(false);
+    let snap = snap
+        .with_config_names(&listed_names(&renames, live.manifest()))?
+        .tenant_secrets_as(false);
     // A target given by its config name is defined under its listed name.
     let listed: Vec<(String, String)> = renames
         .iter()
@@ -7425,6 +7428,7 @@ mod tests {
             snippet_filter: Vec::new(),
             without_predefined: None,
             secrets_kept: false,
+            tenant_secrets: false,
             files: None,
         }
     }
@@ -11422,6 +11426,7 @@ mod tests {
             let without = Manifest {
                 without_predefined: Some(vec!["shipped".to_string()]),
                 secrets_kept: false,
+                tenant_secrets: false,
                 ..manifest("tsg-src", &["Shared"])
             };
             let wanted = side_with("snap", without, Vec::new()).0;
@@ -16658,6 +16663,7 @@ mod tests {
                 snippet_filter: Vec::new(),
                 without_predefined: None,
                 secrets_kept: false,
+                tenant_secrets: false,
                 files: None,
                 ..manifest("tsg-src", &[F])
             };
@@ -17640,6 +17646,7 @@ mod tests {
                 snippet_filter: Vec::new(),
                 without_predefined: None,
                 secrets_kept: false,
+                tenant_secrets: false,
                 files: None,
                 ..manifest("tsg-src", &["All", F])
             };

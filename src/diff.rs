@@ -338,6 +338,8 @@ pub fn run_listing(
         );
     }
     let (a, b) = (a.secrets_as(b_keeps), b.secrets_as(a_keeps));
+    let (a_holds, b_holds) = (a.holds_tenant_secrets(), b.holds_tenant_secrets());
+    let (a, b) = (a.tenant_secrets_as(b_holds), b.tenant_secrets_as(a_holds));
     let compared = match with_children {
         true => {
             let (compared, notes) = with_folders_below(&a, &b, only)?;
@@ -504,6 +506,10 @@ pub struct Snapshot {
     /// while the side it is compared with keeps them too
     /// (`secrets_as`).
     hide_secrets: bool,
+    /// True when this side hands out its tenant-level items with the
+    /// placeholder at their secret paths: unless its manifest has
+    /// `tenant_secrets` and the side it is compared with has too.
+    hide_tenant: bool,
 }
 
 /// The keys of the tenant-level objects of one API a side left out, by
@@ -586,6 +592,7 @@ impl Snapshot {
             left_out.insert(entry.api.clone(), recorded);
         }
         let manifest_keeps = manifest.secrets_kept;
+        let tenant_held = manifest.tenant_secrets;
         Ok(Snapshot {
             shown,
             manifest,
@@ -596,6 +603,7 @@ impl Snapshot {
             tree: None,
             left_out,
             hide_secrets: !manifest_keeps,
+            hide_tenant: !tenant_held,
             filter_children,
             covered_below: BTreeSet::new(),
             device_scoped: Vec::new(),
@@ -617,12 +625,28 @@ impl Snapshot {
         self
     }
 
+    /// This side as it is compared with a side whose tenant-level files
+    /// hold their secrets (`other_holds`) or do not. An import passes
+    /// `false`: it never sends a tenant-level secret.
+    pub fn tenant_secrets_as(mut self, other_holds: bool) -> Snapshot {
+        self.hide_tenant = !(self.manifest.tenant_secrets && other_holds);
+        self
+    }
+
+    /// True when the tenant-level files of this side hold their secrets.
+    pub fn holds_tenant_secrets(&self) -> bool {
+        self.manifest.tenant_secrets
+    }
+
     /// `items` as this side hands them out (`hide_secrets`).
     fn handed_out(&self, name: &str, mut items: Vec<Value>) -> Vec<Value> {
         let secrets = client::collection_named(name).map_or(&[][..], |(_, c)| c.secrets);
         for item in &mut items {
             match self.hide_secrets {
                 true => snapshot::without_stored(item, secrets),
+                // Password hashes are compared only between two sides
+                // that both hold them (`secrets: all`).
+                false if self.hide_tenant => snapshot::keep_sendable_only(item, secrets),
                 false => snapshot::keep_stored_only(item, secrets),
             }
         }
@@ -744,6 +768,7 @@ impl Snapshot {
         });
         Snapshot {
             hide_secrets: !pulled.manifest.secrets_kept,
+            hide_tenant: !pulled.manifest.tenant_secrets,
             device_scoped: pulled.device_scoped,
             left_out: left_out.collect(),
             tree: Some(pulled.tree),
@@ -1209,6 +1234,7 @@ impl Snapshot {
             tree: None,
             left_out: self.left_out,
             hide_secrets: self.hide_secrets,
+            hide_tenant: self.hide_tenant,
             filter_children: self.filter_children,
             covered_below: BTreeSet::new(),
             device_scoped: self.device_scoped,
@@ -1355,7 +1381,10 @@ impl Snapshot {
                 self.shown, api.name, c.name
             )
         })?;
-        Ok(TenantHave::Items(items))
+        Ok(TenantHave::Items(match self.hide_tenant {
+            true => items.into_iter().map(|i| c.without_secrets(i)).collect(),
+            false => items,
+        }))
     }
 
     /// The current objects of one tenant-level collection, or `None` when
@@ -4482,10 +4511,11 @@ pub fn render_listing(report: &Report, all: bool) -> String {
     };
     // An object without a name has a label that says nothing, so its
     // content is printed under the line.
-    let body = |key: &Key, value: &Value, sign: char| -> String {
+    let body = |place: &Place, key: &Key, value: &Value, sign: char| -> String {
+        let secrets = place.tenant_collection().map_or(&[][..], |c| c.secrets);
         match key.content {
             None => String::new(),
-            Some(_) => yaml::emit(&snapshot::masked(value))
+            Some(_) => yaml::emit(&snapshot::masked(&snapshot::disguised(value, secrets)))
                 .lines()
                 .map(|l| format!("  {sign}{}\n", printable(l)))
                 .collect(),
@@ -4564,7 +4594,7 @@ pub fn render_listing(report: &Report, all: bool) -> String {
                 position,
             } => {
                 out.push_str(&format!("A {}{}\n", label(place, key), at(position, "")));
-                out.push_str(&body(key, value, '+'));
+                out.push_str(&body(place, key, value, '+'));
             }
             Item::Deleted {
                 place,
@@ -4577,7 +4607,7 @@ pub fn render_listing(report: &Report, all: bool) -> String {
                     label(place, key),
                     at(position, "was ")
                 ));
-                out.push_str(&body(key, value, '-'));
+                out.push_str(&body(place, key, value, '-'));
             }
             Item::Modified {
                 place,
@@ -4586,7 +4616,12 @@ pub fn render_listing(report: &Report, all: bool) -> String {
                 after,
             } => {
                 out.push_str(&format!("M {}\n", label(place, key)));
-                let (before, after) = snapshot::shown_pair(before, after);
+                let secrets = place.tenant_collection().map_or(&[][..], |c| c.secrets);
+                let (before, after) = (
+                    snapshot::disguised(before, secrets),
+                    snapshot::disguised(after, secrets),
+                );
+                let (before, after) = snapshot::shown_pair(&before, &after);
                 let text =
                     linediff::unified(&yaml::emit(&before), &yaml::emit(&after), CONTEXT_LINES);
                 out.push_str(&indented(&text, true));
@@ -5385,6 +5420,7 @@ mod tests {
             snippet_filter: Vec::new(),
             without_predefined: None,
             secrets_kept: false,
+            tenant_secrets: false,
             files: None,
         };
         Snapshot::pulled(
@@ -7741,6 +7777,7 @@ mod tests {
                 snippet_filter: Vec::new(),
                 without_predefined: None,
                 secrets_kept: false,
+                tenant_secrets: false,
                 files: None,
             };
             let mut files: Vec<(String, &'static str, Vec<Value>)> = EXPORT_PATHS
@@ -7987,6 +8024,7 @@ mod tests {
                 snippet_filter: Vec::new(),
                 without_predefined: None,
                 secrets_kept: false,
+                tenant_secrets: false,
                 files: None,
             };
             Snapshot::pulled(
@@ -9564,6 +9602,79 @@ mod tests {
             assert!(out.contains("-description: An example site\n"), "{out}");
         }
 
+        /// An export that keeps secrets holds what the API lists at the
+        /// secret paths of tenant-level objects. A change there is a line
+        /// that shows neither value, and against a snapshot without them
+        /// it is no difference.
+        #[test]
+        fn a_tenant_level_secret_is_kept_compared_and_never_printed() {
+            let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
+            let base = scratch("secrets53-tenant");
+            let export_to = |dir: &Path, keep: bool| {
+                let (exporter, t) = tenant.client(&["Shared"]);
+                let mut exporter = exporter.with_stored_secrets(keep);
+                fixtures::queue_all(&t);
+                export::export(&mut exporter, "tsg-lab", dir, &[]).unwrap();
+            };
+            let (kept, plain) = (base.join("kept"), base.join("plain"));
+            export_to(&kept, true);
+            export_to(&plain, false);
+            let file = |dir: &Path| {
+                std::fs::read_to_string(dir.join("tenant/log-forwarding/syslog-profiles.yaml"))
+                    .unwrap()
+            };
+            assert!(file(&kept).contains("profileToken: example-secret-value"));
+            assert!(file(&plain).contains(snapshot::SECRET_PLACEHOLDER));
+            assert!(!file(&plain).contains("example-secret-value"));
+            let manifest = |dir: &Path| std::fs::read_to_string(dir.join("manifest.yaml")).unwrap();
+            assert!(manifest(&kept).contains("secrets: all\n"));
+            assert!(!manifest(&plain).contains("secrets:"));
+
+            let against = |dir: &Path, token: &str| {
+                let (client, t) = tenant.client(&["Shared"]);
+                for (api, c, body) in fixtures::PRODUCTS {
+                    match (*api, *c) {
+                        ("log-forwarding", "syslog-profiles") => {
+                            t.respond_api(api, 200, &body.replace("example-secret-value", token))
+                        }
+                        _ => t.respond_api(api, 200, body),
+                    };
+                }
+                run_with(
+                    dir.to_str().unwrap(),
+                    "tenant:lab",
+                    &[],
+                    vec![("lab", client)],
+                )
+            };
+            let (result, out) = against(&kept, "example-secret-value");
+            assert!(result.unwrap(), "{out}");
+            let (result, out) = against(&kept, "another-token-value");
+            assert!(!result.unwrap(), "{out}");
+            assert!(
+                out.contains("M tenant log-forwarding/syslog-profiles/example-syslog\n"),
+                "{out}"
+            );
+            assert!(
+                !out.contains("example-secret-value") && !out.contains("another-token-value"),
+                "{out}"
+            );
+            assert!(
+                out.contains(&format!("-  profileToken: {}", snapshot::SECRET_SHOWN)),
+                "{out}"
+            );
+            assert!(
+                out.contains(&format!(
+                    "+  profileToken: {}",
+                    snapshot::SECRET_SHOWN_CHANGED
+                )),
+                "{out}"
+            );
+            // A snapshot without the secrets cannot see the change.
+            let (result, out) = against(&plain, "another-token-value");
+            assert!(result.unwrap(), "{out}");
+        }
+
         /// A snapshot from before item 26 holds none of the product APIs, so
         /// a tenant that has them gets one `?` line each and no add.
         #[test]
@@ -10267,6 +10378,7 @@ mod rev35 {
             snippet_filter: Vec::new(),
             without_predefined: Some(Vec::new()),
             secrets_kept: false,
+            tenant_secrets: false,
             files: Some(Vec::new()),
         };
         // The control: the same snapshot in the older form, without a file

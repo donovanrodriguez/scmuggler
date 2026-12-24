@@ -427,6 +427,10 @@ pub struct TenantCollection {
     /// is a secret: a snapshot holds the placeholder in its place, and the
     /// object is never written.
     pub secret_urls: &'static [&'static str],
+    /// Paths among `secrets` that hold no secret of the config and are
+    /// there to stay out of every snapshot (the serial numbers of devices).
+    /// A snapshot holds the placeholder there also when it keeps secrets.
+    pub never_kept: &'static [&'static str],
     /// The only keys kept inside the object under a top-level key, for an
     /// object the server may fill with more than the spec lists.
     pub keep_in: &'static [(&'static str, &'static [&'static str])],
@@ -762,6 +766,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     whole_schema: false,
     detail_unlocked: false,
     secret_urls: &[],
+    never_kept: &[],
     keep_in: &[],
     secret_flag_objects: &[],
     opens: "",
@@ -3127,6 +3132,7 @@ pub static BROWSER: TenantApi = TenantApi {
                 "attributes.serialNumber.serials",
                 "attributes.mobileDeviceManagement.systems.configurationValue",
             ],
+            never_kept: &["attributes.serialNumber.serials"],
             keep: Some(&["name", "platform", "attributes"]),
             sends: Some(&["name", "platform", "attributes"]),
             create_path: BROWSER_DEVICE_GROUPS,
@@ -4481,18 +4487,40 @@ impl TenantCollection {
     /// Canonical form of the current items: without the keys the server
     /// assigns (`strip` at the top level, the id and revision of each
     /// reference), sorted by name and then by the item's JSON text.
-    pub fn canonicalize(&self, mut items: Vec<Value>) -> Vec<Value> {
+    pub fn canonicalize(&self, items: Vec<Value>) -> Vec<Value> {
+        self.canonicalize_keeping(items, false)
+    }
+
+    /// As `canonicalize`; with `keep_secrets` the values at the `secrets`
+    /// paths stay as the API listed them.
+    pub fn canonicalize_keeping(&self, mut items: Vec<Value>, keep_secrets: bool) -> Vec<Value> {
         if let Some(archived) = self.archived {
             items.retain(|v| !archived(v));
         }
-        let mut items: Vec<Value> = items.into_iter().map(|v| self.canonical_one(v)).collect();
+        let mut items: Vec<Value> = items
+            .into_iter()
+            .map(|v| self.canonical_one_keeping(v, keep_secrets))
+            .collect();
         items.sort_by_cached_key(|v| (self.key_of(v).unwrap_or_default(), v.to_string()));
         items
     }
 
     /// The canonical form of one item, also of one `archived` leaves out
     /// of a listing.
-    pub fn canonical_one(&self, mut item: Value) -> Value {
+    pub fn canonical_one(&self, item: Value) -> Value {
+        self.canonical_one_keeping(item, false)
+    }
+
+    /// `item` with the placeholder at every `secrets` path, as a side
+    /// that does not compare tenant-level secrets hands it out.
+    pub fn without_secrets(&self, mut item: Value) -> Value {
+        crate::snapshot::hide_secret_values(&mut item, self.secrets);
+        item
+    }
+
+    /// As `canonical_one`; with `keep_secrets` the values at the `secrets`
+    /// paths stay.
+    pub fn canonical_one_keeping(&self, mut item: Value, keep_secrets: bool) -> Value {
         {
             let item = &mut item;
             if let Some(fields) = item.as_object_mut() {
@@ -4522,7 +4550,10 @@ impl TenantCollection {
                     }
                 }
             }
-            crate::snapshot::hide_secret_values(item, self.secrets);
+            match keep_secrets {
+                true => crate::snapshot::hide_secret_values(item, self.never_kept),
+                false => crate::snapshot::hide_secret_values(item, self.secrets),
+            }
             for path in self.secret_urls {
                 let path = parts(path);
                 if let Some((last, above)) = path.split_last() {
@@ -9850,5 +9881,45 @@ mod rev52_sec {
              write would carry it ({} of {checked}): {passed:?}",
             passed.len()
         );
+    }
+}
+
+/// Security review of item 53 (tenant-level secrets kept in a snapshot).
+#[cfg(test)]
+mod rev53_sec {
+    use super::*;
+    use crate::json;
+
+    /// `attributes.serialNumber.serials` of a browser device group is a
+    /// `secrets` path only so that the serial numbers of devices stay out
+    /// of a snapshot. An export that keeps tenant-level secrets must not
+    /// write them.
+    #[test]
+    fn rev53_sec_the_serial_numbers_of_a_device_group_stay_out_of_a_snapshot_that_keeps_secrets() {
+        let api = TENANT_APIS.iter().find(|a| a.name == "browser").unwrap();
+        let c = api.collection("device-groups").unwrap();
+        let item = json::parse(
+            r#"{"name": "g", "attributes": {"serialNumber": {"serials": ["SN-0000001"]}}}"#,
+        )
+        .unwrap();
+        let kept = c.canonicalize_keeping(vec![item], true);
+        let text = kept[0].to_string();
+        assert!(
+            !text.contains("SN-0000001"),
+            "a device serial number is in the snapshot: {text}"
+        );
+    }
+
+    /// A path that is never kept is a secret path, so the object is still
+    /// never written.
+    #[test]
+    fn every_never_kept_path_is_a_secret_path() {
+        for api in TENANT_APIS {
+            for c in api.collections {
+                for path in c.never_kept {
+                    assert!(c.secrets.contains(path), "{}/{}: {path}", api.name, c.name);
+                }
+            }
+        }
     }
 }

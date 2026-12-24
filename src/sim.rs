@@ -153,6 +153,8 @@ pub struct Written {
     pub status: u16,
 }
 
+const LOCAL_USERS: &str = "/config/identity/v1/local-users";
+
 #[derive(Debug, Clone, Default)]
 struct State {
     folders: Vec<Folder>,
@@ -770,6 +772,30 @@ impl State {
         answer(200, &self.render(&gone, None))
     }
 
+    /// `GET <path>/<id>`: the stored object. For a local user the answer
+    /// holds a password hash where the listing shows a mask (seen live on
+    /// 2026-12-23); the model derives one from the object, so the same
+    /// user gives the same hash.
+    fn read(&self, path: &'static str, id: &str) -> Response {
+        let Some(found) = self
+            .objects
+            .iter()
+            .find(|o| o.path == path && o.id == id && !o.marker)
+        else {
+            return error(404, "API_I00013", "Object Not Present");
+        };
+        let mut shown = self.render(found, None);
+        if path == LOCAL_USERS {
+            if let Some(fields) = shown.as_object_mut().filter(|f| f.contains_key("password")) {
+                let text = Value::Object(fields.clone()).to_string();
+                let digest = crate::sha256::hex(&crate::sha256::sha256(&[text.as_bytes()]));
+                let hash = format!("$5$simsalt${}", &digest[..43]);
+                fields.insert("password".to_string(), Value::from(hash));
+            }
+        }
+        answer(200, &shown)
+    }
+
     fn delete(&mut self, path: &'static str, id: &str) -> Response {
         let Some(at) = self
             .objects
@@ -1087,6 +1113,7 @@ impl State {
                     answer(200, &one.unwrap_or_else(|| Value::from(Map::new())))
                 }
             },
+            (Method::Get, Some(id), None, _) => self.read(base, id),
             (Method::Post, None, None, Some(body)) => self.create(base, &query, &body),
             (Method::Put, Some(id), None, Some(body)) => self.update(base, id, &body),
             (Method::Put, None, None, Some(body)) => self.update_at_path(c, &query, &body),

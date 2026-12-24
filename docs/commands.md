@@ -133,8 +133,10 @@ snippets were read for more than their rules it sent 2,086 requests in about
 The API's rate limit is not documented; no request was refused for its rate
 in these runs. Lower the number if you see `retrying` lines.
 
-A snapshot holds the secrets the API lists in its stored, encrypted form
-(see [Secrets](#secrets)). Any other value in a secret field is written as
+A snapshot holds the secrets the API lists in its stored, encrypted form,
+the password hashes of local users, and what the API lists at the secret
+fields of tenant-level products (see [Secrets](#secrets)). Any other value
+in a secret field of a folder or snippet object is written as
 `<secret not exported>`. [Collections](collections.md) says which fields
 are secret fields.
 
@@ -364,17 +366,32 @@ sent it back. So a snapshot can restore them:
 - `import` creates and updates objects that hold a secret and sends the
   stored form. The plan says how many operations do so.
 
+Two more kinds of secret are in a snapshot and are not sent back by
+`import`:
+
+- The password hash of a local user. The listing shows asterisks, so the
+  export reads each local user by id, which gives the hash. The API hashes
+  whatever a write sends as the password, so a hash cannot be written
+  back, and `import` leaves a local user to you with a note.
+- What the API lists at the secret fields of tenant-level products, such as
+  the SNMP community string of a Prisma SD-WAN device ID profile. `diff`
+  compares these values and prints `<secret>` in their place. `import`
+  never writes a tenant-level object that has a value at a secret field.
+
 What is not exported:
 
-- A value the API lists in another form becomes `<secret not exported>`,
-  and `import` leaves such an object to you with a note. The password of a
-  local user is one: the listing shows asterisks, and the hash the API gives
-  for a single user is not accepted back as a password.
-- The private key of a certificate. The API's certificate export returned
-  the certificate without its key on the lab tenant, and its PKCS12 export
-  failed. The certificate itself is in `certificates.yaml`.
-- Secrets of tenant-level products (log forwarding tokens, Prisma SD-WAN
-  keys, and the like).
+- A secret the API does not return. The pre-shared key of a Prisma SD-WAN
+  IPsec profile is one: the lab tenant answered `null` for it in the
+  listing, in the answer by id, and in the answer to the create that set
+  it. A listing that only flags a secret (`has_password`) is another.
+- Any other value at a secret field of a folder or snippet object, which
+  becomes `<secret not exported>`.
+- The private key of a certificate. The certificate itself is in
+  `certificates.yaml`.
+- A URL with credentials in a tenant-level object (a resolver list, an
+  SD-WAN liveness probe), which stays hidden, and the serial numbers a
+  browser device group lists. The URI of an HTTPS log forwarding profile is
+  a secret field and is kept.
 
 The stored form is accepted by the API in place of the secret and holds an
 unsalted SHA-1 of it, so a snapshot is as sensitive as the tenant's config.
@@ -996,8 +1013,9 @@ when the snapshot itself is small or old, because any object can carry a
 tag. `--jobs N` works as for `export`.
 
 Two kinds of object are never written. An object whose snapshot copy holds
-`<secret not exported>` (a local user, any object in a snapshot from an
-earlier version, a secret the API lists in a form it does not take back)
+a secret that cannot be sent (the password hash of a local user, or
+`<secret not exported>` in a snapshot from an earlier version or for a
+secret the API lists in a form it does not take back)
 gets a `?` line for a create or an update, because scmuggler does not send
 that text as a value. An object whose secret the snapshot holds in the
 stored form is written with it. Create or change the others

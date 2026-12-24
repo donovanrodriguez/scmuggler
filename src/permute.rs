@@ -4492,7 +4492,7 @@ mod secrets52 {
             std::fs::read_to_string(kept.join("Mid").join(format!("{RADIUS}.yaml"))).unwrap();
         assert!(profile.contains(STORED), "{profile}");
         let manifest = std::fs::read_to_string(kept.join("manifest.yaml")).unwrap();
-        assert!(manifest.contains("secrets: kept\n"), "{manifest}");
+        assert!(manifest.contains("secrets: all\n"), "{manifest}");
         assert!(manifest.contains(snapshot::SECRETS_MARKER), "{manifest}");
         // A mask and a text that is no stored form are never kept.
         let text = all_text(&kept);
@@ -4502,8 +4502,74 @@ mod secrets52 {
         );
         assert_eq!(
             text.matches(snapshot::SECRET_PLACEHOLDER).count(),
-            2,
+            1,
             "{text}"
+        );
+        // The listing masks a local user's password; the hash comes from
+        // the answer by id, read once although two folders list the user.
+        let users = std::fs::read_to_string(kept.join("Mid").join("local-users.yaml")).unwrap();
+        assert!(users.contains("password: $5$simsalt$"), "{users}");
+        let by_id = sim
+            .asked()
+            .iter()
+            .filter(|url| url.contains("/local-users/"))
+            .count();
+        assert_eq!(by_id, 1, "{:?}", sim.asked());
+    }
+
+    /// A password hash is in the snapshot and nowhere else: `diff` and a
+    /// plan never print it, the tenant it came from diffs clean, and no
+    /// write sends it, because the API would hash it again.
+    #[test]
+    fn a_password_hash_is_kept_and_never_printed_or_sent() {
+        let base = Scratch::new("secrets53-hash");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true).unwrap();
+        let same = diff_of(&kept, &sim);
+        assert!(same.contains("no differences"), "{same}");
+
+        // Another password in the tenant: one line, neither hash.
+        let changed = sim.fork();
+        changed.edit(|objects| {
+            for o in objects
+                .iter_mut()
+                .filter(|o| o.path.ends_with("/local-users"))
+            {
+                o.value
+                    .insert("password".to_string(), Value::from("*********"));
+            }
+        });
+        let other = diff_of(&kept, &changed);
+        assert!(other.contains("M Mid/local-users/u\n"), "{other}");
+        assert!(!other.contains("$5$simsalt$"), "{other}");
+        assert!(
+            other.contains(&format!("+password: {}", snapshot::SECRET_SHOWN_CHANGED)),
+            "{other}"
+        );
+
+        let target = sim.emptied();
+        let done = import_into(&target, &kept, true);
+        done.result.as_ref().unwrap();
+        assert!(
+            !done.out.contains("$5$simsalt$") && !done.notices.contains("$5$simsalt$"),
+            "{}",
+            done.out
+        );
+        let sent = sent_bodies(&target);
+        assert!(!sent.contains("$5$simsalt$"), "{sent}");
+        assert!(
+            !target
+                .written()
+                .iter()
+                .any(|w| w.url.contains("local-users")),
+            "{:?}",
+            target.written()
+        );
+        assert!(
+            done.out.contains("? Mid/local-users/u: it holds a secret"),
+            "{}",
+            done.out
         );
     }
 
@@ -6856,6 +6922,7 @@ mod rev52_bugs {
             snippet_filter: Vec::new(),
             without_predefined: None,
             secrets_kept: true,
+            tenant_secrets: false,
             files: None,
         };
         std::fs::create_dir_all(dir.join("Mobile Users")).unwrap();
@@ -7322,5 +7389,87 @@ mod rev52_mut {
         );
         assert!(sent_bodies(&target).contains(STORED));
         assert!(diff_of(&kept, &target).contains("no differences"));
+    }
+}
+
+/// Security review of item 53 (password hashes and tenant-level secrets).
+#[cfg(test)]
+mod rev53_sec {
+    use super::*;
+
+    /// A text that only looks like a password hash, in a field that is no
+    /// secret, is ordinary content: a snapshot without kept secrets sends
+    /// it as it is and never the placeholder in its place.
+    #[test]
+    fn rev53_sec_a_hash_like_text_in_an_ordinary_field_is_not_sent_as_the_placeholder() {
+        const LOOKS: &str = "$1$abcdefgh$0123456789abcdefghijkl";
+        let base = Scratch::new("rev53-sec-hashlike");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "addresses",
+            Home::folder("Mid"),
+            &json!({"name": "a", "fqdn": "a.example.com", "description": LOOKS}),
+        );
+        let out = base.join("plain");
+        let mut client = sim.client().with_stored_secrets(false);
+        export::export_of(&mut client, TSG, &out, &[], &[]).unwrap();
+        let target = sim.emptied();
+        let done = import_into(&target, &out, true);
+        done.result.as_ref().unwrap();
+        let sent: Vec<String> = target
+            .written()
+            .iter()
+            .filter_map(|w| w.body.as_ref().map(Value::to_string))
+            .collect();
+        assert!(
+            !sent
+                .iter()
+                .any(|b| b.contains(snapshot::SECRET_PLACEHOLDER)),
+            "the placeholder was sent to the tenant: {sent:?}"
+        );
+    }
+}
+
+mod rev53_bugs {
+    use super::*;
+
+    /// A snapshot written by item 52 (`secrets: kept`) holds the placeholder
+    /// for a local user's password. Its own unchanged tenant must still diff
+    /// clean and plan nothing, as it did before item 53.
+    #[test]
+    fn rev53_bug_a_snapshot_of_item_52_still_matches_its_unchanged_tenant() {
+        let base = Scratch::new("rev53-bug-kept");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "local-users",
+            Home::folder("Mid"),
+            &json!({"name": "u", "password": "********"}),
+        );
+        let dir = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).unwrap();
+        let manifest = dir.join("manifest.yaml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        assert!(text.contains("secrets: all\n"), "{text}");
+        std::fs::write(&manifest, text.replace("secrets: all\n", "secrets: kept\n")).unwrap();
+        let users = dir.join("Mid").join("local-users.yaml");
+        let text = std::fs::read_to_string(&users).unwrap();
+        let hidden = crate::yaml::emit(&json!({"password": (snapshot::SECRET_PLACEHOLDER)}));
+        let old: String = text
+            .lines()
+            .map(|l| match l.trim_start().starts_with("password: ") {
+                true => format!("  {}\n", hidden.trim_end()),
+                false => format!("{l}\n"),
+            })
+            .collect();
+        assert_ne!(old, text, "the export held a hash");
+        std::fs::write(&users, old).unwrap();
+
+        let same = diff_of(&dir, &sim);
+        assert!(same.contains("no differences"), "{same}");
+        let plan = import_into(&sim, &dir, false);
+        plan.result.as_ref().unwrap();
+        assert!(plan.notes().is_empty(), "{}", plan.out);
+        assert!(plan.summary().starts_with("nothing to do"), "{}", plan.out);
     }
 }

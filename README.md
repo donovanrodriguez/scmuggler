@@ -154,7 +154,8 @@ The [exit codes](docs/commands.md#exit-codes) are listed with the commands.
   review and push them in SCM. AI Security changes are the exception: they
   are in effect as soon as they are applied.
 - `import` never deletes a folder, a snippet, or a label.
-- A snapshot holds the tenant's secrets in the form SCM stores them, so
+- A snapshot holds the tenant's secrets (the form SCM stores them in,
+  local user password hashes, and tenant-level secret fields), so
   treat it like the tenant's config (see
   [Secrets](docs/commands.md#secrets)). `diff` and `import` never print
   them.
@@ -164,6 +165,70 @@ The [exit codes](docs/commands.md#exit-codes) are listed with the commands.
 
 [Import safety](docs/import-safety.md) describes what a plan leaves out, how
 an apply ends, and what an apply does not protect against.
+
+## Limitations
+
+These are the limits that matter most for a move from one tenant to another
+or from Panorama. [Limitations](docs/limitations.md) has the full list.
+
+- Nothing has been imported into a second tenant yet. Every round trip so
+  far went back into the tenant it was exported from, so it is not known
+  whether a tenant accepts the encrypted secrets (`-AQ==...`) that another
+  tenant stored.
+- Some secrets cannot be read through the API and are never in a snapshot:
+  the pre-shared key of a Prisma SD-WAN IPsec profile, a secret a listing
+  only flags as present, and the password of a local user (the snapshot
+  holds its hash, which the API does not take back). `import` does not
+  create or update these objects and says so in the plan.
+- Certificates are exported and compared and not yet written, and a
+  snapshot does not hold their private keys.
+- When an object is left out, an object that names it can still be sent,
+  and the tenant then refuses it and the apply stops there. Run the import
+  again after you created the missing object.
+- A few collections are exported and never written, because a change
+  provisions infrastructure or the API gives no usable write request (the
+  decryption settings and bandwidth allocations, for example).
+- NAT, PBF, DoS protection, SD-WAN, and packet broker rules cannot be
+  reordered through the API. A new rulebase is created in order; a
+  different order among existing rules is reported and left.
+- Devices, device onboarding, and licenses are not moved, and scmuggler
+  never pushes config.
+- Six product APIs were built from their specs alone, because the test
+  tenant has no license for them ([Coverage](docs/coverage.md)).
+
+## Preparation outside scmuggler
+
+Some things have to be collected or set up by hand before an import can be
+complete.
+
+- **Panorama certificates with private keys.** A Panorama config holds each
+  private key encrypted under Panorama's master key, which scmuggler cannot
+  read, so `convert` carries the certificate without its key. Before the
+  move, export every certificate that needs its key from Panorama with the
+  key and a passphrase (PEM), and import those into the SCM folder by hand.
+  A key is needed for decryption (forward trust and inbound inspection), TLS
+  service profiles, IKE gateways, and GlobalProtect.
+- **Certificates between tenants.** Import the certificates into the target
+  tenant before the rest, because the profiles and rules that name them are
+  refused without them.
+- **Local user passwords.** Have new passwords ready and create the local
+  users in the target tenant, or reset them after the import.
+- **SD-WAN IPsec keys and other secrets the API hides.** Take the values
+  from your own records, or plan to set a new key on both ends of each
+  tunnel.
+- **Secrets in a Panorama config.** Pre-shared keys, RADIUS and TACACS+
+  secrets, and passwords are encrypted under Panorama's master key too. Have
+  the clear values ready to enter in SCM.
+- **Access.** Each tenant needs a service account whose role covers what
+  you move, and the target tenant needs the licenses for the products in
+  the snapshot. Two product APIs also need the tenant's `region` in the
+  config file ([Tenant-level config](docs/tenant-level.md)).
+- **Folders and firewalls.** The Prisma Access folders exist only once the
+  product is set up, and firewalls are onboarded and moved into their
+  folders in SCM. A port that a folder above already assigns cannot be
+  assigned again below it; `import` reports such an interface.
+- **A backup and a review.** Export the target tenant before an apply, read
+  the plan, and review and push the candidate config in SCM afterwards.
 
 ## Troubleshooting
 

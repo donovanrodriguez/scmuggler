@@ -121,11 +121,12 @@ snapshot from a version before them gets one `? tenant <product>` line.
   profile, for example), a locked object, or an object the plan holds back
   for another reason. A DLP pattern that a data profile names by id is
   therefore never deleted.
-- The tokens and passwords of log forwarding profiles are replaced by
-  `<secret not exported>`, and a profile that holds one is never written.
+- The tokens and passwords of log forwarding profiles are in the snapshot
+  as the API lists them (see [Secrets](commands.md#secrets)), and a profile
+  that holds one is never written.
 - The serial number of a DLP peripheral is exported and written like the
-  rest of the rule. The URI of an HTTPS log forwarding profile is hidden
-  like a token, so an HTTPS profile is never written.
+  rest of the rule. The URI of an HTTPS log forwarding profile is a secret
+  field like a token, so an HTTPS profile is never written.
 - Custom roles are created and updated and never deleted. A role that
   belongs to another tenant service group (an ancestor) is shown with
   `inherited_from` and never written. A role that grants `iam` permissions
@@ -263,12 +264,12 @@ What differs from the products above:
   rule that names single users shows only its groups. A rule is compared and
   never written. The value of a custom HTTP header, the extra user agent
   text, the configuration of a forced extension, the value of an enterprise
-  browser policy, and the two preference texts are replaced by
-  `<secret not exported>`, and so is any URL of a rule that carries a user
-  name. A supply chain security group has its member groups from the answer
+  browser policy, and the two preference texts are secret fields: they are
+  in the snapshot as listed and `diff` prints `<secret>` for them. A URL of
+  a rule that carries a user name is replaced by `<secret not exported>`. A supply chain security group has its member groups from the answer
   by id, and a red teaming adapter its description and the names and types
-  of its variables. The adapter's script is replaced by
-  `<secret not exported>`, because code can hold a credential.
+  of its variables. The adapter's script is a secret field, because code can hold a
+  credential.
 - Writes to Prisma Access Browser change its draft, and writes to a
   compliance framework land in a revision that is not released. scmuggler
   never publishes or releases. The plan, the question before an apply, and
@@ -363,8 +364,8 @@ What differs from the products above:
   give their shape, so it is compared and never written.
 - AIRS red teaming prompts are written with their prompt set: a prompt is
   identified by its text, so a changed text is a delete and a create. The
-  value of every adapter variable is replaced by `<secret not exported>`,
-  because only its `type` says whether it is a secret.
+  value of every adapter variable is a secret field, because only its `type`
+  says whether it is a secret.
 - The FQDNs of a resolver custom FQDN list are read from the answer by id,
   1,000 at a time, until the list's total is reached. When a later page
   cannot be read or repeats the page before it, the file holds the part
