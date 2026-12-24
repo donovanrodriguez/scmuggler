@@ -3113,7 +3113,10 @@ fn provider(
     if single && matches!(c.writes, client::Writes::Never(_)) {
         return Ok(None);
     }
-    if c.holds_unsendable_secret(value) {
+    // An object that gets a fresh secret when it is created (a local
+    // user) is written although its secret cannot be sent, so it is looked
+    // up like any other.
+    if c.holds_unsendable_secret(value) && c.new_secret.is_none() {
         return Ok(None);
     }
     let Some(name) = key.object.name.as_deref() else {
@@ -3181,7 +3184,10 @@ fn provider(
                 // secret was read from the Panorama config), the object
                 // above counts as other content, so that nothing is
                 // created over it without a word (review of item 58).
-                if secret && !single && c.holds_unsendable_secret(value) {
+                // The same holds for an object that gets a fresh secret
+                // when it is created (a local user): no secret note stops
+                // that create (end-of-round review).
+                if secret && !single && c.holds_unsendable_secret(value) && c.new_secret.is_none() {
                     return Ok(None);
                 }
                 // An entry of a predefined catalog has no written form and
@@ -3189,7 +3195,17 @@ fn provider(
                 let Some(theirs) = written_form(c, by) else {
                     return Ok(None);
                 };
-                differs.push(secret || theirs != ours);
+                // A private key that only one side carries is no part of
+                // the content: no listing holds it (as in `differ`).
+                let listed = |v: &Value| {
+                    let mut v = v.clone();
+                    if let (Some(k), Some(fields)) = (c.keyed, v.as_object_mut()) {
+                        fields.remove(k.key);
+                        fields.remove(k.passphrase);
+                    }
+                    v
+                };
+                differs.push(secret || listed(&theirs) != listed(&ours));
             }
             let same = !differs.contains(&true);
             let locked = |v: &Value| {

@@ -9532,3 +9532,138 @@ mod rev61_mut {
         }
     }
 }
+
+/// End-of-round bug review, part B (items 52 to 61).
+#[cfg(test)]
+mod final_bugs {
+    use super::*;
+
+    /// The passwords file says where each new user is: `folder <name>` or
+    /// `snippet <name>`. `import::target_place` tells the two apart by the
+    /// text of the label, so a user of a folder whose name begins with
+    /// `snippet ` (a valid folder name) is listed as a user of a snippet.
+    #[test]
+    fn final_bug_a_folder_named_like_a_snippet_is_a_folder_in_the_passwords_file() {
+        let base = Scratch::new("final-bug-place");
+        let sim = Sim::new(&[("All", ""), ("snippet x", "All")]);
+        sim.seed(
+            "local-users",
+            Home::folder("snippet x"),
+            &json!({"name": "u", "password": "********"}),
+        );
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        let target = sim.emptied();
+        import::passwords_into(Some(&base));
+        let done = import_into(&target, &dir, true);
+        import::passwords_into(None);
+        done.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}", done.out));
+        let file = std::fs::read_dir(&*base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("scmuggler-passwords-")
+            })
+            .unwrap_or_else(|| panic!("{}", done.notices));
+        let text = std::fs::read_to_string(file.path()).unwrap();
+        assert!(text.contains("place: folder snippet x\n"), "{text}");
+    }
+}
+
+/// End-of-round bug review, part A.
+#[cfg(test)]
+mod final_bugs_a {
+    use super::*;
+
+    /// Items 52 and 58 together: a side that keeps no secrets hands out
+    /// the placeholder in place of every guarded text wherever it sits
+    /// (`snapshot::without_stored`), and nothing stops a write whose body
+    /// holds the placeholder outside a secret path. An import from a
+    /// snapshot without secrets therefore writes the literal text
+    /// `<secret not exported>` over a field of the tenant that holds a
+    /// text in the stored form at a path the registry does not list.
+    #[test]
+    fn final_bug_a_stored_form_text_outside_a_secret_field_is_not_overwritten_with_the_placeholder()
+    {
+        let base = Scratch::new("final-bug-placeholder-sent");
+        let stored = format!("{}{}", snapshot::STORED_SECRET_PREFIX, "A".repeat(40));
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "addresses",
+            Home::folder("Mid"),
+            &json!({"name": "a1", "fqdn": "a.example", "description": (stored.clone())}),
+        );
+        let snap = base.join("snap");
+        export_to(&sim, &snap);
+
+        let target = sim.fork();
+        target.edit(|objects| {
+            for o in objects.iter_mut().filter(|o| o.value["name"] == "a1") {
+                o.value.insert("fqdn".to_string(), Value::from("b.example"));
+            }
+        });
+        let done = import_into(&target, &snap, true);
+        for o in target.objects().iter().filter(|o| o.value["name"] == "a1") {
+            assert_ne!(
+                o.value["description"],
+                Value::from(snapshot::SECRET_PLACEHOLDER),
+                "the update wrote the placeholder over the tenant's text: {}",
+                done.out
+            );
+        }
+
+        let empty = sim.emptied();
+        let done = import_into(&empty, &snap, true);
+        for o in empty.objects().iter().filter(|o| o.value["name"] == "a1") {
+            assert_ne!(
+                o.value["description"],
+                Value::from(snapshot::SECRET_PLACEHOLDER),
+                "the create wrote the placeholder as the description: {}",
+                done.out
+            );
+        }
+    }
+
+    /// Item 59: a mask is a run of one character that is no letter or
+    /// digit, and a run of length one counts. A header value `*` is then
+    /// the placeholder in the snapshot, so the profile is never imported
+    /// and a change of the value to or from `*` is no difference.
+    #[test]
+    fn final_bug_a_value_of_one_character_is_no_mask() {
+        let base = Scratch::new("final-bug-one-character");
+        let profile = |value: &str| {
+            json!({"name": "hook", "server": [{"name": "s1", "address": "192.0.2.5"}],
+                "format": {"system": {"headers":
+                    [{"name": "Access-Control-Allow-Origin", "value": value}]}}})
+        };
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed("http-server-profiles", Home::folder("Mid"), &profile("*"));
+        let snap = base.join("snap");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &snap, &[], &[]).unwrap();
+
+        let other = Sim::new(&[("All", ""), ("Mid", "All")]);
+        other.seed(
+            "http-server-profiles",
+            Home::folder("Mid"),
+            &profile("https://portal.example"),
+        );
+        let text = diff_of(&snap, &other);
+        assert!(
+            text.contains("M Mid/http-server-profiles/hook"),
+            "a changed header value is no difference: {text}"
+        );
+
+        let empty = sim.emptied();
+        let done = import_into(&empty, &snap, true);
+        assert!(
+            empty.objects().iter().any(|o| o.value["name"] == "hook"),
+            "the profile was not imported: {}",
+            done.out
+        );
+    }
+}

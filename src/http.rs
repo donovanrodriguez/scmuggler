@@ -287,6 +287,24 @@ pub fn hide_values(text: &str, hidden: &[String]) -> String {
             out = out.replace(value.as_str(), HIDDEN);
         }
     }
+    // A server may quote a value cut short (seen live for a passphrase
+    // over the length limit): the start of a longer value is hidden with
+    // as much of the value as follows it.
+    for value in hidden.iter().filter(|v| v.chars().count() >= 12) {
+        let head: String = value.chars().take(8).collect();
+        let mut from = 0;
+        while let Some(at) = out[from..].find(head.as_str()) {
+            let start = from + at;
+            let run: usize = out[start..]
+                .chars()
+                .zip(value.chars())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a.len_utf8())
+                .sum();
+            out.replace_range(start..start + run, HIDDEN);
+            from = start + HIDDEN.len();
+        }
+    }
     let lowered: Vec<String> = hidden
         .iter()
         .filter(|v| !v.is_empty())

@@ -40,7 +40,8 @@ these ways, and scmuggler handles each as the table says.
   not list by folder. A tenant without a folder of that name does not have
   the file.
 - The objects that are addressed by name (agent profiles, tunnel profiles,
-  and mobile authentication settings) need a name. One whose name is empty
+  mobile authentication settings, bandwidth allocations, and the mobile
+  user infrastructure settings) need a name. One whose name is empty
   or only spaces gets a `?` line in a plan and is never written.
 - A custom threat signature is identified by its `threat_id`, which is what
   `diff` and `import` show in place of a name.

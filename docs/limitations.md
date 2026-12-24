@@ -226,17 +226,19 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   and sent back as it was listed. A mask of asterisks is the only listed
   form scmuggler knows not to be the secret; if the API shows a hidden
   secret in another way, that text would be kept and sent as the secret.
-- `probe` asks the collections of the standard kind only.
+- `probe` asks the collections for one folder at a time and no snippet.
 - The settings, deployment, and mobile agent collections were read on one
   lab tenant that has those products. A tenant that answers one of them with
   an error scmuggler does not know as a refusal makes a default export fail;
   name the collections to read with `--collection` in that case.
 - Of folder and snippet objects a snapshot keeps the secrets the API lists
-  in its stored form (`-AQ==...`) and the password hash of a local user. Of
-  tenant-level objects it keeps what the API lists at their secret fields.
-  Only the stored form is sent back by `import`: a tenant-level object
-  with a secret is never created or updated, and a local user is created
-  with a new random password and never updated.
+  in its stored form (`-AQ==...`), the plain texts it lists at secret
+  fields, the private keys of certificates, and the password hash of a
+  local user. Of tenant-level objects it keeps what the API lists at their
+  secret fields. `import` sends back all of these but the hash and the
+  tenant-level values: a tenant-level object with a secret is never created
+  or updated, and a local user is created with a new random password and
+  never updated.
   Secrets the API does not return (the pre-shared key of a Prisma SD-WAN
   IPsec profile) are not exported. A certificate is exported with its
   private key and created with it, which was tested on one lab tenant into

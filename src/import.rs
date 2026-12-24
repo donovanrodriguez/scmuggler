@@ -7691,11 +7691,11 @@ fn new_passwords(plan: &Plan) -> Vec<Value> {
 
 /// `folder <name>` or `snippet <name>` of a target.
 fn target_place(at: &Target) -> String {
-    let label = target_label(at);
-    let place = label.split('/').next().unwrap_or_default();
-    match place.starts_with("snippet ") {
-        true => place.to_string(),
-        false => format!("folder {place}"),
+    // By the container, not by the text of the label: a folder may be
+    // named `snippet x`.
+    match snippet_of(&at.folder) {
+        Some(snippet) => format!("snippet {}", printable(snippet)),
+        None => format!("folder {}", printable(&at.folder)),
     }
 }
 

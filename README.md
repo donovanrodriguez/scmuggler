@@ -155,7 +155,8 @@ The [exit codes](docs/commands.md#exit-codes) are listed with the commands.
   are in effect as soon as they are applied.
 - `import` never deletes a folder, a snippet, or a label.
 - A snapshot holds the tenant's secrets (the form SCM stores them in,
-  local user password hashes, and tenant-level secret fields), so
+  plain texts of secret fields, private keys, local user password hashes,
+  and tenant-level secret fields), so
   treat it like the tenant's config (see
   [Secrets](docs/commands.md#secrets)). `diff` and `import` never print
   them.

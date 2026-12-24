@@ -415,7 +415,8 @@ and gave its key out again.
   tenant and run the import again.
 - The API gives out the key of a leaf certificate and never the key of a CA
   certificate (seen on a lab tenant with a CA that SCM generated itself),
-  and a converted Panorama config holds no key at all. So a snapshot can
+  and a converted Panorama config holds a key only when it is under the
+  default master key. So a snapshot can
   lack a key the certificate has, and the plan lists the certificates it
   creates without a key in a `note:` line.
 - For those, give the key as a PEM file. An `import --apply` at a terminal
@@ -824,8 +825,9 @@ when it was made for another tenant (by `tsg_id`). Make the plan and apply
 it close together.
 
 The file holds the planned config and the ids the tenant gave its objects.
-It holds no secret, because a write with a secret is never planned, and it
-is written with mode 600. The rules of the planner are not run again for a
+It holds every secret the planned writes carry (stored secrets, private
+keys with their passphrases, plain texts of secret fields, and new
+passwords), so treat it like the snapshot. It is written with mode 600. The rules of the planner are not run again for a
 saved plan, so the file is signed: scmuggler writes a signature
 (HMAC-SHA256) made with a key it derives from the tenant's client secret,
 and `--apply-plan` accepts a file only when that signature fits. A file that
@@ -1080,11 +1082,12 @@ tenant does not have and an apply would stop there. A rule that names a
 zone the tenant lacks is the exception: the API was seen to take it, so it
 stays in the plan with a note. When rules are left out, a `note:` line names
 them, because the rules below them are still created: check the rulebase
-before you push. An object whose secret the snapshot holds in the
-stored form is written with it. Create or change the others
-by hand. A delete of one is planned like any other. A value typed into a
-secret field of a snapshot file is never sent unless it is in the stored
-form and the snapshot is one that holds secrets. A certificate is created with its private key when the
+before you push. An object whose secret the snapshot holds in a form
+that can be sent (the stored form, a plain text an export or a conversion
+kept, a private key with its passphrase) is written with it. Create or
+change the others by hand. A delete of one is planned like any other. A
+value typed into a secret field of a snapshot file is never sent unless it
+is in one of those forms and the snapshot is one that holds secrets. A certificate is created with its private key when the
 snapshot holds the key (see [Secrets](#secrets)) and is never updated.
 
 About half of the collections know the folder `Shared` only under the name
@@ -1410,9 +1413,11 @@ one. The DNS policies (`botnet-domains`) of an anti-spyware profile become a
 DNS security profile of its name, which the profile groups that name the
 anti-spyware profile get as their DNS security profile. Each folder's file
 also holds copies of what the folders above it define, as a tenant's
-listing does (except in a post rulebase). A secret, such as a pre-shared key,
-a RADIUS secret, or a password hash, becomes `<secret not exported>`, so an
-import never creates that object, and a private key is left out.
+listing does (except in a post rulebase). A secret, such as a pre-shared key
+or a RADIUS secret, and a private key are carried when they are under
+Panorama's default master key (see [Secrets and private keys of a Panorama
+config](#secrets-and-private-keys-of-a-panorama-config)); a password hash
+and a value under another master key become `<secret not exported>`.
 
 Stderr gets the folders, the count of what each folder got, the zones and
 interfaces that converted rules name and the conversion does not define in
@@ -1474,9 +1479,9 @@ Two more lines help decide what to leave out:
   object before you leave it out.
 - `certificates:` lists the certificates of each folder and whether a
   converted object names them through a field the conversion follows. A
-  certificate is converted without its private key, and an import creates
-  it that way, so a certificate that needs its key must be imported into
-  the tenant with the key by hand, before or in place of that create.
+  certificate carries its private key when the key is under Panorama's
+  default master key. For any other, an import at a terminal asks for the
+  key file when something uses the key.
 
 Most of them have no SCM equivalent: Panorama's own settings, administrators
 and their password hashes, log collectors, plugins, license authorization

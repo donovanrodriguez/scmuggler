@@ -315,18 +315,7 @@ impl Sink {
             // And whatever sits at a secret path of the registries, under
             // any key name and of any length: a secret of a converted
             // Panorama config goes out as its text.
-            let mut placed = Vec::new();
-            crate::snapshot::strings_at_secrets(&sent, rules.secrets, &mut placed);
-            // A short value under a key that is not named like a secret
-            // (a parameter value `no`) is none, and hiding it would hide
-            // most of an error text; short ones under a secret-named key
-            // are found by `sent_secrets`.
-            for text in placed {
-                hidden.extend(crate::snapshot::url_secrets(&text));
-                if text.len() >= 8 {
-                    hidden.push(text);
-                }
-            }
+            hidden.extend(crate::snapshot::secrets_to_hide(&sent, rules.secrets));
         }
         rules.credentials = hidden.clone();
         let answer = result
@@ -636,28 +625,16 @@ fn without_credentials<'b>(body: &'b [u8], hidden: &[String]) -> std::borrow::Co
 /// and every string under a key whose name holds `pass`: a passphrase the
 /// user typed for a key file can be one character long.
 fn sent_secrets(v: &Value, under_secret: bool, out: &mut Vec<String>) {
-    sent_secrets_from(v, if under_secret { 4 } else { usize::MAX }, out)
-}
-
-fn sent_secrets_from(v: &Value, least: usize, out: &mut Vec<String>) {
     match v {
-        Value::String(s) if !s.is_empty() && s.len() >= least => out.push(s.clone()),
+        Value::String(s) if under_secret && s.len() >= 8 => out.push(s.clone()),
         Value::Array(members) => members
             .iter()
-            .for_each(|m| sent_secrets_from(m, least, out)),
+            .for_each(|m| sent_secrets(m, under_secret, out)),
         Value::Object(map) => {
             for (key, inner) in map.iter() {
                 let lower = key.to_lowercase();
                 let named = SECRET_WORDS.iter().any(|word| lower.contains(word));
-                let strong = crate::snapshot::SECRET_KEY_WORDS[..5]
-                    .iter()
-                    .any(|word| lower.contains(word));
-                let inner_least = match (strong, named) {
-                    (true, _) => 1,
-                    (false, true) => least.min(4),
-                    (false, false) => least,
-                };
-                sent_secrets_from(inner, inner_least, out);
+                sent_secrets(inner, under_secret || named, out);
             }
         }
         _ => {}
@@ -2519,6 +2496,89 @@ mod rev52_sec {
         }
     }
 
+    /// End-of-round review: `sent_secrets` takes every string under a key
+    /// whose name holds `credential` (or `community`, `pass`, `secret`,
+    /// `psk`) for a secret of any length, and `http::hide_values` hides a
+    /// whole answer that holds such a text in another letter case. A URL
+    /// access profile lists URL categories under `credential_enforcement`,
+    /// so the trace of its write shows nothing of the answer.
+    #[test]
+    fn final_bug_a_category_under_credential_enforcement_does_not_blank_the_answer() {
+        let url = "https://api.strata.paloaltonetworks.com/config/security/v1/url-access-profiles";
+        let sent = json!({"folder": "All", "name": "block-malware",
+            "description": "Blocks Malware and phishing sites",
+            "block": ["malware", "phishing"],
+            "credential_enforcement": {"mode": {"ip_user": {}}, "log_severity": "medium",
+                "block": ["malware"]}});
+        let refusal = json!({"_errors": [{"code": "API_I00013", "message":
+            "block -> malware 'malware' is not a valid reference", "details": {}}]});
+        for (status, body, wanted) in [
+            (201, sent.to_string(), "\"response_body\":{"),
+            (
+                400,
+                refusal.to_string(),
+                "'malware' is not a valid reference",
+            ),
+        ] {
+            let out = Shared::default();
+            let sink = Sink::to(Box::new(out.clone()), 3, "");
+            let answers = VecDeque::from([Response {
+                status,
+                headers: Vec::new(),
+                body: body.into_bytes(),
+            }]);
+            let t = Traced::new(Canned(M::new(answers)), Some(sink));
+            let req = Request::post(url)
+                .header("Authorization", "Bearer tok-1")
+                .json(&sent);
+            t.send(&req).unwrap();
+            let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                text.contains(wanted),
+                "status {status}: the trace hides the answer: {text}"
+            );
+            assert!(
+                text.contains("\"name\":\"block-malware\""),
+                "status {status}: the trace hides the name of the profile: {text}"
+            );
+        }
+    }
+
+    /// End-of-round review: the bug review of item 59 raised the length
+    /// from which a text at a registry secret path is hidden in an echo to
+    /// eight characters, for the kept texts of that item. A SCEP challenge
+    /// is a real secret under a key that is not named like one
+    /// (`scep_challenge.fixed`, the case of `rev58_sec`), so one of seven
+    /// characters that the API echoes is traced at every level again.
+    #[test]
+    fn final_bug_a_short_secret_at_a_registry_secret_path_is_not_traced_when_echoed() {
+        let url = "https://api.strata.paloaltonetworks.com/config/identity/v1/scep-profiles";
+        let secret = "Zq7-xyz";
+        let sent = json!({"folder": "All", "name": "s", "scep_challenge": {"fixed": secret}});
+        let body = json!({"_errors": [{"code": "API_I00013", "message":
+            (format!("value '{secret}' is invalid")), "details": {}}]})
+        .to_string();
+        for level in 1..=3 {
+            let out = Shared::default();
+            let sink = Sink::to(Box::new(out.clone()), level, "");
+            let answers = VecDeque::from([Response {
+                status: 400,
+                headers: Vec::new(),
+                body: body.clone().into_bytes(),
+            }]);
+            let t = Traced::new(Canned(M::new(answers)), Some(sink));
+            let req = Request::post(url)
+                .header("Authorization", "Bearer tok-1")
+                .json(&sent);
+            t.send(&req).unwrap();
+            let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                !text.contains(secret),
+                "level {level}: the trace holds the sent secret: {text}"
+            );
+        }
+    }
+
     /// Item 58: a create now carries the text of a converted secret. The
     /// trace finds what the request sent by key NAME (`sent_secrets`), and
     /// two registry secret paths end in a key with none of `SECRET_WORDS`:
@@ -2716,11 +2776,81 @@ mod rev58_mut {
         let mut hidden = Vec::new();
         sent_secrets(&sent, false, &mut hidden);
         hidden.sort();
-        // Since the review of item 59 a value under `secret` is hidden
-        // whatever its length.
-        assert_eq!(hidden, ["abc", "abcd", "x"]);
+        // Since the end-of-round review the key names find only texts of
+        // eight or more characters; a short secret is found by its
+        // registry path (`snapshot::secrets_to_hide`).
+        assert!(hidden.is_empty(), "{hidden:?}");
         let mut under = Vec::new();
-        sent_secrets(&json!(["abcd", "abc"]), true, &mut under);
-        assert_eq!(under, ["abcd"]);
+        sent_secrets(&json!(["abcdefgh", "abc"]), true, &mut under);
+        assert_eq!(under, ["abcdefgh"]);
+        let radius = crate::client::collection_named("radius-server-profiles")
+            .unwrap()
+            .1;
+        let mut placed = crate::snapshot::secrets_to_hide(&sent, radius.secrets);
+        placed.sort();
+        assert_eq!(placed, ["abc", "abcd"]);
+    }
+}
+
+/// End-of-round security review (items 52 to 61).
+#[cfg(test)]
+mod final_sec {
+    use super::*;
+    use crate::json::json;
+    use std::collections::VecDeque;
+    use std::sync::Mutex as M;
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<M<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Canned(M<VecDeque<Response>>);
+    impl Transport for Canned {
+        fn send(&self, _: &Request) -> std::result::Result<Response, HttpError> {
+            Ok(self.0.lock().unwrap().pop_front().expect("an answer"))
+        }
+    }
+
+    /// A refusal that names a sent secret cut short (seen live for a
+    /// passphrase over the limit) puts its start into `error_text` at
+    /// every level: the sent texts are hidden only as whole strings.
+    #[test]
+    fn final_sec_a_cut_echo_of_a_sent_secret_is_not_traced() {
+        let secret = "Sup3rSecretRadiusKey-0123456789abcdefXYZ";
+        let sent = json!({"folder": "All", "name": "r",
+            "server": [{"name": "r1", "secret": (secret)}]});
+        let body = json!({"_errors": [{"code": "API_I00013", "message":
+            (format!("secret '{}' Node can be at most 31 characters", &secret[..31])),
+            "details": {}}]})
+        .to_string();
+        for level in 1..=3 {
+            let out = Shared::default();
+            let sink = Sink::to(Box::new(out.clone()), level, "");
+            let answers = VecDeque::from([Response {
+                status: 400,
+                headers: Vec::new(),
+                body: body.clone().into_bytes(),
+            }]);
+            let t = Traced::new(Canned(M::new(answers)), Some(sink));
+            let req = Request::post(
+                "https://api.strata.paloaltonetworks.com/config/identity/v1/radius-server-profiles",
+            )
+            .header("Authorization", "Bearer tok-1")
+            .json(&sent);
+            t.send(&req).unwrap();
+            let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                !text.contains(&secret[..12]),
+                "level {level}: the trace holds the start of the sent secret: {text}"
+            );
+        }
     }
 }

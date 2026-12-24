@@ -530,6 +530,33 @@ pub fn url_secrets(url: &str) -> Vec<String> {
     parts
 }
 
+/// The texts of `body` to hide in a server's answer to the request that
+/// carried it, by the registry paths `secrets` and not by key names: every
+/// text at a path that holds a real secret, whatever its length, and a
+/// text of eight or more characters at a path whose values the API lists
+/// as plain text (a header or parameter value, a URL format, an app
+/// setting, a URL), where a short value such as `no` is no secret and
+/// hiding it would hide most of an error text. The credential parts of a
+/// URL are hidden by themselves too.
+pub fn secrets_to_hide(body: &Value, secrets: &[&str]) -> Vec<String> {
+    let mut hidden = Vec::new();
+    for pattern in secrets {
+        let listed = pattern.contains('@')
+            || [".value", "url_format", "ddns_vendor_config"]
+                .iter()
+                .any(|end| pattern.ends_with(end));
+        let mut placed = Vec::new();
+        strings_at_secrets(body, &[pattern], &mut placed);
+        for text in placed {
+            hidden.extend(url_secrets(&text));
+            if !text.is_empty() && (!listed || text.len() >= 8) {
+                hidden.push(text);
+            }
+        }
+    }
+    hidden
+}
+
 /// Key names that mark a value as a secret whatever its length, for
 /// hiding what a request carried in a server's answer.
 pub const SECRET_KEY_WORDS: [&str; 6] = ["secret", "pass", "psk", "community", "credential", "key"];
@@ -1738,16 +1765,35 @@ pub fn encode_listed_secrets(v: &mut Value, secrets: &[&str]) {
         // so that it comes back as it was listed.
         // A mask is a run of one character that is no letter or digit:
         // asterisks (seen live), or the bullets a UI shows.
+        // A value of one or two characters (`*`, `-`) is a value.
         let mask = |text: &str| {
             let mut chars = text.chars();
-            chars
-                .next()
-                .is_some_and(|first| !first.is_alphanumeric() && chars.all(|c| c == first))
+            text.chars().count() >= 3
+                && chars
+                    .next()
+                    .is_some_and(|first| !first.is_alphanumeric() && chars.all(|c| c == first))
+        };
+        // Anything that looks like a crypt string is a hash, also of a
+        // scheme `is_password_hash` does not know: it is never wrapped, so
+        // that no write sends a hash as a password.
+        let crypt = |text: &str| {
+            let mut parts = text.split('$');
+            parts.next() == Some("")
+                && parts.next().is_some_and(|scheme| {
+                    !scheme.is_empty()
+                        && scheme
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+                && parts.next().is_some()
         };
         let listed = v
             .as_str()
             .is_some_and(|text| text != SECRET_PLACEHOLDER && !mask(text));
-        let as_stored = is_stored_secret(v) || is_password_hash(v) || holds_key_block(v);
+        let as_stored = is_stored_secret(v)
+            || is_password_hash(v)
+            || holds_key_block(v)
+            || v.as_str().is_some_and(crypt);
         if listed && !as_stored {
             *v = Value::from(plain(v.as_str().unwrap_or_default()));
         }
@@ -2245,6 +2291,23 @@ pub fn keep_sendable_only(v: &mut Value, secrets: &[&str]) {
     }
 }
 
+/// What a side that keeps no secrets hands out in place of a text that is
+/// in the form of a secret and sits outside the secret fields (a `-AQ==`
+/// text in a description, for example). It is not the placeholder, which
+/// an ordinary field may hold as its text: no write ever carries this
+/// marker, so such a text is never overwritten with it.
+pub const HIDDEN_TEXT: &str = "<text not read: it has the form of a secret>";
+
+/// True when `v` holds `HIDDEN_TEXT` anywhere.
+pub fn holds_hidden_text(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s == HIDDEN_TEXT,
+        Value::Array(members) => members.iter().any(holds_hidden_text),
+        Value::Object(map) => map.values().any(holds_hidden_text),
+        _ => false,
+    }
+}
+
 /// `v` as a converted snapshot hands it out: at a `secrets` path only what
 /// `convert` writes stays (`is_converted_secret`), and a string in the
 /// stored form anywhere is the placeholder.
@@ -2261,7 +2324,7 @@ pub fn converted_only(v: &mut Value, secrets: &[&str]) {
     mask_where(
         v,
         &|m| is_stored_secret(m) || supplied_text(m).is_some(),
-        &mut || SECRET_PLACEHOLDER,
+        &mut || HIDDEN_TEXT,
     );
 }
 
@@ -2273,7 +2336,7 @@ pub fn without_stored(v: &mut Value, secrets: &[&str]) {
     hide_secret_values(v, secrets);
     // Only the stored form: a text elsewhere that looks like a password
     // hash is ordinary content and no write sends a hash anyway.
-    mask_where(v, &is_guarded, &mut || SECRET_PLACEHOLDER);
+    mask_where(v, &is_guarded, &mut || HIDDEN_TEXT);
 }
 
 /// Sorts the members of every array whose path is in `sets`. `path` holds
@@ -4963,9 +5026,11 @@ mod tests {
         assert!(!out.contains("MIIB") && !out.contains(&pass), "{out}");
         assert!(out.ends_with(" c -----BEGIN x"), "{out}");
         let mut plain = cert.clone();
+        // Without the secret paths these are texts in the form of a
+        // secret outside a secret field, which get the marker.
         without_stored(&mut plain, &[]);
-        assert_eq!(plain["private_key"], SECRET_PLACEHOLDER);
-        assert_eq!(plain["passphrase"], SECRET_PLACEHOLDER);
+        assert_eq!(plain["private_key"], HIDDEN_TEXT);
+        assert_eq!(plain["passphrase"], HIDDEN_TEXT);
     }
 
     /// Tenant-level secrets are found by place: a printed object shows
@@ -6395,7 +6460,7 @@ mod rev56_mut {
         without_stored(&mut v, &[]);
         assert_eq!(
             v,
-            json!({"name": "n", "public_key": SECRET_PLACEHOLDER,
+            json!({"name": "n", "public_key": HIDDEN_TEXT,
                    "description": (made.as_str())})
         );
         assert!(holds_stored_secret(&json!({"k": (with_key.as_str())})));
@@ -6471,11 +6536,11 @@ mod rev58_mut {
         let mut v = json!({"name": "x", "description": (typed.clone()),
             "server": [{"name": "a", "secret": (typed)}]});
         converted_only(&mut v, SECRETS);
-        assert_eq!(v["description"], SECRET_PLACEHOLDER);
+        assert_eq!(v["description"], HIDDEN_TEXT);
         assert_eq!(v["server"][0]["secret"], SECRET_PLACEHOLDER);
         let mut bare = json!({"description": (supplied("typed"))});
         converted_only(&mut bare, &[]);
-        assert_eq!(bare["description"], SECRET_PLACEHOLDER);
+        assert_eq!(bare["description"], HIDDEN_TEXT);
     }
 
     /// A plain secret in a list outside the secret paths is found, and one
@@ -6608,7 +6673,7 @@ mod rev59_mut {
         let typed = supplied("invented passphrase");
         let left = [
             Value::from(SECRET_PLACEHOLDER),
-            Value::from("*"),
+            Value::from("***"),
             Value::from("********"),
             Value::Null,
             json!(5),
@@ -6624,6 +6689,7 @@ mod rev59_mut {
             "a*b",
             "*x",
             "x*",
+            "*",
             "listed text",
             "",
             made.as_str(),
