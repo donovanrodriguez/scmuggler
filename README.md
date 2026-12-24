@@ -178,24 +178,28 @@ complete.
 
 ## Limitations
 
-- Nothing has been imported into a second tenant yet. Every round trip so
-  far went back into the tenant it was exported from, so it is not known
-  whether a tenant accepts the encrypted secrets another tenant stored.
-- A leaf certificate is created with its private key, and a CA certificate
-  gets its key only from a file you name. No certificate is ever updated:
-  one that differs is reported and left.
-- When an object is left out, what names it is left out too, each with a
-  line in the plan. Run the import again after you created the missing
-  object.
+- scmuggler never pushes config, and it never deletes a folder, a snippet,
+  or a label.
+- Devices, device onboarding, and licenses are not moved.
+- Config that SCM ships with (predefined and read-only snippets and
+  objects) is never written.
+- Secrets the API does not return cannot be copied. A local user and an
+  SD-WAN IPsec profile with a pre-shared key are created with a new
+  password or key. An SD-WAN IPsec profile that uses a certificate, a
+  post-quantum key, or XAuth is not created, and neither is a tenant-level
+  object that holds a secret.
+- The API gives out the private key of a leaf certificate but never the
+  key of a CA certificate, so that key has to come from a file.
+- A certificate and the URL admin override settings cannot be updated
+  through the API. One that differs is reported and left.
 - NAT, PBF, DoS protection, SD-WAN, and packet broker rules cannot be
   moved through the API. To change their order, `import` deletes the rules
   that are in the way and creates them again, each delete right before its
-  create. A rule is missing from the candidate config for that moment.
-- URL admin override settings can be created and deleted but not changed:
-  settings that differ are reported and left.
-- Devices, device onboarding, and licenses are not moved.
-- Six product APIs were built from their specs alone, because the test
-  tenant has no license for them.
+  create.
+- When an object is left out, what names it is left out too, each with a
+  line in the plan.
+- Panorama secrets and private keys under a master key other than the
+  default cannot be read.
 
 [Limitations](docs/limitations.md) has the full list.
 
