@@ -317,7 +317,16 @@ impl Sink {
             // Panorama config goes out as its text.
             let mut placed = Vec::new();
             crate::snapshot::strings_at_secrets(&sent, rules.secrets, &mut placed);
-            hidden.extend(placed.into_iter().filter(|s| !s.is_empty()));
+            // A short value under a key that is not named like a secret
+            // (a parameter value `no`) is none, and hiding it would hide
+            // most of an error text; short ones under a secret-named key
+            // are found by `sent_secrets`.
+            for text in placed {
+                hidden.extend(crate::snapshot::url_secrets(&text));
+                if text.len() >= 8 {
+                    hidden.push(text);
+                }
+            }
         }
         rules.credentials = hidden.clone();
         let answer = result
@@ -640,7 +649,10 @@ fn sent_secrets_from(v: &Value, least: usize, out: &mut Vec<String>) {
             for (key, inner) in map.iter() {
                 let lower = key.to_lowercase();
                 let named = SECRET_WORDS.iter().any(|word| lower.contains(word));
-                let inner_least = match (lower.contains("pass"), named) {
+                let strong = crate::snapshot::SECRET_KEY_WORDS[..5]
+                    .iter()
+                    .any(|word| lower.contains(word));
+                let inner_least = match (strong, named) {
                     (true, _) => 1,
                     (false, true) => least.min(4),
                     (false, false) => least,
@@ -2441,6 +2453,72 @@ mod rev52_sec {
         }
     }
 
+    /// Item 59: a list URL with a credential is now kept and sent (before,
+    /// such a list was never written). The trace and the client hide the
+    /// sent URL only as one whole string, so a refusal that names the
+    /// authority or the credential parameter of the URL, and not the whole
+    /// URL, shows the password in `error_text` at every level. The header
+    /// value and the app setting of the same change are hidden.
+    #[test]
+    fn rev59_sec_a_refusal_that_names_part_of_a_sent_list_url_is_not_traced() {
+        let base = "https://api.strata.paloaltonetworks.com/config";
+        let cases = [
+            (
+                format!("{base}/objects/v1/http-server-profiles"),
+                json!({"folder": "All", "name": "h", "format": {"system": {
+                    "url_format": "Uf9-zz1-long",
+                    "headers": [{"name": "A", "value": "Hv7-qq2-long"}],
+                    "params": [{"name": "p", "value": "Pv3"}]}}}),
+                "bad Uf9-zz1-long and Hv7-qq2-long and Pv3".to_string(),
+                // A value under eight characters at a key that is not named
+                // like a secret (`Pv3`) is left, so that an error text
+                // stays readable (bug review of item 59).
+                vec!["Uf9-zz1-long", "Hv7-qq2-long"],
+            ),
+            (
+                format!("{base}/mobile-agent/v1/agent-profiles?folder=Mobile%20Users"),
+                json!({"name": "a", "gp_app_config": {"config": [
+                    {"name": "connect-method", "value": "user-logon"},
+                    {"name": "uninstall", "value": "Un1-pw9-long"}]}}),
+                "uninstall Un1-pw9-long is invalid".to_string(),
+                vec!["Un1-pw9-long"],
+            ),
+            (
+                format!("{base}/objects/v1/external-dynamic-lists"),
+                json!({"folder": "All", "name": "e", "type": {"ip": {
+                    "url": "https://feeduser:Ed1-pw77@feeds.example/l.txt?token=Tk9-zz8812"}}}),
+                "cannot reach feeduser:Ed1-pw77@feeds.example (token=Tk9-zz8812)".to_string(),
+                vec!["Ed1-pw77", "Tk9-zz8812"],
+            ),
+        ];
+        for (url, sent, message, secrets) in cases {
+            let body = json!({"_errors": [{"code": "API_I00013", "message": (message),
+                "details": {}}]})
+            .to_string();
+            for level in 1..=3 {
+                let out = Shared::default();
+                let sink = Sink::to(Box::new(out.clone()), level, "");
+                let answers = VecDeque::from([Response {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: body.clone().into_bytes(),
+                }]);
+                let t = Traced::new(Canned(M::new(answers)), Some(sink));
+                let req = Request::post(&url)
+                    .header("Authorization", "Bearer tok-1")
+                    .json(&sent);
+                t.send(&req).unwrap();
+                let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+                for secret in &secrets {
+                    assert!(
+                        !text.contains(secret),
+                        "level {level}: the trace holds {secret}: {text}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Item 58: a create now carries the text of a converted secret. The
     /// trace finds what the request sent by key NAME (`sent_secrets`), and
     /// two registry secret paths end in a key with none of `SECRET_WORDS`:
@@ -2638,7 +2716,9 @@ mod rev58_mut {
         let mut hidden = Vec::new();
         sent_secrets(&sent, false, &mut hidden);
         hidden.sort();
-        assert_eq!(hidden, ["abcd", "x"]);
+        // Since the review of item 59 a value under `secret` is hidden
+        // whatever its length.
+        assert_eq!(hidden, ["abc", "abcd", "x"]);
         let mut under = Vec::new();
         sent_secrets(&json!(["abcd", "abc"]), true, &mut under);
         assert_eq!(under, ["abcd"]);

@@ -1433,6 +1433,11 @@ pub fn pull(
                         read_secrets_by_id(client, c, &mut items, &mut secrets_read)
                             .with_context(|| format!("export folder `{shown}`"))?;
                     }
+                    if keep_secrets {
+                        for item in &mut items {
+                            snapshot::encode_listed_secrets(item, c.secrets);
+                        }
+                    }
                     if let Some(keys) = keys_read.as_mut() {
                         // What the export leaves out anyway is not asked.
                         let shipped = |item: &Value| unwritten.is_some_and(|s| s.folder_item(item));
@@ -1731,6 +1736,11 @@ pub fn pull(
                     if keep_secrets {
                         read_secrets_by_id(client, c, &mut items, &mut secrets_read)
                             .with_context(|| format!("export snippet `{shown}`"))?;
+                    }
+                    if keep_secrets {
+                        for item in &mut items {
+                            snapshot::encode_listed_secrets(item, c.secrets);
+                        }
                     }
                     if let Some(keys) = keys_read.as_mut() {
                         keys.read(client, c, &mut items, &|_| false)

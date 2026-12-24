@@ -169,8 +169,8 @@ mislead.
   covered. An entry of the folder listing with a serial number, a model, or
   the device-only flag is never taken for a folder, whatever its type.
 - Of the settings, deployment, and mobile agent collections, eight are never
-  written at all, a mobile authentication setting is never created, and an
-  agent profile is in practice never updated (see [Settings
+  written at all and a mobile authentication setting is never created
+  (see [Settings
 and other shapes](collections.md#settings-and-other-shapes)). A snapshot made before 2026-12-14 holds the id of a remote
   network inside each site, and `diff` shows such a site as modified until
   it is exported again.
@@ -220,11 +220,11 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   settings, and traffic steering rules is kept and compared, and `import`
   never changes it. That the listing order is the order they are matched in
   was not checked.
-- Every app setting of an agent profile except `connect-method` and
-  `tunnel-mtu` is exported as `<secret not exported>`, because the API spec
-  does not say which other settings hold a passcode. An agent profile with
-  any other app setting is therefore never created or updated by `import`,
-  and `diff` cannot see a change in such a setting.
+- A text the API lists at a secret field (an app setting of an agent
+  profile, a header value of an HTTP server profile) is kept in an export
+  and sent back as it was listed. A mask of asterisks is the only listed
+  form scmuggler knows not to be the secret; if the API shows a hidden
+  secret in another way, that text would be kept and sent as the secret.
 - `probe` asks the collections of the standard kind only.
 - The settings, deployment, and mobile agent collections were read on one
   lab tenant that has those products. A tenant that answers one of them with

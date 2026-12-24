@@ -93,8 +93,8 @@ What the lab tenant showed for these collections:
   An entry that only the tenant has is not deleted while the snapshot has an
   entry the tenant lacks in that folder; the plan prints a `?` line for it
   instead.
-- The API fills a new agent profile with app settings. A snapshot hides
-  their values, so `import` does not update such a profile.
+- The API fills a new agent profile with app settings, which a snapshot
+  holds like every other value at a secret field.
 - A new entry of an ordered list (agent profiles, tunnel profiles,
   authentication settings, traffic steering rules) lands at the end.
 - `bgp-routing` is sent without `outbound_routes_for_services` when that
@@ -112,7 +112,9 @@ What the lab tenant showed for these collections:
 
 These fields hold a secret. A value the API lists in its stored form
 (`-AQ==...`) is kept, and so is the password hash of a local user. Any
-other value there is written as `<secret not exported>`:
+other text the API lists there is kept as plain text in a form of its own
+(`scmx1-` and hex digits), and `import` sends it back. A mask of asterisks
+and anything that is no text is written as `<secret not exported>`:
 
 | Collection | Fields |
 |---|---|

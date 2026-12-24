@@ -478,7 +478,11 @@ pub fn plain(text: &str) -> String {
 
 /// The text of a secret in the plain form, or `None`.
 pub fn plain_text(v: &Value) -> Option<String> {
-    unhexed(v, PLAIN_PREFIX)
+    // The bare prefix is the empty text.
+    match v.as_str() == Some(PLAIN_PREFIX) {
+        true => Some(String::new()),
+        false => unhexed(v, PLAIN_PREFIX),
+    }
 }
 
 /// True when `v` holds a string in the plain form anywhere but at a
@@ -497,20 +501,69 @@ pub fn plain_outside_secrets(v: &Value, secrets: &[&str]) -> bool {
     any_plain(&rest)
 }
 
-/// Puts the text in place of every string of `v` in the plain form, as a
-/// request carries it, and adds each text to `texts`.
-pub fn decode_plain(v: &mut Value, texts: &mut Vec<String>) {
-    match v {
-        Value::String(_) => {
-            if let Some(text) = plain_text(v) {
-                texts.push(text.clone());
-                *v = Value::from(text);
+/// The parts of a URL that are a credential by themselves: its user info,
+/// the password in it, and the value of each query parameter that
+/// `scope::is_credential_name` takes for one. A server can name one of
+/// them in an answer without the whole URL.
+pub fn url_secrets(url: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let Some((_, rest)) = url.split_once("://") else {
+        return parts;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if let Some((info, _)) = rest[..end].rsplit_once('@') {
+        parts.push(info.to_string());
+        parts.extend(
+            info.split_once(':')
+                .map(|(_, password)| password.to_string()),
+        );
+    }
+    let query = rest.split_once('?').map_or("", |(_, q)| q);
+    for pair in query.split(['&', '#', ';']) {
+        if let Some((name, value)) = pair.split_once('=') {
+            if crate::scope::is_credential_name(name) {
+                parts.push(value.to_string());
             }
         }
-        Value::Array(members) => members.iter_mut().for_each(|m| decode_plain(m, texts)),
-        Value::Object(map) => map.values_mut().for_each(|m| decode_plain(m, texts)),
-        _ => {}
     }
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+/// Key names that mark a value as a secret whatever its length, for
+/// hiding what a request carried in a server's answer.
+pub const SECRET_KEY_WORDS: [&str; 6] = ["secret", "pass", "psk", "community", "credential", "key"];
+
+/// Puts the text in place of every string of `v` in the plain form, as a
+/// request carries it, and adds to `texts` each text to hide in the
+/// server's answer: any text under a key named like a secret, and a text
+/// of eight or more characters under any other key. A short value of
+/// another field (`no`, `1`: an app setting, a parameter) is no secret,
+/// and hiding it would hide most of an error text.
+pub fn decode_plain(v: &mut Value, texts: &mut Vec<String>) {
+    fn walk(v: &mut Value, named: bool, texts: &mut Vec<String>) {
+        match v {
+            Value::String(_) => {
+                if let Some(text) = plain_text(v) {
+                    texts.extend(url_secrets(&text));
+                    if named || text.len() >= 8 {
+                        texts.push(text.clone());
+                    }
+                    *v = Value::from(text);
+                }
+            }
+            Value::Array(members) => members.iter_mut().for_each(|m| walk(m, named, texts)),
+            Value::Object(map) => {
+                for (key, inner) in map.iter_mut() {
+                    let lower = key.to_lowercase();
+                    let secret = SECRET_KEY_WORDS.iter().any(|word| lower.contains(word));
+                    walk(inner, named || secret, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(v, false, texts);
 }
 
 fn unhexed(v: &Value, prefix: &str) -> Option<String> {
@@ -1573,7 +1626,12 @@ const URL_SUFFIX: &str = "@url";
 fn secret_here(pattern: &str, path: &[&str], owner: Option<&str>, v: &Value) -> bool {
     fn holds_secret_url(v: &Value) -> bool {
         match v {
-            Value::String(url) => url == SECRET_PLACEHOLDER || crate::scope::is_secret_url(url),
+            // A URL an export kept is in the plain form.
+            Value::String(url) => {
+                url == SECRET_PLACEHOLDER
+                    || crate::scope::is_secret_url(url)
+                    || plain_text(v).is_some()
+            }
             Value::Array(members) => members.iter().any(holds_secret_url),
             Value::Object(map) => map.values().any(holds_secret_url),
             _ => false,
@@ -1631,6 +1689,72 @@ fn hide_below<'a>(
         }
         _ => {}
     }
+}
+
+/// Puts every text the API listed at a `secrets` path of `v` into the
+/// plain form, so that an export keeps it and an import sends it back: a
+/// header value of an HTTP server profile, an app setting of an agent
+/// profile, a URL with a credential. A secret in the stored form, a
+/// password hash, a key, the placeholder, and a mask of
+/// asterisks (how the API shows a secret it does not give out, seen live
+/// for a local user) are left as they are, and so is anything that is no
+/// string.
+pub fn encode_listed_secrets(v: &mut Value, secrets: &[&str]) {
+    fn encode(v: &mut Value) {
+        // An empty text is a value like any other. A text that looks
+        // like one of scmuggler's own forms is a text too, and is wrapped,
+        // so that it comes back as it was listed.
+        // A mask is a run of one character that is no letter or digit:
+        // asterisks (seen live), or the bullets a UI shows.
+        let mask = |text: &str| {
+            let mut chars = text.chars();
+            chars
+                .next()
+                .is_some_and(|first| !first.is_alphanumeric() && chars.all(|c| c == first))
+        };
+        let listed = v
+            .as_str()
+            .is_some_and(|text| text != SECRET_PLACEHOLDER && !mask(text));
+        let as_stored = is_stored_secret(v) || is_password_hash(v) || holds_key_block(v);
+        if listed && !as_stored {
+            *v = Value::from(plain(v.as_str().unwrap_or_default()));
+        }
+    }
+    fn walk<'a>(v: &'a mut Value, path: &mut Vec<&'a str>, secrets: &[&str], owner: Option<&str>) {
+        if !path.is_empty() && secrets.iter().any(|s| secret_here(s, path, owner, v)) {
+            match v {
+                Value::Array(members) => members.iter_mut().for_each(encode),
+                _ => encode(v),
+            }
+            return;
+        }
+        match v {
+            Value::Object(map) => {
+                let name = name_of(map);
+                for (k, child) in map.iter_mut() {
+                    path.push(k);
+                    walk(child, path, secrets, name.as_deref());
+                    path.pop();
+                }
+            }
+            Value::Array(members) => {
+                for m in members {
+                    walk(m, path, secrets, owner);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !secrets.is_empty() {
+        walk(v, &mut Vec::new(), secrets, None);
+    }
+}
+
+/// The values at the `secrets` paths of `v`, in walk order.
+pub fn secret_values(v: &Value, secrets: &[&str]) -> Vec<Value> {
+    let mut found = Vec::new();
+    secret_places(v, secrets, &mut |at| found.push(at.clone()));
+    found
 }
 
 /// Puts `SECRET_PLACEHOLDER` in place of every value at a `secrets` path of
@@ -1851,9 +1975,18 @@ pub fn shown_pair(before: &Value, after: &Value) -> (Value, Value) {
     let (mut old, mut new) = (Vec::new(), Vec::new());
     stored_by_place(before, &mut Vec::new(), &mut old);
     stored_by_place(after, &mut Vec::new(), &mut new);
+    // The secrets of each place of the old side, so that an object with
+    // many of them is printed in linear time.
+    let mut at: std::collections::HashMap<_, Vec<_>> = std::collections::HashMap::new();
+    for (place, secret) in &old {
+        at.entry(place).or_default().push(secret);
+    }
     let changed: Vec<bool> = new
         .iter()
-        .map(|(place, secret)| old.iter().any(|(p, s)| p == place && s != secret))
+        .map(|(place, secret)| {
+            at.get(place)
+                .is_some_and(|secrets| secrets.iter().any(|s| *s != secret))
+        })
         .collect();
     let mut index = 0;
     let mut out = after.clone();
@@ -6322,5 +6455,184 @@ mod rev58_mut {
         let placed = json!({"name": "x", "tag": ["a"],
             "server": [{"name": "a", "secret": (plain("fine"))}]});
         assert!(!plain_outside_secrets(&placed, SECRETS));
+    }
+}
+
+/// Security review of item 59: texts the API lists at a secret path.
+#[cfg(test)]
+mod rev59_sec {
+    use super::*;
+    use crate::json::json;
+
+    const SECRETS: &[&str] = &["format.*.headers.value"];
+
+    fn profile(value: &str) -> Value {
+        json!({"name": "hook", "format": {"system": {
+            "headers": [{"name": "X-Key", "value": value}]}}})
+    }
+
+    /// A listed text that happens to have the plain form (`scmx1-` and an
+    /// even run of hex of UTF-8 bytes) is left as it is, so the snapshot
+    /// holds it as the plain form of ANOTHER text, and a write sends that
+    /// other text (`decode_plain`): here `hi` for the listed `scmx1-6869`.
+    /// The plan shows `<secret>` either way.
+    #[test]
+    fn rev59_sec_a_listed_text_in_the_plain_form_is_sent_back_as_it_was_listed() {
+        for listed in ["scmx1-6869", "scmx1-00", "scmx1-c3bc"] {
+            let mut v = profile(listed);
+            encode_listed_secrets(&mut v, SECRETS);
+            let kept = &v["format"]["system"]["headers"][0]["value"];
+            let mut wire = v.clone();
+            decode_plain(&mut wire, &mut Vec::new());
+            assert_eq!(
+                wire["format"]["system"]["headers"][0]["value"], listed,
+                "a write would send another text than the tenant listed (kept as {kept:?})"
+            );
+        }
+    }
+
+    /// A mask of asterisks is the only mask that is not taken for the
+    /// secret. Bullets, which is how a UI masks a password, are kept and
+    /// would be sent to another tenant as the secret, with `<secret>` in
+    /// the plan and no word about it.
+    #[test]
+    fn rev59_sec_a_mask_of_bullets_is_not_kept_as_the_secret() {
+        for mask in [
+            "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}",
+            "\u{25cf}\u{25cf}\u{25cf}\u{25cf}",
+        ] {
+            let mut v = profile(mask);
+            encode_listed_secrets(&mut v, SECRETS);
+            let kept = canonicalize_keeping(
+                vec![v],
+                crate::client::collection_named("http-server-profiles")
+                    .unwrap()
+                    .1,
+                true,
+            );
+            assert_eq!(
+                kept[0]["format"]["system"]["headers"][0]["value"], SECRET_PLACEHOLDER,
+                "the mask {mask:?} is kept as a secret"
+            );
+        }
+    }
+
+    /// `shown_pair` looks every masked string of the new side up in a list
+    /// of the old side's. Until item 59 an object held a handful of stored
+    /// secrets; now every listed header value or app setting is one, so an
+    /// update of an object with many of them prints in quadratic time
+    /// (20,000 entries: 2.4 s in a debug build, 100,000: about a minute).
+    #[test]
+    fn rev59_sec_a_printed_update_with_many_listed_secrets_is_linear() {
+        let headers: Vec<Value> = (0..40_000)
+            .map(|i| json!({"name": (format!("h{i}")), "value": (plain(&format!("v{i}")))}))
+            .collect();
+        let v = json!({"name": "x", "format": {"system": {"headers": (Value::Array(headers))}}});
+        let started = std::time::Instant::now();
+        let _ = shown_pair(&v, &v);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
+    }
+}
+
+/// Mutation review of item 59 (texts the API lists at a secret field):
+/// what `encode_listed_secrets` puts into the plain form and what it
+/// leaves alone.
+#[cfg(test)]
+mod rev59_mut {
+    use super::*;
+    use crate::json::json;
+
+    /// A URL with a credential at an `@url` path is kept in the plain
+    /// form, and the place still counts as a secret place afterwards. A
+    /// URL without a credential stays as it is.
+    #[test]
+    fn rev59_mut_a_kept_url_is_still_a_secret_place() {
+        const SECRETS: &[&str] = &["type.*.url@url"];
+        let url = "https://user:invented-pw@lists.example/a.txt";
+        let mut v = json!({"name": "l", "type": {"ip": {"url": url}}});
+        encode_listed_secrets(&mut v, SECRETS);
+        let kept = v["type"]["ip"]["url"].clone();
+        assert_eq!(plain_text(&kept).as_deref(), Some(url));
+        assert_eq!(secret_values(&v, SECRETS), vec![kept]);
+        assert!(!plain_outside_secrets(&v, SECRETS));
+        hide_secret_values(&mut v, SECRETS);
+        assert_eq!(v["type"]["ip"]["url"], Value::from(SECRET_PLACEHOLDER));
+
+        let harmless = "https://lists.example/a.txt";
+        let mut v = json!({"name": "l", "type": {"ip": {"url": harmless}}});
+        encode_listed_secrets(&mut v, SECRETS);
+        assert_eq!(v["type"]["ip"]["url"], Value::from(harmless));
+    }
+
+    /// The placeholder, a mask, and anything that is no text are left as
+    /// they are. Since the reviews of item 59 an empty text and a text
+    /// that looks like one of scmuggler's own forms are texts like any
+    /// other and are wrapped.
+    #[test]
+    fn rev59_mut_only_a_listed_text_is_put_into_the_plain_form() {
+        const SECRETS: &[&str] = &["secret"];
+        let made = new_password(&[7; 16]);
+        let typed = supplied("invented passphrase");
+        let left = [
+            Value::from(SECRET_PLACEHOLDER),
+            Value::from("*"),
+            Value::from("********"),
+            Value::Null,
+            json!(5),
+            json!(true),
+            json!({"k": "text"}),
+        ];
+        for value in left {
+            let mut v = json!({"name": "n", "secret": (value.clone())});
+            encode_listed_secrets(&mut v, SECRETS);
+            assert_eq!(v["secret"], value, "{value:?}");
+        }
+        for text in [
+            "a*b",
+            "*x",
+            "x*",
+            "listed text",
+            "",
+            made.as_str(),
+            typed.as_str(),
+        ] {
+            let mut v = json!({"name": "n", "secret": text});
+            encode_listed_secrets(&mut v, SECRETS);
+            assert_eq!(v["secret"], Value::from(plain(text)), "{text}");
+            assert_eq!(v["name"], Value::from("n"));
+        }
+    }
+
+    /// Each text of a list at a secret path is put into the plain form on
+    /// its own, and a mask among them stays.
+    #[test]
+    fn rev59_mut_the_texts_of_a_list_at_a_secret_path_are_kept_one_by_one() {
+        let mut v = json!({"name": "n", "keys": ["one", "********", "two"]});
+        encode_listed_secrets(&mut v, &["keys"]);
+        assert_eq!(
+            v["keys"],
+            json!([(plain("one")), "********", (plain("two"))])
+        );
+    }
+
+    /// In a list of name and value pairs with allowed names, the value of
+    /// an allowed entry and every name stay as listed, and the value of
+    /// any other entry is put into the plain form.
+    #[test]
+    fn rev59_mut_an_allowed_entry_of_a_name_and_value_list_stays_as_listed() {
+        const SECRETS: &[&str] = &["gp_app_config.config.value@!connect-method,tunnel-mtu"];
+        let mut v = json!({"name": "p", "gp_app_config": {"config": [
+            {"name": "connect-method", "value": "user-logon"},
+            {"name": "uninstall", "value": "allowed"}
+        ]}});
+        encode_listed_secrets(&mut v, SECRETS);
+        assert_eq!(
+            v["gp_app_config"]["config"],
+            json!([
+                {"name": "connect-method", "value": "user-logon"},
+                {"name": "uninstall", "value": (plain("allowed"))}
+            ])
+        );
     }
 }

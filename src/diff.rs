@@ -4296,9 +4296,28 @@ fn differ(place: &Place, a: &Value, b: &Value) -> bool {
     // A secret a converted snapshot holds as plain text cannot be compared
     // with what a tenant lists in its place, so the secret fields are no
     // part of the comparison of such a pair.
+    // The same holds for a text an export kept against a snapshot from
+    // before such texts were kept. Two plain texts are compared.
     let plain = |v: &Value| snapshot::plain_outside_secrets(v, &[]);
     if plain(a) || plain(b) {
         let secrets = secret_paths(place);
+        let (at_a, at_b) = (
+            snapshot::secret_values(a, secrets),
+            snapshot::secret_values(b, secrets),
+        );
+        let hidden = |v: &Value| v.as_str() == Some(snapshot::SECRET_PLACEHOLDER);
+        let unknown = |x: &Value, y: &Value| {
+            (hidden(x) && snapshot::plain_text(y).is_some())
+                || (hidden(y) && snapshot::plain_text(x).is_some())
+        };
+        if at_a.len() != at_b.len()
+            || at_a
+                .iter()
+                .zip(&at_b)
+                .any(|(x, y)| x != y && !unknown(x, y))
+        {
+            return true;
+        }
         let (mut a, mut b) = (a.clone(), b.clone());
         snapshot::hide_secret_values(&mut a, secrets);
         snapshot::hide_secret_values(&mut b, secrets);
@@ -10718,5 +10737,77 @@ mod rev52_mut {
             )),
             "{text}"
         );
+    }
+}
+
+/// Mutation review of item 59 (texts the API lists at a secret field): the
+/// pairwise comparison of the secret places in `differ`.
+#[cfg(test)]
+mod rev59_mut {
+    use super::*;
+    use crate::json::json;
+
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+
+    fn place() -> Place {
+        Place {
+            folder: "Mid".to_string(),
+            collection: "http-server-profiles",
+            scope: Scope::Folder,
+        }
+    }
+
+    fn profile(address: &str, first: &str, second: &str) -> Value {
+        json!({"name": "hook", "server": [{"name": "s1", "address": address}],
+               "format": {"system": {"headers": [
+                   {"name": "A", "value": first},
+                   {"name": "B", "value": second}]}}})
+    }
+
+    fn kept(text: &str) -> String {
+        snapshot::plain(text)
+    }
+
+    /// Two objects with the same kept texts that differ outside the secret
+    /// places differ.
+    #[test]
+    fn rev59_mut_a_change_outside_the_secret_places_is_still_a_difference() {
+        let (one, two) = (kept("one"), kept("two"));
+        let a = profile("192.0.2.5", &one, &two);
+        let b = profile("192.0.2.9", &one, &two);
+        assert!(differ(&place(), &a, &b));
+    }
+
+    /// One changed text among equal ones is a difference.
+    #[test]
+    fn rev59_mut_one_changed_text_among_equal_ones_is_a_difference() {
+        let (one, two, three) = (kept("one"), kept("two"), kept("three"));
+        let a = profile("192.0.2.5", &one, &two);
+        let b = profile("192.0.2.5", &one, &three);
+        assert!(differ(&place(), &a, &b));
+        assert!(differ(&place(), &b, &a));
+    }
+
+    /// The placeholder against a kept text is no difference on either
+    /// side, also next to a place that holds the same text on both sides.
+    #[test]
+    fn rev59_mut_the_placeholder_against_a_kept_text_is_no_difference_either_way() {
+        let (one, two) = (kept("one"), kept("two"));
+        let older = profile("192.0.2.5", &one, snapshot::SECRET_PLACEHOLDER);
+        let newer = profile("192.0.2.5", &one, &two);
+        assert!(!differ(&place(), &older, &newer));
+        assert!(!differ(&place(), &newer, &older));
+    }
+
+    /// The placeholder against a value that is no kept text is a
+    /// difference in an object that holds a kept text elsewhere.
+    #[test]
+    fn rev59_mut_the_placeholder_against_another_form_is_a_difference() {
+        let one = kept("one");
+        let a = profile("192.0.2.5", &one, snapshot::SECRET_PLACEHOLDER);
+        let b = profile("192.0.2.5", &one, STORED);
+        assert!(differ(&place(), &a, &b));
+        assert!(differ(&place(), &b, &a));
     }
 }

@@ -135,9 +135,10 @@ in these runs. Lower the number if you see `retrying` lines.
 
 A snapshot holds the secrets the API lists in its stored, encrypted form,
 the password hashes of local users, and what the API lists at the secret
-fields of tenant-level products (see [Secrets](#secrets)). Any other value
-in a secret field of a folder or snippet object is written as
-`<secret not exported>`. [Collections](collections.md) says which fields
+fields of tenant-level products (see [Secrets](#secrets)). Any other text
+the API lists in a secret field of a folder or snippet object is kept too,
+as plain text in a form of its own; a mask of asterisks and a value that is
+no text are written as `<secret not exported>`. [Collections](collections.md) says which fields
 are secret fields.
 
 An export of every folder also reads the config that belongs to no folder.
@@ -366,6 +367,14 @@ sent it back. So a snapshot can restore them:
 - `import` creates and updates objects that hold a secret and sends the
   stored form. The plan says how many operations do so.
 
+Some fields are treated as secret although the API lists their value as
+plain text: the header and parameter values and the URL format of an HTTP
+server profile, the app settings of an agent profile, and a URL with a
+credential in it. An export keeps such a text in a form of its own (`scmx1-`
+and hex digits), `diff` compares it and shows `<secret>`, and `import` sends
+the text back. On a lab tenant an HTTP server profile that was exported,
+deleted, and imported again had the same header value.
+
 Two more kinds of secret are in a snapshot and are not sent back by
 `import`:
 
@@ -430,8 +439,9 @@ What is not exported:
   IPsec profile is one: the lab tenant answered `null` for it in the
   listing, in the answer by id, and in the answer to the create that set
   it. A listing that only flags a secret (`has_password`) is another.
-- Any other value at a secret field of a folder or snippet object, which
-  becomes `<secret not exported>`.
+- A value at a secret field of a folder or snippet object that the API
+  shows as asterisks, or that is no text, which becomes
+  `<secret not exported>`.
 - The private key of a certificate whose key the API refuses to export.
   The export warns with the count, and the certificate itself is in
   `certificates.yaml`.

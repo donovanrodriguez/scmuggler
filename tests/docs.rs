@@ -867,3 +867,24 @@ fn rev40v_bug_claude_md_states_the_new_meaning_of_v() {
         assert!(!text.contains(stale), "CLAUDE.md still says: {stale}");
     }
 }
+
+/// Bug review of item 59: since that item a text the API lists at a secret
+/// field is kept and sent back, so the docs may not still say that any
+/// other value there is hidden or that an agent profile is never updated.
+#[test]
+fn rev59_bug_the_docs_no_longer_say_that_a_listed_text_is_hidden() {
+    let flat = |file: &str| read(file).split_whitespace().collect::<Vec<_>>().join(" ");
+    let commands = flat("docs/commands.md");
+    for stale in [
+        "Any other value in a secret field of a folder or snippet object is written as `<secret not exported>`",
+        "Any other value at a secret field of a folder or snippet object, which becomes `<secret not exported>`",
+    ] {
+        assert!(!commands.contains(stale), "docs/commands.md still says: {stale}");
+    }
+    let limitations = flat("docs/limitations.md");
+    let stale = "agent profile is in practice never updated";
+    assert!(
+        !limitations.contains(stale),
+        "docs/limitations.md still says: {stale}"
+    );
+}

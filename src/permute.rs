@@ -4434,7 +4434,7 @@ mod secrets52 {
         sim.seed(
             "bgp-auth-profiles",
             Home::folder("Mid"),
-            &json!({"name": "typed", "secret": "plain text"}),
+            &json!({"name": "typed", "secret": "********"}),
         );
         sim
     }
@@ -4573,7 +4573,7 @@ mod secrets52 {
         sim.seed(
             "ike-gateways",
             Home::folder("Mid"),
-            &json!({"name": "gw", "authentication": {"pre_shared_key": {"key": "typed by hand"}}}),
+            &json!({"name": "gw", "authentication": {"pre_shared_key": {"key": "********"}}}),
         );
         sim.seed(
             "ipsec-tunnels",
@@ -7146,7 +7146,7 @@ mod rev52_bugs {
         sim.seed(
             "bgp-auth-profiles",
             Home::folder("Mid"),
-            &json!({"name": "u", "secret": "typed by hand"}),
+            &json!({"name": "u", "secret": "********"}),
         );
         let kept = base.join("kept");
         let mut client = sim.client().with_stored_secrets(true);
@@ -8615,5 +8615,270 @@ mod rev56_mut {
             "{text}"
         );
         assert!(!text.contains("place: folder"), "{text}");
+    }
+}
+
+/// Item 59: a text the API lists at a secret field (a header value of an
+/// HTTP server profile) is kept by an export and sent back by an import.
+#[cfg(test)]
+mod listed59 {
+    use super::*;
+
+    const HTTP: &str = "http-server-profiles";
+    const VALUE: &str = "Bearer invented-header-value";
+
+    fn profile(value: &str) -> Value {
+        json!({"name": "hook", "server": [{"name": "s1", "address": "192.0.2.5"}],
+               "format": {"system": {"headers": [{"name": "Authorization", "value": value}]}}})
+    }
+
+    fn source(value: &str) -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(HTTP, Home::folder("Mid"), &profile(value));
+        sim
+    }
+
+    fn export_keeping(sim: &Sim, out: &Path, keep: bool) {
+        let mut client = sim.client().with_stored_secrets(keep);
+        export::export_of(&mut client, TSG, out, &[], &[]).unwrap();
+    }
+
+    fn file(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("Mid").join(format!("{HTTP}.yaml"))).unwrap()
+    }
+
+    /// The export holds the value in the plain form and never as text, the
+    /// snapshot matches its tenant, and an import into a tenant without
+    /// the profile sends the text and shows none of it.
+    #[test]
+    fn a_listed_value_is_kept_and_sent_back() {
+        let base = Scratch::new("listed59-roundtrip");
+        let sim = source(VALUE);
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        let text = file(&kept);
+        assert!(text.contains(snapshot::PLAIN_PREFIX), "{text}");
+        assert!(!text.contains("invented-header-value"), "{text}");
+        assert!(diff_of(&kept, &sim).contains("no differences"));
+
+        let target = sim.emptied();
+        let done = import_into(&target, &kept, true);
+        assert!(!done.out.contains("invented-header-value"), "{}", done.out);
+        assert!(!done.out.contains(snapshot::PLAIN_PREFIX), "{}", done.out);
+        assert!(done.out.contains("value: <secret>"), "{}", done.out);
+        let stored = target.objects();
+        let hook = stored.iter().find(|o| o.value["name"] == "hook").unwrap();
+        assert_eq!(hook.value["format"]["system"]["headers"][0]["value"], VALUE);
+        assert!(diff_of(&kept, &target).contains("no differences"));
+    }
+
+    /// A value that changed in the tenant is a difference, and the diff
+    /// shows neither value.
+    #[test]
+    fn a_changed_value_is_a_difference_that_shows_no_value() {
+        let base = Scratch::new("listed59-changed");
+        let sim = source(VALUE);
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        let other = source("Bearer another-invented-value");
+        let text = diff_of(&kept, &other);
+        assert!(text.contains("M Mid/http-server-profiles/hook"), "{text}");
+        assert!(!text.contains("invented"), "{text}");
+        assert!(!text.contains(snapshot::PLAIN_PREFIX), "{text}");
+    }
+
+    /// A snapshot from before such values were kept holds the placeholder
+    /// in their place. It still matches its tenant, and an export without
+    /// secrets still holds the placeholder.
+    #[test]
+    fn a_snapshot_with_the_placeholder_still_matches_its_tenant() {
+        let base = Scratch::new("listed59-older");
+        let sim = source(VALUE);
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        let path = kept.join("Mid").join(format!("{HTTP}.yaml"));
+        let text = file(&kept);
+        let form = snapshot::plain(VALUE);
+        assert!(text.contains(&form), "{text}");
+        std::fs::write(
+            &path,
+            text.replace(&form, &format!("\"{}\"", snapshot::SECRET_PLACEHOLDER)),
+        )
+        .unwrap();
+        assert!(diff_of(&kept, &sim).contains("no differences"));
+        let hidden = base.join("hidden");
+        export_keeping(&sim, &hidden, false);
+        let text = file(&hidden);
+        assert!(text.contains(snapshot::SECRET_PLACEHOLDER), "{text}");
+        assert!(!text.contains(snapshot::PLAIN_PREFIX), "{text}");
+    }
+
+    /// A mask of asterisks, which is how the API shows a secret it does
+    /// not give out, is never taken for the secret.
+    #[test]
+    fn a_mask_is_never_kept_as_a_value() {
+        let base = Scratch::new("listed59-mask");
+        let sim = source("********");
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        let text = file(&kept);
+        assert!(text.contains(snapshot::SECRET_PLACEHOLDER), "{text}");
+        assert!(
+            !text.contains(snapshot::PLAIN_PREFIX) && !text.contains("****"),
+            "{text}"
+        );
+    }
+
+    /// Security review of item 59: a header value the tenant lists as
+    /// `scmx1-6869` is a text like any other. The export leaves it as it
+    /// is, the snapshot then reads as the plain form of `hi`, and the
+    /// import writes `hi` into the target while the plan shows `<secret>`.
+    #[test]
+    fn rev59_sec_a_listed_value_in_the_plain_form_reaches_the_target_unchanged() {
+        let base = Scratch::new("rev59-sec-lookalike");
+        let listed = "scmx1-6869";
+        let sim = source(listed);
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        let target = sim.emptied();
+        let done = import_into(&target, &kept, true);
+        let stored = target.objects();
+        let hook = stored.iter().find(|o| o.value["name"] == "hook");
+        let value = hook.map(|h| h.value["format"]["system"]["headers"][0]["value"].clone());
+        assert!(
+            value.is_none() || value == Some(Value::from(listed)),
+            "the target got {value:?} for the listed {listed:?}: {}",
+            done.out
+        );
+    }
+}
+
+/// Bug review of item 59.
+#[cfg(test)]
+mod rev59_bugs {
+    use super::*;
+
+    const HTTP: &str = "http-server-profiles";
+    const VALUE: &str = "Bearer invented-header-value";
+
+    fn profile(value: &str) -> Value {
+        json!({"name": "hook", "server": [{"name": "s1", "address": "192.0.2.5"}],
+               "format": {"system": {"headers": [{"name": "Authorization", "value": value}]}}})
+    }
+
+    fn source(value: &str) -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(HTTP, Home::folder("Mid"), &profile(value));
+        sim
+    }
+
+    fn export_keeping(sim: &Sim, out: &Path) {
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, out, &[], &[]).unwrap();
+    }
+
+    fn header_of(sim: &Sim) -> Value {
+        let stored = sim.objects();
+        let hook = stored.iter().find(|o| o.value["name"] == "hook").unwrap();
+        hook.value["format"]["system"]["headers"][0]["value"].clone()
+    }
+
+    /// A header value that was cleared in the tenant is a difference: the
+    /// snapshot holds a text and the tenant an empty one.
+    #[test]
+    fn rev59_bug_a_value_cleared_in_the_tenant_is_a_difference() {
+        let base = Scratch::new("rev59-cleared");
+        let sim = source(VALUE);
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept);
+        let cleared = source("");
+        let text = diff_of(&kept, &cleared);
+        assert!(text.contains("M Mid/http-server-profiles/hook"), "{text}");
+        let plan = import_into(&cleared, &kept, false);
+        assert!(!plan.out.contains("nothing to do"), "{}", plan.out);
+    }
+
+    /// An empty header value is no hidden secret, so a profile that has
+    /// one is still created by an import.
+    #[test]
+    fn rev59_bug_a_profile_with_an_empty_value_is_still_imported() {
+        let base = Scratch::new("rev59-empty");
+        let sim = source("");
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept);
+        let target = sim.emptied();
+        let done = import_into(&target, &kept, true);
+        assert!(
+            target.objects().iter().any(|o| o.value["name"] == "hook"),
+            "{}",
+            done.out
+        );
+        assert_eq!(header_of(&target), "");
+    }
+
+    /// A text the tenant lists that happens to look like the plain form
+    /// comes back as the text it was.
+    #[test]
+    fn rev59_bug_a_listed_text_that_looks_like_the_plain_form_keeps_its_text() {
+        let base = Scratch::new("rev59-lookalike");
+        let sim = source("scmx1-41");
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept);
+        let target = sim.emptied();
+        let done = import_into(&target, &kept, true);
+        done.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}", done.out));
+        assert_eq!(header_of(&target), "scmx1-41", "{}", done.out);
+    }
+}
+
+/// Mutation review of item 59: the export of a snippet keeps a listed
+/// text too.
+#[cfg(test)]
+mod rev59_mut {
+    use super::*;
+
+    const HTTP: &str = "http-server-profiles";
+
+    fn profile(address: &str) -> Value {
+        json!({"name": "hook", "server": [{"name": "s1", "address": address}],
+               "format": {"system": {"headers": [
+                   {"name": "Authorization", "value": "Bearer invented-header-value"}]}}})
+    }
+
+    #[test]
+    fn rev59_mut_a_listed_value_of_a_snippet_object_is_kept() {
+        let base = Scratch::new("rev59-mut-snippet");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet(SNIPPET);
+        sim.seed(HTTP, Home::snippet(SNIPPET), &profile("192.0.2.5"));
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &kept, &[], &[]).unwrap();
+        let path = kept
+            .join(snapshot::snippet_dir(SNIPPET))
+            .join(format!("{HTTP}.yaml"));
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains(snapshot::PLAIN_PREFIX), "{text}");
+        assert!(!text.contains("invented-header-value"), "{text}");
+        assert!(diff_of(&kept, &sim).contains("no differences"));
+    }
+
+    /// A change outside the secret field of an object with a kept text is
+    /// reported, through an export and a diff against the tenant.
+    #[test]
+    fn rev59_mut_a_change_next_to_a_kept_value_is_reported() {
+        let base = Scratch::new("rev59-mut-next");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(HTTP, Home::folder("Mid"), &profile("192.0.2.5"));
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &kept, &[], &[]).unwrap();
+        let other = Sim::new(&[("All", ""), ("Mid", "All")]);
+        other.seed(HTTP, Home::folder("Mid"), &profile("192.0.2.9"));
+        let text = diff_of(&kept, &other);
+        assert!(text.contains("M Mid/http-server-profiles/hook"), "{text}");
+        assert!(!text.contains("invented"), "{text}");
     }
 }
