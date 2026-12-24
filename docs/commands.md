@@ -940,8 +940,7 @@ them have it, and the line names one of a predefined or read-only snippet
 first. The plan has one `?` line per such settings object that names where
 the tenant's object comes from and, for other content, shows the converted
 settings against the tenant's. A settings collection that scmuggler never
-writes (`ssl-decryption-settings`, `autoscale`, `url-admin-override`) keeps
-its never-written line. For a folder the
+writes (`url-admin-override`) keeps its never-written line. For a folder the
 plan creates, the listing of the nearest folder above it that the tenant
 has is used, and only when the tenant has that folder below the parent the
 conversion gives it. A converted object that names an object of the same

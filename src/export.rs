@@ -1429,6 +1429,16 @@ pub fn pull(
                         false => ids.record(c.name, name, &items),
                     }
                     let inferred = inferred_rules(&items, inferred, &is_marker);
+                    // The settings a folder holds as its own are listed
+                    // with the snippet their inherited form comes from
+                    // (seen live): without that key they are the folder's
+                    // own object and no copy of the snippet's.
+                    if c.address == client::Address::Folder {
+                        let here = attached.get(name).map(Vec::as_slice).unwrap_or_default();
+                        items
+                            .iter_mut()
+                            .for_each(|item| snapshot::own_settings(item, name, here));
+                    }
                     if keep_secrets {
                         read_secrets_by_id(client, c, &mut items, &mut secrets_read)
                             .with_context(|| format!("export folder `{shown}`"))?;
@@ -8345,6 +8355,37 @@ mod tests {
                 client::default_collections().count()
             );
         }
+
+        /// A pull takes the `snippet` key off the decryption settings a
+        /// folder holds as its own, which the API lists with the snippet
+        /// their inherited form comes from, and leaves the settings of the
+        /// folder that snippet is attached to as they are.
+        #[test]
+        fn rev61_mut_a_pull_stores_the_own_settings_of_a_folder_without_the_snippet() {
+            let c = "ssl-decryption-settings";
+            let out = scratch("rev61-own-settings");
+            let listing = listing_with_snippets(&[("All", "", &["default"]), ("Mid", "All", &[])]);
+            let (mut client, t) = client_for(&listing, Vec::new());
+            let page = |folder: &str, flag: bool| {
+                json!({"data": [{"folder": folder, "snippet": "default",
+                                 "ssl_decrypt": {"tcp_use_ts": flag}}],
+                       "limit": 200, "offset": 0, "total": 1})
+                .to_string()
+            };
+            t.respond_shaped_for(c, 200, &page("All", false))
+                .respond_shaped_for(c, 200, &page("Mid", true));
+
+            export_of(&mut client, "0", &out, &[], &[c]).unwrap();
+
+            assert_eq!(
+                read(&out.join("All").join(format!("{c}.yaml"))),
+                "- folder: All\n  snippet: default\n  ssl_decrypt:\n    tcp_use_ts: false\n"
+            );
+            assert_eq!(
+                read(&out.join("Mid").join(format!("{c}.yaml"))),
+                "- folder: Mid\n  ssl_decrypt:\n    tcp_use_ts: true\n"
+            );
+        }
     }
 
     mod item_20 {
@@ -13162,5 +13203,25 @@ mod rev54_mut {
             vec![bare.clone(), cert("z", NEW_KEY, NEW_PASS)],
         );
         assert_eq!(after, [bare, cert("z", OLD_KEY, OLD_PASS)]);
+    }
+
+    /// The settings a folder holds as its own lose the `snippet` key the
+    /// API lists them with; a copy of the snippet's settings keeps it.
+    #[test]
+    fn the_own_settings_of_a_folder_are_no_copy_of_a_snippet() {
+        let attached = ["default".to_string()];
+        let mut own = json!({"folder": "Mid", "snippet": "default", "ssl_decrypt": {}});
+        snapshot::own_settings(&mut own, "Mid", &[]);
+        assert_eq!(own, json!({"folder": "Mid", "ssl_decrypt": {}}));
+        let mut inherited = json!({"folder": "All", "snippet": "default", "ssl_decrypt": {}});
+        let before = inherited.clone();
+        snapshot::own_settings(&mut inherited, "Mid", &[]);
+        assert_eq!(inherited, before);
+        let mut of_snippet = json!({"folder": "All", "snippet": "default", "ssl_decrypt": {}});
+        snapshot::own_settings(&mut of_snippet, "All", &attached);
+        assert_eq!(of_snippet, before);
+        let mut plain = json!({"folder": "Mid", "ssl_decrypt": {}});
+        snapshot::own_settings(&mut plain, "Mid", &attached);
+        assert_eq!(plain, json!({"folder": "Mid", "ssl_decrypt": {}}));
     }
 }

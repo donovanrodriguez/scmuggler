@@ -83,7 +83,7 @@ snippets:
     name: office365
   - dir: rbi
     name: rbi
-tool_version: "0.1.0"
+tool_version: "0.2.0"
 tsg_id: "1234567890"
 ```
 

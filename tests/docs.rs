@@ -903,3 +903,20 @@ fn rev60_bug_the_docs_do_not_call_a_written_collection_never_written() {
         }
     }
 }
+
+/// Since item 61 the decryption and autoscale settings are written by
+/// their folder, so no user doc may still list them as never written.
+#[test]
+fn rev61_bug_no_doc_calls_the_folder_settings_never_written() {
+    for (file, text) in docs() {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for stale in [
+            "never writes (`ssl-decryption-settings`",
+            "never writes (`autoscale`",
+            "`ssl-decryption-settings` (never written)",
+            "`autoscale` (never written)",
+        ] {
+            assert!(!flat.contains(stale), "{file} still says: {stale}");
+        }
+    }
+}

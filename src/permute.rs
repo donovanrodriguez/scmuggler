@@ -9216,3 +9216,319 @@ mod rev60_mut {
         }
     }
 }
+
+/// Item 61: the settings a folder names (the decryption settings, the
+/// autoscale settings) are created, replaced, and deleted by their folder.
+#[cfg(test)]
+mod settings61 {
+    use super::*;
+
+    const SSL: &str = "ssl-decryption-settings";
+    const AUTOSCALE: &str = "autoscale";
+
+    fn tenant() -> Sim {
+        Sim::new(&[("All", ""), ("Mid", "All")])
+    }
+
+    fn ssl(flag: bool) -> Value {
+        json!({"ssl_decrypt": {"tcp_use_ts": flag}})
+    }
+
+    fn sent(sim: &Sim) -> Vec<(Method, String)> {
+        sim.written()
+            .iter()
+            .map(|w| (w.method, w.url.split("/v1/").nth(1).unwrap().to_string()))
+            .collect()
+    }
+
+    /// A folder's own settings are created with a `POST`, replaced with a
+    /// `PUT` on the collection path, and deleted with the folder in the
+    /// query, and the tenant matches the snapshot after each step.
+    #[test]
+    fn the_settings_of_a_folder_are_created_replaced_and_deleted() {
+        let base = Scratch::new("settings61");
+        let source = tenant();
+        source.seed(SSL, Home::folder("Mid"), &ssl(true));
+        source.seed(
+            AUTOSCALE,
+            Home::folder("Mid"),
+            &json!({"virtualization": {}}),
+        );
+        let dir = base.join("snap");
+        export_to(&source, &dir);
+
+        let target = tenant();
+        let run = import_into(&target, &dir, true);
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}", run.out));
+        let mut created = sent(&target);
+        created.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            created,
+            [
+                (Method::Post, AUTOSCALE.to_string()),
+                (Method::Post, SSL.to_string()),
+            ]
+        );
+        check_writes(&target);
+        assert!(diff_of(&dir, &target).ends_with("\nno differences\n"));
+
+        let changed = tenant();
+        changed.seed(SSL, Home::folder("Mid"), &ssl(false));
+        changed.seed(
+            AUTOSCALE,
+            Home::folder("Mid"),
+            &json!({"virtualization": {}}),
+        );
+        let run = import_into(&changed, &dir, true);
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}", run.out));
+        assert_eq!(sent(&changed), [(Method::Put, SSL.to_string())]);
+        let body = changed.written()[0].body.clone().unwrap();
+        assert_eq!(body["folder"], "Mid");
+        assert!(diff_of(&dir, &changed).ends_with("\nno differences\n"));
+
+        let empty = base.join("empty");
+        export_to(&tenant(), &empty);
+        let run = import_into(&changed, &empty, true);
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}", run.out));
+        let mut deleted = sent(&changed)[1..].to_vec();
+        deleted.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            deleted,
+            [
+                (Method::Delete, format!("{AUTOSCALE}?folder=Mid")),
+                (Method::Delete, format!("{SSL}?folder=Mid")),
+            ]
+        );
+        assert!(diff_of(&empty, &changed).ends_with("\nno differences\n"));
+    }
+
+    /// A snapshot of a version from before such settings were stored as a
+    /// folder's own object may lack settings the tenant had, so their
+    /// delete is not planned from it.
+    #[test]
+    fn an_older_snapshot_never_deletes_the_settings_of_a_folder() {
+        let base = Scratch::new("settings61-older");
+        let older = base.join("older");
+        export_to(&tenant(), &older);
+        let manifest = older.join("manifest.yaml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let now = format!("tool_version: \"{}\"\n", env!("CARGO_PKG_VERSION"));
+        assert!(text.contains(&now), "{text}");
+        std::fs::write(&manifest, text.replace(&now, "tool_version: \"0.1.0\"\n")).unwrap();
+        let target = tenant();
+        target.seed(SSL, Home::folder("Mid"), &ssl(true));
+        let run = import_into(&target, &older, true);
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}", run.out));
+        assert!(target.written().is_empty(), "{:?}", sent(&target));
+        assert!(
+            run.out.contains("did not store a folder's own settings"),
+            "{}",
+            run.out
+        );
+        assert!(snapshot::stores_own_settings("0.2.0") && snapshot::stores_own_settings("1.0.3"));
+        assert!(!snapshot::stores_own_settings("0.1.9") && !snapshot::stores_own_settings("x"));
+    }
+}
+
+/// Bug review of item 61.
+#[cfg(test)]
+mod rev61_bugs {
+    use super::*;
+
+    const SSL: &str = "ssl-decryption-settings";
+
+    /// Until item 61 an export stored the own decryption settings of a
+    /// folder as the API lists them, with `snippet: default` (a snapshot
+    /// that holds predefined content). Such a snapshot, compared with or
+    /// imported into the tenant it was taken from, must not report or
+    /// plan the delete of those very settings.
+    #[test]
+    fn rev61_bug_a_snapshot_from_before_item_61_does_not_delete_the_settings_it_holds() {
+        let base = Scratch::new("rev61-old-snapshot");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_predefined_snippet("default");
+        sim.attach("All", "default");
+        sim.seed(
+            SSL,
+            Home::folder("Mid"),
+            &json!({"ssl_decrypt": {"tcp_use_ts": true}}),
+        );
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        let file = dir.join("Mid").join(format!("{SSL}.yaml"));
+        let now = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(now, "- folder: Mid\n  ssl_decrypt:\n    tcp_use_ts: true\n");
+        // The form the export of before item 61 wrote for this object.
+        std::fs::write(
+            &file,
+            "- folder: Mid\n  snippet: default\n  ssl_decrypt:\n    tcp_use_ts: true\n",
+        )
+        .unwrap();
+        let run = import_into(&sim, &dir, false);
+        run.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:?}\n{}", run.out));
+        assert!(
+            !run.out.contains(&format!("delete Mid/{SSL}")),
+            "the plan deletes the settings the snapshot holds:\n{}",
+            run.out
+        );
+        let diff = diff_of(&dir, &sim);
+        assert!(!diff.contains(&format!("D Mid/{SSL}")), "{diff}");
+    }
+}
+
+#[cfg(test)]
+mod rev61_sec {
+    use super::*;
+
+    const SSL: &str = "ssl-decryption-settings";
+
+    fn tenant() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_predefined_snippet("default");
+        sim.attach("All", "default");
+        sim
+    }
+
+    /// A snapshot that an export before item 61 made with predefined
+    /// content holds a folder's own decryption settings as the API lists
+    /// them, with `snippet: default`. The tenant still holds the same
+    /// settings. The import must not plan their delete.
+    #[test]
+    fn rev61_sec_a_snapshot_from_before_item_61_does_not_delete_own_settings() {
+        let base = Scratch::new("rev61-sec-old-snapshot");
+        let sim = tenant();
+        sim.seed(
+            SSL,
+            Home::folder("Mid"),
+            &json!({"ssl_decrypt": {"tcp_use_ts": true}}),
+        );
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        let file = dir.join("Mid").join(format!("{SSL}.yaml"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("folder: Mid\n"), "{text}");
+        let old = text.replace("folder: Mid\n", "folder: Mid\n  snippet: default\n");
+        std::fs::write(&file, old).unwrap();
+
+        let run = import_into(&sim, &dir, false);
+        assert!(
+            !run.out.contains(&format!("delete Mid/{SSL}")),
+            "the plan deletes decryption settings that did not change:\n{}",
+            run.out
+        );
+    }
+
+    /// The instrumentation key of the autoscale settings is never printed
+    /// by a plan that creates them.
+    #[test]
+    fn rev61_sec_ok_the_plan_masks_the_instrumentation_key() {
+        let base = Scratch::new("rev61-sec-key");
+        let source = tenant();
+        source.seed(
+            "autoscale",
+            Home::folder("Mid"),
+            &json!({"azure_advanced_metrics": {"instrumentation_key": "0123-instr-key-value-4567"}}),
+        );
+        let dir = base.join("snap");
+        let mut client = source.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).expect("the export works");
+        let run = import_into(&tenant(), &dir, false);
+        assert!(run.out.contains("autoscale"), "{}", run.out);
+        assert!(
+            !run.out.contains("0123-instr-key-value-4567")
+                && !run.notices.contains("0123-instr-key-value-4567"),
+            "{}",
+            run.out
+        );
+    }
+}
+
+/// Mutation review of item 61.
+#[cfg(test)]
+mod rev61_mut {
+    use super::*;
+
+    const SSL: &str = "ssl-decryption-settings";
+    const AUTOSCALE: &str = "autoscale";
+
+    fn tenant() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet("mine");
+        sim
+    }
+
+    fn filled() -> Sim {
+        let sim = tenant();
+        let home = Home::snippet("mine");
+        sim.seed(
+            SSL,
+            home.clone(),
+            &json!({"ssl_decrypt": {"tcp_use_ts": true}}),
+        );
+        sim.seed(AUTOSCALE, home, &json!({"virtualization": {}}));
+        sim
+    }
+
+    /// The settings a folder names have no request for a snippet: a plan
+    /// that would create, change, or delete those of a snippet says so
+    /// for each and sends nothing.
+    #[test]
+    fn rev61_mut_the_settings_of_a_snippet_are_noted_and_never_written() {
+        let base = Scratch::new("rev61-mut-snippet");
+        let with = base.join("with");
+        export_to(&filled(), &with);
+        let without = base.join("without");
+        export_to(&tenant(), &without);
+        let changed = filled();
+        changed.edit(|objects| {
+            for o in objects.iter_mut().filter(|o| o.path.ends_with(SSL)) {
+                o.value = json!({"ssl_decrypt": {"tcp_use_ts": false}})
+                    .as_object()
+                    .unwrap()
+                    .clone();
+            }
+        });
+        for (what, target, dir, noted) in [
+            ("create", tenant(), &with, vec![AUTOSCALE, SSL]),
+            ("update", changed, &with, vec![SSL]),
+            ("delete", filled(), &without, vec![AUTOSCALE, SSL]),
+        ] {
+            let run = import_into(&target, dir, true);
+            run.result
+                .as_ref()
+                .unwrap_or_else(|e| panic!("{what}: {e:?}\n{}", run.out));
+            assert!(
+                target.written().is_empty(),
+                "{what}: {:?}",
+                target.written()
+            );
+            let mut notes: Vec<&str> = run
+                .notes()
+                .into_iter()
+                .filter(|n| n.contains("by the folder that holds them"))
+                .collect();
+            notes.sort();
+            let wanted: Vec<String> = noted
+                .iter()
+                .map(|c| {
+                    format!(
+                        "? snippet mine/{c}/settings: the API changes {c} by the folder that \
+                         holds them, and scmuggler has no request for those of a snippet; not \
+                         planned"
+                    )
+                })
+                .collect();
+            assert_eq!(notes, wanted, "{what}:\n{}", run.out);
+        }
+    }
+}

@@ -1691,6 +1691,38 @@ fn hide_below<'a>(
     }
 }
 
+/// Takes the `snippet` key off the settings a folder holds as its own.
+/// The API lists them with the snippet their inherited form comes from
+/// (seen live for the decryption settings: `folder` is the folder itself
+/// and `snippet` is `default`, which is attached to the root). An item
+/// whose snippet is attached to this very folder is the snippet's own and
+/// stays as it is, and so is one that names another folder.
+pub fn own_settings(item: &mut Value, folder: &str, attached_here: &[String]) {
+    let own = item.get("folder").and_then(Value::as_str) == Some(folder);
+    let from = item.get("snippet").and_then(Value::as_str);
+    let of_this_folder = from.is_some_and(|s| attached_here.iter().any(|a| a == s));
+    if own && from.is_some() && !of_this_folder {
+        if let Some(fields) = item.as_object_mut() {
+            fields.remove("snippet");
+        }
+    }
+}
+
+/// The first version whose exports store a folder's own settings of a
+/// collection that is addressed by its folder as the folder's own object.
+/// An older snapshot may lack them although the tenant had them.
+pub const OWN_SETTINGS_SINCE: (u32, u32) = (0, 2);
+
+/// Whether a snapshot of `tool_version` was written by a version from
+/// `OWN_SETTINGS_SINCE` on. A version that cannot be read counts as old.
+pub fn stores_own_settings(tool_version: &str) -> bool {
+    let mut parts = tool_version.split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= OWN_SETTINGS_SINCE,
+        _ => false,
+    }
+}
+
 /// Puts every text the API listed at a `secrets` path of `v` into the
 /// plain form, so that an export keeps it and an import sends it back: a
 /// header value of an HTTP server profile, an app setting of an agent

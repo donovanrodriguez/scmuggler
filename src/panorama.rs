@@ -8176,8 +8176,8 @@ mod tests {
     }
 
     /// The collections a conversion fills that `import` never writes; it
-    /// gives each difference a `?` note.
-    const NEVER_WRITTEN: &[&str] = &["ssl-decryption-settings", "autoscale"];
+    /// gives each difference a `?` note. None since item 61.
+    const NEVER_WRITTEN: &[&str] = &[];
 
     #[test]
     fn every_mapping_has_a_shape_that_parses_and_a_folder_collection() {
@@ -15863,9 +15863,10 @@ mod inherited33 {
             assert!(same, "{text}");
         }
 
-        /// A settings collection that scmuggler never writes: the note must
-        /// not say that `--override-inherited` creates the object, because
-        /// with that flag the plan only says that it is never written.
+        /// The decryption settings were never written until item 61. Since
+        /// then `--override-inherited` creates the converted settings over
+        /// the ones the folder inherits, and without the flag the plan
+        /// notes them and creates nothing.
         #[test]
         fn rev42_bug_a_never_written_settings_object_is_not_promised_a_create() {
             let base = Scratch::new("rev42-bug-never-written");
@@ -15889,21 +15890,55 @@ mod inherited33 {
             };
             let with_flag = import_of(&sim, &dir, Mode::DryRun, &over);
             assert!(
-                !with_flag.contains("create Existing/ssl-decryption-settings"),
-                "{with_flag}"
-            );
-            assert!(
-                with_flag.contains("scmuggler never writes ssl-decryption-settings"),
+                with_flag.contains("create Existing/ssl-decryption-settings"),
                 "{with_flag}"
             );
             let plan = import_of(&sim, &dir, Mode::DryRun, &plain());
-            let line = plan
-                .lines()
-                .find(|l| l.starts_with("? Existing/ssl-decryption-settings"))
-                .unwrap_or_else(|| panic!("no note:\n{plan}"));
             assert!(
-                !line.contains("--override-inherited creates"),
-                "the note promises a create that the flag never plans:\n{line}"
+                !plan.contains("create Existing/ssl-decryption-settings"),
+                "{plan}"
+            );
+            assert!(
+                plan.lines()
+                    .any(|l| l.starts_with("? Existing/ssl-decryption-settings")),
+                "no note:\n{plan}"
+            );
+        }
+
+        /// Own decryption settings take the place of the inherited ones as a
+        /// whole (seen live for item 61), so a plan that creates converted
+        /// settings with `--override-inherited` must show the settings the
+        /// folder loses, as the note without the flag does.
+        #[test]
+        fn rev61_sec_an_override_of_decryption_settings_shows_what_it_replaces() {
+            let base = Scratch::new("rev61-sec-override");
+            let sim = bare_tenant();
+            sim.seed(
+                "ssl-decryption-settings",
+                Home::folder("ngfw-shared"),
+                &json!({"ssl_decrypt": {"root_ca_exclude_list": ["CA-Y"],
+                        "forward_trust_certificate": {"rsa": "Trusted-CA"}}}),
+            );
+            let root = xml::parse(
+                "<config><shared/><devices><entry name='localhost.localdomain'><device-group>\
+                 <entry name='DG'><ssl-decrypt><root-ca-exclude-list><member>CA-X</member>\
+                 </root-ca-exclude-list></ssl-decrypt></entry></device-group>\
+                 </entry></devices></config>",
+            )
+            .unwrap();
+            let dir = written(&base, &root, &opts(Some("Existing")));
+            let over = Limits {
+                override_inherited: true,
+                ..plain()
+            };
+            let plan = import_of(&sim, &dir, Mode::DryRun, &over);
+            assert!(
+                plan.contains("create Existing/ssl-decryption-settings"),
+                "{plan}"
+            );
+            assert!(
+                plan.contains("Trusted-CA") && plan.contains("CA-Y"),
+                "the plan does not show the inherited settings the create replaces:\n{plan}"
             );
         }
 

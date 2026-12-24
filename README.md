@@ -189,9 +189,9 @@ or from Panorama. [Limitations](docs/limitations.md) has the full list.
 - When an object is left out, what names it is left out too, each with a
   line in the plan, so an apply does not stop at a refused request. Run the
   import again after you created the missing object.
-- Five collections are exported and never written, because a change
+- Three collections are exported and never written, because a change
   provisions infrastructure or the API gives no usable write request (the
-  decryption settings and the shared infrastructure settings, for example).
+  shared infrastructure settings, for example).
 - NAT, PBF, DoS protection, SD-WAN, and packet broker rules cannot be
   reordered through the API. A new rulebase is created in order; a
   different order among existing rules is reported and left.

@@ -1250,9 +1250,25 @@ impl Snapshot {
     /// when it has no file for it. An unreadable or malformed file is an
     /// error.
     fn items(&self, entry: &FolderEntry, name: &str) -> Result<Option<Vec<Value>>> {
-        Ok(self
-            .items_as_held(entry, name)?
-            .map(|items| self.handed_out(name, items)))
+        let mut held = self.items_as_held(entry, name)?;
+        // A snapshot from before the own settings of a folder were stored
+        // as its own object holds them as the API lists them, with the
+        // snippet their inherited form comes from.
+        let by_folder = client::collection_named(name)
+            .is_some_and(|(_, c)| c.address == client::Address::Folder);
+        if let (true, Some(items)) = (by_folder, held.as_mut()) {
+            let attached = self
+                .manifest
+                .snippets
+                .as_ref()
+                .and_then(|s| s.attached.get(&entry.name))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            items
+                .iter_mut()
+                .for_each(|item| snapshot::own_settings(item, &entry.name, attached));
+        }
+        Ok(held.map(|items| self.handed_out(name, items)))
     }
 
     fn items_as_held(&self, entry: &FolderEntry, name: &str) -> Result<Option<Vec<Value>>> {

@@ -168,7 +168,7 @@ mislead.
   managed natively in AWS or Azure (local rulestacks) or by Panorama is not
   covered. An entry of the folder listing with a serial number, a model, or
   the device-only flag is never taken for a folder, whatever its type.
-- Of the settings, deployment, and mobile agent collections, five are never
+- Of the settings, deployment, and mobile agent collections, three are never
   written at all, a bandwidth allocation is never deleted, the mobile user
   infrastructure settings are only updated, and a mobile authentication setting is never created
   (see [Settings

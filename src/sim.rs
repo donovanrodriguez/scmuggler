@@ -74,6 +74,9 @@ const LABELS: &str = "/config/setup/v1/labels";
 const SERVER_NAMED: &str = "/config/mobile-agent/v1/authentication-settings";
 const ROUTING: &str = "/config/deployment/v1/bgp-routing";
 const ROUTES: &str = "outbound_routes_for_services";
+/// The autoscale settings: a `PUT` creates them for a folder that has none
+/// and the listing gives them an id (seen live on 2026-12-24).
+const AUTOSCALE: &str = "/config/device/v1/autoscale";
 
 /// The collection whose `default_value` (the port) the lab tenant took
 /// once along a folder's line ("Item 29 facts").
@@ -342,7 +345,7 @@ impl State {
         let mut item = o.value.clone();
         // The collections that are written by name or replaced whole list
         // no id (seen live).
-        if collection_at(o.path).is_none_or(|c| c.address == Address::Id) {
+        if collection_at(o.path).is_none_or(|c| c.address == Address::Id) || o.path == AUTOSCALE {
             item.insert("id".to_string(), Value::from(o.id.as_str()));
         }
         match (&o.home, folder) {
@@ -768,6 +771,32 @@ impl State {
                     .expect("stored");
                 answer(200, &self.render(stored, None))
             }
+            // The settings of a folder: the body names the folder, and
+            // settings the folder does not hold as its own cannot be
+            // replaced (seen live: HTTP 404, `No object to edit`).
+            Address::Folder => {
+                let Some(Value::String(folder)) = fields.get("folder") else {
+                    return error(400, "API_I00035", "folder is required");
+                };
+                let home = Home::folder(folder);
+                let found = self
+                    .objects
+                    .iter()
+                    .position(|o| o.path == c.path && o.home == home);
+                // Seen live: the autoscale settings are created by a `PUT`
+                // for a folder that has none, and the decryption settings
+                // answer 404 there. Written by path, as the other facts.
+                let at = match found {
+                    Some(at) => at,
+                    None if c.path == AUTOSCALE => {
+                        return self.create(c.path, &[], body);
+                    }
+                    None => return error(404, "API_I00013", "No object to edit in edit handler"),
+                };
+                self.normalize(c.path, &mut value);
+                self.objects[at].value = value;
+                answer(200, &self.render(&self.objects[at], None))
+            }
             Address::Id => error(405, "E405", "Method Not Allowed"),
         }
     }
@@ -775,6 +804,21 @@ impl State {
     /// `DELETE <path>?name=<name>&folder=<folder>` of an object that is
     /// written by name.
     fn delete_at_path(&mut self, c: &'static Collection, query: &[(String, String)]) -> Response {
+        if c.address == Address::Folder {
+            let Some(folder) = param(query, "folder") else {
+                return error(400, "API_I00035", "folder is required");
+            };
+            let home = Home::folder(folder);
+            let Some(at) = self
+                .objects
+                .iter()
+                .position(|o| o.path == c.path && o.home == home)
+            else {
+                return error(404, "API_I00013", "Object Not Present");
+            };
+            let gone = self.objects.remove(at);
+            return answer(200, &self.render(&gone, None));
+        }
         if c.address != Address::Name {
             return error(405, "E405", "Method Not Allowed");
         }
@@ -1898,5 +1942,108 @@ mod tests {
             auth["authentication_enforcement"],
             "default-no-captive-portal"
         );
+    }
+
+    /// "Item 61": the settings a folder names are replaced only where the
+    /// folder holds settings of its own (HTTP 404 otherwise, and nothing
+    /// is stored), a `PUT` without a folder in its body is refused, and a
+    /// `DELETE` removes the settings of the folder its query names and no
+    /// other.
+    #[test]
+    fn rev61_mut_the_settings_of_a_folder_answer_as_the_lab_tenant_did() {
+        let sim = tenant();
+        let mut client = sim.client();
+        let ssl = c("ssl-decryption-settings");
+        let own = |sim: &Sim| -> Vec<(String, Value)> {
+            let mut all: Vec<(String, Value)> = sim
+                .objects()
+                .into_iter()
+                .filter(|o| o.path == ssl.path)
+                .map(|o| match o.home {
+                    Home::Folder(f) | Home::Snippet(f) => (f, Value::Object(o.value)),
+                })
+                .collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all
+        };
+        let settings = |flag: bool| json!({"ssl_decrypt": {"tcp_use_ts": flag}});
+        sim.seed(ssl.name, Home::folder("All"), &settings(false));
+
+        // Mid inherits its settings: there is nothing to replace.
+        let e = client
+            .put_in_folder(ssl, "Mid", &settings(true))
+            .unwrap_err();
+        assert_eq!(status(e), 404);
+        assert_eq!(own(&sim), [("All".to_string(), settings(false))]);
+        let e = client.delete_in_folder(ssl, "Mid").unwrap_err();
+        assert_eq!(status(e), 404);
+        assert_eq!(own(&sim).len(), 1);
+
+        // A body that names no folder is refused.
+        let url = format!("{API}{}", ssl.path);
+        let bare = Request::put(url.clone()).json(&settings(true));
+        assert_eq!(sim.send(&bare).unwrap().status, 400);
+        assert_eq!(own(&sim), [("All".to_string(), settings(false))]);
+        assert_eq!(sim.send(&Request::delete(url)).unwrap().status, 400);
+
+        // With settings of its own, Mid is replaced and All stays.
+        sim.seed(ssl.name, Home::folder("Mid"), &settings(false));
+        client.put_in_folder(ssl, "Mid", &settings(true)).unwrap();
+        assert_eq!(
+            own(&sim),
+            [
+                ("All".to_string(), settings(false)),
+                ("Mid".to_string(), settings(true)),
+            ]
+        );
+
+        // The delete takes the settings of the named folder alone.
+        client.delete_in_folder(ssl, "Mid").unwrap();
+        assert_eq!(own(&sim), [("All".to_string(), settings(false))]);
+        let e = client.delete_in_folder(ssl, "Mid").unwrap_err();
+        assert_eq!(status(e), 404);
+        assert_eq!(own(&sim).len(), 1);
+    }
+
+    /// Seen live on 2026-12-24 (item 61): for the autoscale settings a
+    /// `PUT {folder}` answers 200 also when the folder has none of its
+    /// own, and creates them. Only the decryption settings answer 404.
+    #[test]
+    fn rev61_bug_a_put_of_autoscale_settings_creates_them_as_the_lab_tenant_did() {
+        let sim = tenant();
+        let mut client = sim.client();
+        let refused = client.put_in_folder(
+            c("ssl-decryption-settings"),
+            "Mid",
+            &json!({"ssl_decrypt": {}}),
+        );
+        assert!(refused.is_err(), "the decryption settings answer 404");
+        client
+            .put_in_folder(c("autoscale"), "Mid", &json!({"virtualization": {}}))
+            .expect("the lab tenant answered 200 and created the settings");
+        let listed = client.list_collection(c("autoscale"), "Mid").unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        // The lab tenant lists autoscale settings with an id.
+        assert!(listed[0].get("id").is_some(), "{listed:?}");
+    }
+
+    /// The planner gives settings of a snippet a note, because the API
+    /// changes them by folder. The client is the second line and must
+    /// refuse such a create before anything is sent, as `import::send`
+    /// refuses the update and the delete.
+    #[test]
+    fn rev61_bug_the_client_refuses_a_create_of_folder_settings_in_a_snippet() {
+        let sim = tenant();
+        let mut client = sim.client();
+        let result = client.create_in(
+            c("ssl-decryption-settings"),
+            Container::Snippet("snip"),
+            &json!({"ssl_decrypt": {}}),
+        );
+        assert!(
+            matches!(result, Err(ClientError::BadArgument(_))),
+            "{result:?}"
+        );
+        assert!(sim.written().is_empty(), "a request was sent");
     }
 }

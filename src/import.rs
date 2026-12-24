@@ -1324,7 +1324,7 @@ fn plan_pass(
                         rules_below.push(format!(
                             "{}/{}: the converted settings object is created in this folder \
                              (--override-inherited) and takes the place of the settings the \
-                             folder gets from {} today{}",
+                             folder gets from {} today{}, as a whole:\n{}",
                             printable(&place.folder),
                             place.collection,
                             diff::provided_by(by, *locked),
@@ -1333,7 +1333,8 @@ fn plan_pass(
                                     ", which hold a secret that the converted settings do not \
                                      have",
                                 false => "",
-                            }
+                            },
+                            diff::provided_diff(place.collection, value, by).trim_end()
                         ));
                     }
                     if rule && key.object.folder == place.folder && key.object.snippet.is_none() {
@@ -2073,6 +2074,15 @@ fn plan_pass(
             ));
             continue;
         }
+        // Settings that their folder names have no request for a snippet.
+        if c.address == Address::Folder && in_snippet {
+            note_once(format!(
+                "{label}: the API changes {} by the folder that holds them, and scmuggler has \
+                 no request for those of a snippet; not planned",
+                c.name
+            ));
+            continue;
+        }
         if let (Kind::Create, Some(why)) = (kind, c.no_create) {
             note_once(format!(
                 "{label}: the tenant holds no such object, and {why}; not planned"
@@ -2739,6 +2749,29 @@ fn plan_pass(
                 }
                 let Some(id) = id(&mut problems, "delete") else {
                     continue;
+                };
+                // A snapshot from before such settings were stored as a
+                // folder's own object may lack settings the tenant had
+                // then, so their absence says nothing.
+                if c.address == Address::Folder
+                    && snap.manifest().converted_from.is_none()
+                    && !snapshot::stores_own_settings(&snap.manifest().tool_version)
+                {
+                    note_once(format!(
+                        "{label}: {} was written by a version that did not store a folder's \
+                         own settings of this kind, so it does not say whether they are to go; \
+                         not deleted (export again, or delete them by hand)",
+                        snap.shown()
+                    ));
+                    continue;
+                }
+                // Settings that their folder names are deleted by that
+                // folder's name, the listed one where the collection
+                // knows the folder by it. The operation carries it in
+                // place of an id.
+                let id = match (c.address, &sent_folder) {
+                    (Address::Folder, Some(listed)) => listed.clone(),
+                    _ => id,
                 };
                 if c.refs.iter().any(|r| r.deferrable) {
                     sent_old = body(c, value)
@@ -4149,7 +4182,7 @@ fn plan_pass(
             && match c.address {
                 Address::Id => true,
                 Address::Name => snippet_of(&at.folder).is_none(),
-                Address::Whole => false,
+                Address::Whole | Address::Folder => false,
             }
     };
     let (write_order, write_loops, reduced_creates, completes_after) = order_breaking_loops(
@@ -6684,6 +6717,9 @@ fn send(
             (Address::Id, to) => client.update_in(c, id, to, body),
             (Address::Name, Container::Folder(folder)) => client.update_named(c, folder, body),
             (Address::Whole, Container::Folder(folder)) => client.replace(c, folder, body),
+            (Address::Folder, Container::Folder(folder)) => {
+                return client.put_in_folder(c, folder, body)
+            }
             (_, Container::Snippet(_)) => Err(ClientError::BadArgument(
                 "the collection has no update request for a snippet".to_string(),
             )),
@@ -6703,9 +6739,14 @@ fn send(
         }
         Op::Delete { at, id } => match (c.address, container_of(&at.folder)) {
             (Address::Name, Container::Folder(folder)) => client.delete_named(c, folder, &at.name),
-            (Address::Name, Container::Snippet(_)) => Err(ClientError::BadArgument(
-                "the collection has no delete request for a snippet".to_string(),
-            )),
+            (Address::Folder, Container::Folder(folder)) => {
+                client.delete_in_folder(c, if id.is_empty() { folder } else { id })
+            }
+            (Address::Name | Address::Folder, Container::Snippet(_)) => {
+                Err(ClientError::BadArgument(
+                    "the collection has no delete request for a snippet".to_string(),
+                ))
+            }
             _ => client.delete(c, id),
         },
         Op::Complete { at, body, .. } => match (c.address, sent_to(at, body)) {
@@ -8042,7 +8083,7 @@ mod tests {
         Manifest {
             tsg_id: tsg.to_string(),
             exported_at: "2026-12-04T00:00:00Z".to_string(),
-            tool_version: "0.1.0".to_string(),
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
             folders: folders.iter().map(|f| FolderEntry::plain(f)).collect(),
             skipped_folders: Vec::new(),
             filter: Vec::new(),
@@ -19475,6 +19516,99 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+
+        /// Item 61 in the folder the listing calls `Prisma Access`: the
+        /// decryption settings know `Shared` by its listed name. The API
+        /// lists a folder's own settings with the listed name and with
+        /// `snippet: default` (seen live for a test folder). The snapshot
+        /// holds them as the own object of `Shared`, and a create, a
+        /// replace, and a delete name the folder by its listed name.
+        #[test]
+        fn rev61_bug_the_settings_of_shared_are_written_with_the_listed_folder_name() {
+            const SSL: &str = "ssl-decryption-settings";
+            let base = Scratch::new("rev61-listed-name");
+            let own = |flag: bool| {
+                json!({"folder": "Prisma Access", "snippet": "default",
+                       "ssl_decrypt": {"tcp_use_ts": flag}})
+            };
+            let tenant_with = |items: Vec<Value>| {
+                let (client, t) = tenant_as("Prisma Access", &[], &Vec::new());
+                let total = items.len();
+                t.respond_shaped_for(
+                    SSL,
+                    200,
+                    &json!({"data": items, "total": total}).to_string(),
+                );
+                (client, t)
+            };
+            let only = [SSL];
+            let dir = base.join("snap");
+            let (mut exporter, _) = tenant_with(vec![own(true)]);
+            export::export_of(&mut exporter, "tsg-src", &dir, &[], &only).unwrap();
+            let file = std::fs::read_to_string(dir.join("Shared").join(format!("{SSL}.yaml")));
+            assert_eq!(
+                file.unwrap(),
+                "- folder: Shared\n  ssl_decrypt:\n    tcp_use_ts: true\n"
+            );
+            let empty = base.join("empty");
+            let (mut exporter, _) = tenant_with(Vec::new());
+            export::export_of(&mut exporter, "tsg-src", &empty, &[], &only).unwrap();
+
+            // The same tenant: nothing to do.
+            let (same, _) = tenant_with(vec![own(true)]);
+            let (result, out) = run_named(&dir, &only, Mode::DryRun, same);
+            result.unwrap();
+            assert!(
+                out.ends_with("nothing to do: the tenant matches the snapshot\n"),
+                "{out}"
+            );
+
+            let writes = |t: &FakeTransport| -> Vec<(Method, String, String)> {
+                t.shaped_requests()
+                    .into_iter()
+                    .filter(|r| r.method != Method::Get)
+                    .map(|r| {
+                        let url = r.url.split("/v1/").nth(1).unwrap().to_string();
+                        (r.method, url, String::from_utf8(r.body).unwrap())
+                    })
+                    .collect()
+            };
+            let body = r#"{"folder":"Prisma Access","ssl_decrypt":{"tcp_use_ts":true}}"#;
+
+            // A tenant without own settings: one POST with the listed name.
+            let (importer, t) = tenant_with(Vec::new());
+            t.respond_shaped_for(SSL, 201, &own(true).to_string());
+            let (result, out) = run_named(&dir, &only, Mode::Apply(Consent::Yes), importer);
+            result.unwrap_or_else(|e| panic!("{e:?}\n{out}"));
+            assert_eq!(
+                writes(&t),
+                [(Method::Post, SSL.to_string(), body.to_string())]
+            );
+
+            // Other content: one PUT on the collection path, listed name.
+            let (importer, t) = tenant_with(vec![own(false)]);
+            t.respond_shaped_for(SSL, 200, "{}");
+            let (result, out) = run_named(&dir, &only, Mode::Apply(Consent::Yes), importer);
+            result.unwrap_or_else(|e| panic!("{e:?}\n{out}"));
+            assert_eq!(
+                writes(&t),
+                [(Method::Put, SSL.to_string(), body.to_string())]
+            );
+
+            // The snapshot holds none: one DELETE with the listed name.
+            let (importer, t) = tenant_with(vec![own(true)]);
+            t.respond_shaped_for(SSL, 200, "{}");
+            let (result, out) = run_named(&empty, &only, Mode::Apply(Consent::Yes), importer);
+            result.unwrap_or_else(|e| panic!("{e:?}\n{out}"));
+            let sent = writes(&t);
+            assert_eq!(sent.len(), 1, "{sent:?}\n{out}");
+            assert_eq!(sent[0].0, Method::Delete);
+            assert!(
+                sent[0].1 == format!("{SSL}?folder=Prisma%20Access")
+                    || sent[0].1 == format!("{SSL}?folder=Prisma+Access"),
+                "{sent:?}"
+            );
+        }
     }
 
     mod tenant_scope {
@@ -22755,6 +22889,150 @@ mod tests {
                         json!({"name": "new", "os": ["any"]}).to_string()
                     ),
                 ]
+            );
+        }
+
+        /// The second line behind the planner's note: an update or a
+        /// delete of such settings in a snippet is refused before anything
+        /// is sent, with a message that says why.
+        #[test]
+        fn rev61_mut_settings_by_folder_have_no_request_for_a_snippet() {
+            for c in ["ssl-decryption-settings", "autoscale"] {
+                let at = Target {
+                    collection: c,
+                    folder: snippet_key("mine"),
+                    name: "settings".to_string(),
+                    tenant: None,
+                };
+                let body = json!({"snippet": "mine", "x": 1});
+                let ops = [
+                    (
+                        Op::Delete {
+                            at: at.clone(),
+                            id: String::new(),
+                        },
+                        "request not sent: the collection has no delete request for a snippet",
+                    ),
+                    (
+                        Op::Update {
+                            at: at.clone(),
+                            id: String::new(),
+                            before: body.clone(),
+                            body: body.clone(),
+                        },
+                        "request not sent: the collection has no update request for a snippet",
+                    ),
+                ];
+                let t = FakeTransport::default();
+                let mut client =
+                    ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+                for (op, why) in ops {
+                    let err = send(&mut client, &op, &mut Created::new(), &mut TenantIds::new())
+                        .unwrap_err();
+                    assert_eq!(err.to_string(), why, "{c}");
+                }
+                assert!(t.all_requests().is_empty(), "not even a token request");
+            }
+        }
+
+        /// A collection that knows `Shared` by its listed name: the delete
+        /// of settings that their folder names carries that name in place
+        /// of an id and sends it as the folder, and a delete by id in such
+        /// a collection keeps its id.
+        #[test]
+        fn rev61_mut_the_settings_of_a_listed_folder_are_deleted_by_the_listed_name() {
+            let f = "Shared";
+            let ssl = "ssl-decryption-settings";
+            let files: Files = vec![
+                (
+                    f,
+                    ssl,
+                    vec![json!({"folder": f, "ssl_decrypt": {"tcp_use_ts": true}})],
+                ),
+                (
+                    f,
+                    "autoscale",
+                    vec![json!({"id": (id(7)), "folder": f, "virtualization": {}})],
+                ),
+                (
+                    f,
+                    "zones",
+                    vec![json!({"id": (id(1)), "name": "z", "folder": f})],
+                ),
+            ];
+            let mut m = manifest("tsg-lab", &[f]);
+            m.folders[0].listed_as = Some("Prisma Access".to_string());
+            let tenant = side_with("tenant:lab", m, files.clone());
+            let plan = planned(&tenant, &snap(&[f], Vec::new()));
+            let ids: Vec<(&str, &str)> = plan
+                .ops
+                .iter()
+                .map(|op| match op {
+                    Op::Delete { at, id } => (at.collection, id.as_str()),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let zone = id(1);
+            assert_eq!(
+                ids,
+                [
+                    ("autoscale", "Prisma Access"),
+                    (ssl, "Prisma Access"),
+                    ("zones", zone.as_str()),
+                ]
+            );
+
+            let (mut client, t) = writer();
+            t.respond_shaped(200, "{}").respond_shaped(200, "{}");
+            t.respond(200, "{}");
+            let applied = execute(&plan, &mut client, &mut Vec::new());
+            assert!(applied.failure.is_none(), "{:?}", applied.failure);
+            let sent: Vec<(Method, String)> = t
+                .shaped_requests()
+                .into_iter()
+                .chain(t.requests().into_iter().skip(1))
+                .map(|r| {
+                    (
+                        r.method,
+                        r.url.split("/config/").nth(1).unwrap().to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    (
+                        Method::Delete,
+                        "device/v1/autoscale?folder=Prisma%20Access".to_string()
+                    ),
+                    (
+                        Method::Delete,
+                        format!("security/v1/{ssl}?folder=Prisma%20Access")
+                    ),
+                    (Method::Delete, format!("network/v1/zones/{zone}")),
+                ]
+            );
+
+            // In a folder without a listed name the operation carries no
+            // id, and the folder of the place is sent.
+            let leaf = "Leaf";
+            let own = vec![(leaf, ssl, vec![json!({"folder": leaf, "ssl_decrypt": {}})])];
+            let plan = planned(&live(&[leaf], own), &snap(&[leaf], Vec::new()));
+            let Op::Delete { id: sent, .. } = only_op(&plan) else {
+                panic!("a delete");
+            };
+            assert_eq!(sent, "");
+            let (mut client, t) = writer();
+            t.respond_shaped(200, "{}");
+            assert!(execute(&plan, &mut client, &mut Vec::new())
+                .failure
+                .is_none());
+            assert!(
+                t.shaped_requests()[0]
+                    .url
+                    .ends_with(&format!("/{ssl}?folder=Leaf")),
+                "{}",
+                t.shaped_requests()[0].url
             );
         }
     }

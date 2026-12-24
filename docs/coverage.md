@@ -12,7 +12,7 @@ API specs and tested without a tenant.
 
 | Area | Export and diff | Import | Checked live |
 |---|---|---|---|
-| Folder config of the SCM config API (objects, security profiles, network, identity, device settings, Prisma Access deployment, mobile agent; 157 collections) | Yes | Yes, except five collections that are never written | Read and write |
+| Folder config of the SCM config API (objects, security profiles, network, identity, device settings, Prisma Access deployment, mobile agent; 157 collections) | Yes | Yes, except three collections that are never written | Read and write |
 | Rulebases (security, decryption, authentication, application override, QoS, NAT, PBF, DoS protection, SD-WAN, packet broker) | Yes, with order | Yes; moves where the API has a move request | Read and write, except SD-WAN and packet broker rules |
 | Snippets, variables, labels, folder tree | Yes | Yes; folders, snippets, and labels are never deleted | Read and write |
 | AI Security (Prisma AIRS) topics and profiles | Yes | Yes | Read and write |

@@ -129,6 +129,11 @@ pub enum Address {
     /// `PUT <path>` replaces the one object. It is never created or
     /// deleted.
     Whole,
+    /// The settings of a folder, which the folder names: `POST <path>`
+    /// creates them, `PUT <path>` with the folder in the body replaces
+    /// them, and `DELETE <path>?folder=<folder>` removes them (seen live
+    /// on 2026-12-24 for the decryption and the autoscale settings).
+    Folder,
 }
 
 /// Where a write request carries the folder.
@@ -449,6 +454,11 @@ impl Collection {
     const fn by_name(mut self) -> Self {
         self.address = Address::Name;
         self.folder_in = FolderIn::Query;
+        self
+    }
+
+    const fn by_folder(mut self) -> Self {
+        self.address = Address::Folder;
         self
     }
 
@@ -1879,7 +1889,7 @@ pub const SHAPED_PATHS: &[Collection] = &[
             &["certificates"],
         ),
     ])
-    .never_written(NO_ADDRESS),
+    .by_folder(),
     collection(
         "url-admin-override",
         "/config/security/v1/url-admin-override",
@@ -1905,7 +1915,7 @@ pub const SHAPED_PATHS: &[Collection] = &[
     ]),
     device_setting("autoscale", "/config/device/v1/autoscale")
         .secrets(&["azure_advanced_metrics.instrumentation_key"])
-        .never_written(NO_ADDRESS),
+        .by_folder(),
     device_setting(
         "content-id-settings",
         "/config/device/v1/content-id-settings",
@@ -3324,6 +3334,10 @@ impl ScmClient {
         {
             return Err(no_request(collection, "create"));
         }
+        // Settings that their folder names have no request for a snippet.
+        if collection.address == Address::Folder && matches!(container, Container::Snippet(_)) {
+            return Err(no_request(collection, "create for a snippet"));
+        }
         self.may_send(collection, object)?;
         let body = write_body_in(collection, container, object)?;
         if let Some(keyed) = collection.keyed {
@@ -3463,6 +3477,49 @@ impl ScmClient {
         };
         let resp = self.send(Method::Put, collection.path, query, Some(&body))?;
         parse_object(Method::Put, collection.path, &resp)
+    }
+
+    /// Replaces the settings of `folder` (`Address::Folder`): `PUT
+    /// <collection path>` with the folder in the body and no query. The
+    /// answer is the stored object for one collection and a status object
+    /// for another (seen live), so it is not read.
+    pub fn put_in_folder(
+        &mut self,
+        collection: &Collection,
+        folder: &str,
+        object: &Value,
+    ) -> Result<(), ClientError> {
+        if collection.address != Address::Folder {
+            return Err(no_request(collection, "update by folder"));
+        }
+        self.may_send(collection, object)?;
+        let body = write_body(collection, folder, object)?;
+        self.send(Method::Put, collection.path, &[], Some(&body))?;
+        Ok(())
+    }
+
+    /// Removes the settings of `folder` (`Address::Folder`): `DELETE
+    /// <collection path>?folder=<folder>`. The folder then lists the
+    /// settings it inherits again (seen live).
+    pub fn delete_in_folder(
+        &mut self,
+        collection: &Collection,
+        folder: &str,
+    ) -> Result<(), ClientError> {
+        never_written(collection)?;
+        if collection.address != Address::Folder {
+            return Err(no_request(collection, "delete by folder"));
+        }
+        if collection.no_delete.is_some() {
+            return Err(no_request(collection, "delete"));
+        }
+        if folder.trim().is_empty() {
+            return Err(ClientError::BadArgument(
+                "the folder name is empty".to_string(),
+            ));
+        }
+        self.send(Method::Delete, collection.path, &[("folder", folder)], None)?;
+        Ok(())
     }
 
     /// Deletes the object `id`: `DELETE <collection path>/<id>` with no query
@@ -9733,9 +9790,7 @@ mod tests {
             never,
             [
                 "saas-tenant-restrictions",
-                "ssl-decryption-settings",
                 "url-admin-override",
-                "autoscale",
                 "shared-infrastructure-settings",
             ]
         );
@@ -10636,7 +10691,7 @@ mod tests {
                     "ssl-decryption-settings",
                     Paged,
                     single,
-                    Id,
+                    Address::Folder,
                     Body,
                     any,
                     false,
@@ -10651,7 +10706,7 @@ mod tests {
                     any,
                     false,
                 ),
-                ("autoscale", Bare, single, Id, Body, any, false),
+                ("autoscale", Bare, single, Address::Folder, Body, any, false),
                 ("content-id-settings", Bare, single, Id, Body, any, false),
                 (
                     "device-redistribution-collector",
@@ -10873,6 +10928,7 @@ mod tests {
                 Address::Id => {}
                 Address::Name => words.push("written by name".to_string()),
                 Address::Whole => words.push("replaced whole".to_string()),
+                Address::Folder => words.push("written by folder".to_string()),
             }
             if c.server_named {
                 words.push("named by the server".to_string());
@@ -11759,12 +11815,7 @@ mod tests {
                     format!("request not sent: {why}")
                 );
             }
-            for name in [
-                "saas-tenant-restrictions",
-                "ssl-decryption-settings",
-                "url-admin-override",
-                "autoscale",
-            ] {
+            for name in ["saas-tenant-restrictions", "url-admin-override"] {
                 let never =
                     format!("request not sent: {name} is a collection scmuggler never writes");
                 let create = c.create(of(name), "Shared", &o).unwrap_err();
@@ -11868,6 +11919,96 @@ mod tests {
                 let err = send(&mut c).unwrap_err();
                 assert_eq!(err.write_outcome(), WriteOutcome::Unknown, "{err}");
                 assert_eq!(t.shaped_requests().len(), 1, "sent once");
+            }
+        }
+
+        /// What the two requests refuse, before anything is sent, a token
+        /// request included: a collection of another address, one that is
+        /// never written, an empty folder name, and a stored secret in a
+        /// run that works without them.
+        #[test]
+        fn rev61_mut_a_write_by_folder_is_refused_before_anything_is_sent() {
+            let t = FakeTransport::default();
+            let mut c = client(&t, 200);
+            let o = json!({"x": 1});
+            let stored = format!("-AQ=={}", "A".repeat(40));
+            let secret = json!({"azure_advanced_metrics": {"instrumentation_key": stored}});
+            let refused = [
+                (
+                    c.put_in_folder(of("addresses"), "Shared", &o),
+                    "addresses has no update by folder request",
+                ),
+                (
+                    c.put_in_folder(of("bgp-routing"), "Service Connections", &o),
+                    "bgp-routing has no update by folder request",
+                ),
+                (
+                    c.put_in_folder(of("saas-tenant-restrictions"), "Shared", &o),
+                    "saas-tenant-restrictions has no update by folder request",
+                ),
+                (
+                    c.delete_in_folder(of("addresses"), "Shared"),
+                    "addresses has no delete by folder request",
+                ),
+                (
+                    c.delete_in_folder(of("agent-profiles"), "Mobile Users"),
+                    "agent-profiles has no delete by folder request",
+                ),
+                (
+                    c.delete_in_folder(of("saas-tenant-restrictions"), "Shared"),
+                    "saas-tenant-restrictions is a collection scmuggler never writes",
+                ),
+                (
+                    c.delete_in_folder(of("autoscale"), ""),
+                    "the folder name is empty",
+                ),
+                (
+                    c.delete_in_folder(of("ssl-decryption-settings"), " \t"),
+                    "the folder name is empty",
+                ),
+                (
+                    c.put_in_folder(of("autoscale"), "Mid", &secret),
+                    "the object has a stored secret, which is sent only for a snapshot that \
+                     holds secrets",
+                ),
+            ];
+            for (result, why) in refused {
+                let err = result.unwrap_err();
+                assert_eq!(err.to_string(), format!("request not sent: {why}"));
+                assert_eq!(err.write_outcome(), WriteOutcome::NotApplied);
+            }
+            assert!(t.all_requests().is_empty(), "not even a token request");
+        }
+
+        /// The settings a folder names: the `PUT` goes to the collection
+        /// path with the folder in the body and no query, and the `DELETE`
+        /// to the same path with the folder in the query and no body.
+        #[test]
+        fn rev61_mut_the_settings_of_a_folder_are_put_and_deleted_by_the_folder() {
+            for (name, path) in [
+                (
+                    "ssl-decryption-settings",
+                    "/config/security/v1/ssl-decryption-settings",
+                ),
+                ("autoscale", "/config/device/v1/autoscale"),
+            ] {
+                let t = FakeTransport::default();
+                let mut c = shaped_client(&t);
+                let settings = json!({"id": ID, "x": 1});
+                t.respond_shaped(200, r#"{"status": "ok"}"#);
+                c.put_in_folder(of(name), "Prisma Access", &settings)
+                    .unwrap();
+                t.respond_shaped(200, "{}");
+                c.delete_in_folder(of(name), "Prisma Access").unwrap();
+                let sent = t.shaped_requests();
+                assert_eq!(sent.len(), 2, "{name}");
+                assert_eq!(sent[0].method, Method::Put);
+                assert_eq!(sent[0].url, format!("{API}{path}"));
+                assert_eq!(body_text(&sent[0]), r#"{"folder":"Prisma Access","x":1}"#);
+                assert!(!sent[0].retry_safe && !sent[1].retry_safe, "{name}");
+                assert_eq!(sent[1].method, Method::Delete);
+                assert_eq!(sent[1].url, format!("{API}{path}?folder=Prisma%20Access"));
+                assert!(sent[1].body.is_empty());
             }
         }
     }
