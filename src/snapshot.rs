@@ -2273,6 +2273,15 @@ pub fn has_any_secret_value(v: &Value, secrets: &[&str]) -> bool {
     found
 }
 
+/// As `has_any_secret_value`, without counting a `null`: for a collection
+/// whose API lists `null` at every secret it holds and takes a `null` back
+/// (seen live for the Prisma SD-WAN IPsec profiles).
+pub fn has_secret_value_but_null(v: &Value, secrets: &[&str]) -> bool {
+    let mut found = false;
+    secret_places(v, secrets, &mut |at| found |= !matches!(at, Value::Null));
+    found
+}
+
 /// `v` as a side that keeps secrets hands it out: a stored secret at a
 /// `secrets` path stays, and every other value there is the placeholder,
 /// as `canonicalize_keeping` leaves it.

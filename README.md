@@ -159,10 +159,14 @@ complete.
   gives each local user it creates a new random password and names the file
   it wrote them to. Hand the passwords out or reset them, and delete the
   file.
-- **Secrets the API hides.** The pre-shared key of a Prisma SD-WAN IPsec
-  profile, for example, is never returned. Take such values from your own
-  records, or plan to set a new key on both ends of each tunnel. `import`
-  does not write such an object and says so in the plan.
+- **SD-WAN IPsec keys.** The API never returns the pre-shared key of a
+  Prisma SD-WAN IPsec profile, so an import gives each profile it creates
+  a new random key and writes it to the same file as the passwords. Set
+  that key on the other end of each tunnel that is not managed by the
+  tenant. A profile the tenant already has keeps its key.
+- **Other secrets the API hides.** A profile that authenticates with a
+  certificate, or uses a second secret, is not created, and the plan says
+  so. Create it by hand.
 - **Access.** Each tenant needs a service account whose role covers what
   you move, and the target tenant needs the licenses for the products in
   the snapshot.

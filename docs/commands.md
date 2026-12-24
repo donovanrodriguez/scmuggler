@@ -463,7 +463,10 @@ What is not exported:
 - A secret the API does not return. The pre-shared key of a Prisma SD-WAN
   IPsec profile is one: the lab tenant answered `null` for it in the
   listing, in the answer by id, and in the answer to the create that set
-  it. A listing that only flags a secret (`has_password`) is another.
+  it. `import` gives a profile it creates a new random key, which it
+  writes to the passwords file (the file holds the key as text; the API
+  takes it in base64), and leaves the key of a profile the tenant has. A
+  listing that only flags a secret (`has_password`) is another.
 - A value at a secret field of a folder or snippet object that the API
   shows as asterisks, or that is no text, which becomes
   `<secret not exported>`.

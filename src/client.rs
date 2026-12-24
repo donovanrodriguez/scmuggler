@@ -2646,6 +2646,9 @@ pub struct ScmClient {
     /// collection, which `fill_schema` found once (`None` when no object of
     /// the collection exists in the tenant).
     schemas: std::collections::HashMap<(&'static str, &'static str), Option<Vec<String>>>,
+    /// Texts of the request under way that a quoted server answer must
+    /// not show: a secret scmuggler made, and the form it is sent in.
+    also_hidden: Vec<String>,
 }
 
 impl ScmClient {
@@ -2726,6 +2729,7 @@ impl ScmClient {
             sessions: std::collections::HashMap::new(),
             list_parent: None,
             schemas: std::collections::HashMap::new(),
+            also_hidden: Vec::new(),
         }
     }
 
@@ -4633,11 +4637,31 @@ impl ScmClient {
         if !c.creates || c.create_path.is_empty() {
             return Err(never(api, c, "creates"));
         }
-        tenant_body(c, body)?;
+        tenant_body(c, body, true)?;
         let path = placed(api, c, c.create_path, parent)?;
         let mut body = body.clone();
         if c.whole_schema {
             self.fill_schema(api, c, parent, &mut body)?;
+        }
+        // A secret scmuggler made goes out in the encoding the request
+        // wants; the plan and the passwords file hold the secret itself.
+        if let Some(new) = c.new_secret.filter(|new| new.base64) {
+            let encoded = new
+                .made(&body)
+                .and_then(Value::as_str)
+                .map(|secret| crate::http::base64_encode(secret.as_bytes()));
+            if let Some(encoded) = encoded {
+                // Neither form may show in a server answer that quotes
+                // the request.
+                self.also_hidden = new
+                    .made(&body)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .into_iter()
+                    .chain([encoded.clone()])
+                    .collect();
+                new.set(&mut body, Value::from(encoded));
+            }
         }
         let sent = wrapped(c, body);
         let headers = self.headers_of(api, c)?;
@@ -4782,7 +4806,7 @@ impl ScmClient {
         if !c.changes || c.update_path.is_empty() {
             return Err(never(api, c, "updates"));
         }
-        tenant_body(c, body)?;
+        tenant_body(c, body, false)?;
         let update_path = placed(api, c, c.update_path, parent)?;
         let list_path = placed(api, c, c.list_path, parent)?;
         let (path, query, extra) = addressed(c, c.update_at, &update_path, id, name)?;
@@ -5014,6 +5038,7 @@ impl ScmClient {
                     stored_secrets_anywhere(sent, &mut values);
                 }
                 values.extend(plain_texts.iter().filter(|t| !t.is_empty()).cloned());
+                values.extend(self.also_hidden.iter().cloned());
                 values
             };
             match resp.status {
@@ -5293,13 +5318,13 @@ fn parse_stored(
 
 /// Refuses a tenant-level write body that is not a JSON object or that
 /// has a value at one of the collection's secret paths.
-fn tenant_body(c: &TenantCollection, body: &Value) -> Result<(), ClientError> {
+fn tenant_body(c: &TenantCollection, body: &Value, create: bool) -> Result<(), ClientError> {
     if body.as_object().is_none() {
         return Err(ClientError::BadArgument(
             "the object to write must be a JSON object".to_string(),
         ));
     }
-    if c.has_secret(body) {
+    if c.secret_blocks(body, create) {
         return Err(ClientError::BadArgument(format!(
             "a {} with a value at a secret path is never sent",
             c.noun
@@ -14224,6 +14249,130 @@ mod tests {
             );
         }
 
+        /// Review of item 65. The create of an IPsec profile sends the
+        /// made key in base64. That text has none of the forms the client
+        /// hides in a quoted server answer, so a refusal that echoes the
+        /// request puts the key, one `base64 -d` away, into the error the
+        /// report prints.
+        #[test]
+        fn rev65_bug_a_refusal_that_echoes_the_encoded_key_does_not_print_it() {
+            let api = &crate::sdwan::SDWAN;
+            let profiles = of(api, "ipsecprofiles");
+            let key = crate::snapshot::new_password(&[7u8; 16]);
+            let encoded = crate::http::base64_encode(key.as_bytes());
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                .respond_api(
+                    "sdwan",
+                    400,
+                    &format!(
+                        r#"{{"_error": [{{"code": "IPSECCONFIG_X", "message": "bad secret {encoded}"}}]}}"#
+                    ),
+                );
+            let body =
+                json!({"name": "p", "authentication": {"type": "psk", "secret": (key.clone())}});
+            let err = fresh(&t, 2)
+                .tenant_create(api, profiles, &body)
+                .expect_err("the create is refused");
+            let wire = t.api_requests("sdwan");
+            let post = wire
+                .iter()
+                .find(|r| r.method == crate::http::Method::Post)
+                .expect("the create was sent");
+            assert!(
+                String::from_utf8_lossy(&post.body).contains(&encoded),
+                "the control: the request carries the encoded key"
+            );
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains(&encoded), "{text}");
+            assert!(!text.contains(&key), "{text}");
+        }
+
+        /// Review of item 65. Only a create gives a new key and only a
+        /// create encodes it. `tenant_body` now lets a made key through
+        /// for an update too, which would send it as it is (no base64) in
+        /// place of the tenant's key. The client refused every value at a
+        /// secret path before, and `update_in` refuses a made password of
+        /// a local user.
+        #[test]
+        fn rev65_bug_an_update_never_carries_a_made_key() {
+            let api = &crate::sdwan::SDWAN;
+            let profiles = of(api, "ipsecprofiles");
+            let key = crate::snapshot::new_password(&[7u8; 16]);
+            let t = FakeTransport::default();
+            let stored = r#"{"id": "17", "_etag": 4, "name": "p",
+                "authentication": {"type": "psk", "secret": null}}"#;
+            t.respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, stored);
+            let body =
+                json!({"name": "p", "authentication": {"type": "psk", "secret": (key.clone())}});
+            let result = fresh(&t, 2).tenant_update(api, profiles, "17", "p", &body);
+            let wire: String = t
+                .api_requests("sdwan")
+                .iter()
+                .filter(|r| r.method != crate::http::Method::Get)
+                .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                .collect();
+            assert!(result.is_err(), "the update was sent: {wire}");
+            assert!(!wire.contains(&key), "{wire}");
+        }
+
+        /// Security review of item 65: the key scmuggler makes for a new
+        /// IPsec profile goes out in base64, and a refusal that echoes the
+        /// request must not put that text, which decodes to the key, into
+        /// the error (and so into the closing report).
+        #[test]
+        fn rev65_sec_a_refusal_that_echoes_the_encoded_key_does_not_show_it() {
+            let api = &crate::sdwan::SDWAN;
+            let profiles = of(api, "ipsecprofiles");
+            let key = "scmp1-00112233445566778899aabbccddeeff";
+            let encoded = crate::http::base64_encode(key.as_bytes());
+            let t = FakeTransport::default();
+            let refusal = format!(
+                r#"{{"_error": [{{"code": "IPSECCONFIG_INVALID", "message": "authentication {{type=psk, secret={encoded}}} is invalid"}}]}}"#
+            );
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                .respond_api("sdwan", 400, &refusal);
+            let body = json!({"name": "p", "authentication": {"type": "psk", "secret": key}});
+            let err = fresh(&t, 2)
+                .tenant_create(api, profiles, &body)
+                .expect_err("the create is refused");
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains(key), "{text}");
+            assert!(
+                !text.contains(&encoded),
+                "the error shows the key in base64: {text}"
+            );
+            // A cut echo of it says most of the key too.
+            assert!(!text.contains(&encoded[..24]), "{text}");
+        }
+
+        /// Security review of item 65: only a create gets a made key. An
+        /// update that carries one would replace the key of the tenant's
+        /// profile, so the client refuses it, as `update_in` refuses a
+        /// made password of a local user.
+        #[test]
+        fn rev65_sec_an_update_never_carries_a_made_key() {
+            let api = &crate::sdwan::SDWAN;
+            let profiles = of(api, "ipsecprofiles");
+            let key = "scmp1-00112233445566778899aabbccddeeff";
+            let t = FakeTransport::default();
+            let stored = r#"{"id": "17", "_etag": 4, "name": "p",
+                "authentication": {"type": "psk", "secret": null}}"#;
+            t.respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, stored);
+            let body = json!({"name": "p", "authentication": {"type": "psk", "secret": key}});
+            let result = fresh(&t, 2).tenant_update(api, profiles, "17", "p", &body);
+            let wrote = t
+                .api_requests("sdwan")
+                .iter()
+                .any(|r| r.method != crate::http::Method::Get);
+            assert!(
+                result.is_err() && !wrote,
+                "an update went out with a made key: {result:?}"
+            );
+        }
+
         /// What `import` never writes is refused by the client too, and
         /// so is a body with a secret or an id that is no path segment.
         #[test]
@@ -15627,10 +15776,10 @@ mod rev52_sec {
             .find(|c| c.secrets.contains(&"destination.profileToken"))
             .expect("a log forwarding collection with a token");
         let typed = json!({"destination": {"displayName": "d", "profileToken": "typed by hand"}});
-        assert!(tenant_body(c, &typed).is_err(), "the control");
+        assert!(tenant_body(c, &typed, true).is_err(), "the control");
         let stored = json!({"destination": {"displayName": "d", "profileToken": STORED}});
         assert!(
-            tenant_body(c, &stored).is_err(),
+            tenant_body(c, &stored, true).is_err(),
             "a tenant-level write body with a stored-form token passes the client's check"
         );
     }

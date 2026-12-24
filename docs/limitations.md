@@ -240,7 +240,10 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   or updated, and a local user is created with a new random password and
   never updated.
   Secrets the API does not return (the pre-shared key of a Prisma SD-WAN
-  IPsec profile) are not exported. A certificate is exported with its
+  IPsec profile) are not exported. A new IPsec profile with a pre-shared
+  key is created with a new random key, which is in the passwords file; a
+  profile with a certificate or a second secret is not created, and a
+  profile whose kind of authentication changes is not updated. A certificate is exported with its
   private key and created with it, which was tested on one lab tenant into
   the same tenant; a certificate is never updated, and an export sends one
   more request for each certificate. The

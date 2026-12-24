@@ -4747,7 +4747,7 @@ mod secrets52 {
         );
         assert!(
             dry.out
-                .contains("note: 1 local user(s) are created with a new random password"),
+                .contains("note: 1 object(s) are created with a new random password"),
             "{}",
             dry.out
         );

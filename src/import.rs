@@ -5568,7 +5568,21 @@ fn plan_tenant_api(
                 ));
                 continue;
             }
-            if c.has_secret(wanted) {
+            // An object that uses a secret scmuggler can make anew lists
+            // `null` for it, which a write may carry: a new object gets a
+            // fresh secret, and an update keeps the tenant's. That holds
+            // only when both sides use that secret and no other (seen
+            // live for the pre-shared key alone); a profile with a
+            // certificate, one that changes its kind, and one with a
+            // second secret are objects with a secret like any other.
+            let both_use = c.new_secret.is_some_and(|new| {
+                new.applies(wanted) && change.current.is_none_or(|current| new.applies(current))
+            });
+            let blocks = |v: &Value| match both_use {
+                true => c.secret_blocks(v, change.kind == Kind::Create),
+                false => c.has_secret(v),
+            };
+            if blocks(wanted) {
                 notes.push(format!(
                     "{label}: it holds a secret that the snapshot does not have in a form that \
                      can be sent, so a write would be incomplete; not planned (create or change \
@@ -5576,7 +5590,7 @@ fn plan_tenant_api(
                 ));
                 continue;
             }
-            if change.kind == Kind::Update && change.current.is_some_and(|v| c.has_secret(v)) {
+            if change.kind == Kind::Update && change.current.is_some_and(blocks) {
                 notes.push(format!(
                     "{label}: the tenant's object holds a secret and the snapshot's does not, so \
                      an update would remove it; not planned (change it by hand)"
@@ -5689,6 +5703,15 @@ fn plan_tenant_api(
                     "{label}: a write request cannot carry this object ({why}); not planned"
                 ));
                 continue;
+            }
+            // A secret the API never gives out and refuses a new object
+            // without: the new object gets a fresh one, which an apply
+            // writes to a file before it sends anything. An update leaves
+            // the tenant's secret as it is.
+            if let (Kind::Create, Some(new)) = (change.kind, c.new_secret) {
+                if viewed.is_none() && new.applies(&body) {
+                    new.set(&mut body, Value::from(fresh_password()));
+                }
             }
             // A reference that needs the id of an object this plan creates
             // can be filled only when the answer to that create gives the id.
@@ -8041,18 +8064,25 @@ fn new_passwords(plan: &Plan) -> Vec<Value> {
         let Op::Create { at, body } = op else {
             continue;
         };
-        let key = match at.tenant {
-            Some(_) => None,
-            None => client::collection_named(at.collection).and_then(|(_, c)| c.new_secret),
+        let password = match &at.tenant {
+            Some(tenant) => crate::scope::api(tenant.api)
+                .and_then(|api| api.collections.iter().find(|c| c.name == at.collection))
+                .and_then(|c| c.new_secret)
+                .and_then(|new| new.made(body)),
+            None => client::collection_named(at.collection)
+                .and_then(|(_, c)| c.new_secret)
+                .and_then(|key| body.get(key))
+                .filter(|v| snapshot::is_new_password(v)),
         };
-        let Some(password) = key
-            .and_then(|key| body.get(key))
-            .filter(|v| snapshot::is_new_password(v))
-        else {
+        let Some(password) = password else {
             continue;
         };
+        let place = match &at.tenant {
+            Some(tenant) => format!("tenant {}", tenant.api),
+            None => target_place(at),
+        };
         let mut entry = crate::json::Map::new();
-        entry.insert("place".to_string(), Value::from(target_place(at)));
+        entry.insert("place".to_string(), Value::from(place));
         entry.insert("collection".to_string(), Value::from(at.collection));
         entry.insert("name".to_string(), Value::from(at.name.as_str()));
         entry.insert("password".to_string(), password.clone());
@@ -8076,8 +8106,9 @@ fn note_new_passwords(plan: &mut Plan) {
     let made = new_passwords(plan).len();
     if made > 0 {
         plan.info.push(format!(
-            "{made} local user(s) are created with a new random password, because the API \
-             never gives a password out; an apply writes the passwords to a file and names it"
+            "{made} object(s) are created with a new random password or key (local users, \
+             Prisma SD-WAN IPsec profiles), because the API never gives one out; an apply \
+             writes them to a file and names it"
         ));
     }
 }
@@ -28383,6 +28414,533 @@ mod tests {
             }
         }
 
+        /// The API never gives out the pre-shared key of an IPsec profile
+        /// and refuses a new profile without one (seen live), so a profile
+        /// that is created gets a new key, which goes into the passwords
+        /// file and never into the plan text.
+        #[test]
+        fn a_new_ipsec_profile_gets_a_fresh_key_that_goes_into_the_passwords_file() {
+            let base = Scratch::new("item65-ipsec");
+            let psk = || json!({"type": "psk", "secret": null, "local_id": "dn"});
+            let snapshot: Vec<Edit> = vec![(
+                "ipsecprofiles",
+                Box::new(move |items| set(&mut items[0], "authentication", psk())),
+            )];
+            let snap = exported(&base, "sdwan", &snapshot);
+            let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(|items| items.clear()))];
+            let (importer, t) = lab("sdwan", &tenant);
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                .respond_api("sdwan", 201, r#"{"id": "p-1", "_etag": 1}"#);
+            passwords_into(Some(&base.join("out")));
+            std::fs::create_dir_all(base.join("out")).unwrap();
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            passwords_into(None);
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &[
+                    "create tenant sdwan/ipsecprofiles/example-ipsecprofiles\n",
+                    "note: 1 object(s) are created with a new random password or key",
+                ],
+            );
+            assert!(!out.contains(snapshot::PASSWORD_PREFIX), "{out}");
+            let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+            let create = sent
+                .iter()
+                .find(|(method, _, _)| *method == Method::Post)
+                .expect("a create");
+            // The request carries the key in base64, as the API wants it
+            // (seen live); the file holds the key itself.
+            let sent = create.2["authentication"]["secret"]
+                .as_str()
+                .unwrap_or_default();
+            let key = crate::http::base64_decode(sent)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .unwrap_or_default();
+            let key = key.as_str();
+            assert!(
+                snapshot::is_new_password(&Value::from(key)),
+                "{:?}",
+                create.2
+            );
+            let file = std::fs::read_dir(base.join("out"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .find(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("scmuggler-passwords-")
+                })
+                .expect("a passwords file");
+            let text = std::fs::read_to_string(file.path()).unwrap();
+            assert!(text.contains("place: tenant sdwan"), "{text}");
+            assert!(text.contains("collection: ipsecprofiles"), "{text}");
+            assert!(text.contains(key), "the file holds the key that was sent");
+        }
+
+        /// A new IPsec profile that authenticates with a certificate is
+        /// not created: scmuggler cannot make its private key.
+        #[test]
+        fn a_new_ipsec_profile_with_a_certificate_is_not_created_without_its_key() {
+            let base = Scratch::new("item65-ipsec-cert");
+            let cert = || json!({"type": "x509", "secret": null, "private_key": null});
+            let snapshot: Vec<Edit> = vec![(
+                "ipsecprofiles",
+                Box::new(move |items| set(&mut items[0], "authentication", cert())),
+            )];
+            let snap = exported(&base, "sdwan", &snapshot);
+            let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(|items| items.clear()))];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &["? tenant sdwan/ipsecprofiles/example-ipsecprofiles: it holds a secret"],
+            );
+            assert!(!out.contains("create tenant sdwan/ipsecprofiles"), "{out}");
+        }
+
+        /// An update of an IPsec profile leaves the key as the tenant has
+        /// it: the body carries no new key.
+        #[test]
+        fn an_updated_ipsec_profile_keeps_the_key_the_tenant_has() {
+            let base = Scratch::new("item65-ipsec-update");
+            let psk = |d: &'static str| {
+                move |items: &mut Vec<Value>| {
+                    set(
+                        &mut items[0],
+                        "authentication",
+                        json!({"type": "psk", "secret": null, "local_id": "dn"}),
+                    );
+                    set(&mut items[0], "description", json!(d));
+                }
+            };
+            let snapshot: Vec<Edit> = vec![("ipsecprofiles", Box::new(psk("new")))];
+            let snap = exported(&base, "sdwan", &snapshot);
+            let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(psk("old")))];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &["update tenant sdwan/ipsecprofiles/example-ipsecprofiles\n"],
+            );
+            assert!(!out.contains("new random password or key"), "{out}");
+        }
+
+        /// Review of item 65. The live fact is that a PUT with
+        /// `secret: null` keeps the key the tenant's profile has. A profile
+        /// the tenant holds with a certificate has no pre-shared key to
+        /// keep, so an update that turns it into a `psk` profile sends
+        /// `secret: null` for a key that does not exist, which a create is
+        /// refused for (`IPSECCONFIG_AUTH_SECRET_NULL`).
+        #[test]
+        fn rev65_bug_a_profile_that_turns_to_a_pre_shared_key_is_no_plain_update() {
+            let base = Scratch::new("rev65-ipsec-type");
+            let auth = |a: Value| {
+                move |items: &mut Vec<Value>| set(&mut items[0], "authentication", a.clone())
+            };
+            let snapshot: Vec<Edit> = vec![(
+                "ipsecprofiles",
+                Box::new(auth(
+                    json!({"type": "psk", "secret": null, "local_id": "dn"}),
+                )),
+            )];
+            let snap = exported(&base, "sdwan", &snapshot);
+            let tenant: Vec<Edit> = vec![(
+                "ipsecprofiles",
+                Box::new(auth(
+                    json!({"type": "x509", "secret": null, "private_key": null,
+                        "local_id": "dn"}),
+                )),
+            )];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(
+                !out.contains("update tenant sdwan/ipsecprofiles/example-ipsecprofiles\n")
+                    || out.contains("new random password or key"),
+                "an update to `psk` with `secret: null` and no new key is planned:\n{out}"
+            );
+        }
+
+        /// Review of item 65. Only the pre-shared key was seen to survive
+        /// a PUT with `null`. A profile with a certificate lists
+        /// `private_key: null`, and before this change it was never
+        /// written; now its update sends `private_key: null`, and nothing
+        /// shows that the tenant keeps the key then. A create of such a
+        /// profile is refused by the planner for the same reason.
+        #[test]
+        fn rev65_bug_an_update_of_a_certificate_profile_sends_no_null_private_key() {
+            let base = Scratch::new("rev65-ipsec-x509");
+            let cert = |d: &'static str| {
+                move |items: &mut Vec<Value>| {
+                    set(
+                        &mut items[0],
+                        "authentication",
+                        json!({"type": "x509", "secret": null, "private_key": null,
+                            "passphrase": null}),
+                    );
+                    set(&mut items[0], "description", json!(d));
+                }
+            };
+            let snapshot: Vec<Edit> = vec![("ipsecprofiles", Box::new(cert("new")))];
+            let snap = exported(&base, "sdwan", &snapshot);
+            let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(cert("old")))];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(
+                !out.contains("update tenant sdwan/ipsecprofiles/example-ipsecprofiles\n"),
+                "{out}"
+            );
+        }
+
+        /// Review of item 65. The listing says with a flag that a profile
+        /// has a post-quantum pre-shared key (`ppk_secret_configured`) and
+        /// gives `null` for it. A new `psk` profile gets a fresh
+        /// pre-shared key and is created without that second secret, with
+        /// no word in the plan.
+        #[test]
+        fn rev65_bug_a_new_profile_with_a_flagged_ppk_secret_is_not_created_without_it() {
+            let base = Scratch::new("rev65-ipsec-ppk");
+            let psk = || {
+                json!({"type": "psk", "secret": null, "local_id": "dn",
+                    "ppk_config": {"enabled": true, "ppk_secret_configured": true,
+                        "ppk_secret": null}})
+            };
+            let snapshot: Vec<Edit> = vec![(
+                "ipsecprofiles",
+                Box::new(move |items| set(&mut items[0], "authentication", psk())),
+            )];
+            let snap = exported(&base, "sdwan", &snapshot);
+            let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(|items| items.clear()))];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(
+                !out.contains("create tenant sdwan/ipsecprofiles/example-ipsecprofiles\n")
+                    || out.contains("? tenant sdwan/ipsecprofiles/example-ipsecprofiles"),
+                "{out}"
+            );
+        }
+
+        /// Security review of item 65: the live fact behind the relaxed
+        /// secret check is that an update with `secret: null` keeps a
+        /// pre-shared key. Nothing was seen for a profile that
+        /// authenticates with a certificate, whose update now goes out
+        /// with `private_key: null` and may clear the key.
+        #[test]
+        fn rev65_sec_an_update_of_a_profile_with_a_certificate_is_not_planned() {
+            let base = Scratch::new("rev65-sec-cert-update");
+            let cert = |d: &'static str| {
+                move |items: &mut Vec<Value>| {
+                    set(
+                        &mut items[0],
+                        "authentication",
+                        json!({"type": "x509", "secret": null, "private_key": null,
+                            "passphrase": null, "certificate": "example-certificate"}),
+                    );
+                    set(&mut items[0], "description", json!(d));
+                }
+            };
+            let snapshot: Vec<Edit> = vec![("ipsecprofiles", Box::new(cert("new")))];
+            let snap = exported(&base, "sdwan", &snapshot);
+            let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(cert("old")))];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(
+                !out.contains("update tenant sdwan/ipsecprofiles"),
+                "an update that sends `private_key: null` is planned:\n{out}"
+            );
+        }
+
+        /// Security review of item 65: an update that turns a profile of
+        /// the tenant into one with a pre-shared key has no key to send
+        /// (`secret: null`), and nothing was seen about what the API then
+        /// stores.
+        #[test]
+        fn rev65_sec_an_update_that_switches_a_profile_to_a_pre_shared_key_is_not_planned() {
+            let base = Scratch::new("rev65-sec-switch");
+            let auth = |kind: &'static str| {
+                move |items: &mut Vec<Value>| {
+                    set(
+                        &mut items[0],
+                        "authentication",
+                        json!({"type": kind, "secret": null, "private_key": null}),
+                    );
+                }
+            };
+            let snapshot: Vec<Edit> = vec![("ipsecprofiles", Box::new(auth("psk")))];
+            let snap = exported(&base, "sdwan", &snapshot);
+            let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(auth("x509")))];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(
+                !out.contains("update tenant sdwan/ipsecprofiles"),
+                "an update to a pre-shared key without a key is planned:\n{out}"
+            );
+        }
+
+        /// Security review of item 65: a new profile with a pre-shared key
+        /// that also uses a post-quantum key (`ppk_config`), which the API
+        /// lists as `null` like every secret, is created with a fresh
+        /// pre-shared key and without the other secret, and the plan says
+        /// nothing about it.
+        #[test]
+        fn rev65_sec_a_new_profile_is_not_created_without_another_secret_it_uses() {
+            let base = Scratch::new("rev65-sec-ppk");
+            let psk = || {
+                json!({"type": "psk", "secret": null, "ppk_config": {"enabled": true,
+                    "ppk_secret_configured": true, "ppk_secret": null, "mode": "mandatory"}})
+            };
+            let snapshot: Vec<Edit> = vec![(
+                "ipsecprofiles",
+                Box::new(move |items| set(&mut items[0], "authentication", psk())),
+            )];
+            let snap = exported(&base, "sdwan", &snapshot);
+            let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(|items| items.clear()))];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(
+                !out.contains("create tenant sdwan/ipsecprofiles")
+                    || out.contains("? tenant sdwan/ipsecprofiles"),
+                "the profile is created without its post-quantum key and no line says so:\n{out}"
+            );
+        }
+
+        /// Security review of item 65, a control: whatever a snapshot holds
+        /// at the key of a profile, typed by hand in any form, is never
+        /// sent as the key and never printed, on a create and on an update.
+        #[test]
+        fn rev65_sec_ok_a_typed_key_of_any_form_is_never_sent_or_printed() {
+            let typed = [
+                "scmp1-00112233445566778899aabbccddeeff",
+                "scmx1-74797065642d6b6579",
+                "\"-AQ==abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab\"",
+                "\"<secret not exported>\"",
+                "typed-by-hand-key",
+                "12345678",
+            ];
+            for (n, form) in typed.iter().enumerate() {
+                for update in [false, true] {
+                    let base = Scratch::new(&format!("rev65-sec-typed-{n}-{update}"));
+                    let psk = |d: &'static str| {
+                        move |items: &mut Vec<Value>| {
+                            set(
+                                &mut items[0],
+                                "authentication",
+                                json!({"type": "psk", "secret": null, "local_id": "dn"}),
+                            );
+                            set(&mut items[0], "description", json!(d));
+                        }
+                    };
+                    let snapshot: Vec<Edit> = vec![("ipsecprofiles", Box::new(psk("new")))];
+                    let snap = exported(&base, "sdwan", &snapshot);
+                    let file = snap.join("tenant/sdwan/ipsecprofiles.yaml");
+                    let text = std::fs::read_to_string(&file).unwrap();
+                    assert!(text.contains("secret: null"), "{text}");
+                    let edited = text.replace("secret: null", &format!("secret: {form}"));
+                    std::fs::write(&file, edited).unwrap();
+                    let tenant: Vec<Edit> = match update {
+                        true => vec![("ipsecprofiles", Box::new(psk("old")))],
+                        false => vec![("ipsecprofiles", Box::new(|items| items.clear()))],
+                    };
+                    let (importer, t) = lab("sdwan", &tenant);
+                    t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                        .respond_api("sdwan", 201, r#"{"id": "p-1", "_etag": 1}"#);
+                    passwords_into(Some(&base.join("out")));
+                    std::fs::create_dir_all(base.join("out")).unwrap();
+                    let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                    passwords_into(None);
+                    let bare = form.trim_matches('"');
+                    let encoded = crate::http::base64_encode(bare.as_bytes());
+                    let notices = NOTICES.with(|n| n.borrow().clone());
+                    let shown = format!("{out}\n{notices}\n{result:?}");
+                    if bare != snapshot::SECRET_PLACEHOLDER {
+                        assert!(!shown.contains(bare), "{form} {update}: {shown}");
+                    }
+                    let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+                    for (method, _, body) in sent.iter().filter(|(m, _, _)| *m != Method::Get) {
+                        let wire = body.to_string();
+                        assert!(
+                            !wire.contains(bare) && !wire.contains(&encoded),
+                            "{form} {update}: {method:?} {wire}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Mutation review of item 65. A profile with a pre-shared key
+        /// that also uses XAuth (`xauth_type` other than `none`) has a
+        /// second secret scmuggler cannot make, so it is not created; the
+        /// values `none` and the empty text say that it uses none.
+        #[test]
+        fn rev65_mut_a_new_profile_that_uses_xauth_is_not_created_without_that_secret() {
+            for (kind, created) in [("secret", false), ("none", true), ("", true)] {
+                let base = Scratch::new(&format!("rev65-mut-xauth-{kind}-"));
+                let psk = move || {
+                    json!({"type": "psk", "secret": null, "local_id": "dn",
+                        "ikev1_params": {"xauth_type": kind, "xauth_secret": null}})
+                };
+                let snapshot: Vec<Edit> = vec![(
+                    "ipsecprofiles",
+                    Box::new(move |items| set(&mut items[0], "authentication", psk())),
+                )];
+                let snap = exported(&base, "sdwan", &snapshot);
+                let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(|items| items.clear()))];
+                let (importer, _t) = lab("sdwan", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{kind:?}: {result:?}\n{out}");
+                assert_eq!(
+                    out.contains("create tenant sdwan/ipsecprofiles/example-ipsecprofiles\n"),
+                    created,
+                    "{kind:?}:\n{out}"
+                );
+                assert_eq!(
+                    out.contains(
+                        "? tenant sdwan/ipsecprofiles/example-ipsecprofiles: it holds a secret"
+                    ),
+                    !created,
+                    "{kind:?}:\n{out}"
+                );
+                assert_eq!(
+                    out.contains("new random password or key"),
+                    created,
+                    "{kind:?}:\n{out}"
+                );
+            }
+        }
+
+        /// Mutation review of item 65. The relaxed secret check needs both
+        /// sides to use the pre-shared key. A profile that changes its
+        /// kind is not updated, in either direction, also when the side
+        /// of the other kind lists no key at a secret path at all.
+        #[test]
+        fn rev65_mut_a_profile_that_changes_its_kind_is_not_updated_in_either_direction() {
+            let psk = || json!({"type": "psk", "secret": null, "local_id": "dn"});
+            let other = || json!({"type": "x509", "certificate": "example-certificate"});
+            for (case, wanted, current) in
+                [("to psk", psk(), other()), ("from psk", other(), psk())]
+            {
+                let base = Scratch::new(&format!("rev65-mut-kind-{}", case.replace(' ', "-")));
+                let auth = |a: Value| {
+                    move |items: &mut Vec<Value>| set(&mut items[0], "authentication", a.clone())
+                };
+                let snapshot: Vec<Edit> = vec![("ipsecprofiles", Box::new(auth(wanted)))];
+                let snap = exported(&base, "sdwan", &snapshot);
+                let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(auth(current)))];
+                let (importer, _t) = lab("sdwan", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{case}: {result:?}\n{out}");
+                assert!(
+                    !out.contains("update tenant sdwan/ipsecprofiles"),
+                    "{case}:\n{out}"
+                );
+                assert!(
+                    out.contains("? tenant sdwan/ipsecprofiles/example-ipsecprofiles: "),
+                    "{case}:\n{out}"
+                );
+            }
+        }
+
+        /// Mutation review of item 65. Only a profile that uses the
+        /// pre-shared key gets a made one: a new profile of another kind
+        /// is created as the snapshot has it, with no key and no entry in
+        /// the passwords file.
+        #[test]
+        fn rev65_mut_a_new_profile_of_another_kind_gets_no_made_key() {
+            let base = Scratch::new("rev65-mut-no-key");
+            let snapshot: Vec<Edit> = vec![(
+                "ipsecprofiles",
+                Box::new(|items| {
+                    set(
+                        &mut items[0],
+                        "authentication",
+                        json!({"type": "x509", "certificate": "example-certificate"}),
+                    )
+                }),
+            )];
+            let snap = exported(&base, "sdwan", &snapshot);
+            let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(|items| items.clear()))];
+            let (importer, t) = lab("sdwan", &tenant);
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                .respond_api("sdwan", 201, r#"{"id": "p-1", "_etag": 1}"#);
+            passwords_into(Some(&base.join("out")));
+            std::fs::create_dir_all(base.join("out")).unwrap();
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            passwords_into(None);
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &["create tenant sdwan/ipsecprofiles/example-ipsecprofiles\n"],
+            );
+            assert!(!out.contains("new random password or key"), "{out}");
+            let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+            let create = sent
+                .iter()
+                .find(|(method, _, _)| *method == Method::Post)
+                .expect("a create");
+            assert!(
+                create.2["authentication"].get("secret").is_none(),
+                "{:?}",
+                create.2
+            );
+            assert_eq!(std::fs::read_dir(base.join("out")).unwrap().count(), 0);
+        }
+
+        /// Mutation review of item 65. An applied update of a profile
+        /// with a pre-shared key goes out with `secret: null`, which
+        /// keeps the tenant's key (seen live), and writes no passwords
+        /// file.
+        #[test]
+        fn rev65_mut_an_applied_update_sends_a_null_key_and_writes_no_file() {
+            let base = Scratch::new("rev65-mut-update-apply");
+            let psk = |d: &'static str| {
+                move |items: &mut Vec<Value>| {
+                    set(
+                        &mut items[0],
+                        "authentication",
+                        json!({"type": "psk", "secret": null, "local_id": "dn"}),
+                    );
+                    set(&mut items[0], "description", json!(d));
+                }
+            };
+            let snapshot: Vec<Edit> = vec![("ipsecprofiles", Box::new(psk("new")))];
+            let snap = exported(&base, "sdwan", &snapshot);
+            let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(psk("old")))];
+            let (importer, t) = lab("sdwan", &tenant);
+            t.respond_api(
+                "sdwan",
+                200,
+                r#"{"id": "p-1", "_etag": 3, "name": "example-ipsecprofiles",
+                    "authentication": {"type": "psk", "secret": null}}"#,
+            )
+            .respond_api("sdwan", 200, r#"{"id": "p-1", "_etag": 4}"#);
+            passwords_into(Some(&base.join("out")));
+            std::fs::create_dir_all(base.join("out")).unwrap();
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            passwords_into(None);
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+            let update = sent
+                .iter()
+                .find(|(method, _, _)| *method == Method::Put)
+                .expect("an update");
+            assert_eq!(update.2["description"], "new");
+            assert_eq!(
+                update.2["authentication"]["secret"],
+                Value::Null,
+                "{:?}",
+                update.2
+            );
+            assert_eq!(std::fs::read_dir(base.join("out")).unwrap().count(), 0);
+        }
+
         /// A stack is created after the set it holds, with the id the
         /// create of that set answered; an update reads the etag first; a
         /// site and a profile with a secret are left alone.
@@ -32964,7 +33522,7 @@ mod tests {
             note_new_passwords(&mut noted);
             assert_eq!(noted.info.len(), 1, "{:?}", noted.info);
             assert!(
-                noted.info[0].starts_with("2 local user(s) are created with a new random"),
+                noted.info[0].starts_with("2 object(s) are created with a new random"),
                 "{:?}",
                 noted.info
             );

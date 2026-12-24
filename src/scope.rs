@@ -272,6 +272,59 @@ pub const SINGLE_NAME: &str = "settings";
 /// belongs to another tenant service group, with that group's id.
 pub const INHERITED_FROM: &str = "inherited_from";
 
+/// A secret a new object gets afresh (`TenantCollection::new_secret`): its
+/// dotted path through objects, and the path and value that say the object
+/// uses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewSecret {
+    pub path: &'static str,
+    pub when: (&'static str, &'static str),
+    /// True when the request wants the secret encoded in base64.
+    pub base64: bool,
+    /// Paths that say the object uses another secret too, which scmuggler
+    /// cannot make (`true`, or a text other than `none`). Such an object
+    /// is handled like any object with a secret.
+    pub others: &'static [&'static str],
+}
+
+impl NewSecret {
+    fn at<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+        path.split('.').try_fold(v, |v, key| v.get(key))
+    }
+
+    /// True when `v` is an object that uses the secret.
+    pub fn applies(&self, v: &Value) -> bool {
+        let other = self.others.iter().any(|path| match Self::at(v, path) {
+            Some(Value::Bool(on)) => *on,
+            Some(Value::String(kind)) => !kind.is_empty() && kind != "none",
+            _ => false,
+        });
+        Self::at(v, self.when.0).and_then(Value::as_str) == Some(self.when.1) && !other
+    }
+
+    /// The made secret `body` carries at the path, if it does.
+    pub fn made<'a>(&self, body: &'a Value) -> Option<&'a Value> {
+        Self::at(body, self.path).filter(|v| crate::snapshot::is_new_password(v))
+    }
+
+    /// Puts `secret` at the path of `body`, whose parent objects exist
+    /// when the object uses the secret.
+    pub fn set(&self, body: &mut Value, secret: Value) {
+        let mut parts: Vec<&str> = self.path.split('.').collect();
+        let Some(last) = parts.pop() else { return };
+        let mut holder = body;
+        for key in parts {
+            match holder.as_object_mut().and_then(|f| f.get_mut(key)) {
+                Some(next) => holder = next,
+                None => return,
+            }
+        }
+        if let Some(fields) = holder.as_object_mut() {
+            fields.insert(last.to_string(), secret);
+        }
+    }
+}
+
 /// One tenant-level collection.
 #[derive(Debug)]
 pub struct TenantCollection {
@@ -399,6 +452,11 @@ pub struct TenantCollection {
     /// removed, and a snapshot holds the placeholder at the path when the
     /// flag was set, so the object is never written.
     pub secret_flags: &'static [(&'static str, &'static str)],
+    /// `Some` for a secret the API never gives out and refuses a new
+    /// object without (seen live for the pre-shared key of a Prisma SD-WAN
+    /// IPsec profile): a create gets a fresh one, which an apply writes to
+    /// the passwords file. An update leaves the key as the tenant has it.
+    pub new_secret: Option<NewSecret>,
     /// The method of an update request.
     pub update_verb: Verb,
     /// A key whose listed value is an object and whose request value is
@@ -759,6 +817,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     tenant_key: None,
     grants: &[],
     secret_flags: &[],
+    new_secret: None,
     update_verb: Verb::Put,
     flatten: &[],
     headers: &[],
@@ -3947,9 +4006,28 @@ impl TenantCollection {
         }
     }
 
-    /// True when `v` has a value at one of the `secrets` paths.
-    pub fn has_secret(&self, v: &Value) -> bool {
-        let in_url = self.secret_urls.iter().any(|path| {
+    /// True when a write may not carry `v` for a secret in it. For an
+    /// object that uses the secret scmuggler can make anew (`new_secret`),
+    /// a `null` at a secret path is no secret (the API lists `null` there
+    /// and an update takes it back, seen live for the pre-shared key),
+    /// and the made secret itself is allowed in a create and in nothing
+    /// else. For every other object any value at a secret path counts.
+    pub fn secret_blocks(&self, v: &Value, create: bool) -> bool {
+        let Some(new) = self.new_secret.filter(|new| new.applies(v)) else {
+            return self.has_secret(v);
+        };
+        let mut rest = v.clone();
+        if new.made(v).is_some() {
+            if !create {
+                return true;
+            }
+            new.set(&mut rest, Value::Null);
+        }
+        self.secret_in_url(&rest) || crate::snapshot::has_secret_value_but_null(&rest, self.secrets)
+    }
+
+    fn secret_in_url(&self, v: &Value) -> bool {
+        self.secret_urls.iter().any(|path| {
             let path = parts(path);
             let Some((last, above)) = path.split_last() else {
                 return false;
@@ -3961,8 +4039,12 @@ impl TenantCollection {
                     .iter()
                     .any(|url| *url == crate::snapshot::SECRET_PLACEHOLDER || is_secret_url(url))
             })
-        });
-        in_url || crate::snapshot::has_any_secret_value(v, self.secrets)
+        })
+    }
+
+    /// True when `v` has a value at one of the `secrets` paths.
+    pub fn has_secret(&self, v: &Value) -> bool {
+        self.secret_in_url(v) || crate::snapshot::has_any_secret_value(v, self.secrets)
     }
 
     /// True when `name` can name an object in a request. A name that
@@ -4596,7 +4678,15 @@ impl TenantCollection {
         if self.name_of(object).is_none_or(str::is_empty) {
             return Err(format!("the object has no `{}`", self.name_key));
         }
-        let body = self.canonical_one(object.clone());
+        // The canonical form holds no secret. A secret scmuggler made for
+        // a new object is the one thing that goes back in.
+        let made = self
+            .new_secret
+            .and_then(|new| new.made(object).cloned().map(|secret| (new, secret)));
+        let mut body = self.canonical_one(object.clone());
+        if let Some((new, secret)) = made {
+            new.set(&mut body, secret);
+        }
         self.fill_refs(body, known)
     }
 
@@ -9158,6 +9248,65 @@ mod sec_review {
         let v = json!({"name": "p", "authentication": {
             "x509Objects": {"pkcs12_certificate": "MIIK", "keyPair": {"private": "k"}}}});
         assert!(c.has_secret(&v));
+    }
+
+    /// Mutation review of item 65. The relaxed check of `secret_blocks`
+    /// is for an object that uses the secret scmuggler can make and no
+    /// other. For any other object a `null` at a secret path counts, as
+    /// for `has_secret`, whatever the caller passes.
+    #[test]
+    fn rev65_mut_a_null_secret_blocks_every_profile_that_does_not_use_the_made_secret_alone() {
+        let c = crate::sdwan::SDWAN.collection("ipsecprofiles").unwrap();
+        let new = c.new_secret.expect("the profiles have a secret to make");
+        let psk = json!({"name": "p", "authentication": {"type": "psk", "secret": null}});
+        assert!(new.applies(&psk));
+        assert!(!c.secret_blocks(&psk, true) && !c.secret_blocks(&psk, false));
+        for (xauth, uses) in [("secret", false), ("none", true), ("", true)] {
+            let v = json!({"name": "p", "authentication": {"type": "psk", "secret": null,
+                "ikev1_params": {"xauth_type": xauth, "xauth_secret": null}}});
+            assert_eq!(new.applies(&v), uses, "{xauth:?}");
+            for create in [true, false] {
+                assert_eq!(c.secret_blocks(&v, create), !uses, "{xauth:?} {create}");
+            }
+        }
+        let cert = json!({"name": "p", "authentication": {"type": "x509", "secret": null,
+            "private_key": null}});
+        assert!(!new.applies(&cert));
+        for create in [true, false] {
+            assert!(c.secret_blocks(&cert, create), "{create}");
+        }
+        // Another secret with a value blocks a profile with a made key too.
+        let made = crate::snapshot::new_password(&[3u8; 16]);
+        let both = json!({"name": "p", "authentication": {"type": "psk", "secret": (made.clone()),
+            "passphrase": "typed"}});
+        assert!(c.secret_blocks(&both, true));
+        let only = json!({"name": "p", "authentication": {"type": "psk", "secret": (made)}});
+        assert!(!c.secret_blocks(&only, true) && c.secret_blocks(&only, false));
+    }
+
+    /// Mutation review of item 65. A URL with a credential blocks an
+    /// object that uses a made secret like any other object. No collection
+    /// of the registry has both today, so the collection is made here.
+    #[test]
+    fn rev65_mut_a_secret_url_blocks_an_object_that_uses_a_made_secret() {
+        let c = TenantCollection {
+            name: "made",
+            secrets: &["auth.secret"],
+            secret_urls: &["url"],
+            new_secret: Some(NewSecret {
+                path: "auth.secret",
+                when: ("auth.type", "psk"),
+                base64: false,
+                others: &[],
+            }),
+            ..PLAIN
+        };
+        let plain = json!({"name": "p", "url": "https://host.example/list",
+            "auth": {"type": "psk", "secret": null}});
+        assert!(!c.secret_blocks(&plain, true));
+        let with = json!({"name": "p", "url": "https://user:pw@host.example/list",
+            "auth": {"type": "psk", "secret": null}});
+        assert!(c.secret_blocks(&with, true) && c.secret_blocks(&with, false));
     }
 
     #[test]

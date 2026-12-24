@@ -677,6 +677,24 @@ pub static SDWAN: TenantApi = TenantApi {
             create_path: "/sdwan/v2.3/api/ipsecprofiles",
             update_path: "/sdwan/v2.3/api/ipsecprofiles",
             delete_path: "/sdwan/v2.3/api/ipsecprofiles",
+            // Seen live on 2026-12-24: a create with `secret: null`, or
+            // without the key, answers HTTP 400
+            // `IPSECCONFIG_AUTH_SECRET_NULL` for the type `psk`; an update
+            // with `secret: null` answers 200, and so does one with a new
+            // secret. No listing, read by id, or query gives the key. A
+            // secret that is no base64 text answers HTTP 400
+            // `IPSECCONFIG_INVALID_ENCODED_AUTH_SECRET` ("Authentication
+            // secret should be encoded in base64").
+            new_secret: Some(crate::scope::NewSecret {
+                path: "authentication.secret",
+                when: ("authentication.type", "psk"),
+                base64: true,
+                // The spec's flags for the post-quantum key and for XAuth.
+                others: &[
+                    "authentication.ppk_config.ppk_secret_configured",
+                    "authentication.ikev1_params.xauth_type",
+                ],
+            }),
             noun: "ipsecprofiles entry",
             ..SDWAN_OBJECT
         },
