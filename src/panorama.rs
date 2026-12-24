@@ -10998,7 +10998,9 @@ mod tests {
             .iter()
             .any(|l| l.contains("/external-dynamic-lists/EDL-BLOCK")));
         for line in missing {
-            let mut parts = line[2..].split(" (folder ").next().unwrap().splitn(3, '/');
+            // A deleted rule's line ends with its place in the rulebase.
+            let subject = line[2..].split(" [was position ").next().unwrap();
+            let mut parts = subject.split(" (folder ").next().unwrap().splitn(3, '/');
             let (folder, collection, name) = (
                 parts.next().unwrap(),
                 parts.next().unwrap(),
@@ -11018,9 +11020,20 @@ mod tests {
                     })
                 })
                 .unwrap_or_else(|| panic!("{folder}/{collection}/{name}"));
+            // Or one that names such an object, which the plan holds
+            // back with a note of its own.
+            // A copy a lower folder lists names its defining folder.
+            let home = subject
+                .split_once(" (folder ")
+                .map_or(folder, |(_, home)| home.trim_end_matches(')'));
+            let held_back = out.lines().any(|l| {
+                l.starts_with(&format!("? {home}/{collection}/{name}: its `"))
+                    && l.ends_with("is not planned either")
+            });
             assert!(
                 registry.writes != client::Writes::Allowed
-                    || snapshot::has_secret_field(item, registry.secrets),
+                    || snapshot::has_secret_field(item, registry.secrets)
+                    || held_back,
                 "{line}\n{diffed}"
             );
         }

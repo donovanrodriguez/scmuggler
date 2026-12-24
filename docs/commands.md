@@ -372,7 +372,10 @@ Two more kinds of secret are in a snapshot and are not sent back by
 - The password hash of a local user. The listing shows asterisks, so the
   export reads each local user by id, which gives the hash. The API hashes
   whatever a write sends as the password, so a hash cannot be written
-  back, and `import` leaves a local user to you with a note.
+  back. `import` creates a local user the tenant lacks with a new random
+  password, writes those passwords to a file in the current directory with
+  mode 600 before it sends anything, and names the file. A user the tenant
+  already has is left as it is.
 - What the API lists at the secret fields of tenant-level products, such as
   the SNMP community string of a Prisma SD-WAN device ID profile. `diff`
   compares these values and prints `<secret>` in their place. `import`
@@ -1045,11 +1048,18 @@ when the snapshot itself is small or old, because any object can carry a
 tag. `--jobs N` works as for `export`.
 
 Two kinds of object are never written. An object whose snapshot copy holds
-a secret that cannot be sent (the password hash of a local user, or
-`<secret not exported>` in a snapshot from an earlier version or for a
-secret the API lists in a form it does not take back)
-gets a `?` line for a create or an update, because scmuggler does not send
-that text as a value. An object whose secret the snapshot holds in the
+a secret that cannot be sent (`<secret not exported>` in a snapshot from an
+earlier version or for a secret the API lists in a form it does not take
+back) gets a `?` line for a create or an update, because scmuggler does not
+send that text as a value. A local user is the exception for a create: it
+gets a new password (see [Secrets](#secrets)). What names an object that is
+not written is left out of the plan too, each with its own `?` line that
+names the object, because the API refuses a write that names an object the
+tenant does not have and an apply would stop there. A rule that names a
+zone the tenant lacks is the exception: the API was seen to take it, so it
+stays in the plan with a note. When rules are left out, a `note:` line names
+them, because the rules below them are still created: check the rulebase
+before you push. An object whose secret the snapshot holds in the
 stored form is written with it. Create or change the others
 by hand. A delete of one is planned like any other. A value typed into a
 secret field of a snapshot file is never sent unless it is in the stored

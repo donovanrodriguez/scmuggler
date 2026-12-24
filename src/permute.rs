@@ -4558,19 +4558,140 @@ mod secrets52 {
         );
         let sent = sent_bodies(&target);
         assert!(!sent.contains("$5$simsalt$"), "{sent}");
-        assert!(
-            !target
-                .written()
-                .iter()
-                .any(|w| w.url.contains("local-users")),
-            "{:?}",
-            target.written()
+    }
+
+    /// An object that cannot be written (a gateway whose key the snapshot
+    /// does not hold in a form that can be sent) takes what names it out
+    /// of the plan, so an apply ends well where it used to stop at the
+    /// tunnel the tenant refuses. The model refuses a create that names an
+    /// object it does not hold.
+    #[test]
+    fn what_names_an_object_that_is_not_written_is_held_back_and_the_apply_ends_well() {
+        let base = Scratch::new("holdback55");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.know(["gw".to_string()]);
+        sim.seed(
+            "ike-gateways",
+            Home::folder("Mid"),
+            &json!({"name": "gw", "authentication": {"pre_shared_key": {"key": "typed by hand"}}}),
         );
+        sim.seed(
+            "ipsec-tunnels",
+            Home::folder("Mid"),
+            &json!({"name": "tun", "auto_key": {"ike_gateway": [{"name": "gw"}]}}),
+        );
+        sim.seed(
+            "addresses",
+            Home::folder("Mid"),
+            &json!({"name": "host", "fqdn": "host.example"}),
+        );
+        let dir = base.join("snap");
+        export_keeping(&sim, &dir, true).unwrap();
+        let target = sim.emptied();
+        let done = import_into(&target, &dir, true);
+        done.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:#}\n{}", done.out));
         assert!(
-            done.out.contains("? Mid/local-users/u: it holds a secret"),
+            done.out.contains("applied all 1 operation(s)"),
             "{}",
             done.out
         );
+        assert!(
+            done.out
+                .contains("? Mid/ike-gateways/gw: it holds a secret"),
+            "{}",
+            done.out
+        );
+        assert!(
+            done.out.contains(
+                "? Mid/ipsec-tunnels/tun: its `auto_key.ike_gateway.name` names `gw`, which this \
+                 plan does not create"
+            ),
+            "{}",
+            done.out
+        );
+        let urls: Vec<String> = target.written().iter().map(|w| w.url.clone()).collect();
+        assert!(urls.iter().all(|u| u.ends_with("/addresses")), "{urls:?}");
+    }
+
+    /// The API never gives a password out, so an import creates a local
+    /// user with a password it makes. The passwords are written to a file
+    /// only the user can read before anything is sent, the path is in the
+    /// notices, and nothing prints a password. A user the tenant already
+    /// has is left as it is.
+    #[test]
+    fn a_created_local_user_gets_a_new_password_in_a_file() {
+        let base = Scratch::new("secrets56-password");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true).unwrap();
+        let target = sim.emptied();
+        import::passwords_into(Some(&base));
+        let dry = import_into(&target, &kept, false);
+        assert!(
+            dry.out.contains("create Mid/local-users/u\n"),
+            "{}",
+            dry.out
+        );
+        assert!(
+            dry.out
+                .contains("note: 1 local user(s) are created with a new random password"),
+            "{}",
+            dry.out
+        );
+        assert!(target.written().is_empty());
+        assert!(
+            !dry.notices.contains("scmuggler-passwords-"),
+            "{}",
+            dry.notices
+        );
+
+        let done = import_into(&target, &kept, true);
+        done.result.as_ref().unwrap();
+        let all = format!("{}{}", done.out, done.notices);
+        assert!(!all.contains(snapshot::PASSWORD_PREFIX), "{all}");
+        let line = done
+            .notices
+            .lines()
+            .find(|l| l.contains("scmuggler-passwords-"))
+            .unwrap_or_else(|| panic!("{}", done.notices));
+        let path = line
+            .split(" are in ")
+            .nth(1)
+            .and_then(|rest| rest.split(" (mode 600)").next())
+            .unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(Path::new(path).starts_with(&*base), "{path}");
+        assert!(
+            text.contains("name: u\n") && text.contains("place: folder Mid\n"),
+            "{text}"
+        );
+        let password = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("password: "))
+            .unwrap();
+        assert!(password.starts_with(snapshot::PASSWORD_PREFIX), "{text}");
+        // That is the password the create carried.
+        let sent = sent_bodies(&target);
+        assert!(sent.contains(password), "{sent}");
+        // The user is now in the tenant: a second run creates nothing and
+        // writes no file.
+        let again = import_into(&target, &kept, true);
+        again.result.as_ref().unwrap();
+        assert!(!again.out.contains("local-users"), "{}", again.out);
+        assert!(
+            !again.notices.contains("scmuggler-passwords-"),
+            "{}",
+            again.notices
+        );
+        import::passwords_into(None);
     }
 
     /// A user that two folders list is read by id once, and both files
@@ -4665,9 +4786,10 @@ mod secrets52 {
             !sent.contains(snapshot::SECRET_PLACEHOLDER) && !sent.contains("********"),
             "{sent}"
         );
-        // The user and the typed secret are still never written.
+        // The typed secret is still never written; the user gets a new
+        // password (`a_created_local_user_gets_a_new_password_in_a_file`).
         assert!(
-            done.out.contains("? Mid/local-users/u: it holds a secret"),
+            done.out.contains("create Mid/local-users/u\n"),
             "{}",
             done.out
         );
@@ -7022,16 +7144,17 @@ mod rev52_bugs {
         let base = Scratch::new("rev52-note");
         let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
         sim.seed(
-            "local-users",
+            "bgp-auth-profiles",
             Home::folder("Mid"),
-            &json!({"name": "u", "password": "********"}),
+            &json!({"name": "u", "secret": "typed by hand"}),
         );
         let kept = base.join("kept");
         let mut client = sim.client().with_stored_secrets(true);
         export::export_of(&mut client, TSG, &kept, &[], &[]).unwrap();
         let plan = import_into(&sim.emptied(), &kept, false);
         assert!(
-            plan.out.contains("? Mid/local-users/u: it holds a secret"),
+            plan.out
+                .contains("? Mid/bgp-auth-profiles/u: it holds a secret"),
             "{}",
             plan.out
         );
@@ -7883,6 +8006,476 @@ mod rev54_bugs {
         assert!(
             !done.summary().starts_with("nothing to do") || text.contains("key"),
             "the tenant's certificate has no key, the snapshot's has one, and the plan says:\n{text}"
+        );
+    }
+}
+
+// Goes at the end of src/permute.rs, as a new module after `mod certificates54` (the file itself is `#[cfg(test)]` in src/main.rs).
+#[cfg(test)]
+mod rev54_mut {
+    use super::*;
+    use crate::auth::test_support::{authenticator, FakeClock};
+    use crate::http::{HttpError, Request, Response, Transport};
+
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+    const CA: &str = "-----BEGIN CERTIFICATE-----\nCCCC\n-----END CERTIFICATE-----";
+
+    fn source() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        for (name, pem) in [("server", PEM), ("ca", CA)] {
+            sim.seed(
+                "certificates",
+                Home::folder("All"),
+                &json!({"name": name, "public_key": pem}),
+            );
+        }
+        sim.give_key("server");
+        sim
+    }
+
+    fn exports(sim: &Sim) -> usize {
+        sim.written()
+            .iter()
+            .filter(|w| w.url.ends_with(":export"))
+            .count()
+    }
+
+    fn pull_keeping(client: &mut ScmClient, purpose: Purpose) -> Pulled {
+        let wanted = Wanted::for_export(client::default_collections().collect());
+        export::pull(client, TSG, &[], &wanted, purpose).expect("the pull works")
+    }
+
+    fn certificates(pulled: &Pulled) -> String {
+        let items: Vec<Value> = pulled
+            .files
+            .iter()
+            .filter(|(_, name, _)| *name == "certificates")
+            .flat_map(|(_, _, items)| items.clone())
+            .collect();
+        Value::Array(items).to_string()
+    }
+
+    /// A tenant that refuses every key export with HTTP 400, as the API
+    /// does for a key that may not be exported.
+    struct NoExport(Sim);
+
+    impl Transport for NoExport {
+        fn send(&self, req: &Request) -> std::result::Result<Response, HttpError> {
+            match req.url.ends_with(":export") {
+                true => Ok(Response {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: br#"{"_errors": [{"code": "API_I00013", "message": "no"}]}"#.to_vec(),
+                }),
+                false => self.0.send(req),
+            }
+        }
+    }
+
+    /// A pull for a comparison or an import plan asks for no key, also
+    /// with a client that keeps secrets; only an export does.
+    #[test]
+    fn rev54_mut_only_an_export_asks_for_keys() {
+        let sim = source();
+        let mut client = sim.client().with_stored_secrets(true);
+        let pulled = pull_keeping(&mut client, Purpose::Diff);
+        assert_eq!(exports(&sim), 0, "{:?}", sim.written());
+        assert!(!certificates(&pulled).contains("private_key"));
+        // An import asks too, and marks a certificate without a key.
+        let sim = source();
+        let mut client = sim.client().with_stored_secrets(true);
+        let pulled = pull_keeping(&mut client, Purpose::Import);
+        assert_eq!(exports(&sim), 2);
+        assert!(certificates(&pulled).contains("private_key"));
+        let sim = source();
+        let mut client = sim.client().with_stored_secrets(true);
+        let pulled = pull_keeping(&mut client, Purpose::Export { previous: None });
+        assert_eq!(exports(&sim), 2);
+        assert!(certificates(&pulled).contains("private_key"));
+        assert!(pulled.warnings.is_empty(), "{:?}", pulled.warnings);
+    }
+
+    /// When the API refuses the exports, the export goes on, the
+    /// certificates are in the snapshot without a key, and one warning
+    /// of the pull counts them.
+    #[test]
+    fn rev54_mut_a_refused_key_export_is_a_warning_of_the_pull() {
+        let sim = source();
+        let mut client = ScmClient::new(
+            Box::new(NoExport(sim.clone())),
+            authenticator(&FakeClock::new()),
+        )
+        .with_stored_secrets(true);
+        let pulled = pull_keeping(&mut client, Purpose::Export { previous: None });
+        let text = certificates(&pulled);
+        assert!(
+            text.contains("server") && !text.contains("private_key"),
+            "{text}"
+        );
+        let about: Vec<&String> = pulled
+            .warnings
+            .iter()
+            .filter(|w| w.contains("private key"))
+            .collect();
+        assert_eq!(about.len(), 1, "{:?}", pulled.warnings);
+        assert!(
+            about[0].contains("refused to export 2 object(s) of certificates"),
+            "{}",
+            about[0]
+        );
+    }
+
+    /// The certificate of a snippet gets its key in the snippet's file.
+    #[test]
+    fn rev54_mut_a_certificate_of_a_snippet_is_exported_with_its_key() {
+        let base = Scratch::new("rev54-mut-snippet");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet("s");
+        sim.seed(
+            "certificates",
+            Home::snippet("s"),
+            &json!({"name": "inner", "public_key": PEM}),
+        );
+        sim.give_key("inner");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &base.join("snap"), &[], &[]).unwrap();
+        let text = std::fs::read_to_string(base.join("snap/snippets/s/certificates.yaml")).unwrap();
+        assert_eq!(text.matches("private_key: ").count(), 1, "{text}");
+        assert_eq!(text.matches("passphrase: scmk1-").count(), 1, "{text}");
+        assert_eq!(exports(&sim), 1);
+    }
+}
+
+/// Security review of item 56 (new passwords for created local users).
+#[cfg(test)]
+mod rev56_sec {
+    use super::*;
+
+    const KNOWN: &str = "scmp1-00112233445566778899aabbccddeeff";
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+    const RADIUS: &str = "radius-server-profiles";
+
+    fn source() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            RADIUS,
+            Home::folder("Mid"),
+            &json!({"name": "r", "protocol": {"PAP": {}},
+                "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": STORED}]}),
+        );
+        sim.seed(
+            "local-users",
+            Home::folder("Mid"),
+            &json!({"name": "u", "password": "********"}),
+        );
+        sim
+    }
+
+    fn export_keeping(sim: &Sim, out: &Path, keep: bool) {
+        let mut client = sim.client().with_stored_secrets(keep);
+        export::export_of(&mut client, TSG, out, &[], &[]).unwrap();
+    }
+
+    /// Puts `value` in place of the value of every `key:` line of a
+    /// collection file of the folder `Mid`.
+    fn type_into(dir: &Path, collection: &str, key: &str, value: &str) {
+        let path = dir.join("Mid").join(format!("{collection}.yaml"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut hits = 0;
+        let edited: Vec<String> = text
+            .lines()
+            .map(|l| match l.trim_start().strip_prefix(&format!("{key}: ")) {
+                Some(_) => {
+                    hits += 1;
+                    let indent = l.len() - l.trim_start().len();
+                    format!("{}{key}: {value}", " ".repeat(indent))
+                }
+                None => l.to_string(),
+            })
+            .collect();
+        assert!(hits > 0, "{text}");
+        std::fs::write(&path, edited.join("\n") + "\n").unwrap();
+    }
+
+    fn sent_bodies(sim: &Sim) -> String {
+        sim.written()
+            .iter()
+            .filter_map(|w| w.body.as_ref().map(Value::to_string))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A text in the form of a made password that someone typed into a
+    /// snapshot is no password scmuggler made in this run. The plan says
+    /// the user gets "a new random password", so the create must carry a
+    /// fresh one and never the text of the file.
+    #[test]
+    fn rev56_sec_a_password_typed_into_a_snapshot_is_not_sent_as_a_new_random_one() {
+        let base = Scratch::new("rev56-sec-typed");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        type_into(&kept, "local-users", "password", KNOWN);
+        let target = sim.emptied();
+        import::passwords_into(Some(&base));
+        let done = import_into(&target, &kept, true);
+        import::passwords_into(None);
+        let sent = sent_bodies(&target);
+        assert!(
+            !sent.contains(KNOWN),
+            "the create carried the password of the snapshot file, and the plan said:\n{}\n{}",
+            done.out,
+            done.notices
+        );
+    }
+
+    /// The same text never replaces the password of a user the tenant
+    /// already has: no update of a local user sends a password.
+    #[test]
+    fn rev56_sec_ok_a_password_typed_into_a_snapshot_never_overwrites_a_user_of_the_tenant() {
+        let base = Scratch::new("rev56-sec-update");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        type_into(&kept, "local-users", "password", KNOWN);
+        let target = sim.fork();
+        import::passwords_into(Some(&base));
+        let done = import_into(&target, &kept, true);
+        import::passwords_into(None);
+        let sent = sent_bodies(&target);
+        assert!(
+            !sent.contains(KNOWN),
+            "an update set a password from the snapshot file on an existing user:\n{}\n{}",
+            done.out,
+            done.notices
+        );
+    }
+
+    /// The form of a made password at a secret path of another collection
+    /// (the shared secret of a RADIUS server) is a text typed by hand and
+    /// is never sent.
+    #[test]
+    fn rev56_sec_the_password_form_at_another_secret_path_is_not_sent() {
+        let base = Scratch::new("rev56-sec-radius");
+        let sim = source();
+        let kept = base.join("kept");
+        export_keeping(&sim, &kept, true);
+        type_into(&kept, RADIUS, "secret", KNOWN);
+        let target = sim.emptied();
+        import::passwords_into(Some(&base));
+        let done = import_into(&target, &kept, true);
+        import::passwords_into(None);
+        let sent = sent_bodies(&target);
+        assert!(
+            !sent.contains(KNOWN),
+            "a typed text was sent as the RADIUS secret:\n{}",
+            done.out
+        );
+    }
+
+    /// Control: a snapshot that keeps no secrets hands out the placeholder
+    /// for the typed text, so the user gets a fresh password.
+    #[test]
+    fn rev56_sec_ok_a_snapshot_without_secrets_never_sends_a_typed_password() {
+        let base = Scratch::new("rev56-sec-plain");
+        let sim = source();
+        let plain = base.join("plain");
+        export_keeping(&sim, &plain, false);
+        type_into(&plain, "local-users", "password", KNOWN);
+        type_into(&plain, RADIUS, "secret", &format!("\"{STORED}\""));
+        let target = sim.emptied();
+        import::passwords_into(Some(&base));
+        let done = import_into(&target, &plain, true);
+        import::passwords_into(None);
+        let sent = sent_bodies(&target);
+        assert!(!sent.contains(KNOWN) && !sent.contains(STORED), "{sent}");
+        let all = format!(
+            "{}{}{:?}",
+            done.out,
+            done.notices,
+            done.result.as_ref().err().map(|e| format!("{e:#}"))
+        );
+        assert!(!all.contains("scmp1-"), "{all}");
+        assert!(sent.contains("scmp1-"), "{sent}\n{all}");
+    }
+
+    /// A plan saved with `--plan-out` whose only secret is a password
+    /// scmuggler made is sent by `--apply-plan`: the passwords file it
+    /// writes must not list a user whose create the client itself refused.
+    #[test]
+    fn rev56_sec_a_saved_plan_with_a_made_password_is_sent() {
+        let base = Scratch::new("rev56-sec-saved");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "local-users",
+            Home::folder("Mid"),
+            &json!({"name": "u", "password": "********"}),
+        );
+        let plain = base.join("plain");
+        export_keeping(&sim, &plain, false);
+        let target = sim.emptied();
+        let path = base.join("plan.json");
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        import::run_saving(
+            "x",
+            plain.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            Some(&path),
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        )
+        .unwrap();
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        import::passwords_into(Some(&base));
+        let result = import::run_saved(
+            "x",
+            &path,
+            Consent::Yes,
+            false,
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        );
+        import::passwords_into(None);
+        let text = String::from_utf8(out).unwrap() + &String::from_utf8(notices).unwrap();
+        assert!(!text.contains("scmp1-"), "{text}");
+        assert!(
+            result.is_ok(),
+            "{:?}\n{text}",
+            result.err().map(|e| format!("{e:#}"))
+        );
+        assert!(sent_bodies(&target).contains("scmp1-"), "{text}");
+    }
+}
+
+/// Bug review of items 55 and 56.
+#[cfg(test)]
+mod rev56_bugs {
+    use super::*;
+
+    fn limits() -> Limits<'static> {
+        Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        }
+    }
+
+    fn sent_bodies(sim: &Sim) -> String {
+        sim.written()
+            .iter()
+            .filter_map(|w| w.body.as_ref().map(Value::to_string))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A tenant whose only object is a local user, exported.
+    fn exported(base: &Path) -> (Sim, std::path::PathBuf) {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "local-users",
+            Home::folder("Mid"),
+            &json!({"name": "u", "password": "********"}),
+        );
+        let dir = base.join("snap");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).unwrap();
+        (sim, dir)
+    }
+
+    fn saved(target: &Sim, dir: &Path, path: &Path) {
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        import::run_saving(
+            "x",
+            dir.to_str().unwrap(),
+            &limits(),
+            Mode::DryRun,
+            Some(path),
+            &mut connect_to(target),
+            &mut out,
+            &mut notices,
+        )
+        .unwrap();
+        assert!(target.written().is_empty());
+    }
+
+    /// A plan that creates a local user and is saved with `--plan-out` is
+    /// sent by `--apply-plan` like any other: the create carries the
+    /// password the plan file holds.
+    #[test]
+    fn rev56_bug_a_saved_plan_with_a_new_password_is_sent() {
+        let base = Scratch::new("rev56-bug-saved");
+        let (sim, dir) = exported(&base);
+        let target = sim.emptied();
+        let path = base.join("plan.json");
+        saved(&target, &dir, &path);
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let result = import::run_saved(
+            "x",
+            &path,
+            Consent::Yes,
+            false,
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert!(result.is_ok(), "{result:?}\n{out}");
+        assert!(out.contains("applied all 1 operation(s)"), "{out}");
+        assert!(
+            sent_bodies(&target).contains(snapshot::PASSWORD_PREFIX),
+            "{:?}",
+            target.written()
+        );
+    }
+
+    /// When the passwords file cannot be written, nothing is sent, and the
+    /// saved plan is still there to be sent from another directory.
+    #[test]
+    fn rev56_bug_a_passwords_file_that_cannot_be_written_does_not_spend_the_saved_plan() {
+        let base = Scratch::new("rev56-bug-spent");
+        let (sim, dir) = exported(&base);
+        let target = sim.emptied();
+        let path = base.join("plan.json");
+        saved(&target, &dir, &path);
+        import::passwords_into(Some(&base.join("no-such-directory")));
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let result = import::run_saved(
+            "x",
+            &path,
+            Consent::Yes,
+            false,
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        );
+        import::passwords_into(None);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("nothing was sent to the tenant"), "{error}");
+        assert!(target.written().is_empty());
+        assert!(
+            path.exists(),
+            "the plan file was moved to .sent although nothing was sent: {error}"
         );
     }
 }

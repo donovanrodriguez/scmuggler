@@ -3092,7 +3092,7 @@ fn provider(
     if single && matches!(c.writes, client::Writes::Never(_)) {
         return Ok(None);
     }
-    if snapshot::has_secret_field(value, c.secrets) {
+    if c.holds_unsendable_secret(value) {
         return Ok(None);
     }
     let Some(name) = key.object.name.as_deref() else {
@@ -3149,7 +3149,7 @@ fn provider(
             let all: Vec<&Value> = std::iter::once(first).chain(rest).collect();
             let mut differs = Vec::with_capacity(all.len());
             for by in &all {
-                let secret = snapshot::has_secret_field(by, c.secrets);
+                let secret = c.holds_unsendable_secret(by);
                 // A named object with a secret provides nothing: the
                 // secret note of the write applies. A settings object with
                 // one cannot be compared, so it counts as other content:
@@ -3438,7 +3438,7 @@ fn above_rule(
         if folder == place.folder && from == place.folder {
             continue;
         }
-        if snapshot::has_secret_field(by, c.secrets) {
+        if c.holds_unsendable_secret(by) {
             return Ok(None);
         }
         let (Some(theirs), Some(ours)) = (written_form(c, by), written_form(c, value)) else {
@@ -3512,7 +3512,7 @@ fn snippet_rule(
                 continue;
             };
             let by = &rules[index];
-            if snapshot::has_secret_field(by, c.secrets) {
+            if c.holds_unsendable_secret(by) {
                 return Ok(None);
             }
             let (Some(theirs), Some(ours)) = (written_form(c, by), written_form(c, value)) else {

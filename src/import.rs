@@ -143,6 +143,7 @@ static TAG: Reference = Reference {
     to: &["tags"],
     peer: false,
     deferrable: false,
+    unchecked: false,
 };
 
 /// A string value that starts with `$` is the name of a variable (seen
@@ -154,6 +155,7 @@ static VARIABLE: Reference = Reference {
     to: &["variables"],
     peer: false,
     deferrable: false,
+    unchecked: false,
 };
 
 /// The collection whose objects `VARIABLE` names.
@@ -1318,7 +1320,7 @@ fn plan_pass(
                         .is_some_and(|(_, c)| c.identity == client::Identity::Single);
                     if single {
                         let secret = client::collection_named(place.collection)
-                            .is_some_and(|(_, c)| snapshot::has_secret_field(by, c.secrets));
+                            .is_some_and(|(_, c)| c.holds_unsendable_secret(by));
                         rules_below.push(format!(
                             "{}/{}: the converted settings object is created in this folder \
                              (--override-inherited) and takes the place of the settings the \
@@ -1787,6 +1789,10 @@ fn plan_pass(
     // plan does not create, each with the reason. Such an object keeps
     // naming what it names in the tenant, which can block a delete.
     let mut not_updated: BTreeMap<String, String> = BTreeMap::new();
+    // The rules that are left out because they name an object the plan
+    // does not write. The rules below one are still created, so the plan
+    // says it once more in a line of its own.
+    let mut rules_left: Vec<String> = Vec::new();
     // The places of a collection whose new entries the server names where
     // the snapshot holds an entry the tenant lacks. `diff` has paired the
     // entries that differ only in their name already, so an entry the
@@ -2267,7 +2273,7 @@ fn plan_pass(
             body
         };
         let unwritable = |body: &Value| {
-            if snapshot::has_secret_field(body, c.secrets) {
+            if c.holds_unsendable_secret(body) {
                 return Some(format!(
                     "{label}: it holds a secret that the snapshot does not have in a form that \
                      can be sent, so a write would be incomplete; not planned (create or change \
@@ -2292,6 +2298,9 @@ fn plan_pass(
             .get(&this)
             .filter(|_| kind != Kind::Delete)
         {
+            if kind == Kind::Create && c.rulebase().is_some() {
+                rules_left.push(label.clone());
+            }
             if d.shadowed {
                 note_once(format!(
                     "{label}: its `{}` names `{}`, which {}; creating this would make it use \
@@ -2504,7 +2513,7 @@ fn plan_pass(
                     }
                     (None, _) => {}
                 }
-                let Some(body) = body(c, value) else {
+                let Some(mut body) = body(c, value) else {
                     note_once(format!(
                         "{label}: an object of the predefined catalog (`snippet: {}`), which \
                          scmuggler never writes; not planned",
@@ -2512,8 +2521,23 @@ fn plan_pass(
                     ));
                     continue;
                 };
+                // A secret the API never gives out (the password of a
+                // local user): a new object gets a fresh one, which an
+                // apply writes to a file before it sends anything.
+                // Whatever the snapshot holds there is never used: a text
+                // in the form of a made password that someone typed into
+                // a file is no password of this run.
+                if let (Some(key), Some(fields)) = (c.new_secret, body.as_object_mut()) {
+                    fields.insert(key.to_string(), Value::from(fresh_password()));
+                }
                 if let Some(note) = unwritable(&body) {
                     note_once(note);
+                    // What names it is left out too, and says why.
+                    let why = match c.holds_unsendable_secret(&body) {
+                        true => "it holds a secret the snapshot does not have in a form that can be sent",
+                        false => "a write request cannot carry it",
+                    };
+                    not_created.insert(this, why.to_string());
                     continue;
                 }
                 let body = as_sent(body);
@@ -2573,7 +2597,7 @@ fn plan_pass(
                 }
                 // An update is a PUT of the whole object, so a body without
                 // the secret would remove the one the tenant holds.
-                if snapshot::has_secret_field(&old, c.secrets) {
+                if c.holds_unsendable_secret(&old) {
                     note_once(format!(
                         "{label}: the tenant's object holds a secret and the snapshot's does \
                          not, so an update would remove it; not planned (change it by hand)"
@@ -3272,14 +3296,26 @@ fn plan_pass(
                         format!("`{}` names `{}`", reference.field, printable(name)),
                     );
                 }
-                if let Some((_, cause)) = cause.filter(|_| leaves.is_none()) {
+                // The API refuses a write that names an object the tenant
+                // does not have (seen live), and an apply stops there. So
+                // whatever the reason the snapshot's object is not written
+                // (a secret that cannot be sent, a collection that is never
+                // written, a create an earlier rule left out), the write
+                // that names it is left out of the next pass too.
+                // A field the API was seen not to check (the zones of a
+                // rule) holds a write back only behind a recorded cause.
+                if leaves.is_none() && (cause.is_some() || !reference.unchecked) {
+                    let cause = match cause {
+                        Some((_, cause)) => cause.clone(),
+                        None => NOT_WRITTEN_CAUSE.to_string(),
+                    };
                     risky
                         .dependents
                         .entry((at.folder.clone(), at.collection, at.name.clone()))
                         .or_insert(Dependent {
                             field: reference.field,
                             names: name.to_string(),
-                            cause: cause.clone(),
+                            cause,
                             shadowed: false,
                         });
                 }
@@ -4361,7 +4397,23 @@ fn plan_pass(
         notes,
         warnings: report.warnings,
         tenant_ids: tenant.ids,
-        info: tenant.info,
+        info: {
+            let mut info = tenant.info;
+            if !rules_left.is_empty() {
+                let more = rules_left.len().saturating_sub(3);
+                let mut names = rules_left[..rules_left.len().min(3)].join(", ");
+                if more > 0 {
+                    names.push_str(&format!(", and {more} more"));
+                }
+                info.push(format!(
+                    "{} rule(s) are left out because they name an object this plan does not \
+                     write ({names}); the other rules of their rulebases are created without \
+                     them, so check the rulebase before you push",
+                    rules_left.len()
+                ));
+            }
+            info
+        },
         quiet,
     };
     Ok((plan, risky))
@@ -7167,6 +7219,7 @@ pub fn run_saving(
     }
     note_stored_secrets(&mut plan);
     note_keys(&mut plan);
+    note_new_passwords(&mut plan);
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
     }
@@ -7219,6 +7272,158 @@ fn note_stored_secrets(plan: &mut Plan) {
     }
 }
 
+/// A new random password in the form `snapshot::new_password` makes.
+fn fresh_password() -> String {
+    let mut random = [0u8; 16];
+    for half in random.chunks_mut(8) {
+        // `random_bytes` falls back to the standard library's seeds and
+        // does not fail.
+        let bytes = crate::export::random_bytes().unwrap_or_default();
+        half.copy_from_slice(&bytes[..8]);
+    }
+    snapshot::new_password(&random)
+}
+
+/// The creates of `plan` that carry a password scmuggler made, as the
+/// entries of the passwords file: where the object is, its collection,
+/// its name, and the password.
+fn new_passwords(plan: &Plan) -> Vec<Value> {
+    let mut entries = Vec::new();
+    for op in &plan.ops {
+        let Op::Create { at, body } = op else {
+            continue;
+        };
+        let key = match at.tenant {
+            Some(_) => None,
+            None => client::collection_named(at.collection).and_then(|(_, c)| c.new_secret),
+        };
+        let Some(password) = key
+            .and_then(|key| body.get(key))
+            .filter(|v| snapshot::is_new_password(v))
+        else {
+            continue;
+        };
+        let mut entry = crate::json::Map::new();
+        entry.insert("place".to_string(), Value::from(target_place(at)));
+        entry.insert("collection".to_string(), Value::from(at.collection));
+        entry.insert("name".to_string(), Value::from(at.name.as_str()));
+        entry.insert("password".to_string(), password.clone());
+        entries.push(Value::Object(entry));
+    }
+    entries
+}
+
+/// `folder <name>` or `snippet <name>` of a target.
+fn target_place(at: &Target) -> String {
+    let label = target_label(at);
+    let place = label.split('/').next().unwrap_or_default();
+    match place.starts_with("snippet ") {
+        true => place.to_string(),
+        false => format!("folder {place}"),
+    }
+}
+
+/// Says in the plan how many objects get a new password.
+fn note_new_passwords(plan: &mut Plan) {
+    let made = new_passwords(plan).len();
+    if made > 0 {
+        plan.info.push(format!(
+            "{made} local user(s) are created with a new random password, because the API \
+             never gives a password out; an apply writes the passwords to a file and names it"
+        ));
+    }
+}
+
+/// Where the passwords file of an apply goes: the current directory. A
+/// test build writes none unless the test named a directory with
+/// `passwords_into`, so tests leave no files behind.
+fn passwords_dir() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_PASSWORDS_DIR.with(|dir| dir.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        Some(std::env::current_dir().unwrap_or_else(|_| ".".into()))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PASSWORDS_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Names the directory the passwords file of this thread's imports goes
+/// to.
+#[cfg(test)]
+pub(crate) fn passwords_into(dir: Option<&Path>) {
+    TEST_PASSWORDS_DIR.with(|held| *held.borrow_mut() = dir.map(Path::to_path_buf));
+}
+
+/// Writes the passwords scmuggler made for the creates of `plan` to a new
+/// file with mode 600 and returns its path, or `None` when the plan made
+/// none. It is written before the first request, so no password is lost
+/// when the run stops; a create that was not applied is then listed too.
+fn write_new_passwords(plan: &Plan) -> Result<Option<std::path::PathBuf>> {
+    let entries = new_passwords(plan);
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let tenant: String = plan
+        .target
+        .0
+        .chars()
+        .map(|c| match c.is_ascii_alphanumeric() || c == '-' {
+            true => c,
+            false => '_',
+        })
+        .collect();
+    let Some(dir) = passwords_dir() else {
+        return Ok(None);
+    };
+    let text = crate::yaml::emit(&Value::Array(entries));
+    for attempt in 0..100u32 {
+        let name = match attempt {
+            0 => format!("scmuggler-passwords-{tenant}-{}.yaml", now_secs()),
+            n => format!("scmuggler-passwords-{tenant}-{}-{n}.yaml", now_secs()),
+        };
+        let path = dir.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                let written = file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all());
+                if let Err(e) = written {
+                    // No part of a file of passwords is left behind.
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e).with_context(|| {
+                        format!("write {}", printable(&path.display().to_string()))
+                    });
+                }
+                return Ok(Some(path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("create {}", printable(&path.display().to_string())))
+            }
+        }
+    }
+    bail!(
+        "no free name for the passwords file in {}",
+        printable(&dir.display().to_string())
+    )
+}
+
 /// Says in the plan which objects of a collection with private keys
 /// (certificates) are created without one, because the snapshot holds
 /// none for them, and how many are deleted with their key. A snapshot
@@ -7262,6 +7467,10 @@ fn note_keys(plan: &mut Plan) {
         ));
     }
 }
+
+/// Why a write is held back when the object it names is in the snapshot
+/// and is not written for a reason its own note gives.
+const NOT_WRITTEN_CAUSE: &str = "the snapshot's object of that name is not written by this plan";
 
 /// Seconds since the Unix epoch.
 fn now_secs() -> u64 {
@@ -7388,8 +7597,29 @@ fn finish(
     if !agreed {
         bail!("not confirmed; nothing was sent to the tenant");
     }
+    // The passwords file comes first: when it cannot be written, a saved
+    // plan is not spent, and when the plan cannot be spent, no file of
+    // passwords for users that were never created is left.
+    let passwords = write_new_passwords(plan).context("nothing was sent to the tenant")?;
     if let Some(ready) = before_send {
-        ready().context("nothing was sent to the tenant")?;
+        if let Err(e) = ready() {
+            if let Some(path) = &passwords {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(e).context("nothing was sent to the tenant");
+        }
+    }
+    if let Some(path) = &passwords {
+        let _ = writeln!(
+            notices,
+            "note: the new passwords of this plan are in {}{}; it lists every local user the \
+             plan creates, also one a stopped run did not reach",
+            printable(&path.display().to_string()),
+            match cfg!(unix) {
+                true => " (mode 600)",
+                false => " (protect that file: it was made with the directory's default access)",
+            }
+        );
     }
     let applied = execute_as(plan, client, out, brief);
     let text = match brief {
@@ -9676,14 +9906,17 @@ mod tests {
             ],
         );
         let plan = planned(&live, &snap);
-        assert_eq!(brief(&plan), ["create Shared/address-groups/g"]);
+        // The API refuses a group that names an address the tenant lacks,
+        // so the group is left out with the address.
+        assert!(plan.ops.is_empty(), "{:?}", plan.ops);
         assert_eq!(
             plan.notes,
             [
                 "addresses/web (snippet extra): defined in a snippet whose objects this import does not compare; not planned",
-                "Shared/address-groups/g: its `static` names `web`, which the tenant will not \
-                 have after this plan (the snapshot's object of that name is not written); the \
-                 create stays in the plan, and the tenant may refuse it",
+                "Shared/address-groups/g: its `static` names `web`, which this plan does not \
+                 create (the snapshot's object of that name is not written by this plan); the \
+                 API refuses a write that names an object the tenant does not have, so this \
+                 create is not planned either",
             ]
         );
     }
@@ -14190,10 +14423,9 @@ mod tests {
             &render(&planned(&live_side, &wanted)),
             &[
                 "import snap (tsg src~) into tenant:lab (tsg lab~)\n",
-                "create F~/addresses/web~\n",
                 "move   F~/security-rules/a~: after b~\n",
                 "? tags/s~ (snippet sn~): defined in a snippet",
-                "? F~/addresses/web~: its `tag` names `s~`, which the tenant will not have",
+                "? F~/addresses/web~: its `tag` names `s~`, which this plan does not create",
             ],
         );
     }
@@ -16166,6 +16398,15 @@ mod tests {
                 &snap(&[f], vec![(f, c.name, vec![changed])]),
             );
             for (plan, what) in [(&create, "create"), (&update, "update")] {
+                // A new object of a collection whose secret scmuggler can
+                // make anew (a local user) is created with that.
+                if what == "create" && c.new_secret.is_some() {
+                    let text = render(plan);
+                    assert_eq!(plan.ops.len(), 1, "{}: {text}", c.name);
+                    assert!(!text.contains("example-secret-value"), "{}", c.name);
+                    assert!(!text.contains(snapshot::PASSWORD_PREFIX), "{}", c.name);
+                    continue;
+                }
                 assert!(plan.ops.is_empty(), "{} {what}: {:?}", c.name, plan.ops);
                 let text = render(plan);
                 assert!(text.contains(&note), "{} {what}: {text}", c.name);
@@ -16204,7 +16445,12 @@ mod tests {
             (f, "tags", vec![tag(1, "t", f)]),
         ];
         let plan = planned(&live(&[f], Vec::new()), &snap(&[f], files));
-        assert_eq!(op_lines(&plan), ["create Shared/tags/t"]);
+        // The user is created with a password scmuggler makes, never
+        // with the placeholder.
+        assert_eq!(
+            op_lines(&plan),
+            ["create Shared/tags/t", "create Shared/local-users/u"]
+        );
         for op in &plan.ops {
             if let Op::Create { body, .. } | Op::Update { body, .. } = op {
                 assert!(!json::to_string(body).contains(snapshot::SECRET_PLACEHOLDER));
@@ -17105,12 +17351,14 @@ mod tests {
             to: &["virtual-routers"],
             peer: false,
             deferrable: true,
+            unchecked: false,
         };
         static AT_ONCE: Reference = Reference {
             field: "at_once",
             to: &["virtual-routers"],
             peer: false,
             deferrable: false,
+            unchecked: false,
         };
 
         type Why = BTreeMap<(usize, usize), Vec<(&'static Reference, String)>>;
@@ -17736,10 +17984,10 @@ mod tests {
             assert!(plan.notes.is_empty(), "{:?}", plan.notes);
         }
 
-        /// An object that is not written for another reason keeps what
-        /// names it in the plan, with the note of before.
+        /// An object that is not written for another reason (a secret
+        /// that cannot be sent) takes what names it out of the plan too.
         #[test]
-        fn another_kind_of_missing_reference_keeps_the_write_in_the_plan() {
+        fn another_kind_of_missing_reference_holds_the_write_back_too() {
             let secret = with(
                 ethernet(2, "$pppoe", F, "ethernet1/3"),
                 json!({"layer3": {"pppoe": {"password": "x"}}}),
@@ -17748,13 +17996,12 @@ mod tests {
             wanted[1].2.push(secret);
             wanted.push((F, "zones", vec![zone(4, "dsl", &["$pppoe"])]));
             let plan = planned(&live(&["All", F], tenant()), &snap(&["All", F], wanted));
-            assert_eq!(brief(&plan), ["create Branch/zones/dsl"]);
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
             assert!(
                 plan.notes.iter().any(|n| n.starts_with(
-                    "Branch/zones/dsl: its `network.layer3` names `$pppoe`, which the tenant \
-                     will not have after this plan"
-                ) && n
-                    .ends_with("the create stays in the plan, and the tenant may refuse it")),
+                    "Branch/zones/dsl: its `network.layer3` names `$pppoe`, which this plan \
+                     does not create"
+                ) && n.ends_with("so this create is not planned either")),
                 "{:?}",
                 plan.notes
             );
@@ -18137,7 +18384,8 @@ mod tests {
                 (
                     F,
                     "certificates",
-                    vec![json!({"id": (id(7)), "name": "same-name", "folder": F})],
+                    vec![json!({"id": (id(7)), "name": "same-name", "folder": F,
+                        "public_key": "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----"})],
                 ),
                 (
                     F,
@@ -18150,17 +18398,16 @@ mod tests {
                 &live(&["All", F], tenant(Vec::new())),
                 &snap(&["All", F], wanted),
             );
-            assert_eq!(brief(&plan), ["create Branch/tls-service-profiles/tls"]);
-            assert!(!left_out(&plan, "Branch/tls-service-profiles/tls: "));
-            assert!(
-                plan.notes.iter().any(|n| n.starts_with(
-                    "Branch/tls-service-profiles/tls: its `certificate` names `same-name`, which \
-                     the tenant will not have after this plan"
-                ) && n
-                    .ends_with("the create stays in the plan, and the tenant may refuse it")),
-                "{:?}",
-                plan.notes
+            // The interface of that name is left out; the certificate of
+            // that name is created, and the profile names the certificate.
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Branch/certificates/same-name",
+                    "create Branch/tls-service-profiles/tls"
+                ]
             );
+            assert!(!left_out(&plan, "Branch/tls-service-profiles/tls: "));
         }
 
         /// An object that is not created in one folder is no cause for a
@@ -18178,10 +18425,9 @@ mod tests {
                 ("A", E, everywhere(Vec::new())),
                 ("B", E, everywhere(Vec::new())),
             ];
-            let secret = with(
-                ethernet(3, "$dup", "B", "ethernet1/4"),
-                json!({"layer3": {"pppoe": {"password": "x"}}}),
-            );
+            // B's own interface of that name is created, so the zone that
+            // names it is too, whatever happened to A's.
+            let secret = ethernet(3, "$dup", "B", "ethernet1/4");
             let wanted: Files = vec![
                 ("All", E, everywhere(Vec::new())),
                 (
@@ -18198,7 +18444,10 @@ mod tests {
                 &snap(&["All", "A", "B"], wanted),
                 &tree,
             );
-            assert_eq!(brief(&plan), ["create B/zones/dsl"]);
+            assert_eq!(
+                brief(&plan),
+                ["create B/ethernet-interfaces/$dup", "create B/zones/dsl"]
+            );
             assert!(!left_out(&plan, "B/zones/dsl: "), "{:?}", plan.notes);
             assert!(
                 plan.notes
@@ -18629,21 +18878,22 @@ mod tests {
 
             let (importer, t) = tenant(&every(), &Vec::new());
             t.respond(201, &tag(9, "t", "Shared").to_string());
+            t.respond(201, r#"{"id": "x", "name": "u", "folder": "Shared"}"#);
             let (result, out) = run_named(&dir, &[], Mode::Apply(Consent::Yes), importer);
             result.unwrap();
             assert!(out.contains("create Shared/tags/t\n"), "{out}");
-            assert!(
-                out.contains("? Shared/local-users/u: it holds a secret"),
-                "{out}"
-            );
+            // The user is created with a password scmuggler made.
+            assert!(out.contains("create Shared/local-users/u\n"), "{out}");
+            assert!(!out.contains(snapshot::PASSWORD_PREFIX), "{out}");
             assert!(
                 out.contains("? Shared/certificates/c: a write request cannot carry this object"),
                 "{out}"
             );
-            assert!(out.contains("applied all 1 operation(s)"), "{out}");
+            assert!(out.contains("applied all 2 operation(s)"), "{out}");
             let sent = writes(&t);
-            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent.len(), 2, "{sent:?}");
             assert!(sent[0].1.ends_with("/config/objects/v1/tags"), "{sent:?}");
+            assert!(sent[1].1.ends_with("/local-users"), "{sent:?}");
             for request in t.requests() {
                 let body = String::from_utf8_lossy(&request.body).into_owned();
                 assert!(
@@ -18656,11 +18906,7 @@ mod tests {
                     "{}",
                     request.url
                 );
-                assert!(
-                    request.method == Method::Get || !request.url.contains("/local-users"),
-                    "{}",
-                    request.url
-                );
+                assert!(!body.contains("$5$hash"), "{}", request.url);
             }
             assert!(!out.contains("hash"), "{out}");
         }
@@ -18746,8 +18992,18 @@ mod tests {
             let text = render(&plan);
             assert!(
                 text.contains(
-                    "? Shared/security-rules/r: its `application` names `grp`, which the tenant \
-                     will not have after this plan"
+                    "? Shared/security-rules/r: its `application` names `grp`, which this plan \
+                     does not create"
+                ),
+                "{text}"
+            );
+            // A rule that is left out is said once more: the rules below
+            // it are created without it.
+            assert!(
+                text.contains(
+                    "note: 1 rule(s) are left out because they name an object this plan does \
+                     not write (Shared/security-rules/r); the other rules of their rulebases \
+                     are created without them, so check the rulebase before you push"
                 ),
                 "{text}"
             );
@@ -23754,14 +24010,12 @@ mod tests {
                 ],
             )];
             let plan = planned(&live, &snap);
-            assert_eq!(lines(&plan), ["create snippet mine/address-groups/g"]);
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
             assert!(
-                plan.notes.contains(
-                    &"snippet mine/address-groups/g: its `static` names `a1`, which the tenant \
-                      will not have after this plan (the snapshot's object of that name is not \
-                      written); the create stays in the plan, and the tenant may refuse it"
-                        .to_string()
-                ),
+                plan.notes.iter().any(|n| n.starts_with(
+                    "snippet mine/address-groups/g: its `static` names `a1`, which this plan \
+                     does not create"
+                ) && n.ends_with("so this create is not planned either")),
                 "{:?}",
                 plan.notes
             );
@@ -30083,6 +30337,89 @@ mod tests {
             }]);
             note_stored_secrets(&mut plan);
             assert!(plan.info.is_empty(), "{:?}", plan.info);
+        }
+    }
+
+    /// Bug review of items 55 and 56.
+    mod rev56_bugs {
+        use super::*;
+
+        /// A plan that fails prints no notes, so a problem line that says
+        /// "see its note" points at nothing: it must say itself why the
+        /// named object is not written (here: its secret cannot be sent).
+        #[test]
+        fn rev56_bug_a_failed_plan_does_not_point_at_a_note_it_never_prints() {
+            let live = live(
+                &["Shared"],
+                vec![
+                    (
+                        "Shared",
+                        "ike-gateways",
+                        vec![json!({"id": (id(1)), "name": "old", "folder": "Shared"})],
+                    ),
+                    (
+                        "Shared",
+                        "ipsec-tunnels",
+                        vec![json!({"id": (id(2)), "name": "tun", "folder": "Shared",
+                            "auto_key": {"ike_gateway": [{"name": "old"}]}})],
+                    ),
+                ],
+            );
+            let snap = snap(
+                &["Shared"],
+                vec![
+                    (
+                        "Shared",
+                        "ike-gateways",
+                        vec![json!({"id": (id(3)), "name": "gw", "folder": "Shared",
+                            "authentication": {"pre_shared_key": {"key": "typed"}}})],
+                    ),
+                    (
+                        "Shared",
+                        "ipsec-tunnels",
+                        vec![json!({"id": (id(4)), "name": "tun", "folder": "Shared",
+                            "auto_key": {"ike_gateway": [{"name": "gw"}]}})],
+                    ),
+                ],
+            );
+            let problem = refused(&live, &snap);
+            assert!(
+                problem.contains("cannot delete Shared/ike-gateways/old"),
+                "{problem}"
+            );
+            assert!(!problem.contains("see its note"), "{problem}");
+            assert!(problem.contains("secret"), "{problem}");
+        }
+
+        /// The API does not check the zones a rule names (seen live in the
+        /// AWS apply of item 29: rules were created in a folder whose line
+        /// defines none of their zones). An import limited to the rules
+        /// with `--collection` therefore still creates a rule whose zone
+        /// the snapshot holds and the tenant lacks.
+        #[test]
+        fn rev56_bug_a_rule_is_not_held_back_for_a_zone_which_the_api_never_checks() {
+            let mut r = rule(1, "r", "Shared");
+            let fields = r.as_object_mut().unwrap();
+            fields.insert("from".to_string(), json!(["z1"]));
+            fields.insert("to".to_string(), json!(["any"]));
+            let zone = json!({"id": (id(2)), "name": "z1", "folder": "Shared",
+                              "network": {"layer3": []}});
+            let (tenant, ids) = live(&["Shared"], Vec::new());
+            let wanted = snap(
+                &["Shared"],
+                vec![
+                    ("Shared", "zones", vec![zone]),
+                    ("Shared", "security-rules", vec![r]),
+                ],
+            );
+            let rules = collection_named("security-rules").1;
+            let plan = plan_in(&tenant, &wanted, &ids, &chain(&tenant), Some(&[rules])).unwrap();
+            assert!(
+                brief(&plan).contains(&"create Shared/security-rules/r".to_string()),
+                "{:?}\n{:?}",
+                brief(&plan),
+                plan.notes
+            );
         }
     }
 }

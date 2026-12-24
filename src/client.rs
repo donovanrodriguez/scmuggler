@@ -81,6 +81,12 @@ pub struct Reference {
     /// innermost array member on the path, or the field itself when the
     /// path has no array.
     pub deferrable: bool,
+    /// True when the API was seen to take a write that names an object
+    /// its folder does not list through this field (the zones of a rule,
+    /// seen live in item 29). `import` keeps such a write in the plan,
+    /// with a note, where it leaves out a write that names a missing
+    /// object through any other field.
+    pub unchecked: bool,
 }
 
 /// How a GET of a collection answers.
@@ -192,6 +198,11 @@ pub struct Collection {
     /// only an export action returns and only an import action takes
     /// (certificates).
     pub keyed: Option<Keyed>,
+    /// `Some` with the key of a secret that the API never gives out and
+    /// that a new object can get a fresh value for (the password of a
+    /// local user). An import creates such an object with a password it
+    /// makes and writes to a file.
+    pub new_secret: Option<&'static str>,
     /// `Some` with the reason when the API has no request that changes an
     /// object of the collection; `import` notes a changed object.
     pub no_update: Option<&'static str>,
@@ -306,8 +317,42 @@ impl Collection {
         self
     }
 
+    /// True when `object` has, at one of the secret paths, a value a write
+    /// must not carry. A write carries the stored form (`-AQ==`) anywhere,
+    /// and only in their own place the private key and passphrase of a
+    /// `keyed` object and a password scmuggler made for a `new_secret`
+    /// key, so that such a text typed at another secret path is never sent
+    /// as a secret.
+    pub fn holds_unsendable_secret(&self, object: &Value) -> bool {
+        let Some(fields) = object.as_object() else {
+            return crate::snapshot::has_secret_field(object, self.secrets);
+        };
+        let mut allowed = self.keyed.map_or(Vec::new(), |k| k.sendable(fields));
+        if let Some(key) = self.new_secret {
+            if fields
+                .get(key)
+                .is_some_and(crate::snapshot::is_new_password)
+            {
+                allowed.push(key);
+            }
+        }
+        if allowed.is_empty() {
+            return crate::snapshot::has_secret_field(object, self.secrets);
+        }
+        let mut rest = fields.clone();
+        for key in allowed {
+            rest.remove(key);
+        }
+        crate::snapshot::has_secret_field(&Value::Object(rest), self.secrets)
+    }
+
     const fn keyed(mut self, keyed: Keyed) -> Self {
         self.keyed = Some(keyed);
+        self
+    }
+
+    const fn new_secret(mut self, key: &'static str) -> Self {
+        self.new_secret = Some(key);
         self
     }
 
@@ -516,6 +561,7 @@ const fn to(field: &'static str, to: &'static [&'static str]) -> Reference {
         to,
         peer: false,
         deferrable: false,
+        unchecked: false,
     }
 }
 
@@ -525,6 +571,18 @@ const fn peer(field: &'static str, to: &'static [&'static str]) -> Reference {
         to,
         peer: true,
         deferrable: false,
+        unchecked: false,
+    }
+}
+
+/// A reference the API does not check on a write (`Reference::unchecked`).
+const fn unchecked(field: &'static str, to: &'static [&'static str]) -> Reference {
+    Reference {
+        field,
+        to,
+        peer: false,
+        deferrable: false,
+        unchecked: true,
     }
 }
 
@@ -536,6 +594,7 @@ const fn later(field: &'static str, to: &'static [&'static str]) -> Reference {
         to,
         peer: false,
         deferrable: true,
+        unchecked: false,
     }
 }
 
@@ -561,8 +620,8 @@ const RULE_REFS: &[Reference] = &[
     to("source_user", &["dynamic-user-groups"]),
     to("source_hip", &["hip-profiles"]),
     to("destination_hip", &["hip-profiles"]),
-    to("from", &["zones"]),
-    to("to", &["zones"]),
+    unchecked("from", &["zones"]),
+    unchecked("to", &["zones"]),
     to("schedule", &["schedules"]),
     to("log_setting", &["log-forwarding-profiles"]),
     to("profile_setting.group", &["profile-groups"]),
@@ -612,8 +671,8 @@ const DECRYPTION_RULE_REFS: &[Reference] = &[
     to("source_user", &["dynamic-user-groups"]),
     to("source_hip", &["hip-profiles"]),
     to("destination_hip", &["hip-profiles"]),
-    to("from", &["zones"]),
-    to("to", &["zones"]),
+    unchecked("from", &["zones"]),
+    unchecked("to", &["zones"]),
     to("log_setting", &["log-forwarding-profiles"]),
     to("profile", &["decryption-profiles"]),
     to(
@@ -631,8 +690,8 @@ const AUTHENTICATION_RULE_REFS: &[Reference] = &[
     to("source_hip", &["hip-profiles"]),
     to("destination_hip", &["hip-profiles"]),
     to("hip_profiles", &["hip-profiles"]),
-    to("from", &["zones"]),
-    to("to", &["zones"]),
+    unchecked("from", &["zones"]),
+    unchecked("to", &["zones"]),
     to("log_setting", &["log-forwarding-profiles"]),
     to("group_tag", &["tags"]),
     // The lab tenant says the value "must be a valid authentication-object,
@@ -647,8 +706,8 @@ const AUTHENTICATION_RULE_REFS: &[Reference] = &[
 const APP_OVERRIDE_RULE_REFS: &[Reference] = &[
     to("source", ADDRESS_KINDS),
     to("destination", ADDRESS_KINDS),
-    to("from", &["zones"]),
-    to("to", &["zones"]),
+    unchecked("from", &["zones"]),
+    unchecked("to", &["zones"]),
     to("application", APPLICATION_KINDS),
     to("group_tag", &["tags"]),
 ];
@@ -659,8 +718,8 @@ const NAT_RULE_REFS: &[Reference] = &[
     to("source", ADDRESS_KINDS),
     to("destination", ADDRESS_KINDS),
     to("service", SERVICE_KINDS),
-    to("from", &["zones"]),
-    to("to", &["zones"]),
+    unchecked("from", &["zones"]),
+    unchecked("to", &["zones"]),
     to("to_interface", INTERFACE_KINDS),
     to(
         "destination_translation.translated_address",
@@ -702,7 +761,7 @@ const PBF_RULE_REFS: &[Reference] = &[
     to("service", SERVICE_KINDS),
     to("application", APPLICATION_KINDS),
     to("source_user", &["dynamic-user-groups"]),
-    to("from.zone", &["zones"]),
+    unchecked("from.zone", &["zones"]),
     to("from.interface", INTERFACE_KINDS),
     to("schedule", &["schedules"]),
     to("action.forward.egress_interface", INTERFACE_KINDS),
@@ -713,9 +772,9 @@ const DOS_RULE_REFS: &[Reference] = &[
     to("destination", ADDRESS_KINDS),
     to("service", SERVICE_KINDS),
     to("source_user", &["dynamic-user-groups"]),
-    to("from.zone", &["zones"]),
+    unchecked("from.zone", &["zones"]),
     to("from.interface", INTERFACE_KINDS),
-    to("to.zone", &["zones"]),
+    unchecked("to.zone", &["zones"]),
     to("to.interface", INTERFACE_KINDS),
     to("schedule", &["schedules"]),
     to("log_setting", &["log-forwarding-profiles"]),
@@ -726,8 +785,8 @@ const DOS_RULE_REFS: &[Reference] = &[
     ),
     // The spec gives `from` and `to` as arrays of zone names; the lab
     // tenant stores the object form above.
-    to("from", &["zones"]),
-    to("to", &["zones"]),
+    unchecked("from", &["zones"]),
+    unchecked("to", &["zones"]),
 ];
 
 const SDWAN_RULE_REFS: &[Reference] = &[
@@ -736,8 +795,8 @@ const SDWAN_RULE_REFS: &[Reference] = &[
     to("service", SERVICE_KINDS),
     to("application", APPLICATION_KINDS),
     to("source_user", &["dynamic-user-groups"]),
-    to("from", &["zones"]),
-    to("to", &["zones"]),
+    unchecked("from", &["zones"]),
+    unchecked("to", &["zones"]),
     to("path_quality_profile", &["sdwan-path-quality-profiles"]),
     to("saas_quality_profile", &["sdwan-saas-quality-profiles"]),
     to(
@@ -758,8 +817,8 @@ const PACKET_BROKER_RULE_REFS: &[Reference] = &[
     to("source_user", &["dynamic-user-groups"]),
     to("source_hip", &["hip-profiles"]),
     to("destination_hip", &["hip-profiles"]),
-    to("from", &["zones"]),
-    to("to", &["zones"]),
+    unchecked("from", &["zones"]),
+    unchecked("to", &["zones"]),
     to(
         "action.packet_broker_profile",
         &["network_packet_broker_profiles"],
@@ -917,6 +976,27 @@ impl Keyed {
         }
     }
 
+    /// The keys of `object` a certificate import may carry, in the forms
+    /// it takes: the encrypted key block and scmuggler's passphrase. A
+    /// `null` under the key is how the tenant side of an import marks an
+    /// object without a key.
+    fn sendable(&self, object: &json::Map) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        match object.get(self.key) {
+            Some(v) if crate::snapshot::is_key_block(v) || matches!(v, Value::Null) => {
+                keys.push(self.key)
+            }
+            _ => {}
+        }
+        if object
+            .get(self.passphrase)
+            .is_some_and(crate::snapshot::is_key_passphrase)
+        {
+            keys.push(self.passphrase);
+        }
+        keys
+    }
+
     /// `object` without the keys only an export adds, as a listing holds
     /// it.
     pub fn as_listed(&self, object: &Value) -> Value {
@@ -941,6 +1021,7 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         secrets: &[],
         secrets_by_id: &[],
         keyed: None,
+        new_secret: None,
         no_update: None,
         refs: &[],
         writes: Writes::Allowed,
@@ -1237,7 +1318,8 @@ pub const EXPORT_PATHS: &[Collection] = &[
         .refs(&[to("mfa_cert_profile", &["certificate-profiles"])]),
     collection("local-users", "/config/identity/v1/local-users")
         .secrets(&["password"])
-        .secrets_by_id(&["password"]),
+        .secrets_by_id(&["password"])
+        .new_secret("password"),
     collection("local-user-groups", "/config/identity/v1/local-user-groups")
         .refs(&[to("user", &["local-users"])]),
     collection(
@@ -5302,7 +5384,7 @@ fn write_body_in(
             return bad("the object's snippet field does not name the target snippet")
         }
     }
-    if crate::snapshot::has_secret_field(object, collection.secrets) {
+    if collection.holds_unsendable_secret(object) {
         return bad("the object has a value in a secret field, which is never sent");
     }
     if let Some(keyed) = collection.keyed {
@@ -15039,5 +15121,152 @@ mod rev54_bugs {
             reqs[1].retry_safe,
             "a key export is sent once and never repeated"
         );
+    }
+}
+
+// Goes at the end of src/client.rs, as a new top-level module after `mod rev53_mut`.
+#[cfg(test)]
+mod rev54_mut {
+    use super::*;
+    use crate::auth::test_support::{authenticator, token_body, FakeClock};
+    use crate::http::fake::FakeTransport;
+    use crate::json::json;
+
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+    const KEY: &str =
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nBBBB\n-----END ENCRYPTED PRIVATE KEY-----";
+
+    fn client(t: &FakeTransport) -> ScmClient {
+        ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()))
+            .with_stored_secrets(true)
+    }
+
+    fn certs() -> &'static Collection {
+        collection_named("certificates").unwrap().1
+    }
+
+    fn b64(text: &str) -> String {
+        crate::http::base64_encode(text.as_bytes())
+    }
+
+    /// A `public_key` that is no PEM certificate and an empty passphrase
+    /// are refused, and a passphrase of 31 characters is the longest one
+    /// that is taken.
+    #[test]
+    fn rev54_mut_an_import_needs_a_pem_certificate_and_a_passphrase_of_1_to_31() {
+        let keyed = certs().keyed.unwrap();
+        let with = |pass: &str| json!({"name": "a", "public_key": PEM, "private_key": KEY, "passphrase": pass});
+        assert_eq!(keyed.refusal(&with(&"p".repeat(31))), None);
+        assert_eq!(keyed.refusal(&with("p")), None);
+        assert!(keyed.refusal(&with(&"p".repeat(32))).is_some());
+        assert_eq!(
+            keyed.refusal(&with("")),
+            Some("the passphrase of the private key is empty or too long")
+        );
+        for public in [json!("MIIBraw"), json!(""), json!(7), json!(null)] {
+            let cert = json!({"name": "a", "public_key": public});
+            assert_eq!(
+                keyed.refusal(&cert),
+                Some("the object holds no certificate in PEM form"),
+                "{cert}"
+            );
+        }
+        let t = FakeTransport::default();
+        let raw = json!({"name": "a", "public_key": "MIIBraw"});
+        let e = client(&t).create(certs(), "Shared", &raw).unwrap_err();
+        assert!(e.to_string().contains("no certificate in PEM form"), "{e}");
+        // At a secret path only scmuggler's own passphrase form is sent.
+        let e = client(&t).create(certs(), "Shared", &with("")).unwrap_err();
+        assert!(e.to_string().contains("secret field"), "{e}");
+        assert!(t.all_requests().is_empty(), "something was sent");
+    }
+
+    /// A certificate of a snippet is imported with `snippet` in the body,
+    /// and each PEM text is sent without the whitespace around it and
+    /// with one line end.
+    #[test]
+    fn rev54_mut_an_import_into_a_snippet_names_it_and_trims_the_pem_texts() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900)).respond(200, "{}");
+        let cert = json!({"name": "a", "public_key": (format!("\n  {PEM}\n\n")),
+                          "private_key": (format!("{KEY}\n")), "passphrase": "scmk1-0123456789abcdef01234567"});
+        client(&t)
+            .create_in(certs(), Container::Snippet("snip"), &cert)
+            .unwrap();
+        let reqs = t.requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[1].url.ends_with("/certificates:import"),
+            "{}",
+            reqs[1].url
+        );
+        assert_eq!(
+            json::parse_bytes(&reqs[1].body).unwrap(),
+            json!({"name": "a", "snippet": "snip", "format": "pem",
+                   "certificate_file": (b64(&format!("{PEM}\n"))),
+                   "key_file": (b64(&format!("{KEY}\n"))), "passphrase": "scmk1-0123456789abcdef01234567"})
+        );
+    }
+
+    /// An import the API refuses is an error with its status, and an
+    /// answer of HTTP 200 without a JSON object is still a create.
+    #[test]
+    fn rev54_mut_a_refused_import_is_an_error_and_an_empty_answer_is_none() {
+        let cert = json!({"name": "a", "public_key": PEM});
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900)).respond(
+            400,
+            r#"{"_errors": [{"code": "API_I00013", "message": "certificate_file is invalid"}]}"#,
+        );
+        let e = client(&t).create(certs(), "Shared", &cert).unwrap_err();
+        assert!(
+            matches!(e, ClientError::Status { status: 400, .. }),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("certificate_file is invalid"), "{e}");
+        for body in ["", "[]", "done"] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900)).respond(200, body);
+            let stored = client(&t).create(certs(), "Shared", &cert).unwrap();
+            assert_eq!(stored, json!({}), "{body}");
+        }
+    }
+
+    /// A refusal that repeats the import request shows neither the
+    /// passphrase, also one that is not in scmuggler's own form, nor the
+    /// base64 of the key file.
+    #[test]
+    fn rev54_mut_an_answer_that_echoes_an_import_shows_no_key_and_no_passphrase() {
+        let pass = "scmk1-0123456789abcdef01234567";
+        let cert = json!({"name": "a", "public_key": PEM, "private_key": KEY, "passphrase": pass});
+        let key_file = b64(&format!("{KEY}\n"));
+        for echoed in [pass.to_string(), key_file.clone()] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(400, &format!("value {echoed} is invalid"));
+            let e = client(&t).create(certs(), "Shared", &cert).unwrap_err();
+            assert!(matches!(e, ClientError::KeyRefused(_)), "{e:?}");
+            let text = format!("{e} {e:?}");
+            assert!(!text.contains(pass) && !text.contains(&key_file), "{text}");
+            assert!(text.contains("<hidden>"), "{text}");
+        }
+    }
+
+    /// A key block that any write carries is hidden in a refusal that
+    /// repeats it in another spelling than the one it was sent in, as a
+    /// stored secret is.
+    #[test]
+    fn rev54_mut_an_answer_that_echoes_a_key_block_percent_encoded_shows_none() {
+        let (_, addresses) = collection_named("addresses").unwrap();
+        let object = json!({"name": "a", "fqdn": "a.example.com", "description": KEY});
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900)).respond(
+            400,
+            &format!("value {} is invalid", crate::http::percent_encode(KEY)),
+        );
+        let e = client(&t).create(addresses, "Shared", &object).unwrap_err();
+        assert!(matches!(e, ClientError::Status { .. }), "{e:?}");
+        let text = format!("{e} {e:?}");
+        assert!(!text.contains("BBBB"), "{text}");
     }
 }

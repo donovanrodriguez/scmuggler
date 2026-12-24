@@ -178,14 +178,16 @@ or from Panorama. [Limitations](docs/limitations.md) has the full list.
 - Some secrets cannot be read through the API and are never in a snapshot:
   the pre-shared key of a Prisma SD-WAN IPsec profile, a secret a listing
   only flags as present, and the password of a local user (the snapshot
-  holds its hash, which the API does not take back). `import` does not
-  create or update these objects and says so in the plan.
+  holds its hash, which the API does not take back). `import` creates a
+  missing local user with a new random password and writes the passwords
+  to a file only you can read. It does not create or update the other
+  objects and says so in the plan.
 - A certificate is exported and created with its private key, and never
   updated: one that differs is reported and left. A key the API refuses to
   export stays behind.
-- When an object is left out, an object that names it can still be sent,
-  and the tenant then refuses it and the apply stops there. Run the import
-  again after you created the missing object.
+- When an object is left out, what names it is left out too, each with a
+  line in the plan, so an apply does not stop at a refused request. Run the
+  import again after you created the missing object.
 - A few collections are exported and never written, because a change
   provisions infrastructure or the API gives no usable write request (the
   decryption settings and bandwidth allocations, for example).
@@ -212,8 +214,9 @@ complete.
 - **Certificates whose key cannot be exported.** The export warns about
   them. Import each into the target tenant with its key before the rest,
   because what names it needs the key.
-- **Local user passwords.** Have new passwords ready and create the local
-  users in the target tenant, or reset them after the import.
+- **Local user passwords.** An import gives each local user it creates a
+  new random password and names the file it wrote them to. Hand the
+  passwords out or reset them, and delete the file.
 - **SD-WAN IPsec keys and other secrets the API hides.** Take the values
   from your own records, or plan to set a new key on both ends of each
   tunnel.

@@ -233,8 +233,9 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - Of folder and snippet objects a snapshot keeps the secrets the API lists
   in its stored form (`-AQ==...`) and the password hash of a local user. Of
   tenant-level objects it keeps what the API lists at their secret fields.
-  Only the stored form is sent back by `import`: a local user and a
-  tenant-level object with a secret are never created or updated.
+  Only the stored form is sent back by `import`: a tenant-level object
+  with a secret is never created or updated, and a local user is created
+  with a new random password and never updated.
   Secrets the API does not return (the pre-shared key of a Prisma SD-WAN
   IPsec profile) are not exported. A certificate is exported with its
   private key and created with it, which was tested on one lab tenant into
