@@ -100,6 +100,18 @@ impl Imported {
 
 /// Runs `import --tenant x --from <dir>`, with `--apply --yes` when
 /// `apply` is set.
+/// Makes a file of secrets a test wrote readable by its owner alone, as
+/// an import requires of it.
+fn private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 fn import_into(sim: &Sim, from: &Path, apply: bool) -> Imported {
     import_with(sim, from, apply, &[])
 }
@@ -5053,16 +5065,674 @@ mod secrets52 {
         assert!(e.to_string().contains("secret field"), "{e}");
     }
 
+    /// A tenant does not take a secret another tenant stored (seen live
+    /// on 2026-12-24: it keeps the stored text as the secret itself, or
+    /// refuses it). Such a secret is never sent: its object is left out,
+    /// the snapshot gets a file that lists the place, and the value the
+    /// user writes there is what the next import sends.
     #[test]
-    fn a_plan_for_another_tenant_says_that_its_secrets_were_stored_elsewhere() {
-        let base = Scratch::new("secrets52-other");
+    fn a_secret_another_tenant_stored_comes_from_the_file_of_missing_secrets() {
+        let base = Scratch::new("secrets66-other");
         let sim = source();
         let kept = base.join("kept");
         let mut client = sim.client().with_stored_secrets(true);
         export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let target = sim.emptied();
+        let plan = import_into(&target, &kept, false);
+        assert!(
+            !plan.out.contains("create Mid/radius-server-profiles/r"),
+            "{}",
+            plan.out
+        );
+        assert!(
+            plan.out
+                .contains("1 secret(s) of the snapshot cannot be sent (another tenant stored"),
+            "{}",
+            plan.out
+        );
+        let file = kept.join(snapshot::MISSING_SECRETS_FILE);
+        let place = "Mid/radius-server-profiles/r/server[s1].secret";
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text, format!("{place}: \"\"\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // An apply without the value sends no stored secret of the other
+        // tenant.
+        let run = import_into(&target, &kept, true);
+        assert!(run.result.is_ok(), "{:?}\n{}", run.result, run.out);
+        let sent = |sim: &Sim| {
+            let bodies: Vec<String> = sim
+                .written()
+                .iter()
+                .filter_map(|w| w.body.as_ref().map(crate::json::to_string))
+                .collect();
+            bodies.join("\n")
+        };
+        assert!(!sent(&target).contains("-AQ=="), "{}", sent(&target));
+        // With the value in the file the profile is created with it.
+        std::fs::write(&file, format!("{place}: \"given by the user\"\n")).unwrap();
+        private(&file);
+        let plan = import_into(&target, &kept, false);
+        assert!(
+            plan.out.contains("create Mid/radius-server-profiles/r"),
+            "{}",
+            plan.out
+        );
+        assert!(
+            plan.out
+                .contains("1 object(s) are written with a secret from missing-secrets.yaml"),
+            "{}",
+            plan.out
+        );
+        assert!(!plan.out.contains("given by the user"), "{}", plan.out);
+        let run = import_into(&target, &kept, true);
+        assert!(run.result.is_ok(), "{:?}\n{}", run.result, run.out);
+        assert!(!run.out.contains("given by the user"), "{}", run.out);
+        assert!(
+            sent(&target).contains(r#""secret":"given by the user""#),
+            "{}",
+            sent(&target)
+        );
+        assert!(!sent(&target).contains("-AQ=="), "{}", sent(&target));
+        // The tenant now holds the profile, and the next run has nothing
+        // to do for it.
+        let again = import_into(&target, &kept, false);
+        assert!(
+            !again.out.contains("radius-server-profiles"),
+            "{}",
+            again.out
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{place}: \"given by the user\"\n")
+        );
+    }
+
+    fn rev66_import(sim: &Sim, from: &Path, map: &[&str], collections: &[&str]) -> Imported {
+        let map: Vec<String> = map.iter().map(|f| f.to_string()).collect();
+        let collections: Vec<String> = collections.iter().map(|f| f.to_string()).collect();
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &map,
+            collections: &collections,
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let result = import::run_for(
+            "x",
+            from.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            &mut connect_to(sim),
+            &mut out,
+            &mut notices,
+        );
+        Imported {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            notices: String::from_utf8(notices).unwrap(),
+        }
+    }
+
+    /// With `--map-folder` the snapshot is held in memory, so the file of
+    /// missing secrets is neither written nor read.
+    #[test]
+    fn rev66_bug_map_folder_still_writes_and_reads_the_file_of_missing_secrets() {
+        let base = Scratch::new("rev66-map");
+        let sim = source();
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let target = Sim::new(&[("All", ""), ("Other", "All")]);
+        let plan = rev66_import(&target, &kept, &["Mid=Other"], &[]);
+        assert!(plan.result.is_ok(), "{:?}", plan.result);
+        assert!(
+            !plan.out.contains("create Other/radius-server-profiles/r"),
+            "{}",
+            plan.out
+        );
+        let file = kept.join(snapshot::MISSING_SECRETS_FILE);
+        assert!(
+            file.exists(),
+            "no template was written\n{}\n{}",
+            plan.out,
+            plan.notices
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        let place = text.split(": \"\"").next().unwrap().to_string();
+        std::fs::write(&file, format!("{place}: \"given by the user\"\n")).unwrap();
+        private(&file);
+        let plan = rev66_import(&target, &kept, &["Mid=Other"], &[]);
+        assert!(
+            plan.out.contains("create Other/radius-server-profiles/r"),
+            "{}",
+            plan.out
+        );
+    }
+
+    /// The same, for the read alone: a value under either folder name is
+    /// never used with `--map-folder`.
+    #[test]
+    fn rev66_bug_map_folder_reads_a_value_of_the_file() {
+        let base = Scratch::new("rev66-map-read");
+        let sim = source();
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let target = Sim::new(&[("All", ""), ("Other", "All")]);
+        let file = kept.join(snapshot::MISSING_SECRETS_FILE);
+        std::fs::write(
+            &file,
+            "Mid/radius-server-profiles/r/server[s1].secret: \"given\"\n\
+             Other/radius-server-profiles/r/server[s1].secret: \"given\"\n",
+        )
+        .unwrap();
+        private(&file);
+        let plan = rev66_import(&target, &kept, &["Mid=Other"], &[]);
+        assert!(
+            plan.out.contains("create Other/radius-server-profiles/r"),
+            "{}",
+            plan.out
+        );
+    }
+
+    /// An object the other tenant already holds with the same content is
+    /// not left out of anything, and no secret is needed for it.
+    #[test]
+    fn rev66_bug_an_object_the_tenant_already_has_needs_no_secret() {
+        let base = Scratch::new("rev66-same-content");
+        let sim = source();
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let plan = import_into(&sim, &kept, false);
+        assert!(plan.result.is_ok(), "{:?}", plan.result);
+        assert!(!plan.out.contains("radius-server-profiles"), "{}", plan.out);
+        assert!(
+            !plan.out.contains("cannot be sent") && !plan.out.contains("are left out"),
+            "{}",
+            plan.out
+        );
+        assert!(!kept.join(snapshot::MISSING_SECRETS_FILE).exists());
+    }
+
+    /// A service connection is listed without a `folder`, so its stored
+    /// BGP secret of another tenant is still sent.
+    #[test]
+    fn rev66_bug_a_stored_secret_of_an_object_without_a_folder_field_is_not_sent() {
+        let base = Scratch::new("rev66-nofolder");
+        let sim = Sim::new(&[("All", ""), ("Service Connections", "All")]);
+        sim.seed(
+            "service-connections",
+            Home::folder("Service Connections"),
+            &json!({"name": "sc", "region": "us-east-1", "onboarding_type": "classic",
+                    "protocol": {"bgp": {"enable": true, "peer_as": "65000", "secret": STORED}}}),
+        );
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        // The API lists a service connection without `folder` (seen live,
+        // and so does tests/fixtures/api/service-connections.json); the
+        // model adds one, which is taken out here.
+        let file = kept
+            .join("Service Connections")
+            .join("service-connections.yaml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(STORED), "{text}");
+        let text = text.replace("- folder: Service Connections\n  ", "- ");
+        assert!(!text.contains("folder"), "{text}");
+        std::fs::write(&file, text).unwrap();
+        private(&file);
+        let target = sim.emptied();
+        let run = import_into(&target, &kept, true);
+        let sent = sent_bodies(&target);
+        assert!(!sent.contains("-AQ=="), "{sent}\n{}", run.out);
+        assert!(
+            kept.join(snapshot::MISSING_SECRETS_FILE).exists(),
+            "{}",
+            run.out
+        );
+    }
+
+    /// A plan that fails because an object with a missing secret is not
+    /// updated still lists the secret the user must give, or the user
+    /// never learns its place.
+    #[test]
+    fn rev66_bug_a_plan_that_fails_for_a_missing_secret_still_writes_the_file() {
+        let base = Scratch::new("rev66-failed");
+        let gateway = |profile: &str, secret: &str| {
+            json!({"name": "gw",
+                   "authentication": {"pre_shared_key": {"key": secret}},
+                   "protocol": {"ikev1": {"ike_crypto_profile": profile}},
+                   "peer_address": {"ip": "192.0.2.1"}})
+        };
+        let crypto = |name: &str| json!({"name": name, "hash": ["sha256"]});
+        let a = Sim::new(&[("All", ""), ("Mid", "All")]);
+        a.seed("ike-crypto-profiles", Home::folder("Mid"), &crypto("p2"));
+        a.seed("ike-gateways", Home::folder("Mid"), &gateway("p2", STORED));
+        let b = Sim::new(&[("All", ""), ("Mid", "All")]);
+        b.seed("ike-crypto-profiles", Home::folder("Mid"), &crypto("p1"));
+        b.seed("ike-gateways", Home::folder("Mid"), &gateway("p1", OTHER));
+        let kept = base.join("kept");
+        let mut client = a.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let plan = import_into(&b, &kept, false);
+        assert!(plan.result.is_err(), "{}", plan.out);
+        assert!(
+            kept.join(snapshot::MISSING_SECRETS_FILE).exists(),
+            "{:?}\n{}",
+            plan.result,
+            plan.notices
+        );
+    }
+
+    /// An empty file gives no value and is no error.
+    #[test]
+    fn rev66_bug_an_empty_file_of_missing_secrets_is_no_error() {
+        let base = Scratch::new("rev66-empty");
+        let sim = source();
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        std::fs::write(kept.join(snapshot::MISSING_SECRETS_FILE), "").unwrap();
+        private(&kept.join(snapshot::MISSING_SECRETS_FILE));
+        let plan = import_into(&sim.emptied(), &kept, false);
+        assert!(plan.result.is_ok(), "{:?}", plan.result);
+    }
+
+    /// The same snapshot into the tenant that stored its secrets sends
+    /// them as they are and writes no file.
+    #[test]
+    fn a_secret_the_same_tenant_stored_is_sent_as_it_is() {
+        let base = Scratch::new("secrets66-same");
+        let sim = source();
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &kept, &[], &[]).unwrap();
         let plan = import_into(&sim.emptied(), &kept, false);
         assert!(
-            plan.out.contains("stored by another tenant"),
+            plan.out.contains("create Mid/radius-server-profiles/r"),
+            "{}",
+            plan.out
+        );
+        assert!(!kept.join(snapshot::MISSING_SECRETS_FILE).exists());
+    }
+
+    /// Mutation review of item 66: this side of a comparison with the
+    /// secrets no request can carry handed out as `missing` says.
+    fn rev66_mut_side(
+        dir: &Path,
+        keeps: bool,
+        missing: diff::MissingSecrets,
+    ) -> (Snapshot, std::sync::Arc<diff::MissingSecrets>) {
+        let missing = std::sync::Arc::new(missing);
+        let side = Snapshot::open(dir)
+            .unwrap()
+            .secrets_as(keeps)
+            .with_missing_secrets(missing.clone());
+        (side, missing)
+    }
+
+    fn rev66_mut_values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn rev66_mut_places(set: &std::sync::Mutex<std::collections::BTreeSet<String>>) -> Vec<String> {
+        set.lock().unwrap().iter().cloned().collect()
+    }
+
+    const REV66_MUT_PLACE: &str = "Mid/radius-server-profiles/r/server[s1].secret";
+
+    /// A snapshot without kept secrets holds the placeholder. The value
+    /// of the file takes its place, also for the tenant that was
+    /// exported, and the client sends it although the snapshot keeps no
+    /// secrets.
+    #[test]
+    fn rev66_mut_a_placeholder_takes_the_value_of_the_file_and_is_sent() {
+        let base = Scratch::new("rev66-mut-unread");
+        let sim = source();
+        let plain = base.join("plain");
+        export_keeping(&sim, &plain, false).unwrap();
+        let file = plain.join(snapshot::MISSING_SECRETS_FILE);
+        std::fs::write(&file, format!("{REV66_MUT_PLACE}: \"given by the user\"\n")).unwrap();
+        private(&file);
+        let target = sim.emptied();
+        let run = import_into(&target, &plain, true);
+        assert!(run.result.is_ok(), "{:?}\n{}", run.result, run.out);
+        let sent = sent_bodies(&target);
+        assert!(sent.contains(r#""secret":"given by the user""#), "{sent}");
+    }
+
+    /// The copy a folder lists of an object of a folder the snapshot does
+    /// not hold takes no value of the file and is not recorded.
+    #[test]
+    fn rev66_mut_a_copy_of_a_folder_the_snapshot_lacks_is_neither_filled_nor_recorded() {
+        let base = Scratch::new("rev66-mut-copy");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(RADIUS, Home::folder("All"), &radius(STORED));
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &["Mid".to_string()], &[]).unwrap();
+        let place = "All/radius-server-profiles/r/server[s1].secret";
+        let (side, missing) = rev66_mut_side(
+            &kept,
+            true,
+            diff::MissingSecrets {
+                values: rev66_mut_values(&[(place, "given")]),
+                foreign: true,
+                records: true,
+                ..Default::default()
+            },
+        );
+        let items = side.listing("Mid", RADIUS).unwrap().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["folder"], "All");
+        assert_eq!(
+            items[0]["server"][0]["secret"],
+            snapshot::SECRET_PLACEHOLDER
+        );
+        assert!(rev66_mut_places(&missing.filled).is_empty());
+        assert!(rev66_mut_places(&missing.lacking).is_empty());
+    }
+
+    /// A side that does not record (the tenant side) takes no value and
+    /// records no place, and an own object of the recording side does
+    /// both.
+    #[test]
+    fn rev66_mut_only_a_recording_side_fills_and_records() {
+        let base = Scratch::new("rev66-mut-records");
+        let kept = base.join("kept");
+        let mut client = source().client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        for (records, given) in [(false, true), (false, false), (true, true), (true, false)] {
+            let values = match given {
+                true => rev66_mut_values(&[(REV66_MUT_PLACE, "given")]),
+                false => BTreeMap::new(),
+            };
+            let (side, missing) = rev66_mut_side(
+                &kept,
+                true,
+                diff::MissingSecrets {
+                    values,
+                    foreign: true,
+                    records,
+                    ..Default::default()
+                },
+            );
+            let items = side.listing("Mid", RADIUS).unwrap().unwrap();
+            let secret = &items[0]["server"][0]["secret"];
+            let place = vec![REV66_MUT_PLACE.to_string()];
+            let none: Vec<String> = Vec::new();
+            match (records, given) {
+                (true, true) => {
+                    assert_eq!(snapshot::plain_text(secret).as_deref(), Some("given"));
+                    assert_eq!(rev66_mut_places(&missing.filled), place);
+                    assert_eq!(rev66_mut_places(&missing.lacking), none);
+                }
+                (true, false) => {
+                    assert_eq!(*secret, snapshot::SECRET_PLACEHOLDER);
+                    assert_eq!(rev66_mut_places(&missing.filled), none);
+                    assert_eq!(rev66_mut_places(&missing.lacking), place);
+                }
+                (false, _) => {
+                    assert_eq!(*secret, snapshot::SECRET_PLACEHOLDER);
+                    assert_eq!(rev66_mut_places(&missing.filled), none);
+                    assert_eq!(rev66_mut_places(&missing.lacking), none);
+                }
+            }
+        }
+    }
+
+    /// The place of a snippet's object starts with `snippet <name>`, also
+    /// for an item of the snippet's file that does not name its snippet.
+    #[test]
+    fn rev66_mut_the_place_of_a_snippet_object_names_the_snippet() {
+        let base = Scratch::new("rev66-mut-snippet");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet(SNIPPET);
+        sim.attach("Mid", SNIPPET);
+        sim.seed(RADIUS, Home::snippet(SNIPPET), &radius(STORED));
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let place = format!("snippet {SNIPPET}/radius-server-profiles/r/server[s1].secret");
+        let foreign = || diff::MissingSecrets {
+            foreign: true,
+            records: true,
+            ..Default::default()
+        };
+        let (side, missing) = rev66_mut_side(&kept, true, foreign());
+        let items = side.snippet_listing(SNIPPET, RADIUS).unwrap().unwrap();
+        assert_eq!(
+            items[0]["server"][0]["secret"],
+            snapshot::SECRET_PLACEHOLDER
+        );
+        assert_eq!(rev66_mut_places(&missing.lacking), vec![place.clone()]);
+        // The folder's copy of it has the same place.
+        let (side, missing) = rev66_mut_side(&kept, true, foreign());
+        let items = side.listing("Mid", RADIUS).unwrap().unwrap();
+        assert_eq!(items[0]["snippet"], SNIPPET);
+        assert_eq!(rev66_mut_places(&missing.lacking), vec![place.clone()]);
+        // Without the `snippet` key the listed place counts.
+        let file = kept
+            .join("snippets")
+            .join(SNIPPET)
+            .join(format!("{RADIUS}.yaml"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        let line = format!("  snippet: {SNIPPET}\n");
+        assert!(text.contains(&line), "{text}");
+        std::fs::write(&file, text.replace(&line, "")).unwrap();
+        let (side, missing) = rev66_mut_side(&kept, true, foreign());
+        let items = side.snippet_listing(SNIPPET, RADIUS).unwrap().unwrap();
+        assert!(items[0].get("snippet").is_none());
+        assert_eq!(rev66_mut_places(&missing.lacking), vec![place]);
+    }
+
+    /// The copy a folder lists of an object of a snippet the snapshot
+    /// does not hold takes no value of the file and is not recorded.
+    #[test]
+    fn rev66_mut_a_copy_of_a_snippet_the_snapshot_lacks_is_neither_filled_nor_recorded() {
+        let base = Scratch::new("rev66-mut-snippet-copy");
+        let kept = base.join("kept");
+        let mut client = source().client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let file = kept.join("Mid").join(format!("{RADIUS}.yaml"));
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str("  snippet: gone\n");
+        std::fs::write(&file, text).unwrap();
+        let place = "snippet gone/radius-server-profiles/r/server[s1].secret";
+        let (side, missing) = rev66_mut_side(
+            &kept,
+            true,
+            diff::MissingSecrets {
+                values: rev66_mut_values(&[(place, "given")]),
+                foreign: true,
+                records: true,
+                ..Default::default()
+            },
+        );
+        let items = side.listing("Mid", RADIUS).unwrap().unwrap();
+        assert_eq!(items[0]["snippet"], "gone");
+        assert_eq!(
+            items[0]["server"][0]["secret"],
+            snapshot::SECRET_PLACEHOLDER
+        );
+        assert!(rev66_mut_places(&missing.filled).is_empty());
+        assert!(rev66_mut_places(&missing.lacking).is_empty());
+    }
+
+    /// The password a create makes anew, and the key and passphrase of a
+    /// certificate, have their own ways: the file gives them no value and
+    /// they are not recorded.
+    #[test]
+    fn rev66_mut_a_new_password_and_a_certificate_key_take_nothing_from_the_file() {
+        let base = Scratch::new("rev66-mut-skip");
+        let sim = source();
+        sim.seed(
+            "certificates",
+            Home::folder("Mid"),
+            &json!({"name": "server",
+                    "public_key": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"}),
+        );
+        sim.give_key("server");
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        // The side keeps no secrets here, so each of the three is the
+        // placeholder before the file is looked at.
+        let plain = Snapshot::open(&kept).unwrap().secrets_as(false);
+        let user = plain.listing("Mid", "local-users").unwrap().unwrap();
+        let cert = plain.listing("Mid", "certificates").unwrap().unwrap();
+        assert_eq!(user[0]["password"], snapshot::SECRET_PLACEHOLDER);
+        assert_eq!(cert[0]["private_key"], snapshot::SECRET_PLACEHOLDER);
+        assert_eq!(cert[0]["passphrase"], snapshot::SECRET_PLACEHOLDER);
+        let (side, missing) = rev66_mut_side(
+            &kept,
+            false,
+            diff::MissingSecrets {
+                values: rev66_mut_values(&[
+                    ("Mid/local-users/u/password", "given"),
+                    ("Mid/certificates/server/private_key", "given"),
+                    ("Mid/certificates/server/passphrase", "given"),
+                ]),
+                foreign: true,
+                records: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(side.listing("Mid", "local-users").unwrap().unwrap(), user);
+        assert_eq!(side.listing("Mid", "certificates").unwrap().unwrap(), cert);
+        assert!(rev66_mut_places(&missing.filled).is_empty());
+        assert!(rev66_mut_places(&missing.lacking).is_empty());
+    }
+
+    /// What is refused as a file of missing secrets: a directory, a file
+    /// over 1 MiB, and a value that is no text.
+    #[test]
+    fn rev66_mut_a_file_of_missing_secrets_of_another_kind_is_refused() {
+        let base = Scratch::new("rev66-mut-read");
+        let sim = source();
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let file = kept.join(snapshot::MISSING_SECRETS_FILE);
+        let target = sim.emptied();
+        let failed = |why: &str| {
+            let plan = import_into(&target, &kept, false);
+            let e = format!("{:?}", plan.result.as_ref().err());
+            assert!(plan.result.is_err(), "{why}: {}", plan.out);
+            assert!(e.contains(snapshot::MISSING_SECRETS_FILE), "{why}: {e}");
+            assert!(target.written().is_empty());
+            e
+        };
+        std::fs::create_dir(&file).unwrap();
+        private(&file);
+        let e = failed("a directory");
+        assert!(e.contains("is no regular file"), "{e}");
+        std::fs::remove_dir(&file).unwrap();
+        let long = "a".repeat((1 << 20) + 1);
+        std::fs::write(&file, format!("{REV66_MUT_PLACE}: \"{long}\"\n")).unwrap();
+        private(&file);
+        let e = failed("more than 1 MiB");
+        assert!(e.contains("is no regular file of at most 1 MiB"), "{e}");
+        std::fs::write(&file, format!("{REV66_MUT_PLACE}: 5\n")).unwrap();
+        private(&file);
+        let e = failed("a number");
+        assert!(e.contains("no text"), "{e}");
+        // The same place with a text is taken.
+        std::fs::write(&file, format!("{REV66_MUT_PLACE}: \"5\"\n")).unwrap();
+        private(&file);
+        let plan = import_into(&target, &kept, false);
+        assert!(plan.result.is_ok(), "{:?}", plan.result);
+        assert!(
+            plan.out.contains("create Mid/radius-server-profiles/r"),
+            "{}",
+            plan.out
+        );
+    }
+
+    /// A run that adds no place leaves the file as it is: it is not
+    /// written again.
+    #[cfg(unix)]
+    #[test]
+    fn rev66_mut_a_file_that_lists_every_place_is_not_written_again() {
+        use std::os::unix::fs::MetadataExt;
+        let base = Scratch::new("rev66-mut-again");
+        let sim = source();
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let target = sim.emptied();
+        let file = kept.join(snapshot::MISSING_SECRETS_FILE);
+        import_into(&target, &kept, false).result.unwrap();
+        let first = std::fs::metadata(&file).unwrap().ino();
+        let plan = import_into(&target, &kept, false);
+        plan.result.as_ref().unwrap();
+        assert!(
+            plan.notices.contains("1 secret(s) are needed"),
+            "{}",
+            plan.notices
+        );
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), first);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{REV66_MUT_PLACE}: \"\"\n")
+        );
+    }
+
+    /// Only the objects whose own secret came from the file are counted
+    /// and named: not an object whose name another one starts with, and
+    /// not an object without a secret.
+    #[test]
+    fn rev66_mut_only_the_objects_with_a_secret_from_the_file_are_named() {
+        let base = Scratch::new("rev66-mut-named");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        let second = |name: &str, secret: Option<&str>| {
+            let mut server = json!({"name": "s1", "ip_address": "192.0.2.11", "port": 1812});
+            if let (Some(secret), Value::Object(map)) = (secret, &mut server) {
+                map.insert("secret".to_string(), Value::from(secret));
+            }
+            json!({"name": name, "protocol": {"PAP": {}}, "server": [server]})
+        };
+        sim.seed(RADIUS, Home::folder("Mid"), &second("r", None));
+        sim.seed(RADIUS, Home::folder("Mid"), &second("r2", Some(STORED)));
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let file = kept.join(snapshot::MISSING_SECRETS_FILE);
+        std::fs::write(
+            &file,
+            "Mid/radius-server-profiles/r2/server[s1].secret: \"given\"\n",
+        )
+        .unwrap();
+        private(&file);
+        let plan = import_into(&sim.emptied(), &kept, false);
+        plan.result.as_ref().unwrap();
+        for create in ["r\n", "r2\n"] {
+            assert!(
+                plan.out
+                    .contains(&format!("create Mid/radius-server-profiles/{create}")),
+                "{}",
+                plan.out
+            );
+        }
+        assert!(
+            plan.out.contains(
+                "1 object(s) are written with a secret from missing-secrets.yaml of the \
+                 snapshot, which someone wrote by hand (Mid/radius-server-profiles/r2)"
+            ),
             "{}",
             plan.out
         );
@@ -9937,5 +10607,380 @@ mod rev64_sec {
             "the tenant held {before:?} and holds {after:?} after the apply\n{}",
             import::render(&plan)
         );
+    }
+}
+
+/// Security review of item 66: no stored secret of another tenant may
+/// reach a request body.
+mod rev66_sec {
+    use super::*;
+
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+    const FOLDERS: &[(&str, &str)] = &[
+        ("All", ""),
+        ("Mid", "All"),
+        ("Shared", "All"),
+        ("Remote Networks", "Shared"),
+        ("Service Connections", "Shared"),
+        ("Mobile Users", "Shared"),
+    ];
+
+    fn with_stored(v: &mut Value) {
+        match v {
+            Value::String(s) if s == "example-secret-value" => *v = Value::from(STORED),
+            Value::Array(members) => members.iter_mut().for_each(with_stored),
+            Value::Object(map) => map.values_mut().for_each(with_stored),
+            _ => {}
+        }
+    }
+
+    fn sent(sim: &Sim) -> Vec<String> {
+        sim.written()
+            .iter()
+            .filter_map(|w| w.body.as_ref().map(crate::json::to_string))
+            .collect()
+    }
+
+    fn export_from(sim: &Sim, tsg: &str, out: &Path) {
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, tsg, out, &[], &[]).unwrap();
+    }
+
+    /// Every secret-bearing collection of the registry, with its fixture
+    /// and a stored secret at each secret place, exported from one tenant
+    /// and applied to another.
+    #[test]
+    fn rev66_sec_no_stored_secret_of_another_tenant_is_in_any_write_body() {
+        let base = Scratch::new("rev66-sec-all");
+        let sim = Sim::new(FOLDERS);
+        let mut seeded = Vec::new();
+        for c in client::default_collections().filter(|c| !c.secrets.is_empty()) {
+            for mut item in client::fixture_items(c).into_iter().take(1) {
+                with_stored(&mut item);
+                let Some(map) = item.as_object_mut() else {
+                    continue;
+                };
+                for key in ["id", "folder", "snippet"] {
+                    map.remove(key);
+                }
+                if !crate::json::to_string(&item).contains(STORED) {
+                    continue;
+                }
+                let home = c.bound_to.first().copied().unwrap_or("Mid");
+                sim.seed(c.name, Home::folder(home), &item);
+                seeded.push(c.name);
+            }
+        }
+        assert!(seeded.len() > 20, "{seeded:?}");
+        let kept = base.join("kept");
+        export_from(&sim, "999", &kept);
+        let target = sim.emptied();
+        let run = import_into(&target, &kept, true);
+        let leaked: Vec<String> = target
+            .written()
+            .iter()
+            .filter(|w| {
+                w.body
+                    .as_ref()
+                    .is_some_and(|b| crate::json::to_string(b).contains("-AQ=="))
+            })
+            .map(|w| format!("{:?} {}", w.method, w.url))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "stored secrets of tenant 999 were sent: {leaked:#?}\nresult: {:?}",
+            run.result
+        );
+    }
+
+    /// The same for objects the target already has (updates).
+    #[test]
+    fn rev66_sec_no_stored_secret_of_another_tenant_is_in_any_update_body() {
+        let base = Scratch::new("rev66-sec-upd");
+        let sim = Sim::new(FOLDERS);
+        for c in client::default_collections().filter(|c| !c.secrets.is_empty()) {
+            for mut item in client::fixture_items(c).into_iter().take(1) {
+                with_stored(&mut item);
+                let Some(map) = item.as_object_mut() else {
+                    continue;
+                };
+                for key in ["id", "folder", "snippet"] {
+                    map.remove(key);
+                }
+                if !crate::json::to_string(&item).contains(STORED) {
+                    continue;
+                }
+                let home = c.bound_to.first().copied().unwrap_or("Mid");
+                sim.seed(c.name, Home::folder(home), &item);
+            }
+        }
+        let kept = base.join("kept");
+        export_from(&sim, "999", &kept);
+        // The target holds every object with another description or
+        // comment, so each differs outside its secret.
+        let target = sim.fork();
+        target.edit(|objects| {
+            for o in objects.iter_mut().filter(|o| !o.marker) {
+                for key in ["description", "comment"] {
+                    o.value
+                        .insert(key.to_string(), Value::from("changed in the target"));
+                }
+            }
+        });
+        let run = import_into(&target, &kept, true);
+        let leaked: Vec<String> = target
+            .written()
+            .iter()
+            .filter(|w| {
+                w.body
+                    .as_ref()
+                    .is_some_and(|b| crate::json::to_string(b).contains("-AQ=="))
+            })
+            .map(|w| format!("{:?} {}", w.method, w.url))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "stored secrets of tenant 999 were sent: {leaked:#?}\nresult: {:?}",
+            run.result
+        );
+    }
+
+    /// A stored-form text outside the secret paths of the registry (a
+    /// secret field the registry does not know, or a description).
+    #[test]
+    fn rev66_sec_a_stored_text_outside_the_secret_paths_is_not_sent_to_another_tenant() {
+        let base = Scratch::new("rev66-sec-outside");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "addresses",
+            Home::folder("Mid"),
+            &json!({"name": "a", "fqdn": "a.example", "description": STORED}),
+        );
+        let kept = base.join("kept");
+        export_from(&sim, "999", &kept);
+        let target = sim.emptied();
+        let run = import_into(&target, &kept, true);
+        let bodies = sent(&target).join("\n");
+        assert!(!bodies.contains("-AQ=="), "{bodies}\n{}", run.out);
+    }
+
+    /// An object the snapshot holds without a `folder` key counts as
+    /// defined in the listed folder and is planned there.
+    #[test]
+    fn rev66_sec_an_object_without_a_folder_key_keeps_no_foreign_stored_secret() {
+        let base = Scratch::new("rev66-sec-nofolder");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "radius-server-profiles",
+            Home::folder("Mid"),
+            &json!({"name": "r", "protocol": {"PAP": {}},
+               "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": STORED}]}),
+        );
+        let kept = base.join("kept");
+        export_from(&sim, "999", &kept);
+        let file = kept.join("Mid").join("radius-server-profiles.yaml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("- folder: Mid\n  name: r\n"), "{text}");
+        std::fs::write(
+            &file,
+            text.replace("- folder: Mid\n  name: r\n", "- name: r\n"),
+        )
+        .unwrap();
+        private(&file);
+        let target = sim.emptied();
+        let run = import_into(&target, &kept, true);
+        let bodies = sent(&target).join("\n");
+        assert!(!bodies.contains("-AQ=="), "{bodies}\n{}", run.out);
+    }
+
+    /// A stored-form text at the key a create fills anew (the password of
+    /// a local user) is skipped by the file of missing secrets.
+    #[test]
+    fn rev66_sec_a_stored_text_at_a_skipped_key_is_not_sent_to_another_tenant() {
+        let base = Scratch::new("rev66-sec-skipped");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "local-users",
+            Home::folder("Mid"),
+            &json!({"name": "u", "password": "********"}),
+        );
+        let kept = base.join("kept");
+        export_from(&sim, "999", &kept);
+        let file = kept.join("Mid").join("local-users.yaml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("password:"))
+            .unwrap()
+            .to_string();
+        let text = text.replace(
+            &line,
+            &format!("  password: \"{STORED}\"\n  disabled: true"),
+        );
+        std::fs::write(&file, text).unwrap();
+        private(&file);
+        // The target has the user, so the import updates it.
+        let target = sim.fork();
+        let run = import_into(&target, &kept, true);
+        let bodies = sent(&target).join("\n");
+        assert!(!bodies.contains("-AQ=="), "{bodies}\n{}", run.out);
+    }
+
+    fn radius() -> Value {
+        json!({"name": "r", "protocol": {"PAP": {}},
+               "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": STORED}]})
+    }
+
+    fn run(sim: &Sim, from: &Path, apply: bool, brief: bool) -> Imported {
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief,
+            folders: &[],
+            exact_folders: false,
+        };
+        let mode = match apply {
+            true => Mode::Apply(Consent::Yes),
+            false => Mode::DryRun,
+        };
+        let result = import::run_for(
+            "x",
+            from.to_str().unwrap(),
+            &limits,
+            mode,
+            &mut connect_to(sim),
+            &mut out,
+            &mut notices,
+        );
+        Imported {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            notices: String::from_utf8(notices).unwrap(),
+        }
+    }
+
+    /// A plan file that holds a stored secret of another tenant (one the
+    /// version before item 66 saved; the tool version is the same) is
+    /// sent by `--apply-plan` without a look at whose secret it is.
+    #[test]
+    fn rev66_sec_a_saved_plan_with_a_secret_another_tenant_stored_is_not_sent() {
+        let base = Scratch::new("rev66-sec-saved");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed("radius-server-profiles", Home::folder("Mid"), &radius());
+        let kept = base.join("kept");
+        export_from(&sim, TSG, &kept);
+        let target = sim.emptied();
+        let path = base.join("plan.json");
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        import::run_saving(
+            "x",
+            kept.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            Some(&path),
+            &mut connect_to(&target),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        // The same plan as the earlier version saved it for a snapshot of
+        // tenant 999.
+        let key = target.client().plan_key();
+        let text = crate::planfile::read(&path).unwrap();
+        let saved = crate::planfile::decode(&text, &key).unwrap();
+        let mut plan = saved.plan;
+        assert!(crate::planfile::encode(&plan, saved.planned_at, &key).contains("-AQ=="));
+        plan.source.1 = "999".to_string();
+        std::fs::remove_file(&path).unwrap();
+        crate::planfile::write(&path, &plan, saved.planned_at, &key).unwrap();
+        let result = import::run_saved(
+            "x",
+            &path,
+            Consent::Yes,
+            false,
+            &mut connect_to(&target),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let bodies = sent(&target).join("\n");
+        assert!(!bodies.contains("-AQ=="), "{result:?}\n{bodies}");
+    }
+
+    /// The file of missing secrets holds secrets as plain text, so one
+    /// that group or others can read is refused or at least named, as
+    /// the config file with the client secret is.
+    #[cfg(unix)]
+    #[test]
+    fn rev66_sec_a_file_of_missing_secrets_that_others_can_read_is_not_taken_silently() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = Scratch::new("rev66-sec-mode");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed("radius-server-profiles", Home::folder("Mid"), &radius());
+        let kept = base.join("kept");
+        export_from(&sim, "999", &kept);
+        let file = kept.join(snapshot::MISSING_SECRETS_FILE);
+        std::fs::write(
+            &file,
+            "Mid/radius-server-profiles/r/server[s1].secret: \"given by the user\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let target = sim.emptied();
+        let plan = run(&target, &kept, false, false);
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        let text = format!("{}{}", plan.out, plan.notices);
+        assert!(
+            plan.result.is_err() || mode == 0o600 || text.contains("others can read"),
+            "mode {mode:o}\n{text}"
+        );
+    }
+
+    /// The snapshot directory can come from someone else, with a file of
+    /// missing secrets in it. Before the user confirms, both forms of the
+    /// plan say which objects get a secret from that file.
+    #[test]
+    fn rev66_sec_the_plan_names_the_objects_whose_secret_comes_from_the_file() {
+        let base = Scratch::new("rev66-sec-planted");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed("radius-server-profiles", Home::folder("Mid"), &radius());
+        sim.seed(
+            "addresses",
+            Home::folder("Mid"),
+            &json!({"name": "a", "fqdn": "a.example"}),
+        );
+        let kept = base.join("kept");
+        export_from(&sim, "999", &kept);
+        std::fs::write(
+            kept.join(snapshot::MISSING_SECRETS_FILE),
+            "Mid/radius-server-profiles/r/server[s1].secret: \"known to the planter\"\n",
+        )
+        .unwrap();
+        private(&kept.join(snapshot::MISSING_SECRETS_FILE));
+        let target = sim.emptied();
+        for brief in [false, true] {
+            let plan = run(&target, &kept, false, brief);
+            assert!(plan.result.is_ok(), "{:?}", plan.result);
+            assert!(!plan.out.contains("known to the planter"), "{}", plan.out);
+            let told = plan.out.lines().any(|l| {
+                l.contains(snapshot::MISSING_SECRETS_FILE) && l.contains("radius-server-profiles/r")
+            });
+            assert!(told, "brief {brief}:\n{}", plan.out);
+        }
     }
 }

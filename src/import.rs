@@ -7656,9 +7656,28 @@ pub fn run_saving(
         .asked_for_folders(!wanted.is_empty())
         .secrets_as(keeps_secrets)
         .tenant_secrets_as(false);
+    // A tenant stores another tenant's stored secret as the literal
+    // secret, or refuses it (seen live), so such a secret is never sent:
+    // both sides hand it out as the placeholder, and the snapshot side
+    // takes the value the user wrote into the snapshot's file of missing
+    // secrets where there is one.
+    let foreign = snap.manifest().tsg_id != tsg_id;
+    let given = std::sync::Arc::new(diff::MissingSecrets {
+        values: read_missing_secrets(&snap)?,
+        foreign,
+        records: true,
+        ..Default::default()
+    });
+    if foreign {
+        live = live.with_missing_secrets(std::sync::Arc::new(diff::MissingSecrets {
+            foreign,
+            ..Default::default()
+        }));
+    }
     let snap = snap
         .with_config_names(&listed_names(&renames, live.manifest()))?
-        .tenant_secrets_as(false);
+        .tenant_secrets_as(false)
+        .with_missing_secrets(given.clone());
     // A target given by its config name is defined under its listed name.
     let listed: Vec<(String, String)> = renames
         .iter()
@@ -7678,7 +7697,15 @@ pub fn run_saving(
         (false, true) => Inherited::Use,
         (false, false) => Inherited::Hold,
     };
-    let mut plan = plan_with(&live, &snap, &ids, &tree, scope, over)?;
+    let mut plan = match plan_with(&live, &snap, &ids, &tree, scope, over) {
+        Ok(plan) => plan,
+        Err(e) => {
+            // A plan can fail for a secret that is missing, so the places
+            // go into the file all the same.
+            let _ = write_missing_template(&snap, &given, None, notices);
+            return Err(e);
+        }
+    };
     // A plan that deletes something checks the references from the rules
     // of the locked snippets too, which a tenant read without predefined
     // content did not read: they are read now and the plan is made again.
@@ -7710,9 +7737,11 @@ pub fn run_saving(
     // Panorama config, is sent also for a snapshot that says nothing of
     // secrets: a converted side hands out only what `convert` writes.
     let converted = snap.manifest().converted_from.is_some();
-    if supplied > 0 || (converted && plan.ops.iter().any(sends_stored_secret)) {
+    let from_file = !given.filled.lock().unwrap().is_empty();
+    if supplied > 0 || ((converted || from_file) && plan.ops.iter().any(sends_stored_secret)) {
         client = client.with_stored_secrets(true);
     }
+    note_missing_secrets(&mut plan, &snap, &given, notices)?;
     note_stored_secrets(&mut plan);
     note_keys(&mut plan);
     note_new_passwords(&mut plan);
@@ -7734,6 +7763,233 @@ pub fn run_saving(
         return Ok(());
     }
     finish(&plan, mode, &mut client, limits.brief, None, out, notices)
+}
+
+/// True when `v` holds a string in the form a tenant stores a secret in.
+fn holds_tenant_stored(v: &Value) -> bool {
+    match v {
+        Value::String(_) => snapshot::is_stored_secret(v),
+        Value::Array(members) => members.iter().any(holds_tenant_stored),
+        Value::Object(map) => map.values().any(holds_tenant_stored),
+        _ => false,
+    }
+}
+
+/// The values of the snapshot's file of missing secrets, by place: a
+/// mapping of texts. No file is no value. An error names the file and
+/// never quotes it.
+fn read_missing_secrets(snap: &Snapshot) -> Result<BTreeMap<String, String>> {
+    let Some(path) = snap
+        .dir()
+        .map(|dir| dir.join(snapshot::MISSING_SECRETS_FILE))
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let shown = printable(&path.display().to_string());
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {shown}")),
+    };
+    if !meta.is_file() || meta.len() > (1 << 20) {
+        bail!("{shown} is no regular file of at most 1 MiB");
+    }
+    // The file holds secrets as text, like the config file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            bail!("{shown} holds secrets and can be read by others; run `chmod 600` on it");
+        }
+    }
+    let text = std::fs::read_to_string(&path).with_context(|| format!("read {shown}"))?;
+    if text.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let parsed = yaml::parse(&text).with_context(|| format!("parse {shown}"))?;
+    let Some(fields) = parsed.as_object() else {
+        bail!("{shown} is no mapping of places to secrets");
+    };
+    let mut values = BTreeMap::new();
+    for (place, value) in fields.iter() {
+        let Some(value) = value.as_str() else {
+            bail!("{shown} holds a value that is no text (write each secret in double quotes)");
+        };
+        values.insert(place.clone(), value.to_string());
+    }
+    Ok(values)
+}
+
+/// Says which secrets came from the file of missing secrets and which
+/// are still needed, and writes the places that are needed into the file.
+/// Only the objects of this plan count: a secret of an object the tenant
+/// already has as the snapshot has it is neither needed nor sent.
+fn note_missing_secrets(
+    plan: &mut Plan,
+    snap: &Snapshot,
+    given: &diff::MissingSecrets,
+    notices: &mut dyn Write,
+) -> Result<()> {
+    let of = |key: &str, label: &str| {
+        key.strip_prefix(label)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let sent: Vec<String> = plan
+        .ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                Op::Create { .. } | Op::Update { .. } | Op::Complete { .. }
+            )
+        })
+        .map(|op| target_label(at_of(op)))
+        .collect();
+    // The objects that get a secret from the file, by name: whoever made
+    // the snapshot directory could have put the file there.
+    let mut objects: Vec<&String> = sent
+        .iter()
+        .filter(|label| {
+            given
+                .filled
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| of(key, label))
+        })
+        .collect();
+    objects.sort();
+    objects.dedup();
+    if !objects.is_empty() {
+        let more = objects.len().saturating_sub(5);
+        let mut names: Vec<String> = objects.iter().take(5).map(|l| l.to_string()).collect();
+        if more > 0 {
+            names.push(format!("and {more} more"));
+        }
+        plan.info.push(format!(
+            "{} object(s) are written with a secret from {} of the snapshot, which someone \
+             wrote by hand ({}); the plan shows `{}` in its place",
+            objects.len(),
+            snapshot::MISSING_SECRETS_FILE,
+            names.join(", "),
+            snapshot::SECRET_SHOWN
+        ));
+    }
+    // An object that is left out for its secret has a note that starts
+    // with its label.
+    let noted: Vec<&str> = plan
+        .notes
+        .iter()
+        .filter_map(|note| note.split_once(": ").map(|(label, _)| label))
+        .collect();
+    let needed = |key: &str| noted.iter().any(|label| of(key, label));
+    if let Some(count) = write_missing_template(snap, given, Some(&needed), notices)? {
+        // A converted snapshot is of no tenant: its missing secrets are
+        // the ones the conversion could not read.
+        let converted = snap.manifest().converted_from.is_some();
+        let why = match (converted, given.foreign) {
+            (true, _) => {
+                "the conversion could not read them (they are not under the default master key)"
+            }
+            (false, true) => {
+                "another tenant stored them, and a tenant does not take a secret another \
+                 tenant stored"
+            }
+            (false, false) => "the snapshot does not hold them in a form a request can carry",
+        };
+        let file = snap
+            .dir()
+            .map(|dir| {
+                dir.join(snapshot::MISSING_SECRETS_FILE)
+                    .display()
+                    .to_string()
+            })
+            .unwrap_or_default();
+        plan.info.push(format!(
+            "{count} secret(s) of the snapshot cannot be sent ({why}), so their objects are \
+             left out, each with a `?` note; write each secret into {} and run the import again",
+            printable(&file)
+        ));
+    }
+    Ok(())
+}
+
+/// Writes the places that still need a secret into the snapshot's file of
+/// missing secrets, each with an empty value, next to the values the file
+/// holds, and says so. `needed` limits the places; without it every
+/// recorded place counts. Gives the number of places, or `None` when
+/// there is none or the snapshot has no directory.
+fn write_missing_template(
+    snap: &Snapshot,
+    given: &diff::MissingSecrets,
+    needed: Option<&dyn Fn(&str) -> bool>,
+    notices: &mut dyn Write,
+) -> Result<Option<usize>> {
+    let lacking: Vec<String> = given
+        .lacking
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| needed.is_none_or(|needed| needed(key)))
+        .cloned()
+        .collect();
+    let Some(dir) = snap.dir().filter(|_| !lacking.is_empty()) else {
+        return Ok(None);
+    };
+    let path = dir.join(snapshot::MISSING_SECRETS_FILE);
+    let shown = printable(&path.display().to_string());
+    let mut fields = crate::json::Map::new();
+    for (place, value) in &given.values {
+        fields.insert(place.clone(), Value::from(value.as_str()));
+    }
+    let mut added = 0;
+    for place in &lacking {
+        if !given.values.contains_key(place) {
+            fields.insert(place.clone(), Value::from(""));
+            added += 1;
+        }
+    }
+    if added > 0 {
+        write_private(&path, &yaml::emit(&Value::Object(fields)))
+            .with_context(|| format!("write {shown}"))?;
+    }
+    let _ = writeln!(
+        notices,
+        "note: {} secret(s) are needed; {shown} lists their places with an empty value each",
+        lacking.len()
+    );
+    Ok(Some(lacking.len()))
+}
+
+/// Writes `text` to `path` as a file only the user can read: into a new
+/// file next to it, which then takes its place, so a run that stops half
+/// way loses no value the file held, and nothing is written through a
+/// link. Whatever is at `path` must be a regular file.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.is_file() {
+            return Err(std::io::Error::other("the path is no regular file"));
+        }
+    }
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(format!(".partial-{}", std::process::id()));
+    let partial = std::path::PathBuf::from(partial);
+    let _ = std::fs::remove_file(&partial);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options
+        .open(&partial)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::rename(&partial, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
 }
 
 /// True for an operation whose body carries a secret in its stored form.
@@ -7773,25 +8029,16 @@ fn note_stored_secrets(plan: &mut Plan) {
     ));
     // Only a secret in the form SCM stored it is one another tenant
     // stored; plain text and a private key are no such secret.
-    fn tenant_stored(v: &Value) -> bool {
-        match v {
-            Value::String(_) => snapshot::is_stored_secret(v),
-            Value::Array(members) => members.iter().any(tenant_stored),
-            Value::Object(map) => map.values().any(tenant_stored),
-            _ => false,
-        }
-    }
     let stored = plan.ops.iter().any(|op| match op {
         Op::Create { body, .. } | Op::Update { body, .. } | Op::Complete { body, .. } => {
-            tenant_stored(body)
+            holds_tenant_stored(body)
         }
         _ => false,
     });
     if stored && plan.source.1 != plan.target.1 {
         plan.info.push(
-            "the snapshot's secrets were stored by another tenant, and it was never verified \
-             that a tenant can read a secret another tenant stored; check each of these objects \
-             after the import"
+            "the snapshot's secrets were stored by another tenant, and a tenant does not take \
+             a secret another tenant stored; check each of these objects after the import"
                 .to_string(),
         );
     }
@@ -8317,6 +8564,23 @@ pub fn run_saved(
             printable(&plan.target.1),
             printable(tenant_name),
             printable(&tsg_id)
+        );
+    }
+    // A plan from before imports stopped sending another tenant's stored
+    // secrets may hold one. A tenant keeps such a text as the secret
+    // itself, or refuses it (seen live), so it is never sent.
+    let foreign_secret = plan.source.1 != plan.target.1
+        && plan.ops.iter().any(|op| match op {
+            Op::Create { body, .. } | Op::Update { body, .. } | Op::Complete { body, .. } => {
+                holds_tenant_stored(body)
+            }
+            _ => false,
+        });
+    if foreign_secret {
+        bail!(
+            "the plan sends a secret that another tenant stored (tsg {}), which this tenant \
+             does not take; make the plan again. Nothing was sent to the tenant",
+            printable(&plan.source.1)
         );
     }
     // The plan names the tenant it is sent to, whatever name it was made

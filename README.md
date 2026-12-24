@@ -164,6 +164,13 @@ complete.
   a new random key and writes it to the same file as the passwords. Set
   that key on the other end of each tunnel that is not managed by the
   tenant. A profile the tenant already has keeps its key.
+- **Secrets between tenants.** SCM returns most secrets encrypted, and
+  only the tenant that stored one takes it back. For an import into
+  another tenant, a dry run writes `missing-secrets.yaml` into the snapshot
+  directory with one empty line per secret (RADIUS, LDAP, IKE pre-shared
+  keys, and so on). Fill in the values and run the import again; an object
+  whose secret is still empty is left out. See
+  [Missing secrets](docs/commands.md#missing-secrets).
 - **Other secrets the API hides.** A profile that authenticates with a
   certificate, or uses a second secret, is not created, and the plan says
   so. Create it by hand.

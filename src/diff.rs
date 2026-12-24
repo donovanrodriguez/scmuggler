@@ -510,6 +510,33 @@ pub struct Snapshot {
     /// placeholder at their secret paths: unless its manifest has
     /// `tenant_secrets` and the side it is compared with has too.
     hide_tenant: bool,
+    /// For an import: how this side hands out the secrets no request can
+    /// carry as the snapshot holds them (`MissingSecrets`).
+    missing: Option<std::sync::Arc<MissingSecrets>>,
+    /// The directory this side was opened from, also after a rename of
+    /// its folders put its files into memory.
+    root: Option<PathBuf>,
+}
+
+/// The secrets of a snapshot that a tenant does not take as the snapshot
+/// holds them: the stored form of another tenant (seen live on
+/// 2026-12-24: a tenant stores another tenant's `-AQ==` text as the
+/// literal secret, or refuses it for its length), and a secret a
+/// conversion could not read. Such a secret is handed out as the value
+/// the user wrote into `missing-secrets.yaml` for its place, in the plain
+/// form, or as the placeholder, which keeps its object from being written.
+#[derive(Debug, Default)]
+pub struct MissingSecrets {
+    /// The values of the file, by place.
+    pub values: BTreeMap<String, String>,
+    /// True when the stored form is another tenant's.
+    pub foreign: bool,
+    /// True for the snapshot side, whose places are recorded.
+    pub records: bool,
+    /// The places that have no value in the file.
+    pub lacking: std::sync::Mutex<BTreeSet<String>>,
+    /// The places that got their value from the file.
+    pub filled: std::sync::Mutex<BTreeSet<String>>,
 }
 
 /// The keys of the tenant-level objects of one API a side left out, by
@@ -604,6 +631,8 @@ impl Snapshot {
             left_out,
             hide_secrets: !manifest_keeps,
             hide_tenant: !tenant_held,
+            missing: None,
+            root: None,
             filter_children,
             covered_below: BTreeSet::new(),
             device_scoped: Vec::new(),
@@ -633,13 +662,28 @@ impl Snapshot {
         self
     }
 
+    /// This side with the secrets no request can carry handed out as
+    /// `missing` says.
+    pub fn with_missing_secrets(mut self, missing: std::sync::Arc<MissingSecrets>) -> Snapshot {
+        self.missing = Some(missing);
+        self
+    }
+
+    /// The directory of a snapshot side that was opened from one.
+    pub fn dir(&self) -> Option<&Path> {
+        match &self.source {
+            Source::Dir(root) => Some(root),
+            Source::Memory(_) => self.root.as_deref(),
+        }
+    }
+
     /// True when the tenant-level files of this side hold their secrets.
     pub fn holds_tenant_secrets(&self) -> bool {
         self.manifest.tenant_secrets
     }
 
     /// `items` as this side hands them out (`hide_secrets`).
-    fn handed_out(&self, name: &str, mut items: Vec<Value>) -> Vec<Value> {
+    fn handed_out(&self, name: &str, listed: &str, mut items: Vec<Value>) -> Vec<Value> {
         let secrets = client::collection_named(name).map_or(&[][..], |(_, c)| c.secrets);
         for item in &mut items {
             match self.hide_secrets {
@@ -654,8 +698,81 @@ impl Snapshot {
                 false if self.hide_tenant => snapshot::keep_sendable_only(item, secrets),
                 false => snapshot::keep_stored_only(item, secrets),
             }
+            if let Some(missing) = &self.missing {
+                self.fill_missing(missing, name, listed, item, secrets);
+            }
         }
         items
+    }
+
+    /// Hands out the secrets of `item` that no request can carry as they
+    /// are: the value of the file for the place, in the plain form, or
+    /// the placeholder. The secrets a create makes anew and the key of a
+    /// certificate have their own ways and are left alone.
+    fn fill_missing(
+        &self,
+        missing: &MissingSecrets,
+        name: &str,
+        listed: &str,
+        item: &mut Value,
+        secrets: &[&str],
+    ) {
+        let Some((_, c)) = client::collection_named(name) else {
+            return;
+        };
+        let text = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_string);
+        let (snippet, folder) = (text("snippet"), text("folder"));
+        // Only what this side holds as its own takes a value of the file
+        // and is recorded: a copy of an object of a folder the snapshot
+        // does not hold is not written from it. An object that names no
+        // place (a service connection) is the one of the listed place.
+        let (place, own) = match (&snippet, &folder) {
+            (Some(snippet), _) => {
+                let held = self
+                    .manifest
+                    .snippets
+                    .as_ref()
+                    .is_some_and(|s| s.entry(snippet).is_some());
+                (format!("snippet {snippet}"), held)
+            }
+            (None, Some(folder)) => (folder.clone(), self.manifest.folder(folder).is_some()),
+            (None, None) => (listed.to_string(), true),
+        };
+        let records = missing.records && own;
+        let object = c.key_of(item).unwrap_or_default();
+        let mut skip: Vec<&str> = c.new_secret.into_iter().collect();
+        if let Some(keyed) = c.keyed {
+            skip.extend([keyed.key, keyed.passphrase]);
+        }
+        let converted = self.manifest.converted_from.is_some();
+        snapshot::each_secret_mut(item, secrets, &skip, &mut |path, value| {
+            let stored = snapshot::is_stored_secret(value);
+            let unread = value.as_str() == Some(snapshot::SECRET_PLACEHOLDER);
+            if !(unread || (stored && missing.foreign)) {
+                return None;
+            }
+            let key = format!("{place}/{name}/{object}/{path}");
+            match missing.values.get(&key).filter(|v| !v.is_empty()) {
+                Some(given) if records => {
+                    missing.filled.lock().unwrap().insert(key);
+                    Some(Value::from(snapshot::plain(given)))
+                }
+                _ => {
+                    // A secret another tenant stored, or one a conversion
+                    // could not read, is one the user can give.
+                    if records && (stored || converted) {
+                        missing.lacking.lock().unwrap().insert(key);
+                    }
+                    Some(Value::from(snapshot::SECRET_PLACEHOLDER))
+                }
+            }
+        });
+        // A text in the stored form outside the secret fields the
+        // registry knows (a description, or a secret field it does not
+        // list) is another tenant's too, and no request may carry it.
+        if missing.foreign {
+            snapshot::hide_stored_anywhere(item);
+        }
     }
 
     /// The folders this side lacks that are still in its scope: for a
@@ -774,6 +891,8 @@ impl Snapshot {
         Snapshot {
             hide_secrets: !pulled.manifest.secrets_kept,
             hide_tenant: !pulled.manifest.tenant_secrets,
+            missing: None,
+            root: None,
             device_scoped: pulled.device_scoped,
             left_out: left_out.collect(),
             tree: Some(pulled.tree),
@@ -1179,6 +1298,7 @@ impl Snapshot {
                 files.insert((snapshot::tenant_dir(api.name), c.name.to_string()), items);
             }
         }
+        let root = self.dir().map(Path::to_path_buf);
         let mut manifest = self.manifest;
         if let Some(snippets) = &mut manifest.snippets {
             let mut attached: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1240,6 +1360,8 @@ impl Snapshot {
             left_out: self.left_out,
             hide_secrets: self.hide_secrets,
             hide_tenant: self.hide_tenant,
+            missing: self.missing.clone(),
+            root,
             filter_children: self.filter_children,
             covered_below: BTreeSet::new(),
             device_scoped: self.device_scoped,
@@ -1268,7 +1390,7 @@ impl Snapshot {
                 .iter_mut()
                 .for_each(|item| snapshot::own_settings(item, &entry.name, attached));
         }
-        Ok(held.map(|items| self.handed_out(name, items)))
+        Ok(held.map(|items| self.handed_out(name, &entry.name, items)))
     }
 
     fn items_as_held(&self, entry: &FolderEntry, name: &str) -> Result<Option<Vec<Value>>> {
@@ -1307,7 +1429,8 @@ impl Snapshot {
             }
             Source::Memory(files) => files.get(&(dir, name.to_string())).cloned(),
         };
-        let found = found.map(|items| self.handed_out(name, items));
+        let listed = format!("snippet {}", entry.name);
+        let found = found.map(|items| self.handed_out(name, &listed, items));
         found.with_context(|| {
             format!(
                 "{}: manifest.yaml lists the snippet {}, but the snapshot has no {name} file \

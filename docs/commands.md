@@ -480,8 +480,36 @@ What is not exported:
 
 The stored form is accepted by the API in place of the secret and holds an
 unsalted SHA-1 of it, so a snapshot is as sensitive as the tenant's config.
-Whether one tenant can read a secret that another tenant stored was never
-tested; an import into another tenant says so in its plan.
+Only the tenant that stored a secret takes its stored form back. Another
+tenant keeps that text as the secret itself, or refuses it (seen between
+two lab tenants), so an import into another tenant never sends it.
+
+#### Missing secrets
+
+A secret that an import cannot send as the snapshot holds it comes from the
+file `missing-secrets.yaml` in the snapshot directory. That covers the
+secrets another tenant stored and the secrets of a Panorama config under a
+master key `convert` could not read. A dry run writes the file (mode 600)
+with one line per secret and an empty value:
+
+```
+context-collectors/radius-server-profiles/corp-radius/server[s1].secret: ""
+context-collectors/ike-gateways/branch-gw/authentication.pre_shared_key.key: ""
+```
+
+Each key is the folder (or `snippet <name>`), the collection, the object,
+and the field. Write the secret between the quotes and run the import
+again: the object is then created with it, and the plan shows `<secret>` in
+its place and names the objects that get a secret from the file. An object
+whose line is still empty is left out with a `?` line, and so is what names
+it. The file must be readable by you alone (`chmod 600`); an import refuses
+one that others can read. With `--map-folder` a key holds the folder's new
+name, as the plan shows it. The file is read on every import of that snapshot,
+a later dry run adds the lines that are new and keeps the values, and a
+re-export into the same directory leaves the file where it is. Treat it
+like the snapshot. The password of a local user, the key of an SD-WAN IPsec
+profile, and the private key of a certificate have their own ways (a new
+password or key, or a prompt for the key file) and are not in this file.
 
 A snapshot from an earlier version holds `<secret not exported>` in those
 places and is read as before. A scmuggler from before this change refuses a

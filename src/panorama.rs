@@ -23748,6 +23748,112 @@ mod secrets58 {
         let _ = json!(null);
     }
 
+    /// Mutation review of item 66: a secret the conversion could not read
+    /// is recorded in the file of missing secrets, and the value written
+    /// there is what the import sends.
+    #[test]
+    fn rev66_mut_a_secret_a_conversion_could_not_read_comes_from_the_file() {
+        let base = Scratch::new("rev66-mut-converted");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All")]);
+        let c = convert(&xml::parse(&doc()).unwrap(), &options()).unwrap();
+        let dir = base.join("converted");
+        crate::export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let import = |mode: Mode| {
+            let (mut out, mut notices) = (Vec::new(), Vec::new());
+            let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+            let result = import::run_for(
+                "lab",
+                dir.to_str().unwrap(),
+                &limits,
+                mode,
+                &mut connect,
+                &mut out,
+                &mut notices,
+            );
+            let text = format!(
+                "{}{}",
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(notices).unwrap()
+            );
+            result.unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+            text
+        };
+        let text = import(Mode::DryRun);
+        let file = dir.join(snapshot::MISSING_SECRETS_FILE);
+        let place = "ngfw-shared/radius-server-profiles/OTHER-KEY/server[r1].secret";
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap_or_default(),
+            format!("{place}: \"\"\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("the conversion could not read them"),
+            "{text}"
+        );
+        std::fs::write(&file, format!("{place}: \"typed by the user\"\n")).unwrap();
+        let text = import(Mode::Apply(Consent::Yes));
+        assert!(!text.contains("typed by the user"), "{text}");
+        let stored = sim.objects();
+        let radius = stored
+            .iter()
+            .find(|o| o.value["name"] == "OTHER-KEY")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(radius.value["server"][0]["secret"], "typed by the user");
+    }
+
+    /// Mutation review of item 66, a wording fault: a converted snapshot
+    /// has the `tsg_id` `panorama`, which is never the tenant's, so the
+    /// note about a secret the conversion could not read says that
+    /// another tenant stored it.
+    #[test]
+    fn rev66_mut_bug_an_unread_secret_of_a_conversion_is_not_called_another_tenants() {
+        let base = Scratch::new("rev66-mut-converted-why");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All")]);
+        let c = convert(&xml::parse(&doc()).unwrap(), &options()).unwrap();
+        let dir = base.join("converted");
+        crate::export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        import::run_for(
+            "lab",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::DryRun,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("secret(s) of the snapshot cannot be sent"),
+            "{text}"
+        );
+        assert!(!text.contains("another tenant stored"), "{text}");
+    }
+
     /// A `-AQ==` text that someone puts at a secret path of a converted
     /// snapshot is never handed out, and neither is a plain secret in any
     /// other field sent.

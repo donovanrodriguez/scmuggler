@@ -1718,6 +1718,99 @@ fn hide_below<'a>(
     }
 }
 
+/// Calls `f` with every string at a `secrets` path of `v` and where it
+/// sits (the keys from the item down, joined with `.`, a list member as
+/// `[its name]` or `[its index]`), and puts what `f` returns in its
+/// place. `skip` names top-level keys that are left alone.
+pub fn each_secret_mut(
+    v: &mut Value,
+    secrets: &[&str],
+    skip: &[&str],
+    f: &mut dyn FnMut(&str, &Value) -> Option<Value>,
+) {
+    fn walk<'a>(
+        v: &'a mut Value,
+        path: &mut Vec<&'a str>,
+        shown: &mut Vec<String>,
+        secrets: &[&str],
+        owner: Option<&str>,
+        f: &mut dyn FnMut(&str, &Value) -> Option<Value>,
+    ) {
+        if !path.is_empty() && secrets.iter().any(|s| secret_here(s, path, owner, v)) {
+            let mut put = |at: &mut Value, shown: &[String]| {
+                if at.as_str().is_some() {
+                    if let Some(new) = f(&shown.concat(), at) {
+                        *at = new;
+                    }
+                }
+            };
+            match v {
+                Value::Array(members) => {
+                    for (i, m) in members.iter_mut().enumerate() {
+                        shown.push(format!("[{i}]"));
+                        put(m, shown);
+                        shown.pop();
+                    }
+                }
+                _ => put(v, shown),
+            }
+            return;
+        }
+        match v {
+            Value::Object(map) => {
+                let name = name_of(map);
+                for (k, child) in map.iter_mut() {
+                    path.push(k);
+                    shown.push(match shown.is_empty() {
+                        true => k.to_string(),
+                        false => format!(".{k}"),
+                    });
+                    walk(child, path, shown, secrets, name.as_deref(), f);
+                    shown.pop();
+                    path.pop();
+                }
+            }
+            Value::Array(members) => {
+                for (i, m) in members.iter_mut().enumerate() {
+                    let tag = m
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| i.to_string(), str::to_string);
+                    shown.push(format!("[{tag}]"));
+                    walk(m, path, shown, secrets, owner, f);
+                    shown.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    if secrets.is_empty() {
+        return;
+    }
+    if let Value::Object(map) = v {
+        let name = name_of(map);
+        for (k, child) in map.iter_mut() {
+            if skip.contains(&k.as_str()) {
+                continue;
+            }
+            let mut path = vec![k.as_str()];
+            let mut shown = vec![k.to_string()];
+            walk(child, &mut path, &mut shown, secrets, name.as_deref(), f);
+        }
+    }
+}
+
+/// Puts `HIDDEN_TEXT` in place of every string of `v` that is in the
+/// stored form, wherever it sits: for a side whose stored secrets another
+/// tenant made.
+pub fn hide_stored_anywhere(v: &mut Value) {
+    mask_where(v, &is_stored_secret, &mut || HIDDEN_TEXT);
+}
+
+/// The file of a snapshot directory that holds secrets the snapshot
+/// cannot carry in a form a tenant takes, by the place of each.
+pub const MISSING_SECRETS_FILE: &str = "missing-secrets.yaml";
+
 /// Takes the `snippet` key off the settings a folder holds as its own.
 /// The API lists them with the snippet their inherited form comes from
 /// (seen live for the decryption settings: `folder` is the folder itself
@@ -6741,5 +6834,64 @@ mod rev59_mut {
                 {"name": "uninstall", "value": (plain("allowed"))}
             ])
         );
+    }
+}
+
+/// Mutation review of item 66 (`each_secret_mut`).
+#[cfg(test)]
+mod rev66_mut {
+    use super::*;
+    use crate::json::json;
+
+    /// Every string at a secret path is given with its place, a list
+    /// member by its name or its index, and what `f` returns takes its
+    /// place. A value that is no string and a skipped top-level key are
+    /// never given.
+    #[test]
+    fn rev66_mut_each_secret_is_given_once_with_its_place() {
+        let mut item = json!({
+            "name": "x",
+            "password": "top",
+            "keys": ["first", 7, "third"],
+            "count": 5,
+            "server": [{"name": "s1", "secret": "one"}, {"secret": "two"}],
+            "auth": {"md5": {"key": "deep"}},
+        });
+        let secrets = ["password", "keys", "count", "server.secret", "auth.md5.key"];
+        let mut seen = Vec::new();
+        each_secret_mut(&mut item, &secrets, &["password"], &mut |place, value| {
+            seen.push((place.to_string(), value.clone()));
+            Some(Value::from("new"))
+        });
+        seen.sort_by(|a, b| a.0.cmp(&b.0));
+        let places: Vec<(&str, &str)> = seen
+            .iter()
+            .map(|(place, value)| (place.as_str(), value.as_str().expect("a string")))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("auth.md5.key", "deep"),
+                ("keys[0]", "first"),
+                ("keys[2]", "third"),
+                ("server[1].secret", "two"),
+                ("server[s1].secret", "one"),
+            ]
+        );
+        assert_eq!(
+            item,
+            json!({
+                "name": "x",
+                "password": "top",
+                "keys": ["new", 7, "new"],
+                "count": 5,
+                "server": [{"name": "s1", "secret": "new"}, {"secret": "new"}],
+                "auth": {"md5": {"key": "new"}},
+            })
+        );
+        // Nothing is changed when `f` gives nothing.
+        let before = item.clone();
+        each_secret_mut(&mut item, &secrets, &[], &mut |_, _| None);
+        assert_eq!(item, before);
     }
 }
