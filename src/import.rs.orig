@@ -979,6 +979,8 @@ fn after_appends(
 ) -> Vec<RuleToken> {
     for ((folder, _), keys) in appended.iter().filter(|((_, c), _)| *c == collection) {
         for key in keys {
+            // A rule that is deleted and created again leaves its place.
+            list.retain(|t| *t != (key.clone(), None));
             let own = list.iter().rposition(|t| t.0.folder == *folder);
             let at = match own {
                 Some(last) => last + 1,
@@ -1204,11 +1206,39 @@ struct HeldBack {
     /// objects, which then stay.
     no_swap: BTreeSet<Held>,
     kept_holders: BTreeSet<Held>,
+    /// The rules of a rulebase without a move request that are deleted and
+    /// created again, because that is the only way to give them the place
+    /// the snapshot has them in (a created rule lands below the other rules
+    /// of its folder).
+    recreate: BTreeSet<Held>,
+    /// Of those, the ones whose create may be refused, which therefore
+    /// stay as they are.
+    no_recreate: BTreeSet<Held>,
 }
 
 impl HeldBack {
     fn len(&self) -> usize {
-        self.rules.len() + self.dependents.len() + self.no_swap.len() + self.kept_holders.len()
+        self.rules.len()
+            + self.dependents.len()
+            + self.no_swap.len()
+            + self.kept_holders.len()
+            + self.recreate.len()
+            + self.no_recreate.len()
+    }
+
+    /// True when the rule is deleted and created again by this pass.
+    fn recreates(&self, folder: &str, collection: &str, name: &str) -> bool {
+        let found = |set: &BTreeSet<Held>| {
+            set.iter()
+                .any(|(f, c, n)| f == folder && *c == collection && n == name)
+        };
+        // A place in which one rule cannot be created again does not
+        // reach the snapshot's order, so none of its rules is deleted.
+        let place_left = self
+            .no_recreate
+            .iter()
+            .any(|(f, c, _)| f == folder && *c == collection);
+        found(&self.recreate) && !place_left
     }
 
     fn extend(&mut self, more: HeldBack) {
@@ -1218,6 +1248,8 @@ impl HeldBack {
         }
         self.no_swap.extend(more.no_swap);
         self.kept_holders.extend(more.kept_holders);
+        self.recreate.extend(more.recreate);
+        self.no_recreate.extend(more.no_recreate);
     }
 }
 
@@ -1249,6 +1281,108 @@ fn plan_pass(
     // The collections of a snippet that are compared and planned.
     let of_snippets: Vec<&'static Collection> = client::snippet_collections(&in_scope);
     let mut report = diff::compare_selected(live, snap, &[], snippets, &in_scope, whole)?;
+    // A rule that is deleted and created again for its place (an earlier
+    // pass found that the order cannot be reached otherwise) is a delete
+    // of the tenant's rule and a create of the snapshot's, whether or not
+    // its content differs.
+    // The rules that are created again with other content than the
+    // tenant's rule has, each with the difference: a create shows no
+    // body in the short plan, and no plan shows what the tenant's rule
+    // loses.
+    let mut content_info: Vec<String> = Vec::new();
+    for (folder, collection, name) in &held_back.recreate {
+        if !held_back.recreates(folder, collection, name) {
+            continue;
+        }
+        let home = |place: &diff::Place, key: &diff::Key| {
+            place.scope == diff::Scope::Folder
+                && place.folder == *folder
+                && place.collection == *collection
+                && key.object.folder == *folder
+                && key.object.snippet.is_none()
+                && key.object.name.as_deref() == Some(name.as_str())
+                && !key.marker
+        };
+        let at = report.items.iter().position(|item| match item {
+            Item::Added { place, key, .. }
+            | Item::Deleted { place, key, .. }
+            | Item::Modified { place, key, .. } => home(place, key),
+            _ => false,
+        });
+        let pair = |place: diff::Place, key: diff::Key, old: Value, new: Value| {
+            [
+                Item::Deleted {
+                    place: place.clone(),
+                    key: key.clone(),
+                    value: old,
+                    position: None,
+                },
+                Item::Added {
+                    place,
+                    key,
+                    value: new,
+                    position: None,
+                },
+            ]
+        };
+        match at.map(|i| (i, report.items[i].clone())) {
+            Some((
+                i,
+                Item::Modified {
+                    place,
+                    key,
+                    before,
+                    after,
+                },
+            )) => {
+                let c = collection_named(collection).1;
+                let (old, new) = (comparable(c, &before), comparable(c, &after));
+                let (old, new) = snapshot::shown_pair(&old, &new);
+                let text = linediff::unified(&yaml::emit(&old), &yaml::emit(&new), CONTEXT_LINES);
+                let lines: Vec<String> = text
+                    .lines()
+                    .map(|l| format!("  {}", printable(l)))
+                    .collect();
+                content_info.push(format!(
+                    "{}/{collection}/{}: this rule is deleted and created again for its place, \
+                     and its content changes too:\n{}",
+                    shown_container(folder),
+                    printable(name),
+                    lines.join("\n")
+                ));
+                report.items.splice(i..=i, pair(place, key, before, after));
+            }
+            // An add or a delete of that rule is planned as it is.
+            Some(_) => {}
+            None => {
+                let own = |side: &Snapshot| -> Result<Option<Value>> {
+                    Ok(side
+                        .listing(folder, collection)?
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|v| {
+                            v.get("name").and_then(Value::as_str) == Some(name.as_str())
+                                && v.get("folder").and_then(Value::as_str) == Some(folder.as_str())
+                                && v.get("snippet").is_none()
+                                && !side.manifest().is_marker(v, folder)
+                        }))
+                };
+                if let (Some(old), Some(new)) = (own(live)?, own(snap)?) {
+                    let place = diff::Place {
+                        folder: folder.clone(),
+                        collection,
+                        scope: diff::Scope::Folder,
+                    };
+                    let key = diff::Key {
+                        object: ObjectKey::keyed(collection, &new, folder),
+                        content: None,
+                        marker: false,
+                    };
+                    report.items.extend(pair(place, key, old, new));
+                }
+            }
+        }
+    }
     // An object a folder above provides with other content overrides that
     // object when it is created; only `--override-inherited` asks for that.
     // A rule the tenant holds with the same text that names an object the
@@ -2764,6 +2898,19 @@ fn plan_pass(
                         ));
                     }
                 }
+                // A key the request sends that the tenant holds and the
+                // snapshot lacks is left out of the request. What the API
+                // does with the tenant's value then was never seen.
+                for (key, _) in c.only_sends {
+                    if old.get(key).is_some() && new.get(key).is_none() {
+                        note_once(format!(
+                            "{label}: the snapshot has no `{key}` and the tenant has one; the \
+                             update leaves the key out, and whether the API then clears it or \
+                             refuses the request was never seen against a tenant (check the \
+                             tenant afterwards)"
+                        ));
+                    }
+                }
                 let op = Op::Update {
                     at,
                     id,
@@ -3411,6 +3558,16 @@ fn plan_pass(
                         format!("`{}` names `{}`", reference.field, printable(name)),
                     );
                 }
+                // A rule that would be deleted and created again for its
+                // place stays as it is when its create may be refused.
+                let again = p.kind == Kind::Create
+                    && held_back.recreates(&at.folder, at.collection, &at.name);
+                if again {
+                    risky
+                        .no_recreate
+                        .insert((at.folder.clone(), at.collection, at.name.clone()));
+                    continue;
+                }
                 // The API refuses a write that names an object the tenant
                 // does not have (seen live), and an apply stops there. So
                 // whatever the reason the snapshot's object is not written
@@ -3508,6 +3665,14 @@ fn plan_pass(
                         && rule_deletes.contains(&(twin.name, at.folder.as_str(), at.name.as_str()))
                 });
                 if swaps {
+                    continue;
+                }
+                if p.kind == Kind::Create
+                    && held_back.recreates(&at.folder, at.collection, &at.name)
+                {
+                    risky
+                        .no_recreate
+                        .insert((at.folder.clone(), at.collection, at.name.clone()));
                     continue;
                 }
                 let only_held = reference.to.iter().all(|t| {
@@ -4063,7 +4228,90 @@ fn plan_pass(
             }
             let left = moved.iter().filter(|t| in_snapshot.contains(t));
             let right = wanted.iter().filter(|t| kept.contains(t));
-            if !left.eq(right) && !held_places.contains(&place) {
+            let differs = !left.eq(right) && !held_places.contains(&place);
+            // A rulebase without a move request gets its order by deleting
+            // the rules that are in the way and creating them again, in the
+            // snapshot's order: a created rule lands below the other rules
+            // of its folder. The rules that already are where the snapshot
+            // has them (from the top of the folder's own rules down to the
+            // first that is not) stay. A converted import never deletes,
+            // an entry the server names cannot be created, and an object
+            // that is written by name is left as it is.
+            let by_recreating = differs
+                && !in_snippet
+                && c.keeps_creation_order()
+                && c.address == Address::Id
+                && !c.server_named
+                && snap.manifest().converted_from.is_none();
+            if by_recreating {
+                let created_here: BTreeSet<&ObjectKey> =
+                    appended.get(&place).into_iter().flatten().collect();
+                let tenant_values: BTreeMap<&ObjectKey, &Value> =
+                    listed(&before, folder, collection)
+                        .iter()
+                        .map(|(k, v)| (k, v))
+                        .collect();
+                let mut last: Option<usize> = None;
+                let mut broken = false;
+                let mut again: Vec<Held> = Vec::new();
+                let mut possible = true;
+                for (key, value) in &wanted_keys {
+                    let token = rule_token(c, key, value);
+                    let own = key.folder == folder
+                        && key.snippet.is_none()
+                        && !snap.manifest().is_marker(value, folder);
+                    if !own || !kept.contains(&token) {
+                        continue;
+                    }
+                    let existing = in_tenant.contains(&token) && !created_here.contains(key);
+                    let at = moved.iter().position(|t| *t == token);
+                    if !broken && existing && at.is_some() && at > last {
+                        last = at;
+                        continue;
+                    }
+                    broken = true;
+                    if !existing {
+                        continue;
+                    }
+                    // Only a named rule with content and a usable id can
+                    // be deleted and sent again.
+                    let id_known = matches!(
+                        ids.get(collection, &id_key(key)),
+                        IdLookup::Known(id) if client::is_uuid(id)
+                    );
+                    let sendable = tenant_values.contains_key(key)
+                        && !is_stub(c, value)
+                        && body(c, value).is_some_and(|b| {
+                            client::write_refusal_in(c, container_of(folder), &b).is_none()
+                        });
+                    match (&key.name, id_known && sendable) {
+                        (Some(name), true) => {
+                            again.push((folder.to_string(), collection, name.clone()))
+                        }
+                        _ => possible = false,
+                    }
+                }
+                let new: Vec<Held> = again
+                    .into_iter()
+                    .filter(|h| !held_back.recreate.contains(h))
+                    .collect();
+                if possible && !new.is_empty() {
+                    risky.recreate.extend(new);
+                    continue;
+                }
+            }
+            if differs {
+                // The order is out of reach here (a marker or another item
+                // that never moves is in the way), so no rule of the place
+                // is deleted for it: the next pass leaves them all.
+                for held in &held_back.recreate {
+                    if held.0 == folder
+                        && held.1 == collection
+                        && held_back.recreates(&held.0, held.1, &held.2)
+                    {
+                        risky.no_recreate.insert(held.clone());
+                    }
+                }
                 notes.push(match (c.movable, c.rulebase().is_some()) {
                     (true, _) => format!(
                         "{}/{collection}: the order of the rules differs in a way the planned \
@@ -4085,8 +4333,11 @@ fn plan_pass(
                     (false, true) => format!(
                         "{}/{collection}: the order of the rules differs from {}, and the API \
                          has no working move request for this rulebase; a rule gets its place \
-                         only when it is created, below the other rules of its folder, so the \
-                         order is left as it is",
+                         only when it is created, below the other rules of its folder, and \
+                         deleting and creating rules again does not give this order here (a \
+                         rule without a name or content, a snippet marker, a rule whose create \
+                         may be refused, or a rule the plan does not cover is in the way), so \
+                         the order is left as it is",
                         shown_container(folder),
                         snap.shown()
                     ),
@@ -4301,6 +4552,28 @@ fn plan_pass(
     // its rulebase is therefore deleted right before it is created, so no
     // other write can fail between the two. Nothing names a rule, so that
     // delete waits for nothing.
+    // A rule is deleted for its place only together with its create. When
+    // anything kept that create out of this pass (it names an object the
+    // plan does not write, its rulebase is not known, a body no request
+    // carries), the rule stays: the next pass leaves its place alone.
+    for delete in &deletes {
+        let at = at_of(&delete.op);
+        if !held_back.recreates(&at.folder, at.collection, &at.name) {
+            continue;
+        }
+        let created = writes.iter().any(|w| {
+            let new = at_of(&w.op);
+            w.kind == Kind::Create
+                && new.collection == at.collection
+                && new.folder == at.folder
+                && new.name == at.name
+        });
+        if !created {
+            risky
+                .no_recreate
+                .insert((at.folder.clone(), at.collection, at.name.clone()));
+        }
+    }
     let mut delete_of: BTreeMap<(&'static str, &str, &str), usize> = BTreeMap::new();
     for (i, delete) in deletes.iter().enumerate() {
         let at = at_of(&delete.op);
@@ -4308,7 +4581,13 @@ fn plan_pass(
         if let Some(twin) = twin.filter(|_| snippet_of(&at.folder).is_none()) {
             delete_of.insert((twin.name, at.folder.as_str(), at.name.as_str()), i);
         }
+        // A rule that is created again for its place is deleted right
+        // before that create.
+        if held_back.recreates(&at.folder, at.collection, &at.name) {
+            delete_of.insert((at.collection, at.folder.as_str(), at.name.as_str()), i);
+        }
     }
+    let mut recreated: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
     // A create whose value an object holds that this plan deletes: that
     // delete goes right before the create when it waits for no other
     // delete. Otherwise neither is planned.
@@ -4389,15 +4668,23 @@ fn plan_pass(
         let old = delete_of.get(&(at.collection, at.folder.as_str(), at.name.as_str()));
         if let Some(&old) = old.filter(|_| writes[i].kind == Kind::Create) {
             let from = at_of(&deletes[old].op).collection;
-            notes.push(format!(
-                "{}: the tenant holds this rule in {from}, and the API refuses a rule under a \
+            if from == at.collection {
+                *recreated
+                    .entry((at.folder.clone(), at.collection))
+                    .or_default() += 1;
+                ops.push(deletes[old].op.clone());
+                brought_forward.insert(old);
+            } else {
+                notes.push(format!(
+                    "{}: the tenant holds this rule in {from}, and the API refuses a rule under a \
                  name the other rulebase holds, so the rule is deleted before it is created \
                  here; if that create fails, the tenant is without the rule until the import \
                  runs again",
-                target_label(at)
-            ));
-            ops.push(deletes[old].op.clone());
-            brought_forward.insert(old);
+                    target_label(at)
+                ));
+                ops.push(deletes[old].op.clone());
+                brought_forward.insert(old);
+            }
         }
         match (&writes[i].op, reduced_creates.get(&i)) {
             (Op::Create { at, body }, Some(gone)) => {
@@ -4440,6 +4727,19 @@ fn plan_pass(
             .partition(|(waits_for, _)| waits_for.is_empty());
         completions = waiting;
         ops.extend(ready.into_iter().map(|(_, op)| op));
+    }
+    // Planned operations, so a `note:` line and no `?` note.
+    let mut order_info: Vec<String> = Vec::new();
+    for ((folder, collection), count) in &recreated {
+        order_info.push(format!(
+            "{}/{collection}: {count} rule(s) are deleted and created again to put the rules \
+             in the order of {} (the API has no working move request for this rulebase, and a \
+             created rule lands below the other rules of its folder); each is deleted right \
+             before it is created, and if a create fails, the tenant is without that rule \
+             until the import runs again",
+            shown_container(folder),
+            snap.shown()
+        ));
     }
     ops.extend(completions.into_iter().map(|(_, op)| op));
     ops.extend(moves);
@@ -4505,6 +4805,21 @@ fn plan_pass(
         );
     }
 
+    // The last word on that rule: in the operations as they will be sent,
+    // the delete of a rule for its place is followed at once by its
+    // create. Anything else leaves the place alone in the next pass.
+    for (i, op) in ops.iter().enumerate() {
+        let Op::Delete { at, .. } = op else { continue };
+        if at.tenant.is_some() || !held_back.recreates(&at.folder, at.collection, &at.name) {
+            continue;
+        }
+        let paired = matches!(ops.get(i + 1), Some(Op::Create { at: new, .. }) if new == at);
+        if !paired {
+            risky
+                .no_recreate
+                .insert((at.folder.clone(), at.collection, at.name.clone()));
+        }
+    }
     let plan = Plan {
         source: (snap.shown().to_string(), report.b.1.clone()),
         target: (live.shown().to_string(), report.a.1.clone()),
@@ -4514,6 +4829,8 @@ fn plan_pass(
         tenant_ids: tenant.ids,
         info: {
             let mut info = tenant.info;
+            info.append(&mut order_info);
+            info.append(&mut content_info);
             if !rules_left.is_empty() {
                 let more = rules_left.len().saturating_sub(3);
                 let mut names = rules_left[..rules_left.len().min(3)].join(", ");
@@ -4542,9 +4859,13 @@ fn missing_rule(plan: &Plan, failure: &Failure) -> Option<String> {
         let (Op::Delete { at: old, .. }, Op::Create { at: new, .. }) = (delete, create) else {
             return None;
         };
-        let twin = client::collection_named(old.collection)?
-            .1
-            .other_rulebase()?;
+        let c = client::collection_named(old.collection)?.1;
+        // The other rulebase of the path, or the same collection for a
+        // rule that is created again for its place.
+        let twin = match old.collection == new.collection && c.keeps_creation_order() {
+            true => c,
+            false => c.other_rulebase()?,
+        };
         let same = twin.name == new.collection
             && old.tenant.is_none()
             && new.tenant.is_none()
@@ -20788,11 +21109,13 @@ mod tests {
                 .collect()
         }
 
-        fn no_move_note(collection: &str) -> String {
+        fn again_note(collection: &str, count: usize) -> String {
             format!(
-                "{F}/{collection}: the order of the rules differs from snap, and the API has no \
-                 working move request for this rulebase; a rule gets its place only when it is \
-                 created, below the other rules of its folder, so the order is left as it is"
+                "{F}/{collection}: {count} rule(s) are deleted and created again to put the \
+                 rules in the order of snap (the API has no working move request for this \
+                 rulebase, and a created rule lands below the other rules of its folder); each \
+                 is deleted right before it is created, and if a create fails, the tenant is \
+                 without that rule until the import runs again"
             )
         }
 
@@ -20834,24 +21157,312 @@ mod tests {
         }
 
         #[test]
-        fn an_order_no_create_can_give_is_noted_and_never_moved() {
+        fn an_order_no_create_can_give_is_reached_by_deleting_and_creating_again() {
             for collection in without_move() {
-                // Two existing rules swapped: nothing to send.
+                // Two existing rules swapped: the one that must go below
+                // is deleted and created again (the user's decision of
+                // 2026-12-24; until then the order was noted and left).
                 let plan = sides(collection, &["a", "b"], &["b", "a"]);
-                assert!(plan.ops.is_empty(), "{collection}: {:?}", brief(&plan));
-                assert_eq!(plan.notes, [no_move_note(collection)], "{collection}");
-                assert!(
-                    render(&plan)
-                        .ends_with("nothing to do in what was planned; 1 marked `?` not planned\n"),
+                assert_eq!(
+                    short(&plan, collection),
+                    ["delete a", "create a"],
                     "{collection}"
                 );
+                assert_eq!(plan.info, [again_note(collection, 1)], "{collection}");
+                assert!(plan.notes.is_empty(), "{collection}: {:?}", plan.notes);
 
-                // A new rule that belongs between two existing ones lands
-                // below them.
+                // A new rule that belongs between two existing ones: the
+                // rule below it is created again after it.
                 let plan = sides(collection, &["a", "b"], &["a", "n", "b"]);
-                assert_eq!(short(&plan, collection), ["create n"], "{collection}");
-                assert_eq!(plan.notes, [no_move_note(collection)], "{collection}");
+                assert_eq!(
+                    short(&plan, collection),
+                    ["create n", "delete b", "create b"],
+                    "{collection}"
+                );
+                assert_eq!(plan.info, [again_note(collection, 1)], "{collection}");
+                assert!(plan.notes.is_empty(), "{collection}: {:?}", plan.notes);
+
+                // The rules from the top down to the first that is out of
+                // place stay; every rule after it is sent again in order.
+                let plan = sides(collection, &["a", "b", "c", "d"], &["a", "c", "b", "d"]);
+                assert_eq!(
+                    short(&plan, collection),
+                    ["delete b", "create b", "delete d", "create d"],
+                    "{collection}"
+                );
+                assert_eq!(plan.info, [again_note(collection, 2)], "{collection}");
+                assert!(plan.notes.is_empty(), "{collection}: {:?}", plan.notes);
             }
+        }
+
+        /// A rule whose create may be refused (it names an object the
+        /// tenant will not have) is never deleted for its place: the order
+        /// is left, with the note.
+        #[test]
+        fn a_rule_whose_create_may_be_refused_is_not_deleted_for_its_place() {
+            let naming = with(nat("a"), json!({"source": ["gone"]}));
+            // The snapshot holds the address the rule names in a form no
+            // write can carry, so the tenant will not have it.
+            let gone = json!({"id": (id(9)), "name": "gone", "folder": F,
+                              "ip_netmask": "10.0.0.1/32", "device": "d"});
+            let plan = planned(
+                &live(&[F], vec![(F, "nat-rules", vec![naming.clone(), nat("b")])]),
+                &snap(
+                    &[F],
+                    vec![
+                        (F, "addresses", vec![gone]),
+                        (F, "nat-rules", vec![nat("b"), naming]),
+                    ],
+                ),
+            );
+            assert_eq!(short(&plan, "nat-rules"), Vec::<String>::new());
+            assert!(
+                plan.notes.iter().any(|n| n
+                    .starts_with("Shared/nat-rules: the order of the rules differs")
+                    && n.ends_with("the order is left as it is")),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// A converted import never deletes, so it never creates a rule
+        /// again for its place.
+        #[test]
+        fn a_converted_import_never_deletes_a_rule_for_its_place() {
+            let converted = Manifest {
+                converted_from: Some("panorama".to_string()),
+                ..manifest("tsg-src", &[F])
+            };
+            let rules = |names: &[&str]| names.iter().map(|n| nat(n)).collect::<Vec<_>>();
+            let wanted = side_with(
+                "snap",
+                converted,
+                vec![(F, "nat-rules", rules(&["b", "a"]))],
+            )
+            .0;
+            let plan = planned(
+                &live(&[F], vec![(F, "nat-rules", rules(&["a", "b"]))]),
+                &wanted,
+            );
+            assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+        }
+
+        /// A run that stops between the delete and the create of such a
+        /// rule says that the rule is missing.
+        #[test]
+        fn a_run_that_stops_between_the_delete_and_the_create_names_the_rule() {
+            let plan = sides("nat-rules", &["a", "b"], &["b", "a"]);
+            assert_eq!(short(&plan, "nat-rules"), ["delete a", "create a"]);
+            let text = report(
+                &plan,
+                &Applied {
+                    applied: 1,
+                    failure: Some(Failure {
+                        index: 1,
+                        outcome: WriteOutcome::NotApplied,
+                        message: "HTTP 400".to_string(),
+                    }),
+                },
+            );
+            assert!(
+                text.contains(
+                    "The rule Shared/nat-rules/a is now missing from the tenant: it was deleted \
+                     from nat-rules and was not created again. Run the import again to create it."
+                ),
+                "{text}"
+            );
+            // A stop that was asked for waits for the create.
+            assert!(completes_a_pair(&plan, 1));
+        }
+
+        /// Review of item 64 (security): a rule is deleted for its place
+        /// only together with its create.
+        fn rev64_paired(plan: &Plan, collection: &str) {
+            let lines = short(plan, collection);
+            for (i, line) in lines.iter().enumerate() {
+                if let Some(name) = line.strip_prefix("delete ") {
+                    assert_eq!(
+                        lines.get(i + 1),
+                        Some(&format!("create {name}")),
+                        "the rule {name} is deleted and its create does not follow: {lines:?}; \
+                         notes {:?}",
+                        plan.notes
+                    );
+                }
+            }
+        }
+
+        /// The snapshot changes a rule so that it names an object the plan
+        /// does not create, and the order differs too. The update is held
+        /// back in the same pass that decides to create the rule again, so
+        /// the next pass drops the create and keeps the delete.
+        #[test]
+        fn rev64_sec_a_rule_whose_update_is_held_back_is_not_deleted_for_its_place() {
+            let gone = json!({"id": (id(9)), "name": "gone", "folder": F,
+                              "ip_netmask": "10.0.0.1/32", "device": "d"});
+            let plan = planned(
+                &live(&[F], vec![(F, "nat-rules", vec![nat("a"), nat("b")])]),
+                &snap(
+                    &[F],
+                    vec![
+                        (F, "addresses", vec![gone]),
+                        (
+                            F,
+                            "nat-rules",
+                            vec![nat("b"), with(nat("a"), json!({"source": ["gone"]}))],
+                        ),
+                    ],
+                ),
+            );
+            rev64_paired(&plan, "nat-rules");
+        }
+
+        /// A snapshot that holds a rule in both rulebase files never
+        /// creates it, so it must never delete it for its place.
+        #[test]
+        fn rev64_sec_a_rule_in_both_rulebase_files_is_not_deleted_for_its_place() {
+            let plan = planned(
+                &live(&[F], vec![(F, "nat-rules", vec![nat("a"), nat("b")])]),
+                &snap(
+                    &[F],
+                    vec![
+                        (F, "nat-rules", vec![nat("b"), nat("a")]),
+                        (F, "nat-rules-post", vec![nat("a")]),
+                    ],
+                ),
+            );
+            rev64_paired(&plan, "nat-rules");
+        }
+
+        /// When one rule cannot be created again, the order is left; then
+        /// no other rule of the place may be deleted for an order the plan
+        /// says it does not reach.
+        #[test]
+        fn rev64_sec_no_rule_is_deleted_for_an_order_the_plan_does_not_reach() {
+            let naming = with(nat("a"), json!({"source": ["gone"]}));
+            let gone = json!({"id": (id(9)), "name": "gone", "folder": F,
+                              "ip_netmask": "10.0.0.1/32", "device": "d"});
+            let plan = planned(
+                &live(
+                    &[F],
+                    vec![(F, "nat-rules", vec![naming.clone(), nat("b"), nat("c")])],
+                ),
+                &snap(
+                    &[F],
+                    vec![
+                        (F, "addresses", vec![gone]),
+                        (F, "nat-rules", vec![nat("c"), naming, nat("b")]),
+                    ],
+                ),
+            );
+            let left = plan
+                .notes
+                .iter()
+                .any(|n| n.ends_with("the order is left as it is"));
+            assert!(
+                !left || short(&plan, "nat-rules").is_empty(),
+                "the order is left as it is, and rules are deleted for it all the same: {:?}; \
+                 info {:?}",
+                short(&plan, "nat-rules"),
+                plan.info
+            );
+        }
+
+        /// A rule that is created again with other content than the tenant
+        /// holds: the short plan, which is what the confirmation follows,
+        /// must show that the content changes and not only the place.
+        #[test]
+        fn rev64_sec_the_short_plan_shows_that_a_recreated_rule_changes_content() {
+            let old = with(
+                nat("a"),
+                json!({"action": "deny", "description": "keep me"}),
+            );
+            let new = with(nat("a"), json!({"action": "allow"}));
+            let plan = planned(
+                &live(
+                    &[F],
+                    vec![
+                        (F, "security-rules", Vec::new()),
+                        (F, "nat-rules", vec![old, nat("b")]),
+                    ],
+                ),
+                &snap(&[F], vec![(F, "nat-rules", vec![nat("b"), new])]),
+            );
+            assert_eq!(short(&plan, "nat-rules"), ["delete a", "create a"]);
+            let text = render_brief(&plan);
+            assert!(
+                text.contains("keep me") || text.contains("deny") || text.contains("content"),
+                "the short plan says the rule is created again for its place and nothing \
+                 about its content, which changes:\n{text}"
+            );
+        }
+
+        /// Review of item 64. The pass that decides to delete a rule and
+        /// create it again checks only some of the reasons a create is
+        /// left out. When the next pass does not plan the create for
+        /// another reason (here: the snapshot holds the rule in both
+        /// rulebase files, so its rulebase is not known), the delete is
+        /// still planned, and the tenant loses a rule the snapshot holds.
+        #[test]
+        fn rev64_bug_a_rule_is_never_deleted_for_its_place_when_its_create_is_not_planned() {
+            let rules = |names: &[&str]| names.iter().map(|n| nat(n)).collect::<Vec<_>>();
+            let plan = planned(
+                &live(&[F], vec![(F, "nat-rules", rules(&["a", "b"]))]),
+                &snap(
+                    &[F],
+                    vec![
+                        (F, "nat-rules", rules(&["b", "a"])),
+                        (F, "nat-rules-post", rules(&["a"])),
+                    ],
+                ),
+            );
+            let lines = brief(&plan);
+            let deleted = lines.contains(&format!("delete {F}/nat-rules/a"));
+            let created = lines.contains(&format!("create {F}/nat-rules/a"));
+            assert!(
+                !deleted || created,
+                "the rule is deleted and never created again:\n{}",
+                render(&plan)
+            );
+        }
+
+        /// Review of item 64. When a rule that is in the way cannot be
+        /// sent again (its create may be refused), the order is out of
+        /// reach and the plan says that it is left as it is. The other
+        /// rules of the place must then stay too: here `c` is deleted and
+        /// created again and lands where it was.
+        #[test]
+        fn rev64_bug_no_rule_is_sent_again_when_the_order_stays_out_of_reach() {
+            let naming = with(nat("a"), json!({"source": ["gone"]}));
+            let gone = json!({"id": (id(9)), "name": "gone", "folder": F,
+                              "ip_netmask": "10.0.0.1/32", "device": "d"});
+            let plan = planned(
+                &live(
+                    &[F],
+                    vec![(F, "nat-rules", vec![naming.clone(), nat("b"), nat("c")])],
+                ),
+                &snap(
+                    &[F],
+                    vec![
+                        (F, "addresses", vec![gone]),
+                        (F, "nat-rules", vec![nat("b"), naming, nat("c")]),
+                    ],
+                ),
+            );
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.ends_with("the order is left as it is")),
+                "{:?}",
+                plan.notes
+            );
+            assert_eq!(
+                short(&plan, "nat-rules"),
+                Vec::<String>::new(),
+                "the order is left as it is, and a rule is deleted and created again:\n{}",
+                render(&plan)
+            );
+            assert!(plan.info.is_empty(), "{:?}", plan.info);
         }
 
         #[test]
@@ -22948,6 +23559,46 @@ mod tests {
             );
         }
 
+        /// Seen live: the `PUT` of the shared infrastructure settings
+        /// replaces nothing it is not given. A sent key that the tenant
+        /// holds and the snapshot lacks is left out of the request, and
+        /// whether that clears it was never seen, while the plan shows the
+        /// key as removed. As for `unsent_when_empty`, the update needs a
+        /// note that says so.
+        #[test]
+        fn rev63_bug_a_sent_key_the_snapshot_lacks_is_not_dropped_without_a_note() {
+            let f = "Shared";
+            let c = "shared-infrastructure-settings";
+            let settings = |asn: &str, blocks: Option<&str>| {
+                let mut v = json!({"folder": f, "infrastructure_subnet": "192.0.2.0/24",
+                                   "infra_bgp_as": asn});
+                if let Some(b) = blocks {
+                    let fields = v.as_object_mut().unwrap();
+                    fields.insert("connector_connector_blocks".to_string(), json!([b]));
+                }
+                v
+            };
+            let tenant = settings("65000", Some("198.51.100.0/24"));
+            let plan = planned(
+                &live(&[f], vec![(f, c, vec![tenant])]),
+                &snap(&[f], vec![(f, c, vec![settings("65001", None)])]),
+            );
+            let text = render(&plan);
+            assert!(text.contains("-connector_connector_blocks:"), "{text}");
+            let Some(Op::Update { body, .. }) = plan.ops.first() else {
+                panic!("an update: {text}");
+            };
+            assert_eq!(body.get("connector_connector_blocks"), None);
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.contains("connector_connector_blocks")),
+                "the plan shows the blocks as removed and sends a request that does not \
+                 name them, with no note: {:?}",
+                plan.notes
+            );
+        }
+
         /// The second line behind the planner's note: an update or a
         /// delete of such settings in a snippet is refused before anything
         /// is sent, with a message that says why.
@@ -24809,8 +25460,9 @@ mod tests {
             );
         }
 
-        /// No collection that is addressed by name or replaced whole exists
-        /// in a snippet, and the sender refuses such an operation itself.
+        /// The planner notes an object that is addressed by name in a
+        /// snippet (a SaaS tenant restriction is the one such collection a
+        /// snippet holds), and the sender refuses such an operation itself.
         #[test]
         fn an_update_or_delete_by_name_in_a_snippet_is_refused_before_anything_is_sent() {
             let named = client::default_collections()
@@ -24846,6 +25498,31 @@ mod tests {
                     assert!(t.all_requests().is_empty(), "{}", c.name);
                 }
             }
+        }
+
+        #[test]
+        fn rev63_bug_a_restriction_deleted_from_a_snippet_does_not_stop_the_apply() {
+            let c = "saas-tenant-restrictions";
+            let r = json!({"id": (id(7)), "name": "r", "snippet": "mine",
+                           "domains": ["login.example.com"]});
+            let mut live = base();
+            live.snippets = vec![("mine", vec![(c, vec![r])])];
+            let mut snap = base();
+            snap.snippets = vec![("mine", Vec::new())];
+            let plan = planned(&live, &snap);
+            // Either the delete is noted and left out, or it can be sent.
+            let (mut client, t) = writer();
+            t.respond(200, "{}");
+            let applied = execute(&plan, &mut client, &mut Vec::new());
+            assert!(
+                applied.failure.is_none(),
+                "a planned operation failed in the apply: {:?}",
+                applied.failure.map(|f| f.message)
+            );
+            assert!(
+                !plan.ops.is_empty() || !plan.notes.is_empty(),
+                "the difference is neither planned nor noted"
+            );
         }
 
         /// The rules of a folder the plan creates are created in the

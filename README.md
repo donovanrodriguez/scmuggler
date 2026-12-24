@@ -184,8 +184,9 @@ complete.
   line in the plan. Run the import again after you created the missing
   object.
 - NAT, PBF, DoS protection, SD-WAN, and packet broker rules cannot be
-  reordered through the API. A new rulebase is created in order; another
-  order among existing rules is reported and left.
+  moved through the API. To change their order, `import` deletes the rules
+  that are in the way and creates them again, each delete right before its
+  create. A rule is missing from the candidate config for that moment.
 - URL admin override settings can be created and deleted but not changed:
   settings that differ are reported and left.
 - Devices, device onboarding, and licenses are not moved.

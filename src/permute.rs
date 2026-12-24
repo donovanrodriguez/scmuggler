@@ -1975,14 +1975,125 @@ fn reorder(
             import::render(&again)
         );
     } else {
+        // Without a move request the rules that are in the way are
+        // deleted and created again. Only where that cannot give the
+        // order (a marker between the rules) the order is left, with a
+        // note.
         assert_eq!(moves, 0, "{case}");
+        let left = |n: &String| n.contains("the order is left as it is");
         assert_eq!(
-            !plan.notes.is_empty(),
+            plan.notes.iter().any(left),
             after != goal,
             "{case}: the tenant holds {after:?}; notes {:?}",
             plan.notes
         );
+        assert!(plan.notes.iter().all(left), "{case}: {:?}", plan.notes);
+        // Where the order is left, no rule is deleted for it, and where it
+        // is reached, no more rules are sent again than the tenant held.
+        let deletes = plan
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Delete { .. }))
+            .count();
+        if after != goal {
+            assert_eq!(deletes, 0, "{case}\n{}", import::render(&plan));
+        }
+        assert!(deletes <= present.len(), "{case}: {deletes} deletes");
+        if after == goal {
+            let second = plan_for(&target);
+            assert!(
+                second.ops.is_empty() && second.notes.is_empty(),
+                "{case}: {}",
+                import::render(&second)
+            );
+        }
     }
+}
+
+/// Review of item 64: the plan for `present` to `wanted` in `Mid`, applied
+/// to the model tenant. Gives the plan, the order the tenant holds
+/// afterwards, and the order wanted.
+fn rev64_applied(
+    collection: &'static str,
+    base: &Value,
+    present: &[&'static str],
+    wanted: &[&'static str],
+) -> (import::Plan, Vec<String>, Vec<String>, Vec<String>) {
+    let (_, c) = client::collection_named(collection).unwrap();
+    let names = [
+        collection.to_string(),
+        c.other_rulebase().unwrap().name.to_string(),
+    ];
+    let reading = Wanted {
+        collections: client::select_collections(&names).unwrap(),
+        tenant_level: false,
+        snippets: None,
+        tenant_with_folders: false,
+        only_snippets: Vec::new(),
+        parents: std::collections::BTreeMap::new(),
+        exact_folders: false,
+        predefined: true,
+    };
+    let source = ordered_world(collection, base, wanted);
+    let target = ordered_world(collection, base, present);
+    let held = export::pull(
+        &mut source.client(),
+        TSG,
+        &[],
+        &reading,
+        Purpose::Export { previous: None },
+    )
+    .unwrap();
+    let snap = Snapshot::pulled("snap", copy_of(&held.manifest, &held.files));
+    let mut live = export::pull(&mut target.client(), TSG, &[], &reading, Purpose::Import).unwrap();
+    let ids = std::mem::take(&mut live.ids);
+    let tree = std::mem::take(&mut live.tree);
+    let live = Snapshot::pulled("tenant:x", live);
+    let plan = import::plan_in(&live, &snap, &ids, &tree, Some(&reading.collections)).unwrap();
+    let home = Home::folder("Mid");
+    let before = target.order(collection, &home);
+    let applied = import::execute(&plan, &mut target.client(), &mut Vec::new());
+    assert!(applied.failure.is_none(), "{:?}", applied.failure);
+    (
+        plan,
+        before,
+        target.order(collection, &home),
+        source.order(collection, &home),
+    )
+}
+
+/// Review of item 64. Where deleting and creating rules again cannot give
+/// the snapshot's order (the marker of a snippet is in the way), the plan
+/// says that the order is left as it is. It must then leave the rules
+/// alone: a rule that is deleted and created again lands below the marker,
+/// so it is evaluated after the rules of the snippet where it was
+/// evaluated before them, and the order the user asked for is still not
+/// there.
+#[test]
+fn rev64_bug_an_order_that_is_left_as_it_is_deletes_no_rule() {
+    let base = nat_rules("r", &["inh"], 0).remove(0);
+    let (plan, before, after, goal) =
+        rev64_applied("nat-rules", &base, &["a", "b", MARKER], &["b", "a", MARKER]);
+    assert_ne!(after, goal, "the marker cannot be passed");
+    assert!(
+        plan.notes
+            .iter()
+            .any(|n| n.contains("the order is left as it is")),
+        "{:?}",
+        plan.notes
+    );
+    let deletes = plan
+        .ops
+        .iter()
+        .filter(|op| matches!(op, Op::Delete { .. }))
+        .count();
+    assert_eq!(
+        (deletes, &after),
+        (0, &before),
+        "the plan says the order is left as it is, and it deleted and created rules: the \
+         tenant held {before:?}, holds {after:?}, and {goal:?} was wanted\n{}",
+        import::render(&plan)
+    );
 }
 
 /// Every order of the rules `rules` against every order of them, and
@@ -9754,5 +9865,77 @@ mod rev63_bugs {
         );
         let after = diff_of(&dir, &target);
         assert!(after.ends_with("\nno differences\n"), "{after}");
+    }
+}
+
+/// Security review of item 64, end to end against the model tenant.
+mod rev64_sec {
+    use super::*;
+
+    /// A snapshot that holds a rule in both rulebase files (an export from
+    /// before the review fixes of item 9 wrote one) never creates that
+    /// rule. When the order of the rulebase differs too, the import
+    /// deletes the tenant's rule for its place and never creates it again:
+    /// after the apply the tenant is without a rule both sides hold.
+    #[test]
+    fn rev64_sec_an_apply_never_removes_a_rule_that_both_sides_hold() {
+        let collection = "nat-rules";
+        let base = nat_rules("r", &["inh"], 0).remove(0);
+        let (_, c) = client::collection_named(collection).unwrap();
+        let post = c.other_rulebase().unwrap().name;
+        let names = [collection.to_string(), post.to_string()];
+        let reading = Wanted {
+            collections: client::select_collections(&names).unwrap(),
+            tenant_level: false,
+            snippets: None,
+            tenant_with_folders: false,
+            only_snippets: Vec::new(),
+            parents: std::collections::BTreeMap::new(),
+            exact_folders: false,
+            predefined: true,
+        };
+        let source = ordered_world(collection, &base, &["b", "a"]);
+        let target = ordered_world(collection, &base, &["a", "b"]);
+        let read = |sim: &Sim, purpose: Purpose| {
+            export::pull(&mut sim.client(), TSG, &[], &reading, purpose).unwrap()
+        };
+        let mut held = read(&source, Purpose::Export { previous: None });
+        // The older export: the rule `a` of `Mid` is in the post file too.
+        let rule = held
+            .files
+            .iter()
+            .find(|(dir, name, _)| dir == "Mid" && *name == collection)
+            .and_then(|(_, _, items)| {
+                items
+                    .iter()
+                    .find(|v| v.get("name").and_then(Value::as_str) == Some("a"))
+                    .cloned()
+            })
+            .expect("the rule a of Mid");
+        let file = held
+            .files
+            .iter_mut()
+            .find(|(dir, name, _)| dir == "Mid" && *name == post)
+            .expect("the post file of Mid");
+        file.2.push(rule);
+        let snap = Snapshot::pulled("snap", copy_of(&held.manifest, &held.files));
+        let mut live = read(&target, Purpose::Import);
+        let ids = std::mem::take(&mut live.ids);
+        let tree = std::mem::take(&mut live.tree);
+        let live = Snapshot::pulled("tenant:x", live);
+        let home = Home::folder("Mid");
+        let before = target.order(collection, &home);
+        let plan = import::plan_in(&live, &snap, &ids, &tree, Some(&reading.collections)).unwrap();
+        import::execute(&plan, &mut target.client(), &mut Vec::new());
+        let after = target.order(collection, &home);
+        let mut sorted = (before.clone(), after.clone());
+        sorted.0.sort();
+        sorted.1.sort();
+        assert_eq!(
+            sorted.0,
+            sorted.1,
+            "the tenant held {before:?} and holds {after:?} after the apply\n{}",
+            import::render(&plan)
+        );
     }
 }

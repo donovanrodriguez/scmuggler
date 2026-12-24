@@ -323,8 +323,14 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   broker rules cannot be reordered through the API as far as was found: the
   move request answers HTTP 500 for NAT and policy-based forwarding rules on
   the lab tenant and does not exist for the other three. `import` creates the
-  rules of such a rulebase in the snapshot's order and prints a `?` line when
-  the order of existing rules differs. Fix that order in SCM.
+  rules of such a rulebase in the snapshot's order. When the order of
+  existing rules differs, it deletes the rules that are in the way and
+  creates them again, so such a rule gets a new id and is missing between
+  its delete and its create; if that create fails, the report names the
+  rule. An import of a converted Panorama config never does this, and
+  where it cannot give the order (a snippet marker between the rules, a
+  rule without a name, or a rule whose create may be refused) the plan
+  prints a `?` line and the order is left.
 - On the lab tenant the API kept only the name, the class, and the
   description of a QoS policy rule. Match fields sent with a create were
   accepted and dropped, so a snapshot does not hold them.

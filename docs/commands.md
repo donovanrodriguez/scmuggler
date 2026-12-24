@@ -908,10 +908,15 @@ policy-based forwarding, DoS protection, SD-WAN, and network packet broker
 rules (see [Limitations](limitations.md)), so `import` plans no move there. A new rule in one
 of these rulebases lands below the other rules of its folder, and `import`
 sends the creates of a folder in the snapshot's order. An empty rulebase is
-therefore filled in the right order. When the order still differs afterwards,
-because existing rules are in another order or a new rule belongs above an
-existing one, the plan prints a `?` line for that folder and rulebase and
-leaves the order as it is. When the tenant already matches, the plan is the
+therefore filled in the right order. When existing rules are in another order, or a new rule belongs above an
+existing one, the rules that are in the way are deleted and created again
+in the snapshot's order: the rules from the top of the folder down to the
+first one that is out of place stay, and each later rule is deleted right
+before it is created. The plan shows these as deletes and creates and
+counts them in a `note:` line. An import of a converted Panorama config
+never deletes a rule for this, and where the order cannot be reached this
+way the plan prints a `?` line for that folder and rulebase and leaves the
+order as it is. When the tenant already matches, the plan is the
 line `nothing to do: the tenant matches the snapshot`.
 
 A folder or a snippet that the snapshot holds and the tenant lacks is

@@ -27,8 +27,10 @@ each:
   one line per folder and snippet
 - the delete of a folder, a snippet, or a label, and a change to a default
   folder
-- a move in a rulebase the API cannot reorder (NAT, policy-based forwarding,
-  DoS protection, SD-WAN, network packet broker)
+- a move in a rulebase the API has no move request for (NAT, policy-based
+  forwarding, DoS protection, SD-WAN, network packet broker). The order is
+  reached there by deleting rules and creating them again, which the plan
+  shows as a delete and a create per rule and counts in a `note:` line
 - a rule that the snapshot holds without its content, which is the field
   named under [`export`](commands.md#export) (`action` for a security rule; a snapshot from
   before snippet rules were exported holds the markers this way). Writing it
