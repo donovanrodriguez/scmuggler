@@ -8479,3 +8479,141 @@ mod rev56_bugs {
         );
     }
 }
+
+/// Mutation review of items 55 and 56.
+#[cfg(test)]
+mod rev56_mut {
+    use super::*;
+
+    fn limits() -> Limits<'static> {
+        Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        }
+    }
+
+    fn passwords_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("scmuggler-passwords-"))
+            .collect()
+    }
+
+    /// When a saved plan cannot be moved aside, nothing is sent, and the
+    /// passwords file that was written first is removed again: no file of
+    /// passwords for users that were never created is left.
+    #[test]
+    fn rev56_mut_a_plan_that_cannot_be_spent_leaves_no_passwords_file() {
+        let base = Scratch::new("rev56-mut-unspent");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "local-users",
+            Home::folder("Mid"),
+            &json!({"name": "u", "password": "********"}),
+        );
+        let dir = base.join("snap");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).unwrap();
+        let target = sim.emptied();
+        let path = base.join("plan.json");
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        import::run_saving(
+            "x",
+            dir.to_str().unwrap(),
+            &limits(),
+            Mode::DryRun,
+            Some(&path),
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        )
+        .unwrap();
+        // The place the plan file is moved to is taken by a directory
+        // with an entry, so the move fails.
+        std::fs::create_dir_all(base.join("plan.json.sent").join("taken")).unwrap();
+        let files = base.join("passwords");
+        std::fs::create_dir_all(&files).unwrap();
+        import::passwords_into(Some(&files));
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let result = import::run_saved(
+            "x",
+            &path,
+            Consent::Yes,
+            false,
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        );
+        import::passwords_into(None);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("nothing was sent to the tenant"), "{error}");
+        assert!(error.contains("cannot move the plan file aside"), "{error}");
+        assert!(target.written().is_empty());
+        assert!(path.exists());
+        assert_eq!(passwords_files(&files), Vec::<String>::new());
+        let notices = String::from_utf8(notices).unwrap();
+        assert!(!notices.contains("scmuggler-passwords-"), "{notices}");
+
+        // Control: with the place free the same plan is sent and its
+        // passwords file stays.
+        std::fs::remove_dir_all(base.join("plan.json.sent")).unwrap();
+        import::passwords_into(Some(&files));
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let result = import::run_saved(
+            "x",
+            &path,
+            Consent::Yes,
+            false,
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        );
+        import::passwords_into(None);
+        result.unwrap();
+        assert_eq!(passwords_files(&files).len(), 1);
+        assert_eq!(target.written().len(), 1);
+    }
+
+    /// A local user of a snippet gets a new password too, and the file
+    /// names the snippet as its place.
+    #[test]
+    fn rev56_mut_a_user_of_a_snippet_is_listed_under_its_snippet() {
+        let base = Scratch::new("rev56-mut-snippet");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet("extra");
+        sim.attach("Mid", "extra");
+        sim.seed(
+            "local-users",
+            Home::snippet("extra"),
+            &json!({"name": "su", "password": "********"}),
+        );
+        let dir = base.join("snap");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).unwrap();
+        let target = sim.emptied();
+        let files = base.join("passwords");
+        std::fs::create_dir_all(&files).unwrap();
+        import::passwords_into(Some(&files));
+        let done = import_into(&target, &dir, true);
+        import::passwords_into(None);
+        done.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{e:#}\n{}", done.out));
+        let names = passwords_files(&files);
+        assert_eq!(names.len(), 1, "{names:?}\n{}", done.out);
+        let text = std::fs::read_to_string(files.join(&names[0])).unwrap();
+        assert!(
+            text.contains("place: snippet extra\n") && text.contains("name: su\n"),
+            "{text}"
+        );
+        assert!(!text.contains("place: folder"), "{text}");
+    }
+}

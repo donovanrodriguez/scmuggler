@@ -643,6 +643,11 @@ impl Snapshot {
         let secrets = client::collection_named(name).map_or(&[][..], |(_, c)| c.secrets);
         for item in &mut items {
             match self.hide_secrets {
+                // What `convert` decrypted or carried over is handed out
+                // whatever the manifest says of secrets.
+                true if self.manifest.converted_from.is_some() => {
+                    snapshot::converted_only(item, secrets)
+                }
                 true => snapshot::without_stored(item, secrets),
                 // Password hashes are compared only between two sides
                 // that both hold them (`secrets: all`).
@@ -3156,7 +3161,11 @@ fn provider(
                 // a create would take its place, secret included, and that
                 // is never planned without a word (second review of item
                 // 42). Its written form holds the placeholder.
-                if secret && !single {
+                // When the converted object itself can be written (its
+                // secret was read from the Panorama config), the object
+                // above counts as other content, so that nothing is
+                // created over it without a word (review of item 58).
+                if secret && !single && c.holds_unsendable_secret(value) {
                     return Ok(None);
                 }
                 // An entry of a predefined catalog has no written form and
@@ -4283,6 +4292,20 @@ fn secret_paths(place: &Place) -> &'static [&'static str] {
 fn differ(place: &Place, a: &Value, b: &Value) -> bool {
     if a == b {
         return false;
+    }
+    // A secret a converted snapshot holds as plain text cannot be compared
+    // with what a tenant lists in its place, so the secret fields are no
+    // part of the comparison of such a pair.
+    let plain = |v: &Value| snapshot::plain_outside_secrets(v, &[]);
+    if plain(a) || plain(b) {
+        let secrets = secret_paths(place);
+        let (mut a, mut b) = (a.clone(), b.clone());
+        snapshot::hide_secret_values(&mut a, secrets);
+        snapshot::hide_secret_values(&mut b, secrets);
+        if plain(&a) || plain(&b) {
+            return true;
+        }
+        return differ(place, &a, &b);
     }
     let keyed = match place.scope {
         Scope::Tenant => None,

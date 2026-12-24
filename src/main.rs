@@ -10,6 +10,7 @@ mod import;
 mod interrupt;
 mod json;
 mod linediff;
+mod mkey;
 mod panorama;
 #[cfg(test)]
 mod permute;

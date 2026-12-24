@@ -7225,9 +7225,11 @@ pub fn run_saving(
     };
     let supplied =
         supply_keys(&mut plan, &snap, asked, notices).context("nothing was sent to the tenant")?;
-    if supplied > 0 {
-        // A key the user gave in this run is sent also for a snapshot that
-        // holds no secrets: nothing of the snapshot is in it.
+    // A key the user gave in this run, and what `convert` read from a
+    // Panorama config, is sent also for a snapshot that says nothing of
+    // secrets: a converted side hands out only what `convert` writes.
+    let converted = snap.manifest().converted_from.is_some();
+    if supplied > 0 || (converted && plan.ops.iter().any(sends_stored_secret)) {
         client = client.with_stored_secrets(true);
     }
     note_stored_secrets(&mut plan);
@@ -7288,7 +7290,23 @@ fn note_stored_secrets(plan: &mut Plan) {
          shows `{}` in its place",
         snapshot::SECRET_SHOWN
     ));
-    if plan.source.1 != plan.target.1 {
+    // Only a secret in the form SCM stored it is one another tenant
+    // stored; plain text and a private key are no such secret.
+    fn tenant_stored(v: &Value) -> bool {
+        match v {
+            Value::String(_) => snapshot::is_stored_secret(v),
+            Value::Array(members) => members.iter().any(tenant_stored),
+            Value::Object(map) => map.values().any(tenant_stored),
+            _ => false,
+        }
+    }
+    let stored = plan.ops.iter().any(|op| match op {
+        Op::Create { body, .. } | Op::Update { body, .. } | Op::Complete { body, .. } => {
+            tenant_stored(body)
+        }
+        _ => false,
+    });
+    if stored && plan.source.1 != plan.target.1 {
         plan.info.push(
             "the snapshot's secrets were stored by another tenant, and it was never verified \
              that a tenant can read a secret another tenant stored; check each of these objects \
@@ -25587,6 +25605,45 @@ mod tests {
             assert_eq!(writes(&t, "iam").len(), 1);
         }
 
+        /// Item 58: the plan masks a string in the plain form wherever it
+        /// sits (`snapshot::masked`), and the client decodes it wherever it
+        /// sits in a tenant-level body, which no check like
+        /// `plain_outside_secrets` covers. A snapshot (no `secrets` key
+        /// needed) whose custom role names its grants as `scmx1-<hex>`
+        /// therefore shows `<secret>` in the plan and in the confirmation,
+        /// gets no note about `iam` grants, and sends the grants.
+        #[test]
+        fn rev58_sec_a_plain_form_in_a_tenant_level_body_is_not_sent_as_another_text_than_shown() {
+            let base = Scratch::new("rev58-sec-iam-plain");
+            let snapshot: Vec<Edit> = vec![(
+                "custom-roles",
+                Box::new(|items| {
+                    set(
+                        &mut items[0],
+                        "permissions",
+                        json!([(crate::snapshot::plain("iam.service_account.create"))]),
+                    );
+                    set(
+                        &mut items[0],
+                        "permission_sets",
+                        json!([{"access_types": ["write"],
+                            "id": (crate::snapshot::plain("iam.access_policy"))}]),
+                    );
+                }),
+            )];
+            let snap = exported(&base, "iam", &snapshot, "tsg-src");
+            let (importer, t) = lab("iam", &[]);
+            t.respond_api("iam", 202, r#"{"name": "example_viewer"}"#);
+            let (result, out, _) = run_in(&snap, &[], Mode::Apply(Consent::Yes), Some(importer));
+            let sent: String = writes(&t, "iam").iter().map(|r| r.2.to_string()).collect();
+            let granted =
+                sent.contains("iam.access_policy") || sent.contains("iam.service_account.create");
+            assert!(
+                !granted || out.contains("this update grants `iam.access_policy`"),
+                "the request grants what the plan never showed ({result:?}):\n{sent}\n{out}"
+            );
+        }
+
         /// A role whose `tsg_id` is another tenant service group belongs to
         /// that group (an ancestor) and is never written.
         #[test]
@@ -31132,6 +31189,321 @@ mod tests {
             let saved = crate::planfile::decode(&text, b"k").unwrap();
             assert_eq!(trust(&saved.plan), trust(&plan));
             assert!(saved.plan.ops.iter().any(sends_stored_secret));
+        }
+    }
+
+    /// Mutation review of items 55 and 56.
+    mod rev56_mut {
+        use super::*;
+
+        fn user(folder: &str, collection: &'static str, name: &str, password: &str) -> Op {
+            Op::Create {
+                at: Target {
+                    collection,
+                    folder: folder.to_string(),
+                    name: name.to_string(),
+                    tenant: None,
+                },
+                body: json!({"name": name, "password": password}),
+            }
+        }
+
+        fn made(n: u8) -> String {
+            snapshot::new_password(&[n; 16])
+        }
+
+        fn plan_for_tenant(name: &str, ops: Vec<Op>) -> Plan {
+            Plan {
+                source: ("snap".to_string(), "tsg-src".to_string()),
+                target: (name.to_string(), "tsg-lab".to_string()),
+                ops,
+                notes: Vec::new(),
+                warnings: Vec::new(),
+                tenant_ids: TenantIds::new(),
+                info: Vec::new(),
+                quiet: BTreeMap::new(),
+            }
+        }
+
+        /// Rules that each name an application group the plan does not
+        /// write, and the group, which a snippet defines.
+        fn left_out_rules(names: &[&str]) -> Files {
+            let f = "Shared";
+            let rules = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| with(rule(i as u32 + 1, name, f), json!({"application": ["grp"]})))
+                .collect();
+            let group = json!({"name": "grp", "folder": f, "snippet": "x", "members": ["ssl"]});
+            vec![
+                (f, "security-rules", rules),
+                (f, "application-groups", vec![group]),
+            ]
+        }
+
+        fn rules_note(plan: &Plan) -> Option<&String> {
+            plan.info
+                .iter()
+                .find(|l| l.contains("rule(s) are left out"))
+        }
+
+        /// The line about rules a plan leaves out names up to three of
+        /// them and counts the others.
+        #[test]
+        fn rev56_mut_the_note_about_rules_left_out_names_three_and_counts_the_rest() {
+            let f = "Shared";
+            let three = planned(
+                &live(&[f], Vec::new()),
+                &snap(&[f], left_out_rules(&["r1", "r2", "r3"])),
+            );
+            let note = rules_note(&three).unwrap_or_else(|| panic!("{:?}", three.info));
+            assert!(
+                note.starts_with(
+                    "3 rule(s) are left out because they name an object this plan does not \
+                     write (Shared/security-rules/r1, Shared/security-rules/r2, \
+                     Shared/security-rules/r3); "
+                ),
+                "{note}"
+            );
+            let four = planned(
+                &live(&[f], Vec::new()),
+                &snap(&[f], left_out_rules(&["r1", "r2", "r3", "r4"])),
+            );
+            let note = rules_note(&four).unwrap_or_else(|| panic!("{:?}", four.info));
+            assert!(
+                note.starts_with(
+                    "4 rule(s) are left out because they name an object this plan does not \
+                     write (Shared/security-rules/r1, Shared/security-rules/r2, \
+                     Shared/security-rules/r3, and 1 more); "
+                ),
+                "{note}"
+            );
+            let five = planned(
+                &live(&[f], Vec::new()),
+                &snap(&[f], left_out_rules(&["r1", "r2", "r3", "r4", "r5"])),
+            );
+            let note = rules_note(&five).unwrap_or_else(|| panic!("{:?}", five.info));
+            assert!(
+                note.contains("Shared/security-rules/r3, and 2 more); "),
+                "{note}"
+            );
+        }
+
+        /// A rule the tenant has, whose update is held back, is still in
+        /// the tenant: the line counts only the rules that are not created.
+        #[test]
+        fn rev56_mut_an_update_that_is_held_back_is_no_rule_left_out() {
+            let f = "Shared";
+            let tenant = live(&[f], vec![(f, "security-rules", vec![rule(1, "r1", f)])]);
+            let plan = planned(&tenant, &snap(&[f], left_out_rules(&["r1"])));
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.starts_with("Shared/security-rules/r1: its `application` names")),
+                "{:?}",
+                plan.notes
+            );
+            assert_eq!(rules_note(&plan), None);
+        }
+
+        /// A made password is 32 hex digits from 16 random bytes: both
+        /// halves are random, and two passwords differ.
+        #[test]
+        fn rev56_mut_a_fresh_password_is_random_in_both_halves() {
+            let (a, b) = (fresh_password(), fresh_password());
+            for p in [&a, &b] {
+                assert!(snapshot::is_new_password(&Value::from(p.as_str())), "{p}");
+                assert_eq!(p.len(), 38);
+            }
+            let hex = |p: &str| p[snapshot::PASSWORD_PREFIX.len()..].to_string();
+            let (a, b) = (hex(&a), hex(&b));
+            assert_ne!(a[..16], b[..16], "the first halves are equal");
+            assert_ne!(a[16..], b[16..], "the second halves are equal");
+            assert_ne!(a[..16], a[16..], "one value fills both halves");
+        }
+
+        /// The passwords file lists a create of a folder or snippet object
+        /// of a collection with a secret scmuggler makes, when the body
+        /// holds a made password, and nothing else.
+        #[test]
+        fn rev56_mut_only_a_create_with_a_made_password_is_listed() {
+            let tenant_level = Op::Create {
+                at: Target {
+                    collection: "local-users",
+                    folder: String::new(),
+                    name: "t".to_string(),
+                    tenant: Some(TenantAt {
+                        api: "iam",
+                        revision: None,
+                        within: None,
+                    }),
+                },
+                body: json!({"name": "t", "password": (made(4))}),
+            };
+            let update = Op::Update {
+                at: Target {
+                    collection: "local-users",
+                    folder: "Shared".to_string(),
+                    name: "old".to_string(),
+                    tenant: None,
+                },
+                id: id(1),
+                before: json!({"name": "old"}),
+                body: json!({"name": "old", "password": (made(5))}),
+            };
+            let plan = plan_for_tenant(
+                "tenant:lab",
+                vec![
+                    user("Shared", "local-users", "u1", &made(1)),
+                    user(&snippet_key("s"), "local-users", "u2", &made(2)),
+                    user("Shared", "local-users", "typed", "typed by hand"),
+                    user("Shared", "local-users", "longer", &format!("{}0", made(3))),
+                    user("Shared", "addresses", "a", &made(6)),
+                    tenant_level,
+                    update,
+                ],
+            );
+            assert_eq!(
+                new_passwords(&plan),
+                [
+                    json!({"place": "folder Shared", "collection": "local-users", "name": "u1",
+                           "password": (made(1))}),
+                    json!({"place": "snippet s", "collection": "local-users", "name": "u2",
+                           "password": (made(2))}),
+                ]
+            );
+            let mut noted = plan;
+            note_new_passwords(&mut noted);
+            assert_eq!(noted.info.len(), 1, "{:?}", noted.info);
+            assert!(
+                noted.info[0].starts_with("2 local user(s) are created with a new random"),
+                "{:?}",
+                noted.info
+            );
+        }
+
+        fn names_in(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// The name of the passwords file holds the tenant's name with `_`
+        /// for every character but ASCII letters, digits, and `-`, so the
+        /// name of a tenant never leads out of the directory. A second
+        /// file of the same second gets a number, and no file is ever
+        /// written over.
+        #[test]
+        fn rev56_mut_the_passwords_file_has_a_safe_name_and_is_never_written_over() {
+            let base = Scratch::new("rev56-mut-names");
+            std::fs::create_dir_all(&*base).unwrap();
+            let plan = plan_for_tenant(
+                "ten/ant x.y-1\u{e9}",
+                vec![user("Shared", "local-users", "u1", &made(1))],
+            );
+            passwords_into(Some(&base));
+            let written: Vec<_> = (0..3).map(|_| write_new_passwords(&plan)).collect();
+            passwords_into(None);
+            let mut paths = Vec::new();
+            for result in written {
+                let path = result.unwrap().expect("a file is written");
+                assert_eq!(path.parent(), Some(&*base), "{}", path.display());
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let rest = name
+                    .strip_prefix("scmuggler-passwords-ten_ant_x_y-1_-")
+                    .unwrap_or_else(|| panic!("{name}"));
+                let digits = rest
+                    .strip_suffix(".yaml")
+                    .unwrap_or_else(|| panic!("{name}"));
+                assert!(
+                    digits
+                        .split('-')
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+                    "{name}"
+                );
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(
+                    crate::yaml::parse(&text).unwrap(),
+                    Value::Array(new_passwords(&plan)),
+                    "{text}"
+                );
+                paths.push(name);
+            }
+            let mut distinct = paths.clone();
+            distinct.sort();
+            distinct.dedup();
+            assert_eq!(distinct.len(), 3, "{paths:?}");
+            assert_eq!(names_in(&base), distinct);
+            // Three files in less than three seconds: one name has a number.
+            assert!(
+                paths.iter().any(|n| n.matches('-').count() == 5),
+                "{paths:?}"
+            );
+        }
+
+        /// A hundred names are tried for one second, and then the apply
+        /// stops with nothing written.
+        #[test]
+        fn rev56_mut_a_hundred_taken_names_end_the_search() {
+            let plan = plan_for_tenant("lab", vec![user("Shared", "local-users", "u1", &made(1))]);
+            let take = |dir: &Path, upto: u32| {
+                let now = now_secs();
+                for second in now..now + 4 {
+                    std::fs::write(
+                        dir.join(format!("scmuggler-passwords-lab-{second}.yaml")),
+                        "x",
+                    )
+                    .unwrap();
+                    for n in 1..=upto {
+                        let name = format!("scmuggler-passwords-lab-{second}-{n}.yaml");
+                        std::fs::write(dir.join(name), "x").unwrap();
+                    }
+                }
+            };
+            let full = Scratch::new("rev56-mut-full");
+            std::fs::create_dir_all(&*full).unwrap();
+            take(&full, 99);
+            let before = names_in(&full);
+            passwords_into(Some(&full));
+            let result = write_new_passwords(&plan);
+            passwords_into(None);
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(
+                error.contains("no free name for the passwords file"),
+                "{error}"
+            );
+            assert_eq!(names_in(&full), before);
+
+            let room = Scratch::new("rev56-mut-room");
+            std::fs::create_dir_all(&*room).unwrap();
+            take(&room, 98);
+            passwords_into(Some(&room));
+            let result = write_new_passwords(&plan);
+            passwords_into(None);
+            let path = result.unwrap().expect("a file is written");
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.ends_with("-99.yaml"), "{name}");
+        }
+
+        /// A plan without a made password writes no file, also when a
+        /// directory is named.
+        #[test]
+        fn rev56_mut_a_plan_without_a_new_password_writes_no_file() {
+            let base = Scratch::new("rev56-mut-none");
+            std::fs::create_dir_all(&*base).unwrap();
+            let plan = plan_for_tenant(
+                "lab",
+                vec![user("Shared", "local-users", "typed", "typed by hand")],
+            );
+            passwords_into(Some(&base));
+            let result = write_new_passwords(&plan);
+            passwords_into(None);
+            assert_eq!(result.unwrap(), None);
+            assert!(names_in(&base).is_empty());
         }
     }
 }

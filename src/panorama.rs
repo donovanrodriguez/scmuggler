@@ -1253,7 +1253,8 @@ const MAPPINGS: &[Mapping] = &[
     m(
         &["certificate"],
         "certificates",
-        "algorithm:s ca:t common_name:s expiry_epoch:s issuer:s public_key:s subject:s",
+        "algorithm:s ca:t common_name:s expiry_epoch:s issuer:s public_key:s subject:s \
+         private_key=private-key:p",
     ),
     m(
         &["ocsp-responder"],
@@ -1794,7 +1795,11 @@ const LEFT_OUT_REASONS: &[(&str, &str)] = &[
         "decoder",
         "SCM has no antivirus decoder actions; the profile's other fields are converted",
     ),
-    ("private-key", "a private key never goes into a snapshot"),
+    (
+        "private-key",
+        "the key is not under Panorama's default master key, so it cannot be read; an import \
+         at a terminal asks for the key file",
+    ),
     (
         "deviceconfig/system/panorama",
         "SCM manages the firewalls itself",
@@ -2217,6 +2222,10 @@ pub struct Report {
     /// One line per device group whose template objects are converted into
     /// other folders than its own (`template_items`).
     pub placed: Vec<String>,
+    /// Secrets that were under Panorama's default master key and are in
+    /// the snapshot, and encrypted values that could not be read.
+    pub secrets_read: usize,
+    pub secrets_unread: usize,
     /// Lines of the default output about where the conversion put things
     /// and what that means in the tenant.
     pub notes: Vec<String>,
@@ -2373,6 +2382,22 @@ impl Report {
                 names.join(", ")
             ));
         }
+        if self.secrets_read > 0 {
+            out.push_str(&format!(
+                "secrets: {} secret(s) and private key(s) were under Panorama's default master \
+                 key and are in the snapshot as plain text, so an import sends them; keep the \
+                 snapshot as safe as the Panorama config\n",
+                self.secrets_read
+            ));
+        }
+        if self.secrets_unread > 0 {
+            out.push_str(&format!(
+                "secrets: {} encrypted value(s) are not under Panorama's default master key \
+                 and could not be read; the objects that hold them are not created by an \
+                 import\n",
+                self.secrets_unread
+            ));
+        }
         for (folder, certs) in &self.certificates {
             let list = |named: bool| -> String {
                 let names: Vec<String> = certs
@@ -2386,10 +2411,10 @@ impl Report {
                 }
             };
             out.push_str(&format!(
-                "certificates: folder `{}` holds {} certificate(s), converted without their \
-                 private keys, and an import creates each that way, so import the ones that \
-                 need a key into the tenant with the key first. Named by converted objects: \
-                 {}. Not named through a field the conversion follows: {}\n",
+                "certificates: folder `{}` holds {} certificate(s). One whose private key was \
+                 under Panorama's default master key carries it; for any other, an import at \
+                 a terminal asks for the key file when something uses the key. Named by \
+                 converted objects: {}. Not named through a field the conversion follows: {}\n",
                 printable(folder),
                 certs.len(),
                 list(true),
@@ -2651,6 +2676,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
     link_profiles(&containers, &mut own, &mut report);
     substitute_predefined_profiles(&containers, &mut own, &mut report);
     drop_default_actions(&mut own);
+    carry_keys(&mut own, &mut report);
     normalize_sinkholes(&mut own, &mut report);
     let lines: Vec<Vec<usize>> = lineages(&containers);
     let mut lowers: Vec<Vec<usize>> = vec![Vec::new(); containers.len()];
@@ -2685,7 +2711,13 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
             for &i in line.iter().filter(|&&i| inherits || i == at) {
                 raw.extend(own[i].get(c.name).into_iter().flatten().cloned());
             }
-            files.push((dir.clone(), c.name, snapshot::canonicalize(raw, c)));
+            // What `convert` read stays at the secret paths; a `-AQ==` text
+            // of the Panorama config never does.
+            let mut items = snapshot::canonicalize_keeping(raw, c, true);
+            for item in &mut items {
+                snapshot::converted_only(item, c.secrets);
+            }
+            files.push((dir.clone(), c.name, items));
         }
     }
     // A collection that an export reads only on request (the application
@@ -4690,6 +4722,73 @@ const DEFAULT_ACTION_PROFILES: &[&str] =
 /// `action: {}` or `action: {default: {}}` in a rule answers HTTP 400
 /// (`is missing 'action'`), and a create of the rule without `action` is
 /// stored and means the default action.
+/// Gives each object of a keyed collection (a certificate) its private key
+/// as the registry holds one: the PEM key block that `convert` read, and a
+/// passphrase derived from the key, so that two conversions are equal. A
+/// key that could not be read is left out with a line, and the certificate
+/// goes without it.
+fn carry_keys(own: &mut [BTreeMap<&'static str, Vec<Value>>], report: &mut Report) {
+    // Counted here, on what the snapshot will hold: an object that was
+    // excluded or left out took its secret along.
+    fn plain_forms(v: &Value) -> usize {
+        match v {
+            Value::String(_) => usize::from(snapshot::plain_text(v).is_some()),
+            Value::Array(members) => members.iter().map(plain_forms).sum(),
+            Value::Object(map) => map.values().map(plain_forms).sum(),
+            _ => 0,
+        }
+    }
+    report.secrets_read = 0;
+    for folder in own.iter_mut() {
+        for (name, items) in folder.iter_mut() {
+            let Some(keyed) = client::collection_named(name).and_then(|(_, c)| c.keyed) else {
+                continue;
+            };
+            for item in items.iter_mut() {
+                let Some(fields) = item.as_object_mut() else {
+                    continue;
+                };
+                let Some(held) = fields.remove(keyed.key) else {
+                    continue;
+                };
+                // A key under a passphrase of its own cannot be opened by
+                // one scmuggler makes, so it is left out like an unread key.
+                let text = snapshot::plain_text(&held);
+                match text
+                    .as_deref()
+                    .and_then(snapshot::key_block_in)
+                    .filter(|key| {
+                        !key.starts_with("-----BEGIN ENCRYPTED")
+                            && !key.contains("Proc-Type: 4,ENCRYPTED")
+                    }) {
+                    Some(key) => {
+                        report.secrets_read += 1;
+                        let digest = crate::sha256::sha256(&[key.as_bytes()]);
+                        let mut seed = [0u8; 12];
+                        seed.copy_from_slice(&digest[..12]);
+                        fields.insert(keyed.key.to_string(), Value::from(key));
+                        fields.insert(
+                            keyed.passphrase.to_string(),
+                            Value::from(snapshot::key_passphrase(&seed)),
+                        );
+                    }
+                    None => {
+                        *report
+                            .left_out
+                            .entry((name, "private-key".to_string()))
+                            .or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    report.secrets_read += own
+        .iter()
+        .flat_map(|folder| folder.values().flatten())
+        .map(plain_forms)
+        .sum::<usize>();
+}
+
 fn drop_default_actions(own: &mut [BTreeMap<&'static str, Vec<Value>>]) {
     for folder in own.iter_mut() {
         for name in DEFAULT_ACTION_PROFILES {
@@ -7547,7 +7646,25 @@ impl Ctx<'_> {
                 .iter()
                 .find(|v| *v == text.trim())
                 .map(|v| Value::from(v.as_str())),
-            Ty::Secret if plain => Some(Value::from(snapshot::SECRET_PLACEHOLDER)),
+            // A secret under Panorama's default master key is read, and so
+            // is a private key that is written out; any other stays hidden.
+            Ty::Secret if plain => Some(Value::from(match crate::mkey::decrypt(text) {
+                // A text that is empty or no UTF-8 was read all the same;
+                // it is no secret a field can take.
+                Some(bytes) => match String::from_utf8(bytes) {
+                    Ok(secret) if !secret.is_empty() => snapshot::plain(&secret),
+                    _ => snapshot::SECRET_PLACEHOLDER.to_string(),
+                },
+                None => match snapshot::key_block_in(text) {
+                    Some(key) => snapshot::plain(key),
+                    None => {
+                        if text.trim().starts_with(snapshot::STORED_SECRET_PREFIX) {
+                            self.report.secrets_unread += 1;
+                        }
+                        snapshot::SECRET_PLACEHOLDER.to_string()
+                    }
+                },
+            })),
             Ty::Bool if plain => match text.trim() {
                 "yes" => Some(Value::Bool(true)),
                 "no" => Some(Value::Bool(false)),
@@ -8858,8 +8975,8 @@ mod tests {
             "not converted: mgt-config (Panorama administrators and their password hashes)\n",
             "left out: anti-spyware-profiles: field `rules/action/default` (1), because the API \
              takes the default action",
-            "left out: certificates: field `private-key` (2), because a private key never goes \
-             into a snapshot\n",
+            "left out: certificates: field `private-key` (1), because the key is not under \
+             Panorama's default master key",
             "left out: decryption-profiles: field `ssh-proxy` (2), because SCM has no field",
             "left out: profile-groups: field `virus` (1), because the group also names a WildFire",
             "left out: wildfire-anti-virus-profiles: field `decoder` (2), because SCM has no \
@@ -9513,8 +9630,8 @@ mod tests {
         for line in [
             "not converted: template stack `STK` mgt-config: 1 item(s), because administrators \
              and their password hashes are no SCM folder config\n",
-            "left out: certificates: field `private-key` (1), because a private key never goes \
-             into a snapshot\n",
+            "left out: certificates: field `private-key` (1), because the key is not under \
+             Panorama's default master key",
             "not converted: devices/entry/wildfire-appliance (1 entries); scmuggler has no \
              conversion for it\n",
         ] {
@@ -19112,11 +19229,8 @@ mod needed33 {
             let text = c.report.render(false);
             assert!(
                 text.contains(
-                    "certificates: folder `All` holds 2 certificate(s), converted without \
-                     their private keys, and an import creates each that way, so import the \
-                     ones that need a key into the tenant with the key first. Named by \
-                     converted objects: `used`. Not named through a field the conversion \
-                     follows: `spare`\n"
+                    "Named by converted objects: `used`. Not named through a field the \
+                     conversion follows: `spare`\n"
                 ),
                 "{text}"
             );
@@ -19654,7 +19768,7 @@ mod needed33 {
                 .insert("B".to_string(), vec![("c2".to_string(), false)]);
             let text = report.render(false);
             assert!(
-                text.contains("folder `A` holds 1 certificate(s),"),
+                text.contains("folder `A` holds 1 certificate(s)."),
                 "{text}"
             );
             assert!(
@@ -23403,5 +23517,518 @@ mod rev36_mut {
             Value::Object(json::Map::new()),
             "{rule:?}"
         );
+    }
+}
+
+/// Item 58: secrets and private keys that a Panorama config holds under
+/// the default master key are read and carried into the snapshot.
+#[cfg(test)]
+mod secrets58 {
+    use super::*;
+    use crate::diff::Snapshot;
+    use crate::import::{self, Consent, Limits, Mode};
+    use crate::json::json;
+    use crate::scratch::Scratch;
+    use crate::sim::Sim;
+
+    /// `example-secret-value` and an invented PEM key under the default
+    /// master key (made with openssl; see `src/mkey.rs`).
+    const SECRET: &str =
+        "-AQ==ouuHloRfG4qSwRgpIR7LEaqmdhA=m9Wssm4d6JIhXTVDvcYt2fnUuFmStv6EuT4Ks92uSX0=";
+    const KEY: &str = "-AQ==XFV5QP+nzGVeB/C6Qy6IXtT9fk0=RO+Fy8Hp/9Jpcy+hn99nNdsBOqgCZhjxy9gMxvwCkmIRdO+HCTU10drPuEFXyRfXetDxcnH9BOYHlFh6kXISPQ==";
+    const KEY_TEXT: &str = "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----";
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+
+    fn doc() -> String {
+        format!(
+            r#"<config version="11.2.0"><shared>
+  <server-profile><radius>
+    <entry name="READ"><server><entry name="r1"><ip-address>192.0.2.30</ip-address>
+      <secret>{SECRET}</secret></entry></server></entry>
+    <entry name="OTHER-KEY"><server><entry name="r1"><ip-address>192.0.2.31</ip-address>
+      <secret>-AQ==inventedencryptedvalue</secret></entry></server></entry>
+  </radius></server-profile>
+  <certificate>
+    <entry name="WITH-KEY"><public-key>{PEM}</public-key><private-key>{KEY}</private-key></entry>
+    <entry name="NO-KEY"><public-key>{PEM}</public-key>
+      <private-key>-AQ==inventedencryptedvalue</private-key></entry>
+  </certificate>
+</shared><devices><entry name="localhost.localdomain"/></devices></config>"#
+        )
+    }
+
+    fn options() -> Options {
+        Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        }
+    }
+
+    fn item<'c>(c: &'c Converted, collection: &str, name: &str) -> &'c Value {
+        c.files
+            .iter()
+            .filter(|(_, n, _)| *n == collection)
+            .flat_map(|(_, _, items)| items)
+            .find(|i| i["name"] == name)
+            .unwrap_or_else(|| panic!("{collection}/{name}"))
+    }
+
+    /// A secret under the default master key is in the snapshot in the
+    /// plain form and one under another key is the placeholder. A key that
+    /// was read is a key block with a passphrase; two conversions are
+    /// equal. Nothing of it is in the report.
+    #[test]
+    fn what_the_default_master_key_opens_is_carried_and_the_rest_is_not() {
+        let c = convert(&xml::parse(&doc()).unwrap(), &options()).unwrap();
+        let read = &item(&c, "radius-server-profiles", "READ")["server"][0]["secret"];
+        assert_eq!(
+            snapshot::plain_text(read).as_deref(),
+            Some("example-secret-value")
+        );
+        assert_eq!(
+            item(&c, "radius-server-profiles", "OTHER-KEY")["server"][0]["secret"],
+            snapshot::SECRET_PLACEHOLDER
+        );
+        let with = item(&c, "certificates", "WITH-KEY");
+        assert_eq!(with["private_key"], KEY_TEXT);
+        assert!(snapshot::is_key_passphrase(&with["passphrase"]));
+        let without = item(&c, "certificates", "NO-KEY");
+        assert!(without.get("private_key").is_none() && without.get("passphrase").is_none());
+        let again = convert(&xml::parse(&doc()).unwrap(), &options()).unwrap();
+        assert_eq!(c.files, again.files);
+        let text = c.report.render(true);
+        assert!(
+            text.contains("2 secret(s) and private key(s) were under"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2 encrypted value(s) are not under"),
+            "{text}"
+        );
+        assert!(text.contains("field `private-key` (1)"), "{text}");
+        for hidden in [
+            "example-secret-value",
+            "BBBB",
+            "scmx1-",
+            "scmk1-",
+            "inventedencrypted",
+        ] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+        let files = format!("{:?}", c.files);
+        assert!(
+            !files.contains("-AQ=="),
+            "a Panorama cipher text is in the snapshot"
+        );
+    }
+
+    /// An import of the conversion sends the secret as its text and the
+    /// certificate with its key, shows neither in the plan, and leaves out
+    /// the profile whose secret could not be read.
+    #[test]
+    fn an_import_sends_what_was_read_and_shows_none_of_it() {
+        let base = Scratch::new("secrets58-apply");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All")]);
+        let c = convert(&xml::parse(&doc()).unwrap(), &options()).unwrap();
+        let dir = base.join("converted");
+        crate::export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        let on_disk = Snapshot::open(&dir).unwrap();
+        assert!(on_disk.manifest().converted_from.is_some());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        let result = import::run_for(
+            "lab",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::Apply(Consent::Yes),
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(notices).unwrap()
+        );
+        result.unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+        for hidden in ["example-secret-value", "BBBB", "scmx1-", "scmk1-"] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+        assert!(text.contains("secret: <secret>"), "{text}");
+        assert!(!text.contains("stored by another tenant"), "{text}");
+        let stored = sim.objects();
+        let radius = stored
+            .iter()
+            .find(|o| o.value["name"] == "READ")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(radius.value["server"][0]["secret"], "example-secret-value");
+        assert!(
+            stored.iter().all(|o| o.value["name"] != "OTHER-KEY"),
+            "{text}"
+        );
+        assert!(sim.has_key("WITH-KEY") && !sim.has_key("NO-KEY"), "{text}");
+        let _ = json!(null);
+    }
+
+    /// A `-AQ==` text that someone puts at a secret path of a converted
+    /// snapshot is never handed out, and neither is a plain secret in any
+    /// other field sent.
+    #[test]
+    fn a_converted_snapshot_never_hands_out_a_cipher_text() {
+        let stored = format!("-AQ=={}", "A".repeat(72));
+        let radius = crate::client::collection_named("radius-server-profiles")
+            .unwrap()
+            .1;
+        let mut item = json!({"name": "x", "description": (stored.clone()),
+            "server": [{"name": "r1", "secret": (stored.clone())}]});
+        snapshot::converted_only(&mut item, radius.secrets);
+        assert_eq!(item["server"][0]["secret"], snapshot::SECRET_PLACEHOLDER);
+        assert_eq!(item["description"], snapshot::SECRET_PLACEHOLDER);
+        let misplaced = json!({"name": "x", "description": (snapshot::plain("oops")),
+            "server": [{"name": "r1", "secret": (snapshot::plain("fine"))}]});
+        assert!(crate::client::write_refusal(radius, "All", &misplaced).is_some());
+        let placed = json!({"name": "x",
+            "server": [{"name": "r1", "secret": (snapshot::plain("fine"))}]});
+        assert!(crate::client::write_refusal(radius, "All", &placed).is_none());
+    }
+
+    /// A private key that the XML holds as a PEM block that is itself
+    /// encrypted with a passphrase (`ENCRYPTED PRIVATE KEY`) is carried
+    /// with a passphrase derived from the block, which cannot open it. The
+    /// import then sends a key and a wrong passphrase; the lab tenant was
+    /// seen (item 57) to answer HTTP 400 for a wrong passphrase and to
+    /// leave the certificate created without its key.
+    #[test]
+    fn rev58_sec_a_key_that_is_encrypted_with_an_unknown_passphrase_is_not_carried() {
+        let key =
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nCCCC\n-----END ENCRYPTED PRIVATE KEY-----";
+        let doc = format!(
+            r#"<config version="11.2.0"><shared><certificate>
+    <entry name="LOCKED"><public-key>{PEM}</public-key><private-key>{key}</private-key></entry>
+  </certificate></shared><devices><entry name="localhost.localdomain"/></devices></config>"#
+        );
+        let c = convert(&xml::parse(&doc).unwrap(), &options()).unwrap();
+        let cert = item(&c, "certificates", "LOCKED");
+        assert!(
+            cert.get("private_key").is_none() && cert.get("passphrase").is_none(),
+            "an encrypted key is in the snapshot with a passphrase that cannot open it: {:?}",
+            snapshot::masked(cert)
+        );
+    }
+}
+
+/// Bug review of item 58.
+#[cfg(test)]
+mod rev58_bugs {
+    use super::*;
+    use crate::import::{self, Consent, Limits, Mode};
+    use crate::json::json;
+    use crate::scratch::Scratch;
+    use crate::sim::{Home, Sim};
+
+    const SECRET: &str =
+        "-AQ==ouuHloRfG4qSwRgpIR7LEaqmdhA=m9Wssm4d6JIhXTVDvcYt2fnUuFmStv6EuT4Ks92uSX0=";
+
+    fn doc() -> String {
+        format!(
+            r#"<config version="11.2.0"><shared>
+  <server-profile><radius>
+    <entry name="READ"><server><entry name="r1"><ip-address>192.0.2.30</ip-address>
+      <secret>{SECRET}</secret></entry></server></entry>
+  </radius></server-profile>
+</shared><devices><entry name="localhost.localdomain"/></devices></config>"#
+        )
+    }
+
+    fn options() -> Options {
+        Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        }
+    }
+
+    fn run(sim: &Sim, dir: &std::path::Path, mode: Mode) -> String {
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let mut connect = |_: &str| Ok((sim.client(), "tsg-lab".to_string()));
+        let result = import::run_for(
+            "lab",
+            dir.to_str().unwrap(),
+            &limits,
+            mode,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(notices).unwrap()
+        );
+        result.unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+        text
+    }
+
+    fn written(base: &Scratch, xml_text: &str) -> std::path::PathBuf {
+        let c = convert(&xml::parse(xml_text).unwrap(), &options()).unwrap();
+        let dir = base.join("converted");
+        crate::export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        dir
+    }
+
+    /// After an import created the profile with its secret, a second run
+    /// must not say that the tenant holds it with other content: the
+    /// tenant side holds the placeholder and the converted side the plain
+    /// form, which says nothing about the content.
+    #[test]
+    fn rev58_bug_a_second_import_does_not_call_the_created_secret_other_content() {
+        let base = Scratch::new("rev58-bug-second");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All")]);
+        let dir = written(&base, &doc());
+        let first = run(&sim, &dir, Mode::Apply(Consent::Yes));
+        assert!(
+            first.contains("create ngfw-shared/radius-server-profiles/READ"),
+            "{first}"
+        );
+        let second = run(&sim, &dir, Mode::DryRun);
+        assert!(!second.contains("other content"), "{second}");
+    }
+
+    /// A profile of the same name that a folder above holds (its secret
+    /// cannot be compared) was never created over it before item 58. It
+    /// must not be created without `--override-inherited` now either.
+    #[test]
+    fn rev58_bug_a_profile_with_a_secret_is_not_created_over_an_inherited_one() {
+        let base = Scratch::new("rev58-bug-above");
+        let sim = Sim::new(&[("All", ""), ("ngfw-shared", "All")]);
+        sim.seed(
+            "radius-server-profiles",
+            Home::folder("All"),
+            &json!({"name": "READ", "server": [{"name": "other", "ip_address": "198.51.100.9",
+                "secret": "the-tenants-own-secret"}]}),
+        );
+        let dir = written(&base, &doc());
+        let plan = run(&sim, &dir, Mode::DryRun);
+        assert!(
+            !plan.contains("create ngfw-shared/radius-server-profiles/READ"),
+            "{plan}"
+        );
+    }
+    /// The report says how many secrets "are in the snapshot". One that
+    /// `--exclude` took out with its object is in no file and is not
+    /// counted.
+    #[test]
+    fn rev58_bug_a_secret_of_an_excluded_object_is_not_counted_as_in_the_snapshot() {
+        let opts = Options {
+            exclude: vec!["radius-server-profiles/READ".to_string()],
+            ..options()
+        };
+        let c = convert(&xml::parse(&doc()).unwrap(), &opts).unwrap();
+        assert!(
+            !format!("{:?}", c.files).contains("scmx1-"),
+            "the secret is in a file"
+        );
+        let text = c.report.render(true);
+        assert!(
+            !text.contains("are in the snapshot as plain text"),
+            "{text}"
+        );
+    }
+
+    /// A value under the default master key whose text is empty is read;
+    /// the report must not say it is under another master key.
+    #[test]
+    fn rev58_bug_a_value_that_decrypts_to_no_text_is_not_called_another_master_key() {
+        // The empty text under the default master key (openssl).
+        let empty = "-AQ==2jmj7l5rSw0yVb/vlWAYkK/YBwk=RzW0dPCe3ljbVhepiVI+4A==";
+        assert_eq!(crate::mkey::decrypt(empty), Some(Vec::new()));
+        let text = doc().replace(SECRET, empty);
+        let c = convert(&xml::parse(&text).unwrap(), &options()).unwrap();
+        let text = c.report.render(true);
+        assert!(
+            !text.contains("are not under Panorama's default master key"),
+            "{text}"
+        );
+    }
+
+    /// A long value (a private key) whose base64 is wrapped over lines
+    /// still is a value under the default master key.
+    #[test]
+    fn rev58_bug_a_value_wrapped_over_lines_is_still_read() {
+        let (head, tail) = SECRET.split_at(SECRET.len() - 20);
+        let wrapped = format!("{head}\n{tail}");
+        assert_eq!(
+            crate::mkey::decrypt(&wrapped).as_deref(),
+            Some(&b"example-secret-value"[..])
+        );
+    }
+}
+
+/// Mutation review of item 58: what counts as read and as unread, a key
+/// that is written out, an empty secret, the passphrase of a carried key,
+/// and a cipher text in a field that is no secret.
+#[cfg(test)]
+mod rev58_mut {
+    use super::*;
+
+    const SECRET: &str =
+        "-AQ==ouuHloRfG4qSwRgpIR7LEaqmdhA=m9Wssm4d6JIhXTVDvcYt2fnUuFmStv6EuT4Ks92uSX0=";
+    /// The empty text under the default master key (made with openssl).
+    const EMPTY: &str = "-AQ==2jmj7l5rSw0yVb/vlWAYkK/YBwk=RzW0dPCe3ljbVhepiVI+4A==";
+    const KEY_TEXT: &str = "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----";
+    const OTHER_KEY: &str = "-----BEGIN PRIVATE KEY-----\nCCCC\n-----END PRIVATE KEY-----";
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+
+    fn converted(shared: &str) -> Converted {
+        let doc = format!(
+            r#"<config version="11.2.0"><shared>{shared}</shared>
+<devices><entry name="localhost.localdomain"/></devices></config>"#
+        );
+        let opts = Options {
+            shared_folder: "ngfw-shared".to_string(),
+            ..Options::default()
+        };
+        convert(&xml::parse(&doc).unwrap(), &opts).unwrap()
+    }
+
+    fn radius(entries: &[(&str, &str)]) -> String {
+        let entries: String = entries
+            .iter()
+            .map(|(name, secret)| {
+                format!(
+                    r#"<entry name="{name}"><server><entry name="r1">
+<ip-address>192.0.2.30</ip-address><secret>{secret}</secret></entry></server></entry>"#
+                )
+            })
+            .collect();
+        format!("<server-profile><radius>{entries}</radius></server-profile>")
+    }
+
+    fn item<'c>(c: &'c Converted, collection: &str, name: &str) -> &'c Value {
+        c.files
+            .iter()
+            .filter(|(_, n, _)| *n == collection)
+            .flat_map(|(_, _, items)| items)
+            .find(|i| i["name"] == name)
+            .unwrap_or_else(|| panic!("{collection}/{name}"))
+    }
+
+    /// One secret that was read and one that could not be read each get
+    /// their line, and a secret that is no `-AQ==` text is neither: it is
+    /// the placeholder and no encrypted value.
+    #[test]
+    fn rev58_mut_one_read_and_one_unread_secret_are_counted_and_a_typed_one_is_neither() {
+        let c = converted(&radius(&[
+            ("READ", SECRET),
+            ("OTHER", "-AQ==inventedencryptedvalue"),
+            ("TYPED", "typed-by-hand"),
+        ]));
+        assert_eq!(
+            (c.report.secrets_read, c.report.secrets_unread),
+            (1, 1),
+            "{}",
+            c.report.render(true)
+        );
+        let text = c.report.render(false);
+        assert!(
+            text.contains("secrets: 1 secret(s) and private key(s)"),
+            "{text}"
+        );
+        assert!(text.contains("secrets: 1 encrypted value(s)"), "{text}");
+        assert_eq!(
+            item(&c, "radius-server-profiles", "TYPED")["server"][0]["secret"],
+            snapshot::SECRET_PLACEHOLDER
+        );
+        let none = converted(&radius(&[("TYPED", "typed-by-hand")]));
+        let text = none.report.render(true);
+        assert!(!text.contains("secrets:"), "{text}");
+    }
+
+    /// A private key that the config holds written out is carried like one
+    /// that was decrypted, and counts as read.
+    #[test]
+    fn rev58_mut_a_private_key_that_is_written_out_is_carried() {
+        let c = converted(&format!(
+            r#"<certificate><entry name="OPEN"><public-key>{PEM}</public-key>
+<private-key>{KEY_TEXT}</private-key></entry></certificate>"#
+        ));
+        let cert = item(&c, "certificates", "OPEN");
+        assert_eq!(cert["private_key"], KEY_TEXT);
+        assert!(snapshot::is_key_passphrase(&cert["passphrase"]));
+        assert_eq!(c.report.secrets_read, 1);
+        let text = c.report.render(true);
+        assert!(!text.contains("field `private-key`"), "{text}");
+    }
+
+    /// An encrypted empty text is no secret: the field holds the
+    /// placeholder and never the bare prefix of the plain form.
+    #[test]
+    fn rev58_mut_an_empty_secret_is_the_placeholder() {
+        assert_eq!(crate::mkey::decrypt(EMPTY).as_deref(), Some(&b""[..]));
+        let c = converted(&radius(&[("EMPTY", EMPTY)]));
+        assert_eq!(
+            item(&c, "radius-server-profiles", "EMPTY")["server"][0]["secret"],
+            snapshot::SECRET_PLACEHOLDER
+        );
+        assert_eq!(c.report.secrets_read, 0);
+    }
+
+    /// The passphrase of a carried key is made from the first twelve bytes
+    /// of the SHA-256 of the key block, so two keys get two passphrases.
+    #[test]
+    fn rev58_mut_the_passphrase_of_a_carried_key_is_derived_from_the_key() {
+        let c = converted(&format!(
+            r#"<certificate>
+<entry name="ONE"><public-key>{PEM}</public-key><private-key>{KEY_TEXT}</private-key></entry>
+<entry name="TWO"><public-key>{PEM}</public-key><private-key>{OTHER_KEY}</private-key></entry>
+</certificate>"#
+        ));
+        let pass = |key: &str| {
+            let digest = crate::sha256::sha256(&[key.as_bytes()]);
+            let mut seed = [0u8; 12];
+            seed.copy_from_slice(&digest[..12]);
+            snapshot::key_passphrase(&seed)
+        };
+        let (one, two) = (
+            item(&c, "certificates", "ONE"),
+            item(&c, "certificates", "TWO"),
+        );
+        assert_eq!(one["passphrase"], pass(KEY_TEXT).as_str());
+        assert_eq!(two["passphrase"], pass(OTHER_KEY).as_str());
+        assert_ne!(one["passphrase"], two["passphrase"]);
+    }
+
+    /// A `-AQ==` text in a field that is no secret does not reach the
+    /// snapshot.
+    #[test]
+    fn rev58_mut_a_cipher_text_in_a_field_that_is_no_secret_is_not_in_the_snapshot() {
+        let c = converted(&format!(
+            r#"<address><entry name="a"><ip-netmask>192.0.2.1/32</ip-netmask>
+<description>{SECRET}</description></entry></address>"#
+        ));
+        let address = item(&c, "addresses", "a");
+        assert_eq!(address["description"], snapshot::SECRET_PLACEHOLDER);
+        assert!(!format!("{:?}", c.files).contains("-AQ=="));
     }
 }

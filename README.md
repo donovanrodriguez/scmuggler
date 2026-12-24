@@ -205,16 +205,16 @@ or from Panorama. [Limitations](docs/limitations.md) has the full list.
 Some things have to be collected or set up by hand before an import can be
 complete.
 
-- **Panorama certificates with private keys.** A Panorama config holds each
-  private key encrypted under Panorama's master key, which scmuggler cannot
-  read, so `convert` carries the certificate without its key. Before the
-  move, export every certificate that needs its key from Panorama with the
-  key (PEM). `import --apply` asks for those key files, one certificate
-  after the other, when it runs at a terminal without `--yes`. It asks for
-  certificates used for decryption (forward trust and inbound inspection),
-  TLS service profiles, and GlobalProtect cookies. A certificate that only
-  an IKE gateway uses is not asked for; import that one with its key in SCM
-  before the import.
+- **Panorama secrets and private keys.** A Panorama config holds its
+  secrets and private keys encrypted under its master key. `convert` reads
+  the ones under the default master key and carries them into the snapshot,
+  so an import sends them. With another master key they cannot be read:
+  have the clear secrets ready, and export each certificate that needs its
+  key from Panorama with the key (PEM). `import --apply` asks for those key
+  files, one certificate after the other, when it runs at a terminal
+  without `--yes`. It asks for certificates used for decryption, TLS
+  service profiles, and GlobalProtect cookies; import a certificate that
+  only an IKE gateway uses with its key in SCM first.
 - **CA certificates between SCM tenants.** SCM gives out the private key
   of a leaf certificate and never the key of a CA certificate, so have the
   key files of your CAs (the forward trust CA, for one) ready in the same
@@ -225,9 +225,6 @@ complete.
 - **SD-WAN IPsec keys and other secrets the API hides.** Take the values
   from your own records, or plan to set a new key on both ends of each
   tunnel.
-- **Secrets in a Panorama config.** Pre-shared keys, RADIUS and TACACS+
-  secrets, and passwords are encrypted under Panorama's master key too. Have
-  the clear values ready to enter in SCM.
 - **Access.** Each tenant needs a service account whose role covers what
   you move, and the target tenant needs the licenses for the products in
   the snapshot. Two product APIs also need the tenant's `region` in the

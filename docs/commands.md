@@ -1592,6 +1592,23 @@ an older scmuggler cannot plan deletes from it. Versions from before item 16
 ignore the `tenant` key and would read it; do not use them with a converted
 snapshot.
 
+### Secrets and private keys of a Panorama config
+
+A Panorama config holds each secret (pre-shared keys, RADIUS and TACACS+
+secrets, passwords of server profiles) and each private key encrypted under
+its master key. `convert` reads the values that are under the default master
+key, checks each against the checksum the config carries, and writes them
+into the snapshot: a secret as plain text in a form of its own, and a
+private key as a PEM key with its certificate. An import then creates those
+objects with their secrets and those certificates with their keys. `diff`
+and the import plan show `<secret>` in their place.
+
+Such a snapshot is as sensitive as the Panorama config. The report counts
+what was read and what was not. A value under another master key stays the
+placeholder, the object that holds it is not created by an import, and a
+certificate goes without its key (an import at a terminal asks for the key
+file). A password hash of a local user or administrator is never read.
+
 ## Exit codes
 
 | Command | 0 | 1 | 2 |

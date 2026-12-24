@@ -4745,7 +4745,25 @@ impl ScmClient {
             for (name, value) in headers {
                 req = req.header(name, value.clone());
             }
-            let req = match body {
+            // A secret in the plain form goes out as its text, and only in
+            // a write of folder or snippet config: those bodies passed
+            // `write_body_in`, which lets the form through at a secret path
+            // alone. A tenant-level body is sent as it is, so no text of a
+            // snapshot or of the tenant is ever turned into another.
+            let folder_config = base == BASE_URL
+                && all_collections().any(|c| {
+                    path.strip_prefix(c.path)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', ':']))
+                });
+            let mut plain_texts = Vec::new();
+            let wire = body.map(|body| {
+                let mut wire = body.clone();
+                if folder_config {
+                    crate::snapshot::decode_plain(&mut wire, &mut plain_texts);
+                }
+                wire
+            });
+            let req = match &wire {
                 Some(body) => req.json(body),
                 None => req,
             };
@@ -4771,6 +4789,7 @@ impl ScmClient {
                 if let Some(sent) = body {
                     stored_secrets_anywhere(sent, &mut values);
                 }
+                values.extend(plain_texts.iter().filter(|t| !t.is_empty()).cloned());
                 values
             };
             match resp.status {
@@ -5442,6 +5461,9 @@ fn write_body_in(
     }
     if collection.holds_unsendable_secret(object) {
         return bad("the object has a value in a secret field, which is never sent");
+    }
+    if crate::snapshot::plain_outside_secrets(object, collection.secrets) {
+        return bad("the object has a secret in the plain form outside a secret field");
     }
     if let Some(keyed) = collection.keyed {
         if let Some(why) = keyed.refusal(object) {
@@ -10331,6 +10353,27 @@ mod tests {
             assert_eq!(reqs[1].header_value("authorization"), Some("Bearer tok-2"));
         }
 
+        /// A tenant-level value that only looks like the plain form of a
+        /// secret (no write check guards these bodies) is ordinary content
+        /// and goes out as it is.
+        #[test]
+        fn rev58_bug_a_tenant_level_value_that_begins_like_a_plain_secret_is_sent_unchanged() {
+            let t = FakeTransport::default();
+            t.respond_tenant(
+                200,
+                &json!({"topic_name": "a", "topic_id": ID, "revision": 1}).to_string(),
+            );
+            let body = json!({"topic_name": "a", "description": "scmx1-6869", "examples": ["e"]});
+            tenant_client(&t, 2)
+                .tenant_create(&AIRS, topics(), &body)
+                .unwrap();
+            let reqs = t.tenant_requests();
+            assert_eq!(
+                String::from_utf8(reqs[0].body.clone()).unwrap(),
+                body.to_string()
+            );
+        }
+
         #[test]
         fn create_posts_the_body_as_given_and_returns_the_stored_object() {
             let t = FakeTransport::default();
@@ -13520,6 +13563,38 @@ mod tests {
             );
         }
 
+        /// Item 58: `send_with` decodes every string in the plain form of
+        /// every body, and only folder writes are checked for a plain form
+        /// outside a secret path (`write_body_in`). A tenant-level write is
+        /// not, and an SD-WAN update sends back the object it read from the
+        /// tenant, so a text the tenant itself holds (a description someone
+        /// typed that looks like `scmx1-<hex>`) is rewritten by an update
+        /// of another field, and a snapshot text of that form in any field
+        /// goes out as another text than the plan showed.
+        #[test]
+        fn rev58_sec_a_tenant_level_write_never_decodes_a_plain_form_outside_a_secret_field() {
+            let api = &crate::sdwan::SDWAN;
+            let zones = of(api, "natzones");
+            let t = FakeTransport::default();
+            let stored = r#"{"id": "17", "_etag": 4, "name": "z", "description": "old",
+                "unknown_key": "scmx1-6869"}"#;
+            t.respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, stored);
+            let body = json!({"name": "z", "description": "scmx1-6f6f7073"});
+            let result = fresh(&t, 2).tenant_update(api, zones, "17", "z", &body);
+            let sent = t.api_requests("sdwan");
+            let wire = sent
+                .iter()
+                .filter(|r| r.method != crate::http::Method::Get)
+                .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                result.is_err() || (!wire.contains("\"hi\"") && !wire.contains("\"oops\"")),
+                "the request carries decoded texts: {wire}"
+            );
+        }
+
         /// What `import` never writes is refused by the client too, and
         /// so is a body with a secret or an id that is no path segment.
         #[test]
@@ -15339,5 +15414,176 @@ mod rev54_mut {
         assert!(matches!(e, ClientError::Status { .. }), "{e:?}");
         let text = format!("{e} {e:?}");
         assert!(!text.contains("BBBB"), "{text}");
+    }
+}
+
+/// Mutation review of items 55 and 56.
+#[cfg(test)]
+mod rev56_mut {
+    use super::*;
+    use crate::json::json;
+
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+    const KEY: &str =
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nBBBB\n-----END ENCRYPTED PRIVATE KEY-----";
+
+    /// The zones a rule names are the references the API was seen not to
+    /// check, in every rulebase, and no other reference is marked so.
+    #[test]
+    fn rev56_mut_only_the_zone_fields_of_the_rulebases_are_unchecked() {
+        let mut marked = Vec::new();
+        for c in all_collections() {
+            for r in c.refs {
+                let zones_of_a_rule = c.rulebase().is_some() && r.to == ["zones"];
+                assert_eq!(r.unchecked, zones_of_a_rule, "{} {}", c.name, r.field);
+                assert!(
+                    !(r.unchecked && (r.peer || r.deferrable)),
+                    "{} {}",
+                    c.name,
+                    r.field
+                );
+                if r.unchecked && c.rulebase() == Some(Rulebase::Pre) {
+                    marked.push(format!("{}/{}", c.name, r.field));
+                }
+            }
+        }
+        assert_eq!(
+            marked,
+            [
+                "security-rules/from",
+                "security-rules/to",
+                "decryption-rules/from",
+                "decryption-rules/to",
+                "authentication-rules/from",
+                "authentication-rules/to",
+                "app-override-rules/from",
+                "app-override-rules/to",
+                "nat-rules/from",
+                "nat-rules/to",
+                "pbf-rules/from.zone",
+                "dos-protection-rules/from.zone",
+                "dos-protection-rules/to.zone",
+                "dos-protection-rules/from",
+                "dos-protection-rules/to",
+                "sdwan-rules/from",
+                "sdwan-rules/to",
+                "network_packet_broker_rules/from",
+                "network_packet_broker_rules/to",
+            ]
+        );
+    }
+
+    /// Under the key of a certificate a write carries a key block, or the
+    /// `null` that marks a certificate without a key, and nothing else.
+    #[test]
+    fn rev56_mut_the_key_of_a_certificate_is_a_key_block_or_null() {
+        let certs = collection_named("certificates").unwrap().1;
+        let pass = crate::snapshot::key_passphrase(&[7; 12]);
+        let keyless = json!({"name": "c", "public_key": PEM, "private_key": null});
+        assert!(!certs.holds_unsendable_secret(&keyless));
+        let keyed = json!({"name": "c", "public_key": PEM, "private_key": KEY,
+                           "passphrase": (pass.as_str())});
+        assert!(!certs.holds_unsendable_secret(&keyed));
+        for typed in [
+            json!("typed by hand"),
+            json!(pass.as_str()),
+            json!(crate::snapshot::new_password(&[1; 16])),
+            json!(crate::snapshot::SECRET_PLACEHOLDER),
+            json!(7),
+        ] {
+            let cert = json!({"name": "c", "public_key": PEM, "private_key": typed});
+            assert!(certs.holds_unsendable_secret(&cert), "{cert}");
+        }
+        // The passphrase is no place for a `null` or a key.
+        let no_pass = json!({"name": "c", "public_key": PEM, "private_key": KEY,
+                             "passphrase": null});
+        assert!(certs.holds_unsendable_secret(&no_pass));
+    }
+
+    /// A made password is carried only under the key of a collection that
+    /// gets one, and only in its exact form.
+    #[test]
+    fn rev56_mut_a_made_password_is_sendable_only_as_the_password_of_a_local_user() {
+        let users = collection_named("local-users").unwrap().1;
+        assert_eq!(users.new_secret, Some("password"));
+        let with_new_secret: Vec<&str> = all_collections()
+            .filter(|c| c.new_secret.is_some())
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(with_new_secret, ["local-users"]);
+        let made = crate::snapshot::new_password(&[9; 16]);
+        assert!(!users.holds_unsendable_secret(&json!({"name": "u", "password": (made.as_str())})));
+        for other in [
+            format!("{made}0"),
+            format!("{made} "),
+            made[..made.len() - 1].to_string(),
+            made.to_uppercase(),
+            "$5$salt$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ".to_string(),
+        ] {
+            let user = json!({"name": "u", "password": (other.as_str())});
+            assert!(users.holds_unsendable_secret(&user), "{other}");
+        }
+        let bgp = collection_named("bgp-auth-profiles").unwrap().1;
+        assert!(bgp.holds_unsendable_secret(&json!({"name": "b", "secret": (made.as_str())})));
+        // A value that is no object has no key to allow.
+        assert!(!users.holds_unsendable_secret(&json!([1])));
+    }
+}
+
+/// Mutation review of item 58: a secret in the plain form goes out as its
+/// text, and a server answer that repeats that text does not show it.
+#[cfg(test)]
+mod rev58_mut {
+    use super::*;
+    use crate::auth::test_support::{authenticator, token_body, FakeClock};
+    use crate::http::fake::FakeTransport;
+    use crate::json::json;
+
+    fn client(t: &FakeTransport) -> ScmClient {
+        ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()))
+    }
+
+    fn radius(secret: &str) -> Value {
+        json!({"name": "r", "protocol": {"PAP": {}},
+               "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812,
+                           "secret": (crate::snapshot::plain(secret))}]})
+    }
+
+    #[test]
+    fn rev58_mut_an_answer_that_echoes_a_decoded_secret_does_not_show_it() {
+        let (_, c) = collection_named("radius-server-profiles").unwrap();
+        for secret in ["Zq7-plain-radius-text", "Zq7!"] {
+            let t = FakeTransport::default();
+            t.respond(200, &token_body("tok-1", 900))
+                .respond(400, &format!("secret {secret} is invalid"));
+            let e = client(&t)
+                .with_stored_secrets(true)
+                .create_in(c, Container::Folder("Mid"), &radius(secret))
+                .unwrap_err();
+            assert!(matches!(e, ClientError::Status { .. }), "{e:?}");
+            let sent = t.requests();
+            let body = String::from_utf8_lossy(&sent[1].body).to_string();
+            assert!(body.contains(secret) && !body.contains("scmx1-"), "{body}");
+            let text = format!("{e} {e:?}");
+            assert!(!text.contains(secret), "{text}");
+            assert!(text.contains("<hidden>"), "{text}");
+        }
+    }
+
+    /// Without the flag of a run that works with secrets, a plain secret
+    /// is refused before anything is sent.
+    #[test]
+    fn rev58_mut_a_plain_secret_is_not_sent_by_a_run_without_secrets() {
+        let (_, c) = collection_named("radius-server-profiles").unwrap();
+        let t = FakeTransport::default();
+        let e = client(&t)
+            .create_in(
+                c,
+                Container::Folder("Mid"),
+                &radius("Zq7-plain-radius-text"),
+            )
+            .unwrap_err();
+        assert!(matches!(e, ClientError::BadArgument(_)), "{e:?}");
+        assert!(t.all_requests().is_empty(), "something was sent");
     }
 }

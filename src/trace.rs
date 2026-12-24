@@ -312,6 +312,12 @@ impl Sink {
         // an API words a refusal with part of the request (seen live).
         if let Ok(sent) = json::parse_bytes(&req.body) {
             sent_secrets(&sent, false, &mut hidden);
+            // And whatever sits at a secret path of the registries, under
+            // any key name and of any length: a secret of a converted
+            // Panorama config goes out as its text.
+            let mut placed = Vec::new();
+            crate::snapshot::strings_at_secrets(&sent, rules.secrets, &mut placed);
+            hidden.extend(placed.into_iter().filter(|s| !s.is_empty()));
         }
         rules.credentials = hidden.clone();
         let answer = result
@@ -615,12 +621,13 @@ fn without_credentials<'b>(body: &'b [u8], hidden: &[String]) -> std::borrow::Co
     }
 }
 
-/// The strings of eight or more characters that a request body holds
-/// under a key whose name contains one of `SECRET_WORDS`, at any depth,
+/// The strings of four or more characters that a request body holds
+/// under a key whose name contains one of `SECRET_WORDS`, at any depth
+/// (a secret of a converted Panorama config goes out as its text),
 /// and every string under a key whose name holds `pass`: a passphrase the
 /// user typed for a key file can be one character long.
 fn sent_secrets(v: &Value, under_secret: bool, out: &mut Vec<String>) {
-    sent_secrets_from(v, if under_secret { 8 } else { usize::MAX }, out)
+    sent_secrets_from(v, if under_secret { 4 } else { usize::MAX }, out)
 }
 
 fn sent_secrets_from(v: &Value, least: usize, out: &mut Vec<String>) {
@@ -635,7 +642,7 @@ fn sent_secrets_from(v: &Value, least: usize, out: &mut Vec<String>) {
                 let named = SECRET_WORDS.iter().any(|word| lower.contains(word));
                 let inner_least = match (lower.contains("pass"), named) {
                     (true, _) => 1,
-                    (false, true) => least.min(8),
+                    (false, true) => least.min(4),
                     (false, false) => least,
                 };
                 sent_secrets_from(inner, inner_least, out);
@@ -2434,6 +2441,55 @@ mod rev52_sec {
         }
     }
 
+    /// Item 58: a create now carries the text of a converted secret. The
+    /// trace finds what the request sent by key NAME (`sent_secrets`), and
+    /// two registry secret paths end in a key with none of `SECRET_WORDS`:
+    /// `scep_challenge.fixed` (which `convert` fills from a `p` field) and
+    /// `format.*.headers.value`. An API words a refusal with part of the
+    /// request (seen live), so such a secret that the answer echoes inside
+    /// a message is in `error_text` at every level. A secret of fewer than
+    /// four characters under `secret` gets through the same way.
+    #[test]
+    fn rev58_sec_a_plain_secret_under_a_key_without_a_secret_word_is_not_traced_when_echoed() {
+        for (url, sent, secret) in [
+            (
+                "https://api.strata.paloaltonetworks.com/config/identity/v1/scep-profiles",
+                json!({"folder": "All", "name": "s",
+                    "scep_challenge": {"fixed": "Chall3nge-Zq7"}}),
+                "Chall3nge-Zq7",
+            ),
+            (
+                "https://api.strata.paloaltonetworks.com/config/identity/v1/radius-server-profiles",
+                json!({"folder": "All", "name": "r",
+                    "server": [{"name": "r1", "secret": "Zq7"}]}),
+                "Zq7",
+            ),
+        ] {
+            let body = json!({"_errors": [{"code": "API_I00013", "message":
+                (format!("value '{secret}' is invalid")), "details": {}}]})
+            .to_string();
+            for level in 1..=3 {
+                let out = Shared::default();
+                let sink = Sink::to(Box::new(out.clone()), level, "");
+                let answers = VecDeque::from([Response {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: body.clone().into_bytes(),
+                }]);
+                let t = Traced::new(Canned(M::new(answers)), Some(sink));
+                let req = Request::post(url)
+                    .header("Authorization", "Bearer tok-1")
+                    .json(&sent);
+                t.send(&req).unwrap();
+                let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+                assert!(
+                    !text.contains(secret),
+                    "level {level}: the trace holds the sent secret: {text}"
+                );
+            }
+        }
+    }
+
     /// Item 57: a passphrase the user typed for a key file has 1 to 31
     /// characters, and `sent_secrets` hides only strings of eight or more.
     /// The API words a refusal with part of the request (seen live for the
@@ -2564,5 +2620,27 @@ mod rev52_sec {
                 );
             }
         }
+    }
+}
+
+/// Mutation review of item 58: a sent secret of four characters is hidden
+/// in a server answer, because a converted secret goes out as its text.
+#[cfg(test)]
+mod rev58_mut {
+    use super::*;
+    use crate::json::json;
+
+    #[test]
+    fn rev58_mut_a_sent_secret_of_four_characters_is_hidden_and_one_of_three_is_not() {
+        let sent = json!({"name": "radius-one", "server": [
+            {"name": "s1", "secret": "abcd"}, {"name": "s2", "secret": "abc"}],
+            "bind_password": "x"});
+        let mut hidden = Vec::new();
+        sent_secrets(&sent, false, &mut hidden);
+        hidden.sort();
+        assert_eq!(hidden, ["abcd", "x"]);
+        let mut under = Vec::new();
+        sent_secrets(&json!(["abcd", "abc"]), true, &mut under);
+        assert_eq!(under, ["abcd"]);
     }
 }
