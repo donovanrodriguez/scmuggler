@@ -3325,12 +3325,69 @@ fn plan_pass(
             .or_default()
             .push(p);
     }
-    for ((_, collection), listing) in after.iter_mut() {
+    // A folder lists its own object alone where it has one under the name
+    // of an object of a folder above (seen live). When the plan deletes
+    // such an override, the folders that listed it list the object above
+    // again, which is found once the deletes are taken out.
+    let mut overrides: Vec<(Place, String, String)> = Vec::new();
+    for ((folder, collection), listing) in after.iter_mut() {
+        if snippet_of(folder).is_none() {
+            for (k, _) in listing.iter() {
+                let own = k.snippet.is_none() && snippet_of(&k.folder).is_none();
+                if let (true, true, Some(name)) =
+                    (own, deleted.contains(&(*collection, k)), k.name.as_ref())
+                {
+                    overrides.push((
+                        (folder.clone(), *collection),
+                        k.folder.clone(),
+                        name.clone(),
+                    ));
+                }
+            }
+        }
         listing.retain(|(k, _)| !deleted.contains(&(*collection, k)));
         for (k, v) in listing.iter_mut() {
             if let Some(new) = updated.get(&(*collection, &*k)) {
                 *v = (*new).clone();
             }
+        }
+    }
+    let mut back: Vec<(Place, ObjectKey, Value)> = Vec::new();
+    for (place, home, name) in overrides {
+        let here = after.get(&place);
+        if here.is_some_and(|l| l.iter().any(|(k, _)| k.name.as_deref() == Some(&name))) {
+            continue;
+        }
+        let above = tree.lineage(&home).into_iter().skip(1).find_map(|above| {
+            let listing = after.get(&(above.to_string(), place.1))?;
+            listing
+                .iter()
+                .find(|(k, _)| {
+                    k.name.as_deref() == Some(name.as_str())
+                        && k.snippet.is_none()
+                        && k.folder == above
+                })
+                .cloned()
+        });
+        if let Some((key, value)) = above {
+            back.push((place, key, value));
+        }
+    }
+    for (place, key, value) in back {
+        // The copy that comes back is no difference the plan leaves.
+        let text = format!(
+            "{}/{} (folder {}): the listing of a folder below {} differs between the \
+             tenant and {}, but the listing of {} itself does not; not planned",
+            place.1,
+            printable(key.name.as_deref().unwrap_or_default()),
+            printable(&key.folder),
+            printable(&key.folder),
+            snap.shown(),
+            printable(&key.folder)
+        );
+        notes.retain(|n| *n != text);
+        if let Some(listing) = after.get_mut(&place) {
+            listing.push((key, value));
         }
     }
     // What each snippet holds of the objects the tenant has now.
@@ -5992,6 +6049,25 @@ fn plan_tenant_api(
                          the update is not planned (delete it and create it again by hand to \
                          change that)",
                         fixed.join("`, `"),
+                        a(c.noun)
+                    ));
+                    continue;
+                }
+                // A key the update must hold a value for, where the
+                // snapshot has none: the API has no request that takes
+                // the value away again.
+                let unset: Vec<&str> = c
+                    .update_needs
+                    .iter()
+                    .copied()
+                    .filter(|key| matches!(wanted.get(key), None | Some(Value::Null)))
+                    .collect();
+                if !unset.is_empty() {
+                    notes.push(format!(
+                        "{label}: the snapshot holds no value for `{}`, and the update request \
+                         of {} needs one (the API lists nothing there for a setting that was \
+                         never made and cannot take a value away); not planned",
+                        unset.join("`, `"),
                         a(c.noun)
                     ));
                     continue;
@@ -9594,6 +9670,162 @@ mod tests {
     /// The child folder's `web` hides the one in `All`. Deleting the
     /// child's leaves the rule with the inherited one, so it is allowed;
     /// deleting both is not.
+    #[test]
+    fn a_delete_of_an_override_is_allowed_when_the_folder_above_still_has_the_name() {
+        // Seen live on 2026-12-25: a folder that defines an object under
+        // the name of an object of a folder above lists its own object
+        // alone (the listing of `Public Cloud` held its two interfaces and
+        // not the ones of `ngfw-shared` of the same names). Once the
+        // override is deleted the name resolves to the object above again,
+        // so what names it is no reason to refuse the delete.
+        let mut child_rule = rule(3, "allow", "Child");
+        child_rule
+            .as_object_mut()
+            .unwrap()
+            .insert("source".to_string(), json!(["web"]));
+        let top = address(1, "web", "All", "10.0.0.1/32");
+        let local = address(2, "web", "Child", "10.0.0.2/32");
+        let live = live(
+            &["All", "Child"],
+            vec![
+                ("All", "addresses", vec![top.clone()]),
+                ("Child", "addresses", vec![local]),
+                ("Child", "security-rules", vec![child_rule.clone()]),
+            ],
+        );
+        let keep_top = snap(
+            &["All", "Child"],
+            vec![
+                ("All", "addresses", vec![top.clone()]),
+                ("Child", "addresses", vec![top]),
+                ("Child", "security-rules", vec![child_rule.clone()]),
+            ],
+        );
+        assert_eq!(
+            brief(&planned(&live, &keep_top)),
+            ["delete Child/addresses/web"]
+        );
+        // Without the object above, the delete is refused as before.
+        let keep_none = snap(
+            &["All", "Child"],
+            vec![("Child", "security-rules", vec![child_rule])],
+        );
+        let e = refused(&live, &keep_none);
+        assert!(e.contains("cannot delete Child/addresses/web"), "{e}");
+    }
+
+    /// Review of item 70: the write check must agree with the delete
+    /// check. The rule that names `web` is also changed by the plan, and
+    /// after the delete of the override the name is the object of `All`.
+    #[test]
+    fn rev70_a_write_that_names_the_object_above_is_planned_next_to_the_delete_of_the_override() {
+        let mut child_rule = rule(3, "allow", "Child");
+        child_rule
+            .as_object_mut()
+            .unwrap()
+            .insert("source".to_string(), json!(["web"]));
+        let mut changed = child_rule.clone();
+        changed
+            .as_object_mut()
+            .unwrap()
+            .insert("description".to_string(), json!("changed"));
+        let top = address(1, "web", "All", "10.0.0.1/32");
+        let local = address(2, "web", "Child", "10.0.0.2/32");
+        let live = live(
+            &["All", "Child"],
+            vec![
+                ("All", "addresses", vec![top.clone()]),
+                ("Child", "addresses", vec![local]),
+                ("Child", "security-rules", vec![child_rule]),
+            ],
+        );
+        let wanted = snap(
+            &["All", "Child"],
+            vec![
+                ("All", "addresses", vec![top.clone()]),
+                ("Child", "addresses", vec![top]),
+                ("Child", "security-rules", vec![changed]),
+            ],
+        );
+        let plan = plan(&live.0, &wanted, &live.1, &chain(&live.0));
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(e) => panic!("the plan fails: {e}"),
+        };
+        assert_eq!(
+            brief(&plan),
+            [
+                "update Child/security-rules/allow",
+                "delete Child/addresses/web"
+            ],
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    /// Review of item 70: the same for a group the plan creates in the
+    /// folder that loses its override.
+    #[test]
+    fn rev70_a_create_that_names_the_object_above_is_planned_next_to_the_delete_of_the_override() {
+        let top = address(1, "web", "All", "10.0.0.1/32");
+        let local = address(2, "web", "Child", "10.0.0.2/32");
+        let live = live(
+            &["All", "Child"],
+            vec![
+                ("All", "addresses", vec![top.clone()]),
+                ("Child", "addresses", vec![local]),
+            ],
+        );
+        let wanted = snap(
+            &["All", "Child"],
+            vec![
+                ("All", "addresses", vec![top.clone()]),
+                ("Child", "addresses", vec![top]),
+                (
+                    "Child",
+                    "address-groups",
+                    vec![group(4, "g", "Child", &["web"])],
+                ),
+            ],
+        );
+        let plan = planned(&live, &wanted);
+        assert_eq!(
+            brief(&plan),
+            [
+                "create Child/address-groups/g",
+                "delete Child/addresses/web"
+            ],
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    /// Review of item 70: the delete of the override is what brings the
+    /// copy of the object above back into the folder's listing, so the
+    /// plan has no note that says that copy is not planned.
+    #[test]
+    fn rev70_the_copy_that_comes_back_with_the_delete_of_an_override_gets_no_note() {
+        let top = address(1, "web", "All", "10.0.0.1/32");
+        let local = address(2, "web", "Child", "10.0.0.2/32");
+        let live = live(
+            &["All", "Child"],
+            vec![
+                ("All", "addresses", vec![top.clone()]),
+                ("Child", "addresses", vec![local]),
+            ],
+        );
+        let wanted = snap(
+            &["All", "Child"],
+            vec![
+                ("All", "addresses", vec![top.clone()]),
+                ("Child", "addresses", vec![top]),
+            ],
+        );
+        let plan = planned(&live, &wanted);
+        assert_eq!(brief(&plan), ["delete Child/addresses/web"]);
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+    }
+
     #[test]
     fn a_delete_is_allowed_when_the_name_still_resolves_to_another_object() {
         let mut child_rule = rule(3, "allow", "Child");
@@ -30237,6 +30469,31 @@ mod tests {
 
             /// Control: a file that gives one of the two secrets of a
             /// profile plans neither its create nor its update.
+            #[test]
+            fn an_ocr_setting_that_was_never_set_is_not_sent_as_null() {
+                // Seen live on 2026-12-25: the API lists `ocr_enablement:
+                // null` for a service whose setting was never made, and a
+                // `PUT` with `null` answers HTTP 400 (`ocrEnablement must
+                // not be null`), which stopped an apply at its first
+                // operation. Such an update is noted and not planned.
+                let base = Scratch::new("ocr-null");
+                let source: Vec<Edit> = vec![(
+                    "ocr",
+                    Box::new(|items| {
+                        for item in items.iter_mut() {
+                            set(item, "ocr_enablement", Value::Null);
+                        }
+                    }),
+                )];
+                let snap = exported(&base, "dlp", &source);
+                let (importer, t) = lab("dlp", &[]);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                assert!(!out.contains("update tenant dlp/ocr/"), "{out}");
+                assert!(out.contains("holds no value for `ocr_enablement`"), "{out}");
+                assert!(posts_and_puts(&t, "dlp").is_empty(), "{out}");
+            }
+
             #[test]
             fn rev67_sec_ok_a_file_with_some_of_the_secrets_writes_nothing() {
                 let base = Scratch::new("rev67-sec-partial");

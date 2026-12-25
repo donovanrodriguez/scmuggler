@@ -539,6 +539,11 @@ pub struct TenantCollection {
     /// `spec` entry of a ZTNA application). A difference at one of them
     /// gets a note, and no update of the object is planned.
     pub update_fixed: &'static [&'static str],
+    /// Top-level keys an update must hold a value for: the API lists
+    /// `null` there for something that was never set and refuses `null`
+    /// in a write (seen live on 2026-12-25 for `ocr_enablement` of a DLP
+    /// OCR setting, HTTP 400 `ocrEnablement must not be null`).
+    pub update_needs: &'static [&'static str],
     /// What a plan with more than one delete of this collection is told,
     /// once (the vendor's guide asks for time between two deletes).
     pub many_deletes: &'static str,
@@ -840,6 +845,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     after_deletes: false,
     blocks_deletes: false,
     update_fixed: &[],
+    update_needs: &[],
     many_deletes: "",
     side_effect: "",
     no_rename: "",
@@ -1436,6 +1442,7 @@ pub static DLP: TenantApi = TenantApi {
             update_path: "/v2/api/ocr",
             update_at: At::Body(&[("target_service_name", Part::Name)]),
             sends: Some(&["ocr_enablement"]),
+            update_needs: &["ocr_enablement"],
             update_reply: Reply::Ignored,
             creates: false,
             deletes: false,
