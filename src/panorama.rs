@@ -16382,6 +16382,8 @@ mod inherited33 {
             let of_snippets: Vec<&String> = asked
                 .iter()
                 .filter(|u| query(u, "snippet").is_some())
+                // The one request for the size of the predefined catalog.
+                .filter(|u| query(u, "snippet").as_deref() != Some("predefined-snippet"))
                 .collect();
             assert!(!of_snippets.is_empty());
             for url in &of_snippets {

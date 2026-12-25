@@ -377,6 +377,13 @@ impl State {
         let rules = is_rule_path(path);
         let post = param(query, "position") == Some("post");
         if let Some(snippet) = param(query, "snippet") {
+            // The model holds no predefined catalog, so the snippet that
+            // stands for one lists nothing.
+            let catalog = crate::client::all_collections()
+                .any(|c| c.path == path && c.catalog == Some(snippet));
+            if catalog {
+                return Ok(Vec::new());
+            }
             if !self.snippets.iter().any(|s| s.value["name"] == snippet) {
                 return Err(error(
                     400,

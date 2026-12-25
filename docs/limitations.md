@@ -265,6 +265,13 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - Predefined applications, regions, and vulnerability signatures are not in a
   snapshot. A rule that
   names one keeps the name, which `import` treats as a literal.
+- Custom vulnerability signatures are exported only when `--collection`
+  names `vulnerability-protection-signatures`, because every folder lists
+  the whole predefined catalog with them. A profile that names one is
+  refused by the target tenant until the signature exists there.
+- A snapshot from before custom applications were part of the default
+  export holds none. Against a newer snapshot `diff` prints one `?` line per
+  folder for `applications`; export again to get them.
 - A snapshot from an older scmuggler version holds fewer collections. `diff`
   against a tenant reads only those. `diff` against a newer snapshot prints
   one `?` line for each folder and collection the older one lacks; use

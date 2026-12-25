@@ -151,10 +151,10 @@ complete.
   ready (the forward trust CA, for one).
 - **Key files at import.** `import --apply` asks for a key file for each
   certificate it creates without a key, when the snapshot uses that
-  certificate for decryption, a TLS service profile, or GlobalProtect
-  cookies and the command runs at a terminal without `--yes`. With `--yes`,
-  or with an empty answer, the certificate is created without its key. Import a certificate that only an IKE gateway uses with its key
-  in SCM first.
+  certificate for decryption, a TLS service profile, GlobalProtect cookies,
+  or an IKE gateway and the command runs at a terminal, also with `--yes`.
+  With an empty answer, or without a terminal, the certificate is created
+  without its key.
 - **Local user passwords.** The API never returns a password, so an import
   gives each local user it creates a new random password and names the file
   it wrote them to. Hand the passwords out or reset them, and delete the
@@ -169,7 +169,9 @@ complete.
   another tenant, a dry run writes `missing-secrets.yaml` into the snapshot
   directory with one empty line per secret (RADIUS, LDAP, IKE pre-shared
   keys, and so on). Fill in the values and run the import again; an object
-  whose secret is still empty is left out. See
+  whose secret is still empty is left out. The secrets of tenant-level
+  objects (SD-WAN, DLP, and log forwarding profiles, for example) come from
+  the same file. See
   [Missing secrets](docs/commands.md#missing-secrets).
 - **Other secrets the API hides.** A profile that authenticates with a
   certificate, or uses a second secret, is not created, and the plan says
@@ -193,8 +195,9 @@ complete.
 - Secrets the API does not return cannot be copied. A local user and an
   SD-WAN IPsec profile with a pre-shared key are created with a new
   password or key. An SD-WAN IPsec profile that uses a certificate, a
-  post-quantum key, or XAuth is not created, and neither is a tenant-level
-  object that holds a secret.
+  post-quantum key, or XAuth is not created. Any other tenant-level object
+  that holds a secret is written only with values you put into
+  `missing-secrets.yaml`.
 - The API gives out the private key of a leaf certificate but never the
   key of a CA certificate, so that key has to come from a file.
 - A certificate and the URL admin override settings cannot be updated

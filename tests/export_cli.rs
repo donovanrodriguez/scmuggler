@@ -162,7 +162,10 @@ fn an_unknown_collection_name_fails_the_export_before_a_connection() {
         err.contains("`default` stands for these: addresses, "),
         "{err}"
     );
-    assert!(err.contains("Read only when named: applications"), "{err}");
+    assert!(
+        err.contains("Read only when named: vulnerability-protection-signatures"),
+        "{err}"
+    );
     assert!(!err.contains("no `client_secret`"), "{err}");
     assert!(!out_dir.exists());
 }

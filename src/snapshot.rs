@@ -2366,12 +2366,15 @@ pub fn has_any_secret_value(v: &Value, secrets: &[&str]) -> bool {
     found
 }
 
-/// As `has_any_secret_value`, without counting a `null`: for a collection
-/// whose API lists `null` at every secret it holds and takes a `null` back
-/// (seen live for the Prisma SD-WAN IPsec profiles).
-pub fn has_secret_value_but_null(v: &Value, secrets: &[&str]) -> bool {
+/// True when `v` has, at one of the `secrets` paths, a value `counts`
+/// accepts.
+pub fn has_secret_value_where(
+    v: &Value,
+    secrets: &[&str],
+    counts: &dyn Fn(&Value) -> bool,
+) -> bool {
     let mut found = false;
-    secret_places(v, secrets, &mut |at| found |= !matches!(at, Value::Null));
+    secret_places(v, secrets, &mut |at| found |= counts(at));
     found
 }
 

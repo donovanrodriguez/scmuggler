@@ -620,6 +620,9 @@ pub mod fake {
         requests: Rc<RefCell<Vec<Request>>>,
         shaped_responses: Rc<RefCell<VecDeque<ShapedAnswer>>>,
         shaped_requests: Rc<RefCell<Vec<Request>>>,
+        catalog_responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
+        catalog_requests: Rc<RefCell<Vec<Request>>>,
+        catalog_size: Rc<std::cell::Cell<usize>>,
         tenant_responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
         tenant_requests: Rc<RefCell<Vec<Request>>>,
         setup_responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
@@ -765,7 +768,65 @@ pub mod fake {
         })
     }
 
+    /// True for a folder listing of a collection that has a predefined
+    /// catalog (`Collection::catalog`). Such a collection is read by
+    /// default, after every other one, so its listings have a queue of
+    /// their own and are empty when nothing is queued.
+    fn catalog_listing(req: &Request) -> bool {
+        let Some((path, query)) = req.url.split_once('?') else {
+            return false;
+        };
+        let Some(path) = path.strip_prefix(CONFIG_API) else {
+            return false;
+        };
+        req.method == Method::Get
+            && query.split('&').any(|p| p.starts_with("folder="))
+            && crate::client::ON_REQUEST_PATHS
+                .iter()
+                .any(|c| c.catalog.is_some() && c.path == path)
+    }
+
+    /// True for the request that asks how large a predefined catalog is:
+    /// the listing of the snippet that holds it.
+    fn catalog_size_request(req: &Request) -> bool {
+        let Some((path, query)) = req.url.split_once('?') else {
+            return false;
+        };
+        let Some(path) = path.strip_prefix(CONFIG_API) else {
+            return false;
+        };
+        req.method == Method::Get
+            && crate::client::ON_REQUEST_PATHS.iter().any(|c| {
+                c.path == path
+                    && c.catalog
+                        .is_some_and(|s| query.split('&').any(|p| p == format!("snippet={s}")))
+            })
+    }
+
     impl FakeTransport {
+        /// Queues an answer for the next folder listing of a collection
+        /// with a predefined catalog (`applications`).
+        pub fn respond_catalog(&self, status: u16, body: &str) -> &Self {
+            self.catalog_responses.borrow_mut().push_back(Ok(Response {
+                status,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            }));
+            self
+        }
+
+        /// Sets how many entries the predefined catalog has (0 when this
+        /// is never called, so a folder is then listed from its start).
+        pub fn catalog_of(&self, entries: usize) -> &Self {
+            self.catalog_size.set(entries);
+            self
+        }
+
+        /// The folder listings of collections with a predefined catalog.
+        pub fn catalog_requests(&self) -> Vec<Request> {
+            self.catalog_requests.borrow().clone()
+        }
+
         /// Queues an answer for the next request for a shaped collection.
         pub fn respond_shaped(&self, status: u16, body: &str) -> &Self {
             self.queue_shaped(None, status, body)
@@ -1119,6 +1180,17 @@ pub mod fake {
                     _ => panic!("unexpected request: {:?} {}", req.method, req.url),
                 });
             }
+            if catalog_size_request(req) {
+                return Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: format!(
+                        "{{\"data\": [], \"limit\": 1, \"offset\": 0, \"total\": {}}}",
+                        self.catalog_size.get()
+                    )
+                    .into_bytes(),
+                });
+            }
             if let Some(c) = snippet_listing(req) {
                 self.snippet_requests.borrow_mut().push(req.clone());
                 // The answers are queued per collection, and a snippet is
@@ -1128,6 +1200,11 @@ pub mod fake {
                 let at = queue.iter().position(|(name, _)| *name == Some(c.name));
                 let queued = at.and_then(|at| queue.remove(at)).map(|(_, answer)| answer);
                 return queued.unwrap_or_else(|| empty_answer(c.answer));
+            }
+            if catalog_listing(req) {
+                self.catalog_requests.borrow_mut().push(req.clone());
+                let queued = self.catalog_responses.borrow_mut().pop_front();
+                return queued.unwrap_or_else(|| empty_answer(crate::client::Answer::Paged));
             }
             if let Some(c) = shaped(&req.url) {
                 self.shaped_requests.borrow_mut().push(req.clone());

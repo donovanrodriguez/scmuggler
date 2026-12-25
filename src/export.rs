@@ -6942,13 +6942,12 @@ mod tests {
         let out = scratch("applications");
         let listing = folder_listing(&[("Shared", "")]);
         let apps = include_str!("../tests/fixtures/api/applications.json");
-        let mut answers = answers_for(&["tags"], "t");
-        answers.push((200, apps.to_string()));
-        let (mut client, t) = client_for(&listing, answers);
+        let (mut client, t) = client_for(&listing, answers_for(&["tags"], "t"));
+        t.respond_catalog(200, apps);
 
         export_of(&mut client, "0", &out, &[], &["applications", "tags"]).unwrap();
 
-        let last = t.requests().last().unwrap().url.clone();
+        let last = t.catalog_requests().last().unwrap().url.clone();
         assert!(
             last.ends_with("/applications?folder=Shared&limit=1000&offset=0"),
             "{last}"
@@ -6957,12 +6956,18 @@ mod tests {
         let manifest = snapshot::read_manifest(&out).unwrap();
         assert_eq!(manifest.collections, ["tags", "applications"]);
 
+        // Since item 68 an export without a selection reads them too, one
+        // request for each folder, and the signatures stay on request.
         let (mut usual, t) = client_for(&listing, full_answers(&["x"]));
-        export(&mut usual, "0", &scratch("applications-default"), &[]).unwrap();
+        t.respond_catalog(200, apps);
+        let all = scratch("applications-default");
+        export(&mut usual, "0", &all, &[]).unwrap();
+        assert_eq!(t.catalog_requests().len(), 1);
+        assert_eq!(names_in(&all, "applications"), ["example-custom-app"]);
         assert!(t
-            .requests()
+            .all_requests()
             .iter()
-            .all(|r| !r.url.contains("/applications?")));
+            .all(|r| !r.url.contains("/vulnerability-protection-signatures?")));
     }
 
     #[test]

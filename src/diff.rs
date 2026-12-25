@@ -533,10 +533,11 @@ pub struct MissingSecrets {
     pub foreign: bool,
     /// True for the snapshot side, whose places are recorded.
     pub records: bool,
-    /// The places that have no value in the file.
-    pub lacking: std::sync::Mutex<BTreeSet<String>>,
-    /// The places that got their value from the file.
-    pub filled: std::sync::Mutex<BTreeSet<String>>,
+    /// The places that have no value in the file, each with the label
+    /// of its object as a plan shows it.
+    pub lacking: std::sync::Mutex<BTreeMap<String, String>>,
+    /// The places that got their value from the file, with the label.
+    pub filled: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 /// The keys of the tenant-level objects of one API a side left out, by
@@ -669,6 +670,12 @@ impl Snapshot {
         self
     }
 
+    /// How this side hands out the secrets no request can carry, when an
+    /// import set that.
+    pub fn missing_secrets(&self) -> Option<&MissingSecrets> {
+        self.missing.as_deref()
+    }
+
     /// The directory of a snapshot side that was opened from one.
     pub fn dir(&self) -> Option<&Path> {
         match &self.source {
@@ -752,16 +759,17 @@ impl Snapshot {
                 return None;
             }
             let key = format!("{place}/{name}/{object}/{path}");
+            let label = format!("{}/{name}/{}", printable(&place), printable(&object));
             match missing.values.get(&key).filter(|v| !v.is_empty()) {
                 Some(given) if records => {
-                    missing.filled.lock().unwrap().insert(key);
+                    missing.filled.lock().unwrap().insert(key, label);
                     Some(Value::from(snapshot::plain(given)))
                 }
                 _ => {
                     // A secret another tenant stored, or one a conversion
                     // could not read, is one the user can give.
                     if records && (stored || converted) {
-                        missing.lacking.lock().unwrap().insert(key);
+                        missing.lacking.lock().unwrap().insert(key, label);
                     }
                     Some(Value::from(snapshot::SECRET_PLACEHOLDER))
                 }
@@ -5179,6 +5187,24 @@ mod tests {
                     let total = data.len();
                     t.respond(200, &json!({"data": data, "total": total}).to_string());
                 }
+                // So have the listings behind a predefined catalog.
+                for c in client::ON_REQUEST_PATHS
+                    .iter()
+                    .filter(|c| c.catalog.is_some())
+                {
+                    if self.refused.contains(&(*folder, c.name)) {
+                        t.respond_catalog(400, REFUSAL);
+                    } else {
+                        let data = self
+                            .items
+                            .iter()
+                            .find(|(f, n, _)| f == folder && *n == c.name)
+                            .map(|(_, _, items)| items.clone())
+                            .unwrap_or_default();
+                        let total = data.len();
+                        t.respond_catalog(200, &json!({"data": data, "total": total}).to_string());
+                    }
+                }
                 // The shaped collections have a queue of their own.
                 for c in client::SHAPED_PATHS.iter().filter(|c| c.serves(folder)) {
                     if self.refused.contains(&(*folder, c.name)) {
@@ -6606,9 +6632,7 @@ mod tests {
         fn a_refused_folder_below_the_named_one_is_no_error() {
             let base = scratch("children-refused");
             let mut refusing = deep("x");
-            refusing.refused = EXPORT_PATHS
-                .iter()
-                .chain(client::SHAPED_PATHS)
+            refusing.refused = client::default_collections()
                 .map(|c| ("Leaf", c.name))
                 .collect();
             let snap = limited(&deep("x"), &base.join("snap"), &["Mid", "Leaf"]);
@@ -8409,7 +8433,9 @@ mod tests {
                     .iter()
                     .filter(|c| c.serves("Remote Networks"))
                     .count();
-                assert_eq!(lines.len(), shaped);
+                // And one for the applications, which are read by default
+                // since item 68.
+                assert_eq!(lines.len(), shaped + 1);
                 assert!(lines.iter().all(|l| l.starts_with("? ")), "{lines:?}");
                 assert!(
                     lines.contains(
@@ -8422,7 +8448,8 @@ mod tests {
                 let text = render(&report);
                 assert!(
                     text.ends_with(&format!(
-                        "no differences in what was compared; {shaped} marked `?` not compared\n"
+                        "no differences in what was compared; {} marked `?` not compared\n",
+                        shaped + 1
                     )),
                     "{text}"
                 );

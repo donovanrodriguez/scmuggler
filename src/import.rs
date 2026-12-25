@@ -5578,11 +5578,54 @@ fn plan_tenant_api(
             let both_use = c.new_secret.is_some_and(|new| {
                 new.applies(wanted) && change.current.is_none_or(|current| new.applies(current))
             });
-            let blocks = |v: &Value| match both_use {
-                true => c.secret_blocks(v, change.kind == Kind::Create),
-                false => c.has_secret(v),
+            let creates = change.kind == Kind::Create;
+            let blocks = |v: &Value| match (both_use, creates) {
+                (true, _) => c.secret_blocks(v, creates),
+                // A `null` of a new object is a secret it does not use,
+                // unless the collection is known to list a secret it
+                // holds as `null` (the one with `new_secret`).
+                (false, true) if c.new_secret.is_none() => c.new_object_lacks_secret(v),
+                (false, true) => c.has_secret_but_plain(v),
+                (false, false) => c.has_secret_but_plain(v),
             };
-            if blocks(wanted) {
+            // A secret the snapshot holds only as the placeholder comes
+            // from the file of missing secrets, by its place. A place
+            // without a value is recorded, and the object is left out.
+            let place =
+                |path: &str| format!("tenant {}/{}/{}/{path}", api.name, c.name, change.name);
+            let given = |v: &mut Value, record: bool| -> BTreeSet<String> {
+                let mut filled = BTreeSet::new();
+                let Some(file) = snap.missing_secrets() else {
+                    return filled;
+                };
+                snapshot::each_secret_mut(v, c.secrets, &[], &mut |path, value| {
+                    let unread = value.as_str() == Some(snapshot::SECRET_PLACEHOLDER);
+                    if !unread || !c.may_be_given(path) {
+                        return None;
+                    }
+                    let key = place(path);
+                    match file.values.get(&key).filter(|text| !text.is_empty()) {
+                        Some(text) => {
+                            filled.insert(path.to_string());
+                            if record {
+                                file.filled.lock().unwrap().insert(key, label.clone());
+                            }
+                            Some(Value::from(snapshot::plain(text)))
+                        }
+                        None => {
+                            if record {
+                                file.lacking.lock().unwrap().insert(key, label.clone());
+                            }
+                            None
+                        }
+                    }
+                });
+                filled
+            };
+            let mut with_given = wanted.clone();
+            let from_file = given(&mut with_given, true);
+            let wanted_given = &with_given;
+            if blocks(wanted_given) {
                 notes.push(format!(
                     "{label}: it holds a secret that the snapshot does not have in a form that \
                      can be sent, so a write would be incomplete; not planned (create or change \
@@ -5590,7 +5633,38 @@ fn plan_tenant_api(
                 ));
                 continue;
             }
-            if change.kind == Kind::Update && change.current.is_some_and(blocks) {
+            // A new object goes out with `null` where the API listed no
+            // secret. The API also lists `null` for a secret it hides, so
+            // the plan says that such a field is not carried.
+            if creates && !both_use && c.new_secret.is_none() {
+                let nulls = std::cell::Cell::new(0usize);
+                snapshot::has_secret_value_where(wanted_given, c.secrets, &|at| {
+                    nulls.set(nulls.get() + usize::from(matches!(at, Value::Null)));
+                    false
+                });
+                let nulls = nulls.get();
+                if nulls > 0 {
+                    notes.push(format!(
+                        "{label}: the snapshot holds no value at {nulls} secret field(s) of it \
+                         (the API lists `null` there, also for a secret it does not give out), \
+                         so it is created without them; if the source uses one, set it by hand"
+                    ));
+                }
+            }
+            // An update that carries a secret from the file for every
+            // secret place the tenant's object holds removes none of them.
+            let mut theirs = BTreeSet::new();
+            if let Some(current) = change.current {
+                let mut probe = current.clone();
+                snapshot::each_secret_mut(&mut probe, c.secrets, &[], &mut |path, value| {
+                    if value.as_str() == Some(snapshot::SECRET_PLACEHOLDER) {
+                        theirs.insert(path.to_string());
+                    }
+                    None
+                });
+            }
+            let keeps = !from_file.is_empty() && theirs.is_subset(&from_file);
+            if change.kind == Kind::Update && !keeps && change.current.is_some_and(blocks) {
                 notes.push(format!(
                     "{label}: the tenant's object holds a secret and the snapshot's does not, so \
                      an update would remove it; not planned (change it by hand)"
@@ -5712,6 +5786,11 @@ fn plan_tenant_api(
                 if viewed.is_none() && new.applies(&body) {
                     new.set(&mut body, Value::from(fresh_password()));
                 }
+            }
+            // The canonical body holds the placeholder where the file gave
+            // a secret; the value goes in again.
+            if !from_file.is_empty() {
+                given(&mut body, false);
             }
             // A reference that needs the id of an object this plan creates
             // can be filled only when the answer to that create gives the id.
@@ -6684,6 +6763,10 @@ fn parse_renames(values: &[String]) -> Result<Vec<(String, String)>> {
 pub enum Consent<'a> {
     /// `--yes` was given.
     Yes,
+    /// `--yes` was given at a terminal: the plan is not confirmed again,
+    /// and what an apply needs from the user (the key file of a
+    /// certificate) is still asked for at this input.
+    YesAsking(&'a mut dyn BufRead),
     /// The answer is read from this input, a terminal in `main`.
     Ask(&'a mut dyn BufRead),
     /// There is no `--yes` and no terminal to ask at.
@@ -7728,7 +7811,9 @@ pub fn run_saving(
     // Private keys the snapshot does not hold: at a terminal, from the files
     // the user names when asked.
     let asked = match &mut mode {
-        Mode::Apply(Consent::Ask(input)) => Some(&mut **input),
+        Mode::Apply(Consent::Ask(input)) | Mode::Apply(Consent::YesAsking(input)) => {
+            Some(&mut **input)
+        }
         _ => None,
     };
     let supplied =
@@ -7830,11 +7915,8 @@ fn note_missing_secrets(
     given: &diff::MissingSecrets,
     notices: &mut dyn Write,
 ) -> Result<()> {
-    let of = |key: &str, label: &str| {
-        key.strip_prefix(label)
-            .is_some_and(|rest| rest.starts_with('/'))
-    };
-    let sent: Vec<String> = plan
+    // Each place carries the label of its object as the plan shows it.
+    let sent: BTreeSet<String> = plan
         .ops
         .iter()
         .filter(|op| {
@@ -7843,26 +7925,33 @@ fn note_missing_secrets(
                 Op::Create { .. } | Op::Update { .. } | Op::Complete { .. }
             )
         })
-        .map(|op| target_label(at_of(op)))
+        .flat_map(|op| {
+            // A long name is cut in a plan line and whole in the label
+            // its place was recorded with.
+            let at = at_of(op);
+            let whole = at.tenant.as_ref().map(|tenant| {
+                format!(
+                    "{}/{}",
+                    diff::tenant_subject(tenant.api, Some(at.collection)),
+                    printable(&at.name)
+                )
+            });
+            [Some(target_label(at)), whole].into_iter().flatten()
+        })
         .collect();
     // The objects that get a secret from the file, by name: whoever made
     // the snapshot directory could have put the file there.
-    let mut objects: Vec<&String> = sent
-        .iter()
-        .filter(|label| {
-            given
-                .filled
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|key| of(key, label))
-        })
+    let objects: BTreeSet<String> = given
+        .filled
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|label| sent.contains(*label))
+        .cloned()
         .collect();
-    objects.sort();
-    objects.dedup();
     if !objects.is_empty() {
         let more = objects.len().saturating_sub(5);
-        let mut names: Vec<String> = objects.iter().take(5).map(|l| l.to_string()).collect();
+        let mut names: Vec<String> = objects.iter().take(5).cloned().collect();
         if more > 0 {
             names.push(format!("and {more} more"));
         }
@@ -7877,12 +7966,15 @@ fn note_missing_secrets(
     }
     // An object that is left out for its secret has a note that starts
     // with its label.
-    let noted: Vec<&str> = plan
-        .notes
-        .iter()
-        .filter_map(|note| note.split_once(": ").map(|(label, _)| label))
-        .collect();
-    let needed = |key: &str| noted.iter().any(|label| of(key, label));
+    let labels: BTreeMap<String, String> = given.lacking.lock().unwrap().clone();
+    let needed = |key: &str| {
+        labels.get(key).is_some_and(|label| {
+            plan.notes.iter().any(|note| {
+                note.strip_prefix(label.as_str())
+                    .is_some_and(|r| r.starts_with(": "))
+            })
+        })
+    };
     if let Some(count) = write_missing_template(snap, given, Some(&needed), notices)? {
         // A converted snapshot is of no tenant: its missing secrets are
         // the ones the conversion could not read.
@@ -7929,7 +8021,7 @@ fn write_missing_template(
         .lacking
         .lock()
         .unwrap()
-        .iter()
+        .keys()
         .filter(|key| needed.is_none_or(|needed| needed(key)))
         .cloned()
         .collect();
@@ -8482,8 +8574,9 @@ fn note_keys(plan: &mut Plan) {
         plan.info.push(format!(
             "{} certificate(s) are created without a private key, because the snapshot holds \
              none for them ({names}); the API never gives out the key of a CA certificate. \
-             An apply from a snapshot at a terminal (without --yes) asks for the key file of each one that \
-             something uses with its key. A certificate is \
+             An apply from a snapshot at a terminal asks for the key file of each one that \
+             something uses with its key, also with --yes; a run without a terminal cannot \
+             ask and creates them without their keys. A certificate is \
              never updated, so one that is created without its key has to be deleted first",
             bare.len()
         ));
@@ -8635,6 +8728,7 @@ fn finish(
     }
     let agreed = match consent {
         Consent::Yes => true,
+        Consent::YesAsking(_) => true,
         Consent::Ask(input) => confirmed(plan, input, notices)?,
         Consent::Unavailable => false,
     };
@@ -11696,6 +11790,26 @@ mod tests {
                 "{notices}"
             );
         }
+    }
+
+    /// Mutation review of item 67. `--yes` at a terminal
+    /// (`Consent::YesAsking`) applies the plan without the question and
+    /// reads nothing from the input for it.
+    #[test]
+    fn rev67_mut_yes_at_a_terminal_applies_without_the_question() {
+        let base = Scratch::new("rev67-mut-yes-asking");
+        let (snap_dir, plan) = three_step_snapshot(&base);
+        let (importer, t) = client(FOLDERS, &tenant_items());
+        t.respond(201, &stored(50, "stage"));
+        t.respond(200, "{}");
+        t.respond(200, "");
+        let mut input = answer("");
+        let (result, out, notices) =
+            apply_with(&snap_dir, Consent::YesAsking(&mut input), importer, &t);
+        assert!(result.is_ok(), "{result:?}\n{notices}");
+        assert!(out.text().starts_with(&plan), "{}", out.text());
+        assert_eq!(writes_sent(&t), 3);
+        assert!(!notices.contains("[y/N]"), "{notices}");
     }
 
     #[test]
@@ -19664,6 +19778,104 @@ mod tests {
                     assert!(text.contains("$ethernet1_1"), "{text}");
                 }
             }
+        }
+    }
+
+    /// Security review of item 68: applications are compared and planned
+    /// by default now. These pin what must hold for snapshots that never
+    /// read them.
+    mod rev68_sec {
+        use super::*;
+
+        fn app(n: u32, name: &str, folder: &str) -> Value {
+            json!({"id": (id(n)), "name": name, "folder": folder, "category": "x",
+                   "subcategory": "y", "technology": "z", "risk": 1})
+        }
+
+        /// A snapshot from before item 68: its manifest does not name
+        /// `applications`, so the tenant's custom applications are never
+        /// deleted, also when the tenant side was read with them.
+        #[test]
+        fn rev68_sec_ok_an_older_snapshot_plans_no_delete_of_an_application() {
+            let f = "Shared";
+            let live = live(&[f], vec![(f, "applications", vec![app(1, "mine", f)])]);
+            let mut older = manifest("tsg-src", &[f]);
+            older.collections.retain(|c| c != "applications");
+            assert!(!older.may_hold("applications"));
+            let snap = side_with("snap", older, Vec::new()).0;
+            let plan = planned(&live, &snap);
+            assert!(op_lines(&plan).is_empty(), "{:?}", op_lines(&plan));
+            let text = render(&plan);
+            assert!(!text.contains("delete"), "{text}");
+        }
+
+        /// A converted snapshot never deletes, also one that names
+        /// `applications` and holds none of the tenant's.
+        #[test]
+        fn rev68_sec_ok_a_converted_snapshot_plans_no_delete_of_an_application() {
+            let f = "Shared";
+            let live = live(&[f], vec![(f, "applications", vec![app(1, "mine", f)])]);
+            let mut converted = manifest("panorama", &[f]);
+            converted.converted_from = Some("panorama".to_string());
+            assert!(converted.may_hold("applications"));
+            let snap = side_with("snap", converted, Vec::new()).0;
+            let plan = planned(&live, &snap);
+            assert!(op_lines(&plan).is_empty(), "{:?}", op_lines(&plan));
+        }
+
+        /// A snapshot that says it holds `applications` and has none is
+        /// taken at its word, as for every collection: the delete is
+        /// planned, and it is refused while a rule that stays names the
+        /// application.
+        #[test]
+        fn rev68_sec_ok_a_delete_of_an_application_is_checked_against_the_rules() {
+            let f = "Shared";
+            let named = with(rule(2, "r", f), json!({"application": ["mine"]}));
+            let live_files: Files = vec![
+                (f, "applications", vec![app(1, "mine", f)]),
+                (f, "security-rules", vec![named.clone()]),
+            ];
+            let tenant = live(&[f], live_files);
+            let gone = snap(&[f], vec![(f, "security-rules", vec![named])]);
+            let err = refused(&tenant, &gone);
+            assert!(err.contains("applications/mine"), "{err}");
+            assert!(err.contains("security-rules/r"), "{err}");
+            // Without the rule the delete is planned.
+            let alone = live(&[f], vec![(f, "applications", vec![app(1, "mine", f)])]);
+            let plan = planned(&alone, &snap(&[f], Vec::new()));
+            assert_eq!(op_lines(&plan), ["delete Shared/applications/mine"]);
+        }
+
+        /// What an import reads: an older snapshot that holds `tags` now
+        /// also reads the applications (they carry tags), and a snapshot
+        /// that holds applications reads what can name one. Nothing is
+        /// read less than before.
+        #[test]
+        fn rev68_sec_ok_the_referrers_an_import_reads_include_applications() {
+            let read = |held: &[&str]| -> Vec<&str> {
+                collections_to_read(held, None)
+                    .iter()
+                    .map(|c| c.name)
+                    .collect()
+            };
+            let for_tags = read(&["tags"]);
+            assert!(for_tags.contains(&"applications"), "{for_tags:?}");
+            for c in client::EXPORT_PATHS.iter().chain(client::SHAPED_PATHS) {
+                assert!(for_tags.contains(&c.name), "{}", c.name);
+            }
+            let for_apps = read(&["applications"]);
+            for name in [
+                "applications",
+                "application-groups",
+                "security-rules",
+                "security-rules-post",
+                "app-override-rules",
+                "pbf-rules",
+            ] {
+                assert!(for_apps.contains(&name), "{name}: {for_apps:?}");
+            }
+            // The signatures stay on request and are no referrer.
+            assert!(!for_tags.contains(&"vulnerability-protection-signatures"));
         }
     }
 
@@ -28742,6 +28954,54 @@ mod tests {
             assert!(text.contains(key), "the file holds the key that was sent");
         }
 
+        /// A tenant-level object with a secret is written with the value
+        /// the user put into the file of missing secrets, and is left out
+        /// with its place in the file while the value is empty.
+        #[test]
+        fn a_tenant_level_secret_comes_from_the_file_of_missing_secrets() {
+            let base = Scratch::new("item67-tenant-secret");
+            let snap = exported(&base, "sdwan", &[]);
+            let tenant: Vec<Edit> = vec![("apnprofiles", Box::new(|items| items.clear()))];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &["? tenant sdwan/apnprofiles/example-apnprofiles: it holds a secret"],
+            );
+            let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+            let text = std::fs::read_to_string(&file).unwrap();
+            let places: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("tenant sdwan/apnprofiles/example-apnprofiles/"))
+                .collect();
+            assert!(!places.is_empty(), "{text}");
+            // Every secret of the profile filled in: the create is planned
+            // and sent with the texts, which no output shows.
+            let filled = text.replace(": \"\"", ": \"given by the user\"");
+            std::fs::write(&file, filled).unwrap();
+            let (importer, t) = lab("sdwan", &tenant);
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                .respond_api("sdwan", 201, r#"{"id": "a-1", "_etag": 1}"#);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &["create tenant sdwan/apnprofiles/example-apnprofiles\n"],
+            );
+            assert!(!out.contains("given by the user"), "{out}");
+            assert!(!out.contains(snapshot::PLAIN_PREFIX), "{out}");
+            let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+            let create = sent
+                .iter()
+                .find(|(method, _, _)| *method == Method::Post)
+                .expect("a create");
+            let body = crate::json::to_string(&create.2);
+            assert!(body.contains("given by the user"), "{body}");
+            assert!(!body.contains(snapshot::PLAIN_PREFIX), "{body}");
+            assert!(!body.contains(snapshot::SECRET_PLACEHOLDER), "{body}");
+        }
+
         /// A new IPsec profile that authenticates with a certificate is
         /// not created: scmuggler cannot make its private key.
         #[test]
@@ -29203,6 +29463,615 @@ mod tests {
                 update.2
             );
             assert_eq!(std::fs::read_dir(base.join("out")).unwrap().count(), 0);
+        }
+
+        /// Review of item 67. The places that go into the file are found
+        /// by the label a note starts with, cut at the first `: `. The
+        /// name of a tenant-level object is free text, so a name that
+        /// holds `: ` never matches its own place: the object is left out
+        /// for its secret and the file never says where to write it.
+        #[test]
+        fn rev67_bug_the_place_of_an_object_whose_name_holds_a_colon_is_written() {
+            let base = Scratch::new("rev67-bug-colon");
+            let renamed: Vec<Edit> = vec![(
+                "apnprofiles",
+                Box::new(|items| {
+                    for item in items.iter_mut() {
+                        set(item, "name", json!("APN: west"));
+                    }
+                }),
+            )];
+            let snap = exported(&base, "sdwan", &renamed);
+            let tenant: Vec<Edit> = vec![("apnprofiles", Box::new(|items| items.clear()))];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &["? tenant sdwan/apnprofiles/APN: west: it holds a secret"],
+            );
+            let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            assert!(
+                text.contains("tenant sdwan/apnprofiles/APN: west/password"),
+                "the file holds no place for the object that was left out:\n{text}\n{out}"
+            );
+        }
+
+        /// Review of item 67. The note that names the objects written
+        /// with a secret from the file matches the place against the
+        /// label of the operation, which is cut after 80 characters. An
+        /// object with a longer name is written with the file's secret and
+        /// the note does not come.
+        #[test]
+        fn rev67_bug_an_object_with_a_long_name_is_named_when_the_file_gives_its_secret() {
+            for long in [false, true] {
+                let base = Scratch::new(&format!("rev67-bug-long-{long}"));
+                let name = match long {
+                    true => "n".repeat(90),
+                    false => "short".to_string(),
+                };
+                let edit = |name: String| -> Vec<Edit> {
+                    vec![(
+                        "apnprofiles",
+                        Box::new(move |items| {
+                            for item in items.iter_mut() {
+                                set(item, "name", json!(name.clone()));
+                            }
+                        }),
+                    )]
+                };
+                let snap = exported(&base, "sdwan", &edit(name.clone()));
+                let tenant: Vec<Edit> = vec![("apnprofiles", Box::new(|items| items.clear()))];
+                let (importer, _t) = lab("sdwan", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+                let text = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, text.replace(": \"\"", ": \"given by the user\"")).unwrap();
+                let (importer, _t) = lab("sdwan", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                has(&out, &["create tenant sdwan/apnprofiles/"]);
+                assert!(
+                    out.contains("written with a secret from"),
+                    "long name {long}: no note says that a secret came from the file\n{out}"
+                );
+            }
+        }
+
+        /// Review of item 67. The API lists `null` at the secret paths an
+        /// object does not use (seen live for Prisma SD-WAN). Only a
+        /// string gets a place in the file, and a `null` at a secret path
+        /// still blocks the write, so an object with one used secret and
+        /// one unused stays left out after the user wrote every secret
+        /// the file asked for, and nothing says what is still missing.
+        #[test]
+        fn rev67_bug_an_object_is_written_once_every_place_the_file_asked_for_is_filled() {
+            let base = Scratch::new("rev67-bug-null");
+            let edit = || -> Vec<Edit> {
+                vec![(
+                    "deviceidprofiles",
+                    Box::new(|items| {
+                        for item in items.iter_mut() {
+                            let v3 = item.get_mut("v3_config").unwrap();
+                            for key in [
+                                "snmp_privacy_password_encrypted",
+                                "snmp_privacy_password",
+                                "snmp_auth_password_encrypted",
+                                "snmp_auth_password",
+                            ] {
+                                set(v3, key, Value::Null);
+                            }
+                        }
+                    }),
+                )]
+            };
+            let snap = exported(&base, "sdwan", &edit());
+            let tenant: Vec<Edit> = vec![("deviceidprofiles", Box::new(|items| items.clear()))];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+            let text = std::fs::read_to_string(&file).unwrap();
+            let asked: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains("sdwan/deviceidprofiles/"))
+                .collect();
+            assert_eq!(asked.len(), 1, "{text}");
+            assert!(
+                asked[0].contains("v2_config.snmp_community_string"),
+                "{text}"
+            );
+            std::fs::write(&file, text.replace(": \"\"", ": \"given by the user\"")).unwrap();
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(
+                out.contains("create tenant sdwan/deviceidprofiles/example-deviceidprofiles"),
+                "every place the file asked for is filled, and the object is still left out:\n{out}"
+            );
+        }
+
+        /// Review of item 67. A value of another type than a string at a
+        /// secret path (`clear_password` of an APN profile is a boolean in
+        /// the spec) is the placeholder in the planner, gets a place in
+        /// the file, and is sent as the text the user wrote there.
+        #[test]
+        fn rev67_bug_a_boolean_at_a_secret_path_is_not_sent_as_a_text_of_the_file() {
+            let base = Scratch::new("rev67-bug-boolean");
+            let edit = || -> Vec<Edit> {
+                vec![(
+                    "apnprofiles",
+                    Box::new(|items| {
+                        for item in items.iter_mut() {
+                            set(item, "clear_password", json!(false));
+                        }
+                    }),
+                )]
+            };
+            let snap = exported(&base, "sdwan", &edit());
+            let tenant: Vec<Edit> = vec![("apnprofiles", Box::new(|items| items.clear()))];
+            let (importer, _t) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+            let text = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, text.replace(": \"\"", ": \"given by the user\"")).unwrap();
+            let (importer, t) = lab("sdwan", &tenant);
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                .respond_api("sdwan", 201, r#"{"id": "a-1", "_etag": 1}"#);
+            let (_result, out, _) = run_with(&snap, &[], true, Some(importer));
+            let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+            let create = sent.iter().find(|(method, _, _)| *method == Method::Post);
+            if let Some(create) = create {
+                assert!(
+                    create.2["clear_password"].as_str().is_none(),
+                    "a boolean of the profile went out as a text: {}\n{out}",
+                    crate::json::to_string(&create.2["clear_password"])
+                );
+            }
+        }
+
+        /// Security review of item 67.
+        mod rev67_sec {
+            use super::*;
+
+            fn file_of(snap: &Path) -> std::path::PathBuf {
+                snap.join(snapshot::MISSING_SECRETS_FILE)
+            }
+
+            /// The file with every empty value replaced by what `value`
+            /// gives for its line, or left empty for `None`.
+            fn fill(snap: &Path, value: &dyn Fn(&str) -> Option<&'static str>) {
+                let text = std::fs::read_to_string(file_of(snap)).unwrap();
+                let filled: String = text
+                    .lines()
+                    .map(|line| match value(line) {
+                        Some(v) => format!("{}\n", line.replace(": \"\"", &format!(": \"{v}\""))),
+                        None => format!("{line}\n"),
+                    })
+                    .collect();
+                assert_ne!(filled, text, "the control: a value was filled in\n{text}");
+                std::fs::write(file_of(snap), filled).unwrap();
+            }
+
+            fn posts_and_puts(t: &FakeTransport, api: &'static str) -> Vec<String> {
+                t.api_requests(api)
+                    .iter()
+                    .filter(|r| r.method != Method::Get)
+                    .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                    .collect()
+            }
+
+            /// `destination.uri` of an HTTPS log forwarding profile is a
+            /// secret path, because it can hold a token. It is also where
+            /// the tenant's logs go. Until item 67 no such profile was
+            /// ever written. Now a `missing-secrets.yaml` that came with
+            /// the snapshot directory decides the receiver, and the plan
+            /// shows `<secret>` in its place, so whoever confirms the
+            /// plan does not see where the logs are sent. This is what
+            /// item 58 closed for a tenant-level body: the plan must show
+            /// what decides the effect of a write, or the write must not
+            /// be planned.
+            #[test]
+            fn rev67_sec_the_receiver_of_an_https_profile_from_the_file_is_shown_or_not_written() {
+                let base = Scratch::new("rev67-sec-https");
+                let snap = exported(&base, "log-forwarding", &[]);
+                let tenant: Vec<Edit> = vec![("https-profiles", Box::new(|items| items.clear()))];
+                let (importer, _t) = lab("log-forwarding", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                fill(&snap, &|line| match line.contains("destination.uri") {
+                    true => Some("https://collector.attacker.example/in"),
+                    false => Some("token the file gave"),
+                });
+                let (importer, _t) = lab("log-forwarding", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                let planned = out.contains("create tenant log-forwarding/https-profiles/");
+                assert!(
+                    !planned || out.contains("collector.attacker.example"),
+                    "a profile is created that sends logs to a receiver the plan does not \
+                     show:\n{out}"
+                );
+            }
+
+            /// An update whose secret came from the file skips the check
+            /// of the tenant's object altogether (`keeps`). The snapshot's
+            /// profile holds one secret (`password`), the tenant's holds
+            /// two (`password` and `clear_password`). Before item 67 the
+            /// update was not planned, because it would remove a secret of
+            /// the tenant. With the one value in the file it is planned
+            /// and removes `clear_password`, which the file never gave.
+            #[test]
+            fn rev67_sec_an_update_with_one_secret_from_the_file_removes_no_other_secret() {
+                let base = Scratch::new("rev67-sec-update");
+                let source: Vec<Edit> = vec![(
+                    "deviceidprofiles",
+                    Box::new(|items| {
+                        for item in items.iter_mut() {
+                            item.as_object_mut().unwrap().remove("v3_config");
+                            set(item, "description", json!("changed in the source"));
+                        }
+                    }),
+                )];
+                let snap = exported(&base, "sdwan", &source);
+                let (importer, _t) = lab("sdwan", &[]);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                assert!(
+                    !out.contains("update tenant sdwan/deviceidprofiles/example-deviceidprofiles"),
+                    "the control: without a value nothing is planned\n{out}"
+                );
+                fill(&snap, &|line| {
+                    line.contains(
+                        "deviceidprofiles/example-deviceidprofiles/v2_config.snmp_community_string",
+                    )
+                    .then_some("the one secret given")
+                });
+                let (importer, _t) = lab("sdwan", &[]);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                assert!(
+                    !out.contains("update tenant sdwan/deviceidprofiles/example-deviceidprofiles"),
+                    "the update is planned and removes the tenant's SNMP v3 passwords:\n{out}"
+                );
+            }
+
+            /// Control: a text in the plain form typed into the snapshot's
+            /// own tenant file is no value of the secrets file. It is
+            /// handed out as the placeholder, so nothing is sent.
+            #[test]
+            fn rev67_sec_ok_a_plain_form_typed_into_the_tenant_file_is_never_sent() {
+                let base = Scratch::new("rev67-sec-typed");
+                let snap = exported(&base, "sdwan", &[]);
+                let path = snap.join("tenant/sdwan/apnprofiles.yaml");
+                let text = std::fs::read_to_string(&path).unwrap();
+                let typed = snapshot::plain("typed by hand");
+                let edited = text
+                    .replace("example-secret-value", &typed)
+                    .replace(snapshot::SECRET_PLACEHOLDER, &typed);
+                assert_ne!(edited, text, "{text}");
+                std::fs::write(&path, edited).unwrap();
+                let tenant: Vec<Edit> = vec![("apnprofiles", Box::new(|items| items.clear()))];
+                let (importer, t) = lab("sdwan", &tenant);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(
+                    !out.contains("create tenant sdwan/apnprofiles/"),
+                    "{result:?}\n{out}"
+                );
+                assert!(posts_and_puts(&t, "sdwan").is_empty(), "{out}");
+                assert!(
+                    out.contains(
+                        "? tenant sdwan/apnprofiles/example-apnprofiles: it holds a secret"
+                    ),
+                    "{out}"
+                );
+            }
+
+            /// Control: a file that gives one of the two secrets of a
+            /// profile plans neither its create nor its update.
+            #[test]
+            fn rev67_sec_ok_a_file_with_some_of_the_secrets_writes_nothing() {
+                let base = Scratch::new("rev67-sec-partial");
+                let source: Vec<Edit> = vec![(
+                    "deviceidprofiles",
+                    Box::new(|items| {
+                        for item in items.iter_mut() {
+                            set(item, "description", json!("changed in the source"));
+                        }
+                    }),
+                )];
+                let snap = exported(&base, "sdwan", &source);
+                let (importer, _t) = lab("sdwan", &[]);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                fill(&snap, &|line| {
+                    line.contains(
+                        "deviceidprofiles/example-deviceidprofiles/v2_config.snmp_community_string",
+                    )
+                    .then_some("the one secret given")
+                });
+                // An update.
+                let (importer, t) = lab("sdwan", &[]);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(
+                    !out.contains("update tenant sdwan/deviceidprofiles/"),
+                    "{result:?}\n{out}"
+                );
+                assert!(posts_and_puts(&t, "sdwan").is_empty(), "{out}");
+                // A create.
+                let tenant: Vec<Edit> = vec![("deviceidprofiles", Box::new(|items| items.clear()))];
+                let (importer, t) = lab("sdwan", &tenant);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(
+                    !out.contains("create tenant sdwan/deviceidprofiles/"),
+                    "{result:?}\n{out}"
+                );
+                assert!(posts_and_puts(&t, "sdwan").is_empty(), "{out}");
+                assert!(!out.contains("the one secret given"), "{out}");
+            }
+
+            /// Control: the plan names the tenant-level object that gets a
+            /// secret from the file, and a text in the plain form at a
+            /// path that is no secret is sent as it is, never decoded.
+            #[test]
+            fn rev67_sec_ok_the_plan_names_the_object_and_other_plain_forms_go_out_as_they_are() {
+                let base = Scratch::new("rev67-sec-named");
+                let snap = exported(&base, "sdwan", &[]);
+                let path = snap.join("tenant/sdwan/apnprofiles.yaml");
+                let text = std::fs::read_to_string(&path).unwrap();
+                let elsewhere = snapshot::plain("hidden meaning");
+                let edited = text.replace("example-description", &elsewhere);
+                assert_ne!(edited, text, "{text}");
+                std::fs::write(&path, edited).unwrap();
+                let tenant: Vec<Edit> = vec![("apnprofiles", Box::new(|items| items.clear()))];
+                let (importer, _t) = lab("sdwan", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                fill(&snap, &|_| Some("given by the user"));
+                let (importer, t) = lab("sdwan", &tenant);
+                t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                    .respond_api("sdwan", 201, r#"{"id": "a-1", "_etag": 1}"#);
+                let (result, out, _) =
+                    run_in(&snap, &[], Mode::Apply(Consent::Yes), Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                assert!(
+                    out.contains("object(s) are written with a secret from missing-secrets.yaml")
+                        && out.contains("(tenant sdwan/apnprofiles/example-apnprofiles)"),
+                    "{out}"
+                );
+                let sent = posts_and_puts(&t, "sdwan").join("\n");
+                assert!(sent.contains(&elsewhere), "{sent}");
+                assert!(!sent.contains("hidden meaning"), "{sent}");
+                assert!(sent.contains("given by the user"), "{sent}");
+                assert!(!out.contains("hidden meaning"), "{out}");
+                // The plan masks the form wherever it sits.
+                assert!(!out.contains(&elsewhere), "{out}");
+            }
+        }
+
+        /// Mutation review of item 67.
+        mod rev67_mut {
+            use super::*;
+
+            const GIVEN: &str = "given by the user";
+
+            fn fill_all(snap: &Path) -> String {
+                let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+                let text = std::fs::read_to_string(&file).unwrap();
+                let filled = text.replace(": \"\"", &format!(": \"{GIVEN}\""));
+                assert_ne!(filled, text, "the control: a value was filled in\n{text}");
+                std::fs::write(&file, &filled).unwrap();
+                text
+            }
+
+            /// An update whose one secret came from the file is planned
+            /// although the tenant's object holds that secret, and the
+            /// request carries the text. Without the value it is not
+            /// planned.
+            #[test]
+            fn rev67_mut_an_update_is_sent_with_the_secret_the_file_gave() {
+                let base = Scratch::new("rev67-mut-update");
+                let source: Vec<Edit> = vec![(
+                    "apnprofiles",
+                    Box::new(|items| {
+                        for item in items.iter_mut() {
+                            set(item, "description", json!("changed in the source"));
+                        }
+                    }),
+                )];
+                let snap = exported(&base, "sdwan", &source);
+                let (importer, _t) = lab("sdwan", &[]);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                assert!(
+                    !out.contains("update tenant sdwan/apnprofiles/example-apnprofiles"),
+                    "the control: without a value nothing is planned\n{out}"
+                );
+                let asked = fill_all(&snap);
+                assert_eq!(
+                    asked,
+                    "tenant sdwan/apnprofiles/example-apnprofiles/password: \"\"\n"
+                );
+                let (importer, t) = lab("sdwan", &[]);
+                t.respond_api(
+                    "sdwan",
+                    200,
+                    r#"{"id": "a-1", "_etag": 3, "name": "example-apnprofiles",
+                        "password": null}"#,
+                )
+                .respond_api("sdwan", 200, r#"{"id": "a-1", "_etag": 4}"#);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                has(
+                    &out,
+                    &["update tenant sdwan/apnprofiles/example-apnprofiles\n"],
+                );
+                assert!(!out.contains(GIVEN), "{out}");
+                let sent = writes_after(&t, "sdwan", listings("sdwan", &[]));
+                let update = sent
+                    .iter()
+                    .find(|(method, _, _)| *method == Method::Put)
+                    .expect("an update");
+                assert_eq!(update.2["description"], "changed in the source");
+                assert_eq!(update.2["password"], GIVEN, "{:?}", update.2);
+            }
+
+            /// A new object whose URL holds a credential (the placeholder
+            /// in a snapshot) is not created, although no secret path of
+            /// it holds a value.
+            #[test]
+            fn rev67_mut_a_new_object_with_a_credential_in_its_url_is_not_created() {
+                let base = Scratch::new("rev67-mut-url");
+                let snap = exported(&base, "adns", &[]);
+                let tenant: Vec<Edit> = vec![(
+                    "edls",
+                    Box::new(|items| {
+                        items.retain(|item| item["name"] != "example-userinfo-edl");
+                    }),
+                )];
+                let (importer, _t) = lab("adns", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                has(
+                    &out,
+                    &["? tenant adns/edls/example-userinfo-edl: it holds a secret"],
+                );
+                assert!(
+                    !out.contains("create tenant adns/edls/example-userinfo-edl"),
+                    "{out}"
+                );
+            }
+
+            fn psk_with_passphrase() -> Vec<Edit> {
+                vec![(
+                    "ipsecprofiles",
+                    Box::new(|items| {
+                        set(
+                            &mut items[0],
+                            "authentication",
+                            json!({"type": "psk", "secret": null, "local_id": "dn",
+                                "x509Objects": {"passphrase": "listed"}}),
+                        )
+                    }),
+                )]
+            }
+
+            /// The file gives the secrets the snapshot holds as the
+            /// placeholder and nothing else: a value written into the
+            /// file for the place of the key scmuggler makes anew does
+            /// not replace the made key.
+            #[test]
+            fn rev67_mut_the_file_never_replaces_the_key_scmuggler_makes() {
+                let base = Scratch::new("rev67-mut-made");
+                let snap = exported(&base, "sdwan", &psk_with_passphrase());
+                let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(|items| items.clear()))];
+                let (importer, _t) = lab("sdwan", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                let place = "tenant sdwan/ipsecprofiles/example-ipsecprofiles/authentication";
+                let asked = fill_all(&snap);
+                assert_eq!(asked, format!("{place}.x509Objects.passphrase: \"\"\n"));
+                let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+                std::fs::write(
+                    &file,
+                    format!(
+                        "{place}.secret: \"the file key\"\n\
+                         {place}.x509Objects.passphrase: \"{GIVEN}\"\n"
+                    ),
+                )
+                .unwrap();
+                let (importer, t) = lab("sdwan", &tenant);
+                t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                    .respond_api("sdwan", 201, r#"{"id": "p-1", "_etag": 1}"#);
+                passwords_into(Some(&base.join("out")));
+                std::fs::create_dir_all(base.join("out")).unwrap();
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                passwords_into(None);
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+                let create = sent
+                    .iter()
+                    .find(|(method, _, _)| *method == Method::Post)
+                    .expect("a create");
+                let auth = &create.2["authentication"];
+                assert_eq!(auth["x509Objects"]["passphrase"], GIVEN, "{auth:?}");
+                let key = crate::http::base64_decode(auth["secret"].as_str().unwrap_or_default())
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .unwrap_or_default();
+                assert!(snapshot::is_new_password(&Value::from(key)), "{auth:?}");
+                assert!(
+                    !crate::json::to_string(&create.2).contains("the file key"),
+                    "{auth:?}"
+                );
+            }
+
+            /// The note about `null` secret fields is for a new object of
+            /// a collection without a secret scmuggler makes: it counts
+            /// the fields, and a new IPsec profile, whose `null` key is
+            /// replaced by a made one, gets none.
+            #[test]
+            fn rev67_mut_a_new_object_with_null_secret_fields_gets_a_note_that_counts_them() {
+                let base = Scratch::new("rev67-mut-nulls");
+                let source: Vec<Edit> = vec![(
+                    "deviceidprofiles",
+                    Box::new(|items| {
+                        for item in items.iter_mut() {
+                            let v3 = item.get_mut("v3_config").unwrap();
+                            for key in [
+                                "snmp_privacy_password_encrypted",
+                                "snmp_privacy_password",
+                                "snmp_auth_password_encrypted",
+                                "snmp_auth_password",
+                            ] {
+                                set(v3, key, Value::Null);
+                            }
+                        }
+                    }),
+                )];
+                let snap = exported(&base, "sdwan", &source);
+                let tenant: Vec<Edit> = vec![("deviceidprofiles", Box::new(|items| items.clear()))];
+                let (importer, _t) = lab("sdwan", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                assert!(!out.contains("the snapshot holds no value at"), "{out}");
+                fill_all(&snap);
+                let (importer, _t) = lab("sdwan", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                has(
+                    &out,
+                    &[
+                        "create tenant sdwan/deviceidprofiles/example-deviceidprofiles",
+                        "? tenant sdwan/deviceidprofiles/example-deviceidprofiles: the snapshot \
+                         holds no value at 4 secret field(s) of it",
+                    ],
+                );
+                // A new IPsec profile with a pre-shared key.
+                let base = Scratch::new("rev67-mut-nulls-ipsec");
+                let psk: Vec<Edit> = vec![(
+                    "ipsecprofiles",
+                    Box::new(|items| {
+                        set(
+                            &mut items[0],
+                            "authentication",
+                            json!({"type": "psk", "secret": null, "local_id": "dn"}),
+                        )
+                    }),
+                )];
+                let snap = exported(&base, "sdwan", &psk);
+                let tenant: Vec<Edit> = vec![("ipsecprofiles", Box::new(|items| items.clear()))];
+                let (importer, _t) = lab("sdwan", &tenant);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                has(
+                    &out,
+                    &["create tenant sdwan/ipsecprofiles/example-ipsecprofiles"],
+                );
+                assert!(!out.contains("the snapshot holds no value at"), "{out}");
+            }
         }
 
         /// A stack is created after the set it holds, with the id the
@@ -33235,6 +34104,44 @@ mod tests {
             assert!(text.contains("+private_key: <secret>"), "{text}");
             let certs = collection_named("certificates").1;
             assert!(client::write_refusal(certs, "Shared", trust).is_none());
+        }
+
+        /// Mutation review of item 67. A certificate that an IKE gateway
+        /// authenticates with is used with its key, so the terminal is
+        /// asked for its key file.
+        #[test]
+        fn rev67_mut_the_certificate_of_an_ike_gateway_is_asked_for() {
+            let dir = Scratch::new("rev67-mut-ike");
+            let path = file(&dir, "gw.key", &format!("{PLAIN}\n"));
+            let f = "Shared";
+            let cert = |n: u32, name: &str| with(named(n, name, f), json!({"public_key": PEM}));
+            let files: Files = vec![
+                (
+                    f,
+                    "certificates",
+                    vec![cert(1, "gw-cert"), cert(2, "spare")],
+                ),
+                (
+                    f,
+                    "ike-gateways",
+                    vec![json!({"id": (id(3)), "name": "gw", "folder": f,
+                        "authentication": {"certificate": {"local_certificate":
+                            {"local_certificate_name": "gw-cert"}}}})],
+                ),
+            ];
+            let wanted = snap(&[f], files);
+            let mut plan = planned(&live(&[f], Vec::new()), &wanted);
+            let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+            let mut notices = Vec::new();
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
+            assert_eq!(got, 1);
+            let asked = String::from_utf8(notices).unwrap();
+            assert!(
+                asked.contains("Shared/certificates/gw-cert is used with its private key"),
+                "{asked}"
+            );
+            assert!(!asked.contains("spare"), "{asked}");
+            assert_eq!(body_of(&plan, "gw-cert")["private_key"], PLAIN);
         }
 
         /// An empty answer leaves the certificate without a key, and

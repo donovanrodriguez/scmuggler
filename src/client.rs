@@ -239,6 +239,11 @@ pub struct Collection {
     /// The API knows a folder by the name the folders listing gives it
     /// (`Prisma Access`) and not by its config name (`Shared`).
     pub listed_folder_name: bool,
+    /// Statuses that mean the folder has no such config, seen live for
+    /// this collection alone (HTTP 500 for the mobile user locations of a
+    /// tenant whose mobile users are not set up). Any other collection
+    /// fails on them.
+    pub unset_statuses: &'static [u16],
     /// Page size for this collection in place of the default.
     pub page_size: Option<usize>,
     /// True when the API moves a rule of this rulebase with
@@ -267,6 +272,12 @@ pub struct Collection {
     /// snippet: a snippet's listing repeats the whole predefined catalog,
     /// which takes minutes per snippet (the two on-request collections).
     pub folders_only: bool,
+    /// The snippet whose listing is the predefined catalog that every
+    /// folder lists in front of its own objects (`predefined-snippet` for
+    /// `applications`, seen live on 2026-12-25). A folder is then read
+    /// from the offset the catalog ends at, so the catalog is never paged,
+    /// and the collection is part of the default set.
+    pub catalog: Option<&'static str>,
     /// True when a create stores the entry under a name the server makes
     /// up, whatever `name` the body holds (seen live for the mobile-agent
     /// authentication settings). `import` then plans no create, because
@@ -289,6 +300,11 @@ pub struct Collection {
 impl Collection {
     const fn folders_only(mut self) -> Self {
         self.folders_only = true;
+        self
+    }
+
+    const fn after_catalog(mut self, snippet: &'static str) -> Self {
+        self.catalog = Some(snippet);
         self
     }
 
@@ -437,6 +453,11 @@ impl Collection {
 
     const fn by_listed_folder_name(mut self) -> Self {
         self.listed_folder_name = true;
+        self
+    }
+
+    const fn unset_answers(mut self, statuses: &'static [u16]) -> Self {
+        self.unset_statuses = statuses;
         self
     }
 
@@ -1004,6 +1025,12 @@ pub struct Keyed {
 /// with PAN-OS semantics.
 pub const KEY_USERS: &[(&str, &str)] = &[
     ("tls-service-profiles", "certificate"),
+    // An IKE gateway that authenticates with a certificate signs with
+    // its key.
+    (
+        "ike-gateways",
+        "authentication.certificate.local_certificate.local_certificate_name",
+    ),
     (
         "decryption-rules",
         "type.ssl_inbound_inspection.certificates",
@@ -1147,6 +1174,7 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         writes: Writes::Allowed,
         drop_predefined: false,
         listed_folder_name: false,
+        unset_statuses: &[],
         page_size: None,
         movable: false,
         content_key: None,
@@ -1156,6 +1184,7 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         folder_in: FolderIn::Body,
         bound_to: &[],
         folders_only: false,
+        catalog: None,
         server_named: false,
         unsent_when_empty: &[],
         unique_in_line: &[],
@@ -2148,6 +2177,10 @@ pub const SHAPED_PATHS: &[Collection] = &[
         "/config/mobile-agent/v1/locations",
     )
     .object()
+    // Seen live on 2026-12-25: a tenant whose mobile users are not set up
+    // answers HTTP 500 `An internal server error occurred` here, while its
+    // other mobile-agent listings answer.
+    .unset_answers(&[500])
     .folder_in(FolderIn::Query),
     mobile_agent(
         "mobile-agent-global-settings",
@@ -2218,7 +2251,8 @@ pub const ON_REQUEST_PATHS: &[Collection] = &[
         page_size: Some(1000),
         ..collection("applications", "/config/objects/v1/applications")
     }
-    .folders_only(),
+    .folders_only()
+    .after_catalog("predefined-snippet"),
     Collection {
         drop_predefined: true,
         page_size: Some(1000),
@@ -2233,12 +2267,18 @@ pub const ON_REQUEST_PATHS: &[Collection] = &[
 
 /// The collections a run without `--collection` reads, in rank order.
 pub fn default_collections() -> impl Iterator<Item = &'static Collection> {
-    EXPORT_PATHS.iter().chain(SHAPED_PATHS)
+    EXPORT_PATHS
+        .iter()
+        .chain(SHAPED_PATHS)
+        .chain(ON_REQUEST_PATHS.iter().filter(|c| c.catalog.is_some()))
 }
 
 /// Every collection the tool knows, in rank order.
 pub fn all_collections() -> impl Iterator<Item = &'static Collection> {
-    default_collections().chain(ON_REQUEST_PATHS)
+    EXPORT_PATHS
+        .iter()
+        .chain(SHAPED_PATHS)
+        .chain(ON_REQUEST_PATHS)
 }
 
 /// The collection named `name` and its dependency rank.
@@ -2289,20 +2329,30 @@ pub fn select_collections(names: &[String]) -> Result<Vec<&'static Collection>, 
     let mut wanted = vec![false; all_collections().count()];
     for name in names {
         if name == DEFAULT_SET {
-            wanted[..default_collections().count()].fill(true);
+            for c in default_collections() {
+                if let Some((i, _)) = collection_named(c.name) {
+                    wanted[i] = true;
+                }
+            }
             continue;
         }
         match collection_named(name) {
             Some((i, _)) => wanted[i] = true,
             None => {
-                let list =
-                    |cs: &[Collection]| cs.iter().map(|c| c.name).collect::<Vec<_>>().join(", ");
                 return Err(format!(
                     "`{}` is not a collection. `{DEFAULT_SET}` stands for these: {}. Read \
                      only when named: {}",
                     crate::text::printable(name),
-                    [list(EXPORT_PATHS), list(SHAPED_PATHS)].join(", "),
-                    list(ON_REQUEST_PATHS),
+                    default_collections()
+                        .map(|c| c.name)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    ON_REQUEST_PATHS
+                        .iter()
+                        .filter(|c| c.catalog.is_none())
+                        .map(|c| c.name)
+                        .collect::<Vec<_>>()
+                        .join(", "),
                 ));
             }
         }
@@ -2609,6 +2659,9 @@ pub struct ScmClient {
     /// Answers to the first page of list requests, by URL, fetched ahead
     /// by `prefetch`. `send_to` takes an answer from here once.
     prefetched: std::collections::HashMap<String, Result<Response, HttpError>>,
+    /// The size of the predefined catalog of each collection that has one
+    /// (`Collection::catalog`), asked once per run.
+    catalogs: std::collections::HashMap<&'static str, usize>,
     page_size: usize,
     max_pages: usize,
     /// Page size for tenant-level APIs in place of `TenantApi::page_size`.
@@ -2719,6 +2772,7 @@ impl ScmClient {
             reading: false,
             jobs: DEFAULT_JOBS,
             prefetched: std::collections::HashMap::new(),
+            catalogs: std::collections::HashMap::new(),
             page_size: PAGE_SIZE,
             max_pages: MAX_PAGES,
             tenant_page_size: None,
@@ -2893,12 +2947,29 @@ impl ScmClient {
         let token = self.auth.token(self.transport.as_ref())?;
         let urls: Vec<String> = listings
             .iter()
+            // A folder listing behind a predefined catalog starts where
+            // the catalog ends, which is not known before the first one.
+            .filter(|(c, container)| {
+                c.catalog.is_none()
+                    || matches!(container, Container::Snippet(_))
+                    || self.catalogs.contains_key(c.name)
+            })
             .map(|(c, container)| {
                 let size = c.page_size.unwrap_or(self.page_size).to_string();
                 let mut query = vec![container.pair()];
                 query.extend_from_slice(c.query);
+                let from = match (c.catalog, container) {
+                    (Some(_), Container::Folder(_)) => self
+                        .catalogs
+                        .get(c.name)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(1),
+                    _ => 0,
+                }
+                .to_string();
                 if c.answer == Answer::Paged {
-                    query.extend([("limit", size.as_str()), ("offset", "0")]);
+                    query.extend([("limit", size.as_str()), ("offset", from.as_str())]);
                 }
                 format!("{BASE_URL}{}?{}", c.path, http::encode_pairs(&query))
             })
@@ -2966,11 +3037,81 @@ impl ScmClient {
         }
         let mut query = vec![container.pair()];
         query.extend_from_slice(collection.query);
-        let listed = self.list_paged(collection.path, &query);
+        let listed = match (collection.catalog, container) {
+            (Some(snippet), Container::Folder(_)) => {
+                self.list_after_catalog(collection, snippet, &query)
+            }
+            _ => self.list_paged(collection.path, &query),
+        };
         self.page_size = usual;
         match listed {
             Ok(items) if is_count_only(&items) => Err(unavailable("a count and no rules")),
             other => other,
+        }
+    }
+
+    /// How many entries the predefined catalog of `collection` has: the
+    /// `total` of the listing of the snippet that holds it, asked once per
+    /// run with a page of one.
+    fn catalog_size(
+        &mut self,
+        collection: &Collection,
+        snippet: &str,
+    ) -> Result<usize, ClientError> {
+        if let Some((_, size)) = self.catalogs.iter().find(|(n, _)| **n == collection.name) {
+            return Ok(*size);
+        }
+        let query = [("snippet", snippet), ("limit", "1"), ("offset", "0")];
+        // A tenant that does not answer this as the lab did (a refusal, or
+        // no total) gets its folders listed whole, as before item 68.
+        let size = match self.get_json(collection.path, &query) {
+            Ok(body) => body
+                .get("total")
+                .and_then(Value::as_u64)
+                .and_then(|total| usize::try_from(total).ok())
+                .unwrap_or(0),
+            Err(
+                ClientError::Status { .. }
+                | ClientError::SnippetUnavailable { .. }
+                | ClientError::FolderUnavailable { .. }
+                | ClientError::InvalidJson { .. },
+            ) => 0,
+            Err(e) => return Err(e),
+        };
+        if let Some((_, c)) = collection_named(collection.name) {
+            self.catalogs.insert(c.name, size);
+        }
+        Ok(size)
+    }
+
+    /// Lists a folder's objects of a collection whose listing starts with
+    /// a predefined catalog (seen live for `applications`: the 5,630
+    /// catalog entries come first and the folder's own objects after
+    /// them). The listing is read from the offset the catalog ends at.
+    /// When what comes from there is not exactly the rest of the listing,
+    /// or holds a catalog entry, the layout is another one and the whole
+    /// listing is read as before.
+    fn list_after_catalog(
+        &mut self,
+        collection: &Collection,
+        snippet: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Vec<Value>, ClientError> {
+        let size = self.catalog_size(collection, snippet)?;
+        if size == 0 {
+            return self.list_paged(collection.path, query);
+        }
+        // The read starts at the last entry of the catalog, which proves
+        // where the catalog ends in this folder: the first item must be a
+        // catalog entry and no later one may be.
+        let shipped = |i: &Value| i.get("snippet").and_then(Value::as_str) == Some(snippet);
+        match self.list_paged_from(collection.path, query, &|_| false, size - 1) {
+            Ok(mut rest) if rest.first().is_some_and(shipped) && !rest[1..].iter().any(shipped) => {
+                rest.remove(0);
+                Ok(rest)
+            }
+            Ok(_) | Err(ClientError::Pagination { .. }) => self.list_paged(collection.path, query),
+            Err(e) => Err(e),
         }
     }
 
@@ -2996,7 +3137,14 @@ impl ScmClient {
         };
         let mut query = vec![container.pair()];
         query.extend_from_slice(collection.query);
-        let resp = self.send(Method::Get, path, &query, None)?;
+        let resp = match self.send(Method::Get, path, &query, None) {
+            Err(ClientError::Status { status, .. })
+                if collection.unset_statuses.contains(&status) =>
+            {
+                return Ok(Vec::new());
+            }
+            other => other?,
+        };
         // A tenant without the settings object answers HTTP 204 with no body
         // (seen live on 2026-12-18 for `auto-vpn-settings` in `All`), where
         // another answers an empty object: the folder has none.
@@ -3020,6 +3168,10 @@ impl ScmClient {
                 Some(i) => Err(invalid(format!("item {i} of the list is not an object"))),
                 None => Ok(items),
             },
+            // A tenant without the settings answers an empty object where
+            // another answers a list of one (seen live on 2026-12-25 for the
+            // mobile user infrastructure settings).
+            (Answer::Bare, Value::Object(fields)) if fields.is_empty() => Ok(Vec::new()),
             _ => Err(invalid("the response is not an array".to_string())),
         }
     }
@@ -3067,6 +3219,19 @@ impl ScmClient {
         base: &[(&str, &str)],
         absent: &dyn Fn(u16) -> bool,
     ) -> Result<Vec<Value>, ClientError> {
+        self.list_paged_from(path, base, absent, 0)
+    }
+
+    /// `list_paged_in` from the offset `start` on: the items the listing
+    /// holds from there to its end. A listing whose total is below `start`,
+    /// or that gives no total, is a pagination error when `start` is not 0.
+    fn list_paged_from(
+        &mut self,
+        path: &str,
+        base: &[(&str, &str)],
+        absent: &dyn Fn(u16) -> bool,
+        start: usize,
+    ) -> Result<Vec<Value>, ClientError> {
         let fail = |msg: String| ClientError::Pagination {
             path: path.to_string(),
             msg,
@@ -3076,7 +3241,7 @@ impl ScmClient {
         let mut first_total: Option<u64> = None;
         let mut seen_ids = std::collections::HashSet::new();
         for _ in 0..self.max_pages {
-            let offset = items.len();
+            let offset = start.saturating_add(items.len());
             let limit = self.page_size.to_string();
             let off = offset.to_string();
             let mut query = base.to_vec();
@@ -3116,6 +3281,12 @@ impl ScmClient {
                     )))
                 }
                 _ => {}
+            }
+            if start > 0 && total.is_none_or(|t| t < start as u64) {
+                return Err(fail(format!(
+                    "asked from offset {start} on, and the listing does not say that it holds \
+                     that many items"
+                )));
             }
             if let Some(echoed) = body.get("offset").and_then(Value::as_u64) {
                 if echoed != offset as u64 {
@@ -3169,16 +3340,16 @@ impl ScmClient {
             let got = page.len();
             items.extend_from_slice(&page);
             if let Some(t) = total {
-                if items.len() as u64 > t {
+                if (start.saturating_add(items.len())) as u64 > t {
                     return Err(fail(format!(
                         "{} items arrived by offset {offset}, more than the total of {t}; the \
                          count is stale and more pages may exist, so retry",
-                        items.len()
+                        start.saturating_add(items.len())
                     )));
                 }
             }
             let done = match total {
-                Some(total) => items.len() as u64 >= total,
+                Some(total) => (start.saturating_add(items.len())) as u64 >= total,
                 None => got < self.page_size,
             };
             if done {
@@ -4643,6 +4814,7 @@ impl ScmClient {
         if c.whole_schema {
             self.fill_schema(api, c, parent, &mut body)?;
         }
+        self.decode_given(c, &mut body);
         // A secret scmuggler made goes out in the encoding the request
         // wants; the plan and the passwords file hold the secret itself.
         if let Some(new) = c.new_secret.filter(|new| new.base64) {
@@ -4653,13 +4825,9 @@ impl ScmClient {
             if let Some(encoded) = encoded {
                 // Neither form may show in a server answer that quotes
                 // the request.
-                self.also_hidden = new
-                    .made(&body)
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .into_iter()
-                    .chain([encoded.clone()])
-                    .collect();
+                let made = new.made(&body).and_then(Value::as_str).map(str::to_string);
+                self.also_hidden
+                    .extend(made.into_iter().chain([encoded.clone()]));
                 new.set(&mut body, Value::from(encoded));
             }
         }
@@ -4668,6 +4836,24 @@ impl ScmClient {
         let base = api.base_url;
         let resp = self.send_with(base, Method::Post, &path, &[], Some(&sent), &headers)?;
         tenant_reply(c, c.create_reply, Method::Post, &path, &resp)
+    }
+
+    /// Turns the secrets of a tenant-level body that are in the plain form
+    /// (values of the file of missing secrets) into their text, at the
+    /// collection's secret paths alone, and keeps each text out of a
+    /// server answer that quotes the request.
+    fn decode_given(&mut self, c: &TenantCollection, body: &mut Value) {
+        let mut given = false;
+        crate::snapshot::each_secret_mut(body, c.secrets, &[], &mut |_, value| {
+            let text = crate::snapshot::plain_text(value)?;
+            given = true;
+            Some(Value::from(text))
+        });
+        // The texts, and the credential parts of a URL among them.
+        if given {
+            self.also_hidden
+                .extend(crate::snapshot::secrets_to_hide(body, c.secrets));
+        }
     }
 
     /// Adds to a create body the keys that a listed object of the
@@ -4844,6 +5030,7 @@ impl ScmClient {
             merged.insert(c.id_key.to_string(), Value::from(id));
             body = Value::Object(merged);
         }
+        self.decode_given(c, &mut body);
         let sent = wrapped(c, body.clone());
         if let Some(header) = c.etag {
             let read = format!("{list_path}/{}", id_segment(c, id)?);
@@ -5855,6 +6042,12 @@ pub(crate) fn queue_shaped(
             None => t.respond_shaped_for(c.name, 200, &answer_of(c, &[])),
         };
     }
+    for c in ON_REQUEST_PATHS.iter().filter(|c| c.catalog.is_some()) {
+        match refusal {
+            Some(body) => t.respond_catalog(400, body),
+            None => t.respond_catalog(200, &answer_of(c, &[])),
+        };
+    }
 }
 
 #[cfg(test)]
@@ -5928,6 +6121,42 @@ mod tests {
                 ClientError::InvalidJson { .. }
             ));
         }
+    }
+
+    /// A tenant whose mobile users are not set up answers the
+    /// infrastructure settings with an empty object in place of a list and
+    /// the locations with HTTP 500 (seen live on 2026-12-25): both hold
+    /// nothing. Any other collection still fails on a 500.
+    #[test]
+    fn a_tenant_without_mobile_users_holds_no_infrastructure_settings_or_locations() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(&t, 200);
+        let infra = super::collection_named("mobile-agent-infrastructure-settings")
+            .unwrap()
+            .1;
+        t.respond_shaped_for(infra.name, 200, "{}");
+        assert!(c.list_collection(infra, "Mobile Users").unwrap().is_empty());
+        let locations = super::collection_named("mobile-agent-locations").unwrap().1;
+        assert_eq!(locations.unset_statuses, [500]);
+        t.respond_shaped_for(locations.name, 500, r#"{"_errors": []}"#);
+        assert!(c
+            .list_collection(locations, "Mobile Users")
+            .unwrap()
+            .is_empty());
+        let only: Vec<&str> = super::all_collections()
+            .filter(|c| !c.unset_statuses.is_empty())
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(only, ["mobile-agent-locations"]);
+        let global = super::collection_named("mobile-agent-global-settings")
+            .unwrap()
+            .1;
+        t.respond_shaped_for(global.name, 500, r#"{"_errors": []}"#);
+        assert!(matches!(
+            c.list_collection(global, "Mobile Users").unwrap_err(),
+            ClientError::Status { status: 500, .. }
+        ));
     }
 
     /// A one-object collection that a tenant answers with HTTP 204 and no
@@ -6156,9 +6385,10 @@ mod tests {
 
             let t = FakeTransport::default();
             t.respond(200, &token_body("tok-1", 900));
-            match SHAPED_PATHS.iter().any(|s| s.name == name) {
-                true => t.respond_shaped(200, &body),
-                false => t.respond(200, &body),
+            match (c.catalog, SHAPED_PATHS.iter().any(|s| s.name == name)) {
+                (Some(_), _) => t.respond_catalog(200, &body),
+                (None, true) => t.respond_shaped(200, &body),
+                (None, false) => t.respond(200, &body),
             };
             let items = client(&t, 200).list_collection(c, "Shared").unwrap();
 
@@ -6167,7 +6397,13 @@ mod tests {
                 items.iter().all(|i| c.key_of(i).is_some()),
                 "{name}: every item has what identifies it"
             );
-            let requests = t.all_requests();
+            // A collection behind a predefined catalog asks for the size
+            // of the catalog first.
+            let requests: Vec<_> = t
+                .all_requests()
+                .into_iter()
+                .filter(|r| !r.url.contains("?snippet="))
+                .collect();
             assert_eq!(requests.len(), 2, "{name}: one page is enough");
             assert!(requests[1].url.contains(&format!("{path}?folder=Shared")));
             assert_eq!(
@@ -7612,29 +7848,44 @@ mod tests {
         let t = FakeTransport::default();
         t.respond(200, &token_body("tok-1", 900));
         let (mut c, workers) = client_with_workers(&t, 1);
+        // The size of the catalog is asked once, by the first listing;
+        // from then on a folder listing is fetched ahead from that offset.
+        t.catalog_of(2);
+        assert!(c
+            .list_collection(of("applications"), "All")
+            .unwrap()
+            .is_empty());
         c.prefetch(&[(of("applications"), "Shared"), (of("tags"), "Shared")])
             .unwrap();
         let seen = workers.seen.lock().unwrap().clone();
         assert!(
             seen[0]
                 .0
-                .ends_with("/applications?folder=Shared&limit=1000&offset=0"),
+                .ends_with("/applications?folder=Shared&limit=1000&offset=1"),
             "{seen:?}"
         );
         assert!(
             seen[1].0.ends_with("/tags?folder=Shared&limit=2&offset=0"),
             "{seen:?}"
         );
-        // The kept answer is found again under that URL: the worker's page
-        // of two items with a total of three is taken, and the next page is
-        // then asked for in order.
-        t.respond(200, &page_with_total(&["later"], 3));
+        // The kept answer is found again under that URL. The worker's page
+        // does not start with a catalog entry, so the layout is not the
+        // one seen and the folder is listed whole, with one more request.
+        let asked = t.catalog_requests().len();
         let apps = c.list_collection(of("applications"), "Shared").unwrap();
-        assert_eq!(apps.len(), 3);
+        assert!(apps.is_empty());
+        assert_eq!(t.requests().len(), 1, "the token");
+        assert_eq!(t.catalog_requests().len(), asked + 1);
+        // The kept first page of an ordinary collection is followed by
+        // its second page, asked for in order.
+        t.respond(200, &page_with_total(&["later"], 3));
+        assert_eq!(c.list_collection(of("tags"), "Shared").unwrap().len(), 3);
         let sent = t.requests();
         assert_eq!(sent.len(), 2, "the token and the second page");
         assert!(
-            sent[1].url.ends_with("&limit=1000&offset=2"),
+            sent[1]
+                .url
+                .ends_with("/tags?folder=Shared&limit=2&offset=2"),
             "{}",
             sent[1].url
         );
@@ -9871,14 +10122,20 @@ mod tests {
                 .collect()
         };
         let default: Vec<&str> = default_collections().map(|c| c.name).collect();
-        assert_eq!(default.len(), EXPORT_PATHS.len() + SHAPED_PATHS.len());
+        assert_eq!(default.len(), EXPORT_PATHS.len() + SHAPED_PATHS.len() + 1);
         assert_eq!(names(&[]), default);
         assert_eq!(names(&["default"]), default);
-        assert!(!default.contains(&"applications"));
+        // Since item 68 the applications are part of the default set, and
+        // the vulnerability signatures are the one collection on request.
+        assert_eq!(default.last(), Some(&"applications"));
+        assert!(!default.contains(&"vulnerability-protection-signatures"));
         assert_eq!(names(&["tags", "addresses", "tags"]), ["addresses", "tags"]);
-        let everything = names(&["applications", "default"]);
+        let everything = names(&["vulnerability-protection-signatures", "default"]);
         assert_eq!(everything.len(), default.len() + 1);
-        assert_eq!(everything.last(), Some(&"applications"));
+        assert_eq!(
+            everything.last(),
+            Some(&"vulnerability-protection-signatures")
+        );
         assert_eq!(names(&["applications"]), ["applications"]);
     }
 
@@ -9908,18 +10165,371 @@ mod tests {
         assert_eq!(tags.folder_query("Shared", Some("Prisma Access")), "Shared");
     }
 
+    /// Seen live on 2026-12-25: a folder lists the 5,630 entries of the
+    /// predefined application catalog first and its own applications after
+    /// them, and the listing of the snippet `predefined-snippet` gives the
+    /// size of the catalog. A folder is read from that offset, so the
+    /// catalog is never paged. A listing of another layout is read whole.
+    #[test]
+    fn a_folder_behind_a_predefined_catalog_is_read_from_where_the_catalog_ends() {
+        let (_, apps) = super::collection_named("applications").unwrap();
+        assert_eq!(apps.catalog, Some("predefined-snippet"));
+        let own = |name: &str| json!({"id": name, "name": name, "folder": "F"});
+        let shipped =
+            |name: &str| json!({"name": name, "folder": "All", "snippet": "predefined-snippet"});
+        let page = |data: Vec<Value>, offset: u64, total: u64| {
+            json!({"data": data, "limit": 1000, "offset": offset, "total": total}).to_string()
+        };
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.catalog_of(5630);
+        let mut c = client(&t, 200);
+
+        // The rest of the listing is the folder's own two applications.
+        t.respond_catalog(
+            200,
+            &page(vec![shipped("last"), own("a"), own("b")], 5629, 5632),
+        );
+        let listed = c.list_collection(apps, "F").unwrap();
+        assert_eq!(listed, [own("a"), own("b")]);
+        let asked = t.catalog_requests();
+        assert_eq!(asked.len(), 1);
+        assert!(
+            asked[0]
+                .url
+                .ends_with("/applications?folder=F&limit=1000&offset=5629"),
+            "{}",
+            asked[0].url
+        );
+
+        // A folder without applications of its own: one request, no item.
+        t.respond_catalog(200, &page(vec![shipped("last")], 5629, 5630));
+        assert!(c.list_collection(apps, "G").unwrap().is_empty());
+        assert_eq!(t.catalog_requests().len(), 2);
+        // The size of the catalog was asked once.
+        let sizes = t
+            .all_requests()
+            .iter()
+            .filter(|r| r.url.contains("snippet=predefined-snippet"))
+            .count();
+        assert_eq!(sizes, 1);
+
+        // A catalog entry behind the catalog's size: the layout is not the
+        // one seen, so the whole listing is read.
+        t.respond_catalog(
+            200,
+            &page(vec![shipped("w"), shipped("x"), own("a")], 5629, 5632),
+        );
+        t.respond_catalog(200, &page(vec![own("a"), shipped("x")], 0, 2));
+        let listed = c.list_collection(apps, "H").unwrap();
+        assert_eq!(listed, [own("a"), shipped("x")]);
+        let asked = t.catalog_requests();
+        assert!(asked[3].url.ends_with("&offset=0"), "{}", asked[3].url);
+
+        // A listing shorter than the catalog is read whole too.
+        t.respond_catalog(200, &page(Vec::new(), 5629, 1));
+        t.respond_catalog(200, &page(vec![own("only")], 0, 1));
+        assert_eq!(c.list_collection(apps, "I").unwrap(), [own("only")]);
+
+        // More items than the listing says it holds is still an error of
+        // the whole read, never a short list.
+        t.respond_catalog(
+            200,
+            &page(vec![shipped("last"), own("a"), own("b")], 5629, 5631),
+        );
+        t.respond_catalog(200, &page(vec![own("a"), own("b")], 0, 5631));
+        assert!(matches!(
+            c.list_collection(apps, "J").unwrap_err(),
+            ClientError::Pagination { .. }
+        ));
+
+        // A refusal of the folder is the refusal it was.
+        t.respond_catalog(400, FOLDER_MISSING_PRISMA);
+        assert!(matches!(
+            c.list_collection(apps, "K").unwrap_err(),
+            ClientError::FolderUnavailable { .. }
+        ));
+
+        // The signatures have no such snippet and stay on request.
+        let (_, signatures) =
+            super::collection_named("vulnerability-protection-signatures").unwrap();
+        assert_eq!(signatures.catalog, None);
+        assert!(default_collections().all(|c| c.name != signatures.name));
+    }
+
+    /// The size of the catalog is asked once per run. When a content
+    /// update takes entries out of the catalog afterwards, a folder's own
+    /// applications start before the offset that was kept, and a read
+    /// from that offset holds no catalog entry and ends at the total, so
+    /// nothing shows that the first of them were skipped.
+    #[test]
+    fn rev68_bug_own_applications_are_lost_when_the_catalog_shrank_after_its_size_was_asked() {
+        let (_, apps) = super::collection_named("applications").unwrap();
+        let own = |name: &str| json!({"id": name, "name": name, "folder": "F"});
+        let shipped =
+            |name: &str| json!({"name": name, "folder": "All", "snippet": "predefined-snippet"});
+        let page = |data: Vec<Value>, offset: u64, total: u64| {
+            json!({"data": data, "limit": 1000, "offset": offset, "total": total}).to_string()
+        };
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.catalog_of(3);
+        let mut c = client(&t, 200);
+        // The first folder fixes the size at 3.
+        t.respond_catalog(200, &page(Vec::new(), 3, 3));
+        assert!(c.list_collection(apps, "E").unwrap().is_empty());
+        // The catalog now holds 2 entries, and the folder 3 of its own:
+        // [s1, s2, a, b, c]. From offset 3 the server gives b and c.
+        t.respond_catalog(200, &page(vec![own("b"), own("c")], 3, 5));
+        // What a whole read would give, should the client ask for it.
+        t.respond_catalog(
+            200,
+            &page(
+                vec![shipped("s1"), shipped("s2"), own("a"), own("b"), own("c")],
+                0,
+                5,
+            ),
+        );
+        let listed = c.list_collection(apps, "F").unwrap();
+        let names: Vec<&str> = listed
+            .iter()
+            .filter(|i| i.get("snippet").is_none())
+            .filter_map(|i| i["name"].as_str())
+            .collect();
+        assert_eq!(names, ["a", "b", "c"], "an own application was skipped");
+    }
+
+    /// `applications` is read by default since it is read from where the
+    /// catalog ends, so the error for an unknown name must not list it
+    /// among the collections that are read only when named.
+    #[test]
+    fn rev68_bug_the_unknown_collection_error_says_applications_is_read_only_when_named() {
+        let err = select_collections(&["nope".to_string()]).unwrap_err();
+        let (default, on_request) = err.split_once("Read only when named: ").unwrap();
+        assert!(
+            !on_request.split(", ").any(|n| n == "applications"),
+            "{on_request}"
+        );
+        assert!(default.contains(" applications"), "{default}");
+        let all = select_collections(&[]).unwrap();
+        assert!(all.iter().any(|c| c.name == "applications"));
+    }
+
+    /// Security review of item 68. The size of the catalog comes from
+    /// another request (the snippet listing) than the folder listing it is
+    /// used on, and nothing ties the two together. When the folder lists
+    /// fewer catalog entries than that size (the catalog shrank after the
+    /// size was asked, which is cached for the run, or this folder shows
+    /// fewer catalog entries than the snippet does), the offset lands
+    /// among the folder's own applications. The tail then holds no catalog
+    /// entry and ends at the total, so it passes every check, and the own
+    /// applications before the offset are lost without a word. An import
+    /// would read that as "the tenant has none of them", and a snapshot
+    /// exported this way plans deletes of them later.
+    #[test]
+    fn rev68_sec_a_catalog_smaller_than_its_size_never_loses_own_applications() {
+        let (_, apps) = super::collection_named("applications").unwrap();
+        let own = |name: &str| json!({"id": name, "name": name, "folder": "F"});
+        let shipped =
+            |name: &str| json!({"name": name, "folder": "All", "snippet": "predefined-snippet"});
+        let page = |data: Vec<Value>, offset: u64, total: u64| {
+            json!({"data": data, "limit": 1000, "offset": offset, "total": total}).to_string()
+        };
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        // The snippet said 3 entries; the folder lists 2 and then a, b, c.
+        t.catalog_of(3);
+        let mut c = client(&t, 200);
+        t.respond_catalog(200, &page(vec![own("b"), own("c")], 3, 5));
+        t.respond_catalog(
+            200,
+            &page(
+                vec![shipped("s1"), shipped("s2"), own("a"), own("b"), own("c")],
+                0,
+                5,
+            ),
+        );
+        // An error is fine, and so is the whole listing; a short list that
+        // lacks `a` is not.
+        if let Ok(listed) = c.list_collection(apps, "F") {
+            assert!(
+                listed.iter().any(|i| i["name"] == "a"),
+                "the folder's application `a` is lost without an error: {listed:?}"
+            );
+        }
+    }
+
+    /// Security review of item 68. A catalog size of 2^64-1 (a hostile or
+    /// broken answer) becomes `usize::MAX`, and `start + items.len()` then
+    /// overflows as soon as the folder listing plays along with the same
+    /// total: a panic in a build with overflow checks, and a wrap to
+    /// offset 0 in a release build.
+    #[test]
+    fn rev68_sec_a_huge_catalog_size_does_not_overflow_the_offset() {
+        let (_, apps) = super::collection_named("applications").unwrap();
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.catalog_of(usize::MAX);
+        let mut c = client(&t, 200);
+        let huge = u64::MAX;
+        let body = format!(
+            "{{\"data\": [{{\"id\": \"a\", \"name\": \"a\", \"folder\": \"F\"}}], \
+             \"limit\": 1000, \"offset\": {huge}, \"total\": {huge}}}"
+        );
+        t.respond_catalog(200, &body);
+        t.respond_catalog(
+            200,
+            &json!({"data": [{"id": "a", "name": "a", "folder": "F"}],
+                    "limit": 1000, "offset": 0, "total": 1})
+            .to_string(),
+        );
+        let listed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.list_collection(apps, "F")
+        }));
+        assert!(listed.is_ok(), "the offset arithmetic panicked");
+    }
+
+    /// Control: a catalog that grew after its size was asked puts catalog
+    /// entries behind the offset, and the whole listing is read.
+    #[test]
+    fn rev68_sec_ok_a_catalog_that_grew_is_read_whole() {
+        let (_, apps) = super::collection_named("applications").unwrap();
+        let own = |name: &str| json!({"id": name, "name": name, "folder": "F"});
+        let shipped =
+            |name: &str| json!({"name": name, "folder": "All", "snippet": "predefined-snippet"});
+        let page = |data: Vec<Value>, offset: u64, total: u64| {
+            json!({"data": data, "limit": 1000, "offset": offset, "total": total}).to_string()
+        };
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.catalog_of(2);
+        let mut c = client(&t, 200);
+        t.respond_catalog(200, &page(vec![shipped("s3"), own("a")], 2, 4));
+        let whole = vec![shipped("s1"), shipped("s2"), shipped("s3"), own("a")];
+        t.respond_catalog(200, &page(whole.clone(), 0, 4));
+        assert_eq!(c.list_collection(apps, "F").unwrap(), whole);
+        assert_eq!(t.catalog_requests().len(), 2);
+    }
+
+    /// Control: the tail keeps the paging checks of a full listing. A
+    /// total that changes between the pages of the tail, an id seen twice,
+    /// a missing total, and a server that ignores the offset all end in
+    /// the full read, which fails here, and never in a short list. The
+    /// fallback is one more listing and no loop.
+    #[test]
+    fn rev68_sec_ok_the_tail_keeps_the_paging_checks_and_falls_back_once() {
+        let (_, apps) = super::collection_named("applications").unwrap();
+        let own = |name: &str| json!({"id": name, "name": name, "folder": "F"});
+        let page = |data: Vec<Value>, offset: u64, total: u64| {
+            json!({"data": data, "limit": 2, "offset": offset, "total": total}).to_string()
+        };
+        let refusal = json!({"data": [], "limit": 2, "offset": 7, "total": 9}).to_string();
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.catalog_of(11);
+        let mut c = client(&t, 200);
+        let mut asked = 0;
+        let mut run = |c: &mut ScmClient, tail: Vec<String>| {
+            for body in &tail {
+                t.respond_catalog(200, body);
+            }
+            // The full read gets an answer it must refuse (a wrong offset).
+            t.respond_catalog(200, &refusal);
+            let err = c.list_collection(apps, "F").unwrap_err();
+            assert!(matches!(err, ClientError::Pagination { .. }), "{err}");
+            asked += tail.len() + 1;
+            assert_eq!(t.catalog_requests().len(), asked);
+        };
+        // The total changes on the second page of the tail.
+        run(
+            &mut c,
+            vec![
+                page(vec![own("a"), own("b")], 10, 14),
+                page(vec![own("c"), own("d")], 12, 15),
+            ],
+        );
+        // An id twice.
+        run(
+            &mut c,
+            vec![
+                page(vec![own("a"), own("b")], 10, 14),
+                page(vec![own("b"), own("c")], 12, 14),
+            ],
+        );
+        // No total.
+        run(&mut c, vec![json!({"data": (vec![own("a")])}).to_string()]);
+        // The offset is ignored and not echoed: more items than the total.
+        run(
+            &mut c,
+            vec![json!({"data": (vec![own("a"), own("b")]), "total": 11}).to_string()],
+        );
+        // An empty page before the total is reached.
+        run(&mut c, vec![page(Vec::new(), 10, 12)]);
+    }
+
+    /// Control: a size request without a total, or one the API refuses, is
+    /// an error of the listing and never an empty list. The request holds
+    /// the snippet and a page of one and nothing of the folder.
+    #[test]
+    fn rev68_sec_ok_the_size_request_is_fixed_and_cached_per_client() {
+        let (_, apps) = super::collection_named("applications").unwrap();
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.catalog_of(7);
+        let mut c = client(&t, 200);
+        t.respond_catalog(
+            200,
+            &json!({"data": [], "limit": 1000, "offset": 7, "total": 7}).to_string(),
+        );
+        assert!(c.list_collection(apps, "Secret Folder").unwrap().is_empty());
+        t.respond_catalog(
+            200,
+            &json!({"data": [], "limit": 1000, "offset": 7, "total": 7}).to_string(),
+        );
+        assert!(c.list_collection(apps, "Other").unwrap().is_empty());
+        let sizes: Vec<String> = t
+            .all_requests()
+            .iter()
+            .filter(|r| r.url.contains("snippet="))
+            .map(|r| r.url.clone())
+            .collect();
+        assert_eq!(sizes.len(), 1, "{sizes:?}");
+        assert!(
+            sizes[0].ends_with("/applications?snippet=predefined-snippet&limit=1&offset=0"),
+            "{sizes:?}"
+        );
+        // Another client asks for itself: nothing is shared between two
+        // tenants of one run.
+        let t2 = FakeTransport::default();
+        t2.respond(200, &token_body("tok-2", 900));
+        let mut c2 = client(&t2, 200);
+        t2.respond_catalog(
+            200,
+            &json!({"data": [{"id": "x", "name": "x", "folder": "F"}],
+                    "limit": 1000, "offset": 0, "total": 1})
+            .to_string(),
+        );
+        assert_eq!(c2.list_collection(apps, "F").unwrap().len(), 1);
+        assert!(t2.catalog_requests()[0].url.ends_with("&offset=0"));
+    }
+
     #[test]
     fn a_collection_with_its_own_page_size_is_listed_with_it() {
         let (_, apps) = super::collection_named("applications").unwrap();
         let t = FakeTransport::default();
         t.respond(200, &token_body("tok-1", 900))
-            .respond(200, &api_fixture("applications.json"))
+            .respond_catalog(200, &api_fixture("applications.json"))
             .respond(200, &api_fixture("tags.json"));
         let mut c = client(&t, 200);
         assert_eq!(c.list_collection(apps, "Shared").unwrap().len(), 3);
         let (_, tags) = super::collection_named("tags").unwrap();
         c.list_collection(tags, "Shared").unwrap();
-        let urls: Vec<String> = t.requests()[1..].iter().map(|r| r.url.clone()).collect();
+        let urls: Vec<String> = t
+            .catalog_requests()
+            .iter()
+            .chain(&t.requests()[1..])
+            .map(|r| r.url.clone())
+            .collect();
         assert!(
             urls[0].ends_with("/applications?folder=Shared&limit=1000&offset=0"),
             "{urls:?}"
@@ -14371,6 +14981,118 @@ mod tests {
                 result.is_err() && !wrote,
                 "an update went out with a made key: {result:?}"
             );
+        }
+
+        /// Security review of item 67. A secret the user gave in the file
+        /// of missing secrets goes out as its text, and `decode_given`
+        /// puts the text into `also_hidden`. For a collection whose made
+        /// secret is sent in base64 (the IPsec profiles) the next lines
+        /// of `tenant_create_in` assign `also_hidden` anew, so the given
+        /// text is no longer hidden when the server's refusal echoes it.
+        #[test]
+        fn rev67_sec_a_given_secret_next_to_a_made_key_is_hidden_in_an_echoed_refusal() {
+            let api = &crate::sdwan::SDWAN;
+            let profiles = of(api, "ipsecprofiles");
+            let key = crate::snapshot::new_password(&[7u8; 16]);
+            let given = "holder text the user gave";
+            let t = FakeTransport::default();
+            let refusal = format!(
+                r#"{{"_error": [{{"code": "IPSECCONFIG_X", "message": "certHolder {given} is invalid"}}]}}"#
+            );
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                .respond_api("sdwan", 400, &refusal);
+            let body = json!({"name": "p", "authentication": {
+                "type": "psk",
+                "secret": (key.clone()),
+                "x509Objects": {"certHolder": (crate::snapshot::plain(given))}
+            }});
+            let err = fresh(&t, 2)
+                .tenant_create(api, profiles, &body)
+                .expect_err("the create is refused");
+            let wire = t.api_requests("sdwan");
+            let post = wire
+                .iter()
+                .find(|r| r.method == crate::http::Method::Post)
+                .expect("the create was sent");
+            assert!(
+                String::from_utf8_lossy(&post.body).contains(given),
+                "the control: the request carries the given text"
+            );
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains(given), "{text}");
+        }
+
+        /// Security review of item 67. For folder config the credential
+        /// parts of a sent URL are hidden by themselves in a quoted
+        /// answer (`snapshot::url_secrets`). A tenant-level body gets no
+        /// such treatment: only the whole given text is in `also_hidden`,
+        /// so a refusal that names the password of the given receiver URL
+        /// alone prints it.
+        #[test]
+        fn rev67_sec_the_password_of_a_given_url_is_hidden_in_a_refusal_that_names_it() {
+            let api = crate::scope::api("log-forwarding").unwrap();
+            let profiles = of(api, "https-profiles");
+            let given = "https://logger:hunter2-pass-word@logs.example.com/in";
+            let t = FakeTransport::default();
+            t.respond_api(
+                "log-forwarding",
+                400,
+                r#"{"code": 3, "message": "cannot sign in with hunter2-pass-word", "details": []}"#,
+            );
+            let body = json!({"destination": {
+                "displayName": "p",
+                "uri": (crate::snapshot::plain(given))
+            }});
+            let err = fresh(&t, 2)
+                .tenant_create(api, profiles, &body)
+                .expect_err("the create is refused");
+            let wire = t.api_requests("log-forwarding");
+            let post = wire
+                .iter()
+                .find(|r| r.method == crate::http::Method::Post)
+                .expect("the create was sent");
+            assert!(
+                String::from_utf8_lossy(&post.body).contains(given),
+                "the control: the request carries the given URL"
+            );
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains("hunter2-pass-word"), "{text}");
+        }
+
+        /// Control: a given secret is hidden in a refusal that echoes it,
+        /// for a create and for an update, and a text in the plain form at
+        /// a path that is no secret goes out as it is.
+        #[test]
+        fn rev67_sec_ok_a_given_secret_is_hidden_and_only_secret_paths_are_decoded() {
+            let api = &crate::sdwan::SDWAN;
+            let apn = of(api, "apnprofiles");
+            let given = "apn password of the user";
+            let elsewhere = crate::snapshot::plain("iam.everything");
+            let refusal = format!(r#"{{"_error": [{{"code": "X", "message": "bad {given}"}}]}}"#);
+            let body = json!({"name": "p", "description": (elsewhere.clone()),
+                "password": (crate::snapshot::plain(given))});
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
+                .respond_api("sdwan", 400, &refusal);
+            let err = fresh(&t, 2)
+                .tenant_create(api, apn, &body)
+                .expect_err("the create is refused");
+            let sent: String = t
+                .api_requests("sdwan")
+                .iter()
+                .filter(|r| r.method != crate::http::Method::Get)
+                .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                .collect();
+            assert!(sent.contains(given) && sent.contains(&elsewhere), "{sent}");
+            assert!(!sent.contains("iam.everything"), "{sent}");
+            assert!(!format!("{err} {err:?}").contains(given), "{err}");
+            let t = FakeTransport::default();
+            t.respond_api("sdwan", 200, r#"{"id": "17", "_etag": 4, "name": "p"}"#)
+                .respond_api("sdwan", 400, &refusal);
+            let err = fresh(&t, 2)
+                .tenant_update(api, apn, "17", "p", &body)
+                .expect_err("the update is refused");
+            assert!(!format!("{err} {err:?}").contains(given), "{err}");
         }
 
         /// What `import` never writes is refused by the client too, and

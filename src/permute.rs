@@ -5265,6 +5265,41 @@ mod secrets52 {
         assert!(!kept.join(snapshot::MISSING_SECRETS_FILE).exists());
     }
 
+    /// Mutation review of item 67. A place is needed when a note is about
+    /// its own object. An object the tenant already has gets no place
+    /// because another object, whose label only starts with its label,
+    /// is left out for its secret.
+    #[test]
+    fn rev67_mut_a_note_about_another_object_whose_label_starts_alike_needs_no_place() {
+        let base = Scratch::new("rev67-mut-prefix");
+        let sim = source();
+        let mut second = radius(STORED);
+        second
+            .as_object_mut()
+            .unwrap()
+            .insert("name".to_string(), json!("r2"));
+        sim.seed(RADIUS, Home::folder("Mid"), &second);
+        let kept = base.join("kept");
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, "999", &kept, &[], &[]).unwrap();
+        let target = sim.fork();
+        target.edit(|objects| {
+            objects.retain(|o| o.value.get("name").and_then(Value::as_str) != Some("r2"));
+        });
+        let plan = import_into(&target, &kept, false);
+        assert!(plan.result.is_ok(), "{:?}", plan.result);
+        assert!(
+            plan.out.contains("? Mid/radius-server-profiles/r2: "),
+            "{}",
+            plan.out
+        );
+        let text = std::fs::read_to_string(kept.join(snapshot::MISSING_SECRETS_FILE)).unwrap();
+        assert_eq!(
+            text,
+            "Mid/radius-server-profiles/r2/server[s1].secret: \"\"\n"
+        );
+    }
+
     /// A service connection is listed without a `folder`, so its stored
     /// BGP secret of another tenant is still sent.
     #[test]
@@ -5389,8 +5424,10 @@ mod secrets52 {
             .collect()
     }
 
-    fn rev66_mut_places(set: &std::sync::Mutex<std::collections::BTreeSet<String>>) -> Vec<String> {
-        set.lock().unwrap().iter().cloned().collect()
+    fn rev66_mut_places(
+        places: &std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    ) -> Vec<String> {
+        places.lock().unwrap().keys().cloned().collect()
     }
 
     const REV66_MUT_PLACE: &str = "Mid/radius-server-profiles/r/server[s1].secret";
@@ -8526,6 +8563,67 @@ mod certificates54 {
         assert!(same.contains("no differences"), "{same}");
         let between = diff_of(&other, &sim);
         assert!(between.contains("no differences"), "{between}");
+    }
+
+    /// Mutation review of item 67. An apply with `--yes` at a terminal
+    /// (`Consent::YesAsking`) still asks for the key file of a
+    /// certificate that is used with its key, asks no confirmation, and
+    /// creates the certificate with the key of the file.
+    #[test]
+    fn rev67_mut_yes_at_a_terminal_still_asks_for_the_key_file() {
+        let base = Scratch::new("rev67-mut-yes-key");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "certificates",
+            Home::folder("All"),
+            &json!({"name": "server", "public_key": PEM}),
+        );
+        sim.seed(
+            "tls-service-profiles",
+            Home::folder("Mid"),
+            &json!({"name": "tls", "certificate": "server"}),
+        );
+        sim.know(["server".to_string()]);
+        let dir = base.join("snap");
+        export_keeping(&sim, &dir, true);
+        std::fs::create_dir_all(base.join("keys")).unwrap();
+        let key = base.join("keys").join("server.key");
+        std::fs::write(
+            &key,
+            "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let target = sim.emptied();
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let mut input = std::io::Cursor::new(format!("{}\n", key.display()));
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let result = import::run_for(
+            "x",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::Apply(Consent::YesAsking(&mut input)),
+            &mut connect_to(&target),
+            &mut out,
+            &mut notices,
+        );
+        let notices = String::from_utf8(notices).unwrap();
+        assert!(result.is_ok(), "{result:?}\n{notices}");
+        assert!(
+            notices.contains("All/certificates/server is used with its private key"),
+            "{notices}"
+        );
+        assert!(!notices.contains("[y/N]"), "{notices}");
+        assert!(target.has_key("server"));
     }
 
     /// An import creates the certificate with its key before the profile

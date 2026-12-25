@@ -489,6 +489,10 @@ pub struct TenantCollection {
     /// there to stay out of every snapshot (the serial numbers of devices).
     /// A snapshot holds the placeholder there also when it keeps secrets.
     pub never_kept: &'static [&'static str],
+    /// Paths among `secrets` whose value decides what the object does
+    /// (where logs are sent) and so never comes from the file of missing
+    /// secrets, where the plan could not show it.
+    pub not_given: &'static [&'static str],
     /// The only keys kept inside the object under a top-level key, for an
     /// object the server may fill with more than the spec lists.
     pub keep_in: &'static [(&'static str, &'static [&'static str])],
@@ -826,6 +830,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     detail_unlocked: false,
     secret_urls: &[],
     never_kept: &[],
+    not_given: &[],
     keep_in: &[],
     secret_flag_objects: &[],
     opens: "",
@@ -1705,6 +1710,7 @@ pub static LOG_FORWARDING: TenantApi = TenantApi {
             create_path: LOG_HTTPS,
             update_path: LOG_HTTPS,
             delete_path: LOG_HTTPS,
+            not_given: &["destination.uri"],
             noun: "HTTPS profile",
             ..LOG_PROFILE
         },
@@ -4006,24 +4012,70 @@ impl TenantCollection {
         }
     }
 
-    /// True when a write may not carry `v` for a secret in it. For an
-    /// object that uses the secret scmuggler can make anew (`new_secret`),
-    /// a `null` at a secret path is no secret (the API lists `null` there
+    /// True when a write may not carry `v` for a secret in it. A secret
+    /// in the plain form (a value the user gave in the file of missing
+    /// secrets) at a secret path is one a write carries. For an object
+    /// that uses the secret scmuggler can make anew (`new_secret`), a
+    /// `null` at a secret path is no secret (the API lists `null` there
     /// and an update takes it back, seen live for the pre-shared key),
     /// and the made secret itself is allowed in a create and in nothing
-    /// else. For every other object any value at a secret path counts.
+    /// else. For every other object any other value at a secret path
+    /// counts, a `null` too.
     pub fn secret_blocks(&self, v: &Value, create: bool) -> bool {
-        let Some(new) = self.new_secret.filter(|new| new.applies(v)) else {
-            return self.has_secret(v);
-        };
+        let uses_new = self.new_secret.filter(|new| new.applies(v));
         let mut rest = v.clone();
-        if new.made(v).is_some() {
+        if let Some(new) = uses_new.filter(|new| new.made(v).is_some()) {
             if !create {
                 return true;
             }
             new.set(&mut rest, Value::Null);
         }
-        self.secret_in_url(&rest) || crate::snapshot::has_secret_value_but_null(&rest, self.secrets)
+        let null_is_none = uses_new.is_some();
+        self.secret_in_url(&rest)
+            || crate::snapshot::has_secret_value_where(&rest, self.secrets, &|at| {
+                let given = crate::snapshot::plain_text(at).is_some();
+                !(given || (null_is_none && matches!(at, Value::Null)))
+            })
+    }
+
+    /// True when the file of missing secrets may give the secret at
+    /// `path` (as `each_secret_mut` writes it).
+    pub fn may_be_given(&self, path: &str) -> bool {
+        // A place names a list member as `[name]` or `[index]`, which a
+        // registry path does not hold.
+        let mut field = String::new();
+        let mut depth = 0usize;
+        for c in path.chars() {
+            match c {
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                c if depth == 0 => field.push(c),
+                _ => {}
+            }
+        }
+        !self
+            .never_kept
+            .iter()
+            .chain(self.not_given)
+            .any(|kept_out| *kept_out == field || *kept_out == path)
+    }
+
+    /// As `has_secret_but_plain` for a new object: a `null` at a secret
+    /// path is a secret the object does not use (the API lists `null`
+    /// there), which a create may carry.
+    pub fn new_object_lacks_secret(&self, v: &Value) -> bool {
+        self.secret_in_url(v)
+            || crate::snapshot::has_secret_value_where(v, self.secrets, &|at| {
+                !(crate::snapshot::plain_text(at).is_some() || matches!(at, Value::Null))
+            })
+    }
+
+    /// As `has_secret`, without counting a secret in the plain form.
+    pub fn has_secret_but_plain(&self, v: &Value) -> bool {
+        self.secret_in_url(v)
+            || crate::snapshot::has_secret_value_where(v, self.secrets, &|at| {
+                crate::snapshot::plain_text(at).is_none()
+            })
     }
 
     fn secret_in_url(&self, v: &Value) -> bool {
@@ -4683,9 +4735,27 @@ impl TenantCollection {
         let made = self
             .new_secret
             .and_then(|new| new.made(object).cloned().map(|secret| (new, secret)));
+        // So does a secret the user gave in the file of missing secrets,
+        // which is in the plain form at its place.
+        let mut given: Vec<(String, Value)> = Vec::new();
+        let mut probe = object.clone();
+        crate::snapshot::each_secret_mut(&mut probe, self.secrets, &[], &mut |path, value| {
+            if crate::snapshot::plain_text(value).is_some() {
+                given.push((path.to_string(), value.clone()));
+            }
+            None
+        });
         let mut body = self.canonical_one(object.clone());
         if let Some((new, secret)) = made {
             new.set(&mut body, secret);
+        }
+        if !given.is_empty() {
+            crate::snapshot::each_secret_mut(&mut body, self.secrets, &[], &mut |path, _| {
+                given
+                    .iter()
+                    .find(|(place, _)| place == path)
+                    .map(|(_, value)| value.clone())
+            });
         }
         self.fill_refs(body, known)
     }
@@ -7506,9 +7576,17 @@ mod tests {
                     0,
                     0,
                 ),
-                ("apnprofiles", "v2.0", "apnprofiles", "", 2, 0, 0),
+                ("apnprofiles", "v2.0", "apnprofiles", "", 1, 0, 0),
                 ("deviceidprofiles", "v2.0", "deviceidprofiles", "", 5, 0, 0),
-                ("ipsecprofiles", "v2.3", "ipsecprofiles", "", 18, 4, 0),
+                (
+                    "ipsecprofiles",
+                    "v2.3",
+                    "ipsecprofiles",
+                    "name: Auto_PA_SDWAN_IPSecCrypto",
+                    18,
+                    4,
+                    0,
+                ),
                 (
                     "tacacs-plus-profiles",
                     "v2.0",
@@ -7889,6 +7967,11 @@ mod tests {
                 let flag = match c.locked {
                     [] => "",
                     [Lock::Flag(key)] => key,
+                    // The profile Prisma Access makes itself, which no
+                    // listed field marks (seen live).
+                    [Lock::In("name", ["Auto_PA_SDWAN_IPSecCrypto"])] => {
+                        "name: Auto_PA_SDWAN_IPSecCrypto"
+                    }
                     _ => "another kind of lock",
                 };
                 assert_eq!(
@@ -7905,7 +7988,10 @@ mod tests {
                 for written in [c.create_path, c.update_path, c.delete_path] {
                     assert!(written.is_empty() || written == path, "{name}: {written}");
                 }
-                if !lock.is_empty() {
+                if let Some(named) = lock.strip_prefix("name: ") {
+                    assert!(c.is_locked(&json!({"name": named})), "{name}");
+                    assert!(!c.is_locked(&json!({"name": "x"})), "{name}");
+                } else if !lock.is_empty() {
                     let with = |value: Value| {
                         let mut object = json!({"name": "x"});
                         object
@@ -9307,6 +9393,40 @@ mod sec_review {
         let with = json!({"name": "p", "url": "https://user:pw@host.example/list",
             "auth": {"type": "psk", "secret": null}});
         assert!(c.secret_blocks(&with, true) && c.secret_blocks(&with, false));
+    }
+
+    /// Mutation review of item 67. The serial numbers of a browser device
+    /// group (`never_kept`, a list, so a place ends in `[index]`) and the
+    /// receiver of an HTTPS log forwarding profile (`not_given`) never
+    /// come from the file of missing secrets; the other secrets of both
+    /// collections may.
+    #[test]
+    fn rev67_mut_serial_numbers_and_a_log_receiver_never_come_from_the_file() {
+        let groups = BROWSER.collection("device-groups").unwrap();
+        assert!(!groups.may_be_given("attributes.serialNumber.serials[0]"));
+        assert!(!groups.may_be_given("attributes.serialNumber.serials"));
+        assert!(groups
+            .may_be_given("attributes.mobileDeviceManagement.systems[Jamf].configurationValue"));
+        let https = LOG_FORWARDING.collection("https-profiles").unwrap();
+        assert!(!https.may_be_given("destination.uri"));
+        assert!(https.may_be_given("destination.profileToken"));
+    }
+
+    /// Mutation review of item 67, a latent fault. `may_be_given` cuts a
+    /// place at its first `[`, so a registry path that runs through a
+    /// list of objects (`servers.token`, whose place is
+    /// `servers[name].token`) never matches, and such a secret would come
+    /// from the file. No collection of the registry has such a path under
+    /// `not_given` or `never_kept` today.
+    #[test]
+    fn rev67_mut_bug_a_path_below_a_list_of_objects_is_kept_out_too() {
+        let c = TenantCollection {
+            name: "made",
+            secrets: &["servers.token"],
+            not_given: &["servers.token"],
+            ..PLAIN
+        };
+        assert!(!c.may_be_given("servers[a].token"));
     }
 
     #[test]

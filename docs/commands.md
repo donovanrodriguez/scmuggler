@@ -107,7 +107,7 @@ scmuggler export --tenant prod --out ./snapshots/prod
 scmuggler export --tenant prod --out ./snapshots/prod-cloud --folder "Public Cloud"
 scmuggler export --tenant prod --out ./snapshots/prod-shared --folder Shared --folder "Mobile Users" --no-children
 scmuggler export --tenant prod --out ./snapshots/prod-objects --collection addresses --collection tags
-scmuggler export --tenant prod --out ./snapshots/prod --collection default --collection applications
+scmuggler export --tenant prod --out ./snapshots/prod --collection default --collection vulnerability-protection-signatures
 scmuggler export --tenant prod --out ./snapshots/branch-defaults --snippet branch-defaults
 scmuggler export --tenant prod --out ./snapshots/prod-full --with-predefined
 scmuggler export --tenant prod --out ./snapshots/prod --jobs 2
@@ -121,15 +121,18 @@ match exactly, including letter case. With `--no-children`, which is accepted
 only together with `--folder`, the named folders alone are exported, as in
 the third example.
 
-Without `--collection`, 155 collections are exported;
-[Collections](collections.md) lists them. 130 of them are read for every folder, and 24 exist
+Without `--collection`, 156 collections are exported;
+[Collections](collections.md) lists them. 131 of them are read for every folder, and 24 exist
 in one folder only and are read there. With `--collection` (repeatable), only
 the named ones are read. The name is the file name without `.yaml`, and the
-word `default` stands for all 155. Two collections, `applications` and
-`vulnerability-protection-signatures`, are read only when they are named,
-because every folder lists a whole predefined catalog and answers slowly (two
-to four minutes for one folder on the lab tenant); the second example above
-adds the applications. An export with `--collection` that lacks one of the
+word `default` stands for all 156. One collection,
+`vulnerability-protection-signatures`, is read only when it is named,
+because every folder lists a whole predefined catalog of about 25,000
+entries and answers slowly (about two minutes for one folder on the lab
+tenant); the fifth example above adds it. Custom applications are part of
+the default set: a folder lists the predefined application catalog first
+and its own applications after it, so the export reads each folder from
+where the catalog ends, with one request. An export with `--collection` that lacks one of the
 111 collections of the standard kind (every row of the first table under
 [Collections](collections.md))
 leaves out the tenant-level config (AI Security, and the folder, snippet,
@@ -189,7 +192,7 @@ A snippet is exported like a folder. Export reads every collection that a
 snippet can hold, with or without a marker, and writes what the snippet
 itself defines to `snippets/<snippet>/<collection>.yaml` (`tags.yaml`,
 `addresses.yaml`, `security-rules.yaml`, and so on). A snippet holds the
-collections that are not tied to one folder, which are 121 of the 155 that
+collections that are not tied to one folder, which are 121 of the 156 that
 an export reads. Its rules are one list per rulebase, in the order the API
 lists them, in the file of the pre rulebase. A collection the snippet has
 nothing of gets an empty file. The objects that every snippet sees, such as
@@ -412,7 +415,9 @@ Two more kinds of secret are in a snapshot and are not sent back by
 - What the API lists at the secret fields of tenant-level products, such as
   the SNMP community string of a Prisma SD-WAN device ID profile. `diff`
   compares these values and prints `<secret>` in their place. `import`
-  never writes a tenant-level object that has a value at a secret field.
+  writes a tenant-level object that has a value at a secret field only
+  with the values of the file of missing secrets (see
+  [Missing secrets](#missing-secrets)).
 
 Certificates are exported with their private keys. For each certificate the
 export asks the API for the PEM form under a passphrase it makes up for that
@@ -444,13 +449,15 @@ and gave its key out again.
   lack a key the certificate has, and the plan lists the certificates it
   creates without a key in a `note:` line.
 - For those, give the key as a PEM file. An `import --apply` at a terminal
-  (without `--yes`) asks, in plan order, for the path of the key file of
+  asks, in plan order, for the path of the key file of
   each certificate that the snapshot uses with its key (decryption, TLS
-  service profiles, GlobalProtect cookies), and for the passphrase when
+  service profiles, GlobalProtect cookies, IKE gateways), and for the passphrase when
   the key is encrypted (1 to 31 characters, as the API takes it). An empty
   answer creates the certificate without a key. A path or passphrase that
-  does not work is said and asked again. A run with `--yes`, and an
-  `--apply-plan`, ask nothing and create those certificates without a key.
+  does not work is said and asked again. `--yes` skips the confirmation of
+  the plan and not these questions. A run without a terminal, and an
+  `--apply-plan`, ask nothing and create those certificates without a key;
+  the plan says so in a `note:` line.
 
   The key file may hold other text around the key (a certificate, for
   example). On a lab tenant a CA created this way could sign afterwards,
@@ -510,6 +517,19 @@ re-export into the same directory leaves the file where it is. Treat it
 like the snapshot. The password of a local user, the key of an SD-WAN IPsec
 profile, and the private key of a certificate have their own ways (a new
 password or key, or a prompt for the key file) and are not in this file.
+
+A tenant-level object with a secret (an SD-WAN, DLP, or log forwarding
+profile, for example) uses the file too, whichever tenant the snapshot
+came from, because an import never sends what the API listed at such a
+field. Its key starts with `tenant <api>/`:
+
+```
+tenant sdwan/apnprofiles/branch-apn/password: ""
+```
+
+A new object is created once every one of its lines has a value. An
+object the tenant has is updated only when it differs in another field,
+and the update then carries the values of the file.
 
 A snapshot from an earlier version holds `<secret not exported>` in those
 places and is read as before. A scmuggler from before this change refuses a

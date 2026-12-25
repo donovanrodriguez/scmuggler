@@ -113,8 +113,8 @@ enum Command {
         /// Export only this collection (repeatable), named as its snapshot
         /// file without `.yaml`. `default` stands for every collection an
         /// export reads without this flag, so `--collection default
-        /// --collection applications` adds one of the two that are read
-        /// only on request. Tenant-level config is left out when the
+        /// --collection vulnerability-protection-signatures` adds the one
+        /// that is read only on request. Tenant-level config is left out when the
         /// selection lacks a collection of the standard kind (the first
         /// table in docs/collections.md)
         #[arg(long = "collection", value_name = "NAME")]
@@ -534,6 +534,9 @@ fn import_mode<'a>(
 ) -> import::Mode<'a> {
     match (apply, yes) {
         (false, _) => import::Mode::DryRun,
+        // With `--yes` at a terminal the plan is not confirmed, and the
+        // key file of a certificate is still asked for.
+        (true, true) if interactive => import::Mode::Apply(import::Consent::YesAsking(input)),
         (true, true) => import::Mode::Apply(import::Consent::Yes),
         (true, false) if interactive => import::Mode::Apply(import::Consent::Ask(input)),
         (true, false) => import::Mode::Apply(import::Consent::Unavailable),
@@ -696,6 +699,7 @@ mod tests {
         match import_mode(apply, yes, interactive, &mut input) {
             Mode::DryRun => "dry run",
             Mode::Apply(Consent::Yes) => "apply",
+            Mode::Apply(Consent::YesAsking(_)) => "apply, asking for key files",
             Mode::Apply(Consent::Ask(_)) => "ask",
             Mode::Apply(Consent::Unavailable) => "refuse",
         }
@@ -793,7 +797,7 @@ mod tests {
     fn apply_without_yes_asks_at_a_terminal_and_is_refused_elsewhere() {
         assert_eq!(mode_name(true, false, true), "ask");
         assert_eq!(mode_name(true, false, false), "refuse");
-        assert_eq!(mode_name(true, true, true), "apply");
+        assert_eq!(mode_name(true, true, true), "apply, asking for key files");
         assert_eq!(mode_name(true, true, false), "apply");
         for yes in [false, true] {
             for interactive in [false, true] {

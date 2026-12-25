@@ -3,7 +3,7 @@
   "items": [
     {
       "authentication": "none",
-      "clear_password": "example-secret-value",
+      "clear_password": false,
       "password": "example-secret-value",
       "user_name": "example-user-name",
       "apn": "example-apn",
