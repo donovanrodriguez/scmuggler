@@ -24365,6 +24365,45 @@ mod final_bugs {
         }
     }
 
+    /// Review of item 69. Every import pull now reads the key state, so a
+    /// tenant certificate with a key holds the placeholder under
+    /// `private_key` and `passphrase` on the tenant side of a converted
+    /// import, which never keeps secrets. `diff::provider` takes that for
+    /// a secret the object above holds, so a certificate that a folder
+    /// above provides with the same public key is "other content", and
+    /// what names it is held back.
+    #[test]
+    fn rev69_a_provided_certificate_with_a_key_in_the_tenant_is_the_same_content() {
+        let base = Scratch::new("rev69-cert-above-keyed");
+        let root = device_group(&format!(
+            "<certificate><entry name='server'><public-key>{PEM}</public-key></entry>\
+             </certificate>"
+        ));
+        let c = convert(&root, &opts()).unwrap();
+        let dir = base.join("converted");
+        crate::export::write_built(&dir, &c.manifest, &c.files).unwrap();
+        let mut listed = c
+            .files
+            .iter()
+            .find(|(_, n, items)| *n == "certificates" && !items.is_empty())
+            .unwrap()
+            .2[0]
+            .clone();
+        listed.as_object_mut().unwrap().remove("folder");
+        let sim = tenant();
+        sim.seed("certificates", Home::folder("ngfw-shared"), &listed);
+        sim.give_key("server");
+        let plan = dry_run(&sim, &dir);
+        let note = plan
+            .lines()
+            .find(|l| l.starts_with("? Existing/certificates"))
+            .unwrap_or_else(|| panic!("{plan}"));
+        assert!(
+            note.contains("with the same content") && !note.contains("other content"),
+            "{plan}"
+        );
+    }
+
     /// The count of secrets that were read is taken on what the snapshot
     /// holds (review of item 58). The count of the ones that could not be
     /// read is still taken while the config is walked, so an object that

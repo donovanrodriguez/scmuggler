@@ -2001,11 +2001,7 @@ mod tests {
         let settings = |flag: bool| json!({"ssl_decrypt": {"tcp_use_ts": flag}});
         sim.seed(ssl.name, Home::folder("All"), &settings(false));
 
-        // Mid inherits its settings: there is nothing to replace.
-        let e = client
-            .put_in_folder(ssl, "Mid", &settings(true))
-            .unwrap_err();
-        assert_eq!(status(e), 404);
+        // Mid inherits its settings: there is nothing to delete.
         assert_eq!(own(&sim), [("All".to_string(), settings(false))]);
         let e = client.delete_in_folder(ssl, "Mid").unwrap_err();
         assert_eq!(status(e), 404);
@@ -2044,12 +2040,17 @@ mod tests {
     fn rev61_bug_a_put_of_autoscale_settings_creates_them_as_the_lab_tenant_did() {
         let sim = tenant();
         let mut client = sim.client();
-        let refused = client.put_in_folder(
-            c("ssl-decryption-settings"),
-            "Mid",
-            &json!({"ssl_decrypt": {}}),
-        );
-        assert!(refused.is_err(), "the decryption settings answer 404");
+        // The model answers 404 to the `PUT`, and the client then creates
+        // the settings with a `POST` (since item 69).
+        client
+            .put_in_folder(
+                c("ssl-decryption-settings"),
+                "Mid",
+                &json!({"ssl_decrypt": {}}),
+            )
+            .unwrap();
+        let sent: Vec<(Method, u16)> = sim.written().iter().map(|w| (w.method, w.status)).collect();
+        assert_eq!(sent, [(Method::Put, 404), (Method::Post, 201)]);
         client
             .put_in_folder(c("autoscale"), "Mid", &json!({"virtualization": {}}))
             .expect("the lab tenant answered 200 and created the settings");

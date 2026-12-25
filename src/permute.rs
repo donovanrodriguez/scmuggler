@@ -1248,8 +1248,8 @@ fn security_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
             members(&["apg", "apf"], homes, "web-browsing"),
         ),
         ("category", members(&["urlc", "edl"], homes, "malware")),
-        ("source_hip", members(&["hip"], homes, "no-such-hip")),
-        ("destination_hip", members(&["hip"], homes, "no-such-hip")),
+        ("source_hip", members(&["hip"], homes, "no-hip")),
+        ("destination_hip", members(&["hip"], homes, "no-hip")),
         ("schedule", one_of("sch", homes)),
         ("log_setting", one_of("lfp", homes)),
         ("log_start", bools()),
@@ -1316,8 +1316,8 @@ fn decryption_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value> {
             "category",
             members(&["urlc", "edl"], homes, "financial-services"),
         ),
-        ("source_hip", members(&["hip"], homes, "no-such-hip")),
-        ("destination_hip", members(&["hip"], homes, "no-such-hip")),
+        ("source_hip", members(&["hip"], homes, "no-hip")),
+        ("destination_hip", members(&["hip"], homes, "no-hip")),
     ];
     variants(
         prefix,
@@ -1367,9 +1367,9 @@ fn authentication_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Valu
             "category",
             members(&["urlc", "edl"], homes, "financial-services"),
         ),
-        ("source_hip", members(&["hip"], homes, "no-such-hip")),
-        ("destination_hip", members(&["hip"], homes, "no-such-hip")),
-        ("hip_profiles", members(&["hip"], homes, "no-such-hip")),
+        ("source_hip", members(&["hip"], homes, "no-hip")),
+        ("destination_hip", members(&["hip"], homes, "no-hip")),
+        ("hip_profiles", members(&["hip"], homes, "no-hip")),
     ];
     variants(
         prefix,
@@ -1713,8 +1713,8 @@ fn packet_broker_rules(prefix: &str, homes: &[&str], combos: usize) -> Vec<Value
             "application",
             members(&["apg", "apf"], homes, "web-browsing"),
         ),
-        ("source_hip", members(&["hip"], homes, "no-such-hip")),
-        ("destination_hip", members(&["hip"], homes, "no-such-hip")),
+        ("source_hip", members(&["hip"], homes, "no-hip")),
+        ("destination_hip", members(&["hip"], homes, "no-hip")),
     ];
     variants(
         prefix,

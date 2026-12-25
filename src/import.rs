@@ -144,6 +144,7 @@ static TAG: Reference = Reference {
     peer: false,
     deferrable: false,
     unchecked: false,
+    words: &[],
 };
 
 /// A string value that starts with `$` is the name of a variable (seen
@@ -156,6 +157,7 @@ static VARIABLE: Reference = Reference {
     peer: false,
     deferrable: false,
     unchecked: false,
+    words: &[],
 };
 
 /// The collection whose objects `VARIABLE` names.
@@ -1167,6 +1169,8 @@ pub fn plan_with(
         let before = held_back.len();
         held_back.extend(risky);
         if held_back.len() == before {
+            let mut plan = plan;
+            note_left_entries(&mut plan, snap);
             return Ok(plan);
         }
     }
@@ -1188,6 +1192,9 @@ struct Dependent {
     /// its name with other content or in the other collection of a pair
     /// that shares names: this write would use the tenant's object.
     shadowed: bool,
+    /// The named certificate exists and lacks its private key, which the
+    /// field needs: the note says that, and not that nothing creates it.
+    keyless: bool,
 }
 
 /// What one pass of the planner found that the next pass must leave out.
@@ -2528,6 +2535,27 @@ fn plan_pass(
                 };
                 continue;
             }
+            if d.keyless {
+                let names = format!(
+                    "its `{}` names `{}`, which the tenant will hold without its private key",
+                    d.field,
+                    printable(&d.names)
+                );
+                note_once(format!(
+                    "{label}: {names}, and the field needs the key ({}), so this {} is not \
+                     planned either",
+                    d.cause,
+                    match kind {
+                        Kind::Create => "create",
+                        _ => "update",
+                    }
+                ));
+                match kind {
+                    Kind::Create => not_created.insert(this, names),
+                    _ => not_updated.insert(label.clone(), names),
+                };
+                continue;
+            }
             let names = format!(
                 "its `{}` names `{}`, which this plan does not create",
                 d.field,
@@ -2789,6 +2817,14 @@ fn plan_pass(
                         .chain(c.server_kept)
                         .map(|k| k.to_string())
                         .chain(empties)
+                        .chain(
+                            c.unsent_words
+                                .iter()
+                                .map(|(k, word)| format!("{k} (when it is `{word}` alone)")),
+                        )
+                        .chain(c.sent_entries.map(|(path, names, what)| {
+                            format!("the {what} under {path} but {}", names.join(", "))
+                        }))
                         .chain((!c.only_sends.is_empty()).then(|| {
                             let sent: Vec<&str> = c.only_sends.iter().map(|(k, _)| *k).collect();
                             format!("every field but {}", sent.join(", "))
@@ -3509,8 +3545,69 @@ fn plan_pass(
                         names: name.to_string(),
                         cause: cause.clone(),
                         shadowed: true,
+                        keyless: false,
                     });
                 continue;
+            }
+            // A field that uses a certificate with its private key, and a
+            // certificate the tenant will hold without one: the API
+            // refuses that write (seen live for an inbound inspection
+            // rule), so it is left out until the certificate has its key.
+            let needs_key = client::KEY_USERS
+                .iter()
+                .any(|(c, field)| *c == at.collection && *field == reference.field);
+            if needs_key {
+                let mut keyless = false;
+                for t in reference.to {
+                    let Some(keyed) = collection_named(t).1.keyed else {
+                        continue;
+                    };
+                    let of = |side: &Snapshot| -> Result<Option<Value>> {
+                        Ok(listing_of(side, &at.folder, t)?.and_then(|items| {
+                            items
+                                .into_iter()
+                                .find(|v| v.get("name").and_then(Value::as_str) == Some(name))
+                        }))
+                    };
+                    // The tenant did not list this collection for the
+                    // folder (a folder the plan creates, a refusal):
+                    // nothing is known about the certificate there.
+                    if listing_of(live, &at.folder, t)?.is_none() {
+                        continue;
+                    }
+                    // The key export never gives the key of a CA (seen
+                    // live), so a CA the tenant holds may have one.
+                    let ca = |v: &Value| {
+                        matches!(v.get("ca"), Some(Value::Bool(true)))
+                            || v.get("ca").and_then(Value::as_str) == Some("true")
+                    };
+                    keyless |= match (of(live)?, of(snap)?) {
+                        // The tenant's read says that a certificate has no
+                        // key only when it asked for the keys.
+                        (Some(theirs), _) => {
+                            theirs.get(keyed.key) == Some(&Value::Null) && !ca(&theirs)
+                        }
+                        // The plan creates it from the snapshot, without a
+                        // key when the snapshot holds none.
+                        (None, Some(ours)) => {
+                            !ours.get(keyed.key).is_some_and(|k| k.as_str().is_some())
+                        }
+                        (None, None) => false,
+                    };
+                }
+                if keyless {
+                    risky
+                        .dependents
+                        .entry((at.folder.clone(), at.collection, at.name.clone()))
+                        .or_insert(Dependent {
+                            field: reference.field,
+                            names: name.to_string(),
+                            cause: KEYLESS_CAUSE.to_string(),
+                            shadowed: false,
+                            keyless: true,
+                        });
+                    continue;
+                }
             }
             let mut in_snapshot = false;
             let mut tenant_read = true;
@@ -3546,7 +3643,13 @@ fn plan_pass(
             let cause = not_created.iter().find(|((home, collection, held), _)| {
                 held == name && reference.to.contains(collection) && can_name(&at.folder, home)
             });
-            if in_snapshot && (tenant_read || cause.is_some()) && !resolves {
+            // A field that holds only object names and a few words: a
+            // member that is neither, anywhere, is a name the API refuses.
+            let nowhere = !in_snapshot
+                && reference.to.iter().any(|t| held(&t))
+                && !reference.words.is_empty()
+                && !reference.words.contains(&name);
+            if (in_snapshot || nowhere) && (tenant_read || cause.is_some()) && !resolves {
                 let twin = collection_named(at.collection).1.other_rulebase();
                 let leaves = twin.filter(|twin| {
                     p.kind == Kind::Create
@@ -3579,6 +3682,7 @@ fn plan_pass(
                 if leaves.is_none() && (cause.is_some() || !reference.unchecked) {
                     let cause = match cause {
                         Some((_, cause)) => cause.clone(),
+                        None if nowhere => NOWHERE_CAUSE.to_string(),
                         None => NOT_WRITTEN_CAUSE.to_string(),
                     };
                     risky
@@ -3589,6 +3693,7 @@ fn plan_pass(
                             names: name.to_string(),
                             cause,
                             shadowed: false,
+                            keyless: false,
                         });
                 }
                 notes.push(format!(
@@ -3696,6 +3801,7 @@ fn plan_pass(
                     names: name.clone(),
                     cause: cause.clone(),
                     shadowed: false,
+                    keyless: false,
                 };
                 if p.kind == Kind::Create
                     && held.insert((at.collection, at.folder.clone(), at.name.clone()))
@@ -8545,6 +8651,72 @@ fn write_new_passwords(plan: &Plan) -> Result<Option<std::path::PathBuf>> {
 /// Says in the plan which objects of a collection with private keys
 /// (certificates) are created without one, because the snapshot holds
 /// none for them, and how many are deleted with their key. A snapshot
+/// Says which created objects lose entries the API lists and does not
+/// take back (`Collection::sent_entries`: the app settings of an agent
+/// profile). The body of the create holds none of them, so nothing else
+/// in a plan shows that the server sets its defaults there.
+fn note_left_entries(plan: &mut Plan, snap: &Snapshot) {
+    let mut by_collection: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    for op in &plan.ops {
+        let Op::Create { at, .. } = op else { continue };
+        if at.tenant.is_some() {
+            continue;
+        }
+        let Some((_, c)) = client::collection_named(at.collection) else {
+            continue;
+        };
+        let Some((path, names, _)) = c.sent_entries else {
+            continue;
+        };
+        let held = listing_of(snap, &at.folder, at.collection)
+            .ok()
+            .flatten()
+            .and_then(|items| {
+                items
+                    .into_iter()
+                    .find(|v| v.get("name").and_then(Value::as_str) == Some(at.name.as_str()))
+            });
+        let mut entries = held.as_ref();
+        for part in path.split('.') {
+            entries = entries.and_then(|v| v.get(part));
+        }
+        let loses = entries.and_then(Value::as_array).is_some_and(|list| {
+            list.iter().any(|e| {
+                !e.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| names.contains(&n))
+            })
+        });
+        if loses {
+            by_collection
+                .entry(c.name)
+                .or_default()
+                .push(printable(&at.name));
+        }
+    }
+    for (name, objects) in by_collection {
+        let Some((_, c)) = client::collection_named(name) else {
+            continue;
+        };
+        let Some((_, names, what)) = c.sent_entries else {
+            continue;
+        };
+        plan.info.push(format!(
+            "note: {} object(s) of {name} are created without the {what} the API lists and does \
+             not take back (it takes {} alone); the server sets its defaults for the others, so \
+             check them in the tenant ({})",
+            objects.len(),
+            names.join(", "),
+            objects
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+}
+
 /// cannot tell an object without a key from one whose key it never got
 /// (an export that kept no secrets, a key the API refused, a converted
 /// Panorama config), and a created object is never updated.
@@ -8590,6 +8762,11 @@ fn note_keys(plan: &mut Plan) {
 
 /// Why a write is held back when the object it names is in the snapshot
 /// and is not written for a reason its own note gives.
+const KEYLESS_CAUSE: &str = "the API refuses such a write; give the key file when an apply at a \
+                             terminal asks for it, or import the certificate with its key by \
+                             hand, and run the import again";
+const NOWHERE_CAUSE: &str = "no object of that name is in the snapshot or in the tenant, and the \
+                             field takes nothing else but a few fixed words";
 const NOT_WRITTEN_CAUSE: &str = "the snapshot's object of that name is not written by this plan";
 
 /// Seconds since the Unix epoch.
@@ -18515,6 +18692,7 @@ mod tests {
             peer: false,
             deferrable: true,
             unchecked: false,
+            words: &[],
         };
         static AT_ONCE: Reference = Reference {
             field: "at_once",
@@ -18522,6 +18700,7 @@ mod tests {
             peer: false,
             deferrable: false,
             unchecked: false,
+            words: &[],
         };
 
         type Why = BTreeMap<(usize, usize), Vec<(&'static Reference, String)>>;
@@ -19170,6 +19349,198 @@ mod tests {
             );
         }
 
+        /// Seen live on 2026-12-25: a rule whose `source_hip` names a HIP
+        /// profile that neither tenant has is refused (HTTP 400, `is not
+        /// an allowed keyword`), which stopped an apply. A HIP field holds
+        /// profile names and a few keywords and nothing else, so a name
+        /// that is in no listing holds the rule back. A keyword and a
+        /// profile the tenant lists do not.
+        #[test]
+        fn a_rule_that_names_a_hip_profile_nobody_has_is_held_back() {
+            let rule = |id: u32, name: &str, hip: &str| {
+                json!({
+                    "id": (format!("00000000-0000-4000-8000-{id:012}")),
+                    "name": name, "folder": F, "action": "deny",
+                    "source_hip": [hip],
+                })
+            };
+            let profile = json!({
+                "id": "00000000-0000-4000-8000-000000000950",
+                "name": "kept", "folder": F, "match": "x",
+            });
+            let mut tenant = tenant();
+            tenant.push((F, "hip-profiles", vec![profile.clone()]));
+            tenant.push((F, "security-rules", Vec::new()));
+            let mut wanted = tenant.clone();
+            let last = wanted.len() - 1;
+            wanted[last].2 = vec![
+                rule(951, "gone", "Restricted Devices"),
+                rule(952, "word", "no-hip"),
+                rule(953, "any", "any"),
+                rule(954, "named", "kept"),
+            ];
+            let plan = planned(&live(&["All", F], tenant), &snap(&["All", F], wanted));
+            let creates: Vec<String> = brief(&plan)
+                .into_iter()
+                .filter(|l| l.starts_with("create "))
+                .collect();
+            assert_eq!(
+                creates,
+                [
+                    "create Branch/security-rules/any",
+                    "create Branch/security-rules/named",
+                    "create Branch/security-rules/word",
+                ]
+            );
+            assert!(
+                plan.notes.iter().any(|n| n.starts_with(
+                    "Branch/security-rules/gone: its `source_hip` names `Restricted Devices`, \
+                     which this plan does not create (no object of that name is in the snapshot \
+                     or in the tenant"
+                ) && n.ends_with("so this create is not planned either")),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// Seen live on 2026-12-25: an inbound inspection rule that names a
+        /// certificate the tenant holds without its private key is refused
+        /// (HTTP 400, `is not a valid reference`), which stopped an apply.
+        /// What uses a certificate with its key is left out while the
+        /// tenant will hold that certificate without one.
+        #[test]
+        fn what_needs_the_key_of_a_certificate_without_one_is_held_back() {
+            let cert = |key: Option<Value>| {
+                let mut c = json!({
+                    "id": "00000000-0000-4000-8000-000000000960",
+                    "name": "site", "folder": F,
+                    "public_key": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                });
+                if let Some(key) = key {
+                    c.as_object_mut()
+                        .unwrap()
+                        .insert("private_key".to_string(), key);
+                }
+                c
+            };
+            let rule = json!({
+                "id": "00000000-0000-4000-8000-000000000961",
+                "name": "inbound", "folder": F, "action": "decrypt",
+                "type": {"ssl_inbound_inspection": {"certificates": ["site"]}},
+            });
+            let held = |plan: &Plan| {
+                plan.notes.iter().any(|n| {
+                    n.starts_with(
+                        "Branch/decryption-rules/inbound: its \
+                         `type.ssl_inbound_inspection.certificates` names `site`, which",
+                    ) && n.contains("without its private key")
+                        && n.ends_with("so this create is not planned either")
+                })
+            };
+            let wanted = |key: Option<Value>| {
+                let mut wanted = tenant();
+                wanted.push((F, "certificates", vec![cert(key)]));
+                wanted.push((F, "decryption-rules", vec![rule.clone()]));
+                wanted
+            };
+            let with = |certs: Vec<Value>| {
+                let mut tenant = tenant();
+                tenant.push((F, "certificates", certs));
+                tenant.push((F, "decryption-rules", Vec::new()));
+                tenant
+            };
+            // The plan creates the certificate without a key.
+            let plan = planned(
+                &live(&["All", F], with(Vec::new())),
+                &snap(&["All", F], wanted(None)),
+            );
+            assert_eq!(brief(&plan), ["create Branch/certificates/site"]);
+            assert!(held(&plan), "{:?}", plan.notes);
+            // The tenant holds it, and the read says that it has no key.
+            let plan = planned(
+                &live(&["All", F], with(vec![cert(Some(Value::Null))])),
+                &snap(&["All", F], wanted(None)),
+            );
+            assert!(brief(&plan).is_empty(), "{:?}", brief(&plan));
+            assert!(held(&plan), "{:?}", plan.notes);
+            // The tenant holds it and nothing says that it lacks a key.
+            let plan = planned(
+                &live(&["All", F], with(vec![cert(None)])),
+                &snap(&["All", F], wanted(None)),
+            );
+            assert_eq!(brief(&plan)[0], "create Branch/decryption-rules/inbound");
+            assert!(!held(&plan), "{:?}", plan.notes);
+        }
+
+        /// Review of item 69. A snapshot that holds no `hip-profiles` (one
+        /// from before item 17, or one made with `--collection`) makes the
+        /// import read no HIP profile of the tenant either. Nothing was
+        /// read that could say the profile is missing, and the rule is
+        /// held back all the same, because `tenant_read` stays true when
+        /// no collection of the reference is held by either side.
+        #[test]
+        fn rev69_a_hip_profile_is_not_missing_when_neither_side_holds_hip_profiles() {
+            let narrow = |tsg: &str| {
+                let mut m = manifest(tsg, &["All", F]);
+                let keep = ["tags", "addresses", "security-rules", "security-rules-post"];
+                m.collections.retain(|c| keep.contains(&c.as_str()));
+                m
+            };
+            let rule = json!({
+                "id": (id(970)), "name": "managed", "folder": F, "action": "allow",
+                "source_hip": ["Managed Devices"],
+            });
+            let live = side_with(
+                "tenant:lab",
+                narrow("tsg-lab"),
+                vec![(F, "security-rules", Vec::new())],
+            );
+            let snap = side_with(
+                "snap",
+                narrow("tsg-src"),
+                vec![(F, "security-rules", vec![rule])],
+            )
+            .0;
+            let plan = planned(&live, &snap);
+            assert_eq!(
+                brief(&plan).first().map(String::as_str),
+                Some("create Branch/security-rules/managed"),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// Review of item 69. The key export never gives the key of a CA
+        /// certificate (seen live, item 57), so the tenant side of every
+        /// import marks a CA that holds its key with `private_key: null`.
+        /// The forward trust fields of the decryption settings name CA
+        /// certificates, so settings that name the tenant's working
+        /// forward trust CA are never written.
+        #[test]
+        fn rev69_settings_that_name_a_ca_are_not_held_back_for_a_key_no_export_shows() {
+            let ca = json!({
+                "id": (id(971)), "name": "forward-trust", "folder": "All", "ca": "true",
+                "public_key": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                "private_key": null,
+            });
+            let settings = json!({
+                "folder": F,
+                "ssl_decrypt": {"forward_trust_certificate": {"rsa": "forward-trust"}},
+            });
+            let mut tenant = tenant();
+            tenant.push(("All", "certificates", vec![ca.clone()]));
+            tenant.push((F, "certificates", vec![ca]));
+            let mut wanted = tenant.clone();
+            wanted.push((F, "ssl-decryption-settings", vec![settings]));
+            let plan = planned(&live(&["All", F], tenant), &snap(&["All", F], wanted));
+            assert_eq!(
+                brief(&plan),
+                ["create Branch/ssl-decryption-settings/settings"],
+                "{:?}",
+                plan.notes
+            );
+        }
+
         /// An update that would make an object name what is not created is
         /// left out as a create is.
         #[test]
@@ -19595,19 +19966,18 @@ mod tests {
                                 "certificate": "same-name"})],
                 ),
             ]);
-            let plan = planned(
-                &live(&["All", F], tenant(Vec::new())),
-                &snap(&["All", F], wanted),
-            );
-            // The interface of that name is left out; the certificate of
-            // that name is created, and the profile names the certificate.
-            assert_eq!(
-                brief(&plan),
-                [
-                    "create Branch/certificates/same-name",
-                    "create Branch/tls-service-profiles/tls"
-                ]
-            );
+            // The tenant has the certificate (a profile that names one
+            // without its private key is left out since item 69).
+            let has = tenant(vec![(
+                F,
+                "certificates",
+                vec![json!({"id": (id(7)), "name": "same-name", "folder": F,
+                    "public_key": "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----"})],
+            )]);
+            let plan = planned(&live(&["All", F], has), &snap(&["All", F], wanted));
+            // The interface of that name is left out, and the profile
+            // names the certificate.
+            assert_eq!(brief(&plan), ["create Branch/tls-service-profiles/tls"]);
             assert!(!left_out(&plan, "Branch/tls-service-profiles/tls: "));
         }
 
@@ -23461,6 +23831,61 @@ mod tests {
             assert!(same.ops.is_empty() && same.notes.is_empty());
         }
 
+        /// Review of item 69: a create of an agent profile leaves out the
+        /// app settings the API refuses, and the server then stores its
+        /// defaults for them. The plan must say so; the short plan prints
+        /// no body, so nothing else shows that the settings are lost.
+        #[test]
+        fn rev69b_a_create_that_leaves_app_settings_out_says_so() {
+            let p = json!({"name": "a", "folder": MU, "os": ["Windows"],
+            "gp_app_config": {"config": [
+                {"name": "connect-method", "value": ["user-logon"]},
+                {"name": "uninstall", "value": ["disabled"]}
+            ]}});
+            let plan = planned(
+                &live(&[MU], Vec::new()),
+                &snap(&[MU], vec![(MU, "agent-profiles", vec![p])]),
+            );
+            assert_eq!(plan.ops.len(), 1, "{:?}", plan.ops);
+            let Op::Create { body, .. } = &plan.ops[0] else {
+                panic!("{:?}", plan.ops)
+            };
+            assert!(!body.to_string().contains("uninstall"), "{body:?}");
+            let text = render(&plan);
+            assert!(
+                plan.notes
+                    .iter()
+                    .chain(&plan.info)
+                    .any(|n| n.contains("agent-profiles") && n.contains("app settings")),
+                "no note says that app settings are left out:\n{text}"
+            );
+        }
+
+        /// Review of item 69: a profile that differs only in `os: [any]`,
+        /// which a write leaves out (the tenant stores no `os` after a
+        /// create), gets the note about fields a write does not send, and
+        /// that note must name `os`, not only the server ids.
+        #[test]
+        fn rev69b_a_difference_in_the_unsent_os_word_is_named_in_the_note() {
+            let plan = planned(
+                &live(
+                    &[MU],
+                    vec![(
+                        MU,
+                        "agent-profiles",
+                        vec![json!({"name": "a", "folder": MU})],
+                    )],
+                ),
+                &snap(
+                    &[MU],
+                    vec![(MU, "agent-profiles", vec![profile("a", "any")])],
+                ),
+            );
+            assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+            assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+            assert!(plan.notes[0].contains("os"), "{}", plan.notes[0]);
+        }
+
         /// The profiles are matched from the top and the API has no move
         /// request the tool sends, so a different order is noted.
         #[test]
@@ -23956,7 +24381,7 @@ mod tests {
                 &live(
                     &["All", MU, SC],
                     vec![
-                        (MU, "agent-profiles", vec![profile("kept", "any")]),
+                        (MU, "tunnel-profiles", vec![profile("kept", "any")]),
                         (SC, "bgp-routing", vec![routing(false)]),
                     ],
                 ),
@@ -23968,7 +24393,7 @@ mod tests {
                             "general-settings",
                             vec![setting(1, "All", "a.example.com")],
                         ),
-                        (MU, "agent-profiles", vec![profile("kept", "Windows")]),
+                        (MU, "tunnel-profiles", vec![profile("kept", "Windows")]),
                         (MU, "forwarding-profile-destinations", vec![destination]),
                         (SC, "bgp-routing", vec![routing(true)]),
                         (SC, "service-connections", vec![connection(4, "sc", None)]),
@@ -23984,7 +24409,7 @@ mod tests {
                  +name: sc\n  +region: r\n\
                  update Service Connections/bgp-routing/settings (the request names no folder)\n  \
                  @@ -1 +1 @@\n  -accept_route_over_SC: false\n  +accept_route_over_SC: true\n\
-                 update Mobile Users/agent-profiles/kept (folder sent in the query)\n  \
+                 update Mobile Users/tunnel-profiles/kept (folder sent in the query)\n  \
                  @@ -1,3 +1,3 @@\n   name: kept\n   os:\n  -  - any\n  +  - Windows\n\
                  create Mobile Users/forwarding-profile-destinations/d (folder sent in the query)\n  \
                  +fqdn:\n  +  - name: a.example.com\n  +name: d\n\
@@ -24235,7 +24660,7 @@ mod tests {
                     "general-settings",
                     vec![setting(1, "All", "a.example.com")],
                 ),
-                (MU, "agent-profiles", vec![profile("kept", "Windows")]),
+                (MU, "tunnel-profiles", vec![profile("kept", "Windows")]),
                 (MU, "forwarding-profile-destinations", vec![destination]),
                 (SC, "bgp-routing", vec![routing(true)]),
             ];
@@ -24243,8 +24668,11 @@ mod tests {
             export::export(&mut exporter, "tsg-src", &snap_dir, &[]).unwrap();
 
             let target: Files = vec![
-                (MU, "agent-profiles", vec![profile("kept", "any")]),
-                (MU, "tunnel-profiles", vec![profile("gone", "any")]),
+                (
+                    MU,
+                    "tunnel-profiles",
+                    vec![profile("kept", "any"), profile("gone", "any")],
+                ),
                 (SC, "bgp-routing", vec![routing(false)]),
             ];
             let (importer, t) = client(TREE, &target);
@@ -24256,7 +24684,7 @@ mod tests {
                 &json!({"id": (id(50))}).to_string(),
             )
             .respond_shaped_for("bgp-routing", 200, "{}")
-            .respond_shaped_for("agent-profiles", 200, "{}")
+            .respond_shaped_for("tunnel-profiles", 200, "{}")
             .respond_shaped_for(
                 "forwarding-profile-destinations",
                 201,
@@ -24273,7 +24701,7 @@ mod tests {
             for line in [
                 "create All/general-settings/settings\n",
                 "update Service Connections/bgp-routing/settings (the request names no folder)\n",
-                "update Mobile Users/agent-profiles/kept (folder sent in the query)\n",
+                "update Mobile Users/tunnel-profiles/kept (folder sent in the query)\n",
                 "create Mobile Users/forwarding-profile-destinations/new (folder sent in the \
                  query)\n",
                 "delete Mobile Users/tunnel-profiles/gone\n",
@@ -24311,7 +24739,7 @@ mod tests {
                     ),
                     (
                         Method::Put,
-                        "/config/mobile-agent/v1/agent-profiles?folder=Mobile%20Users",
+                        "/config/mobile-agent/v1/tunnel-profiles?folder=Mobile%20Users",
                         json!({"name": "kept", "os": ["Windows"]}).to_string()
                     ),
                     (
@@ -26645,6 +27073,43 @@ mod tests {
             };
             assert!(
                 left("New/ipsec-tunnels/vpn: ") && left("Newer/zones/vpn-zone: "),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// Review of item 69. A folder the plan creates has no listing on
+        /// the tenant side, so the key rule falls back to the copy the
+        /// snapshot lists there, which holds no key in a snapshot without
+        /// secrets. The certificate is the one a folder above holds in the
+        /// tenant, and nothing says that it lacks its key, yet the profile
+        /// of the new folder that names it is held back.
+        #[test]
+        fn rev69_a_profile_of_a_new_folder_that_names_a_certificate_from_above_is_planned() {
+            let c = "certificates";
+            let cert = json!({"id": (id(1)), "name": "site", "folder": "All",
+                "public_key": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"});
+            let mut live = base();
+            live.files = vec![
+                ("All", c, vec![cert.clone()]),
+                ("Shared", c, vec![cert.clone()]),
+            ];
+            let mut snap = live.clone();
+            snap.folders.push(("New", "Shared"));
+            snap.files.push(("New", c, vec![cert]));
+            snap.files.push((
+                "New",
+                "tls-service-profiles",
+                vec![json!({"id": (id(3)), "name": "tls", "folder": "New",
+                            "certificate": "site"})],
+            ));
+            let plan = planned(&live, &snap);
+            assert_eq!(
+                lines(&plan),
+                [
+                    "create tenant setup/folders/New",
+                    "create New/tls-service-profiles/tls",
+                ],
                 "{:?}",
                 plan.notes
             );

@@ -90,6 +90,25 @@ pub struct Reference {
     /// with a note, where it leaves out a write that names a missing
     /// object through any other field.
     pub unchecked: bool,
+    /// When not empty: the field holds names of objects and these words
+    /// and nothing else (a HIP field of a rule). A member that is no such
+    /// word and that no listing of the snapshot or the tenant holds is
+    /// then a name the API refuses (seen live on 2026-12-25, HTTP 400 `is
+    /// not an allowed keyword`), so `import` leaves that write out.
+    pub words: &'static [&'static str],
+}
+
+/// The words a HIP field of a rule takes next to the names of HIP
+/// profiles. `any` is in every listed rule; `no-hip` and `quarantine` are
+/// the PAN-OS words and were not checked against a tenant.
+pub const HIP_WORDS: &[&str] = &["any", "no-hip", "quarantine"];
+
+/// A HIP field of a rule (`Reference::words`).
+const fn hip(field: &'static str) -> Reference {
+    Reference {
+        words: HIP_WORDS,
+        ..to(field, &["hip-profiles"])
+    }
 }
 
 /// How a GET of a collection answers.
@@ -288,6 +307,17 @@ pub struct Collection {
     /// (seen live for `outbound_routes_for_services` of the BGP routing
     /// settings). A write without the key stores the empty array.
     pub unsent_when_empty: &'static [&'static str],
+    /// Top-level keys that a write leaves out when their value is a list
+    /// of exactly this one word: the API lists the word and refuses it in
+    /// a write (seen live on 2026-12-25 for `os: [any]` of an agent
+    /// profile; a write without the key was accepted).
+    pub unsent_words: &'static [(&'static str, &'static str)],
+    /// A list of name and value entries (the path) of which a write takes
+    /// only the entries with these names, although the API lists more
+    /// (seen live on 2026-12-25 for the app settings of an agent profile:
+    /// `gp-app-config only supports: connect-method and tunnel-mtu`).
+    /// The third part is what a note calls these entries.
+    pub sent_entries: Option<(&'static str, &'static [&'static str], &'static str)>,
     /// Top-level keys whose value only one object of the collection may
     /// hold along a folder's line: the API refuses a create whose value an
     /// object of a folder above already has (seen live for `default_value`
@@ -331,6 +361,30 @@ impl Collection {
                 if matches!(fields.get(*key), Some(Value::Array(items)) if items.is_empty()) {
                     fields.remove(*key);
                 }
+            }
+            for (key, word) in self.unsent_words {
+                let only_the_word = matches!(
+                    fields.get(*key),
+                    Some(Value::Array(items)) if items.len() == 1 && items[0].as_str() == Some(word)
+                );
+                if only_the_word {
+                    fields.remove(*key);
+                }
+            }
+        }
+        if let Some((path, names, _)) = self.sent_entries {
+            let mut at = Some(&mut *body);
+            for part in path.split('.') {
+                at = at
+                    .and_then(|v| v.as_object_mut())
+                    .and_then(|o| o.get_mut(part));
+            }
+            if let Some(Value::Array(entries)) = at {
+                entries.retain(|e| {
+                    e.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| names.contains(&n))
+                });
             }
         }
     }
@@ -647,6 +701,7 @@ const fn to(field: &'static str, to: &'static [&'static str]) -> Reference {
         peer: false,
         deferrable: false,
         unchecked: false,
+        words: &[],
     }
 }
 
@@ -657,6 +712,7 @@ const fn peer(field: &'static str, to: &'static [&'static str]) -> Reference {
         peer: true,
         deferrable: false,
         unchecked: false,
+        words: &[],
     }
 }
 
@@ -668,6 +724,7 @@ const fn unchecked(field: &'static str, to: &'static [&'static str]) -> Referenc
         peer: false,
         deferrable: false,
         unchecked: true,
+        words: &[],
     }
 }
 
@@ -680,6 +737,7 @@ const fn later(field: &'static str, to: &'static [&'static str]) -> Reference {
         peer: false,
         deferrable: true,
         unchecked: false,
+        words: &[],
     }
 }
 
@@ -703,8 +761,8 @@ const RULE_REFS: &[Reference] = &[
     to("application", APPLICATION_KINDS),
     to("category", CATEGORY_KINDS),
     to("source_user", &["dynamic-user-groups"]),
-    to("source_hip", &["hip-profiles"]),
-    to("destination_hip", &["hip-profiles"]),
+    hip("source_hip"),
+    hip("destination_hip"),
     unchecked("from", &["zones"]),
     unchecked("to", &["zones"]),
     to("schedule", &["schedules"]),
@@ -754,8 +812,8 @@ const DECRYPTION_RULE_REFS: &[Reference] = &[
     to("service", SERVICE_KINDS),
     to("category", CATEGORY_KINDS),
     to("source_user", &["dynamic-user-groups"]),
-    to("source_hip", &["hip-profiles"]),
-    to("destination_hip", &["hip-profiles"]),
+    hip("source_hip"),
+    hip("destination_hip"),
     unchecked("from", &["zones"]),
     unchecked("to", &["zones"]),
     to("log_setting", &["log-forwarding-profiles"]),
@@ -772,9 +830,9 @@ const AUTHENTICATION_RULE_REFS: &[Reference] = &[
     to("service", SERVICE_KINDS),
     to("category", CATEGORY_KINDS),
     to("source_user", &["dynamic-user-groups"]),
-    to("source_hip", &["hip-profiles"]),
-    to("destination_hip", &["hip-profiles"]),
-    to("hip_profiles", &["hip-profiles"]),
+    hip("source_hip"),
+    hip("destination_hip"),
+    hip("hip_profiles"),
     unchecked("from", &["zones"]),
     unchecked("to", &["zones"]),
     to("log_setting", &["log-forwarding-profiles"]),
@@ -900,8 +958,8 @@ const PACKET_BROKER_RULE_REFS: &[Reference] = &[
     to("service", SERVICE_KINDS),
     to("application", APPLICATION_KINDS),
     to("source_user", &["dynamic-user-groups"]),
-    to("source_hip", &["hip-profiles"]),
-    to("destination_hip", &["hip-profiles"]),
+    hip("source_hip"),
+    hip("destination_hip"),
     unchecked("from", &["zones"]),
     unchecked("to", &["zones"]),
     to(
@@ -1187,6 +1245,8 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         catalog: None,
         server_named: false,
         unsent_when_empty: &[],
+        unsent_words: &[],
+        sent_entries: None,
         unique_in_line: &[],
     }
 }
@@ -2198,15 +2258,24 @@ pub const SHAPED_PATHS: &[Collection] = &[
         "authentication_profile",
         &["authentication-profiles", "authentication-sequences"],
     )]),
-    mobile_agent("agent-profiles", "/config/mobile-agent/v1/agent-profiles")
-        .by_name()
-        .in_order()
-        .secrets(&[
-            "agent_ui.passcode",
-            "agent_ui.uninstall_password",
-            APP_SETTINGS,
-        ])
-        .refs(COOKIE_CERT_REFS),
+    Collection {
+        unsent_words: &[("os", "any")],
+        sent_entries: Some((
+            "gp_app_config.config",
+            &["connect-method", "tunnel-mtu"],
+            "app settings",
+        )),
+        ..mobile_agent("agent-profiles", "/config/mobile-agent/v1/agent-profiles")
+    }
+    .no_update(AGENT_PROFILE_NO_UPDATE)
+    .by_name()
+    .in_order()
+    .secrets(&[
+        "agent_ui.passcode",
+        "agent_ui.uninstall_password",
+        APP_SETTINGS,
+    ])
+    .refs(COOKIE_CERT_REFS),
     mobile_agent("tunnel-profiles", "/config/mobile-agent/v1/tunnel-profiles")
         .by_name()
         .in_order()
@@ -2245,6 +2314,14 @@ pub const SHAPED_PATHS: &[Collection] = &[
 /// `vulnerability-protection-signatures`: every folder lists 25,491
 /// predefined entries (26 pages, about two minutes per folder on the lab
 /// tenant), which are left out. A custom one is identified by `threat_id`.
+/// Why an agent profile is never updated. Seen live on 2026-12-25: the
+/// `PUT` refuses the `os: [any]` and the app settings the listing holds,
+/// takes a body without them, and then stores the server's defaults for
+/// every app setting but the two it was given.
+const AGENT_PROFILE_NO_UPDATE: &str = "the API takes back only two of the app settings it lists \
+     (connect-method and tunnel-mtu) and resets the others to its defaults, so an update would \
+     change settings the snapshot cannot carry; change the profile in the tenant by hand";
+
 pub const ON_REQUEST_PATHS: &[Collection] = &[
     Collection {
         drop_predefined: true,
@@ -3659,6 +3736,9 @@ impl ScmClient {
         folder: &str,
         object: &Value,
     ) -> Result<Value, ClientError> {
+        if collection.no_update.is_some() {
+            return Err(no_request(collection, "update"));
+        }
         if collection.address != Address::Name {
             return Err(no_request(collection, "update by name"));
         }
@@ -3760,7 +3840,19 @@ impl ScmClient {
         }
         self.may_send(collection, object)?;
         let body = write_body(collection, folder, object)?;
-        self.send(Method::Put, collection.path, &[], Some(&body))?;
+        match self.send(Method::Put, collection.path, &[], Some(&body)) {
+            // A folder can list settings under its own name that nobody
+            // made (seen live on 2026-12-25 for the decryption settings of
+            // `Prisma Access` in a new tenant): the `PUT` then finds no
+            // object to edit and changes nothing, and a `POST` of the same
+            // body creates them.
+            Err(ClientError::Status { status: 404, .. }) => {
+                self.send(Method::Post, collection.path, collection.query, Some(&body))?;
+            }
+            other => {
+                other?;
+            }
+        }
         Ok(())
     }
 
@@ -11981,16 +12073,16 @@ mod tests {
             let mut c = shaped_client(&t);
             let profile = json!({"name": "a b", "folder": "Mobile Users", "os": ["any"]});
             t.respond_shaped(200, r#"{"name": "a b"}"#);
-            c.update_named(of("agent-profiles"), "Mobile Users", &profile)
+            c.update_named(of("tunnel-profiles"), "Mobile Users", &profile)
                 .unwrap();
             t.respond_shaped(200, "{}");
-            c.delete_named(of("agent-profiles"), "Mobile Users", "a b")
+            c.delete_named(of("tunnel-profiles"), "Mobile Users", "a b")
                 .unwrap();
             let sent = t.shaped_requests();
             assert_eq!(sent[0].method, Method::Put);
             assert_eq!(
                 sent[0].url,
-                format!("{API}/config/mobile-agent/v1/agent-profiles?folder=Mobile%20Users")
+                format!("{API}/config/mobile-agent/v1/tunnel-profiles?folder=Mobile%20Users")
             );
             assert_eq!(body_text(&sent[0]), r#"{"name":"a b","os":["any"]}"#);
             assert!(!sent[0].retry_safe);
@@ -11998,7 +12090,7 @@ mod tests {
             assert_eq!(
                 sent[1].url,
                 format!(
-                    "{API}/config/mobile-agent/v1/agent-profiles?name=a%20b&folder=Mobile%20Users"
+                    "{API}/config/mobile-agent/v1/tunnel-profiles?name=a%20b&folder=Mobile%20Users"
                 )
             );
             assert!(sent[1].body.is_empty());
@@ -12611,7 +12703,7 @@ mod tests {
         fn a_write_by_name_needs_a_name_and_a_folder() {
             let t = FakeTransport::default();
             let mut c = client(&t, 200);
-            let profiles = of("agent-profiles");
+            let profiles = of("tunnel-profiles");
             let no_name = "request not sent: the object name is empty";
             for name in ["", " ", "\t\n"] {
                 let err = c.delete_named(profiles, "Mobile Users", name).unwrap_err();
@@ -12670,9 +12762,9 @@ mod tests {
                     "bgp-routing has no update by id request",
                 ),
                 (
-                    c.update(of("agent-profiles"), ID, "Mobile Users", &o)
+                    c.update(of("tunnel-profiles"), ID, "Mobile Users", &o)
                         .map(|_| ()),
-                    "agent-profiles has no update by id request",
+                    "tunnel-profiles has no update by id request",
                 ),
                 (
                     c.delete(of("agent-profiles"), ID),
@@ -12696,7 +12788,7 @@ mod tests {
                     "agent-profiles has no replace request",
                 ),
                 (
-                    c.update_named(of("agent-profiles"), "Mobile Users", &json!({"os": []}))
+                    c.update_named(of("tunnel-profiles"), "Mobile Users", &json!({"os": []}))
                         .map(|_| ()),
                     "the object name is empty",
                 ),
@@ -12730,10 +12822,6 @@ mod tests {
             let mut c = client(&t, 200);
             let network = json!({"name": "a", "protocol": {"bgp": {"secret": "typed by hand"}}});
             let profile = json!({"name": "a", "agent_ui": {"passcode": null}});
-            let keyed = json!({"name": "a", "gp_app_config": {"config": [
-                {"name": "connect-method", "value": ["user-logon"]},
-                {"name": "welcome-page", "value": ["typed by hand"]}
-            ]}});
             let hook = json!({"egress_ip_notification_url": {"url": "typed by hand"}});
             for refused in [
                 c.create(of("remote-networks"), "Remote Networks", &network)
@@ -12741,10 +12829,6 @@ mod tests {
                 c.update(of("remote-networks"), ID, "Remote Networks", &network)
                     .map(|_| ()),
                 c.create(of("agent-profiles"), "Mobile Users", &profile)
-                    .map(|_| ()),
-                c.update_named(of("agent-profiles"), "Mobile Users", &profile)
-                    .map(|_| ()),
-                c.update_named(of("agent-profiles"), "Mobile Users", &keyed)
                     .map(|_| ()),
                 Err(ClientError::BadArgument(
                     write_refusal(
@@ -12775,10 +12859,10 @@ mod tests {
             type Send<'a> = &'a dyn Fn(&mut ScmClient) -> Result<(), ClientError>;
             let sends: [Send; 3] = [
                 &|c| {
-                    c.update_named(of("agent-profiles"), "Mobile Users", &profile)
+                    c.update_named(of("tunnel-profiles"), "Mobile Users", &profile)
                         .map(|_| ())
                 },
-                &|c| c.delete_named(of("agent-profiles"), "Mobile Users", "a"),
+                &|c| c.delete_named(of("tunnel-profiles"), "Mobile Users", "a"),
                 &|c| {
                     c.replace(of("bgp-routing"), "Service Connections", &routing)
                         .map(|_| ())
@@ -12870,6 +12954,95 @@ mod tests {
         /// The settings a folder names: the `PUT` goes to the collection
         /// path with the folder in the body and no query, and the `DELETE`
         /// to the same path with the folder in the query and no body.
+        #[test]
+        fn an_agent_profile_is_sent_without_what_the_api_lists_and_refuses() {
+            // Seen live on 2026-12-25: a `PUT` of a listed agent profile
+            // is refused for `os: [any]` and for every app setting but
+            // `connect-method` and `tunnel-mtu`; a body without them is
+            // taken, and the other app settings are then the server's
+            // defaults. So a create leaves them out and no update is sent.
+            let profiles = of("agent-profiles");
+            let mut body = json!({
+                "name": "p", "os": ["any"], "source_user": ["any"],
+                "gp_app_config": {"config": [
+                    {"name": "connect-method", "value": ["user-logon"]},
+                    {"name": "uninstall", "value": ["allowed"]},
+                    {"name": "tunnel-mtu", "value": ["1400"]},
+                ]},
+            });
+            profiles.drop_refused_empties(&mut body);
+            assert_eq!(
+                body,
+                json!({
+                    "name": "p", "source_user": ["any"],
+                    "gp_app_config": {"config": [
+                        {"name": "connect-method", "value": ["user-logon"]},
+                        {"name": "tunnel-mtu", "value": ["1400"]},
+                    ]},
+                })
+            );
+            // Another value of `os` is sent.
+            let mut named = json!({"name": "p", "os": ["Windows"]});
+            profiles.drop_refused_empties(&mut named);
+            assert_eq!(named["os"], json!(["Windows"]));
+            let mut two = json!({"name": "p", "os": ["any", "Mac"]});
+            profiles.drop_refused_empties(&mut two);
+            assert_eq!(two["os"], json!(["any", "Mac"]));
+            // No other collection has either rule.
+            let with: Vec<&str> = all_collections()
+                .filter(|c| !c.unsent_words.is_empty() || c.sent_entries.is_some())
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(with, ["agent-profiles"]);
+            // An update is refused before anything is sent.
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let err = c
+                .update_named(profiles, "Mobile Users", &json!({"name": "p"}))
+                .unwrap_err();
+            assert!(matches!(err, ClientError::BadArgument(_)), "{err}");
+            assert!(t.shaped_requests().is_empty());
+        }
+
+        #[test]
+        fn settings_a_folder_only_seems_to_hold_are_created_when_the_put_finds_none() {
+            // Seen live on 2026-12-25: a tenant lists decryption settings
+            // for `Prisma Access` with that folder's name although nobody
+            // made them, and the `PUT` then answers HTTP 404 `No object to
+            // edit`. The settings are created with a `POST` of that body.
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let settings = json!({"id": ID, "x": 1});
+            t.respond_shaped(
+                404,
+                r#"{"_errors":[{"code":"PRISMA_ACCESS_API_I00013","message":"No object to edit"}]}"#,
+            );
+            t.respond_shaped(201, r#"{"folder": "Prisma Access", "x": 1}"#);
+            c.put_in_folder(of("ssl-decryption-settings"), "Prisma Access", &settings)
+                .unwrap();
+            let sent = t.shaped_requests();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].method, Method::Put);
+            assert_eq!(sent[1].method, Method::Post);
+            assert_eq!(sent[1].url, sent[0].url);
+            assert_eq!(body_text(&sent[1]), body_text(&sent[0]));
+            assert!(!sent[1].retry_safe);
+            // Any other refusal is the refusal it was, and nothing follows.
+            t.respond_shaped(400, "{}");
+            assert!(matches!(
+                c.put_in_folder(of("ssl-decryption-settings"), "Prisma Access", &settings),
+                Err(ClientError::Status { status: 400, .. })
+            ));
+            assert_eq!(t.shaped_requests().len(), 3);
+            // A refused create after the 404 is reported as that create.
+            t.respond_shaped(404, "{}");
+            t.respond_shaped(400, "{}");
+            let err = c
+                .put_in_folder(of("ssl-decryption-settings"), "Prisma Access", &settings)
+                .unwrap_err();
+            assert!(err.to_string().starts_with("POST "), "{err}");
+        }
+
         #[test]
         fn rev61_mut_the_settings_of_a_folder_are_put_and_deleted_by_the_folder() {
             for (name, path) in [
@@ -16599,7 +16772,9 @@ mod rev52_mut {
         let e = client(&t)
             .update_named(c, "Mobile Users", &profile)
             .unwrap_err();
-        assert!(refused(&e), "{e}");
+        // Since item 69 an agent profile has no update at all, which is
+        // refused before the secret is looked at.
+        assert!(matches!(e, ClientError::BadArgument(_)), "{e}");
         assert!(t.all_requests().is_empty(), "something was sent");
     }
 

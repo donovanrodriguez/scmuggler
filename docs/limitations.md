@@ -265,6 +265,15 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - Predefined applications, regions, and vulnerability signatures are not in a
   snapshot. A rule that
   names one keeps the name, which `import` treats as a literal.
+- An agent profile is created and deleted and never updated. The API lists
+  app settings it does not take back (it takes `connect-method` and
+  `tunnel-mtu` alone) and resets the others to its defaults on a write, so
+  a new profile gets the server's defaults for them.
+- What uses a certificate with its private key (a TLS service profile,
+  inbound inspection, the decryption trust settings, an IKE gateway) is
+  left out of a plan while the certificate would have no key in the
+  tenant. Give the key file when the import asks for it, then run the
+  import again.
 - Custom vulnerability signatures are exported only when `--collection`
   names `vulnerability-protection-signatures`, because every folder lists
   the whole predefined catalog with them. A profile that names one is
