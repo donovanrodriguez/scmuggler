@@ -54,3 +54,43 @@ impl Scope {
         }
     }
 }
+
+/// What the phases of a pass add to: the notes and problems of the plan,
+/// and what the next pass must leave out.
+#[derive(Default)]
+pub(super) struct PassState {
+    /// The `?` notes of the plan, in the order the phases wrote them.
+    pub(super) notes: Vec<String>,
+    /// The notes that `note_once` wrote already.
+    pub(super) noted: BTreeSet<String>,
+    /// The notes the short plan only counts, each with its kind.
+    pub(super) quiet: BTreeMap<String, Quiet>,
+    /// What keeps the plan from being made; a pass with one fails.
+    pub(super) problems: Vec<String>,
+    /// What this pass found that the next pass must leave out.
+    pub(super) risky: HeldBack,
+    /// The creates of this pass that are not planned because another object
+    /// holds their value or because they name such a create, each with the
+    /// reason as a note says it. What names one of them is held back.
+    pub(super) not_created: BTreeMap<Held, String>,
+    /// The objects whose update is left out because it names an object this
+    /// plan does not create, each with the reason. Such an object keeps
+    /// naming what it names in the tenant, which can block a delete.
+    pub(super) not_updated: BTreeMap<String, String>,
+    /// The objects left where they are because they change between two
+    /// collections that share their names, by label, each with the reason.
+    pub(super) left_in_place: BTreeMap<String, String>,
+    /// The rules that are left out because they name an object the plan
+    /// does not write. The rules below one are still created, so the plan
+    /// says it once more in a line of its own.
+    pub(super) rules_left: Vec<String>,
+}
+
+impl PassState {
+    /// Adds a note unless the same text was added through here before.
+    pub(super) fn note_once(&mut self, text: String) {
+        if self.noted.insert(text.clone()) {
+            self.notes.push(text);
+        }
+    }
+}

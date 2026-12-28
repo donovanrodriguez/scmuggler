@@ -7,9 +7,11 @@ mod containers;
 mod notes;
 mod pass;
 mod report;
+mod state;
 
 use containers::*;
 use pass::*;
+use state::*;
 
 /// The plan that turns the tenant read into `live` into what `snap` holds.
 /// `ids` are the ids the tenant listed its objects with, and `tree` says
@@ -205,16 +207,12 @@ fn plan_pass(
         inherited,
         held_back,
     };
-    let mut risky = HeldBack::default();
+    let mut st = PassState::default();
     // The certificates that got a private key from a file in this run.
     let keys_from_files = snap
         .missing_secrets()
         .map(diff::MissingSecrets::keys_from_files)
         .unwrap_or_default();
-    // The creates of this pass that are not planned because another object
-    // holds their value or because they name such a create, each with the
-    // reason as a note says it. What names one of them is held back.
-    let mut not_created: BTreeMap<Held, String> = BTreeMap::new();
     let scope = Scope::of(snap, collections);
     let mut report =
         diff::compare_selected(live, snap, &[], snippets, &scope.in_scope, scope.whole)?;
@@ -244,16 +242,14 @@ fn plan_pass(
         Which::A => live.shown(),
         Which::B => snap.shown(),
     };
-    let mut notes: Vec<String> = left_as_is;
-    notes.extend(rules_below);
-    let mut quiet: BTreeMap<String, Quiet> = BTreeMap::new();
+    st.notes = left_as_is;
+    st.notes.extend(rules_below);
     for (note, same) in provided_notes {
         if same {
-            quiet.insert(note.clone(), Quiet::AlreadyThere);
+            st.quiet.insert(note.clone(), Quiet::AlreadyThere);
         }
-        notes.push(note);
+        st.notes.push(note);
     }
-    let mut problems: Vec<String> = Vec::new();
     report::refuse_nul_folders(live, snap)?;
     // Tenant-level objects are in no folder. They are planned first,
     // because a folder or a snippet that this plan creates can then hold
@@ -344,9 +340,9 @@ fn plan_pass(
                 };
                 for text in texts {
                     if why.is_some_and(snapshot_lacks) {
-                        quiet.insert(text.clone(), Quiet::NotCompared);
+                        st.quiet.insert(text.clone(), Quiet::NotCompared);
                     }
-                    notes.push(text);
+                    st.notes.push(text);
                 }
             }
             Item::OrderChanged { place, .. } if place.scope == diff::Scope::Snippet => {
@@ -368,7 +364,7 @@ fn plan_pass(
             } if cx.is_new_folder(folder) => {}
             Item::FolderOnlyIn { folder, side } => {
                 one_sided.insert(folder);
-                notes.push(match side {
+                st.notes.push(match side {
                     Which::A => format!(
                         "folder {}: in the tenant and not in {}; its objects are left alone",
                         printable(folder),
@@ -390,7 +386,6 @@ fn plan_pass(
     // What each change means for the tenant, by collection and object.
     let mut planned: BTreeMap<(&'static str, ObjectKey), Kind> = BTreeMap::new();
     let mut pending: Vec<Pending> = Vec::new();
-    let mut noted: BTreeSet<String> = BTreeSet::new();
     let mut nameless: BTreeMap<Place, usize> = BTreeMap::new();
     // The names of the own objects of a container in a collection of a
     // side, read once per pass: asking the listing again for every item
@@ -405,17 +400,6 @@ fn plan_pass(
     let mut snippet_away: Vec<(&'static str, ObjectKey)> = Vec::new();
     let mut other_rulebase: BTreeMap<Place, BTreeMap<ObjectKey, bool>> = BTreeMap::new();
     let mut snapshot_order: BTreeMap<Place, BTreeMap<ObjectKey, usize>> = BTreeMap::new();
-    // The objects left where they are because they change between two
-    // collections that share their names, by label, each with the reason.
-    let mut left_in_place: BTreeMap<String, String> = BTreeMap::new();
-    // The objects whose update is left out because it names an object this
-    // plan does not create, each with the reason. Such an object keeps
-    // naming what it names in the tenant, which can block a delete.
-    let mut not_updated: BTreeMap<String, String> = BTreeMap::new();
-    // The rules that are left out because they name an object the plan
-    // does not write. The rules below one are still created, so the plan
-    // says it once more in a line of its own.
-    let mut rules_left: Vec<String> = Vec::new();
     // The places of a collection whose new entries the server names where
     // the snapshot holds an entry the tenant lacks. `diff` has paired the
     // entries that differ only in their name already, so an entry the
@@ -493,7 +477,7 @@ fn plan_pass(
         // objects of a snippet under a key that starts with one.
         let nul = |text: Option<&str>| text.is_some_and(|t| t.contains('\u{0}'));
         if nul(Some(&key.object.folder)) || nul(key.object.snippet.as_deref()) {
-            problems.push(format!(
+            st.problems.push(format!(
                 "an object of {} in {} has a NUL character in its `folder` or `snippet` value, \
                  which no name of SCM has",
                 place.collection,
@@ -539,11 +523,6 @@ fn plan_pass(
                 .or_default() += 1;
             continue;
         };
-        let mut note_once = |text: String| {
-            if noted.insert(text.clone()) {
-                notes.push(text);
-            }
-        };
         // The copy a folder lists of a snippet's object. The object is
         // compared, and planned or noted, where the snippet holds it.
         if let Some(snippet) = object.snippet.as_deref().filter(|_| !in_snippet) {
@@ -556,7 +535,7 @@ fn plan_pass(
             let at_snippet = holds_snippet(snap, snippet)
                 && (holds_snippet(live, snippet) || cx.new_snippets.contains(snippet));
             if !at_snippet {
-                note_once(format!(
+                st.note_once(format!(
                     "{}/{} (snippet {}): defined in a snippet whose objects this import does \
                      not compare; not planned",
                     place.collection,
@@ -574,7 +553,7 @@ fn plan_pass(
                     true => (snap.shown(), "the tenant after this plan"),
                     false => ("the tenant after this plan", snap.shown()),
                 };
-                note_once(format!(
+                st.note_once(format!(
                     "{} (snippet {}): {with} has this snippet attached to the folder or to one \
                      above it and {without} does not, so the folder's copies of the snippet's \
                      objects differ; nothing is planned for them",
@@ -606,7 +585,7 @@ fn plan_pass(
         }
         if !in_snippet && key.object.folder != place.folder {
             if !cx.compared(&key.object.folder) {
-                note_once(format!(
+                st.note_once(format!(
                     "{}/{} (folder {}): defined in a folder this import does not cover; \
                      not planned",
                     place.collection,
@@ -614,7 +593,7 @@ fn plan_pass(
                     printable(&key.object.folder)
                 ));
             } else if kind == Kind::Create && !tree.sees(&place.folder, &key.object.folder) {
-                note_once(format!(
+                st.note_once(format!(
                     "{}/{} (folder {}): {} lists it in folder {}, which is not below {} in the \
                      tenant, so {} will not have it",
                     place.collection,
@@ -681,7 +660,7 @@ fn plan_pass(
             )
         };
         if let Writes::Never(why) = c.writes {
-            note_once(format!(
+            st.note_once(format!(
                 "{label}: scmuggler never writes {} ({why}); not planned",
                 c.name
             ));
@@ -690,7 +669,7 @@ fn plan_pass(
         // A settings object the API can only replace is neither created
         // nor deleted.
         if c.address == Address::Whole && kind != Kind::Update {
-            note_once(format!(
+            st.note_once(format!(
                 "{label}: only {} holds it, and the API has no request that creates or deletes \
                  it; not planned",
                 match kind {
@@ -702,7 +681,7 @@ fn plan_pass(
         }
         // Settings that their folder names have no request for a snippet.
         if c.address == Address::Folder && in_snippet {
-            note_once(format!(
+            st.note_once(format!(
                 "{label}: the API changes {} by the folder that holds them, and scmuggler has \
                  no request for those of a snippet; not planned",
                 c.name
@@ -712,7 +691,7 @@ fn plan_pass(
         // An object that is written by name has no request for a snippet
         // (none was ever sent), also not the delete by id.
         if c.address == Address::Name && in_snippet && kind == Kind::Delete {
-            note_once(format!(
+            st.note_once(format!(
                 "{label}: scmuggler has no delete request for an object of {} in a snippet; \
                  not planned",
                 c.name
@@ -722,7 +701,7 @@ fn plan_pass(
         // The path of such a collection answers HTTP 404 in this tenant
         // (`ScmClient::serves`), so a write to it would stop an apply.
         if kind != Kind::Delete && live.does_not_serve(c.name) {
-            note_once(format!(
+            st.note_once(format!(
                 "{label}: the tenant does not serve {} (its path answers HTTP 404), so the \
                  object cannot be written there; not planned",
                 c.name
@@ -730,13 +709,13 @@ fn plan_pass(
             continue;
         }
         if let (Kind::Create, Some(why)) = (kind, c.no_create) {
-            note_once(format!(
+            st.note_once(format!(
                 "{label}: the tenant holds no such object, and {why}; not planned"
             ));
             continue;
         }
         if let (Kind::Delete, Some(why)) = (kind, c.no_delete) {
-            note_once(format!(
+            st.note_once(format!(
                 "{label}: the snapshot holds no such object, and {why}; not planned"
             ));
             continue;
@@ -748,7 +727,7 @@ fn plan_pass(
             && client::is_usable_name(&name)
             && name != name.trim()
         {
-            note_once(format!(
+            st.note_once(format!(
                 "{label}: its name begins or ends with whitespace, and a request for {} names \
                  its object by name; not planned",
                 c.name
@@ -756,7 +735,7 @@ fn plan_pass(
             continue;
         }
         if c.address == Address::Name && !client::is_usable_name(&name) {
-            note_once(format!(
+            st.note_once(format!(
                 "{label}: its name is empty, and a request for {} names its object by name; \
                  not planned",
                 c.name
@@ -800,7 +779,7 @@ fn plan_pass(
                 }))
             };
             if arrives && own_rules()? {
-                note_once(format!(
+                st.note_once(format!(
                     "{}/{}: this plan attaches the snippet {} to the folder, and where the API \
                      puts the marker of a newly attached snippet among the rules of the folder \
                      was never seen, so the rules are not arranged around it; run the import \
@@ -813,7 +792,7 @@ fn plan_pass(
             continue;
         }
         if marker {
-            note_once(format!(
+            st.note_once(format!(
                 "{label}: marks where the rules of the snippet {} sit in this rulebase, and it \
                  comes and goes with the attachment of that snippet, which this plan does not \
                  change, so it is not {}",
@@ -879,14 +858,14 @@ fn plan_pass(
             if let Some((held, wanted)) = swapped {
                 let shown = shown_container(&folder_key);
                 let name = printable(&name);
-                note_once(format!(
+                st.note_once(format!(
                     "{shown}/{wanted}/{name}: the tenant holds an object of this name in {held}, \
                      and the API refuses a create under a name that {held} still holds (seen \
                      live: `is already in use`); nothing is planned for either. Delete the \
                      object in the tenant by hand, after removing whatever names it there, and \
                      run the import again"
                 ));
-                left_in_place.insert(
+                st.left_in_place.insert(
                     format!("{shown}/{held}/{name}"),
                     format!(
                         "is left in place because the snapshot holds an object of that name in \
@@ -905,7 +884,7 @@ fn plan_pass(
             };
             let pair = (folder_key.clone(), created_in, name.clone());
             if let Some(why) = held_back.rules.get(&pair).filter(|_| kind != Kind::Update) {
-                note_once(format!(
+                st.note_once(format!(
                     "{}/{created_in}/{}: the tenant holds this rule in {deleted_from}, and it \
                      would be deleted there before it is created here; the create names an \
                      object the tenant will not have after this plan ({why}), so the tenant may \
@@ -920,7 +899,7 @@ fn plan_pass(
             // that rulebase is not part of this import.
             let left_out = !scope.in_scope.iter().any(|s| s.name == other.name);
             if kind == Kind::Create && left_out && own(live, other.name)? {
-                note_once(format!(
+                st.note_once(format!(
                     "{label}: the tenant holds a rule of this name in {}, which this import \
                      leaves out (--collection), and the API refuses a rule under a name the \
                      other rulebase holds; not planned (name both rulebases)",
@@ -931,7 +910,7 @@ fn plan_pass(
             // A converted import never deletes, so the rule the tenant holds
             // in the other rulebase stays and the create would be refused.
             if kind == Kind::Create && scope.converted && own(live, other.name)? {
-                note_once(format!(
+                st.note_once(format!(
                     "{label}: the tenant holds a rule of this name in {}, and the API refuses a \
                      rule under a name the other rulebase holds; an import of a converted \
                      snapshot never deletes, so this create is not planned (rename or delete \
@@ -996,10 +975,10 @@ fn plan_pass(
             .filter(|_| kind != Kind::Delete)
         {
             if kind == Kind::Create && c.rulebase().is_some() {
-                rules_left.push(label.clone());
+                st.rules_left.push(label.clone());
             }
             if d.shadowed {
-                note_once(format!(
+                st.note_once(format!(
                     "{label}: its `{}` names `{}`, which {}; creating this would make it use \
                      the tenant's object, so this {} is not planned either",
                     d.field,
@@ -1017,8 +996,8 @@ fn plan_pass(
                     d.cause
                 );
                 match kind {
-                    Kind::Create => not_created.insert(this, names),
-                    _ => not_updated.insert(label.clone(), names),
+                    Kind::Create => st.not_created.insert(this, names),
+                    _ => st.not_updated.insert(label.clone(), names),
                 };
                 continue;
             }
@@ -1028,7 +1007,7 @@ fn plan_pass(
                     d.field,
                     printable(&d.names)
                 );
-                note_once(format!(
+                st.note_once(format!(
                     "{label}: {names}, and the field needs the key ({}), so this {} is not \
                      planned either",
                     d.cause,
@@ -1038,8 +1017,8 @@ fn plan_pass(
                     }
                 ));
                 match kind {
-                    Kind::Create => not_created.insert(this, names),
-                    _ => not_updated.insert(label.clone(), names),
+                    Kind::Create => st.not_created.insert(this, names),
+                    _ => st.not_updated.insert(label.clone(), names),
                 };
                 continue;
             }
@@ -1048,7 +1027,7 @@ fn plan_pass(
                 d.field,
                 printable(&d.names)
             );
-            note_once(format!(
+            st.note_once(format!(
                 "{label}: {names} ({}); the API refuses a write that names an object the tenant \
                  does not have, so this {} is not planned either",
                 d.cause,
@@ -1058,9 +1037,10 @@ fn plan_pass(
                 }
             ));
             if kind == Kind::Create {
-                not_created.insert(this, names);
+                st.not_created.insert(this, names);
             } else {
-                not_updated.insert(label.clone(), format!("{names} ({})", d.cause));
+                st.not_updated
+                    .insert(label.clone(), format!("{names} ({})", d.cause));
             }
             continue;
         }
@@ -1069,7 +1049,7 @@ fn plan_pass(
         let (op, value) = match item {
             Item::Added { value, .. } => {
                 if is_stub(c, value) {
-                    note_once(stub_note("created"));
+                    st.note_once(stub_note("created"));
                     continue;
                 }
                 // A snapshot that an older version converted can hold
@@ -1079,7 +1059,7 @@ fn plan_pass(
                 if snap.manifest().converted_from.is_some() {
                     for key in c.strip.iter().filter(|k| k.contains('.')) {
                         if snapshot::holds_strip_key(value, key) {
-                            note_once(format!(
+                            st.note_once(format!(
                                 "{label}: its `{key}` is not written, because a request does \
                                  not store it. This snapshot was converted by an older \
                                  version of scmuggler; convert the Panorama config again to \
@@ -1092,7 +1072,7 @@ fn plan_pass(
                 if let Some((own, other)) = rulebases(c).filter(|_| !in_snippet) {
                     let marked = value.get("position").and_then(Value::as_str);
                     if marked.is_some_and(|p| p != own) {
-                        note_once(format!(
+                        st.note_once(format!(
                             "{label}: the snapshot holds this rule with `position: {}` in the \
                              file of the {own} rulebase (an export from before roadmap item 9 \
                              wrote a merged listing into both files), so it is not created",
@@ -1119,7 +1099,7 @@ fn plan_pass(
                     }
                     let twin = other_rulebase[&there].get(&key.object).copied();
                     if let (None, Some(twin_marked)) = (marked, twin) {
-                        note_once(match twin_marked {
+                        st.note_once(match twin_marked {
                             false => format!(
                                 "{label}: {} holds this rule in both rulebase files (an export \
                                  from before the review fixes of roadmap item 9 wrote an \
@@ -1138,7 +1118,7 @@ fn plan_pass(
                     }
                 }
                 if c.server_named {
-                    note_once(format!(
+                    st.note_once(format!(
                         "{label}: the API gives a new entry of this collection a name of its \
                          own, so a create would add an entry under another name with every \
                          run; not planned (create it by hand; an entry the tenant holds with \
@@ -1172,7 +1152,7 @@ fn plan_pass(
                         // A snippet has no line above it, and one the
                         // plan creates holds nothing.
                         if listing.is_none() && snippet_of(&listed_in).is_none() {
-                            note_once(format!(
+                            st.note_once(format!(
                                 "{}/{}: {} holds no listing of it, so whether an object there \
                                  already holds the `{}` of a {} this plan creates below it was \
                                  not checked (the API takes that value once along a folder's \
@@ -1242,14 +1222,14 @@ fn plan_pass(
                         after_delete = Some((home, held_as, note));
                     }
                     (Some(note), None) => {
-                        note_once(note);
-                        not_created.insert(this, holds);
+                        st.note_once(note);
+                        st.not_created.insert(this, holds);
                         continue;
                     }
                     (None, _) => {}
                 }
                 let Some(mut body) = body(c, value) else {
-                    note_once(format!(
+                    st.note_once(format!(
                         "{label}: an object of the predefined catalog (`snippet: {}`), which \
                          scmuggler never writes; not planned",
                         crate::scope::PREDEFINED_SNIPPET
@@ -1273,13 +1253,13 @@ fn plan_pass(
                     }
                 }
                 if let Some(note) = unwritable(&body) {
-                    note_once(note);
+                    st.note_once(note);
                     // What names it is left out too, and says why.
                     let why = match c.holds_unsendable_secret(&body) {
                         true => "it holds a secret the snapshot does not have in a form that can be sent",
                         false => "a write request cannot carry it",
                     };
-                    not_created.insert(this, why.to_string());
+                    st.not_created.insert(this, why.to_string());
                     continue;
                 }
                 let body = as_sent(body);
@@ -1287,11 +1267,11 @@ fn plan_pass(
             }
             Item::Modified { before, after, .. } => {
                 if is_stub(c, after) {
-                    note_once(stub_note("updated"));
+                    st.note_once(stub_note("updated"));
                     continue;
                 }
                 let (Some(old), Some(mut new)) = (body(c, before), body(c, after)) else {
-                    note_once(format!(
+                    st.note_once(format!(
                         "{label}: an object of the predefined catalog (`snippet: {}`), which \
                          scmuggler never writes; not planned",
                         crate::scope::PREDEFINED_SNIPPET
@@ -1334,7 +1314,7 @@ fn plan_pass(
                             format!("every field but {}", sent.join(", "))
                         }))
                         .collect();
-                    note_once(format!(
+                    st.note_once(format!(
                         "{label}: differs only in fields a write does not send ({}){}; not \
                          planned",
                         left_out.join(", "),
@@ -1346,21 +1326,21 @@ fn plan_pass(
                     continue;
                 }
                 if let Some(note) = unwritable(&new) {
-                    note_once(note);
+                    st.note_once(note);
                     continue;
                 }
                 // An update is a PUT of the whole object, so a body without
                 // the secret would remove the one the tenant holds.
                 // An import of a certificate leaves the key as it is.
                 if c.keyed.is_none() && c.holds_unsendable_secret(&old) {
-                    note_once(format!(
+                    st.note_once(format!(
                         "{label}: the tenant's object holds a secret and the snapshot's does \
                          not, so an update would remove it; not planned (change it by hand)"
                     ));
                     continue;
                 }
                 if let Some(why) = c.no_update {
-                    note_once(format!("{label}: it differs, and {why}; not planned"));
+                    st.note_once(format!("{label}: it differs, and {why}; not planned"));
                     continue;
                 }
                 // The value the API takes once along a folder's line: an
@@ -1385,7 +1365,7 @@ fn plan_pass(
                         Some((key, wanted.to_string(), held_as, place))
                     });
                     if let Some((key, wanted, held_as, home)) = taken {
-                        note_once(format!(
+                        st.note_once(format!(
                             "{label}: the snapshot gives it the `{key}` `{}`, which the \
                              tenant's {}/{} (folder {home}) holds, and the API takes that value \
                              once along a folder's line; the update is not planned (free the \
@@ -1395,7 +1375,7 @@ fn plan_pass(
                             c.name,
                             printable(&held_as)
                         ));
-                        not_updated.insert(
+                        st.not_updated.insert(
                             label.clone(),
                             format!(
                                 "its `{key}` `{}` is held by {}/{}",
@@ -1407,7 +1387,7 @@ fn plan_pass(
                         continue;
                     }
                 }
-                let Some(id) = id(&mut problems, "update") else {
+                let Some(id) = id(&mut st.problems, "update") else {
                     continue;
                 };
                 // The key is left out of the body when the snapshot's list is
@@ -1419,7 +1399,7 @@ fn plan_pass(
                         _ => None,
                     };
                     if listed(before) == Some(false) && listed(after) != Some(false) {
-                        note_once(format!(
+                        st.note_once(format!(
                             "{label}: the snapshot's `{key}` is empty or absent and the \
                              tenant's is not; the update leaves the key out, because the API \
                              refuses an empty list there, and expects that to clear the list, \
@@ -1432,7 +1412,7 @@ fn plan_pass(
                 // does with the tenant's value then was never seen.
                 for (key, _) in c.only_sends {
                     if old.get(key).is_some() && new.get(key).is_none() {
-                        note_once(format!(
+                        st.note_once(format!(
                             "{label}: the snapshot has no `{key}` and the tenant has one; the \
                              update leaves the key out, and whether the API then clears it or \
                              refuses the request was never seen against a tenant (check the \
@@ -1452,7 +1432,7 @@ fn plan_pass(
                 if c.server_named
                     && unmatched_entries.contains(&(place.folder.as_str(), place.collection))
                 {
-                    note_once(format!(
+                    st.note_once(format!(
                         "{label}: {} does not hold this entry, but it holds one here that the \
                          tenant lacks, and the API names a new entry itself, so this may be that \
                          entry made by hand; not deleted (delete it by hand if it is not wanted)",
@@ -1460,7 +1440,7 @@ fn plan_pass(
                     ));
                     continue;
                 }
-                let Some(id) = id(&mut problems, "delete") else {
+                let Some(id) = id(&mut st.problems, "delete") else {
                     continue;
                 };
                 // A snapshot from before such settings were stored as a
@@ -1470,7 +1450,7 @@ fn plan_pass(
                     && snap.manifest().converted_from.is_none()
                     && !snapshot::stores_own_settings(&snap.manifest().tool_version)
                 {
-                    note_once(format!(
+                    st.note_once(format!(
                         "{label}: {} was written by a version that did not store a folder's \
                          own settings of this kind, so it does not say whether they are to go; \
                          not deleted (export again, or delete them by hand)",
@@ -1540,8 +1520,8 @@ fn plan_pass(
             snap.shown(),
             printable(&key.folder)
         );
-        if noted.insert(text.clone()) {
-            notes.push(text);
+        if st.noted.insert(text.clone()) {
+            st.notes.push(text);
         }
     }
     for (collection, key) in snippet_away {
@@ -1556,12 +1536,12 @@ fn plan_pass(
             shown_container(&key.folder),
             snap.shown()
         );
-        if noted.insert(text.clone()) {
-            notes.push(text);
+        if st.noted.insert(text.clone()) {
+            st.notes.push(text);
         }
     }
     for ((snippet, collection), count) in &snippet_changes {
-        notes.push(format!(
+        st.notes.push(format!(
             "snippet {}/{collection}: {count} difference(s) between the tenant and {}; \
              scmuggler writes only into a snippet that is not predefined or read-only and \
              whose definition it read from the tenant, so nothing is planned for them",
@@ -1570,226 +1550,25 @@ fn plan_pass(
         ));
     }
     for ((folder, collection), count) in &nameless {
-        notes.push(format!(
+        st.notes.push(format!(
             "{}/{collection}: {count} change(s) to objects without a name, which cannot be \
              addressed; not planned",
             shown_container(folder)
         ));
     }
 
-    notes::unread_for_deletes(live, tree, &pending, &mut notes);
+    notes::unread_for_deletes(live, tree, &pending, &mut st.notes);
 
     // The tenant's listings now, and as they will be once the plan ran. A
     // place the tenant did not list is in neither map.
-    let mut before: BTreeMap<Place, Listing> = BTreeMap::new();
-    for folder in &live.manifest().folders {
-        for c in client::all_collections() {
-            let Some(items) = live.listing(&folder.name, c.name)? else {
-                continue;
-            };
-            let nul = |v: &Value, key: &str| {
-                let text = v.get(key).and_then(Value::as_str);
-                text.is_some_and(|t| t.contains('\u{0}'))
-            };
-            if items.iter().any(|v| nul(v, "folder") || nul(v, "snippet")) {
-                problems.push(format!(
-                    "an object of {} in folder {} has a NUL character in its `folder` or \
-                     `snippet` value, which no name of SCM has",
-                    c.name,
-                    printable(&folder.name)
-                ));
-                continue;
-            }
-            let listing = items
-                .into_iter()
-                .map(|v| (key_in(c.name, &v, &folder.name), v))
-                .collect();
-            before.insert((folder.name.clone(), c.name), listing);
-        }
-    }
-    // The snippets the tenant listed, each under its own key. One that
-    // this plan creates has every collection, and none holds an object.
-    for entry in live.manifest().snippets.iter().flat_map(|s| &s.exported) {
-        let container = snippet_key(&entry.name);
-        for c in live.snippet_collections() {
-            let items = live
-                .snippet_listing(&entry.name, c.name)?
-                .unwrap_or_default();
-            let listing = items
-                .into_iter()
-                .map(|v| (key_in(c.name, &v, &container), v))
-                .collect();
-            before.insert((container.clone(), c.name), listing);
-        }
-    }
-    for name in cx.snippet_names.iter().filter(|n| !holds_snippet(live, n)) {
-        for c in &scope.of_snippets {
-            before.insert((snippet_key(name), c.name), Vec::new());
-        }
-    }
-    // A folder this plan creates lists what its parent lists, and the
-    // objects of the snippets attached to it.
-    for (name, parent) in &cx.new_folders {
-        for c in client::all_collections().filter(|c| c.bound_to.is_empty()) {
-            let Some(mut listing) = before.get(&(parent.clone(), c.name)).cloned() else {
-                continue;
-            };
-            for snippet in cx.attached_final(name) {
-                let own = before.get(&(snippet_key(snippet), c.name));
-                listing.extend(own.into_iter().flatten().cloned());
-            }
-            // The markers of the snippets attached to the new folder come
-            // with it, below what it inherits.
-            if c.ordered {
-                let wanted = snap.listing(name, c.name)?.unwrap_or_default();
-                let own = wanted.into_iter().filter(|v| {
-                    snap.manifest().is_marker(v, name)
-                        && v.get("folder").and_then(Value::as_str) == Some(name.as_str())
-                });
-                listing.extend(own.map(|v| (key_in(c.name, &v, name), v)));
-            }
-            before.insert((name.clone(), c.name), listing);
-        }
-    }
-    // An object is listed in its folder and in every folder below it, so a
-    // delete or update changes each listing that holds the object, also in
-    // a folder or collection the snapshot has no data for, and a create
-    // shows up in the object's folder and in the tenant folders below it.
-    let mut after = before.clone();
-    let updated: BTreeMap<(&'static str, &ObjectKey), &Value> = pending
-        .iter()
-        .filter(|p| p.kind == Kind::Update)
-        .map(|p| ((at_of(&p.op).collection, &p.key), &p.value))
-        .collect();
-    let deleted: BTreeSet<(&'static str, &ObjectKey)> = pending
-        .iter()
-        .filter(|p| p.kind == Kind::Delete)
-        .map(|p| (at_of(&p.op).collection, &p.key))
-        .collect();
-    let mut created: BTreeMap<(&str, &'static str), Vec<&Pending>> = BTreeMap::new();
-    for p in pending.iter().filter(|p| p.kind == Kind::Create) {
-        let at = at_of(&p.op);
-        created
-            .entry((at.folder.as_str(), at.collection))
-            .or_default()
-            .push(p);
-    }
-    // A folder lists its own object alone where it has one under the name
-    // of an object of a folder above (seen live). When the plan deletes
-    // such an override, the folders that listed it list the object above
-    // again, which is found once the deletes are taken out.
-    let mut overrides: Vec<(Place, String, String)> = Vec::new();
-    for ((folder, collection), listing) in after.iter_mut() {
-        if snippet_of(folder).is_none() {
-            for (k, _) in listing.iter() {
-                let own = k.snippet.is_none() && snippet_of(&k.folder).is_none();
-                if let (true, true, Some(name)) =
-                    (own, deleted.contains(&(*collection, k)), k.name.as_ref())
-                {
-                    overrides.push((
-                        (folder.clone(), *collection),
-                        k.folder.clone(),
-                        name.clone(),
-                    ));
-                }
-            }
-        }
-        listing.retain(|(k, _)| !deleted.contains(&(*collection, k)));
-        for (k, v) in listing.iter_mut() {
-            if let Some(new) = updated.get(&(*collection, &*k)) {
-                *v = (*new).clone();
-            }
-        }
-    }
-    let mut back: Vec<(Place, ObjectKey, Value)> = Vec::new();
-    for (place, home, name) in overrides {
-        let here = after.get(&place);
-        if here.is_some_and(|l| l.iter().any(|(k, _)| k.name.as_deref() == Some(&name))) {
-            continue;
-        }
-        let above = tree.lineage(&home).into_iter().skip(1).find_map(|above| {
-            let listing = after.get(&(above.to_string(), place.1))?;
-            listing
-                .iter()
-                .find(|(k, _)| {
-                    k.name.as_deref() == Some(name.as_str())
-                        && k.snippet.is_none()
-                        && k.folder == above
-                })
-                .cloned()
-        });
-        if let Some((key, value)) = above {
-            back.push((place, key, value));
-        }
-    }
-    for (place, key, value) in back {
-        // The copy that comes back is no difference the plan leaves.
-        let text = format!(
-            "{}/{} (folder {}): the listing of a folder below {} differs between the \
-             tenant and {}, but the listing of {} itself does not; not planned",
-            place.1,
-            printable(key.name.as_deref().unwrap_or_default()),
-            printable(&key.folder),
-            printable(&key.folder),
-            snap.shown(),
-            printable(&key.folder)
-        );
-        notes.retain(|n| *n != text);
-        if let Some(listing) = after.get_mut(&place) {
-            listing.push((key, value));
-        }
-    }
-    // What each snippet holds of the objects the tenant has now.
-    let snippet_state: BTreeMap<Place, Listing> = after
-        .iter()
-        .filter(|((container, _), _)| snippet_of(container).is_some())
-        .map(|(place, listing)| (place.clone(), listing.clone()))
-        .collect();
-    // The copies a folder no longer lists because the plan detaches their
-    // snippet from it or from a folder above it.
-    let mut gone: BTreeSet<(String, &'static str, ObjectKey)> = BTreeSet::new();
-    for ((folder, collection), listing) in after.iter_mut() {
-        if snippet_of(folder).is_none() {
-            let line = tree.lineage(folder);
-            let was: BTreeSet<&str> = line.iter().flat_map(|f| cx.attached_before(f)).collect();
-            let will: BTreeSet<&str> = line.iter().flat_map(|f| cx.attached_final(f)).collect();
-            listing.retain(|(k, _)| {
-                let from = snippet_of(&k.folder);
-                let detached = from.is_some_and(|s| was.contains(s) && !will.contains(s));
-                if detached {
-                    gone.insert((folder.clone(), *collection, k.clone()));
-                }
-                !detached
-            });
-            // A snippet the plan attaches brings the objects it holds.
-            for snippet in will.difference(&was) {
-                let own = snippet_state.get(&(snippet_key(snippet), *collection));
-                for (k, v) in own.into_iter().flatten() {
-                    if !listing.iter().any(|(listed, _)| listed == k) {
-                        listing.push((k.clone(), v.clone()));
-                    }
-                }
-            }
-        }
-        for defining in tree.lineage(folder) {
-            for p in created.get(&(defining, *collection)).into_iter().flatten() {
-                listing.push((p.key.clone(), p.value.clone()));
-            }
-            // The folder also lists the objects of the snippets attached
-            // to it or to a folder above it.
-            for snippet in cx.attached_final(defining) {
-                let container = snippet_key(snippet);
-                let new = created.get(&(container.as_str(), *collection));
-                for p in new.into_iter().flatten() {
-                    listing.push((p.key.clone(), p.value.clone()));
-                }
-            }
-        }
-    }
-    let before_names = names_of(&before);
-    let after_names = names_of(&after);
+    let changes = Changes::of(&pending);
+    let listings = Listings::build(&inp, &scope, &cx, &changes, &mut st)?;
+    let views = Views::of(&listings);
+    let (before, after, gone) = (views.before, views.after, views.gone);
+    let (before_names, after_names) = (&views.before_names, &views.after_names);
+    let (deleted, created) = (&changes.deleted, &changes.created);
 
-    notes::stub_rules(live, &pending, &after, &cx, &mut notes)?;
+    notes::stub_rules(live, &pending, after, &cx, &mut st.notes)?;
 
     // A write that names an object the snapshot holds and the tenant will
     // not have (a snippet object, or one from a folder the import does not
@@ -1871,7 +1650,7 @@ fn plan_pass(
                     reference.to.contains(c) && cx.can_name(&at.folder, home)
                 });
             if let Some((_, c, provider, diff)) = uses {
-                notes.push(format!(
+                st.notes.push(format!(
                     "{}: its `{}` names `{}`, which {provider} holds with other content than the \
                      converted {c} object; this write uses the tenant's object (--use-inherited). \
                      `-` is the converted object, `+` the tenant's:\n{}",
@@ -1882,7 +1661,7 @@ fn plan_pass(
                 ));
             }
             if let Some((_, _, cause)) = shadow {
-                risky
+                st.risky
                     .dependents
                     .entry((at.folder.clone(), at.collection, at.name.clone()))
                     .or_insert(Dependent {
@@ -1981,7 +1760,7 @@ fn plan_pass(
                     };
                 }
                 if keyless {
-                    risky
+                    st.risky
                         .dependents
                         .entry((at.folder.clone(), at.collection, at.name.clone()))
                         .or_insert(Dependent {
@@ -2015,19 +1794,19 @@ fn plan_pass(
                     .is_some_and(|names| names.contains(name));
                 // A tenant that does not serve the collection holds no
                 // object of it, which is as good as a listing.
-                tenant_read &= has_listing(&before_names, &at.folder, t) || live.does_not_serve(t);
+                tenant_read &= has_listing(before_names, &at.folder, t) || live.does_not_serve(t);
             }
             let resolves = reference
                 .to
                 .iter()
-                .any(|t| !named(&after_names, &at.folder, t, name).is_empty());
+                .any(|t| !named(after_names, &at.folder, t, name).is_empty());
             // The named object is one this plan decided not to create.
             // The tenant would refuse this write, so the next pass leaves
             // it out as well. That holds also where the tenant did not list
             // one of the collections the reference can name: the name is
             // the one of the object that was left out, and no listing that
             // was read resolves it.
-            let cause = not_created.iter().find(|((home, collection, held), _)| {
+            let cause = st.not_created.iter().find(|((home, collection, held), _)| {
                 held == name && reference.to.contains(collection) && cx.can_name(&at.folder, home)
             });
             // A field that holds only object names and a few words: a
@@ -2043,7 +1822,7 @@ fn plan_pass(
                         && rule_deletes.contains(&(twin.name, at.folder.as_str(), at.name.as_str()))
                 });
                 if leaves.is_some() {
-                    risky.rules.insert(
+                    st.risky.rules.insert(
                         (at.folder.clone(), at.collection, at.name.clone()),
                         format!("`{}` names `{}`", reference.field, printable(name)),
                     );
@@ -2053,9 +1832,11 @@ fn plan_pass(
                 let again = p.kind == Kind::Create
                     && held_back.recreates(&at.folder, at.collection, &at.name);
                 if again {
-                    risky
-                        .no_recreate
-                        .insert((at.folder.clone(), at.collection, at.name.clone()));
+                    st.risky.no_recreate.insert((
+                        at.folder.clone(),
+                        at.collection,
+                        at.name.clone(),
+                    ));
                     continue;
                 }
                 // The API refuses a write that names an object the tenant
@@ -2072,7 +1853,7 @@ fn plan_pass(
                         None if nowhere => NOWHERE_CAUSE.to_string(),
                         None => NOT_WRITTEN_CAUSE.to_string(),
                     };
-                    risky
+                    st.risky
                         .dependents
                         .entry((at.folder.clone(), at.collection, at.name.clone()))
                         .or_insert(Dependent {
@@ -2083,7 +1864,7 @@ fn plan_pass(
                             keyless: false,
                         });
                 }
-                notes.push(format!(
+                st.notes.push(format!(
                     "{}: its `{}` names `{}`, which the tenant will not have after this plan \
                      (the snapshot's object of that name is not written); the {} stays in the \
                      plan, and the tenant may refuse it",
@@ -2131,7 +1912,7 @@ fn plan_pass(
         for p in pending.iter().filter(|p| p.kind == Kind::Create) {
             let at = at_of(&p.op);
             let key = (at.folder.clone(), at.collection, at.name.clone());
-            if let Some(d) = risky.dependents.get(&key) {
+            if let Some(d) = st.risky.dependents.get(&key) {
                 held.insert((at.collection, at.folder.clone(), at.name.clone()));
                 work.push((
                     at.collection,
@@ -2145,7 +1926,7 @@ fn plan_pass(
             for (p, reference) in naming.get(name.as_str()).into_iter().flatten() {
                 let at = at_of(&p.op);
                 let key = (at.folder.clone(), at.collection, at.name.clone());
-                if risky.dependents.contains_key(&key) || risky.rules.contains_key(&key) {
+                if st.risky.dependents.contains_key(&key) || st.risky.rules.contains_key(&key) {
                     continue;
                 }
                 if !reference.to.contains(&collection) || !cx.can_name(&at.folder, &home) {
@@ -2162,13 +1943,15 @@ fn plan_pass(
                 if p.kind == Kind::Create
                     && held_back.recreates(&at.folder, at.collection, &at.name)
                 {
-                    risky
-                        .no_recreate
-                        .insert((at.folder.clone(), at.collection, at.name.clone()));
+                    st.risky.no_recreate.insert((
+                        at.folder.clone(),
+                        at.collection,
+                        at.name.clone(),
+                    ));
                     continue;
                 }
                 let only_held = reference.to.iter().all(|t| {
-                    named(&after_names, &at.folder, t, &name).iter().all(|k| {
+                    named(after_names, &at.folder, t, &name).iter().all(|k| {
                         k.snippet.is_none() && held.contains(&(*t, k.folder.clone(), name.clone()))
                     })
                 });
@@ -2200,7 +1983,7 @@ fn plan_pass(
                         cause_of(&d),
                     ));
                 }
-                risky.dependents.insert(key, d);
+                st.risky.dependents.insert(key, d);
             }
         }
     }
@@ -2237,7 +2020,7 @@ fn plan_pass(
         }
     }
     let mut candidates: Vec<(&str, &'static str, String, &Value)> = Vec::new();
-    for ((folder, collection), listing) in &after {
+    for ((folder, collection), listing) in after {
         for (referrer, value) in listing {
             let label = format!(
                 "{}/{}/{}",
@@ -2295,8 +2078,8 @@ fn plan_pass(
             let mut left: Vec<(&'static str, &ObjectKey)> = Vec::new();
             let mut lost: Vec<(&'static str, &ObjectKey)> = Vec::new();
             for t in reference.to {
-                if has_listing(&before_names, folder, t) {
-                    let listed = named(&before_names, folder, t, name).iter();
+                if has_listing(before_names, folder, t) {
+                    let listed = named(before_names, folder, t, name).iter();
                     for hit in listed.map(|key| (*t, *key)) {
                         if deleted.contains(&hit) {
                             left.push(hit);
@@ -2318,7 +2101,7 @@ fn plan_pass(
             let still_resolves = reference
                 .to
                 .iter()
-                .any(|t| !named(&after_names, folder, t, name).is_empty());
+                .any(|t| !named(after_names, folder, t, name).is_empty());
             if still_resolves {
                 continue;
             }
@@ -2363,7 +2146,7 @@ fn plan_pass(
         names.join(", ")
     };
     for ((collection, key), found) in &detached_referrers {
-        problems.push(format!(
+        st.problems.push(format!(
             "cannot detach {}: its {collection}/{} is still referenced by {}, which the plan \
              leaves in place; {}",
             shown_container(&key.folder),
@@ -2377,7 +2160,7 @@ fn plan_pass(
         let Some(found) = referrers.get(&(at.collection, &p.key)) else {
             continue;
         };
-        problems.push(format!(
+        st.problems.push(format!(
             "cannot delete {}: still referenced by {}, which the plan leaves in place; {}",
             target_label(at),
             shown_referrers(found),
@@ -2420,7 +2203,7 @@ fn plan_pass(
                         true => live.shown(),
                         false => snap.shown(),
                     };
-                    notes.push(format!(
+                    st.notes.push(format!(
                         "{shown}/{}: {side} does not record rule order, so the {new_rules} \
                          created rule(s) are not moved into place",
                         c.name
@@ -2447,7 +2230,7 @@ fn plan_pass(
             // A snippet marker on either side is no rule and never moves.
             let live_marker = |v: &Value| !in_snippet && live.manifest().is_marker(v, container);
             let snap_marker = |v: &Value| !in_snippet && snap.manifest().is_marker(v, container);
-            let in_tenant: BTreeSet<ObjectKey> = listed(&before, container, c.name)
+            let in_tenant: BTreeSet<ObjectKey> = listed(before, container, c.name)
                 .iter()
                 .filter(|(_, v)| live_marker(v))
                 .map(|(k, _)| k.clone())
@@ -2473,13 +2256,13 @@ fn plan_pass(
                     && in_snapshot.contains(key)
                     && ids.marker(c.name, key).is_some_and(client::is_uuid)
             };
-            let remaining: BTreeSet<ObjectKey> = listed(&after, container, c.name)
+            let remaining: BTreeSet<ObjectKey> = listed(after, container, c.name)
                 .iter()
                 .map(|(k, _)| k.clone())
                 .collect();
             let arrange = |with_markers: bool| -> (Vec<ObjectKey>, Vec<ObjectKey>) {
                 let keep = |k: &ObjectKey| own(k) || (with_markers && fixed(k));
-                let current = listed(&before, container, c.name)
+                let current = listed(before, container, c.name)
                     .iter()
                     .map(|(k, _)| k.clone())
                     .filter(|k| keep(k))
@@ -2552,7 +2335,7 @@ fn plan_pass(
             }
             if held_in_place > 0 {
                 held_places.insert((container.clone(), c.name));
-                notes.push(format!(
+                st.notes.push(format!(
                     "{shown}/{}: {held_in_place} rule(s) the tenant already has are not in the \
                      order of {}; an import of a converted snapshot moves only the rules it \
                      creates, so they stay where they are",
@@ -2580,7 +2363,7 @@ fn plan_pass(
                 match ids.get(c.name, &id_key(k)) {
                     IdLookup::Known(id) if client::is_uuid(id) => Some(Some(id.to_string())),
                     _ => {
-                        problems.push(format!(
+                        st.problems.push(format!(
                             "cannot move {shown}/{}/{}: the tenant listed no usable id for it",
                             c.name,
                             printable(&name_of(k))
@@ -2635,14 +2418,14 @@ fn plan_pass(
                     to,
                 });
             }
-            problems.append(&mut same_id);
+            st.problems.append(&mut same_id);
             let unnamed = |state: &BTreeMap<Place, Listing>| {
                 listed(state, container, c.name)
                     .iter()
                     .any(|(k, _)| k.folder == *container && k.snippet.is_none() && k.name.is_none())
             };
-            if moves.len() > moves_before && (unnamed(&before) || unnamed(&after)) {
-                notes.push(format!(
+            if moves.len() > moves_before && (unnamed(before) || unnamed(after)) {
+                st.notes.push(format!(
                     "{shown}/{}: holds a rule without a name, which cannot be moved, so its \
                      place among the moved rules is not restored",
                     c.name
@@ -2681,8 +2464,8 @@ fn plan_pass(
                     .map(|(key, value)| rule_token(c, key, value))
                     .collect()
             };
-            let now = tokens(&before);
-            let kept = tokens(&after);
+            let now = tokens(before);
+            let kept = tokens(after);
             let snapshot_listing = listing_of(snap, folder, collection)?.unwrap_or_default();
             let mut wanted_keys: Vec<(ObjectKey, &Value)> = snapshot_listing
                 .iter()
@@ -2690,7 +2473,7 @@ fn plan_pass(
                 .collect();
             // The entries `diff` paired by content stand for the tenant's.
             if c.server_named {
-                let tenant: Vec<(ObjectKey, &Value)> = listed(&before, folder, collection)
+                let tenant: Vec<(ObjectKey, &Value)> = listed(before, folder, collection)
                     .iter()
                     .map(|(k, v)| (k.clone(), v))
                     .collect();
@@ -2740,7 +2523,7 @@ fn plan_pass(
                 let created_here: BTreeSet<&ObjectKey> =
                     appended.get(&place).into_iter().flatten().collect();
                 let tenant_values: BTreeMap<&ObjectKey, &Value> =
-                    listed(&before, folder, collection)
+                    listed(before, folder, collection)
                         .iter()
                         .map(|(k, v)| (k, v))
                         .collect();
@@ -2789,7 +2572,7 @@ fn plan_pass(
                     .filter(|h| !held_back.recreate.contains(h))
                     .collect();
                 if possible && !new.is_empty() {
-                    risky.recreate.extend(new);
+                    st.risky.recreate.extend(new);
                     continue;
                 }
             }
@@ -2802,10 +2585,10 @@ fn plan_pass(
                         && held.1 == collection
                         && held_back.recreates(&held.0, held.1, &held.2)
                     {
-                        risky.no_recreate.insert(held.clone());
+                        st.risky.no_recreate.insert(held.clone());
                     }
                 }
-                notes.push(match (c.movable, c.rulebase().is_some()) {
+                st.notes.push(match (c.movable, c.rulebase().is_some()) {
                     (true, _) => format!(
                         "{}/{collection}: the order of the rules differs in a way the planned \
                          moves do not change (a rule is moved only in the folder that defines \
@@ -2891,8 +2674,8 @@ fn plan_pass(
         for (reference, name) in references(at.collection, &write.value) {
             let mut needed: Vec<usize> = Vec::new();
             for t in reference.to {
-                if has_listing(&after_names, &at.folder, t) {
-                    for key in named(&after_names, &at.folder, t, name) {
+                if has_listing(after_names, &at.folder, t) {
+                    for key in named(after_names, &at.folder, t, name) {
                         needed.extend(creates_at.get(&(*t, *key)).filter(|&&j| j != i));
                     }
                 } else {
@@ -2934,8 +2717,8 @@ fn plan_pass(
         for (reference, name) in references(at.collection, &delete.value) {
             let mut waiting: Vec<usize> = Vec::new();
             for t in reference.to {
-                if has_listing(&before_names, &at.folder, t) {
-                    for key in named(&before_names, &at.folder, t, name) {
+                if has_listing(before_names, &at.folder, t) {
+                    for key in named(before_names, &at.folder, t, name) {
                         waiting.extend(deletes_at.get(&(*t, *key)).filter(|&&i| i != j));
                     }
                 } else {
@@ -3010,7 +2793,7 @@ fn plan_pass(
             // service connection and its backup). No order satisfies both,
             // so such a loop is noted and the plan stands.
             if (0..members.len()).any(|k| hard.contains(&waits(k))) {
-                problems.push(format!(
+                st.problems.push(format!(
                     "cannot order the {verb}: {} is part of a loop of objects that refer to \
                      each other",
                     label(members[0])
@@ -3025,7 +2808,7 @@ fn plan_pass(
                 .map(|r| format!("`{}`", r.field))
                 .collect();
             let others: Vec<String> = members[1..].iter().map(|&i| label(i)).collect();
-            notes.push(format!(
+            st.notes.push(format!(
                 "{}: it and {} name each other ({}), so no order of the {verb} satisfies every \
                  reference; they stay in the plan in the usual order, and the tenant may refuse \
                  one",
@@ -3037,8 +2820,8 @@ fn plan_pass(
     }
     // Tenant-level objects are in no folder. Their writes come first and
     // their deletes last, so that a folder object that names one finds it.
-    notes.append(&mut tenant_notes);
-    problems.append(&mut tenant_problems);
+    st.notes.append(&mut tenant_notes);
+    st.problems.append(&mut tenant_problems);
     // A rule name is unique over both rulebases of a folder: the create of
     // a rule in one is refused while the other still holds a rule of that
     // name (seen live, HTTP 400 `is already in use`). A rule that changes
@@ -3062,7 +2845,7 @@ fn plan_pass(
                 && new.name == at.name
         });
         if !created {
-            risky
+            st.risky
                 .no_recreate
                 .insert((at.folder.clone(), at.collection, at.name.clone()));
         }
@@ -3113,17 +2896,17 @@ fn plan_pass(
                 holder_delete.insert(i, old);
             }
             None => {
-                notes.push(note.clone());
+                st.notes.push(note.clone());
                 not_swapped.insert(i);
                 kept_holders.extend(old);
                 // The next pass leaves both out from the start, so that
                 // what names the create is left out with it.
                 let at = at_of(&write.op);
-                risky
+                st.risky
                     .no_swap
                     .insert((at.folder.clone(), at.collection, at.name.clone()));
                 if old.is_some() {
-                    risky
+                    st.risky
                         .kept_holders
                         .insert((home.clone(), at.collection, held_as.clone()));
                 }
@@ -3147,7 +2930,7 @@ fn plan_pass(
                 true => "right before this one is created",
                 false => "before an earlier create of this plan that needs the value too",
             };
-            notes.push(format!(
+            st.notes.push(format!(
                 "{}: {} holds a value this object needs, and the API takes that value once \
                  along a folder's line, so that object is deleted {when}; if the create fails, \
                  the tenant is without either until the import runs again",
@@ -3168,7 +2951,7 @@ fn plan_pass(
                 ops.push(deletes[old].op.clone());
                 brought_forward.insert(old);
             } else {
-                notes.push(format!(
+                st.notes.push(format!(
                     "{}: the tenant holds this rule in {from}, and the API refuses a rule under a \
                  name the other rulebase holds, so the rule is deleted before it is created \
                  here; if that create fails, the tenant is without the rule until the import \
@@ -3186,7 +2969,7 @@ fn plan_pass(
                     .iter()
                     .map(|&j| target_label(at_of(&writes[j].op)))
                     .collect();
-                notes.push(format!(
+                st.notes.push(format!(
                     "{}: it and {} name each other, and the API refuses a create that names \
                      an object the tenant does not have yet, so it is created without its {} \
                      and an update adds them once the creates of the loop were sent; if the \
@@ -3247,7 +3030,7 @@ fn plan_pass(
             .iter()
             .map(|&i| target_label(at_of(&deletes[i].op)))
             .collect();
-        notes.push(format!(
+        st.notes.push(format!(
             "{}: it and {} name each other, and the API refuses the delete of an object that \
              another one names, so an update takes its {} out before the deletes",
             target_label(at),
@@ -3270,8 +3053,8 @@ fn plan_pass(
 
     // A failed plan prints no notes, so a problem that an object left in
     // place causes says why it was left.
-    for problem in problems.iter_mut() {
-        for (label, why) in &left_in_place {
+    for problem in st.problems.iter_mut() {
+        for (label, why) in &st.left_in_place {
             if problem.contains(&format!("{label} (")) {
                 problem.push_str(&format!(
                     ". {label} {why}: delete {label} in the tenant by hand and run the import \
@@ -3279,7 +3062,7 @@ fn plan_pass(
                 ));
             }
         }
-        for (label, why) in &not_updated {
+        for (label, why) in &st.not_updated {
             if problem.contains(&format!("{label} (")) {
                 problem.push_str(&format!(
                     ". {label} stays as the tenant has it, because the update of it is not \
@@ -3288,13 +3071,13 @@ fn plan_pass(
             }
         }
     }
-    if !problems.is_empty() {
-        problems.sort();
-        problems.dedup();
+    if !st.problems.is_empty() {
+        st.problems.sort();
+        st.problems.dedup();
         bail!(
             "the import cannot be planned ({} problem(s)):\n  - {}",
-            problems.len(),
-            problems.join("\n  - ")
+            st.problems.len(),
+            st.problems.join("\n  - ")
         );
     }
 
@@ -3308,7 +3091,7 @@ fn plan_pass(
         }
         let paired = matches!(ops.get(i + 1), Some(Op::Create { at: new, .. }) if new == at);
         if !paired {
-            risky
+            st.risky
                 .no_recreate
                 .insert((at.folder.clone(), at.collection, at.name.clone()));
         }
@@ -3317,16 +3100,16 @@ fn plan_pass(
         source: (snap.shown().to_string(), report.b.1.clone()),
         target: (live.shown().to_string(), report.a.1.clone()),
         ops,
-        notes,
+        notes: st.notes,
         warnings: report.warnings,
         tenant_ids: tenant.ids,
         info: {
             let mut info = tenant.info;
             info.append(&mut order_info);
             info.append(&mut content_info);
-            if !rules_left.is_empty() {
-                let more = rules_left.len().saturating_sub(3);
-                let mut names = rules_left[..rules_left.len().min(3)].join(", ");
+            if !st.rules_left.is_empty() {
+                let more = st.rules_left.len().saturating_sub(3);
+                let mut names = st.rules_left[..st.rules_left.len().min(3)].join(", ");
                 if more > 0 {
                     names.push_str(&format!(", and {more} more"));
                 }
@@ -3334,12 +3117,12 @@ fn plan_pass(
                     "{} rule(s) are left out because they name an object this plan does not \
                      write ({names}); the other rules of their rulebases are created without \
                      them, so check the rulebase before you push",
-                    rules_left.len()
+                    st.rules_left.len()
                 ));
             }
             info
         },
-        quiet,
+        quiet: st.quiet,
     };
-    Ok((plan, risky))
+    Ok((plan, st.risky))
 }
