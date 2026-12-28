@@ -1,7 +1,16 @@
 //! The checks that leave a tenant-level create or update out of the plan
 //! before its body is built.
 
-use super::*;
+use super::cx::{holds, two_of_a_name, usable_in, ApiCx, ApiState};
+use super::write::{CollectionWrites, Step, Stop, Writing};
+use crate::client;
+use crate::diff;
+use crate::import::tenant_text::{a, because, by_name_note, unaddressable};
+use crate::import::Kind;
+use crate::json::Value;
+use crate::scope;
+use crate::text::printable;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A predefined or default object, and one that is never written because
 /// of what it holds, is not planned.

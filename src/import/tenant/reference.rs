@@ -1,6 +1,12 @@
 //! What a tenant-level write names, and what it does besides writing.
 
-use super::*;
+use super::cx::{holds, strings, usable_in, ApiCx, ApiState};
+use super::write::{CollectionWrites, Step, Stop, Writing};
+use crate::diff;
+use crate::import::Kind;
+use crate::json::Value;
+use crate::scope;
+use crate::text::printable;
 
 /// Every object the write names must be one the tenant will have with a
 /// usable id after the plan, and a name must say which object is meant.

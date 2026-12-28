@@ -1,6 +1,14 @@
 //! The creates and updates of one tenant-level collection.
 
-use super::*;
+use super::changes::TenantChange;
+use super::cx::{ApiCx, ApiState};
+use super::order::write_order;
+use super::{body, guard, reference, secret, update};
+use crate::error::Result;
+use crate::import::{Kind, Op};
+use crate::json::{self, Value};
+use crate::scope::{self, TenantApi, TenantCollection};
+use std::collections::BTreeSet;
 
 /// Why the planning of one change ends before its operation is planned.
 pub(super) enum Stop {

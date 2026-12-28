@@ -1,7 +1,15 @@
 //! The changes the comparison found for one API, as the planner works
 //! with them.
 
-use super::*;
+use super::cx::change_label;
+use super::Outputs;
+use crate::diff::{self, Item, Snapshot};
+use crate::error::Result;
+use crate::import::Kind;
+use crate::json::Value;
+use crate::scope::{TenantApi, TenantCollection};
+use crate::text::printable;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A change to one named tenant-level object.
 pub(super) struct TenantChange<'r> {

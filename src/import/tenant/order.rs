@@ -1,7 +1,12 @@
 //! The order in which the creates and updates of one collection are
 //! planned and sent.
 
-use super::*;
+use super::changes::TenantChange;
+use super::cx::strings;
+use crate::import::Kind;
+use crate::json::Value;
+use crate::scope::TenantCollection;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The creates and updates of `c` in the order they are written, and the
 /// names of the objects whose parents form a loop.

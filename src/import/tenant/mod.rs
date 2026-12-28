@@ -1,8 +1,6 @@
 //! The tenant-level part of a plan: the objects of the product APIs of
 //! `scope.rs`, planned API by API.
 
-use super::*;
-
 mod body;
 mod changes;
 mod cx;
@@ -14,12 +12,18 @@ mod secret;
 mod update;
 mod write;
 
-use changes::*;
-use cx::*;
-use delete::*;
-use order::*;
-use secret::{fill_from_file, Given};
-use write::*;
+use crate::diff::{self, Snapshot};
+use crate::error::Result;
+use crate::folders::Tree;
+use crate::import::{at_of, target_label, Op, TenantIds};
+use crate::scope::{self, TenantApi};
+use crate::snapshot::IdMap;
+use crate::text::printable;
+use changes::{changes_of, pushed_down, resets_of};
+use cx::{find_locked, find_member_locked, folder_names, holdings, ApiCx, ApiState};
+use delete::plan_deletes;
+use std::collections::{BTreeMap, BTreeSet};
+use write::plan_writes;
 
 /// The tenant-level part of a plan.
 pub(super) struct TenantPlan {

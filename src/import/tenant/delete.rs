@@ -1,6 +1,16 @@
 //! The deletes of one tenant API.
 
-use super::*;
+use super::changes::TenantChange;
+use super::cx::{two_of_a_name, usable_in, ApiCx, ApiState};
+use super::write::{settled, Step, Stop};
+use crate::diff;
+use crate::error::Result;
+use crate::import::tenant_text::{a, because, by_name_note, label_of, unaddressable};
+use crate::import::{at_of, Kind, Op, REFERRERS_SHOWN};
+use crate::json::Value;
+use crate::scope::{self, TenantCollection};
+use crate::text::printable;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The objects the snapshot lacks, by collection and name.
 struct Deletes<'r> {

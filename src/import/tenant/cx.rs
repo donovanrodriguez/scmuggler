@@ -2,7 +2,17 @@
 //! changes (the two sides, what the tenant holds, and what is locked), and
 //! the state it adds to.
 
-use super::*;
+use super::changes::{Pushed, TenantChange};
+use super::TenantPlan;
+use crate::diff::{self, Snapshot};
+use crate::error::Result;
+use crate::folders::Tree;
+use crate::import::{at_of, Op, Target, TenantAt};
+use crate::json::Value;
+use crate::scope::{self, TenantApi, TenantCollection};
+use crate::snapshot::IdMap;
+use crate::text::printable;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What the tenant holds of each collection: `None` when it listed none.
 pub(super) type Held = BTreeMap<&'static str, Option<BTreeSet<String>>>;
