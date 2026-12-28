@@ -10645,6 +10645,59 @@ mod held_back {
         assert!(!held(&plan), "{:?}", plan.notes);
     }
 
+    /// Review of the key types. What names a create that is held back for
+    /// a certificate without its key is held back in turn, and its note
+    /// gives the cause in the words it always had: the named object is
+    /// one this plan does not create.
+    #[test]
+    fn revkeys_what_names_a_write_held_back_for_a_missing_key_keeps_its_cause() {
+        let cert = |key: Option<Value>| {
+            let mut c = json!({
+                "id": (id(980)), "name": "site", "folder": F,
+                "public_key": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            });
+            if let Some(key) = key {
+                c.as_object_mut()
+                    .unwrap()
+                    .insert("private_key".to_string(), key);
+            }
+            c
+        };
+        let profile = json!({
+            "id": (id(981)), "name": "tls", "folder": F, "certificate": "site",
+            "protocol_settings": {"min_version": "tls1-2", "max_version": "tls1-3"},
+        });
+        let portal = json!({
+            "id": (id(982)), "folder": F, "tls_service_profile": "tls",
+        });
+        let mut wanted = tenant();
+        wanted.push((F, "certificates", vec![cert(None)]));
+        wanted.push((F, "tls-service-profiles", vec![profile]));
+        wanted.push((F, "authentication-portals", vec![portal]));
+        let mut held = tenant();
+        held.push((F, "certificates", vec![cert(Some(Value::Null))]));
+        held.push((F, "tls-service-profiles", Vec::new()));
+        held.push((F, "authentication-portals", Vec::new()));
+        let plan = planned(&live(&["All", F], held), &snap(&["All", F], wanted));
+        assert!(brief(&plan).is_empty(), "{:?}", brief(&plan));
+        assert!(
+            plan.notes.iter().any(|n| n.starts_with(
+                "Branch/tls-service-profiles/tls: its `certificate` names `site`, which the \
+                 tenant will hold without its private key"
+            ) && n.ends_with("so this create is not planned either")),
+            "{:#?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes.iter().any(|n| n.contains(
+                "its `tls_service_profile` names `tls`, which this plan does not create (its \
+                 `certificate` names `site`, which this plan does not create); the API refuses"
+            ) && n.ends_with("so this create is not planned either")),
+            "{:#?}",
+            plan.notes
+        );
+    }
+
     /// Review of item 69. A snapshot that holds no `hip-profiles` (one
     /// from before item 17, or one made with `--collection`) makes the
     /// import read no HIP profile of the tenant either. Nothing was

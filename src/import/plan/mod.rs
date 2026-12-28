@@ -326,3 +326,70 @@ fn plan_pass(
     let emitted = graph.emit(sequence, &pairs, moves, snap, &mut st);
     finish::finish(&inp, report, tenant, emitted, content_info, st)
 }
+
+#[cfg(test)]
+mod revkeys {
+    use super::HeldBack;
+    use crate::import::{ContainerKey, ContainerRef, ObjectAt, ObjectAtRef};
+
+    /// `HeldBack::recreates` as it was over the tuples of folder,
+    /// collection, and name.
+    fn recreates_by_scan(held: &HeldBack, folder: &str, collection: &str, name: &str) -> bool {
+        let is = |o: &ObjectAt| {
+            o.container.as_str() == folder && o.collection == collection && o.name == name
+        };
+        let place_left = held
+            .no_recreate
+            .iter()
+            .any(|o| o.container.as_str() == folder && o.collection == collection);
+        held.recreate.iter().any(is) && !place_left
+    }
+
+    #[test]
+    fn revkeys_a_rule_is_created_again_as_the_scan_of_the_tuples_said() {
+        let folders = ["All", "Al", "All ", "\u{0}snippet\u{0}All", "\u{e9}", ""];
+        let collections = ["nat-rules", "nat-rules-post", "pbf-rules"];
+        let names = ["", "r", "r2", "R", "\u{65e5}"];
+        let mut all = Vec::new();
+        for folder in folders {
+            for collection in collections {
+                for name in names {
+                    all.push(ObjectAt::new(
+                        ContainerKey::folder(folder),
+                        collection,
+                        name,
+                    ));
+                }
+            }
+        }
+        // Several fillings: every third rule is created again, and of the
+        // places of every seventh one a rule cannot be.
+        for (step, left) in [(1, usize::MAX), (2, 7), (3, 11), (5, 13)] {
+            let mut held = HeldBack::default();
+            held.recreate.extend(all.iter().step_by(step).cloned());
+            if left != usize::MAX {
+                held.no_recreate
+                    .extend(all.iter().skip(1).step_by(left).cloned());
+            }
+            let mut yes = 0;
+            for folder in folders {
+                for collection in collections {
+                    for name in names {
+                        let (f, c, n) =
+                            (folder.to_string(), collection.to_string(), name.to_string());
+                        let asked = ObjectAtRef::new(ContainerRef::of(&f), &c, &n);
+                        let wanted = recreates_by_scan(&held, folder, collection, name);
+                        assert_eq!(held.recreates(asked), wanted, "{asked:?}");
+                        yes += usize::from(wanted);
+                    }
+                }
+            }
+            assert!(yes > 0);
+            // A rule of the twin rulebase, or of a longer name, is no hit.
+            let miss = ObjectAtRef::new(ContainerRef::of("All"), "nat-rules-pos", "r");
+            assert!(!held.recreates(miss));
+            let miss = ObjectAtRef::new(ContainerRef::of("All"), "nat-rules", "r3");
+            assert!(!held.recreates(miss));
+        }
+    }
+}

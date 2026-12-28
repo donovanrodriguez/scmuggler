@@ -763,3 +763,84 @@ fn partner_names_note(subject: &str, partners: BTreeSet<&str>, shown: &str) -> S
         partners.join(", ")
     )
 }
+
+#[cfg(test)]
+mod revkeys {
+    use super::ProvidedKind;
+
+    /// The number each kind had before it had a name.
+    fn number(kind: ProvidedKind) -> u8 {
+        match kind {
+            ProvidedKind::Same => 0,
+            ProvidedKind::Other => 1,
+            ProvidedKind::Partner => 2,
+            ProvidedKind::SameLocked => 3,
+            ProvidedKind::OtherLocked => 4,
+            ProvidedKind::SnippetRules => 10,
+            ProvidedKind::SnippetRulesLocked => 13,
+            ProvidedKind::RulesAbove => 20,
+            ProvidedKind::RulesAboveLocked => 23,
+        }
+    }
+
+    const ALL: [ProvidedKind; 9] = [
+        ProvidedKind::Same,
+        ProvidedKind::Other,
+        ProvidedKind::Partner,
+        ProvidedKind::SameLocked,
+        ProvidedKind::OtherLocked,
+        ProvidedKind::SnippetRules,
+        ProvidedKind::SnippetRulesLocked,
+        ProvidedKind::RulesAbove,
+        ProvidedKind::RulesAboveLocked,
+    ];
+
+    #[test]
+    fn revkeys_the_kinds_sort_as_their_numbers_did() {
+        for a in ALL {
+            for b in ALL {
+                assert_eq!(a.cmp(&b), number(a).cmp(&number(b)));
+                assert_eq!(a.partial_cmp(&b), number(a).partial_cmp(&number(b)));
+                assert_eq!(a == b, number(a) == number(b));
+            }
+        }
+    }
+
+    #[test]
+    fn revkeys_the_kind_of_objects_and_rules_is_the_number_the_arithmetic_gave() {
+        for same in [false, true] {
+            for same_collection in [false, true] {
+                for locked in [false, true] {
+                    let old = match (same, same_collection, locked) {
+                        (true, _, false) => 0,
+                        (true, _, true) => 3,
+                        (false, true, true) => 4,
+                        (false, true, false) => 1,
+                        (false, false, _) => 2,
+                    };
+                    let kind = ProvidedKind::of_objects(same, same_collection, locked);
+                    assert_eq!(number(kind), old);
+                    // A rule reaches the kinds only with the same content.
+                    if same {
+                        for above in [false, true] {
+                            let old_rule = match above {
+                                true => old + 20,
+                                false => old + 10,
+                            };
+                            let kind = ProvidedKind::of_same_rules(above, locked);
+                            assert_eq!(number(kind), old_rule);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn revkeys_the_quiet_kinds_are_the_numbers_0_10_and_20() {
+        for kind in ALL {
+            let old = matches!(number(kind), 0 | 10 | 20);
+            assert_eq!(kind.quiet(), old);
+        }
+    }
+}

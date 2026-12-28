@@ -471,3 +471,37 @@ pub(super) fn named<'n, 'a>(
         .and_then(|here| here.get(name))
         .map_or(&[], Vec::as_slice)
 }
+
+#[cfg(test)]
+mod revkeys {
+    use super::Rank;
+
+    #[test]
+    fn revkeys_a_rank_sorts_as_the_tuple_of_its_fields_in_their_order() {
+        let numbers = [0, 1, 2, usize::MAX];
+        let names = ["", "a", "ab", "B", "\u{e9}"];
+        let mut ranks = Vec::new();
+        for collection in numbers {
+            for container in numbers {
+                for listed_at in numbers {
+                    for name in names {
+                        ranks.push(Rank {
+                            collection,
+                            container,
+                            listed_at,
+                            name: name.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        let tuple = |r: &Rank| (r.collection, r.container, r.listed_at, r.name.clone());
+        for a in &ranks {
+            for b in &ranks {
+                assert_eq!(a.cmp(b), tuple(a).cmp(&tuple(b)), "{a:?} against {b:?}");
+                assert_eq!(a.partial_cmp(b), tuple(a).partial_cmp(&tuple(b)));
+                assert_eq!(a == b, tuple(a) == tuple(b));
+            }
+        }
+    }
+}
