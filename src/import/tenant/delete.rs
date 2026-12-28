@@ -164,86 +164,11 @@ fn plan_delete<'r>(
     change: &TenantChange<'r>,
     left_with: &mut BTreeMap<&'r str, usize>,
 ) -> Result<()> {
-    let (api, live, snap, ids) = (cx.api, cx.live, cx.snap, cx.ids);
+    let (api, live, ids) = (cx.api, cx.live, cx.ids);
     let label = cx.label(c, change.name);
-    if let Some(why) = cx.held_back(c, change.name) {
-        st.notes.push(format!(
-            "{label}: in the tenant and not in {}; {why}, so it is left alone",
-            snap.shown()
-        ));
+    let Flow::Go(()) = left_alone(cx, st, del, c, change, &label, left_with)? else {
         return Ok(());
-    }
-    // A view goes with the object it is a view of, which has a
-    // change of its own.
-    if c.view_of.is_some() {
-        return Ok(());
-    }
-    // What goes with the object it is told by needs no line.
-    let goes_along = c.names.iter().any(|(field, to)| {
-        let parent = change.current.and_then(|v| v.get(field)?.as_str());
-        (c.key_also.contains(field) || c.name_key == *field)
-            && parent.is_some_and(|p| {
-                del.deleting.contains(&(*to, p)) && !del.staying.contains(&(*to, p))
-            })
-    });
-    if !c.deletes && goes_along {
-        return Ok(());
-    }
-    if !c.deletes {
-        st.notes.push(format!(
-            "{label}: in the tenant and not in {}; scmuggler never deletes {}{}, so it \
-             is left alone",
-            snap.shown(),
-            a(c.noun),
-            because(c)
-        ));
-        return Ok(());
-    }
-    if change
-        .current
-        .is_some_and(|v| c.is_locked(v) || c.stands(v))
-    {
-        st.notes.push(format!(
-            "{label}: in the tenant and not in {}; a predefined or default {}, which \
-             scmuggler never deletes, so it is left alone",
-            snap.shown(),
-            c.noun
-        ));
-        return Ok(());
-    }
-    if !c.name_ok(change.name) {
-        st.notes.push(unaddressable(&label, c));
-        return Ok(());
-    }
-    if two_of_a_name(live, api, change)? {
-        st.notes.push(by_name_note(&label, c));
-        return Ok(());
-    }
-    if let Some(within) = c.within {
-        let parent = change.current.and_then(|v| c.parent_of(v));
-        if let Some(p) = parent.filter(|p| del.staying.contains(&(within.parent, *p))) {
-            *left_with.entry(p).or_default() += 1;
-            return Ok(());
-        }
-        if parent.is_some_and(|p| cx.locked[within.parent].contains(p)) {
-            st.notes.push(format!(
-                "{label}: in the tenant and not in {}; it belongs to a predefined or \
-                 default object of {}, whose content scmuggler never changes, so it is \
-                 left alone",
-                snap.shown(),
-                diff::tenant_subject(api.name, Some(within.parent))
-            ));
-            return Ok(());
-        }
-        if !parent.is_some_and(|p| usable_in(api, ids, within.parent, p)) {
-            st.problems.push(format!(
-                "cannot delete {label}: the tenant listed no usable id for the object \
-                 of {} it belongs to",
-                diff::tenant_subject(api.name, Some(within.parent))
-            ));
-            return Ok(());
-        }
-    }
+    };
     let found = referrers(cx, del, &st.written, c, change)?;
     let shown = |found: &[String]| {
         let mut names: Vec<String> = found.iter().take(REFERRERS_SHOWN).cloned().collect();
@@ -306,6 +231,100 @@ fn plan_delete<'r>(
         ));
     }
     Ok(())
+}
+
+/// The reasons a delete is not planned that need no look at what names the
+/// object: it is held back, goes with another object, is never deleted, has
+/// no usable name, or belongs to an object that stays.
+fn left_alone<'r>(
+    cx: &ApiCx,
+    st: &mut ApiState,
+    del: &Deletes,
+    c: &'static TenantCollection,
+    change: &TenantChange<'r>,
+    label: &str,
+    left_with: &mut BTreeMap<&'r str, usize>,
+) -> Result<Flow> {
+    let (api, live, snap, ids) = (cx.api, cx.live, cx.snap, cx.ids);
+    if let Some(why) = cx.held_back(c, change.name) {
+        st.notes.push(format!(
+            "{label}: in the tenant and not in {}; {why}, so it is left alone",
+            snap.shown()
+        ));
+        return Ok(Flow::Skip);
+    }
+    // A view goes with the object it is a view of, which has a
+    // change of its own.
+    if c.view_of.is_some() {
+        return Ok(Flow::Skip);
+    }
+    // What goes with the object it is told by needs no line.
+    let goes_along = c.names.iter().any(|(field, to)| {
+        let parent = change.current.and_then(|v| v.get(field)?.as_str());
+        (c.key_also.contains(field) || c.name_key == *field)
+            && parent.is_some_and(|p| {
+                del.deleting.contains(&(*to, p)) && !del.staying.contains(&(*to, p))
+            })
+    });
+    if !c.deletes && goes_along {
+        return Ok(Flow::Skip);
+    }
+    if !c.deletes {
+        st.notes.push(format!(
+            "{label}: in the tenant and not in {}; scmuggler never deletes {}{}, so it \
+             is left alone",
+            snap.shown(),
+            a(c.noun),
+            because(c)
+        ));
+        return Ok(Flow::Skip);
+    }
+    if change
+        .current
+        .is_some_and(|v| c.is_locked(v) || c.stands(v))
+    {
+        st.notes.push(format!(
+            "{label}: in the tenant and not in {}; a predefined or default {}, which \
+             scmuggler never deletes, so it is left alone",
+            snap.shown(),
+            c.noun
+        ));
+        return Ok(Flow::Skip);
+    }
+    if !c.name_ok(change.name) {
+        st.notes.push(unaddressable(label, c));
+        return Ok(Flow::Skip);
+    }
+    if two_of_a_name(live, api, change)? {
+        st.notes.push(by_name_note(label, c));
+        return Ok(Flow::Skip);
+    }
+    if let Some(within) = c.within {
+        let parent = change.current.and_then(|v| c.parent_of(v));
+        if let Some(p) = parent.filter(|p| del.staying.contains(&(within.parent, *p))) {
+            *left_with.entry(p).or_default() += 1;
+            return Ok(Flow::Skip);
+        }
+        if parent.is_some_and(|p| cx.locked[within.parent].contains(p)) {
+            st.notes.push(format!(
+                "{label}: in the tenant and not in {}; it belongs to a predefined or \
+                 default object of {}, whose content scmuggler never changes, so it is \
+                 left alone",
+                snap.shown(),
+                diff::tenant_subject(api.name, Some(within.parent))
+            ));
+            return Ok(Flow::Skip);
+        }
+        if !parent.is_some_and(|p| usable_in(api, ids, within.parent, p)) {
+            st.problems.push(format!(
+                "cannot delete {label}: the tenant listed no usable id for the object \
+                 of {} it belongs to",
+                diff::tenant_subject(api.name, Some(within.parent))
+            ));
+            return Ok(Flow::Skip);
+        }
+    }
+    Ok(Flow::Go(()))
 }
 
 /// Looks through every collection that can name an object of `c` for what
