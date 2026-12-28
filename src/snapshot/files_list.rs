@@ -1,5 +1,6 @@
 use super::*;
 use crate::json::json;
+use crate::yaml;
 
 /// `from_value` checks the file list, so a manifest that names a file
 /// outside the snapshot does not load.

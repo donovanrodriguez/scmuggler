@@ -1,4 +1,5 @@
 use super::*;
+use crate::yaml;
 
 fn with_list() -> Manifest {
     let mut m = super::tests::manifest_with_folders(&["Shared"]);

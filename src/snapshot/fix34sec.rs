@@ -1,4 +1,5 @@
 use super::*;
+use crate::json;
 use crate::json::json;
 
 /// The fix pass hides a URL with a credential in its query in the

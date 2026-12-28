@@ -1,6 +1,8 @@
 use super::*;
 use crate::client::collection;
+use crate::json;
 use crate::json::json;
+use crate::yaml;
 
 const PLAIN: Collection = collection("things", "");
 
