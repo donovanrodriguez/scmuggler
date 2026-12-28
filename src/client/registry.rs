@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub(super) const SECURITY_RULES: &str = "/config/security/v1/security-rules";
 
@@ -1627,7 +1629,56 @@ pub fn all_collections() -> impl Iterator<Item = &'static Collection> {
 
 /// The collection named `name` and its dependency rank.
 pub fn collection_named(name: &str) -> Option<(usize, &'static Collection)> {
-    all_collections().enumerate().find(|(_, c)| c.name == name)
+    by_name().get(name).copied()
+}
+
+/// Every collection with its rank by its name, built at the first lookup.
+/// Of two entries with one name the first counts, as in a scan of
+/// `all_collections`.
+fn by_name() -> &'static HashMap<&'static str, (usize, &'static Collection)> {
+    static BY_NAME: OnceLock<HashMap<&'static str, (usize, &'static Collection)>> = OnceLock::new();
+    BY_NAME.get_or_init(|| {
+        let mut named = HashMap::new();
+        for (rank, c) in all_collections().enumerate() {
+            named.entry(c.name).or_insert((rank, c));
+        }
+        named
+    })
+}
+
+#[cfg(test)]
+mod by_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_collection_is_found_by_name_as_a_scan_of_the_registry_finds_it() {
+        let scan = |name: &str| all_collections().enumerate().find(|(_, c)| c.name == name);
+        let same = |name: &str| {
+            let (found, scanned) = (collection_named(name), scan(name));
+            assert_eq!(found.map(|(rank, _)| rank), scanned.map(|(rank, _)| rank));
+            match (found, scanned) {
+                (Some((_, a)), Some((_, b))) => assert!(std::ptr::eq(a, b), "{name}"),
+                (None, None) => {}
+                _ => panic!("{name}"),
+            }
+        };
+        for c in all_collections() {
+            same(c.name);
+        }
+        for name in [
+            "",
+            "nothing",
+            "Addresses",
+            "addresses ",
+            "security-rules-pre",
+        ] {
+            same(name);
+            assert!(collection_named(name).is_none());
+        }
+        // One entry per name, and the same map at every lookup.
+        assert_eq!(by_name().len(), all_collections().count());
+        assert!(std::ptr::eq(by_name(), by_name()));
+    }
 }
 
 /// True when `collections` holds every collection of `EXPORT_PATHS`. Such
