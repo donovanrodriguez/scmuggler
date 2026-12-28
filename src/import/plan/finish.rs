@@ -54,6 +54,51 @@ pub(super) fn lone_recreate_deletes(ops: &[Op], held_back: &HeldBack, st: &mut P
     }
 }
 
+/// The same for a rule that changes its rulebase: the tenant's rule is
+/// deleted only right before the create of the snapshot's rule in the
+/// other rulebase. Whatever keeps that create out of the plan (a rule
+/// without content, a body no request can carry) keeps the delete out of
+/// the next pass, so the tenant never loses the rule.
+pub(super) fn lone_swap_deletes(ops: &[Op], snap: &Snapshot, st: &mut PassState) -> Result<()> {
+    for (i, op) in ops.iter().enumerate() {
+        let Op::Delete { at, .. } = op else { continue };
+        if at.tenant.is_some() || snippet_of(&at.folder).is_some() {
+            continue;
+        }
+        let Some(twin) =
+            client::collection_named(at.collection).and_then(|(_, c)| c.other_rulebase())
+        else {
+            continue;
+        };
+        let moved = listing_of(snap, &at.folder, twin.name)?
+            .unwrap_or_default()
+            .iter()
+            .any(|v| {
+                v.get("name").and_then(Value::as_str) == Some(&at.name)
+                    // A copy of a snippet's rule names its snippet.
+                    && v.get("snippet").and_then(Value::as_str).is_none()
+                    && v.get("folder").and_then(Value::as_str) == Some(&at.folder)
+            });
+        let paired = matches!(
+            ops.get(i + 1),
+            Some(Op::Create { at: new, .. })
+                if new.folder == at.folder && new.collection == twin.name && new.name == at.name
+        );
+        if moved && !paired {
+            st.risky
+                .rules
+                .entry((at.folder.clone(), twin.name, at.name.clone()))
+                .or_insert_with(|| {
+                    "the snapshot's rule cannot be created as it is (it holds no content, or \
+                     something a write request cannot carry), so the tenant would be without \
+                     the rule"
+                        .to_string()
+                });
+        }
+    }
+    Ok(())
+}
+
 /// The `note:` line that counts and names the rules a plan leaves out
 /// because they name an object it does not write, when there is one.
 pub(super) fn rules_left_info(rules_left: &[String]) -> Option<String> {

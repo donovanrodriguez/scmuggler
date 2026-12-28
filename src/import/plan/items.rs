@@ -710,10 +710,8 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             if let Some(why) = held_back.rules.get(&pair).filter(|_| kind != Kind::Update) {
                 st.note_once(format!(
                     "{}/{created_in}/{}: the tenant holds this rule in {deleted_from}, and it \
-                     would be deleted there before it is created here; the create names an \
-                     object the tenant will not have after this plan ({why}), so the tenant may \
-                     refuse it and would then be without the rule. Neither the delete nor the \
-                     create is planned",
+                     would be deleted there before it is created here; {why}. Neither the \
+                     delete nor the create is planned",
                     shown_container(folder_key),
                     printable(name)
                 ));

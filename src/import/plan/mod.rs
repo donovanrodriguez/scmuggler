@@ -339,6 +339,7 @@ fn plan_pass(
 
     finish::fail_on_problems(&mut st)?;
     finish::lone_recreate_deletes(&ops, held_back, &mut st);
+    finish::lone_swap_deletes(&ops, snap, &mut st)?;
     let plan = Plan {
         source: (snap.shown().to_string(), report.b.1.clone()),
         target: (live.shown().to_string(), report.a.1.clone()),

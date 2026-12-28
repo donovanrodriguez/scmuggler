@@ -171,6 +171,31 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             return Ok(());
         }
         if self.lacks_key(at, reference, name)? {
+            // A rule that changes its rulebase is deleted right before it
+            // is created. Without the create the delete must go too, or
+            // the tenant loses the rule.
+            let twin = collection_named(at.collection).1.other_rulebase();
+            let leaves = twin.is_some_and(|twin| {
+                p.kind == Kind::Create
+                    && self.rule_deletes.contains(&(
+                        twin.name,
+                        at.folder.as_str(),
+                        at.name.as_str(),
+                    ))
+            });
+            if leaves {
+                st.risky.rules.insert(
+                    (at.folder.clone(), at.collection, at.name.clone()),
+                    format!(
+                        "the create needs the private key of the certificate `{}` (`{}`), \
+                         which the tenant would hold without that key, so the tenant would \
+                         refuse it and would then be without the rule",
+                        printable(name),
+                        reference.field
+                    ),
+                );
+                return Ok(());
+            }
             st.risky
                 .dependents
                 .entry((at.folder.clone(), at.collection, at.name.clone()))
@@ -347,7 +372,13 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             if leaves.is_some() {
                 st.risky.rules.insert(
                     (at.folder.clone(), at.collection, at.name.clone()),
-                    format!("`{}` names `{}`", reference.field, printable(name)),
+                    format!(
+                        "the create names an object the tenant will not have after this plan \
+                         (`{}` names `{}`), so the tenant may refuse it and would then be \
+                         without the rule",
+                        reference.field,
+                        printable(name)
+                    ),
                 );
             }
             // A rule that would be deleted and created again for its

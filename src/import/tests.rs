@@ -1106,10 +1106,11 @@ fn a_rulebase_change_whose_create_may_be_refused_is_not_planned() {
 }
 
 /// A rule the snapshot holds without its content in the other
-/// rulebase is not created, so its delete is not moved forward: it
-/// stays where every delete is, with the note about the stub.
+/// rulebase is not created. Until the review of the keyless fix
+/// (2026-12-28) the tenant's rule was deleted all the same; now the
+/// rule stays, and a note says that neither request is planned.
 #[test]
-fn a_rulebase_change_to_a_rule_without_content_moves_no_delete_forward() {
+fn a_rulebase_change_to_a_rule_without_content_keeps_the_tenants_rule() {
     let stub = json!({"id": (id(9)), "name": "deny-all", "folder": "Shared"});
     let tenant = live(
         &["Shared"],
@@ -1133,14 +1134,13 @@ fn a_rulebase_change_to_a_rule_without_content_moves_no_delete_forward() {
     let plan = planned(&tenant, &wanted);
     assert_eq!(
         brief(&plan),
-        [
-            "create Shared/tags/new",
-            "delete Shared/security-rules/deny-all",
-            "delete Shared/tags/old"
-        ]
+        ["create Shared/tags/new", "delete Shared/tags/old"]
     );
     assert!(
-        plan.notes.iter().all(|n| n.contains("without its content")),
+        plan.notes
+            .iter()
+            .any(|n| n.contains("Shared/security-rules-post/deny-all")
+                && n.contains("Neither the delete nor the create is planned")),
         "{:#?}",
         plan.notes
     );
@@ -31648,8 +31648,6 @@ mod revplan {
     /// `HeldBack::rules`, which keeps both operations out; the key check
     /// records it under `HeldBack::dependents` alone.
     #[test]
-    #[ignore = "known bug, found in the review of the plan_pass split: a rulebase change \
-                held back for a keyless certificate still deletes the rule"]
     fn revplan_bug_a_rulebase_change_held_back_for_a_key_does_not_delete_the_rule() {
         let folders = ["All", "Branch"];
         let tenant: Files = vec![
@@ -31665,6 +31663,14 @@ mod revplan {
             brief(&plan),
             Vec::<String>::new(),
             "the rule is deleted and not created again: {:#?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes.iter().any(|n| {
+                n.contains("Neither the delete nor the create is planned")
+                    && n.contains("private key of the certificate `site`")
+            }),
+            "{:#?}",
             plan.notes
         );
     }
@@ -31732,6 +31738,354 @@ mod revplan {
         assert_eq!(plan.notes.len(), starts.len(), "{:#?}", plan.notes);
         for (note, start) in plan.notes.iter().zip(starts) {
             assert!(note.starts_with(start), "{start}\n{:#?}", plan.notes);
+        }
+    }
+
+    /// Review of the key fix: the cases around a rulebase change whose
+    /// create is held back, and the plans the fix must not change.
+    mod revkey {
+        use super::*;
+
+        fn moved_rule_sides(extra_wanted: Files, rule: Value) -> ((Snapshot, IdMap), Files) {
+            let tenant: Files = vec![
+                ("Branch", "certificates", vec![keyless_certificate(true)]),
+                ("Branch", "decryption-rules", vec![inbound_rule()]),
+            ];
+            let mut wanted: Files = vec![
+                ("Branch", "certificates", vec![keyless_certificate(false)]),
+                ("Branch", "decryption-rules-post", vec![rule]),
+            ];
+            wanted.extend(extra_wanted);
+            (live(&["All", "Branch"], tenant), wanted)
+        }
+
+        /// No operation may delete a rule of the name without a create of
+        /// that name right behind it.
+        fn no_lone_delete(plan: &Plan, name: &str) {
+            let ops = brief(plan);
+            for (i, op) in ops.iter().enumerate() {
+                if op.starts_with("delete ") && op.ends_with(&format!("/{name}")) {
+                    let next = ops.get(i + 1).map(String::as_str).unwrap_or("");
+                    assert!(
+                        next.starts_with("create ") && next.ends_with(&format!("/{name}")),
+                        "a delete without its create: {ops:#?}\n{:#?}",
+                        plan.notes
+                    );
+                }
+            }
+        }
+
+        /// A key given from a file in the same run: the rule is planned as
+        /// the delete right before the create.
+        #[test]
+        fn revkey_a_key_from_a_file_plans_the_delete_and_the_create() {
+            let (tenant, wanted) = moved_rule_sides(Vec::new(), inbound_rule());
+            let given = std::sync::Arc::new(diff::MissingSecrets {
+                records: true,
+                ..Default::default()
+            });
+            given.key_from_file("Branch", "site");
+            let wanted = snap(&["All", "Branch"], wanted).with_missing_secrets(given);
+            let plan = planned(&tenant, &wanted);
+            let ops = brief(&plan);
+            let d = ops
+                .iter()
+                .position(|o| o == "delete Branch/decryption-rules/inbound");
+            let c = ops
+                .iter()
+                .position(|o| o == "create Branch/decryption-rules-post/inbound");
+            assert!(
+                matches!((d, c), (Some(d), Some(c)) if d + 1 == c),
+                "{ops:#?}\n{:#?}",
+                plan.notes
+            );
+        }
+
+        /// A keyless create with no twin in the other rulebase is held
+        /// back as before, with the note of a dependent.
+        #[test]
+        fn revkey_a_keyless_create_without_a_twin_keeps_its_own_note() {
+            let tenant: Files = vec![
+                ("Branch", "certificates", vec![keyless_certificate(true)]),
+                ("Branch", "decryption-rules", Vec::new()),
+                ("Branch", "decryption-rules-post", Vec::new()),
+            ];
+            let wanted: Files = vec![
+                ("Branch", "certificates", vec![keyless_certificate(false)]),
+                ("Branch", "decryption-rules-post", vec![inbound_rule()]),
+            ];
+            let folders = ["All", "Branch"];
+            let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+            assert!(
+                !brief(&plan).iter().any(|o| o.contains("inbound")),
+                "{:#?}",
+                brief(&plan)
+            );
+            assert!(
+                plan.notes.iter().any(|n| n
+                    .starts_with("Branch/decryption-rules-post/inbound: its ")
+                    && n.contains("without its private key")
+                    && n.contains("so this create is not planned either")),
+                "{:#?}",
+                plan.notes
+            );
+            assert!(
+                !plan
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("Neither the delete nor the create")),
+                "{:#?}",
+                plan.notes
+            );
+        }
+
+        /// An update of a rule that needs the key is held back as before
+        /// and deletes nothing.
+        #[test]
+        fn revkey_a_keyless_update_is_held_back_and_deletes_nothing() {
+            let mut changed = inbound_rule();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .insert("description".to_string(), json!("new"));
+            let tenant: Files = vec![
+                ("Branch", "certificates", vec![keyless_certificate(true)]),
+                ("Branch", "decryption-rules", vec![inbound_rule()]),
+            ];
+            let wanted: Files = vec![
+                ("Branch", "certificates", vec![keyless_certificate(false)]),
+                ("Branch", "decryption-rules", vec![changed]),
+            ];
+            let folders = ["All", "Branch"];
+            let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+            assert!(
+                !brief(&plan).iter().any(|o| o.contains("inbound")),
+                "{:#?}",
+                brief(&plan)
+            );
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.contains("so this update is not planned either")),
+                "{:#?}",
+                plan.notes
+            );
+        }
+
+        /// A rule that changes its rulebase and its content at once, and
+        /// lacks the key: still neither operation.
+        #[test]
+        fn revkey_a_changed_rule_that_moves_and_lacks_the_key_stays() {
+            let mut changed = inbound_rule();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .insert("description".to_string(), json!("new"));
+            let (tenant, wanted) = moved_rule_sides(Vec::new(), changed);
+            let plan = planned(&tenant, &snap(&["All", "Branch"], wanted));
+            no_lone_delete(&plan, "inbound");
+            assert!(
+                !brief(&plan).iter().any(|o| o.contains("inbound")),
+                "{:#?}",
+                brief(&plan)
+            );
+        }
+
+        /// Two rules move at once, one that needs the key and one that
+        /// does not: the second is still moved.
+        #[test]
+        fn revkey_another_rule_that_moves_is_not_held_with_it() {
+            let other = json!({
+                "id": (id(3)), "name": "plain", "folder": "Branch", "action": "no-decrypt",
+                "type": {"ssl_forward_proxy": {}},
+            });
+            let tenant: Files = vec![
+                ("Branch", "certificates", vec![keyless_certificate(true)]),
+                (
+                    "Branch",
+                    "decryption-rules",
+                    vec![inbound_rule(), other.clone()],
+                ),
+            ];
+            let wanted: Files = vec![
+                ("Branch", "certificates", vec![keyless_certificate(false)]),
+                (
+                    "Branch",
+                    "decryption-rules-post",
+                    vec![inbound_rule(), other],
+                ),
+            ];
+            let folders = ["All", "Branch"];
+            let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+            no_lone_delete(&plan, "inbound");
+            no_lone_delete(&plan, "plain");
+            let ops = brief(&plan);
+            assert!(
+                ops.contains(&"create Branch/decryption-rules-post/plain".to_string())
+                    && !ops.iter().any(|o| o.contains("inbound")),
+                "{ops:#?}"
+            );
+        }
+
+        /// The create of a rule that changes its rulebase names a profile
+        /// whose own create is held back (it names a snippet object the
+        /// tenant will not have): the chain must keep the delete out too.
+        #[test]
+        fn revkey_a_rulebase_change_behind_a_held_back_chain_keeps_the_rule() {
+            let mut moved = json!({
+                "id": (id(2)), "name": "inbound", "folder": "Branch", "action": "decrypt",
+                "type": {"ssl_forward_proxy": {}},
+            });
+            let tenant: Files = vec![
+                ("Branch", "decryption-rules", vec![moved.clone()]),
+                ("Branch", "addresses", Vec::new()),
+                ("Branch", "address-groups", Vec::new()),
+            ];
+            moved
+                .as_object_mut()
+                .unwrap()
+                .insert("source".to_string(), json!(["grp"]));
+            let theirs = json!({"id": (id(7)), "name": "theirs", "folder": "Branch",
+                                "snippet": "s", "fqdn": "a.example"});
+            let grp = json!({"id": (id(8)), "name": "grp", "folder": "Branch",
+                             "static": ["theirs"]});
+            let wanted: Files = vec![
+                ("Branch", "addresses", vec![theirs]),
+                ("Branch", "address-groups", vec![grp]),
+                ("Branch", "decryption-rules-post", vec![moved]),
+            ];
+            let folders = ["All", "Branch"];
+            let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+            no_lone_delete(&plan, "inbound");
+            assert!(
+                !brief(&plan).iter().any(|o| o.contains("inbound")),
+                "{:#?}\n{:#?}",
+                brief(&plan),
+                plan.notes
+            );
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.contains("Neither the delete nor the create is planned")),
+                "{:#?}",
+                plan.notes
+            );
+        }
+
+        /// The create of a rule that changes its rulebase is one a write
+        /// request cannot carry (a `device` key): the rule the tenant
+        /// holds must not be deleted alone.
+        #[test]
+        fn revkey_a_rulebase_change_whose_create_cannot_be_sent_keeps_the_rule() {
+            let plain = json!({
+                "id": (id(2)), "name": "inbound", "folder": "Branch", "action": "decrypt",
+                "type": {"ssl_forward_proxy": {}},
+            });
+            let mut moved = plain.clone();
+            moved
+                .as_object_mut()
+                .unwrap()
+                .insert("device".to_string(), json!("fw1"));
+            let tenant: Files = vec![("Branch", "decryption-rules", vec![plain])];
+            let wanted: Files = vec![("Branch", "decryption-rules-post", vec![moved])];
+            let folders = ["All", "Branch"];
+            let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+            no_lone_delete(&plan, "inbound");
+        }
+
+        /// The create of a rule that changes its rulebase holds a `snippet`
+        /// value that is no string, which is never planned: the rule the
+        /// tenant holds must not be deleted alone.
+        #[test]
+        fn revkey_a_rulebase_change_whose_create_has_a_bad_container_keeps_the_rule() {
+            let plain = json!({
+                "id": (id(2)), "name": "inbound", "folder": "Branch", "action": "decrypt",
+                "type": {"ssl_forward_proxy": {}},
+            });
+            let mut moved = plain.clone();
+            moved
+                .as_object_mut()
+                .unwrap()
+                .insert("snippet".to_string(), json!(7));
+            let tenant: Files = vec![("Branch", "decryption-rules", vec![plain])];
+            let wanted: Files = vec![("Branch", "decryption-rules-post", vec![moved])];
+            let folders = ["All", "Branch"];
+            let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+            no_lone_delete(&plan, "inbound");
+        }
+
+        /// A rule without content in the other rulebase is no create, so
+        /// the tenant's full rule of that name is deleted alone. An older
+        /// test pins this for security rules; this one shows it for a
+        /// decryption rule, as a loss of the rule.
+        #[test]
+        fn revkey_a_rulebase_change_to_a_stub_keeps_the_rule() {
+            let stub = json!({"id": (id(2)), "name": "inbound", "folder": "Branch"});
+            let tenant: Files = vec![("Branch", "decryption-rules", vec![inbound_rule()])];
+            let wanted: Files = vec![("Branch", "decryption-rules-post", vec![stub])];
+            let folders = ["All", "Branch"];
+            let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+            no_lone_delete(&plan, "inbound");
+        }
+
+        /// The create names an authentication profile that is not created
+        /// because it holds a secret that cannot be sent: neither the
+        /// delete nor the create of the rule.
+        #[test]
+        fn revkey_a_rulebase_change_that_names_an_unsendable_profile_keeps_the_rule() {
+            let before = json!({
+                "id": (id(2)), "name": "auth", "folder": "Branch",
+                "source": ["any"], "destination": ["any"],
+                "authentication_enforcement": "old",
+            });
+            let mut moved = before.clone();
+            moved
+                .as_object_mut()
+                .unwrap()
+                .insert("authentication_enforcement".to_string(), json!("prof"));
+            let old = json!({"id": (id(4)), "name": "old", "folder": "Branch"});
+            let prof = json!({
+                "id": (id(5)), "name": "prof", "folder": "Branch",
+                "single_sign_on": {"kerberos_keytab": (snapshot::SECRET_PLACEHOLDER)},
+            });
+            let tenant: Files = vec![
+                ("Branch", "authentication-profiles", vec![old.clone()]),
+                ("Branch", "authentication-rules", vec![before]),
+            ];
+            let wanted: Files = vec![
+                ("Branch", "authentication-profiles", vec![old, prof]),
+                ("Branch", "authentication-rules-post", vec![moved]),
+            ];
+            let folders = ["All", "Branch"];
+            let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+            no_lone_delete(&plan, "auth");
+            assert!(
+                !brief(&plan).iter().any(|o| o.contains("/auth")),
+                "{:#?}\n{:#?}",
+                brief(&plan),
+                plan.notes
+            );
+        }
+
+        /// Every object the key fix keeps out of the plan has a note that
+        /// names it.
+        #[test]
+        fn revkey_the_note_names_the_rule_the_field_and_the_certificate() {
+            let (tenant, wanted) = moved_rule_sides(Vec::new(), inbound_rule());
+            let plan = planned(&tenant, &snap(&["All", "Branch"], wanted));
+            let about: Vec<&String> = plan
+                .notes
+                .iter()
+                .filter(|n| n.contains("inbound"))
+                .collect();
+            assert_eq!(about.len(), 1, "{about:#?}");
+            assert!(
+                about[0].starts_with("Branch/decryption-rules-post/inbound: ")
+                    && about[0].contains("`type.ssl_inbound_inspection.certificates`")
+                    && about[0].contains("`site`"),
+                "{about:#?}"
+            );
+            eprintln!("NOTE TEXT: {}", about[0]);
         }
     }
 }
