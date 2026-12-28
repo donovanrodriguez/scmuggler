@@ -339,7 +339,7 @@ impl Snapshot {
 
     /// `items` as this side hands them out (`hide_secrets`).
     fn handed_out(&self, name: &str, listed: &str, mut items: Vec<Value>) -> Vec<Value> {
-        let secrets = client::collection_named(name).map_or(&[][..], |(_, c)| c.secrets);
+        let secrets = client::collection_named(name).map_or(&[][..], |(_, c)| c.secret.paths);
         for item in &mut items {
             match self.hide_secrets {
                 // What `convert` decrypted or carried over is handed out
@@ -395,8 +395,8 @@ impl Snapshot {
         };
         let records = missing.records && own;
         let object = c.key_of(item).unwrap_or_default();
-        let mut skip: Vec<&str> = c.new_secret.into_iter().collect();
-        if let Some(keyed) = c.keyed {
+        let mut skip: Vec<&str> = c.secret.new_secret.into_iter().collect();
+        if let Some(keyed) = c.secret.keyed {
             skip.extend([keyed.key, keyed.passphrase]);
         }
         let converted = self.manifest.converted_from.is_some();
@@ -756,7 +756,7 @@ impl Snapshot {
     /// not bound to other folders, and a bound one is not looked for in a
     /// folder that was renamed.
     fn serves(&self, c: &Collection, folder: &str) -> bool {
-        c.serves(folder) && (c.bound_to.is_empty() || !self.renamed.contains_key(folder))
+        c.serves(folder) && (c.list.bound_to.is_empty() || !self.renamed.contains_key(folder))
     }
 
     /// For a bound collection in a folder that was renamed: whether this
@@ -766,7 +766,7 @@ impl Snapshot {
         let Some(first) = self.renamed.get(&entry.name) else {
             return Ok(None);
         };
-        if c.bound_to.is_empty() {
+        if c.list.bound_to.is_empty() {
             return Ok(None);
         }
         let readable = c.serves(first)
@@ -1066,7 +1066,7 @@ impl Snapshot {
         // as its own object holds them as the API lists them, with the
         // snippet their inherited form comes from.
         let by_folder = client::collection_named(name)
-            .is_some_and(|(_, c)| c.address == client::Address::Folder);
+            .is_some_and(|(_, c)| c.write.address == client::Address::Folder);
         if let (true, Some(items)) = (by_folder, held.as_mut()) {
             let attached = self
                 .manifest
@@ -1082,7 +1082,7 @@ impl Snapshot {
         // What an export strips at a path today is no part of an older
         // snapshot either. A converted snapshot keeps it, so that a plan
         // can say what it does not write.
-        let strip = client::collection_named(name).map_or(&[][..], |(_, c)| c.strip);
+        let strip = client::collection_named(name).map_or(&[][..], |(_, c)| c.canon.strip);
         if let (None, Some(items)) = (&self.manifest.converted_from, held.as_mut()) {
             items
                 .iter_mut()
@@ -1332,7 +1332,7 @@ impl Snapshot {
             if self.manifest.folder(folder).is_some() {
                 names.extend(data.attached.get(*folder).into_iter().flatten().cloned());
             }
-            for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+            for c in EXPORT_PATHS.iter().filter(|c| c.is_ordered()) {
                 let listed = self.shared_listing(folder, c.name)?;
                 for item in listed.iter().flat_map(|items| items.iter()) {
                     if self.manifest.is_marker(item, folder) {
@@ -1449,7 +1449,7 @@ impl Snapshot {
             collection: c.name,
             scope: Scope::Folder,
         };
-        let flag = flag_markers && c.ordered;
+        let flag = flag_markers && c.is_ordered();
         self.load_kept(&shared, kept.as_deref(), &place, flag, warnings)
             .map(Have::Items)
     }

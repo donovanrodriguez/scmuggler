@@ -245,7 +245,7 @@ fn folder_place(at: &Target) -> &'static str {
     if at.tenant.is_some() {
         return "";
     }
-    match client::collection_named(at.collection).map(|(_, c)| c.folder_in) {
+    match client::collection_named(at.collection).map(|(_, c)| c.write.folder_in) {
         Some(FolderIn::Query) => " (folder sent in the query)",
         Some(FolderIn::Nowhere) => " (the request names no folder)",
         _ => "",

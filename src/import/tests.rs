@@ -18,7 +18,7 @@ fn id(n: u32) -> String {
 fn manifest(tsg: &str, folders: &[&str]) -> Manifest {
     let names = |ordered_only: bool| {
         client::default_collections()
-            .filter(|c| c.ordered || !ordered_only)
+            .filter(|c| c.is_ordered() || !ordered_only)
             .map(|c| c.name.to_string())
             .collect()
     };
@@ -94,7 +94,7 @@ fn side_with_snippet_files(
             let (markers, others): (Vec<Value>, Vec<Value>) = items
                 .iter()
                 .cloned()
-                .partition(|i| c.ordered && manifest.is_marker(i, &folder.name));
+                .partition(|i| c.is_ordered() && manifest.is_marker(i, &folder.name));
             ids.record(c.name, &folder.name, &others);
             ids.record_markers(c.name, &folder.name, &markers);
             let items = snapshot::canonicalize_keeping(items, c, manifest.secrets_kept);
@@ -5155,7 +5155,7 @@ mod rev44_bugs {
 
 #[test]
 fn a_created_rule_is_moved_by_the_id_its_create_answered_with() {
-    let movable: Vec<&Collection> = EXPORT_PATHS.iter().filter(|c| c.movable).collect();
+    let movable: Vec<&Collection> = EXPORT_PATHS.iter().filter(|c| c.is_movable()).collect();
     assert_eq!(movable.len(), 10);
     for c in movable {
         let (rulebase, rules) = (c.name, c.path);
@@ -8885,9 +8885,9 @@ fn a_referrer_is_deleted_before_the_objects_it_names_in_the_new_collections() {
 /// collection that declares secrets is covered through its fixture.
 #[test]
 fn an_object_with_a_secret_is_never_created_or_updated_in_any_secret_bearing_collection() {
-    for c in client::all_collections().filter(|c| !c.secrets.is_empty()) {
+    for c in client::all_collections().filter(|c| !c.secret.paths.is_empty()) {
         // A bound collection lives in its own folder.
-        let f = c.bound_to.first().copied().unwrap_or("Shared");
+        let f = c.list.bound_to.first().copied().unwrap_or("Shared");
         let mut item = client::fixture_items(c).remove(0);
         if item.get("folder").is_some() {
             item = with(item, json!({"folder": f}));
@@ -8896,10 +8896,10 @@ fn an_object_with_a_secret_is_never_created_or_updated_in_any_secret_bearing_col
         let changed = with(item.clone(), json!({"description": "changed"}));
         // A collection that sends only some keys never sends its
         // secrets, so they keep no write from being planned.
-        if !c.only_sends.is_empty() {
+        if !c.write.only_sends.is_empty() {
             continue;
         }
-        let never = matches!(c.writes, Writes::Never(_));
+        let never = matches!(c.write.writes, Writes::Never(_));
         let note = match never {
             true => format!("? {f}/{}/{name}: scmuggler never writes {}", c.name, c.name),
             false => format!(
@@ -8920,7 +8920,7 @@ fn an_object_with_a_secret_is_never_created_or_updated_in_any_secret_bearing_col
         for (plan, what) in [(&create, "create"), (&update, "update")] {
             // A new object of a collection whose secret scmuggler can
             // make anew (a local user) is created with that.
-            if what == "create" && c.new_secret.is_some() {
+            if what == "create" && c.secret.new_secret.is_some() {
                 let text = render(plan);
                 assert_eq!(plan.ops.len(), 1, "{}: {text}", c.name);
                 assert!(!text.contains("example-secret-value"), "{}", c.name);
@@ -8949,7 +8949,7 @@ fn an_object_with_a_secret_is_never_created_or_updated_in_any_secret_bearing_col
             &live(&[f], vec![(f, c.name, vec![item])]),
             &snap(&[f], Vec::new()),
         );
-        match never || c.address == Address::Whole {
+        match never || c.write.address == Address::Whole {
             true => assert!(delete.ops.is_empty(), "{}", c.name),
             false => assert_eq!(op_lines(&delete), [format!("delete {f}/{}/{name}", c.name)]),
         }
@@ -9735,7 +9735,7 @@ mod loops {
         assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
         assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
         let registry: Vec<&str> = client::all_collections()
-            .filter(|c| !c.unique_in_line.is_empty())
+            .filter(|c| !c.shape.unique_in_line.is_empty())
             .map(|c| c.name)
             .collect();
         assert_eq!(
@@ -13243,13 +13243,15 @@ mod other_rulebases {
     }
 
     fn without_move() -> Vec<&'static str> {
-        let found = EXPORT_PATHS.iter().filter(|c| c.ordered && !c.movable);
+        let found = EXPORT_PATHS
+            .iter()
+            .filter(|c| c.is_ordered() && !c.is_movable());
         found.map(|c| c.name).collect()
     }
 
     #[test]
     fn a_rulebase_with_a_move_request_is_reordered_like_security_rules() {
-        for c in EXPORT_PATHS.iter().filter(|c| c.movable) {
+        for c in EXPORT_PATHS.iter().filter(|c| c.is_movable()) {
             let plan = sides(c.name, &["a", "b", "c"], &["c", "a", "n", "b"]);
             assert_eq!(
                 short(&plan, c.name),
@@ -13618,9 +13620,11 @@ mod other_rulebases {
             "network_packet_broker_rules",
             "network_packet_broker_rules-post",
         ];
-        for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+        for c in EXPORT_PATHS.iter().filter(|c| c.is_ordered()) {
             assert_eq!(is_stub(c, &bare), !keyless.contains(&c.name), "{}", c.name);
-            let Some(key) = c.content_key else { continue };
+            let Some(key) = c.shape.content_key else {
+                continue;
+            };
             let mut full = bare.clone();
             let fields = full.as_object_mut().unwrap();
             fields.insert(key.to_string(), Value::from("x"));
@@ -15648,7 +15652,7 @@ mod other_shapes {
             assert_eq!(sent, None, "{}", at.collection);
             assert_eq!(
                 body.get("folder").is_some(),
-                c.folder_in == client::FolderIn::Body,
+                c.write.folder_in == client::FolderIn::Body,
                 "{}",
                 at.collection
             );
@@ -16411,7 +16415,7 @@ mod item_20 {
                     let (markers, others): (Vec<Value>, Vec<Value>) = items
                         .iter()
                         .cloned()
-                        .partition(|i| c.ordered && m.is_marker(i, &folder.name));
+                        .partition(|i| c.is_ordered() && m.is_marker(i, &folder.name));
                     ids.record(c.name, &folder.name, &others);
                     ids.record_markers(c.name, &folder.name, &markers);
                     let items = snapshot::canonicalize(items, c);
@@ -18048,10 +18052,10 @@ mod item_20 {
     #[test]
     fn an_update_or_delete_by_name_in_a_snippet_is_refused_before_anything_is_sent() {
         let named = client::default_collections()
-            .find(|c| c.address == Address::Name)
+            .find(|c| c.write.address == Address::Name)
             .unwrap();
         let whole = client::default_collections()
-            .find(|c| c.address == Address::Whole)
+            .find(|c| c.write.address == Address::Whole)
             .unwrap();
         for c in [named, whole] {
             let at = Target {
@@ -18068,7 +18072,7 @@ mod item_20 {
             };
             let delete = Op::Delete { at, id: id(1) };
             for op in [update, delete] {
-                if c.address == Address::Whole && matches!(op, Op::Delete { .. }) {
+                if c.write.address == Address::Whole && matches!(op, Op::Delete { .. }) {
                     continue;
                 }
                 let t = FakeTransport::default();

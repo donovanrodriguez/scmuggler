@@ -50,7 +50,7 @@ pub fn probe(client: &mut ScmClient, folder: &str, out: &mut dyn Write) -> Resul
     let listed = (folder == folders::SHARED).then_some(folders::SHARED_LISTED_AS);
     for c in EXPORT_PATHS {
         let mut q = vec![("folder", c.folder_query(folder, listed))];
-        q.extend_from_slice(c.query);
+        q.extend_from_slice(c.list.query);
         q.extend([("limit", "1"), ("offset", "0")]);
         tally(report(
             out,
@@ -75,12 +75,12 @@ pub fn probe(client: &mut ScmClient, folder: &str, out: &mut dyn Write) -> Resul
     let mut elsewhere: Vec<String> = Vec::new();
     for c in SHAPED_PATHS {
         if !c.serves(config_name) {
-            elsewhere.push(format!("{} ({})", c.name, c.bound_to.join(", ")));
+            elsewhere.push(format!("{} ({})", c.name, c.list.bound_to.join(", ")));
             continue;
         }
         let mut q = vec![("folder", c.folder_query(folder, listed))];
-        q.extend_from_slice(c.query);
-        if c.answer == Answer::Paged {
+        q.extend_from_slice(c.list.query);
+        if c.list.answer == Answer::Paged {
             q.extend([("limit", "1"), ("offset", "0")]);
             let result = client.get_json(c.path, &q);
             tally(report(out, c.name, c.path, &q, result, false)?);
@@ -561,7 +561,7 @@ mod tests {
             answers: &[(&'static str, u16, String)],
         ) -> (Result<()>, String) {
             for c in SHAPED_PATHS.iter().filter(|c| c.serves(folder)) {
-                let empty = match c.answer {
+                let empty = match c.list.answer {
                     Answer::Paged => json!({"data": [], "limit": 1, "offset": 0, "total": 0}),
                     Answer::Bare => json!([]),
                     Answer::Object => json!({}),

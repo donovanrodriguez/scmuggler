@@ -78,7 +78,7 @@ mod rev40_mut {
 fn a_collection_the_tenant_does_not_serve_is_asked_about_once_and_never_listed() {
     const NOT_FOUND: &str = r#"{"statusCode": 404, "error": "Not Found"}"#;
     let only: Vec<&str> = super::all_collections()
-        .filter(|c| c.unserved)
+        .filter(|c| c.list.unserved)
         .map(|c| c.name)
         .collect();
     assert_eq!(only, ["ha-interface-profiles", "steering-rules"]);
@@ -144,14 +144,14 @@ fn a_tenant_without_mobile_users_holds_no_infrastructure_settings_or_locations()
     t.respond_shaped_for(infra.name, 200, "{}");
     assert!(c.list_collection(infra, "Mobile Users").unwrap().is_empty());
     let locations = super::collection_named("mobile-agent-locations").unwrap().1;
-    assert_eq!(locations.unset_statuses, [500]);
+    assert_eq!(locations.list.unset_statuses, [500]);
     t.respond_shaped_for(locations.name, 500, r#"{"_errors": []}"#);
     assert!(c
         .list_collection(locations, "Mobile Users")
         .unwrap()
         .is_empty());
     let only: Vec<&str> = super::all_collections()
-        .filter(|c| !c.unset_statuses.is_empty())
+        .filter(|c| !c.list.unset_statuses.is_empty())
         .map(|c| c.name)
         .collect();
     assert_eq!(only, ["mobile-agent-locations"]);
@@ -383,7 +383,7 @@ fn every_export_path_fixture_parses_through_list_all() {
         let (name, path) = (c.name, c.path);
         let body = fixture_for(name);
         let fixture = json::parse(&body).unwrap();
-        let total = match c.answer {
+        let total = match c.list.answer {
             Answer::Paged => fixture["total"].as_u64().unwrap() as usize,
             Answer::Bare => fixture.as_array().unwrap().len(),
             Answer::Object => 1,
@@ -391,7 +391,7 @@ fn every_export_path_fixture_parses_through_list_all() {
 
         let t = FakeTransport::default();
         t.respond(200, &token_body("tok-1", 900));
-        match (c.catalog, SHAPED_PATHS.iter().any(|s| s.name == name)) {
+        match (c.list.catalog, SHAPED_PATHS.iter().any(|s| s.name == name)) {
             (Some(_), _) => t.respond_catalog(200, &body),
             (None, true) => t.respond_shaped(200, &body),
             (None, false) => t.respond(200, &body),
@@ -416,7 +416,7 @@ fn every_export_path_fixture_parses_through_list_all() {
         assert!(requests[1].url.contains(&format!("{path}?folder=Shared")));
         assert_eq!(
             requests[1].url.contains("limit="),
-            c.answer == Answer::Paged,
+            c.list.answer == Answer::Paged,
             "{name}: only a paged listing sends limit and offset"
         );
     }
@@ -787,8 +787,8 @@ fn create_sends_the_rulebase_as_the_position_query() {
 fn only_the_rulebases_are_ordered_collections() {
     let ordered: Vec<(&str, bool)> = EXPORT_PATHS
         .iter()
-        .filter(|c| c.ordered)
-        .map(|c| (c.name, c.movable))
+        .filter(|c| c.is_ordered())
+        .map(|c| (c.name, c.is_movable()))
         .collect();
     assert_eq!(
         ordered,
@@ -815,19 +815,26 @@ fn only_the_rulebases_are_ordered_collections() {
             ("network_packet_broker_rules-post", false),
         ]
     );
-    assert!(EXPORT_PATHS.iter().all(|c| c.ordered || !c.movable));
+    assert!(EXPORT_PATHS
+        .iter()
+        .all(|c| c.is_ordered() || !c.is_movable()));
 }
 
 #[test]
 fn a_rulebase_knows_its_position_its_twin_and_its_snippet_collection() {
-    for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+    for c in EXPORT_PATHS.iter().filter(|c| c.is_ordered()) {
         let post = c.name.ends_with("-post");
         let expected = match post {
             true => (Rulebase::Post, "position=post"),
             false => (Rulebase::Pre, "position=pre"),
         };
         assert_eq!(c.rulebase(), Some(expected.0), "{}", c.name);
-        let query: Vec<String> = c.query.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let query: Vec<String> = c
+            .list
+            .query
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
         assert_eq!(query, [expected.1], "{}", c.name);
         let twin = c.other_rulebase().unwrap();
         let pre = c.name.trim_end_matches("-post");
@@ -851,7 +858,7 @@ fn a_rulebase_knows_its_position_its_twin_and_its_snippet_collection() {
             "app-override-rules" | "pbf-rules" | "network_packet_broker_rules" => None,
             other => panic!("no content key decided for {other}"),
         };
-        assert_eq!(c.content_key, key, "{}", c.name);
+        assert_eq!(c.shape.content_key, key, "{}", c.name);
         let warns = key.is_some() && c.name != "security-rules-post";
         assert_eq!(c.warns_without_content(), warns, "{}", c.name);
     }
@@ -877,17 +884,17 @@ fn a_rulebase_knows_its_position_its_twin_and_its_snippet_collection() {
 #[test]
 fn only_the_rulebases_declare_sets_and_strip_position() {
     for c in EXPORT_PATHS {
-        if c.ordered && c.path != SECURITY_RULES {
-            assert_eq!(c.strip, ["position"], "{}", c.name);
+        if c.is_ordered() && c.path != SECURITY_RULES {
+            assert_eq!(c.canon.strip, ["position"], "{}", c.name);
             assert!(
-                c.sets.is_empty(),
+                c.canon.sets.is_empty(),
                 "{}: the spec marks no array a set",
                 c.name
             );
-        } else if c.ordered {
-            assert_eq!(c.strip, ["position"], "{}", c.name);
+        } else if c.is_ordered() {
+            assert_eq!(c.canon.strip, ["position"], "{}", c.name);
             assert_eq!(
-                c.sets,
+                c.canon.sets,
                 [
                     "application",
                     "category",
@@ -904,10 +911,14 @@ fn only_the_rulebases_declare_sets_and_strip_position() {
                 c.name
             );
         } else if c.name == "variables" {
-            assert_eq!(c.strip, ["used_in", "overridden"]);
-            assert!(c.sets.is_empty());
+            assert_eq!(c.canon.strip, ["used_in", "overridden"]);
+            assert!(c.canon.sets.is_empty());
         } else {
-            assert!(c.strip.is_empty() && c.sets.is_empty(), "{}", c.name);
+            assert!(
+                c.canon.strip.is_empty() && c.canon.sets.is_empty(),
+                "{}",
+                c.name
+            );
         }
     }
 }
@@ -918,8 +929,8 @@ fn write_urls_for_every_export_collection() {
     // `a_certificate_is_imported_with_its_key_and_exported_by_id` pins.
     for c in EXPORT_PATHS
         .iter()
-        .filter(|c| c.writes == Writes::Allowed && c.keyed.is_none())
-        .filter(|c| c.address == Address::Id)
+        .filter(|c| c.write.writes == Writes::Allowed && c.secret.keyed.is_none())
+        .filter(|c| c.write.address == Address::Id)
     {
         let t = FakeTransport::default();
         let object = json!({"name": "a"});
@@ -3898,7 +3909,7 @@ fn the_collections_asked_by_listed_folder_name_are_exactly_these() {
         "steering-rules",
     ];
     let actual: Vec<&str> = all_collections()
-        .filter(|c| c.listed_folder_name)
+        .filter(|c| c.list.listed_folder_name)
         .map(|c| c.name)
         .collect();
     assert_eq!(actual, expected);
@@ -4067,8 +4078,8 @@ fn a_collection_comes_after_the_collections_it_refers_to() {
 
 #[test]
 fn the_rulebases_are_the_last_collections_of_the_default_set() {
-    let from = EXPORT_PATHS.iter().position(|c| c.ordered).unwrap();
-    assert!(EXPORT_PATHS[from..].iter().all(|c| c.ordered));
+    let from = EXPORT_PATHS.iter().position(|c| c.is_ordered()).unwrap();
+    assert!(EXPORT_PATHS[from..].iter().all(|c| c.is_ordered()));
     assert_eq!(EXPORT_PATHS[from].name, "security-rules");
     assert_eq!(EXPORT_PATHS[from + 1].name, "security-rules-post");
     assert_eq!(EXPORT_PATHS.len() - from, 20);
@@ -4193,7 +4204,7 @@ fn a_collection_that_knows_folders_by_their_listed_name_is_asked_with_it() {
 #[test]
 fn a_folder_behind_a_predefined_catalog_is_read_from_where_the_catalog_ends() {
     let (_, apps) = super::collection_named("applications").unwrap();
-    assert_eq!(apps.catalog, Some("predefined-snippet"));
+    assert_eq!(apps.list.catalog, Some("predefined-snippet"));
     let own = |name: &str| json!({"id": name, "name": name, "folder": "F"});
     let shipped =
         |name: &str| json!({"name": name, "folder": "All", "snippet": "predefined-snippet"});
@@ -4272,7 +4283,7 @@ fn a_folder_behind_a_predefined_catalog_is_read_from_where_the_catalog_ends() {
 
     // The signatures have no such snippet and stay on request.
     let (_, signatures) = super::collection_named("vulnerability-protection-signatures").unwrap();
-    assert_eq!(signatures.catalog, None);
+    assert_eq!(signatures.list.catalog, None);
     assert!(default_collections().all(|c| c.name != signatures.name));
 }
 
@@ -4562,7 +4573,7 @@ fn a_collection_with_its_own_page_size_is_listed_with_it() {
 #[test]
 fn the_predefined_catalog_is_left_out_of_exactly_these() {
     let dropping: Vec<&str> = all_collections()
-        .filter(|c| c.drop_predefined)
+        .filter(|c| c.list.drop_predefined)
         .map(|c| c.name)
         .collect();
     assert_eq!(
@@ -4578,7 +4589,7 @@ fn the_predefined_catalog_is_left_out_of_exactly_these() {
 #[test]
 fn the_collections_import_never_writes_are_exactly_these() {
     let never: Vec<&str> = all_collections()
-        .filter(|c| matches!(c.writes, Writes::Never(_)))
+        .filter(|c| matches!(c.write.writes, Writes::Never(_)))
         .map(|c| c.name)
         .collect();
     // Since 2026-12-24 every collection is written in some way.
@@ -4639,7 +4650,7 @@ fn list_snippet_asks_with_the_snippet_parameter_and_no_folder() {
 /// own path, the id, and the rulebase the collection holds.
 #[test]
 fn move_rule_posts_to_the_path_of_the_rulebase() {
-    let movable: Vec<&Collection> = EXPORT_PATHS.iter().filter(|c| c.movable).collect();
+    let movable: Vec<&Collection> = EXPORT_PATHS.iter().filter(|c| c.is_movable()).collect();
     let paths: std::collections::BTreeSet<&str> = movable.iter().map(|c| c.path).collect();
     assert_eq!(
         paths.into_iter().collect::<Vec<_>>(),
@@ -4677,7 +4688,7 @@ fn move_rule_posts_to_the_path_of_the_rulebase() {
 /// working move request (HTTP 500 or 404 live), so none is ever sent.
 #[test]
 fn move_rule_refuses_a_rulebase_without_a_move_request_and_any_other_collection() {
-    let fixed = all_collections().filter(|c| !c.movable);
+    let fixed = all_collections().filter(|c| !c.is_movable());
     for c in fixed {
         let t = FakeTransport::default();
         let err = client(&t, 200).move_rule(c, ID, &MoveTo::Top).unwrap_err();
@@ -4780,7 +4791,7 @@ fn the_prisma_form_of_the_snippet_refusal_is_snippet_unavailable() {
 /// literal, and each pre fixture ends with a snippet marker.
 #[test]
 fn the_rulebase_fixtures_hold_a_rule_and_a_marker() {
-    for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+    for c in EXPORT_PATHS.iter().filter(|c| c.is_ordered()) {
         if c.path == SECURITY_RULES {
             continue;
         }
@@ -5652,12 +5663,12 @@ mod other_shapes {
             .map(|c| {
                 (
                     c.name,
-                    c.answer,
-                    c.identity,
-                    c.address,
-                    c.folder_in,
-                    c.bound_to,
-                    c.ordered,
+                    c.list.answer,
+                    c.shape.identity,
+                    c.write.address,
+                    c.write.folder_in,
+                    c.list.bound_to,
+                    c.is_ordered(),
                 )
             })
             .collect();
@@ -5674,17 +5685,23 @@ mod other_shapes {
             };
             // The SaaS tenant restrictions are updated by name (seen
             // live) and kept their rank among the standard ones.
-            let address = match c.delete_by_id {
+            let address = match c.write.delete_by_id {
                 true => Name,
                 false => Id,
             };
-            let shape = (c.answer, c.identity, c.address, c.folder_in, c.bound_to);
+            let shape = (
+                c.list.answer,
+                c.shape.identity,
+                c.write.address,
+                c.write.folder_in,
+                c.list.bound_to,
+            );
             assert_eq!(shape, (Paged, identity, address, Body, any), "{}", c.name);
         }
         // A shaped collection is no rulebase and has no move request.
         assert!(SHAPED_PATHS
             .iter()
-            .all(|c| c.rulebase().is_none() && !c.movable && c.query.is_empty()));
+            .all(|c| c.rulebase().is_none() && !c.is_movable() && c.list.query.is_empty()));
     }
 
     /// Only a backup pair may form a loop that a plan tolerates, and no
@@ -5696,8 +5713,8 @@ mod other_shapes {
             .flat_map(|c| c.refs.iter().filter(|r| r.peer).map(|r| (c.name, r.field)))
             .collect();
         assert_eq!(peers, [("service-connections", "backup_SC")]);
-        for c in all_collections().filter(|c| c.listed_folder_name) {
-            assert_eq!(c.folder_in, FolderIn::Body, "{}", c.name);
+        for c in all_collections().filter(|c| c.list.listed_folder_name) {
+            assert_eq!(c.write.folder_in, FolderIn::Body, "{}", c.name);
         }
         let in_order: Vec<&str> = all_collections()
             .filter(|c| c.keeps_creation_order())
@@ -5711,46 +5728,47 @@ mod other_shapes {
     /// The words the registry table of CLAUDE.md uses for a shape.
     fn shape_words(c: &Collection) -> String {
         let mut words: Vec<String> = Vec::new();
-        match c.answer {
+        match c.list.answer {
             Answer::Paged => {}
             Answer::Bare => words.push("bare list".to_string()),
             Answer::Object => words.push("one object".to_string()),
         }
-        match c.identity {
+        match c.shape.identity {
             Identity::Name => {}
             Identity::Field(field) => words.push(format!("keyed by `{field}`")),
             Identity::Single => words.push("no name".to_string()),
         }
-        match c.address {
+        match c.write.address {
             Address::Id => {}
-            Address::Name if c.delete_by_id => {
+            Address::Name if c.write.delete_by_id => {
                 words.push("updated by name; deleted by id".to_string())
             }
             Address::Name => words.push("written by name".to_string()),
             Address::Whole => words.push("replaced whole".to_string()),
             Address::Folder => words.push("written by folder".to_string()),
         }
-        if c.server_named {
+        if c.shape.server_named {
             words.push("named by the server".to_string());
         }
-        if !c.unsent_when_empty.is_empty() {
+        if !c.write.unsent_when_empty.is_empty() {
             let keys: Vec<String> = c
+                .write
                 .unsent_when_empty
                 .iter()
                 .map(|k| format!("`{k}`"))
                 .collect();
             words.push(format!("{} left out when empty", keys.join(", ")));
         }
-        match c.folder_in {
+        match c.write.folder_in {
             FolderIn::Body => {}
             FolderIn::Query => words.push("folder in the query".to_string()),
             FolderIn::Nowhere => words.push("no folder in a write".to_string()),
         }
-        if c.ordered && c.rulebase().is_none() {
+        if c.is_ordered() && c.rulebase().is_none() {
             words.push("ordered".to_string());
         }
-        if !c.bound_to.is_empty() {
-            let folders: Vec<String> = c.bound_to.iter().map(|f| format!("`{f}`")).collect();
+        if !c.list.bound_to.is_empty() {
+            let folders: Vec<String> = c.list.bound_to.iter().map(|f| format!("`{f}`")).collect();
             words.push(format!("only in {}", folders.join(", ")));
         }
         match words.is_empty() {
@@ -5788,12 +5806,12 @@ mod other_shapes {
             let (rank, c) = super::super::collection_named(name)
                 .unwrap_or_else(|| panic!("{name} is no collection"));
             assert_eq!(cells[1], (rank + 1).to_string(), "{name}: rank");
-            let written = match c.writes {
+            let written = match c.write.writes {
                 Writes::Allowed => "yes",
                 Writes::Never(_) => "no",
             };
             assert_eq!(cells[4], written, "{name}: written by import");
-            assert_eq!(cells[7], listed(c.secrets.to_vec()), "{name}: secrets");
+            assert_eq!(cells[7], listed(c.secret.paths.to_vec()), "{name}: secrets");
             let refs = c.refs.iter().map(|r| r.field).collect();
             assert_eq!(cells[8], listed(refs), "{name}: references");
             assert_eq!(cells[9], shape_words(c), "{name}: shape");
@@ -6120,7 +6138,7 @@ mod other_shapes {
         let t = FakeTransport::default();
         let mut c = shaped_client(&t);
         let named: Vec<&str> = all_collections()
-            .filter(|c| c.server_named)
+            .filter(|c| c.shape.server_named)
             .map(|c| c.name)
             .collect();
         assert_eq!(named, ["mobile-agent-authentication-settings"]);
@@ -6136,7 +6154,7 @@ mod other_shapes {
         let t = FakeTransport::default();
         let mut c = shaped_client(&t);
         let settings = of("mobile-agent-authentication-settings");
-        assert!(settings.server_named);
+        assert!(settings.shape.server_named);
         let entry = json!({"name": "UserAuth_1", "folder": "Mobile Users", "os": "Any",
                                "authentication_profile": "local"});
         t.respond_shaped(
@@ -6168,7 +6186,7 @@ mod other_shapes {
             );
         // The other collections that are written by name keep their create.
         for name in ["tunnel-profiles", "agent-profiles"] {
-            assert!(!of(name).server_named, "{name}");
+            assert!(!of(name).shape.server_named, "{name}");
         }
     }
 
@@ -6177,8 +6195,8 @@ mod other_shapes {
         let with: Vec<(&str, &[&str])> = SHAPED_PATHS
             .iter()
             .chain(ON_REQUEST_PATHS)
-            .filter(|c| !c.strip.is_empty())
-            .map(|c| (c.name, c.strip))
+            .filter(|c| !c.canon.strip.is_empty())
+            .map(|c| (c.name, c.canon.strip))
             .collect();
         let expected: [(&str, &[&str]); 10] = [
             ("ssl-decryption-settings", &["ssl_decrypt.ssl_exclude_cert"]),
@@ -6246,7 +6264,7 @@ mod other_shapes {
             r#"{"accept_route_over_SC":true,"outbound_routes_for_services":["192.0.2.0/24"]}"#
         );
         let with: Vec<&str> = all_collections()
-            .filter(|c| !c.unsent_when_empty.is_empty())
+            .filter(|c| !c.write.unsent_when_empty.is_empty())
             .map(|c| c.name)
             .collect();
         assert_eq!(with, ["bgp-routing"]);
@@ -6680,9 +6698,13 @@ mod other_shapes {
         );
         // A collection that is never written is refused whatever its
         // address.
+        let base = mobile_agent("things", "/config/mobile-agent/v1/things").by_name();
         let never = Collection {
-            writes: Writes::Never("it is a test"),
-            ..mobile_agent("things", "/config/mobile-agent/v1/things").by_name()
+            write: WriteRules {
+                writes: Writes::Never("it is a test"),
+                ..base.write
+            },
+            ..base
         };
         let err = c.delete_named(&never, "Mobile Users", "a").unwrap_err();
         assert_eq!(
@@ -6781,11 +6803,8 @@ mod other_shapes {
                 .map(|_| ()),
             Err(ClientError::BadArgument(
                 write_refusal(
-                    &Collection {
-                        writes: Writes::Allowed,
-                        ..collection("things", "")
-                            .secrets(of("shared-infrastructure-settings").secrets)
-                    },
+                    &collection("things", "")
+                        .secrets(of("shared-infrastructure-settings").secret.paths),
                     "Shared",
                     &hook,
                 )
@@ -6939,7 +6958,7 @@ mod other_shapes {
         assert_eq!(two["os"], json!(["any", "Mac"]));
         // No other collection has either rule.
         let with: Vec<&str> = all_collections()
-            .filter(|c| !c.unsent_words.is_empty() || c.sent_entries.is_some())
+            .filter(|c| !c.write.unsent_words.is_empty() || c.write.sent_entries.is_some())
             .map(|c| c.name)
             .collect();
         assert_eq!(with, ["agent-profiles"]);
@@ -7259,19 +7278,19 @@ mod item_20 {
     #[test]
     fn the_collections_a_snippet_holds_are_the_unbound_ones_and_the_pre_rulebases() {
         for c in all_collections() {
-            let expected = c.bound_to.is_empty()
+            let expected = c.list.bound_to.is_empty()
                 && c.rulebase() != Some(Rulebase::Post)
                 && !ON_REQUEST_PATHS.iter().any(|o| o.name == c.name);
             assert_eq!(c.in_snippets(), expected, "{}", c.name);
             // A write into a snippet puts the snippet in the body.
             if c.in_snippets() {
-                assert_eq!(c.folder_in, FolderIn::Body, "{}", c.name);
-                assert_ne!(c.answer, Answer::Object, "{}", c.name);
+                assert_eq!(c.write.folder_in, FolderIn::Body, "{}", c.name);
+                assert_ne!(c.list.answer, Answer::Object, "{}", c.name);
             }
         }
         let held = snippet_collections(&default_collections().collect::<Vec<_>>());
         assert_eq!(held.len(), 128);
-        assert_eq!(held.iter().filter(|c| c.ordered).count(), 10);
+        assert_eq!(held.iter().filter(|c| c.is_ordered()).count(), 10);
     }
 
     /// The setup API pages like a config collection, with the checks of

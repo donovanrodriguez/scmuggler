@@ -130,7 +130,8 @@ pub(super) fn carry_keys(own: &mut [BTreeMap<&'static str, Vec<Value>>], report:
     report.secrets_read = 0;
     for folder in own.iter_mut() {
         for (name, items) in folder.iter_mut() {
-            let Some(keyed) = client::collection_named(name).and_then(|(_, c)| c.keyed) else {
+            let Some(keyed) = client::collection_named(name).and_then(|(_, c)| c.secret.keyed)
+            else {
                 continue;
             };
             for item in items.iter_mut() {

@@ -173,7 +173,7 @@ fn before(
     // objects of the snippets attached to it.
     for (name, parent) in &cx.new_folders {
         let (container, above) = (ContainerRef::of(name), ContainerRef::of(parent));
-        for c in client::all_collections().filter(|c| c.bound_to.is_empty()) {
+        for c in client::all_collections().filter(|c| c.list.bound_to.is_empty()) {
             let Some(mut listing) = before.get(PlaceRef::new(above, c.name).key()).cloned() else {
                 continue;
             };
@@ -184,7 +184,7 @@ fn before(
             }
             // The markers of the snippets attached to the new folder come
             // with it, below what it inherits.
-            if c.ordered {
+            if c.is_ordered() {
                 let wanted = snap.listing(name, c.name)?.unwrap_or_default();
                 let own = wanted.into_iter().filter(|v| {
                     snap.manifest().is_marker(v, name)

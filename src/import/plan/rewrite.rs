@@ -250,9 +250,9 @@ fn override_other_content(report: &mut diff::Report, rules_below: &mut Vec<Strin
         {
             if *by_collection == place.collection {
                 let rule =
-                    client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
+                    client::collection_named(place.collection).is_some_and(|(_, c)| c.is_ordered());
                 let single = client::collection_named(place.collection)
-                    .is_some_and(|(_, c)| c.identity == client::Identity::Single);
+                    .is_some_and(|(_, c)| c.shape.identity == client::Identity::Single);
                 if single {
                     let secret = client::collection_named(place.collection)
                         .is_some_and(|(_, c)| c.holds_unsendable_secret(by));

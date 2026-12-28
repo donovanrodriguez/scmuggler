@@ -65,7 +65,7 @@ fn final_sec_a_password_read_by_id_is_never_kept_as_a_text_a_write_sends() {
     let (_, c) = collection_named("local-users").unwrap();
     let hash = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG";
     let mut user = json!({"name": "u", "folder": "Mid", "password": (hash)});
-    crate::snapshot::encode_listed_secrets(&mut user, c.secrets);
+    crate::snapshot::encode_listed_secrets(&mut user, c.secret.paths);
     let kept = crate::snapshot::canonicalize_keeping(vec![user], c, true);
     assert!(
         !crate::snapshot::is_sendable_secret(&kept[0]["password"]),

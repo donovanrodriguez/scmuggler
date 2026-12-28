@@ -665,7 +665,7 @@ pub fn read_snippet_rules(
 
 /// Where a collection that is bound to folders exists, for an error.
 fn bound_note(c: &Collection) -> String {
-    let folders: Vec<String> = c.bound_to.iter().map(|f| format!("`{f}`")).collect();
+    let folders: Vec<String> = c.list.bound_to.iter().map(|f| format!("`{f}`")).collect();
     format!(
         "{} exists only in the folder{} {}",
         c.name,

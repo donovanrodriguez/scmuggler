@@ -363,7 +363,7 @@ pub(super) fn supply_keys<'x>(
     };
     let keyed = |at: &Target| match at.tenant {
         Some(_) => None,
-        None => client::collection_named(at.collection).and_then(|(_, c)| c.keyed),
+        None => client::collection_named(at.collection).and_then(|(_, c)| c.secret.keyed),
     };
     let bare: Vec<usize> = plan
         .ops
@@ -447,7 +447,7 @@ pub(super) fn with_keys_given(
         };
         let keyed = match at.tenant {
             Some(_) => None,
-            None => client::collection_named(at.collection).and_then(|(_, c)| c.keyed),
+            None => client::collection_named(at.collection).and_then(|(_, c)| c.secret.keyed),
         };
         let from_file = keyed.is_some_and(|k| {
             body.get(k.passphrase)
@@ -486,7 +486,7 @@ pub(super) fn with_keys_given(
 pub(super) fn note_keys(plan: &mut Plan) {
     let keyed = |at: &Target| match at.tenant {
         Some(_) => None,
-        None => client::collection_named(at.collection).and_then(|(_, c)| c.keyed),
+        None => client::collection_named(at.collection).and_then(|(_, c)| c.secret.keyed),
     };
     // The tenant holds this certificate with its key and would get another
     // one, which that key does not fit: whatever uses the key would break.

@@ -23,7 +23,7 @@ fn bound_folders(folders: &[&str]) -> String {
 /// What a `?` line says about a selected collection that none of the
 /// compared folders has.
 pub fn not_served(collection: &str) -> String {
-    let bound = client::collection_named(collection).map_or(&[][..], |(_, c)| c.bound_to);
+    let bound = client::collection_named(collection).map_or(&[][..], |(_, c)| c.list.bound_to);
     format!(
         "none of the compared folders has this collection (it exists only in {}), not compared",
         bound_folders(bound)
@@ -234,7 +234,7 @@ pub fn snippet_subject(snippet: &Option<String>, collection: Option<&str>, why: 
     }
     match (snippet, collection) {
         (None, None) => "snippet rules".to_string(),
-        (None, Some(c)) if client::collection_named(c).is_some_and(|(_, c)| c.ordered) => {
+        (None, Some(c)) if client::collection_named(c).is_some_and(|(_, c)| c.is_ordered()) => {
             format!("snippet rules/{c}")
         }
         (None, Some(c)) => format!("snippets/{c}"),
@@ -459,7 +459,7 @@ pub fn render_listing(report: &Report, all: bool) -> String {
                     out.push_str(&named_by_line(named_by));
                 } else {
                     let c = client::collection_named(place.collection).map(|(_, c)| c);
-                    let rule = c.is_some_and(|c| c.ordered);
+                    let rule = c.is_some_and(|c| c.is_ordered());
                     if rule {
                         out.push_str(&format!(
                             "~ {label}: {at} has a rule of this name with other content, which \

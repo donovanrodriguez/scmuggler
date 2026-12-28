@@ -240,7 +240,7 @@ pub(super) fn send(
             }
             Ok(())
         }
-        Op::Update { at, id, body, .. } => match (c.address, sent_to(at, body)) {
+        Op::Update { at, id, body, .. } => match (c.write.address, sent_to(at, body)) {
             (Address::Id, to) => client.update_in(c, id, to, body),
             (Address::Name, Container::Folder(folder)) => client.update_named(c, folder, body),
             (Address::Whole, Container::Folder(folder)) => client.replace(c, folder, body),
@@ -264,8 +264,8 @@ pub(super) fn send(
             };
             client.move_rule(c, &id, &to)
         }
-        Op::Delete { at, id } => match (c.address, container_of(&at.folder)) {
-            (Address::Name, Container::Folder(folder)) if !c.delete_by_id => {
+        Op::Delete { at, id } => match (c.write.address, container_of(&at.folder)) {
+            (Address::Name, Container::Folder(folder)) if !c.write.delete_by_id => {
                 client.delete_named(c, folder, &at.name)
             }
             (Address::Folder, Container::Folder(folder)) => {
@@ -278,7 +278,7 @@ pub(super) fn send(
             }
             _ => client.delete(c, id),
         },
-        Op::Complete { at, body, .. } => match (c.address, sent_to(at, body)) {
+        Op::Complete { at, body, .. } => match (c.write.address, sent_to(at, body)) {
             (Address::Id, to) => {
                 let key = ObjectAtRef::of(at);
                 let id = created.get(key.key()).cloned().ok_or_else(|| {

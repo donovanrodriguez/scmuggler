@@ -25,7 +25,7 @@ impl ScmClient {
         id: &str,
         passphrase: &str,
     ) -> Result<Option<String>, ClientError> {
-        let Some(keyed) = collection.keyed else {
+        let Some(keyed) = collection.secret.keyed else {
             return Err(no_request(collection, "export a key"));
         };
         if !is_uuid(id) {
@@ -132,26 +132,27 @@ impl ScmClient {
         container: Container,
         object: &Value,
     ) -> Result<Value, ClientError> {
-        if collection.address == Address::Whole
-            || collection.server_named
-            || collection.no_create.is_some()
+        if collection.write.address == Address::Whole
+            || collection.shape.server_named
+            || collection.write.no_create.is_some()
         {
             return Err(no_request(collection, "create"));
         }
         // Settings that their folder names have no request for a snippet.
-        if collection.address == Address::Folder && matches!(container, Container::Snippet(_)) {
+        if collection.write.address == Address::Folder && matches!(container, Container::Snippet(_))
+        {
             return Err(no_request(collection, "create for a snippet"));
         }
         self.may_send(collection, object)?;
         let body = write_body_in(collection, container, object)?;
-        if let Some(keyed) = collection.keyed {
+        if let Some(keyed) = collection.secret.keyed {
             return self.import_keyed(collection, keyed, &body);
         }
-        if collection.address == Address::Name {
+        if collection.write.address == Address::Name {
             named(body.get("name").and_then(Value::as_str))?;
         }
-        let mut query = collection.query.to_vec();
-        if collection.folder_in == FolderIn::Query {
+        let mut query = collection.list.query.to_vec();
+        if collection.write.folder_in == FolderIn::Query {
             query.push(container.pair());
         }
         let resp = self.send(Method::Post, collection.path, &query, Some(&body))?;
@@ -186,21 +187,21 @@ impl ScmClient {
         container: Container,
         object: &Value,
     ) -> Result<Value, ClientError> {
-        if collection.no_update.is_some() {
+        if collection.write.no_update.is_some() {
             return Err(no_request(collection, "update"));
         }
-        if collection.address != Address::Id {
+        if collection.write.address != Address::Id {
             return Err(no_request(collection, "update by id"));
         }
         // An import under a name the folder has replaces the certificate
         // in place: it keeps its id and what names it, a key in the request
         // is added, and without one the old key stays (seen live).
-        if let Some(keyed) = collection.keyed {
+        if let Some(keyed) = collection.secret.keyed {
             self.may_send(collection, object)?;
             let body = write_body_in(collection, container, object)?;
             return self.import_keyed(collection, keyed, &body);
         }
-        if collection.recreated {
+        if collection.write.recreated {
             self.may_send(collection, object)?;
             write_body_in(collection, container, object)?;
             self.delete(collection, id)?;
@@ -212,7 +213,7 @@ impl ScmClient {
             });
         }
         // A made secret belongs to a new object alone.
-        if let Some(key) = collection.new_secret {
+        if let Some(key) = collection.secret.new_secret {
             if object
                 .get(key)
                 .is_some_and(crate::snapshot::is_new_password)
@@ -239,10 +240,10 @@ impl ScmClient {
         folder: &str,
         object: &Value,
     ) -> Result<Value, ClientError> {
-        if collection.no_update.is_some() {
+        if collection.write.no_update.is_some() {
             return Err(no_request(collection, "update"));
         }
-        if collection.address != Address::Name {
+        if collection.write.address != Address::Name {
             return Err(no_request(collection, "update by name"));
         }
         outside_binding(collection, folder)?;
@@ -250,7 +251,7 @@ impl ScmClient {
         let body = write_body(collection, folder, object)?;
         named(body.get("name").and_then(Value::as_str))?;
         // A collection that takes no folder names its object by name alone.
-        let query: &[(&str, &str)] = match collection.folder_in {
+        let query: &[(&str, &str)] = match collection.write.folder_in {
             FolderIn::Query => &[("folder", folder)],
             _ => &[],
         };
@@ -273,10 +274,10 @@ impl ScmClient {
         name: &str,
     ) -> Result<(), ClientError> {
         never_written(collection)?;
-        if collection.address != Address::Name || collection.delete_by_id {
+        if collection.write.address != Address::Name || collection.write.delete_by_id {
             return Err(no_request(collection, "delete by name"));
         }
-        if collection.no_delete.is_some() {
+        if collection.write.no_delete.is_some() {
             return Err(no_request(collection, "delete"));
         }
         if folder.is_empty() {
@@ -286,17 +287,18 @@ impl ScmClient {
         }
         named(Some(name))?;
         let mut query = vec![("name", name.to_string())];
-        if collection.folder_in == FolderIn::Query || collection.server_kept.is_empty() {
+        if collection.write.folder_in == FolderIn::Query || collection.write.server_kept.is_empty()
+        {
             query.push(("folder", folder.to_string()));
         }
         // What the server keeps with the object goes into the request, as
         // the tenant lists it now.
-        if !collection.server_kept.is_empty() {
+        if !collection.write.server_kept.is_empty() {
             let listed = self.list_collection(collection, folder)?;
             let own = listed
                 .iter()
                 .find(|v| v.get("name").and_then(Value::as_str) == Some(name));
-            for key in collection.server_kept {
+            for key in collection.write.server_kept {
                 let held = own.and_then(|v| v.get(key)?.as_array());
                 let texts = held.into_iter().flatten().filter_map(Value::as_str);
                 query.push((key, texts.collect::<Vec<_>>().join(",")));
@@ -317,7 +319,7 @@ impl ScmClient {
         folder: &str,
         object: &Value,
     ) -> Result<Value, ClientError> {
-        if collection.address != Address::Whole {
+        if collection.write.address != Address::Whole {
             return Err(no_request(collection, "replace"));
         }
         outside_binding(collection, folder)?;
@@ -337,7 +339,7 @@ impl ScmClient {
         let body = write_body(collection, folder, object)?;
         // The mobile user locations take the folder in the query (seen
         // live on 2026-12-24).
-        let query: &[(&str, &str)] = match collection.folder_in {
+        let query: &[(&str, &str)] = match collection.write.folder_in {
             FolderIn::Query => &[("folder", folder)],
             _ => &[],
         };
@@ -355,7 +357,7 @@ impl ScmClient {
         folder: &str,
         object: &Value,
     ) -> Result<(), ClientError> {
-        if collection.address != Address::Folder {
+        if collection.write.address != Address::Folder {
             return Err(no_request(collection, "update by folder"));
         }
         self.may_send(collection, object)?;
@@ -367,7 +369,12 @@ impl ScmClient {
             // object to edit and changes nothing, and a `POST` of the same
             // body creates them.
             Err(ClientError::Status { status: 404, .. }) => {
-                self.send(Method::Post, collection.path, collection.query, Some(&body))?;
+                self.send(
+                    Method::Post,
+                    collection.path,
+                    collection.list.query,
+                    Some(&body),
+                )?;
             }
             other => {
                 other?;
@@ -385,10 +392,10 @@ impl ScmClient {
         folder: &str,
     ) -> Result<(), ClientError> {
         never_written(collection)?;
-        if collection.address != Address::Folder {
+        if collection.write.address != Address::Folder {
             return Err(no_request(collection, "delete by folder"));
         }
-        if collection.no_delete.is_some() {
+        if collection.write.no_delete.is_some() {
             return Err(no_request(collection, "delete"));
         }
         if folder.trim().is_empty() {
@@ -405,10 +412,10 @@ impl ScmClient {
     /// the body is ignored. An object that is still referenced is a 409.
     pub fn delete(&mut self, collection: &Collection, id: &str) -> Result<(), ClientError> {
         never_written(collection)?;
-        if collection.no_delete.is_some() {
+        if collection.write.no_delete.is_some() {
             return Err(no_request(collection, "delete"));
         }
-        if collection.address != Address::Id && !collection.delete_by_id {
+        if collection.write.address != Address::Id && !collection.write.delete_by_id {
             return Err(no_request(collection, "delete by id"));
         }
         let path = item_path(collection.path, id)?;
@@ -426,7 +433,7 @@ impl ScmClient {
         id: &str,
         to: &MoveTo,
     ) -> Result<(), ClientError> {
-        let rulebase = match (collection.movable, collection.rulebase()) {
+        let rulebase = match (collection.is_movable(), collection.rulebase()) {
             (true, Some(rulebase)) => rulebase,
             _ => {
                 return Err(ClientError::BadArgument(format!(
@@ -500,7 +507,7 @@ fn item_path(collection_path: &str, id: &str) -> Result<String, ClientError> {
 /// Refuses a write that names its folder in the query for a folder the
 /// collection does not exist in: nothing else checks that folder.
 fn outside_binding(collection: &Collection, folder: &str) -> Result<(), ClientError> {
-    match collection.folder_in == FolderIn::Query && !collection.serves(folder) {
+    match collection.write.folder_in == FolderIn::Query && !collection.serves(folder) {
         true => Err(ClientError::BadArgument(format!(
             "{} does not exist in that folder",
             collection.name
@@ -510,7 +517,7 @@ fn outside_binding(collection: &Collection, folder: &str) -> Result<(), ClientEr
 }
 
 fn never_written(collection: &Collection) -> Result<(), ClientError> {
-    match collection.writes {
+    match collection.write.writes {
         Writes::Allowed => Ok(()),
         Writes::Never(_) => Err(ClientError::BadArgument(format!(
             "{} is a collection scmuggler never writes",
@@ -624,8 +631,8 @@ fn write_body_in(
             // An object that is written by name was never written into a
             // snippet, and its update names a folder.
             if !collection.in_snippets()
-                || collection.folder_in != FolderIn::Body
-                || collection.address == Address::Name
+                || collection.write.folder_in != FolderIn::Body
+                || collection.write.address == Address::Name
             {
                 return bad("the collection has no write request for a snippet");
             }
@@ -655,21 +662,21 @@ fn write_body_in(
             "the object holds a text that was not read because it has the form of a secret",
         );
     }
-    if crate::snapshot::plain_outside_secrets(object, collection.secrets) {
+    if crate::snapshot::plain_outside_secrets(object, collection.secret.paths) {
         return bad("the object has a secret in the plain form outside a secret field");
     }
-    if let Some(keyed) = collection.keyed {
+    if let Some(keyed) = collection.secret.keyed {
         if let Some(why) = keyed.refusal(object) {
             return bad(why);
         }
     }
     let mut map = map.clone();
     map.remove("id");
-    if !collection.only_sends.is_empty() {
+    if !collection.write.only_sends.is_empty() {
         // Only these keys are the user's; each goes out under the name
         // the request wants.
         let mut sent = std::collections::BTreeMap::new();
-        for (listed, wire) in collection.only_sends {
+        for (listed, wire) in collection.write.only_sends {
             if let Some(value) = map.get(*listed) {
                 sent.insert(wire.to_string(), value.clone());
             }
@@ -679,7 +686,7 @@ fn write_body_in(
         }
         map = sent;
     }
-    match (collection.folder_in, container) {
+    match (collection.write.folder_in, container) {
         (FolderIn::Body, _) => {
             map.insert(own_key.to_string(), Value::from(name));
         }

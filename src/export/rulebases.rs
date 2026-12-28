@@ -11,7 +11,8 @@ pub(super) type Listed = std::result::Result<Result<Split>, ClientError>;
 
 /// The `position` value a collection is listed with, if it has one.
 pub(super) fn rulebase(c: &Collection) -> Option<&'static str> {
-    c.query
+    c.list
+        .query
         .iter()
         .find(|(k, _)| *k == "position")
         .map(|(_, v)| *v)
@@ -190,7 +191,7 @@ pub(super) fn content_warning(
     holder: &str,
     skip: &dyn Fn(&Value) -> bool,
 ) -> Option<String> {
-    let key = c.content_key?;
+    let key = c.shape.content_key?;
     let missing = items
         .iter()
         .filter(|i| i.get(key).is_none() && !skip(i))

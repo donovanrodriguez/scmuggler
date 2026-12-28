@@ -532,7 +532,7 @@ pub(crate) fn fixture_items(c: &Collection) -> Vec<Value> {
     );
     let body = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let mut page = json::parse(&body).unwrap();
-    match c.answer {
+    match c.list.answer {
         Answer::Object => vec![page],
         Answer::Bare => page.as_array().expect("an array").clone(),
         Answer::Paged => match page.get_mut("data").map(Value::take) {
@@ -552,7 +552,7 @@ pub(crate) fn asked_in(folder: &str) -> Vec<&'static Collection> {
 /// collection answers with.
 #[cfg(test)]
 pub(crate) fn answer_of(c: &Collection, items: &[Value]) -> String {
-    match c.answer {
+    match c.list.answer {
         Answer::Paged => {
             let mut page = json::Map::new();
             page.insert("data".to_string(), Value::Array(items.to_vec()));
@@ -584,7 +584,7 @@ pub(crate) fn queue_shaped(
             None => t.respond_shaped_for(c.name, 200, &answer_of(c, &[])),
         };
     }
-    for c in ON_REQUEST_PATHS.iter().filter(|c| c.catalog.is_some()) {
+    for c in ON_REQUEST_PATHS.iter().filter(|c| c.list.catalog.is_some()) {
         match refusal {
             Some(body) => t.respond_catalog(400, body),
             None => t.respond_catalog(200, &answer_of(c, &[])),

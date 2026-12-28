@@ -791,7 +791,7 @@ pub mod fake {
             && query.split('&').any(|p| p.starts_with("folder="))
             && crate::client::ON_REQUEST_PATHS
                 .iter()
-                .any(|c| c.catalog.is_some() && c.path == path)
+                .any(|c| c.list.catalog.is_some() && c.path == path)
     }
 
     /// True for the request that asks how large a predefined catalog is:
@@ -806,7 +806,8 @@ pub mod fake {
         req.method == Method::Get
             && crate::client::ON_REQUEST_PATHS.iter().any(|c| {
                 c.path == path
-                    && c.catalog
+                    && c.list
+                        .catalog
                         .is_some_and(|s| query.split('&').any(|p| p == format!("snippet={s}")))
             })
     }
@@ -818,7 +819,7 @@ pub mod fake {
         let (path, query) = req.url.split_once('?')?;
         let path = path.strip_prefix(CONFIG_API)?;
         (req.method == Method::Get && query == "limit=1&offset=0")
-            .then(|| crate::client::all_collections().find(|c| c.unserved && c.path == path))
+            .then(|| crate::client::all_collections().find(|c| c.list.unserved && c.path == path))
             .flatten()
     }
 
@@ -1250,7 +1251,7 @@ pub mod fake {
                 let mut queue = self.snippet_responses.borrow_mut();
                 let at = queue.iter().position(|(name, _)| *name == Some(c.name));
                 let queued = at.and_then(|at| queue.remove(at)).map(|(_, answer)| answer);
-                return queued.unwrap_or_else(|| empty_answer(c.answer));
+                return queued.unwrap_or_else(|| empty_answer(c.list.answer));
             }
             if catalog_listing(req) {
                 self.catalog_requests.borrow_mut().push(req.clone());
@@ -1268,7 +1269,7 @@ pub mod fake {
                     );
                 }
                 let queued = queued.map(|(_, answer)| answer);
-                return queued.unwrap_or_else(|| match (req.method, c.answer) {
+                return queued.unwrap_or_else(|| match (req.method, c.list.answer) {
                     (Method::Get, crate::client::Answer::Paged) => Ok(Response {
                         status: 200,
                         headers: Vec::new(),

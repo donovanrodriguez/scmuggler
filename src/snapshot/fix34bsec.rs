@@ -30,7 +30,7 @@ fn fix34bsec_a_secret_url_in_a_list_or_object_at_an_url_place_is_hidden() {
         let item = json!({"name": "feed", "folder": "Shared", "type": {"ip": {"url": url}}});
         let out = canonicalize(vec![item.clone()], c);
         if crate::json::to_string(&out[0]).contains("pw0123456789")
-            || !has_secret_field(&item, c.secrets)
+            || !has_secret_field(&item, c.secret.paths)
         {
             leaked.push(shape);
         }

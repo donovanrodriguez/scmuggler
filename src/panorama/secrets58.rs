@@ -272,7 +272,7 @@ fn a_converted_snapshot_never_hands_out_a_cipher_text() {
         .1;
     let mut item = json!({"name": "x", "description": (stored.clone()),
             "server": [{"name": "r1", "secret": (stored.clone())}]});
-    snapshot::converted_only(&mut item, radius.secrets);
+    snapshot::converted_only(&mut item, radius.secret.paths);
     assert_eq!(item["server"][0]["secret"], snapshot::SECRET_PLACEHOLDER);
     assert_eq!(item["description"], snapshot::HIDDEN_TEXT);
     let misplaced = json!({"name": "x", "description": (snapshot::plain("oops")),

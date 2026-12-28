@@ -91,7 +91,7 @@ pub fn canonicalize_keeping(
     c: &Collection,
     keep_secrets: bool,
 ) -> Vec<Value> {
-    if c.drop_predefined {
+    if c.list.drop_predefined {
         items.retain(|i| i.get("snippet").and_then(Value::as_str) != Some(PREDEFINED_SNIPPET));
     }
     for item in &mut items {
@@ -101,24 +101,24 @@ pub fn canonicalize_keeping(
             }
         }
         if item.as_object().is_some() {
-            for k in c.strip {
+            for k in c.canon.strip {
                 let parts: Vec<&str> = k.split('.').collect();
                 strip_path(item, &parts);
             }
         }
-        if !c.secrets.is_empty() {
+        if !c.secret.paths.is_empty() {
             let kept: &dyn Fn(&Value) -> bool = &is_kept_secret;
             hide_below(
                 item,
                 &mut Vec::new(),
-                c.secrets,
+                c.secret.paths,
                 None,
                 keep_secrets.then_some(kept),
             );
         }
-        sort_sets(item, &mut Vec::new(), c.sets);
+        sort_sets(item, &mut Vec::new(), c.canon.sets);
     }
-    if !c.ordered {
+    if !c.is_ordered() {
         items.sort_by_cached_key(sort_key);
     }
     items

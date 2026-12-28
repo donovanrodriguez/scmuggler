@@ -17,7 +17,7 @@ fn fixture_items(name: &str) -> Vec<Value> {
 #[test]
 fn no_secret_of_any_secret_bearing_collection_reaches_the_snapshot() {
     let bearing: Vec<&Collection> = crate::client::all_collections()
-        .filter(|c| !c.secrets.is_empty())
+        .filter(|c| !c.secret.paths.is_empty())
         .collect();
     let names: Vec<&str> = bearing.iter().map(|c| c.name).collect();
     assert_eq!(
@@ -66,19 +66,19 @@ fn no_secret_of_any_secret_bearing_collection_reaches_the_snapshot() {
             c.name
         );
         assert!(
-            items.iter().all(|i| has_secret_field(i, c.secrets)),
+            items.iter().all(|i| has_secret_field(i, c.secret.paths)),
             "{}",
             c.name
         );
         // Every path the registry names is exercised by the fixture, so
         // a path that is dropped from the registry fails this test.
-        let mut hit = vec![false; c.secrets.len()];
+        let mut hit = vec![false; c.secret.paths.len()];
         for item in &items {
-            for (seen, now) in hit.iter_mut().zip(secret_hits(item, c.secrets)) {
+            for (seen, now) in hit.iter_mut().zip(secret_hits(item, c.secret.paths)) {
                 *seen |= now;
             }
         }
-        for (pattern, seen) in c.secrets.iter().zip(hit) {
+        for (pattern, seen) in c.secret.paths.iter().zip(hit) {
             assert!(seen, "{}: the fixture has no value at `{pattern}`", c.name);
         }
         assert_eq!(
@@ -95,10 +95,7 @@ fn no_secret_of_any_secret_bearing_collection_reaches_the_snapshot() {
 /// agent profile). An entry of any other shape is hidden too.
 #[test]
 fn a_secret_pattern_with_an_allowlist_hides_every_other_entry() {
-    let c = Collection {
-        secrets: &["app.config.value@!connect-method,tunnel-mtu"],
-        ..collection("things", "")
-    };
+    let c = collection("things", "").secrets(&["app.config.value@!connect-method,tunnel-mtu"]);
     let hidden = SECRET_PLACEHOLDER;
     let raw = json!({"name": "connect-method", "value": "outside the list", "app": {"config": [
         {"name": "connect-method", "value": ["user-logon"]},
@@ -130,8 +127,8 @@ fn a_secret_pattern_with_an_allowlist_hides_every_other_entry() {
             ]}})
         ]
     );
-    assert!(has_secret_field(&items[0], c.secrets));
-    let hit = |config: Value| has_secret_field(&json!({"app": {"config": config}}), c.secrets);
+    assert!(has_secret_field(&items[0], c.secret.paths));
+    let hit = |config: Value| has_secret_field(&json!({"app": {"config": config}}), c.secret.paths);
     assert!(!hit(json!([{"name": "connect-method", "value": ["x"]}])));
     assert!(!hit(json!([])));
     assert!(hit(json!([{"name": "other", "value": ["x"]}])));
@@ -141,7 +138,7 @@ fn a_secret_pattern_with_an_allowlist_hides_every_other_entry() {
     // The same keys outside the list are no secret.
     assert!(!has_secret_field(
         &json!({"config": [{"name": "other", "value": 1}], "app": {"value": 2}}),
-        c.secrets
+        c.secret.paths
     ));
 }
 
@@ -169,20 +166,17 @@ fn a_secret_pattern_matches_by_its_path_and_its_allowlist() {
 fn a_collection_without_secrets_keeps_a_field_named_like_one() {
     let items = canonicalize(vec![json!({"name": "a", "password": "kept"})], &PLAIN);
     assert_eq!(items, [json!({"name": "a", "password": "kept"})]);
-    assert!(!has_secret_field(&items[0], PLAIN.secrets));
+    assert!(!has_secret_field(&items[0], PLAIN.secret.paths));
 }
 
 #[test]
 fn a_secret_is_replaced_at_its_path_only_and_whatever_its_type() {
-    let c = Collection {
-        secrets: &[
-            "password",
-            "server.secret",
-            "format.*.headers.value",
-            "keys.key",
-        ],
-        ..collection("things", "")
-    };
+    let c = collection("things", "").secrets(&[
+        "password",
+        "server.secret",
+        "format.*.headers.value",
+        "keys.key",
+    ]);
     let items = canonicalize(
         vec![json!({
             "name": "a",
@@ -221,10 +215,7 @@ fn a_secret_is_replaced_at_its_path_only_and_whatever_its_type() {
 /// depend on it.
 #[test]
 fn two_spellings_of_one_secret_give_the_same_bytes() {
-    let c = Collection {
-        secrets: &["password"],
-        ..collection("things", "")
-    };
+    let c = collection("things", "").secrets(&["password"]);
     let text = |secret: &str| {
         let item = json!({"id": "1", "name": "a", "password": secret});
         yaml::emit(&Value::Array(canonicalize(vec![item], &c)))
@@ -255,13 +246,10 @@ fn a_secret_field_is_found_by_its_path_and_not_by_the_placeholder_text() {
 
 #[test]
 fn a_null_at_a_secret_path_stays_null_in_the_snapshot() {
-    let c = Collection {
-        secrets: &["password"],
-        ..collection("things", "")
-    };
+    let c = collection("things", "").secrets(&["password"]);
     let items = canonicalize(vec![json!({"name": "a", "password": null})], &c);
     assert_eq!(items, [json!({"name": "a", "password": null})]);
-    assert!(has_secret_field(&items[0], c.secrets));
+    assert!(has_secret_field(&items[0], c.secret.paths));
 }
 
 #[test]
@@ -286,12 +274,10 @@ fn the_predefined_catalog_is_left_out_only_where_the_collection_says_so() {
     assert_eq!(canonicalize(listed.clone(), services), listed);
 }
 
-const RULEBASE: Collection = Collection {
-    ordered: true,
-    strip: &["position"],
-    sets: &["source", "profile.members", "entries.tag"],
-    ..collection("rules", "")
-};
+const RULEBASE: Collection = collection("rules", "")
+    .in_order()
+    .strip(&["position"])
+    .sets(&["source", "profile.members", "entries.tag"]);
 
 fn scratch_dir(name: &str) -> crate::scratch::Scratch {
     crate::scratch::Scratch::new(name)
@@ -436,7 +422,10 @@ fn a_dotted_strip_key_removes_the_key_at_its_own_depth_only() {
 fn a_dotted_strip_key_leaves_a_key_of_that_name_at_the_top_level_and_deeper() {
     let (_, sites) = crate::client::collection_named("sites").unwrap();
     let made = Collection {
-        strip: &["a.b.gone", "plain"],
+        canon: crate::client::Canonical {
+            strip: &["a.b.gone", "plain"],
+            ..sites.canon
+        },
         ..*sites
     };
     let out = canon_one(
@@ -566,7 +555,10 @@ fn the_order_of_set_members_does_not_change_the_bytes() {
     for c in [
         &RULEBASE,
         &Collection {
-            ordered: false,
+            shape: crate::client::Shape {
+                order: crate::client::Order::Unordered,
+                ..RULEBASE.shape
+            },
             ..RULEBASE
         },
     ] {
@@ -585,7 +577,10 @@ fn the_order_of_set_members_does_not_change_the_bytes() {
 #[test]
 fn items_that_differ_only_in_set_order_sort_the_same_way_from_either_input_order() {
     let sorted = Collection {
-        ordered: false,
+        shape: crate::client::Shape {
+            order: crate::client::Order::Unordered,
+            ..RULEBASE.shape
+        },
         ..RULEBASE
     };
     let x = json!({"name": "same", "source": ["b", "a"], "note": "x"});
@@ -1990,7 +1985,7 @@ fn a_password_hash_is_kept_masked_and_never_sendable() {
     assert_eq!(kept[0]["password"], HASH);
     let hidden = canonicalize(vec![item.clone()], users);
     assert_eq!(hidden[0]["password"], SECRET_PLACEHOLDER);
-    assert!(has_secret_field(&kept[0], users.secrets));
+    assert!(has_secret_field(&kept[0], users.secret.paths));
     assert_eq!(masked(&kept[0])["password"], SECRET_SHOWN);
     let line = format!("x {HASH} y $var z");
     assert_eq!(masked_text(&line), format!("x {SECRET_SHOWN} y $var z"));
@@ -2101,15 +2096,19 @@ fn only_the_stored_form_of_a_secret_is_kept_and_only_when_asked() {
             Value::from(SECRET_PLACEHOLDER)
         };
         assert_eq!(kept["secret"], expected, "{value:?}");
-        assert_eq!(has_secret_field(&item, c.secrets), !is_stored, "{value:?}");
         assert_eq!(
-            stored_secrets(&item, c.secrets).len(),
+            has_secret_field(&item, c.secret.paths),
+            !is_stored,
+            "{value:?}"
+        );
+        assert_eq!(
+            stored_secrets(&item, c.secret.paths).len(),
             usize::from(is_stored)
         );
     }
     let null = json!({"name": "p", "secret": null});
-    assert!(has_secret_field(&null, c.secrets));
-    assert!(!has_secret_field(&json!({"name": "p"}), c.secrets));
+    assert!(has_secret_field(&null, c.secret.paths));
+    assert!(!has_secret_field(&json!({"name": "p"}), c.secret.paths));
 }
 
 #[test]

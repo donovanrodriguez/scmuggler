@@ -448,7 +448,7 @@ fn tenant_paths(c: &crate::scope::TenantCollection) -> impl Iterator<Item = &'st
 fn every_secret_path() -> &'static [&'static str] {
     static ALL: OnceLock<Vec<&'static str>> = OnceLock::new();
     ALL.get_or_init(|| {
-        let folders = crate::client::all_collections().flat_map(|c| c.secrets.iter().copied());
+        let folders = crate::client::all_collections().flat_map(|c| c.secret.paths.iter().copied());
         let tenant = crate::scope::TENANT_APIS
             .iter()
             .flat_map(|api| api.collections.iter())
@@ -474,8 +474,8 @@ impl Rules {
             for c in crate::client::all_collections() {
                 let start = format!("{}{}", crate::client::BASE_URL, c.path);
                 match known.iter_mut().find(|(s, _)| *s == start) {
-                    Some((_, paths)) => paths.extend(c.secrets),
-                    None => known.push((start, c.secrets.to_vec())),
+                    Some((_, paths)) => paths.extend(c.secret.paths),
+                    None => known.push((start, c.secret.paths.to_vec())),
                 }
             }
             for api in crate::scope::TENANT_APIS {
@@ -1952,7 +1952,7 @@ mod sec_review {
     fn sec_review_level_three_hides_every_secret_path_of_the_registries() {
         let mut escaped = Vec::new();
         for c in crate::client::all_collections() {
-            for path in c.secrets {
+            for path in c.secret.paths {
                 let value = match path.strip_suffix("@url") {
                     Some(plain) => at(plain, &format!("https://u:{SECRET}@feeds.example/l.txt")),
                     None => at(path, SECRET),
@@ -2789,7 +2789,7 @@ mod rev58_mut {
         let radius = crate::client::collection_named("radius-server-profiles")
             .unwrap()
             .1;
-        let mut placed = crate::snapshot::secrets_to_hide(&sent, radius.secrets);
+        let mut placed = crate::snapshot::secrets_to_hide(&sent, radius.secret.paths);
         placed.sort();
         assert_eq!(placed, ["abc", "abcd"]);
     }

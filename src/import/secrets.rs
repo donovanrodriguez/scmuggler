@@ -297,7 +297,7 @@ pub(super) fn note_stored_secrets(plan: &mut Plan) {
     // snapshot; its passphrase is in the runtime form.
     let from_a_file = |op: &Op| match op {
         Op::Create { at, body } if at.tenant.is_none() => client::collection_named(at.collection)
-            .and_then(|(_, c)| c.keyed)
+            .and_then(|(_, c)| c.secret.keyed)
             .and_then(|k| body.get(k.passphrase))
             .is_some_and(|p| snapshot::supplied_text(p).is_some()),
         _ => false,
@@ -359,7 +359,7 @@ pub(super) fn new_passwords(plan: &Plan) -> Vec<Value> {
                 .and_then(|c| c.new_secret)
                 .and_then(|new| new.made(body)),
             None => client::collection_named(at.collection)
-                .and_then(|(_, c)| c.new_secret)
+                .and_then(|(_, c)| c.secret.new_secret)
                 .and_then(|key| body.get(key))
                 .filter(|v| snapshot::is_new_password(v)),
         };

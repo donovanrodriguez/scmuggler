@@ -24,7 +24,7 @@ fn b64(text: &str) -> String {
 /// that is taken.
 #[test]
 fn rev54_mut_an_import_needs_a_pem_certificate_and_a_passphrase_of_1_to_31() {
-    let keyed = certs().keyed.unwrap();
+    let keyed = certs().secret.keyed.unwrap();
     let with = |pass: &str| json!({"name": "a", "public_key": PEM, "private_key": KEY, "passphrase": pass});
     assert_eq!(keyed.refusal(&with(&"p".repeat(31))), None);
     assert_eq!(keyed.refusal(&with("p")), None);

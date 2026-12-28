@@ -64,14 +64,14 @@ fn every_mapping_has_a_shape_that_parses_and_a_folder_collection() {
         assert!(!parse_fields(m.shape).is_empty(), "{}", m.collection);
         let (_, c) = client::collection_named(m.collection)
             .unwrap_or_else(|| panic!("{} is no registry collection", m.collection));
-        assert!(c.bound_to.is_empty(), "{} is bound to folders", c.name);
+        assert!(c.list.bound_to.is_empty(), "{} is bound to folders", c.name);
         assert_eq!(
-            c.writes == client::Writes::Allowed,
+            c.write.writes == client::Writes::Allowed,
             !NEVER_WRITTEN.contains(&c.name),
             "{}",
             c.name
         );
-        let single = c.identity == client::Identity::Single;
+        let single = c.shape.identity == client::Identity::Single;
         assert_eq!(matches!(m.kind, Kind::Single(_)), single, "{}", c.name);
         if m.path.contains(&"*") {
             assert!(m.parent.is_some(), "{} has a `*` and no parent key", c.name);
@@ -2600,7 +2600,7 @@ fn tenant() -> (Snapshot, IdMap) {
     let folders = ["All", "ngfw-shared", "Existing"];
     let held: Vec<&'static Collection> = client::default_collections().collect();
     let names = |ordered: bool| -> Vec<String> {
-        let held = held.iter().filter(|c| c.ordered || !ordered);
+        let held = held.iter().filter(|c| c.is_ordered() || !ordered);
         held.map(|c| c.name.to_string()).collect()
     };
     let own: Vec<(&str, &str, Value)> = vec![
@@ -3031,8 +3031,8 @@ fn an_applied_conversion_leaves_the_tenant_objects_as_they_were() {
                 && l.ends_with("is not planned either")
         });
         assert!(
-            registry.writes != client::Writes::Allowed
-                || snapshot::has_secret_field(item, registry.secrets)
+            registry.write.writes != client::Writes::Allowed
+                || snapshot::has_secret_field(item, registry.secret.paths)
                 || held_back,
             "{line}\n{diffed}"
         );
@@ -3719,7 +3719,7 @@ fn every_secret_like_field_is_a_registry_secret() {
         };
         paths(&parse_fields(m.shape), &prefix, &mut out);
         for (p, key, secret) in out {
-            let covered = snapshot::has_secret_field(&value_at(&p), c.secrets);
+            let covered = snapshot::has_secret_field(&value_at(&p), c.secret.paths);
             // A certificate's public key and an LDAP password's expiry
             // days are no secrets.
             let allowed = matches!(

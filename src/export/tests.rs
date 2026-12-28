@@ -165,12 +165,12 @@ fn a_rule_without_position_stays_in_the_rulebase_that_listed_it() {
             c,
             vec![
                 json!({"name": "first"}),
-                json!({"name": "marked", "position": (c.query[0].1)}),
+                json!({"name": "marked", "position": (c.list.query[0].1)}),
                 json!({"name": "last"}),
             ],
         )
     };
-    for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+    for c in EXPORT_PATHS.iter().filter(|c| c.is_ordered()) {
         let (kept, inferred) = rules(c).unwrap();
         let names: Vec<&str> = kept.iter().map(|v| v["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["first", "marked", "last"], "{}", c.name);
@@ -208,7 +208,7 @@ fn position_warning_gives_the_count_the_collection_and_the_folder() {
 }
 
 fn rule_collections() -> Vec<&'static Collection> {
-    EXPORT_PATHS.iter().filter(|c| c.ordered).collect()
+    EXPORT_PATHS.iter().filter(|c| c.is_ordered()).collect()
 }
 
 fn split_names(split: &(&'static str, Listed)) -> (Vec<String>, usize) {
@@ -544,7 +544,7 @@ fn export_canonicalizes_so_server_order_and_ids_do_not_change_the_files() {
     export(&mut client_listing(&first), "0", &base.join("a"), &[]).unwrap();
     export(&mut client_listing(&second), "0", &base.join("b"), &[]).unwrap();
 
-    for c in EXPORT_PATHS.iter().filter(|c| !c.ordered) {
+    for c in EXPORT_PATHS.iter().filter(|c| !c.is_ordered()) {
         let file = format!("Shared/{}.yaml", c.name);
         let a = std::fs::read_to_string(base.join("a").join(&file)).unwrap();
         let b = std::fs::read_to_string(base.join("b").join(&file)).unwrap();
@@ -631,7 +631,7 @@ fn export_sorts_the_set_arrays_of_rules_and_no_array_of_other_collections() {
             std::fs::read_to_string(base.join(snap).join(format!("Shared/{}.yaml", c.name)))
                 .unwrap()
         };
-        let sorted = c.sets.contains(&"source");
+        let sorted = c.canon.sets.contains(&"source");
         let source = if sorted {
             "  source:\n    - app\n    - web\n"
         } else {
@@ -702,7 +702,7 @@ fn export_keeps_the_server_order_of_the_rulebases_and_records_it() {
     }
     let manifest = snapshot::read_manifest(&base.join("a")).unwrap();
     let recorded: Vec<&str> = client::default_collections()
-        .filter(|c| c.ordered)
+        .filter(|c| c.is_ordered())
         .map(|c| c.name)
         .collect();
     assert_eq!(manifest.ordered_collections[..20], ordered);
@@ -2592,7 +2592,7 @@ fn snippet_files() -> Vec<String> {
 /// The rulebases a snippet is asked for besides its security rules.
 fn other_rulebases() -> usize {
     let held = client::snippet_collections(&EXPORT_PATHS.iter().collect::<Vec<_>>());
-    held.iter().filter(|c| c.ordered).count() - 1
+    held.iter().filter(|c| c.is_ordered()).count() - 1
 }
 
 /// `answers` holds one answer per snippet, for its security rules. A
@@ -4422,8 +4422,12 @@ mod other_rulebases {
         let plain = include_str!("../../tests/fixtures/api/error-folder-missing.json");
         let prisma = include_str!("../../tests/fixtures/api/error-folder-missing-prisma.json");
         let refused = |c: &Collection| {
-            let body = if c.listed_folder_name { prisma } else { plain };
-            (c.ordered && c.name != "security-rules").then(|| (400, body.to_string()))
+            let body = if c.list.listed_folder_name {
+                prisma
+            } else {
+                plain
+            };
+            (c.is_ordered() && c.name != "security-rules").then(|| (400, body.to_string()))
         };
         let (mut client, t) = client_for(&folder_listing(&[("Leaf", "")]), answers(&refused));
 
@@ -4459,7 +4463,7 @@ mod other_rulebases {
     fn the_content_warning_follows_the_content_key_of_each_rulebase() {
         let bare = || vec![json!({"id": "1", "name": "r", "folder": "Leaf"})];
         let post = || vec![json!({"id": "1", "name": "r", "folder": "Leaf", "position": "post"})];
-        let all = answers(&|c: &Collection| match (c.ordered, c.rulebase()) {
+        let all = answers(&|c: &Collection| match (c.is_ordered(), c.rulebase()) {
             (true, Some(client::Rulebase::Post)) => Some(page(post())),
             (true, _) => Some(page(bare())),
             _ => None,
@@ -4468,13 +4472,13 @@ mod other_rulebases {
         let got = pulled(&mut client, EXPORT).unwrap();
         let expected: Vec<String> = rule_collections()
             .iter()
-            .filter(|c| c.content_key.is_some() && c.name != "security-rules-post")
+            .filter(|c| c.shape.content_key.is_some() && c.name != "security-rules-post")
             .map(|c| {
                 format!(
                     "warning: 1 of 1 {} have no `{}`, so this snapshot does not hold their \
                          rule content",
                     c.name,
-                    c.content_key.unwrap()
+                    c.shape.content_key.unwrap()
                 )
             })
             .collect();
@@ -4506,14 +4510,14 @@ mod other_rulebases {
         let (mut client, _) = client_for(&listing, all);
         let got = pulled(&mut client, EXPORT).unwrap();
         let held = client::snippet_collections(&EXPORT_PATHS.iter().collect::<Vec<_>>());
-        let rules: Vec<&&Collection> = held.iter().filter(|c| c.ordered).collect();
+        let rules: Vec<&&Collection> = held.iter().filter(|c| c.is_ordered()).collect();
         let expected: Vec<String> = rules[1..]
             .iter()
             .filter_map(|c| {
                 Some(format!(
                     "warning: 1 of 1 {} of snippet `s` have no `{}`, so this snapshot does \
                          not hold their rule content",
-                    c.name, c.content_key?
+                    c.name, c.shape.content_key?
                 ))
             })
             .collect();
@@ -4822,7 +4826,7 @@ mod other_rulebases {
         let rules: Vec<&str> = data
             .held()
             .into_iter()
-            .filter(|c| client::collection_named(c).is_some_and(|(_, c)| c.ordered))
+            .filter(|c| client::collection_named(c).is_some_and(|(_, c)| c.is_ordered()))
             .collect();
         assert_eq!(rules.len(), 10);
         assert_eq!(rules[..2], ["security-rules", "decryption-rules"]);
@@ -5660,7 +5664,7 @@ mod item_20 {
         let (mut client, t) = client_for(&listing, answers);
         let mut held = Vec::new();
         for c in client::default_collections()
-            .filter(|c| c.in_snippets() && !c.secrets.is_empty() && !c.ordered)
+            .filter(|c| c.in_snippets() && !c.secret.paths.is_empty() && !c.is_ordered())
         {
             let items: Vec<Value> = client::fixture_items(c)
                 .into_iter()

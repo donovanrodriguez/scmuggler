@@ -72,15 +72,15 @@ impl ScmClient {
             // A folder listing behind a predefined catalog starts where
             // the catalog ends, which is not known before the first one.
             .filter(|(c, container)| {
-                c.catalog.is_none()
+                c.list.catalog.is_none()
                     || matches!(container, Container::Snippet(_))
                     || self.catalogs.contains_key(c.name)
             })
             .map(|(c, container)| {
-                let size = c.page_size.unwrap_or(self.page_size).to_string();
+                let size = c.list.page_size.unwrap_or(self.page_size).to_string();
                 let mut query = vec![container.pair()];
-                query.extend_from_slice(c.query);
-                let from = match (c.catalog, container) {
+                query.extend_from_slice(c.list.query);
+                let from = match (c.list.catalog, container) {
                     (Some(_), Container::Folder(_)) => self
                         .catalogs
                         .get(c.name)
@@ -90,7 +90,7 @@ impl ScmClient {
                     _ => 0,
                 }
                 .to_string();
-                if c.answer == Answer::Paged {
+                if c.list.answer == Answer::Paged {
                     query.extend([("limit", size.as_str()), ("offset", from.as_str())]);
                 }
                 format!("{BASE_URL}{}?{}", c.path, http::encode_pairs(&query))
@@ -150,19 +150,19 @@ impl ScmClient {
                 Container::Snippet(_) => ClientError::SnippetUnavailable { path, status, body },
             }
         };
-        if collection.answer != Answer::Paged {
+        if collection.list.answer != Answer::Paged {
             return self.list_unpaged(collection, container, &unavailable);
         }
         if !self.serves(collection)? {
             return not_served(collection, container);
         }
         let usual = self.page_size;
-        if let Some(size) = collection.page_size {
+        if let Some(size) = collection.list.page_size {
             self.page_size = size;
         }
         let mut query = vec![container.pair()];
-        query.extend_from_slice(collection.query);
-        let listed = match (collection.catalog, container) {
+        query.extend_from_slice(collection.list.query);
+        let listed = match (collection.list.catalog, container) {
             (Some(snippet), Container::Folder(_)) => {
                 self.list_after_catalog(collection, snippet, &query)
             }
@@ -184,7 +184,7 @@ impl ScmClient {
     /// that one passing failure hides nothing. After that every
     /// listing of a served collection fails on a 404 like any other.
     pub fn serves(&mut self, collection: &Collection) -> Result<bool, ClientError> {
-        if !collection.unserved {
+        if !collection.list.unserved {
             return Ok(true);
         }
         if let Some(known) = self.served.get(collection.name) {
@@ -310,10 +310,10 @@ impl ScmClient {
             msg,
         };
         let mut query = vec![container.pair()];
-        query.extend_from_slice(collection.query);
+        query.extend_from_slice(collection.list.query);
         let resp = match self.send(Method::Get, path, &query, None) {
             Err(ClientError::Status { status, .. })
-                if collection.unset_statuses.contains(&status) =>
+                if collection.list.unset_statuses.contains(&status) =>
             {
                 return Ok(Vec::new());
             }
@@ -322,11 +322,11 @@ impl ScmClient {
         // A tenant without the settings object answers HTTP 204 with no body
         // (seen live on 2026-12-18 for `auto-vpn-settings` in `All`), where
         // another answers an empty object: the folder has none.
-        if collection.answer == Answer::Object && resp.status == 204 && resp.body.is_empty() {
+        if collection.list.answer == Answer::Object && resp.status == 204 && resp.body.is_empty() {
             return Ok(Vec::new());
         }
         let body = parse_body(Method::Get, path, &resp)?;
-        match (collection.answer, body) {
+        match (collection.list.answer, body) {
             (Answer::Object, Value::Object(fields)) if fields.is_empty() => Ok(Vec::new()),
             (Answer::Object, body @ Value::Object(_))
                 if is_count_only(std::slice::from_ref(&body)) =>
@@ -555,7 +555,8 @@ impl ScmClient {
         }
         let answer = self.get_json(&path, &[])?;
         Ok(collection
-            .secrets_by_id
+            .secret
+            .by_id
             .iter()
             .filter_map(|key| match answer.get(key) {
                 None | Some(Value::Null) => None,

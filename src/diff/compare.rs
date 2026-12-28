@@ -206,7 +206,7 @@ pub fn compare_selected(
         for c in in_scope {
             if !man_a.may_hold(c.name) && !man_b.may_hold(c.name) {
                 items.push(Item::NotHeld { collection: c.name });
-            } else if !c.bound_to.is_empty()
+            } else if !c.list.bound_to.is_empty()
                 && !folders.iter().any(|f| c.serves(f))
                 && (chosen.is_none() || of_snippets.is_empty())
             {
@@ -293,7 +293,7 @@ pub fn compare_selected(
                     items.push(Item::NotCompared {
                         folder: folder.to_string(),
                         collection: Some(c.name),
-                        why: Why::FolderRenamed(side, c.bound_to),
+                        why: Why::FolderRenamed(side, c.list.bound_to),
                     });
                 }
                 continue;
@@ -308,7 +308,7 @@ pub fn compare_selected(
                 // that holds nothing there, there is nothing to say.
                 (Have::Not(NoData::Refused), Have::Items(held))
                 | (Have::Items(held), Have::Not(NoData::Refused))
-                    if c.unserved && held.order.is_empty() =>
+                    if c.list.unserved && held.order.is_empty() =>
                 {
                     continue
                 }
@@ -321,11 +321,11 @@ pub fn compare_selected(
                     continue;
                 }
             };
-            if c.server_named {
+            if c.shape.server_named {
                 pair_server_names(&la, &mut lb);
             }
             // Each side's one entry is the same entry under another name.
-            if c.one_entry {
+            if c.shape.one_entry {
                 if let ([one], [other]) = (la.order.as_slice(), lb.order.as_slice()) {
                     if one != other {
                         let renamed = BTreeMap::from([(other.clone(), one.clone())]);
@@ -333,12 +333,12 @@ pub fn compare_selected(
                     }
                 }
             }
-            if c.ordered {
+            if c.is_ordered() {
                 pair_copies(&mut la, &mut lb);
             }
-            let recorded = |s: &Snapshot| c.ordered && s.manifest.keeps_order_of(c.name);
+            let recorded = |s: &Snapshot| c.is_ordered() && s.manifest.keeps_order_of(c.name);
             diff_collection(&place, &la, &lb, (recorded(a), recorded(b)), &mut items);
-            if !c.ordered {
+            if !c.is_ordered() {
                 continue;
             }
             match (recorded(a), recorded(b)) {
@@ -539,7 +539,7 @@ fn compare_snippets(
             Which::B => &b.manifest.collections,
         };
         let is_rulebase =
-            |name: &String| client::collection_named(name).is_some_and(|(_, c)| c.ordered);
+            |name: &String| client::collection_named(name).is_some_and(|(_, c)| c.is_ordered());
         let converted = match side {
             Which::A => a.manifest.converted_from.is_some(),
             Which::B => b.manifest.converted_from.is_some(),
@@ -680,7 +680,7 @@ fn compare_snippets(
             };
             let mut la = a.load_kept(&of(&rules_a, c), None, &place, false, warnings)?;
             let mut lb = b.load_kept(&of(&rules_b, c), None, &place, false, warnings)?;
-            if !c.ordered {
+            if !c.is_ordered() {
                 diff_collection(&place, &la, &lb, (false, false), items);
                 continue;
             }
@@ -1348,7 +1348,7 @@ pub(super) fn same_but_files(
 pub(super) fn secret_paths(place: &Place) -> &'static [&'static str] {
     match place.scope {
         Scope::Tenant => place.tenant_collection().map_or(&[][..], |c| c.secrets),
-        _ => client::collection_named(place.collection).map_or(&[][..], |(_, c)| c.secrets),
+        _ => client::collection_named(place.collection).map_or(&[][..], |(_, c)| c.secret.paths),
     }
 }
 
@@ -1395,7 +1395,7 @@ pub(super) fn differ(place: &Place, a: &Value, b: &Value) -> bool {
     }
     let keyed = match place.scope {
         Scope::Tenant => None,
-        _ => client::collection_named(place.collection).and_then(|(_, c)| c.keyed),
+        _ => client::collection_named(place.collection).and_then(|(_, c)| c.secret.keyed),
     };
     match keyed {
         // A `null` under the key is how the tenant side of an import says

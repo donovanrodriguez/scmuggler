@@ -351,7 +351,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
             // of the Panorama config never does.
             let mut items = snapshot::canonicalize_keeping(raw, c, true);
             for item in &mut items {
-                snapshot::converted_only(item, c.secrets);
+                snapshot::converted_only(item, c.secret.paths);
             }
             files.push((dir.clone(), c.name, items));
         }
@@ -387,7 +387,7 @@ pub fn convert(root: &Element, opts: &Options) -> Result<Converted> {
         .map(|c| (c.folder.clone(), c.from.clone()))
         .collect();
     let names = |ordered: bool| -> Vec<String> {
-        let held = held.iter().filter(|c| c.ordered || !ordered);
+        let held = held.iter().filter(|c| c.is_ordered() || !ordered);
         held.map(|c| c.name.to_string()).collect()
     };
     let manifest = Manifest {

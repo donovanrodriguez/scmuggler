@@ -345,7 +345,8 @@ impl State {
         let mut item = o.value.clone();
         // The collections that are written by name or replaced whole list
         // no id (seen live).
-        if collection_at(o.path).is_none_or(|c| c.address == Address::Id || c.delete_by_id)
+        if collection_at(o.path)
+            .is_none_or(|c| c.write.address == Address::Id || c.write.delete_by_id)
             || o.path == AUTOSCALE
         {
             item.insert("id".to_string(), Value::from(o.id.as_str()));
@@ -380,7 +381,7 @@ impl State {
             // The model holds no predefined catalog, so the snippet that
             // stands for one lists nothing.
             let catalog = crate::client::all_collections()
-                .any(|c| c.path == path && c.catalog == Some(snippet));
+                .any(|c| c.path == path && c.list.catalog == Some(snippet));
             if catalog {
                 return Ok(Vec::new());
             }
@@ -545,7 +546,7 @@ impl State {
             return error(400, "API_I00035", "Invalid Request Payload");
         };
         let mut value = fields.clone();
-        let in_query = c.folder_in == FolderIn::Query;
+        let in_query = c.write.folder_in == FolderIn::Query;
         let home = match (
             value.remove("folder"),
             value.remove("snippet"),
@@ -556,8 +557,10 @@ impl State {
             (None, None, Some(f)) if in_query => Home::folder(f),
             // A collection whose writes name no folder is kept in the
             // folder it is bound to.
-            (None, None, None) if c.folder_in == FolderIn::Nowhere && !c.bound_to.is_empty() => {
-                Home::folder(c.bound_to[0])
+            (None, None, None)
+                if c.write.folder_in == FolderIn::Nowhere && !c.list.bound_to.is_empty() =>
+            {
+                Home::folder(c.list.bound_to[0])
             }
             _ => return error(400, "API_I00035", "exactly one container is required"),
         };
@@ -642,7 +645,7 @@ impl State {
         };
         let stored = self.render(&obj, None);
         self.objects.push(obj);
-        match c.address {
+        match c.write.address {
             // A create by name answers a list that holds the stored object.
             Address::Name => answer(201, &Value::Array(vec![stored])),
             _ => answer(201, &stored),
@@ -697,13 +700,13 @@ impl State {
         if value.contains_key("id") {
             return error(400, "API_I00035", "id is read-only");
         }
-        match c.address {
+        match c.write.address {
             Address::Name => {
                 // A collection whose writes name no folder (the bandwidth
                 // allocations) is kept in the folder it is bound to.
                 // A SaaS tenant restriction names its folder in the body
                 // (seen live; without it the answer was 404).
-                let folder = match (c.folder_in, c.bound_to.first()) {
+                let folder = match (c.write.folder_in, c.list.bound_to.first()) {
                     (FolderIn::Nowhere, Some(bound)) => Some(*bound),
                     (FolderIn::Body, _) => in_body.as_ref().and_then(Value::as_str),
                     _ => param(query, "folder"),
@@ -743,7 +746,7 @@ impl State {
                         _ => {}
                     }
                 }
-                let Some(folder) = c.bound_to.first() else {
+                let Some(folder) = c.list.bound_to.first() else {
                     return error(
                         400,
                         "API_I00035",
@@ -753,7 +756,7 @@ impl State {
                 // Assumed from the listing, which refuses every folder but
                 // the bound one: a write that takes the folder in the
                 // query wants that folder.
-                if c.folder_in == FolderIn::Query && param(query, "folder") != Some(*folder) {
+                if c.write.folder_in == FolderIn::Query && param(query, "folder") != Some(*folder) {
                     return error(400, "API_I00035", "\"folder\" must be the bound folder");
                 }
                 let home = Home::folder(folder);
@@ -763,7 +766,7 @@ impl State {
                 // the server's keys (seen live for the shared
                 // infrastructure settings, whose answer is the whole
                 // object).
-                if !c.only_sends.is_empty() {
+                if !c.write.only_sends.is_empty() {
                     let stored = self
                         .objects
                         .iter()
@@ -771,7 +774,7 @@ impl State {
                         .map(|o| o.value.clone())
                         .unwrap_or_default();
                     let mut merged = stored;
-                    for (listed, wire) in c.only_sends {
+                    for (listed, wire) in c.write.only_sends {
                         if let Some(sent) = value.get(*wire) {
                             merged.insert(listed.to_string(), sent.clone());
                         }
@@ -836,7 +839,7 @@ impl State {
     /// `DELETE <path>?name=<name>&folder=<folder>` of an object that is
     /// written by name.
     fn delete_at_path(&mut self, c: &'static Collection, query: &[(String, String)]) -> Response {
-        if c.address == Address::Folder {
+        if c.write.address == Address::Folder {
             let Some(folder) = param(query, "folder") else {
                 return error(400, "API_I00035", "folder is required");
             };
@@ -851,7 +854,7 @@ impl State {
             let gone = self.objects.remove(at);
             return answer(200, &self.render(&gone, None));
         }
-        if c.address != Address::Name {
+        if c.write.address != Address::Name {
             return error(405, "E405", "Method Not Allowed");
         }
         // A bandwidth allocation is named with its SPN names and without a
@@ -1320,7 +1323,7 @@ impl State {
         };
         let c = collection_at(base).expect("a registry path");
         match (req.method, id, action, body) {
-            (Method::Get, None, None, _) => match (self.listing(base, &query), c.answer) {
+            (Method::Get, None, None, _) => match (self.listing(base, &query), c.list.answer) {
                 (Err(refusal), _) => refusal,
                 (Ok(items), Answer::Paged) => Self::page(items, &query),
                 (Ok(items), Answer::Bare) => answer(200, &Value::Array(items)),

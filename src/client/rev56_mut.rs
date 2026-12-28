@@ -83,9 +83,9 @@ fn rev56_mut_the_key_of_a_certificate_is_a_key_block_or_null() {
 #[test]
 fn rev56_mut_a_made_password_is_sendable_only_as_the_password_of_a_local_user() {
     let users = collection_named("local-users").unwrap().1;
-    assert_eq!(users.new_secret, Some("password"));
+    assert_eq!(users.secret.new_secret, Some("password"));
     let with_new_secret: Vec<&str> = all_collections()
-        .filter(|c| c.new_secret.is_some())
+        .filter(|c| c.secret.new_secret.is_some())
         .map(|c| c.name)
         .collect();
     assert_eq!(with_new_secret, ["local-users"]);

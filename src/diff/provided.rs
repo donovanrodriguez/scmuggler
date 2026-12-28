@@ -177,7 +177,7 @@ pub(super) fn provided_above(
                     .is_some_and(|s| lookup.locked.contains(s));
                 let also = std::mem::take(&mut lookup.also);
                 let ordered =
-                    client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
+                    client::collection_named(place.collection).is_some_and(|(_, c)| c.is_ordered());
                 if ordered {
                     rules.push(out.len());
                 }
@@ -409,25 +409,25 @@ fn provider(
     let Some((_, c)) = client::collection_named(place.collection) else {
         return Ok(None);
     };
-    if c.server_named {
+    if c.shape.server_named {
         return Ok(None);
     }
     // A settings object that is never written keeps its own note: no flag
     // could create it.
-    let single = c.identity == client::Identity::Single;
-    if single && matches!(c.writes, client::Writes::Never(_)) {
+    let single = c.shape.identity == client::Identity::Single;
+    if single && matches!(c.write.writes, client::Writes::Never(_)) {
         return Ok(None);
     }
     // An object that gets a fresh secret when it is created (a local
     // user) is written although its secret cannot be sent, so it is looked
     // up like any other.
-    if c.holds_unsendable_secret(value) && c.new_secret.is_none() {
+    if c.holds_unsendable_secret(value) && c.secret.new_secret.is_none() {
         return Ok(None);
     }
     let Some(name) = key.object.name.as_deref() else {
         return Ok(None);
     };
-    if c.ordered {
+    if c.is_ordered() {
         // The copy of a rule a converted folder above defines is that
         // folder's rule, and is looked up at its own place.
         if key.object.folder != place.folder || key.object.snippet.is_some() {
@@ -492,7 +492,11 @@ fn provider(
                 // The same holds for an object that gets a fresh secret
                 // when it is created (a local user): no secret note stops
                 // that create (end-of-round review).
-                if secret && !single && c.holds_unsendable_secret(value) && c.new_secret.is_none() {
+                if secret
+                    && !single
+                    && c.holds_unsendable_secret(value)
+                    && c.secret.new_secret.is_none()
+                {
                     return Ok(None);
                 }
                 // An entry of a predefined catalog has no written form and
@@ -504,7 +508,7 @@ fn provider(
                 // the content: no listing holds it (as in `differ`).
                 let listed = |v: &Value| {
                     let mut v = v.clone();
-                    if let (Some(k), Some(fields)) = (c.keyed, v.as_object_mut()) {
+                    if let (Some(k), Some(fields)) = (c.secret.keyed, v.as_object_mut()) {
                         fields.remove(k.key);
                         fields.remove(k.passphrase);
                     }
@@ -774,7 +778,7 @@ fn above_rule(
     for &index in at.unwrap_or_default() {
         let by = &listing.items[index];
         let marker = side.manifest.is_marker(by, &folder);
-        let stub = c.content_key.is_some_and(|key| by.get(key).is_none());
+        let stub = c.shape.content_key.is_some_and(|key| by.get(key).is_none());
         if marker || stub || by.get("snippet").is_some() {
             continue;
         }

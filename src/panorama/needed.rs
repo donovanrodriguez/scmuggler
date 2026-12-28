@@ -1052,7 +1052,7 @@ pub(super) fn keep_needed(
     let kept_whole = |c: &str| {
         c.ends_with("-match-list")
             || client::collection_named(c).is_none_or(|(_, c)| {
-                c.rulebase().is_some() || c.identity == client::Identity::Single
+                c.rulebase().is_some() || c.shape.identity == client::Identity::Single
             })
     };
     let candidate = |i: usize, c: &str, idx: usize| {

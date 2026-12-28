@@ -183,11 +183,11 @@ pub(super) fn note_effects(plan: &mut Plan) {
         };
         let label = target_label(at_of(op));
         match (c, op) {
-            (Some(c), Op::Update { .. }) if c.recreated => told.push(format!(
+            (Some(c), Op::Update { .. }) if c.write.recreated => told.push(format!(
                 "the API has no update for {label}, so the settings are deleted and created \
                  again; the tenant is without them in between"
             )),
-            (Some(c), Op::Delete { .. }) if c.takes_capacity => told.push(format!(
+            (Some(c), Op::Delete { .. }) if c.write.takes_capacity => told.push(format!(
                 "the delete of {label} takes the capacity of that region away from the remote \
                  networks in it"
             )),
@@ -211,7 +211,7 @@ pub(super) fn note_left_entries(plan: &mut Plan, snap: &Snapshot) {
         let Some((_, c)) = client::collection_named(at.collection) else {
             continue;
         };
-        let Some((path, names, _)) = c.sent_entries else {
+        let Some(client::SentEntries { path, names, .. }) = c.write.sent_entries else {
             continue;
         };
         let held = listing_of(snap, &at.folder, at.collection)
@@ -244,7 +244,10 @@ pub(super) fn note_left_entries(plan: &mut Plan, snap: &Snapshot) {
         let Some((_, c)) = client::collection_named(name) else {
             continue;
         };
-        let Some((_, names, what)) = c.sent_entries else {
+        let Some(client::SentEntries {
+            names, noun: what, ..
+        }) = c.write.sent_entries
+        else {
             continue;
         };
         plan.info.push(format!(

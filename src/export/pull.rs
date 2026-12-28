@@ -219,7 +219,7 @@ impl PullOut {
         let names = |ordered_only: bool| -> Vec<String> {
             cx.collections()
                 .iter()
-                .filter(|c| c.ordered || !ordered_only)
+                .filter(|c| c.is_ordered() || !ordered_only)
                 .map(|c| c.name.to_string())
                 .collect()
         };
@@ -952,7 +952,7 @@ fn read_folder_collection(
             warn(&mut out.warnings, w);
         }
     }
-    if c.ordered {
+    if c.is_ordered() {
         let names = items.iter().filter(|i| is_marker(i));
         work.marked
             .extend(names.filter_map(|i| Some(i.get("name")?.as_str()?.to_string())));
@@ -988,11 +988,11 @@ fn record_folder_items(
     if cx.descend() && !dropped.is_empty() {
         out.device_scoped.push((name.to_string(), c.name, dropped));
     }
-    if c.listed_folder_name {
+    if c.list.listed_folder_name {
         use_config_names(items, &prep.config_names);
     }
     // A marker has an id of its own, and nothing addresses it.
-    match c.ordered {
+    match c.is_ordered() {
         true => {
             let (markers, rules): (Vec<Value>, Vec<Value>) =
                 items.iter().cloned().partition(|i| is_marker(i));
@@ -1006,7 +1006,7 @@ fn record_folder_items(
     // with the snippet their inherited form comes from
     // (seen live): without that key they are the folder's
     // own object and no copy of the snippet's.
-    if c.address == client::Address::Folder {
+    if c.write.address == client::Address::Folder {
         let attached = &prep.attached;
         let here = attached.get(name).map(Vec::as_slice).unwrap_or_default();
         items
@@ -1041,7 +1041,7 @@ fn keep_folder_items(
     }
     if keep_secrets {
         for item in &mut items {
-            snapshot::encode_listed_secrets(item, c.secrets);
+            snapshot::encode_listed_secrets(item, c.secret.paths);
         }
     }
     if let Some(keys) = work.keys_read.as_mut() {
@@ -1079,7 +1079,8 @@ fn folder_refusal(
             )
         });
     }
-    let nowhere = c.unserved && matches!(e, ClientError::FolderUnavailable { status: 404, .. });
+    let nowhere =
+        c.list.unserved && matches!(e, ClientError::FolderUnavailable { status: 404, .. });
     if nowhere {
         if work.said_unserved.insert(c.name) {
             eprintln!(
@@ -1501,7 +1502,7 @@ fn keep_snippet_items(
     }
     if keep_secrets {
         for item in &mut items {
-            snapshot::encode_listed_secrets(item, c.secrets);
+            snapshot::encode_listed_secrets(item, c.secret.paths);
         }
     }
     if let Some(keys) = work.keys_read.as_mut() {

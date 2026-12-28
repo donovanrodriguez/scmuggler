@@ -138,7 +138,8 @@ impl<'p> Graph<'p> {
         for (i, write) in self.writes.iter().enumerate() {
             let at = at_of(&write.op);
             let c = collection_named(at.collection).1;
-            let in_order = c.keeps_creation_order() || (c.ordered && cx.is_fresh(at.container()));
+            let in_order =
+                c.keeps_creation_order() || (c.is_ordered() && cx.is_fresh(at.container()));
             if write.kind != Kind::Create || !in_order || at.tenant.is_some() {
                 continue;
             }
@@ -209,7 +210,7 @@ impl<'p> Graph<'p> {
             let at = at_of(&p.op);
             let c = collection_named(at.collection).1;
             at.tenant.is_none()
-                && match c.address {
+                && match c.write.address {
                     Address::Id => true,
                     Address::Name => !at.container().is_snippet(),
                     Address::Whole | Address::Folder => false,

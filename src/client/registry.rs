@@ -434,45 +434,54 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
     Collection {
         name,
         path,
-        query: &[],
-        ordered: false,
-        strip: &[],
-        sets: &[],
-        secrets: &[],
-        secrets_by_id: &[],
-        keyed: None,
-        new_secret: None,
-        no_update: None,
-        recreated: false,
-        takes_capacity: false,
-        one_entry: false,
-        everywhere_since: None,
-        no_delete: None,
-        no_create: None,
-        server_kept: &[],
-        delete_by_id: false,
-        only_sends: &[],
         refs: &[],
-        writes: Writes::Allowed,
-        drop_predefined: false,
-        listed_folder_name: false,
-        unset_statuses: &[],
-        unserved: false,
-        page_size: None,
-        movable: false,
-        content_key: None,
-        answer: Answer::Paged,
-        identity: Identity::Name,
-        address: Address::Id,
-        folder_in: FolderIn::Body,
-        bound_to: &[],
-        folders_only: false,
-        catalog: None,
-        server_named: false,
-        unsent_when_empty: &[],
-        unsent_words: &[],
-        sent_entries: None,
-        unique_in_line: &[],
+        everywhere_since: None,
+        list: Listing {
+            query: &[],
+            page_size: None,
+            answer: Answer::Paged,
+            listed_folder_name: false,
+            drop_predefined: false,
+            catalog: None,
+            folders_only: false,
+            bound_to: &[],
+            unset_statuses: &[],
+            unserved: false,
+        },
+        shape: Shape {
+            identity: Identity::Name,
+            order: Order::Unordered,
+            content_key: None,
+            server_named: false,
+            one_entry: false,
+            unique_in_line: &[],
+        },
+        canon: Canonical {
+            strip: &[],
+            sets: &[],
+        },
+        secret: Secrets {
+            paths: &[],
+            by_id: &[],
+            keyed: None,
+            new_secret: None,
+        },
+        write: WriteRules {
+            address: Address::Id,
+            folder_in: FolderIn::Body,
+            writes: Writes::Allowed,
+            no_create: None,
+            no_update: None,
+            no_delete: None,
+            delete_by_id: false,
+            recreated: false,
+            takes_capacity: false,
+            server_kept: &[],
+            only_sends: &[],
+            unsent_when_empty: &[],
+            unsent_words: &[],
+            sent_entries: None,
+        },
     }
 }
 
@@ -486,12 +495,10 @@ const fn rulebase(
     path: &'static str,
     position: &'static [(&'static str, &'static str)],
 ) -> Collection {
-    Collection {
-        query: position,
-        ordered: true,
-        strip: RULE_STRIP,
-        ..collection(name, path)
-    }
+    collection(name, path)
+        .query(position)
+        .in_order()
+        .strip(RULE_STRIP)
 }
 
 const fn rules(
@@ -1451,13 +1458,11 @@ pub const SHAPED_PATHS: &[Collection] = &[
         .object()
         .bound_to(SERVICE_CONNECTIONS)
         .unsent_when_empty(&["outbound_routes_for_services"]),
-    Collection {
-        answer: Answer::Bare,
-        ..mobile_agent(
-            "mobile-agent-infrastructure-settings",
-            "/config/mobile-agent/v1/infrastructure-settings",
-        )
-    }
+    mobile_agent(
+        "mobile-agent-infrastructure-settings",
+        "/config/mobile-agent/v1/infrastructure-settings",
+    )
+    .bare()
     .refs(&[to(
         "portal_hostname.custom_domain.ssl_tls_service_profile",
         &["tls-service-profiles"],
@@ -1495,24 +1500,22 @@ pub const SHAPED_PATHS: &[Collection] = &[
         "authentication_profile",
         &["authentication-profiles", "authentication-sequences"],
     )]),
-    Collection {
-        unsent_words: &[("os", "any")],
-        sent_entries: Some((
-            "gp_app_config.config",
-            &["connect-method", "tunnel-mtu"],
-            "app settings",
-        )),
-        ..mobile_agent("agent-profiles", "/config/mobile-agent/v1/agent-profiles")
-    }
-    .no_update(AGENT_PROFILE_NO_UPDATE)
-    .by_name()
-    .in_order()
-    .secrets(&[
-        "agent_ui.passcode",
-        "agent_ui.uninstall_password",
-        APP_SETTINGS,
-    ])
-    .refs(COOKIE_CERT_REFS),
+    mobile_agent("agent-profiles", "/config/mobile-agent/v1/agent-profiles")
+        .unsent_words(&[("os", "any")])
+        .sent_entries(SentEntries {
+            path: "gp_app_config.config",
+            names: &["connect-method", "tunnel-mtu"],
+            noun: "app settings",
+        })
+        .no_update(AGENT_PROFILE_NO_UPDATE)
+        .by_name()
+        .in_order()
+        .secrets(&[
+            "agent_ui.passcode",
+            "agent_ui.uninstall_password",
+            APP_SETTINGS,
+        ])
+        .refs(COOKIE_CERT_REFS),
     mobile_agent("tunnel-profiles", "/config/mobile-agent/v1/tunnel-profiles")
         .by_name()
         .in_order()
@@ -1592,21 +1595,17 @@ const AGENT_PROFILE_NO_UPDATE: &str = "the API takes back only two of the app se
      change settings the snapshot cannot carry; change the profile in the tenant by hand";
 
 pub const ON_REQUEST_PATHS: &[Collection] = &[
-    Collection {
-        drop_predefined: true,
-        page_size: Some(1000),
-        ..collection("applications", "/config/objects/v1/applications")
-    }
-    .folders_only()
-    .after_catalog("predefined-snippet"),
-    Collection {
-        drop_predefined: true,
-        page_size: Some(1000),
-        ..collection(
-            "vulnerability-protection-signatures",
-            "/config/security/v1/vulnerability-protection-signatures",
-        )
-    }
+    collection("applications", "/config/objects/v1/applications")
+        .without_predefined()
+        .page_size(1000)
+        .folders_only()
+        .after_catalog("predefined-snippet"),
+    collection(
+        "vulnerability-protection-signatures",
+        "/config/security/v1/vulnerability-protection-signatures",
+    )
+    .without_predefined()
+    .page_size(1000)
     .keyed_by("threat_id")
     .folders_only(),
 ];
@@ -1616,7 +1615,7 @@ pub fn default_collections() -> impl Iterator<Item = &'static Collection> {
     EXPORT_PATHS
         .iter()
         .chain(SHAPED_PATHS)
-        .chain(ON_REQUEST_PATHS.iter().filter(|c| c.catalog.is_some()))
+        .chain(ON_REQUEST_PATHS.iter().filter(|c| c.list.catalog.is_some()))
 }
 
 /// Every collection the tool knows, in rank order.
@@ -1744,7 +1743,7 @@ pub fn select_collections(names: &[String]) -> Result<Vec<&'static Collection>, 
                         .join(", "),
                     ON_REQUEST_PATHS
                         .iter()
-                        .filter(|c| c.catalog.is_none())
+                        .filter(|c| c.list.catalog.is_none())
                         .map(|c| c.name)
                         .collect::<Vec<_>>()
                         .join(", "),
@@ -1767,7 +1766,9 @@ pub fn snippet_collections(collections: &[&Collection]) -> Vec<&'static Collecti
     all_collections()
         .filter(|c| c.in_snippets())
         .filter(|c| match c.rulebase() {
-            Some(_) => collections.iter().any(|w| w.ordered && w.path == c.path),
+            Some(_) => collections
+                .iter()
+                .any(|w| w.is_ordered() && w.path == c.path),
             None => collections.iter().any(|w| w.name == c.name),
         })
         .collect()

@@ -115,7 +115,7 @@ impl<'r> ReportIndex<'r> {
             .filter_map(|item| match item {
                 Item::Added { place, .. }
                     if client::collection_named(place.collection)
-                        .is_some_and(|(_, c)| c.server_named) =>
+                        .is_some_and(|(_, c)| c.shape.server_named) =>
                 {
                     Some((place.folder.as_str(), place.collection))
                 }
@@ -352,7 +352,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // config name is refused and one with the listed name is accepted
         // (seen live). The body of a write there carries the listed name,
         // and the plan prints it that way.
-        let sent_folder = match c.listed_folder_name && !loc.in_snippet {
+        let sent_folder = match c.list.listed_folder_name && !loc.in_snippet {
             true => self
                 .pass
                 .inp
@@ -510,7 +510,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let label = &s.label;
         let live = self.pass.inp.live;
         let snap = self.pass.inp.snap;
-        if let Writes::Never(why) = c.writes {
+        if let Writes::Never(why) = c.write.writes {
             return Some(format!(
                 "{label}: scmuggler never writes {} ({why}); not planned",
                 c.name
@@ -518,7 +518,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         }
         // A settings object the API can only replace is neither created
         // nor deleted.
-        if c.address == Address::Whole && kind != Kind::Update {
+        if c.write.address == Address::Whole && kind != Kind::Update {
             return Some(format!(
                 "{label}: only {} holds it, and the API has no request that creates or deletes \
                  it; not planned",
@@ -529,7 +529,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             ));
         }
         // Settings that their folder names have no request for a snippet.
-        if c.address == Address::Folder && in_snippet {
+        if c.write.address == Address::Folder && in_snippet {
             return Some(format!(
                 "{label}: the API changes {} by the folder that holds them, and scmuggler has \
                  no request for those of a snippet; not planned",
@@ -538,7 +538,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         }
         // An object that is written by name has no request for a snippet
         // (none was ever sent), also not the delete by id.
-        if c.address == Address::Name && in_snippet && kind == Kind::Delete {
+        if c.write.address == Address::Name && in_snippet && kind == Kind::Delete {
             return Some(format!(
                 "{label}: scmuggler has no delete request for an object of {} in a snippet; \
                  not planned",
@@ -554,12 +554,12 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 c.name
             ));
         }
-        if let (Kind::Create, Some(why)) = (kind, c.no_create) {
+        if let (Kind::Create, Some(why)) = (kind, c.write.no_create) {
             return Some(format!(
                 "{label}: the tenant holds no such object, and {why}; not planned"
             ));
         }
-        if let (Kind::Delete, Some(why)) = (kind, c.no_delete) {
+        if let (Kind::Delete, Some(why)) = (kind, c.write.no_delete) {
             return Some(format!(
                 "{label}: the snapshot holds no such object, and {why}; not planned"
             ));
@@ -567,7 +567,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // A name that differs from another only in whitespace at an end
         // reads as that other in a plan line.
         if kind == Kind::Create
-            && c.address == Address::Name
+            && c.write.address == Address::Name
             && client::is_usable_name(name)
             && name != name.trim()
         {
@@ -577,7 +577,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 c.name
             ));
         }
-        if c.address == Address::Name && !client::is_usable_name(name) {
+        if c.write.address == Address::Name && !client::is_usable_name(name) {
             return Some(format!(
                 "{label}: its name is empty, and a request for {} names its object by name; \
                  not planned",
@@ -601,7 +601,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let snap = self.pass.inp.snap;
         let cx = self.pass.cx;
         // A marker stands for the rules of a snippet attached to the folder.
-        let marker = c.ordered
+        let marker = c.is_ordered()
             && !in_snippet
             && match change {
                 Change::Added { value } => snap.manifest().is_marker(value, &place.folder),
@@ -952,7 +952,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let label = &s.label;
         let ids = self.pass.inp.ids;
         match ids.get(c.name, &id_key(object)) {
-            _ if c.address != Address::Id && !(c.delete_by_id && verb == "delete") => {
+            _ if c.write.address != Address::Id && !(c.write.delete_by_id && verb == "delete") => {
                 Some(String::new())
             }
             IdLookup::Known(id) if !client::is_uuid(id) => {
@@ -1011,13 +1011,13 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // Whatever the snapshot holds there is never used: a text
         // in the form of a made password that someone typed into
         // a file is no password of this run.
-        if let (Some(key), Some(fields)) = (c.new_secret, body.as_object_mut()) {
+        if let (Some(key), Some(fields)) = (c.secret.new_secret, body.as_object_mut()) {
             fields.insert(key.to_string(), Value::from(fresh_password()));
         }
         // What the server assigns to an object of its own tenant is
         // no part of a new object.
         if let Some(fields) = body.as_object_mut() {
-            for key in c.server_kept {
+            for key in c.write.server_kept {
                 fields.remove(*key);
             }
         }
@@ -1056,7 +1056,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // exclusions inside the decryption settings). The create
         // goes out without it, and the plan says so.
         if snap.manifest().converted_from.is_some() {
-            for key in c.strip.iter().filter(|k| k.contains('.')) {
+            for key in c.canon.strip.iter().filter(|k| k.contains('.')) {
                 if snapshot::holds_strip_key(value, key) {
                     st.note_once(format!(
                         "{label}: its `{key}` is not written, because a request does \
@@ -1117,7 +1117,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 return Ok(false);
             }
         }
-        if c.server_named {
+        if c.shape.server_named {
             st.note_once(format!(
                 "{label}: the API gives a new entry of this collection a name of its \
                  own, so a create would add an entry under another name with every \
@@ -1138,7 +1138,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let c = s.c;
         let live = self.pass.inp.live;
         let cx = self.pass.cx;
-        Ok(match c.unique_in_line.is_empty() {
+        Ok(match c.shape.unique_in_line.is_empty() {
             true => Vec::new(),
             false => {
                 let mut listed_in = folder_key.clone();
@@ -1167,7 +1167,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                         listed_in.as_ref().shown(),
                         c.name,
                         live.shown(),
-                        c.unique_in_line.join("`, `"),
+                        c.shape.unique_in_line.join("`, `"),
                         c.name
                     ));
                 }
@@ -1199,7 +1199,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let mut after_delete: Option<HolderSwap> = None;
         let mut swapped: Option<(ContainerKey, String)> = None;
         let mut holds = String::new();
-        let taken = c.unique_in_line.iter().find_map(|key| {
+        let taken = c.shape.unique_in_line.iter().find_map(|key| {
             let wanted = value.get(key).and_then(Value::as_str)?;
             let holder = tenant_listing.iter().find(|v| {
                 v.get(key).and_then(Value::as_str) == Some(wanted)
@@ -1289,7 +1289,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // The key is left out of the body when the snapshot's list is
         // empty. The API stored an empty list for such a PUT, but it
         // was never seen to clear a list that holds entries.
-        for key in c.unsent_when_empty {
+        for key in c.write.unsent_when_empty {
             let listed = |v: &Value| match v.get(key) {
                 Some(Value::Array(entries)) => Some(entries.is_empty()),
                 _ => None,
@@ -1306,7 +1306,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // A key the request sends that the tenant holds and the
         // snapshot lacks is left out of the request. What the API
         // does with the tenant's value then was never seen.
-        for (key, _) in c.only_sends {
+        for (key, _) in c.write.only_sends {
             if old.get(key).is_some() && new.get(key).is_none() {
                 st.note_once(format!(
                     "{label}: the snapshot has no `{key}` and the tenant has one; the \
@@ -1355,7 +1355,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // live for the SPN names of a bandwidth allocation) goes
         // out as the tenant has it, whatever the snapshot holds.
         if let Some(fields) = new.as_object_mut() {
-            for key in c.server_kept {
+            for key in c.write.server_kept {
                 match old.get(key) {
                     Some(theirs) => fields.insert(key.to_string(), theirs.clone()),
                     None => fields.remove(*key),
@@ -1364,26 +1364,34 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         }
         if old == new {
             let empties = c
+                .write
                 .unsent_when_empty
                 .iter()
                 .map(|k| format!("{k} (when empty)"));
             let left_out: Vec<String> = NOT_WRITTEN
                 .iter()
                 .chain(snapshot::STRIP_KEYS)
-                .chain(c.strip)
-                .chain(c.server_kept)
+                .chain(c.canon.strip)
+                .chain(c.write.server_kept)
                 .map(|k| k.to_string())
                 .chain(empties)
                 .chain(
-                    c.unsent_words
+                    c.write
+                        .unsent_words
                         .iter()
                         .map(|(k, word)| format!("{k} (when it is `{word}` alone)")),
                 )
-                .chain(c.sent_entries.map(|(path, names, what)| {
-                    format!("the {what} under {path} but {}", names.join(", "))
-                }))
-                .chain((!c.only_sends.is_empty()).then(|| {
-                    let sent: Vec<&str> = c.only_sends.iter().map(|(k, _)| *k).collect();
+                .chain(c.write.sent_entries.map(
+                    |client::SentEntries {
+                         path,
+                         names,
+                         noun: what,
+                     }| {
+                        format!("the {what} under {path} but {}", names.join(", "))
+                    },
+                ))
+                .chain((!c.write.only_sends.is_empty()).then(|| {
+                    let sent: Vec<&str> = c.write.only_sends.iter().map(|(k, _)| *k).collect();
                     format!("every field but {}", sent.join(", "))
                 }))
                 .collect();
@@ -1391,7 +1399,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 "{label}: differs only in fields a write does not send ({}){}; not \
                  planned",
                 left_out.join(", "),
-                match c.sets.is_empty() {
+                match c.canon.sets.is_empty() {
                     true => "",
                     false => " or in the order of set members",
                 }
@@ -1405,14 +1413,14 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // An update is a PUT of the whole object, so a body without
         // the secret would remove the one the tenant holds.
         // An import of a certificate leaves the key as it is.
-        if c.keyed.is_none() && c.holds_unsendable_secret(&old) {
+        if c.secret.keyed.is_none() && c.holds_unsendable_secret(&old) {
             st.note_once(format!(
                 "{label}: the tenant's object holds a secret and the snapshot's does \
                  not, so an update would remove it; not planned (change it by hand)"
             ));
             return None;
         }
-        if let Some(why) = c.no_update {
+        if let Some(why) = c.write.no_update {
             st.note_once(format!("{label}: it differs, and {why}; not planned"));
             return None;
         }
@@ -1439,9 +1447,9 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // The value the API takes once along a folder's line: an
         // update onto a value another object of the line holds is
         // taken to be refused as a create is (the create was seen).
-        if !in_snippet && !c.unique_in_line.is_empty() {
+        if !in_snippet && !c.shape.unique_in_line.is_empty() {
             let listing = listing_of(live, folder_key.as_str(), c.name)?.unwrap_or_default();
-            let taken = c.unique_in_line.iter().find_map(|key| {
+            let taken = c.shape.unique_in_line.iter().find_map(|key| {
                 let wanted = after.get(key).and_then(Value::as_str)?;
                 if before.get(key).and_then(Value::as_str) == Some(wanted) {
                     return None;
@@ -1502,7 +1510,8 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let id = |problems: &mut Vec<String>, verb: &str| self.id(s, problems, verb);
         let as_sent = |body: Value| s.as_sent(body);
         let unwritable = |body: &Value| s.unwritable(body);
-        if c.server_named && unmatched_entries.contains(&(place.folder.as_str(), place.collection))
+        if c.shape.server_named
+            && unmatched_entries.contains(&(place.folder.as_str(), place.collection))
         {
             st.note_once(format!(
                 "{label}: {} does not hold this entry, but it holds one here that the \
@@ -1516,7 +1525,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // A snapshot from before such settings were stored as a
         // folder's own object may lack settings the tenant had
         // then, so their absence says nothing.
-        if c.address == Address::Folder
+        if c.write.address == Address::Folder
             && snap.manifest().converted_from.is_none()
             && !snapshot::stores_own_settings(&snap.manifest().tool_version)
         {
@@ -1532,13 +1541,13 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // folder's name, the listed one where the collection
         // knows the folder by it. The operation carries it in
         // place of an id.
-        let id = match (c.address, &sent_folder) {
+        let id = match (c.write.address, &sent_folder) {
             (Address::Folder, Some(listed)) => listed.clone(),
             _ => id,
         };
         if c.refs.iter().any(|r| r.deferrable) {
             sent_old = body(c, value)
-                .filter(|old| c.writes == Writes::Allowed && unwritable(old).is_none())
+                .filter(|old| c.write.writes == Writes::Allowed && unwritable(old).is_none())
                 .map(as_sent);
         }
         Some((Draft::Delete { id }, sent_old))
@@ -1573,7 +1582,8 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // A rulebase without a move request keeps its rules in the order
         // they were created, so the creates follow the snapshot's order.
         // So do the creates in a container that is new.
-        let in_order = c.keeps_creation_order() || (c.ordered && cx.is_fresh(folder_key.as_ref()));
+        let in_order =
+            c.keeps_creation_order() || (c.is_ordered() && cx.is_fresh(folder_key.as_ref()));
         let listed_at = match (kind, in_order) {
             (Kind::Create, true) => {
                 let there = Place::new(folder_key.clone(), c.name);
@@ -1688,7 +1698,7 @@ impl Subject<'_> {
         format!(
             "{label}: the snapshot holds this rule without its content (no `{}`), so it \
                  is not {verb}",
-            c.content_key.unwrap_or_default()
+            c.shape.content_key.unwrap_or_default()
         )
     }
 
@@ -1697,7 +1707,7 @@ impl Subject<'_> {
     fn as_sent(&self, mut body: Value) -> Value {
         let (c, sent_folder) = (self.c, &self.sent_folder);
         if let Some(fields) = body.as_object_mut() {
-            match (c.folder_in, &sent_folder) {
+            match (c.write.folder_in, &sent_folder) {
                 (FolderIn::Body, Some(listed)) => {
                     fields.insert("folder".to_string(), Value::from(listed.as_str()));
                 }
@@ -1761,7 +1771,9 @@ pub(super) fn rulebases(c: &Collection) -> Option<(&'static str, &'static str)> 
 /// rule with an empty one. A snapshot from before item 9.5 holds snippet
 /// markers this way, and a web security rule has no `action` either.
 pub(in crate::import) fn is_stub(c: &Collection, value: &Value) -> bool {
-    c.content_key.is_some_and(|key| value.get(key).is_none())
+    c.shape
+        .content_key
+        .is_some_and(|key| value.get(key).is_none())
 }
 
 /// The first walk of the report, for the items that are no object to plan:

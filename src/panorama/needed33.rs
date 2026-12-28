@@ -1128,7 +1128,7 @@ mod rev46_mut {
         for kind in REFERENCED_KINDS {
             let (_, c) = client::collection_named(kind).expect(kind);
             assert!(c.rulebase().is_none(), "{kind}");
-            assert!(c.identity != client::Identity::Single, "{kind}");
+            assert!(c.shape.identity != client::Identity::Single, "{kind}");
             assert!(seen.insert(*kind), "{kind} twice");
         }
         for kind in [

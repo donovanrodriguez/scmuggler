@@ -46,7 +46,7 @@ pub(super) fn unread_for_deletes(
 fn unread_bound_folders(live: &Snapshot, tree: &Tree, unchecked: &str, notes: &mut Vec<String>) {
     let mut unread: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for c in client::all_collections().filter(|c| !c.refs.is_empty()) {
-        for folder in c.bound_to {
+        for folder in c.list.bound_to {
             if tree.holds(folder) && live.manifest().folder(folder).is_none() {
                 unread.entry(folder).or_default().push(c.name);
             }
@@ -223,7 +223,9 @@ pub(super) fn stub_rules(
     // objects its own folder sees, and nothing names a rule.
     let nameable: Vec<&Pending> = pending
         .iter()
-        .filter(|p| p.kind == Kind::Delete && !collection_named(at_of(&p.op).collection).1.ordered)
+        .filter(|p| {
+            p.kind == Kind::Delete && !collection_named(at_of(&p.op).collection).1.is_ordered()
+        })
         .collect();
     if !nameable.is_empty() {
         let mut stubs: BTreeMap<PlaceRef, BTreeSet<&ObjectKey>> = BTreeMap::new();
@@ -248,7 +250,7 @@ pub(super) fn stub_rules(
                 .filter(|p| cx.can_name(folder, home_of(&p.key)))
                 .count();
             if in_reach > 0 {
-                let key = collection_named(collection).1.content_key;
+                let key = collection_named(collection).1.shape.content_key;
                 notes.push(format!(
                     "{}/{collection}: {} listed {} rule(s) of this folder without content (no \
                      `{}`), so references from them to the {in_reach} object(s) to delete \
@@ -276,7 +278,7 @@ pub(super) fn stub_rules(
                         printable(name),
                         c.name,
                         live.shown(),
-                        c.content_key.unwrap_or_default(),
+                        c.shape.content_key.unwrap_or_default(),
                         nameable.len()
                     ));
                 }
@@ -500,12 +502,12 @@ pub(in crate::import) fn provided_notes(
         // says where the tenant's object comes from and, for other
         // content, shows what stays in effect.
         let single = client::collection_named(place.collection)
-            .is_some_and(|(_, c)| c.identity == client::Identity::Single);
+            .is_some_and(|(_, c)| c.shape.identity == client::Identity::Single);
         if single {
             settings.push(provided_settings_note(&provided));
             continue;
         }
-        let rule = client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
+        let rule = client::collection_named(place.collection).is_some_and(|(_, c)| c.is_ordered());
         // Nothing names a rule, so one with other content gets a note of
         // its own that says where the tenant's rule is and shows it.
         if let (true, Some(objects)) = (rule, names_other) {

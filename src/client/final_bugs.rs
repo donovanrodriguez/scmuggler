@@ -20,7 +20,7 @@ fn final_bug_a_hash_of_an_unknown_scheme_is_never_a_text_to_send_back() {
     let (_, c) = collection_named("local-users").unwrap();
     let hash = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG";
     let mut user = json!({"name": "u", "folder": "Mid", "password": hash});
-    crate::snapshot::encode_listed_secrets(&mut user, c.secrets);
+    crate::snapshot::encode_listed_secrets(&mut user, c.secret.paths);
     let kept = crate::snapshot::canonicalize_keeping(vec![user], c, true);
     assert!(
         c.holds_unsendable_secret(&kept[0]),

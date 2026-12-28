@@ -199,7 +199,7 @@ impl ScmClient {
                         path.strip_prefix(c.path)
                             .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', ':']))
                     }) {
-                        plain_texts.extend(crate::snapshot::secrets_to_hide(&wire, c.secrets));
+                        plain_texts.extend(crate::snapshot::secrets_to_hide(&wire, c.secret.paths));
                     }
                 }
                 wire
@@ -354,7 +354,7 @@ pub(super) fn parse_stored(
     resp: &Response,
     sent: Option<&str>,
 ) -> Result<Value, ClientError> {
-    if collection.address != Address::Name {
+    if collection.write.address != Address::Name {
         return parse_object(method, collection.path, resp);
     }
     let stored = match parse_body(method, collection.path, resp)? {

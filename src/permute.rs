@@ -610,18 +610,18 @@ fn check_writes(sim: &Sim) {
             .find(|c| path.contains(c.path))
             .expect("a registry path");
         let fields = body.as_object().expect("a body is an object");
-        for key in snapshot::STRIP_KEYS.iter().chain(c.strip) {
+        for key in snapshot::STRIP_KEYS.iter().chain(c.canon.strip) {
             assert!(!snapshot::holds_strip_key(body, key), "{key} in {w:?}");
         }
         let containers = ["folder", "snippet", "device"]
             .iter()
             .filter(|k| fields.contains_key(**k))
             .count();
-        match c.folder_in {
+        match c.write.folder_in {
             FolderIn::Body => assert_eq!(containers, 1, "{w:?}"),
             _ => assert_eq!(containers, 0, "{w:?}"),
         }
-        assert!(!snapshot::has_secret_field(body, c.secrets), "{w:?}");
+        assert!(!snapshot::has_secret_field(body, c.secret.paths), "{w:?}");
         if c.rulebase().is_some() && w.method == Method::Post {
             assert!(w.url.contains("position="), "{w:?}");
         }
@@ -671,7 +671,8 @@ fn check_reads(name: &str, sim: &Sim) {
     let shuffled = sim.fork();
     shuffled.edit(|objects| {
         let mut rng = Rng(0x5eed_0000_0000_0001);
-        let is_rule = |o: &Obj| client::all_collections().any(|c| c.path == o.path && c.ordered);
+        let is_rule =
+            |o: &Obj| client::all_collections().any(|c| c.path == o.path && c.is_ordered());
         let slots: Vec<usize> = (0..objects.len())
             .filter(|i| !is_rule(&objects[*i]))
             .collect();
@@ -684,7 +685,7 @@ fn check_reads(name: &str, sim: &Sim) {
         for o in objects.iter_mut() {
             let sets = client::all_collections()
                 .find(|c| c.path == o.path)
-                .map(|c| c.sets);
+                .map(|c| c.canon.sets);
             for set in sets.unwrap_or_default() {
                 if let Some(Value::Array(members)) = o.value.get_mut(*set) {
                     members.reverse();
@@ -912,7 +913,8 @@ fn check_import(name: &str, sim: &Sim, allow: &Allow) {
     scrambled.edit(|stored| {
         let mut rng = Rng(0x5c8a_0000_0000_0001);
         stored.retain(|o| o.marker || o.name().starts_with("extra-") || rng.below(3) != 0);
-        let is_rule = |o: &Obj| client::all_collections().any(|c| c.path == o.path && c.ordered);
+        let is_rule =
+            |o: &Obj| client::all_collections().any(|c| c.path == o.path && c.is_ordered());
         let slots: Vec<usize> = (0..stored.len())
             .filter(|i| {
                 is_rule(&stored[*i]) && !stored[*i].marker && stored[*i].home == Home::folder("Mid")
@@ -1736,13 +1738,13 @@ type Rules = fn(&str, &[&str], usize) -> Vec<Value>;
 fn rulebase_world(collection: &'static str, rules: Rules, combos: usize) -> Sim {
     let sim = world();
     let (_, c) = client::collection_named(collection).unwrap();
-    if !c.movable {
+    if !c.is_movable() {
         sim.attach("Mid", SNIPPET);
     }
     let post = format!("{collection}-post");
     let all = rules("mid", HOMES, combos);
     for (i, rule) in all.iter().enumerate() {
-        if c.movable && i == all.len() / 2 {
+        if c.is_movable() && i == all.len() / 2 {
             sim.attach("Mid", SNIPPET);
         }
         let to = if i % 7 == 6 {
@@ -1780,7 +1782,10 @@ macro_rules! rulebase_tests {
             #[test]
             fn import_and_delete() {
                 let sim = rulebase_world($collection, $rules, 12);
-                let movable = client::collection_named($collection).unwrap().1.movable;
+                let movable = client::collection_named($collection)
+                    .unwrap()
+                    .1
+                    .is_movable();
                 let allow = Allow {
                     notes: Vec::new(),
                     scrambled: match movable {
@@ -1977,7 +1982,7 @@ fn reorder(
         .iter()
         .filter(|op| matches!(op, Op::Move { .. }))
         .count();
-    if c.movable {
+    if c.is_movable() {
         assert_eq!(after, goal, "{case}\n{}", import::render(&plan));
         assert!(plan.notes.is_empty(), "{case}: {:?}", plan.notes);
         assert!(moves <= wanted.len(), "{case}: {moves} moves");
@@ -10836,7 +10841,7 @@ mod rev66_sec {
         let base = Scratch::new("rev66-sec-all");
         let sim = Sim::new(FOLDERS);
         let mut seeded = Vec::new();
-        for c in client::default_collections().filter(|c| !c.secrets.is_empty()) {
+        for c in client::default_collections().filter(|c| !c.secret.paths.is_empty()) {
             for mut item in client::fixture_items(c).into_iter().take(1) {
                 with_stored(&mut item);
                 let Some(map) = item.as_object_mut() else {
@@ -10848,7 +10853,7 @@ mod rev66_sec {
                 if !crate::json::to_string(&item).contains(STORED) {
                     continue;
                 }
-                let home = c.bound_to.first().copied().unwrap_or("Mid");
+                let home = c.list.bound_to.first().copied().unwrap_or("Mid");
                 sim.seed(c.name, Home::folder(home), &item);
                 seeded.push(c.name);
             }
@@ -10880,7 +10885,7 @@ mod rev66_sec {
     fn rev66_sec_no_stored_secret_of_another_tenant_is_in_any_update_body() {
         let base = Scratch::new("rev66-sec-upd");
         let sim = Sim::new(FOLDERS);
-        for c in client::default_collections().filter(|c| !c.secrets.is_empty()) {
+        for c in client::default_collections().filter(|c| !c.secret.paths.is_empty()) {
             for mut item in client::fixture_items(c).into_iter().take(1) {
                 with_stored(&mut item);
                 let Some(map) = item.as_object_mut() else {
@@ -10892,7 +10897,7 @@ mod rev66_sec {
                 if !crate::json::to_string(&item).contains(STORED) {
                     continue;
                 }
-                let home = c.bound_to.first().copied().unwrap_or("Mid");
+                let home = c.list.bound_to.first().copied().unwrap_or("Mid");
                 sim.seed(c.name, Home::folder(home), &item);
             }
         }

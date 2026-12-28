@@ -272,7 +272,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         }
         let mut keyless = false;
         for t in reference.to {
-            let Some(keyed) = collection_named(t).1.keyed else {
+            let Some(keyed) = collection_named(t).1.secret.keyed else {
                 continue;
             };
             let of = |side: &Snapshot| -> Result<Option<Value>> {
@@ -711,7 +711,7 @@ fn candidates<'x>(
             // and some of them are not listed by folder at all (the auto
             // VPN clusters are stored under `All`). Its objects can name
             // an object of a folder below, so they are referrers there too.
-            if collection_named(collection).1.bound_to.is_empty() {
+            if collection_named(collection).1.list.bound_to.is_empty() {
                 continue;
             }
             for lower in listed_folders

@@ -75,7 +75,7 @@ impl OrderCheck<'_, '_, '_> {
         let mut order = OrderPlan::default();
         let containers = cx.containers.iter().map(|c| c.as_ref());
         for container in containers.filter(|c| cx.compared(*c)) {
-            for c in client::default_collections().filter(|c| c.ordered) {
+            for c in client::default_collections().filter(|c| c.is_ordered()) {
                 self.arrange_place(container, c, &mut order, st)?;
             }
         }
@@ -133,7 +133,7 @@ impl OrderCheck<'_, '_, '_> {
             }
             return Ok(());
         }
-        if !c.movable || cx.is_fresh(container) {
+        if !c.is_movable() || cx.is_fresh(container) {
             let mut new_rules: Vec<&Pending> = created
                 .get(&PlaceRef::new(container, c.name))
                 .cloned()
@@ -401,7 +401,7 @@ impl OrderCheck<'_, '_, '_> {
     /// the rules both hold once the plan ran, the created ones included.
     pub(super) fn check_order(&self, order: &OrderPlan, st: &mut PassState) -> Result<()> {
         for folder in self.pass.cx.containers.iter().map(|c| c.as_ref()) {
-            for c in client::default_collections().filter(|c| c.ordered) {
+            for c in client::default_collections().filter(|c| c.is_ordered()) {
                 self.check_place(folder, c, order, st)?;
             }
         }
@@ -483,8 +483,8 @@ impl OrderCheck<'_, '_, '_> {
         let by_recreating = differs
             && !in_snippet
             && c.keeps_creation_order()
-            && c.address == Address::Id
-            && !c.server_named
+            && c.write.address == Address::Id
+            && !c.shape.server_named
             && snap.manifest().converted_from.is_none();
         if by_recreating {
             let rules = PlaceRules {
@@ -531,7 +531,7 @@ impl OrderCheck<'_, '_, '_> {
             .map(|value| (key_in(c.name, value, folder), value))
             .collect();
         // The entries `diff` paired by content stand for the tenant's.
-        if c.server_named {
+        if c.shape.server_named {
             let tenant: Vec<(ObjectKey, &Value)> = listed(before, folder, collection)
                 .iter()
                 .map(|(k, v)| (k.clone(), v))
@@ -620,7 +620,7 @@ impl OrderCheck<'_, '_, '_> {
 /// plan does not change.
 fn order_note(c: &'static Collection, folder: ContainerRef, snap: &Snapshot) -> String {
     let collection = c.name;
-    match (c.movable, c.rulebase().is_some()) {
+    match (c.is_movable(), c.rulebase().is_some()) {
         (true, _) => format!(
             "{}/{collection}: the order of the rules differs in a way the planned \
                  moves do not change (a rule is moved only in the folder that defines \

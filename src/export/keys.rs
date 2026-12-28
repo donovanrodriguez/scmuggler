@@ -20,14 +20,14 @@ pub(super) fn read_secrets_by_id(
     items: &mut [Value],
     read: &mut SecretsById,
 ) -> Result<()> {
-    if c.secrets_by_id.is_empty() {
+    if c.secret.by_id.is_empty() {
         return Ok(());
     }
     for item in items.iter_mut() {
         let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_string) else {
             continue;
         };
-        let masked = c.secrets_by_id.iter().any(|key| item.get(key).is_some());
+        let masked = c.secret.by_id.iter().any(|key| item.get(key).is_some());
         if !masked || !client::is_uuid(&id) {
             continue;
         }
@@ -85,7 +85,7 @@ impl KeysRead {
         items: &mut [Value],
         left_out: &dyn Fn(&Value) -> bool,
     ) -> Result<()> {
-        let Some(keyed) = c.keyed else {
+        let Some(keyed) = c.secret.keyed else {
             return Ok(());
         };
         for item in items.iter_mut().filter(|item| !left_out(item)) {
@@ -158,7 +158,7 @@ impl KeysRead {
 /// in every certificate with a key.
 pub(super) fn reuse_keys(previous: &Path, files: &mut [(String, &'static str, Vec<Value>)]) {
     for (dir, name, items) in files.iter_mut() {
-        let Some(keyed) = client::collection_named(name).and_then(|(_, c)| c.keyed) else {
+        let Some(keyed) = client::collection_named(name).and_then(|(_, c)| c.secret.keyed) else {
             continue;
         };
         if !items.iter().any(|i| i.get(keyed.key).is_some()) {

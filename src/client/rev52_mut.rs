@@ -44,7 +44,7 @@ fn rev52_mut_an_update_by_id_refuses_a_stored_secret_unless_the_run_works_with_t
 #[test]
 fn rev52_mut_an_update_by_name_refuses_a_stored_secret_before_anything_is_sent() {
     let (_, c) = collection_named("agent-profiles").unwrap();
-    assert_eq!(c.address, Address::Name);
+    assert_eq!(c.write.address, Address::Name);
     let profile = json!({"name": "p", "agent_ui": {"passcode": STORED}});
     let t = FakeTransport::default();
     let e = client(&t)
@@ -62,7 +62,7 @@ fn rev52_mut_an_update_by_name_refuses_a_stored_secret_before_anything_is_sent()
 #[test]
 fn rev52_mut_a_whole_object_replace_never_carries_the_stored_secret() {
     let (_, c) = collection_named("shared-infrastructure-settings").unwrap();
-    assert_eq!(c.address, Address::Whole);
+    assert_eq!(c.write.address, Address::Whole);
     let settings = json!({"api_key": STORED, "infra_bgp_as": "65000"});
     let t = FakeTransport::default();
     t.respond(200, &token_body("tok-1", 900));

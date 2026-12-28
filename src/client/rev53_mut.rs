@@ -16,7 +16,7 @@ fn client(t: &FakeTransport) -> ScmClient {
 #[test]
 fn rev53_mut_a_secret_by_id_needs_a_uuid_and_skips_a_null() {
     let (_, c) = collection_named("local-users").unwrap();
-    assert_eq!(c.secrets_by_id, ["password"]);
+    assert_eq!(c.secret.by_id, ["password"]);
     let t = FakeTransport::default();
     let e = client(&t).secrets_by_id(c, "../folders").unwrap_err();
     assert!(matches!(e, ClientError::BadArgument(_)), "{e}");

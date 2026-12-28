@@ -83,7 +83,7 @@ pub(super) fn port_holder(plan: &Plan, failure: &Failure) -> Option<String> {
             return None;
         };
         let unique = client::collection_named(old.collection)
-            .is_some_and(|(_, c)| !c.unique_in_line.is_empty());
+            .is_some_and(|(_, c)| !c.shape.unique_in_line.is_empty());
         let same = unique
             && old.collection == new.collection
             && old.tenant.is_none()

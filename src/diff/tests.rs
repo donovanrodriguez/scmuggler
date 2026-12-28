@@ -67,7 +67,7 @@ impl Tenant {
             // So have the listings behind a predefined catalog.
             for c in client::ON_REQUEST_PATHS
                 .iter()
-                .filter(|c| c.catalog.is_some())
+                .filter(|c| c.list.catalog.is_some())
             {
                 if self.refused.contains(&(*folder, c.name)) {
                     t.respond_catalog(400, REFUSAL);
@@ -532,7 +532,7 @@ fn memory_of(shown: &str, collection: &'static str, tags: Vec<Value>) -> Snapsho
     let names = |ordered_only: bool| {
         EXPORT_PATHS
             .iter()
-            .filter(|c| c.ordered || !ordered_only)
+            .filter(|c| c.is_ordered() || !ordered_only)
             .map(|c| c.name.to_string())
             .collect()
     };
@@ -2877,7 +2877,7 @@ mod collections {
         let names = |ordered: bool| -> Vec<String> {
             EXPORT_PATHS
                 .iter()
-                .filter(|c| c.ordered || !ordered)
+                .filter(|c| c.is_ordered() || !ordered)
                 .map(|c| c.name.to_string())
                 .collect()
         };
@@ -3077,7 +3077,7 @@ mod other_rulebases {
     /// record, with the place of an added rule.
     #[test]
     fn a_moved_rule_is_an_order_change_in_every_rulebase() {
-        for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
+        for c in EXPORT_PATHS.iter().filter(|c| c.is_ordered()) {
             let rule = |name: &str| json!({"name": name, "folder": "Shared", "x": "y"});
             let a = memory_of("a", c.name, vec![rule("one"), rule("two")]);
             let b = memory_of("b", c.name, vec![rule("two"), rule("one"), rule("three")]);
@@ -3124,7 +3124,7 @@ mod other_shapes {
         let names = |ordered_only: bool| {
             collections
                 .iter()
-                .filter(|c| c.ordered || !ordered_only)
+                .filter(|c| c.is_ordered() || !ordered_only)
                 .map(|c| c.name.to_string())
                 .collect()
         };
@@ -4394,7 +4394,7 @@ mod item_20 {
         let rules: Vec<&'static str> = all
             .iter()
             .copied()
-            .filter(|c| client::collection_named(c).unwrap().1.ordered)
+            .filter(|c| client::collection_named(c).unwrap().1.is_ordered())
             .collect();
         let new = side(
             "new",
