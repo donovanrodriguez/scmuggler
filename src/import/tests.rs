@@ -32089,3 +32089,245 @@ mod revplan {
         }
     }
 }
+
+/// Review of the split of the tenant-level planner into `src/import/tenant`:
+/// the seams a mutation of that split left without a failing test.
+mod revten {
+    use super::item_26::{named, queue, set, Edit};
+    use super::*;
+
+    /// A tenant whose listings are the fixtures with `edits`, as `tsg`.
+    fn lab_as(api: &'static str, edits: &[Edit], tsg: &str) -> (ScmClient, FakeTransport) {
+        let (client, t) = client(&FOLDERS[1..], &Vec::new());
+        queue(&t, api, edits, tsg);
+        (client.with_region(Some("de".to_string())), t)
+    }
+
+    /// A snapshot of the fixtures with `edits`, exported from `tsg`.
+    fn exported_as(
+        base: &Scratch,
+        api: &'static str,
+        edits: &[Edit],
+        tsg: &str,
+    ) -> std::path::PathBuf {
+        let dir = base.join("snap");
+        let (mut exporter, _) = lab_as(api, edits, tsg);
+        export::export(&mut exporter, tsg, &dir, &[]).unwrap();
+        dir
+    }
+
+    /// The dry run of an import of `snap` into the tenant `tsg-lab`.
+    fn dry_run(snap: &Path, api: &'static str, tenant: &[Edit]) -> (Result<()>, String) {
+        let (importer, _) = lab_as(api, tenant, "tsg-lab");
+        let (result, out, _) = run_with(snap, &[], false, Some(importer));
+        (result, out)
+    }
+
+    fn with(name: &'static str, key: &'static str, value: Value) -> Edit {
+        (
+            name,
+            Box::new(move |items| set(&mut items[0], key, value.clone())),
+        )
+    }
+
+    fn has(out: &str, lines: &[&str]) {
+        for line in lines {
+            assert!(out.contains(line), "missing `{line}` in:\n{out}");
+        }
+    }
+
+    /// `guard::holder`: a rule of a default-rule policy set is left out
+    /// for its set alone. The snapshot is the tenant's own, so no other
+    /// step (ids of another tenant) leaves the rule out after it.
+    #[test]
+    fn revten_a_rule_of_a_default_rule_set_is_not_updated_in_its_own_tenant() {
+        let base = Scratch::new("revten-locked-set");
+        let locked = || -> Vec<Edit> {
+            vec![
+                with(
+                    "ngfwsecuritypolicysets",
+                    "defaultrule_policyset",
+                    json!(true),
+                ),
+                with(
+                    "ngfwsecuritypolicyset-order",
+                    "defaultrule_policyset",
+                    json!(true),
+                ),
+            ]
+        };
+        let mut snapshot = locked();
+        snapshot.push(with("ngfwsecuritypolicyrules", "action", json!("deny")));
+        let snap = exported_as(&base, "sdwan", &snapshot, "tsg-lab");
+        let (result, out) = dry_run(&snap, "sdwan", &locked());
+        assert!(result.is_ok(), "{result:?}\n{out}");
+        has(
+            &out,
+            &[
+                "? tenant sdwan/ngfwsecuritypolicyrules/example-ngfwsecuritypolicyrules \
+                 (example-ngfwsecuritypolicysets): it belongs to a predefined or default object \
+                 of tenant sdwan/ngfwsecuritypolicysets, whose content scmuggler never changes; \
+                 not planned\n",
+                "nothing to do in what was planned; 1 marked `?` not planned\n",
+            ],
+        );
+        assert!(!out.contains("update tenant sdwan"), "{out}");
+    }
+
+    /// `guard::allowed`: an object of a collection that scmuggler never
+    /// creates, or never changes, gets its note and no operation. The
+    /// snapshots are the tenant's own, so nothing else leaves them out.
+    #[test]
+    fn revten_a_collection_that_is_never_created_or_changed_gets_no_operation() {
+        let base = Scratch::new("revten-never-created");
+        let snap = exported_as(&base, "sdwan", &[], "tsg-lab");
+        let tenant: Vec<Edit> = vec![("waninterfacelabels", Box::new(|items| items.clear()))];
+        let (result, out) = dry_run(&snap, "sdwan", &tenant);
+        assert!(result.is_ok(), "{result:?}\n{out}");
+        has(
+            &out,
+            &[
+                "? tenant sdwan/waninterfacelabels/example-waninterfacelabels: scmuggler never \
+                 creates a waninterfacelabels entry",
+                // What names the label is left out too: the tenant will
+                // not have it after the plan.
+                "names `example-waninterfacelabels` of tenant sdwan/waninterfacelabels, which \
+                 the tenant will not have with a usable id after this plan",
+                "nothing to do in what was planned; 2 marked `?` not planned\n",
+            ],
+        );
+        assert!(!out.contains("create tenant sdwan"), "{out}");
+
+        let base = Scratch::new("revten-never-changed");
+        let changed = [with("issuing-templates", "description", json!("Changed"))];
+        let snap = exported_as(&base, "tls-protect", &changed, "tsg-lab");
+        let (result, out) = dry_run(&snap, "tls-protect", &[]);
+        assert!(result.is_ok(), "{result:?}\n{out}");
+        has(
+            &out,
+            &[
+                "? tenant tls-protect/issuing-templates/example-issuing-template: scmuggler \
+                 never changes a certificate issuing template",
+                "nothing to do in what was planned; 1 marked `?` not planned\n",
+            ],
+        );
+        assert!(!out.contains("update tenant tls-protect"), "{out}");
+    }
+
+    /// The order of `reference::check` and `update::against_current`: an
+    /// update that names an object the tenant will not have, and that also
+    /// differs in a part the update request cannot change, gets the note
+    /// about the name, as before the split.
+    #[test]
+    fn revten_a_missing_name_is_said_before_a_part_an_update_cannot_change() {
+        let base = Scratch::new("revten-ztna-order");
+        let other_fqdn: Vec<Edit> = vec![(
+            "applications",
+            Box::new(|items| {
+                set(
+                    &mut items[0],
+                    "spec",
+                    json!([{"fqdn": "other.example.com", "tcp_port": "8443"}]),
+                );
+            }),
+        )];
+        let snap = exported_as(&base, "ztna-connector", &other_fqdn, "tsg-src");
+        let file = snap.join("tenant/ztna-connector/applications.yaml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let groups = "group: example-connector-group,example-second-group\n";
+        assert!(text.contains(groups), "{text}");
+        let ghost = "group: example-connector-group,revten-ghost-group\n";
+        std::fs::write(&file, text.replace(groups, ghost)).unwrap();
+        let (result, out) = dry_run(&snap, "ztna-connector", &[]);
+        assert!(result.is_ok(), "{result:?}\n{out}");
+        has(
+            &out,
+            &[
+                "? tenant ztna-connector/applications/example-fqdn-app: names \
+                 `revten-ghost-group` of tenant ztna-connector/connector-groups, which the \
+                 tenant will not have with a usable id after this plan",
+            ],
+        );
+        assert!(!out.contains("differs in `spec.fqdn`"), "{out}");
+        assert!(!out.contains("update tenant ztna-connector"), "{out}");
+    }
+
+    /// `delete::staying`: two sites of one name are never deleted by that
+    /// name, so they stay, and the group they name is not deleted either.
+    #[test]
+    fn revten_a_group_is_not_deleted_while_two_sites_of_one_name_stay_and_name_it() {
+        let base = Scratch::new("revten-two-sites");
+        let no_site = |name: &'static str| -> Edit {
+            let none = |items: &mut Vec<Value>| {
+                items.iter_mut().for_each(|v| set(v, "siteid", json!("")));
+            };
+            (name, Box::new(none))
+        };
+        let snapshot: Vec<Edit> = vec![
+            no_site("subnets"),
+            no_site("network-segments"),
+            (
+                "sites",
+                Box::new(|items| items.retain(|v| v["external_id"] != "example-site")),
+            ),
+            (
+                "groups",
+                Box::new(|items| items.retain(|v| v["name"] != "example-country")),
+            ),
+        ];
+        let snap = exported_as(&base, "iot", &snapshot, "tsg-lab");
+        let tenant: Vec<Edit> = vec![
+            no_site("subnets"),
+            no_site("network-segments"),
+            (
+                "sites",
+                Box::new(|items| {
+                    let mut second = named(items, "external_id", "example-site").clone();
+                    set(&mut second, "siteid", json!("34"));
+                    set(&mut second, "description", json!("second"));
+                    items.push(second);
+                }),
+            ),
+        ];
+        let (result, out) = dry_run(&snap, "iot", &tenant);
+        let problem = format!("{:?}", result.expect_err(&out));
+        has(
+            &problem,
+            &[
+                "cannot delete tenant iot/groups/example-country: still named by tenant \
+                 iot/sites/example-site, tenant iot/sites/example-site (copy 2), which the plan \
+                 leaves in place",
+            ],
+        );
+        assert!(!problem.contains("2 problem"), "{problem}");
+    }
+
+    /// `delete::plan_delete`: an object whose delete is left out because
+    /// what the tenant listed of another object still names it stays, so
+    /// what it names is not deleted either.
+    #[test]
+    fn revten_what_an_object_that_stays_for_a_listed_name_names_is_not_deleted() {
+        let base = Scratch::new("revten-adns-staying");
+        let snapshot: Vec<Edit> = vec![
+            (
+                "profiles",
+                Box::new(|items| set(&mut items[0], "edl_overrides", json!([]))),
+            ),
+            (
+                "edls",
+                Box::new(|items| items.retain(|v| v["name"] != "example-edl")),
+            ),
+            ("ca-certs", Box::new(|items| items.clear())),
+        ];
+        let snap = exported_as(&base, "adns", &snapshot, "tsg-lab");
+        let (result, out) = dry_run(&snap, "adns", &[]);
+        let problem = format!("{:?}", result.expect_err(&out));
+        has(
+            &problem,
+            &[
+                "cannot delete tenant adns/ca-certs/example-ca: still named by tenant \
+                 adns/edls/example-edl, which the plan leaves in place",
+            ],
+        );
+    }
+}
