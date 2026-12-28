@@ -1174,14 +1174,18 @@ impl Snapshot {
         name: &str,
         collection: &str,
     ) -> Result<Option<SharedItems>> {
-        let Some(entry) = self.manifest.snippets.as_ref().and_then(|s| s.entry(name)) else {
+        let Some(data) = &self.manifest.snippets else {
             return Ok(None);
         };
-        if !self
-            .snippet_collections()
-            .iter()
-            .any(|c| c.name == collection)
-        {
+        let Some(entry) = data.entry(name) else {
+            return Ok(None);
+        };
+        // What `snippet_collections` holds, asked for one name: a
+        // registry collection that a snippet can hold and this side's
+        // snippets have a file of.
+        let in_snippets =
+            client::collection_named(collection).is_some_and(|(_, c)| c.in_snippets());
+        if !in_snippets || !data.held().contains(&collection) {
             return Ok(None);
         }
         self.shared_snippet_items(entry, collection).map(Some)

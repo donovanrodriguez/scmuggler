@@ -5925,6 +5925,52 @@ mod kept_listings {
         all_once(&side);
     }
 
+    /// A snippet listing is there for exactly the collections
+    /// `snippet_collections` names, which the lookup of one name no
+    /// longer builds.
+    #[test]
+    fn a_snippet_listing_is_held_for_the_collections_of_the_snippets_and_no_other() {
+        for name in [
+            "snap_snippet_whole",
+            "snap_snippet_part",
+            "snap_predefined_kept",
+        ] {
+            let side = fixture(name);
+            let held: Vec<&str> = side.snippet_collections().iter().map(|c| c.name).collect();
+            assert!(!held.is_empty());
+            let snippets = side.manifest.snippets.clone().unwrap();
+            let names = client::all_collections().map(|c| c.name);
+            for collection in names.chain(["nothing", ""]) {
+                for entry in &snippets.exported {
+                    let found = side
+                        .shared_snippet_listing(&entry.name, collection)
+                        .unwrap();
+                    assert_eq!(found.is_some(), held.contains(&collection), "{collection}");
+                }
+                assert!(side
+                    .snippet_listing("no such snippet", collection)
+                    .unwrap()
+                    .is_none());
+            }
+        }
+        // A post rulebase and a collection bound to folders are in no
+        // snippet, whatever a manifest says.
+        let mut side = fixture("snap_snippet_whole");
+        let data = side.manifest.snippets.as_mut().unwrap();
+        data.collections = vec![
+            "security-rules-post".to_string(),
+            "remote-networks".to_string(),
+        ];
+        let side = side.secrets_as(false);
+        assert!(side.snippet_collections().is_empty());
+        for collection in ["security-rules-post", "remote-networks", "tags"] {
+            assert!(side
+                .shared_snippet_listing("mine", collection)
+                .unwrap()
+                .is_none());
+        }
+    }
+
     #[test]
     fn every_method_that_changes_a_side_drops_what_it_kept() {
         let read = || {
