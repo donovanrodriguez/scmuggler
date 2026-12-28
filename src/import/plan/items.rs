@@ -16,6 +16,7 @@ use crate::import::{
 use crate::json::Value;
 use crate::snapshot::{self, IdLookup, ObjectKey};
 use crate::text::printable;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Fields a snapshot keeps that the API's request schema does not have (see
@@ -253,10 +254,19 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let at_home = &mut self.unplanned.at_home;
         let snippet_changes = &mut self.unplanned.snippet_changes;
         let nameless = &mut self.unplanned.nameless;
-        let (place, key, kind) = match item {
-            Item::Added { place, key, .. } => (place, key, Kind::Create),
-            Item::Modified { place, key, .. } => (place, key, Kind::Update),
-            Item::Deleted { place, key, .. } => (place, key, Kind::Delete),
+        let (place, key, kind, change) = match item {
+            Item::Added {
+                place, key, value, ..
+            } => (place, key, Kind::Create, Change::Added { value }),
+            Item::Modified {
+                place,
+                key,
+                before,
+                after,
+            } => (place, key, Kind::Update, Change::Modified { before, after }),
+            Item::Deleted {
+                place, key, value, ..
+            } => (place, key, Kind::Delete, Change::Deleted { value }),
             _ => return None,
         };
         let in_snippet = place.scope == diff::Scope::Snippet;
@@ -315,7 +325,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             return None;
         };
         Some(Located {
-            item,
+            change,
             place,
             key,
             kind,
@@ -365,7 +375,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// Handles the copy a folder lists of a snippet's object. True when the
     /// item is such a copy, which is planned where the snippet holds it.
     fn snippet_copy(&mut self, s: &Located<'r>, st: &mut PassState) -> bool {
-        let item = s.item;
+        let change = s.change;
         let place = s.place;
         let in_snippet = s.in_snippet;
         let object = &s.object;
@@ -418,12 +428,12 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             if cx.was_attached(&place.folder, snippet) != will {
                 return true;
             }
-            let unsent_only = match item {
-                Item::Modified { before, after, .. } => {
+            let unsent_only = match change {
+                Change::Modified { before, after } => {
                     let c = collection_named(place.collection).1;
                     comparable(c, before) == comparable(c, after)
                 }
-                _ => false,
+                Change::Added { .. } | Change::Deleted { .. } => false,
             };
             if !unsent_only {
                 snippet_away.push((place.collection, home_key(object.clone())));
@@ -436,7 +446,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// Handles the copy a folder lists of an object a folder above defines.
     /// True when the item is such a copy.
     fn inherited_copy(&mut self, s: &Located<'r>, st: &mut PassState) -> bool {
-        let item = s.item;
+        let change = s.change;
         let place = s.place;
         let key = s.key;
         let kind = s.kind;
@@ -473,12 +483,12 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                     printable(&place.folder)
                 ));
             } else {
-                let unsent_only = match item {
-                    Item::Modified { before, after, .. } => {
+                let unsent_only = match change {
+                    Change::Modified { before, after } => {
                         let c = collection_named(place.collection).1;
                         comparable(c, before) == comparable(c, after)
                     }
-                    _ => false,
+                    Change::Added { .. } | Change::Deleted { .. } => false,
                 };
                 if !unsent_only {
                     away.push((place.collection, &key.object));
@@ -580,7 +590,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// Handles a snippet marker, which comes and goes with the attachment of
     /// its snippet and is never written. True when the item is one.
     fn marker(&self, s: &Subject, st: &mut PassState) -> Result<bool> {
-        let item = s.loc.item;
+        let change = s.loc.change;
         let place = s.loc.place;
         let kind = s.loc.kind;
         let in_snippet = s.loc.in_snippet;
@@ -593,14 +603,13 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // A marker stands for the rules of a snippet attached to the folder.
         let marker = c.ordered
             && !in_snippet
-            && match item {
-                Item::Added { value, .. } => snap.manifest().is_marker(value, &place.folder),
-                Item::Deleted { value, .. } => live.manifest().is_marker(value, &place.folder),
-                Item::Modified { before, after, .. } => {
+            && match change {
+                Change::Added { value } => snap.manifest().is_marker(value, &place.folder),
+                Change::Deleted { value } => live.manifest().is_marker(value, &place.folder),
+                Change::Modified { before, after } => {
                     live.manifest().is_marker(before, &place.folder)
                         || snap.manifest().is_marker(after, &place.folder)
                 }
-                _ => false,
             };
         // A marker comes and goes with the attachment of its snippet. When
         // this plan attaches or detaches that snippet as the snapshot has
@@ -910,28 +919,27 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     fn write(&mut self, s: Subject<'r>, st: &mut PassState) -> Result<()> {
         let mut sent_old: Option<Value> = None;
         let mut after_delete: Option<HolderSwap> = None;
-        let (draft, value) = match s.loc.item {
-            Item::Added { value, .. } => {
+        let (draft, value) = match s.loc.change {
+            Change::Added { value } => {
                 let Some((draft, holder)) = self.create(&s, value, st)? else {
                     return Ok(());
                 };
                 after_delete = holder;
                 (draft, value)
             }
-            Item::Modified { before, after, .. } => {
+            Change::Modified { before, after } => {
                 let Some(draft) = self.update(&s, before, after, st)? else {
                     return Ok(());
                 };
                 (draft, after)
             }
-            Item::Deleted { value, .. } => {
+            Change::Deleted { value } => {
                 let Some((draft, sent)) = self.delete(&s, value, st) else {
                     return Ok(());
                 };
                 sent_old = sent;
                 (draft, value)
             }
-            _ => unreachable!("only adds, changes, and deletes reach this point"),
         };
         self.push(s, draft, value, (sent_old, after_delete))
     }
@@ -1076,19 +1084,20 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             // rule in both files, whatever its manifest records.
             // A copy that is marked for its own file is created.
             let there = Place::new(ContainerKey::folder(place.folder.as_str()), other);
-            if !other_rulebase.contains_key(&there) {
-                let keys = snap
-                    .listing(&place.folder, other)?
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|v| {
-                        let key = ObjectKey::keyed(other, v, &place.folder);
-                        (key, v.get("position").is_some())
-                    })
-                    .collect();
-                other_rulebase.insert(there.clone(), keys);
-            }
-            let twin = other_rulebase[&there].get(&key.object).copied();
+            let keys = match other_rulebase.entry(there) {
+                Entry::Occupied(read) => read.into_mut(),
+                Entry::Vacant(unread) => unread.insert(
+                    snap.listing(&place.folder, other)?
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|v| {
+                            let key = ObjectKey::keyed(other, v, &place.folder);
+                            (key, v.get("position").is_some())
+                        })
+                        .collect(),
+                ),
+            };
+            let twin = keys.get(&key.object).copied();
             if let (None, Some(twin_marked)) = (marked, twin) {
                 st.note_once(match twin_marked {
                     false => format!(
@@ -1568,17 +1577,19 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let listed_at = match (kind, in_order) {
             (Kind::Create, true) => {
                 let there = Place::new(folder_key.clone(), c.name);
-                if !snapshot_order.contains_key(&there) {
-                    let keys = listing_of(snap, folder_key.as_str(), c.name)?.unwrap_or_default();
-                    let keys = keys
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| (key_in(c.name, v, folder_key.as_ref()), i))
-                        .collect();
-                    snapshot_order.insert(there.clone(), keys);
-                }
-                let at = snapshot_order[&there].get(&object);
-                at.copied().unwrap_or(usize::MAX)
+                let order = match snapshot_order.entry(there) {
+                    Entry::Occupied(read) => read.into_mut(),
+                    Entry::Vacant(unread) => {
+                        let keys =
+                            listing_of(snap, folder_key.as_str(), c.name)?.unwrap_or_default();
+                        let keys = keys.iter().enumerate();
+                        unread.insert(
+                            keys.map(|(i, v)| (key_in(c.name, v, folder_key.as_ref()), i))
+                                .collect(),
+                        )
+                    }
+                };
+                order.get(&object).copied().unwrap_or(usize::MAX)
             }
             _ => 0,
         };
@@ -1601,9 +1612,19 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     }
 }
 
+/// What the comparison says about an object that is planned: it is only in
+/// the snapshot, on both sides with other content, or only in the tenant.
+#[derive(Clone, Copy)]
+enum Change<'r> {
+    Added { value: &'r Value },
+    Modified { before: &'r Value, after: &'r Value },
+    Deleted { value: &'r Value },
+}
+
 /// One added, changed, or deleted object at the container it is planned in.
 struct Located<'r> {
-    item: &'r Item,
+    /// What the comparison found, with the values of the sides.
+    change: Change<'r>,
     place: &'r diff::Place,
     key: &'r diff::Key,
     kind: Kind,

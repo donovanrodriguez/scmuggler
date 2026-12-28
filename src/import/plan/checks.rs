@@ -15,6 +15,7 @@ use crate::import::{
 use crate::json::Value;
 use crate::snapshot::ObjectKey;
 use crate::text::printable;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The names of the objects the snapshot lists in a collection of a
@@ -369,18 +370,19 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         let mut tenant_read = true;
         for t in reference.to.iter().filter(|t| self.either_holds(t)) {
             let place = PlaceRef::new(at.container(), t);
-            if let std::collections::btree_map::Entry::Vacant(e) = snapshot_names.entry(place) {
-                e.insert(listing_of(snap, &at.folder, t)?.map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|v| v.get("name").and_then(Value::as_str))
-                        .map(str::to_string)
-                        .collect()
-                }));
-            }
-            in_snapshot |= snapshot_names[&place]
-                .as_ref()
-                .is_some_and(|names| names.contains(name));
+            let names = match snapshot_names.entry(place) {
+                Entry::Occupied(read) => read.into_mut(),
+                Entry::Vacant(unread) => {
+                    unread.insert(listing_of(snap, &at.folder, t)?.map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|v| v.get("name").and_then(Value::as_str))
+                            .map(str::to_string)
+                            .collect()
+                    }))
+                }
+            };
+            in_snapshot |= names.as_ref().is_some_and(|names| names.contains(name));
             // A tenant that does not serve the collection holds no
             // object of it, which is as good as a listing.
             tenant_read &= has_listing(before_names, at.container(), t) || live.does_not_serve(t);
