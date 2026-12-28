@@ -32,8 +32,8 @@ pub struct Applied {
     pub failure: Option<Failure>,
 }
 
-/// The id a created rule got, by collection, folder, and name.
-pub(super) type Created = BTreeMap<(&'static str, String, String), String>;
+/// The id a created object got.
+pub(super) type Created = BTreeMap<ObjectAt, String>;
 
 /// Whether a request of the API names an object of `c` by its id.
 pub(super) fn is_named_by_id(api: &scope::TenantApi, c: &scope::TenantCollection) -> bool {
@@ -223,7 +223,7 @@ pub(super) fn send(
     let (_, c) = collection_named(at_of(op).collection);
     let created_id = |created: &Created, at: &Target, name: &str| {
         created
-            .get(&(at.collection, at.folder.clone(), name.to_string()))
+            .get(ObjectAtRef::new(&at.folder, at.collection, name).key())
             .cloned()
             .ok_or_else(|| {
                 ClientError::BadArgument(format!(
@@ -236,10 +236,7 @@ pub(super) fn send(
         Op::Create { at, body } => {
             let stored = client.create_in(c, sent_to(at, body), body)?;
             if let Some(id) = stored.get("id").and_then(Value::as_str) {
-                created.insert(
-                    (at.collection, at.folder.clone(), at.name.clone()),
-                    id.to_string(),
-                );
+                created.insert(ObjectAt::of(at), id.to_string());
             }
             Ok(())
         }
@@ -283,8 +280,8 @@ pub(super) fn send(
         },
         Op::Complete { at, body, .. } => match (c.address, sent_to(at, body)) {
             (Address::Id, to) => {
-                let key = (at.collection, at.folder.clone(), at.name.clone());
-                let id = created.get(&key).cloned().ok_or_else(|| {
+                let key = ObjectAtRef::of(at);
+                let id = created.get(key.key()).cloned().ok_or_else(|| {
                     ClientError::BadArgument(format!(
                         "the answer to the create of {} gave no id to update it by",
                         printable(&at.name)

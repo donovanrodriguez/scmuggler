@@ -5,7 +5,7 @@ use super::{HeldBack, Inherited};
 use crate::client::{self, Collection};
 use crate::diff::Snapshot;
 use crate::folders::Tree;
-use crate::import::{Held, Quiet};
+use crate::import::{ObjectAt, Quiet};
 use crate::snapshot::IdMap;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -89,7 +89,7 @@ pub(super) struct PassState {
     /// The creates of this pass that are not planned because another object
     /// holds their value or because they name such a create, each with the
     /// reason as a note says it. What names one of them is held back.
-    pub(super) not_created: BTreeMap<Held, String>,
+    pub(super) not_created: BTreeMap<ObjectAt, String>,
     /// The objects whose update is left out because it names an object this
     /// plan does not create, each with the reason. Such an object keeps
     /// naming what it names in the tenant, which can block a delete.

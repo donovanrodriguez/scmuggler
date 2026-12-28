@@ -8,7 +8,8 @@ use crate::client::{self, Address, Collection};
 use crate::diff::{self, Snapshot};
 use crate::error::Result;
 use crate::import::{
-    container_of, id_key, listing_of, shown_container, snippet_of, Anchor, Held, Op, Place, Target,
+    container_of, id_key, listing_of, shown_container, snippet_of, Anchor, ObjectAt, Op, Place,
+    PlaceRef, Target,
 };
 use crate::json::{self, Value};
 use crate::snapshot::{IdLookup, ObjectKey};
@@ -26,7 +27,7 @@ pub(super) struct OrderCheck<'c, 'a, 'p> {
     /// The places whose rule order a side did not record.
     pub(super) unordered: &'c BTreeSet<Place>,
     /// The places where the comparison found the order changed.
-    pub(super) reordered: BTreeSet<(String, &'static str)>,
+    pub(super) reordered: BTreeSet<Place>,
 }
 
 /// The rule order a pass plans.
@@ -41,7 +42,7 @@ pub(super) struct OrderPlan {
     pub(super) arranged: BTreeMap<Place, Vec<(ObjectKey, bool)>>,
     /// The places where a converted import leaves rules of the tenant out of
     /// the snapshot's order; they have their own note.
-    pub(super) held_places: BTreeSet<(String, &'static str)>,
+    pub(super) held_places: BTreeSet<Place>,
     /// The created rules of each place whose rulebase has no move request,
     /// in the order their creates are sent.
     pub(super) appended: BTreeMap<Place, Vec<ObjectKey>>,
@@ -111,12 +112,14 @@ impl OrderCheck<'_, '_, '_> {
         {
             return Ok(());
         }
-        let place = (container.to_string(), c.name);
+        let place = Place::new(container, c.name);
         // A snippet's rule file is always in the listed order.
         let recorded = in_snippet
             || (live.manifest().keeps_order_of(c.name) && snap.manifest().keeps_order_of(c.name));
         if !recorded || unordered.contains(&place) {
-            let new_rules = created.get(&(container, c.name)).map_or(0, Vec::len);
+            let new_rules = created
+                .get(&PlaceRef::new(container, c.name))
+                .map_or(0, Vec::len);
             if new_rules > 0 {
                 let side = match snap.manifest().keeps_order_of(c.name) {
                     true => live.shown(),
@@ -132,7 +135,7 @@ impl OrderCheck<'_, '_, '_> {
         }
         if !c.movable || cx.is_fresh(container) {
             let mut new_rules: Vec<&Pending> = created
-                .get(&(container, c.name))
+                .get(&PlaceRef::new(container, c.name))
                 .cloned()
                 .unwrap_or_default();
             new_rules.sort_by(|a, b| a.rank.cmp(&b.rank));
@@ -160,7 +163,7 @@ impl OrderCheck<'_, '_, '_> {
             }
         }
         if held_in_place > 0 {
-            held_places.insert((container.to_string(), c.name));
+            held_places.insert(place.clone());
             st.notes.push(format!(
                 "{shown}/{}: {held_in_place} rule(s) the tenant already has are not in the \
                  order of {}; an import of a converted snapshot moves only the rules it \
@@ -427,7 +430,7 @@ impl OrderCheck<'_, '_, '_> {
             return Ok(());
         }
         let collection = c.name;
-        let place = (folder.to_string(), collection);
+        let place = Place::new(folder, collection);
         let changed = reordered.contains(&place);
         let recorded = (in_snippet
             || (live.manifest().keeps_order_of(collection)
@@ -498,9 +501,9 @@ impl OrderCheck<'_, '_, '_> {
             // that never moves is in the way), so no rule of the place
             // is deleted for it: the next pass leaves them all.
             for held in &held_back.recreate {
-                if held.0 == folder
-                    && held.1 == collection
-                    && held_back.recreates(&held.0, held.1, &held.2)
+                if held.container == folder
+                    && held.collection == collection
+                    && held_back.recreates(held.as_ref())
                 {
                     st.risky.no_recreate.insert(held.clone());
                 }
@@ -552,7 +555,7 @@ impl OrderCheck<'_, '_, '_> {
         c: &'static Collection,
         rules: &PlaceRules,
         appended: Option<&Vec<ObjectKey>>,
-    ) -> Option<Vec<Held>> {
+    ) -> Option<Vec<ObjectAt>> {
         let inp = self.pass.inp;
         let (snap, ids, held_back) = (inp.snap, inp.ids, inp.held_back);
         let before = self.views.before;
@@ -566,7 +569,7 @@ impl OrderCheck<'_, '_, '_> {
             .collect();
         let mut last: Option<usize> = None;
         let mut broken = false;
-        let mut again: Vec<Held> = Vec::new();
+        let mut again: Vec<ObjectAt> = Vec::new();
         let mut possible = true;
         for (key, value) in wanted_keys {
             let token = rule_token(c, key, value);
@@ -598,11 +601,11 @@ impl OrderCheck<'_, '_, '_> {
                     client::write_refusal_in(c, container_of(folder), &b).is_none()
                 });
             match (&key.name, id_known && sendable) {
-                (Some(name), true) => again.push((folder.to_string(), collection, name.clone())),
+                (Some(name), true) => again.push(ObjectAt::new(folder, collection, name.as_str())),
                 _ => possible = false,
             }
         }
-        let new: Vec<Held> = again
+        let new: Vec<ObjectAt> = again
             .into_iter()
             .filter(|h| !held_back.recreate.contains(h))
             .collect();
@@ -698,7 +701,8 @@ pub(super) fn after_moves(
     arranged: &BTreeMap<Place, Vec<(ObjectKey, bool)>>,
     below: &dyn Fn(&str, &str) -> bool,
 ) -> Vec<RuleToken> {
-    for ((folder, _), order) in arranged.iter().filter(|((_, c), _)| *c == collection) {
+    for (place, order) in arranged.iter().filter(|(p, _)| p.collection == collection) {
+        let folder = &place.container;
         let mut above: Option<RuleToken> = None;
         for (key, stays) in order {
             let token = (key.clone(), None);
@@ -732,7 +736,8 @@ pub(super) fn after_appends(
     appended: &BTreeMap<Place, Vec<ObjectKey>>,
     below: &dyn Fn(&str, &str) -> bool,
 ) -> Vec<RuleToken> {
-    for ((folder, _), keys) in appended.iter().filter(|((_, c), _)| *c == collection) {
+    for (place, keys) in appended.iter().filter(|(p, _)| p.collection == collection) {
+        let folder = &place.container;
         for key in keys {
             // A rule that is deleted and created again leaves its place.
             list.retain(|t| *t != (key.clone(), None));

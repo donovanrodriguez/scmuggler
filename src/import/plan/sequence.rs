@@ -4,12 +4,12 @@
 
 use super::containers::Containers;
 use super::pass::{Pass, PassState};
-use super::state::{has_listing, named, Kind, Pending, Views};
+use super::state::{has_listing, named, HolderSwap, Kind, Pending, Views};
 use crate::client::{Address, Reference};
 use crate::diff::Snapshot;
 use crate::import::{
     at_of, collection_named, references, shown_container, shown_left_out, snippet_of, target_label,
-    without_entries, LeftOut, Op,
+    without_entries, LeftOut, ObjectAt, ObjectAtRef, Op, Place,
 };
 use crate::json::Value;
 use crate::snapshot::ObjectKey;
@@ -57,7 +57,7 @@ pub(super) struct Sequence {
 pub(super) struct Pairs<'p> {
     /// The delete that goes right before the create of a rule, by the
     /// collection, folder, and name of that create.
-    delete_of: BTreeMap<(&'static str, &'p str, &'p str), usize>,
+    delete_of: BTreeMap<ObjectAtRef<'p>, usize>,
     /// The delete of the holder of a value, by the create that needs it.
     holder_delete: BTreeMap<usize, usize>,
     /// The creates whose holder cannot be deleted first, and those holders.
@@ -286,7 +286,7 @@ impl<'p> Graph<'p> {
         // carries), the rule stays: the next pass leaves its place alone.
         for delete in deletes.iter() {
             let at = at_of(&delete.op);
-            if !held_back.recreates(&at.folder, at.collection, &at.name) {
+            if !held_back.recreates(ObjectAtRef::of(at)) {
                 continue;
             }
             let created = writes.iter().any(|w| {
@@ -297,22 +297,20 @@ impl<'p> Graph<'p> {
                     && new.name == at.name
             });
             if !created {
-                st.risky
-                    .no_recreate
-                    .insert((at.folder.clone(), at.collection, at.name.clone()));
+                st.risky.no_recreate.insert(ObjectAt::of(at));
             }
         }
-        let mut delete_of: BTreeMap<(&'static str, &str, &str), usize> = BTreeMap::new();
+        let mut delete_of: BTreeMap<ObjectAtRef, usize> = BTreeMap::new();
         for (i, delete) in deletes.iter().enumerate() {
             let at = at_of(&delete.op);
             let twin = collection_named(at.collection).1.other_rulebase();
             if let Some(twin) = twin.filter(|_| snippet_of(&at.folder).is_none()) {
-                delete_of.insert((twin.name, at.folder.as_str(), at.name.as_str()), i);
+                delete_of.insert(ObjectAtRef::new(&at.folder, twin.name, &at.name), i);
             }
             // A rule that is created again for its place is deleted right
             // before that create.
-            if held_back.recreates(&at.folder, at.collection, &at.name) {
-                delete_of.insert((at.collection, at.folder.as_str(), at.name.as_str()), i);
+            if held_back.recreates(ObjectAtRef::of(at)) {
+                delete_of.insert(ObjectAtRef::of(at), i);
             }
         }
         // A create whose value an object holds that this plan deletes: that
@@ -322,7 +320,12 @@ impl<'p> Graph<'p> {
         let mut not_swapped: BTreeSet<usize> = BTreeSet::new();
         let mut kept_holders: BTreeSet<usize> = BTreeSet::new();
         for (i, write) in writes.iter().enumerate() {
-            let Some((home, held_as, note)) = &write.after_delete else {
+            let Some(HolderSwap {
+                home,
+                held_as,
+                note,
+            }) = &write.after_delete
+            else {
                 continue;
             };
             let collection = at_of(&write.op).collection;
@@ -353,14 +356,12 @@ impl<'p> Graph<'p> {
                     // The next pass leaves both out from the start, so that
                     // what names the create is left out with it.
                     let at = at_of(&write.op);
-                    st.risky
-                        .no_swap
-                        .insert((at.folder.clone(), at.collection, at.name.clone()));
+                    st.risky.no_swap.insert(ObjectAt::of(at));
                     if old.is_some() {
-                        st.risky.kept_holders.insert((
-                            home.clone(),
+                        st.risky.kept_holders.insert(ObjectAt::new(
+                            home.as_str(),
                             at.collection,
-                            held_as.clone(),
+                            held_as.as_str(),
                         ));
                     }
                 }
@@ -392,7 +393,8 @@ impl<'p> Graph<'p> {
         self.emit_writes(&sequence, pairs, &mut early, &mut ops, st);
         // Planned operations, so a `note:` line and no `?` note.
         let mut order_info: Vec<String> = Vec::new();
-        for ((folder, collection), count) in &early.recreated {
+        for (place, count) in &early.recreated {
+            let (folder, collection) = (&place.container, place.collection);
             order_info.push(format!(
                 "{}/{collection}: {count} rule(s) are deleted and created again to put the rules \
                  in the order of {} (the API has no working move request for this rulebase, and a \
@@ -514,14 +516,12 @@ impl<'p> Graph<'p> {
                 ops.push(deletes[old].op.clone());
             }
         }
-        let old = pairs
-            .delete_of
-            .get(&(at.collection, at.folder.as_str(), at.name.as_str()));
+        let old = pairs.delete_of.get(&ObjectAtRef::of(at));
         if let Some(&old) = old.filter(|_| writes[i].kind == Kind::Create) {
             let from = at_of(&deletes[old].op).collection;
             if from == at.collection {
                 *recreated
-                    .entry((at.folder.clone(), at.collection))
+                    .entry(Place::new(at.folder.as_str(), at.collection))
                     .or_default() += 1;
                 ops.push(deletes[old].op.clone());
                 brought_forward.insert(old);
@@ -582,7 +582,7 @@ pub(super) struct Emitted {
 #[derive(Default)]
 struct Early {
     /// How many rules of each place are deleted and created again.
-    recreated: BTreeMap<(String, &'static str), usize>,
+    recreated: BTreeMap<Place, usize>,
     /// The deletes that were sent before a create.
     brought_forward: BTreeSet<usize>,
 }

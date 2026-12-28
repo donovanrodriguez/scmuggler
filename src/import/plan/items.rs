@@ -4,13 +4,14 @@
 use super::containers::holds_snippet;
 use super::notes::snapshot_lacks;
 use super::pass::{Pass, PassState};
-use super::state::{key_in, Kind, Pending};
+use super::state::{key_in, HolderSwap, Kind, Pending, Rank};
 use crate::client::{self, Address, Collection, FolderIn, Writes};
 use crate::diff::{self, Item, Snapshot, Which};
 use crate::error::Result;
 use crate::import::{
     collection_named, container_of, fresh_password, home_key, id_key, listing_of, shown_container,
-    snippet_key, snippet_of, target_label, Op, Place, Quiet, Target,
+    snippet_key, snippet_of, target_label, ObjectAt, ObjectAtRef, Op, Place, PlaceRef, Quiet,
+    Target,
 };
 use crate::json::Value;
 use crate::snapshot::{self, IdLookup, ObjectKey};
@@ -24,7 +25,19 @@ use crate::diff::NOT_WRITTEN;
 /// The names of the own objects of a container in a collection of a
 /// side, read once per pass: asking the listing again for every item
 /// made a plan of many addresses quadratic.
-type OwnNames = std::collections::HashMap<(bool, String, String, String), BTreeSet<String>>;
+type OwnNames = std::collections::HashMap<OwnNamesOf, BTreeSet<String>>;
+
+/// Which listing the own names were read from.
+#[derive(PartialEq, Eq, Hash)]
+struct OwnNamesOf {
+    /// True for the tenant side, false for the snapshot.
+    live: bool,
+    /// The container key the listing was asked with.
+    container: String,
+    collection: String,
+    /// The folder or snippet name the own objects carry.
+    owner: String,
+}
 
 /// What the first walk of the report finds in the items that are no object
 /// to plan.
@@ -35,7 +48,7 @@ pub(super) struct Classified<'r> {
     /// The places whose rule order a side did not record.
     pub(super) unordered: BTreeSet<Place>,
     /// The places where the comparison found the order changed.
-    pub(super) reordered: Vec<(String, &'static str)>,
+    pub(super) reordered: Vec<Place>,
 }
 
 /// What the item loop plans.
@@ -81,11 +94,11 @@ pub(super) struct Unplanned<'r> {
 pub(super) struct ReportIndex<'r> {
     /// The places of a collection whose new entries the server names where
     /// the snapshot holds an entry the tenant lacks.
-    unmatched_entries: BTreeSet<(&'r str, &'r str)>,
+    unmatched_entries: BTreeSet<PlaceRef<'r>>,
     /// The own objects of a folder that the comparison reports as deleted.
-    doomed: BTreeSet<(&'static str, &'r str, &'r str)>,
+    doomed: BTreeSet<ObjectAtRef<'r>>,
     /// Own folder objects this plan updates, with the snapshot's value.
-    updated_to: BTreeMap<(&'static str, &'r str, &'r str), &'r Value>,
+    updated_to: BTreeMap<ObjectAtRef<'r>, &'r Value>,
 }
 
 impl<'r> ReportIndex<'r> {
@@ -95,7 +108,7 @@ impl<'r> ReportIndex<'r> {
         // the snapshot holds an entry the tenant lacks. `diff` has paired the
         // entries that differ only in their name already, so an entry the
         // tenant holds there may still be one made by hand after the note.
-        let unmatched_entries: BTreeSet<(&str, &str)> = report
+        let unmatched_entries: BTreeSet<PlaceRef> = report
             .items
             .iter()
             .filter_map(|item| match item {
@@ -103,13 +116,13 @@ impl<'r> ReportIndex<'r> {
                     if client::collection_named(place.collection)
                         .is_some_and(|(_, c)| c.server_named) =>
                 {
-                    Some((place.folder.as_str(), place.collection))
+                    Some(PlaceRef::new(&place.folder, place.collection))
                 }
                 _ => None,
             })
             .collect();
         // The own objects of a folder that the comparison reports as deleted.
-        let doomed: BTreeSet<(&'static str, &str, &str)> = report
+        let doomed: BTreeSet<ObjectAtRef> = report
             .items
             .iter()
             .filter_map(|item| match item {
@@ -118,9 +131,9 @@ impl<'r> ReportIndex<'r> {
                         && key.object.folder == place.folder
                         && key.object.snippet.is_none() =>
                 {
-                    Some((
+                    Some(ObjectAtRef::new(
+                        &place.folder,
                         place.collection,
-                        place.folder.as_str(),
                         key.object.name.as_deref()?,
                     ))
                 }
@@ -130,7 +143,7 @@ impl<'r> ReportIndex<'r> {
         // Own folder objects this plan updates, with the snapshot's value: an
         // update that moves a unique value (a port) away frees it, though only
         // once it is sent.
-        let updated_to: BTreeMap<(&'static str, &str, &str), &Value> = report
+        let updated_to: BTreeMap<ObjectAtRef, &Value> = report
             .items
             .iter()
             .filter_map(|item| match item {
@@ -141,9 +154,9 @@ impl<'r> ReportIndex<'r> {
                     && key.object.snippet.is_none() =>
                 {
                     Some((
-                        (
+                        ObjectAtRef::new(
+                            &place.folder,
                             place.collection,
-                            place.folder.as_str(),
                             key.object.name.as_deref()?,
                         ),
                         after,
@@ -297,7 +310,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         };
         let Some(name) = key.object.name.clone().filter(|_| key.content.is_none()) else {
             *nameless
-                .entry((folder_key.clone(), place.collection))
+                .entry(Place::new(folder_key.as_str(), place.collection))
                 .or_default() += 1;
             return None;
         };
@@ -653,12 +666,12 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let name = &s.name;
         let live = self.pass.inp.live;
         let own_names = &mut self.cache.own_names;
-        let cached = (
-            std::ptr::eq(side, live),
-            folder_key.clone(),
-            collection.to_string(),
-            place.folder.clone(),
-        );
+        let cached = OwnNamesOf {
+            live: std::ptr::eq(side, live),
+            container: folder_key.clone(),
+            collection: collection.to_string(),
+            owner: place.folder.clone(),
+        };
         if let Some(names) = own_names.get(&cached) {
             return Ok(names.contains(name.as_str()));
         }
@@ -753,8 +766,9 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 Kind::Create => (c.name, other.name),
                 _ => (other.name, c.name),
             };
-            let pair = (folder_key.clone(), created_in, name.clone());
-            if let Some(why) = held_back.rules.get(&pair).filter(|_| kind != Kind::Update) {
+            let pair = ObjectAtRef::new(folder_key, created_in, name);
+            let held = held_back.rules.get(pair.key());
+            if let Some(why) = held.filter(|_| kind != Kind::Update) {
                 st.note_once(format!(
                     "{}/{created_in}/{}: the tenant holds this rule in {deleted_from}, and it \
                      would be deleted there before it is created here; {why}. Neither the \
@@ -802,7 +816,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let c = s.c;
         let label = &s.label;
         let held_back = self.pass.inp.held_back;
-        let this = (folder_key.clone(), c.name, name.clone());
+        let this = ObjectAt::new(folder_key.as_str(), c.name, name.as_str());
         // The holder of a value whose delete an earlier pass could not send
         // right before the create that needs the value: it stays, and the
         // note of that create says so.
@@ -893,7 +907,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// pending operations, or notes why it is not planned.
     fn write(&mut self, s: Subject<'r>, st: &mut PassState) -> Result<()> {
         let mut sent_old: Option<Value> = None;
-        let mut after_delete: Option<(String, String, String)> = None;
+        let mut after_delete: Option<HolderSwap> = None;
         let (draft, value) = match s.loc.item {
             Item::Added { value, .. } => {
                 let Some((draft, holder)) = self.create(&s, value, st)? else {
@@ -961,14 +975,14 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         s: &Subject,
         value: &Value,
         st: &mut PassState,
-    ) -> Result<Option<(Draft, Option<AfterDelete>)>> {
+    ) -> Result<Option<(Draft, Option<HolderSwap>)>> {
         if !self.creatable(s, value, st)? {
             return Ok(None);
         }
         let Some(after_delete) = self.unique_value(s, value, st)? else {
             return Ok(None);
         };
-        let this = (s.loc.folder_key.clone(), s.c.name, s.loc.name.clone());
+        let this = ObjectAt::new(s.loc.folder_key.as_str(), s.c.name, s.loc.name.as_str());
         let c = s.c;
         let label = &s.label;
         let as_sent = |body: Value| s.as_sent(body);
@@ -1059,7 +1073,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             // `position` says nothing when the snapshot holds the
             // rule in both files, whatever its manifest records.
             // A copy that is marked for its own file is created.
-            let there = (place.folder.clone(), other);
+            let there = Place::new(place.folder.as_str(), other);
             if !other_rulebase.contains_key(&there) {
                 let keys = snap
                     .listing(&place.folder, other)?
@@ -1161,7 +1175,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         s: &Subject,
         value: &Value,
         st: &mut PassState,
-    ) -> Result<Option<Option<AfterDelete>>> {
+    ) -> Result<Option<Option<HolderSwap>>> {
         let place = s.loc.place;
         let folder_key = &s.loc.folder_key;
         let name = &s.loc.name;
@@ -1171,7 +1185,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let doomed = &self.index.doomed;
         let updated_to = &self.index.updated_to;
         let tenant_listing = self.line_listing(s, st)?;
-        let mut after_delete: Option<AfterDelete> = None;
+        let mut after_delete: Option<HolderSwap> = None;
         let mut swapped: Option<(String, String)> = None;
         let mut holds = String::new();
         let taken = c.unique_in_line.iter().find_map(|key| {
@@ -1195,7 +1209,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             let held_as = c.key_of(holder).unwrap_or_default();
             let mut freed = "";
             if let Some(home) = home {
-                let at = (c.name, home, held_as.as_str());
+                let at = ObjectAtRef::new(home, c.name, &held_as);
                 if doomed.contains(&at) {
                     swapped = Some((home.to_string(), held_as.clone()));
                 }
@@ -1219,11 +1233,15 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 printable(wanted)
             ))
         });
-        let this = (folder_key.clone(), c.name, name.clone());
+        let this = ObjectAt::new(folder_key.as_str(), c.name, name.as_str());
         let swapped = swapped.filter(|_| !held_back.no_swap.contains(&this));
         match (taken, swapped) {
             (Some(note), Some((home, held_as))) => {
-                after_delete = Some((home, held_as, note));
+                after_delete = Some(HolderSwap {
+                    home,
+                    held_as,
+                    note,
+                });
             }
             (Some(note), None) => {
                 st.note_once(note);
@@ -1473,7 +1491,8 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let id = |problems: &mut Vec<String>, verb: &str| self.id(s, problems, verb);
         let as_sent = |body: Value| s.as_sent(body);
         let unwritable = |body: &Value| s.unwritable(body);
-        if c.server_named && unmatched_entries.contains(&(place.folder.as_str(), place.collection))
+        if c.server_named
+            && unmatched_entries.contains(&PlaceRef::new(&place.folder, place.collection))
         {
             st.note_once(format!(
                 "{label}: {} does not hold this entry, but it holds one here that the \
@@ -1522,7 +1541,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         s: Subject,
         draft: Draft,
         value: &Value,
-        (sent_old, after_delete): (Option<Value>, Option<AfterDelete>),
+        (sent_old, after_delete): (Option<Value>, Option<HolderSwap>),
     ) -> Result<()> {
         let Subject {
             loc,
@@ -1547,7 +1566,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let in_order = c.keeps_creation_order() || (c.ordered && cx.is_fresh(&folder_key));
         let listed_at = match (kind, in_order) {
             (Kind::Create, true) => {
-                let there = (folder_key.clone(), c.name);
+                let there = Place::new(folder_key.as_str(), c.name);
                 if !snapshot_order.contains_key(&there) {
                     let keys = listing_of(snap, &folder_key, c.name)?.unwrap_or_default();
                     let keys = keys
@@ -1564,7 +1583,12 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         };
         planned.insert((c.name, object.clone()), kind);
         pending.push(Pending {
-            rank: (c_index, cx.folder_index(&folder_key), listed_at, name),
+            rank: Rank {
+                collection: c_index,
+                container: cx.folder_index(&folder_key),
+                listed_at,
+                name,
+            },
             kind,
             key: object,
             op: draft.on(at),
@@ -1575,11 +1599,6 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         Ok(())
     }
 }
-
-/// The holder of a value a create needs, whose delete goes right before
-/// the create: its folder, its name, and the note for the case that the
-/// delete cannot go first.
-type AfterDelete = (String, String, String);
 
 /// One added, changed, or deleted object at the container it is planned in.
 struct Located<'r> {
@@ -1760,7 +1779,7 @@ pub(super) fn classify<'r>(
                     why: diff::Why::OrderNotRecorded(_),
                 } = item
                 {
-                    unordered.insert((folder.clone(), c));
+                    unordered.insert(Place::new(folder.as_str(), c));
                 }
                 let texts = not_compared_texts(item, &shown);
                 let why = match item {
@@ -1778,14 +1797,14 @@ pub(super) fn classify<'r>(
             }
             Item::OrderChanged { place, .. } if place.scope == diff::Scope::Snippet => {
                 if cx.written_snippet(&place.folder) {
-                    reordered.push((snippet_key(&place.folder), place.collection));
+                    reordered.push(Place::new(snippet_key(&place.folder), place.collection));
                     continue;
                 }
                 let subject = (place.folder.as_str(), place.collection);
                 *snippet_changes.entry(subject).or_default() += 1;
             }
             Item::OrderChanged { place, .. } => {
-                reordered.push((place.folder.clone(), place.collection));
+                reordered.push(Place::new(place.folder.as_str(), place.collection));
             }
             // A folder this plan creates gets the objects the snapshot
             // holds in it.

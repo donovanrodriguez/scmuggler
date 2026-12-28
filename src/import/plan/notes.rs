@@ -9,7 +9,7 @@ use crate::client;
 use crate::diff::{self, Item, Snapshot, Which};
 use crate::error::Result;
 use crate::folders::Tree;
-use crate::import::{at_of, collection_named, shown_container, snippet_of, Place};
+use crate::import::{at_of, collection_named, shown_container, snippet_of, Place, PlaceRef};
 use crate::json::Value;
 use crate::snapshot::ObjectKey;
 use crate::text::printable;
@@ -226,19 +226,23 @@ pub(super) fn stub_rules(
         .filter(|p| p.kind == Kind::Delete && !collection_named(at_of(&p.op).collection).1.ordered)
         .collect();
     if !nameable.is_empty() {
-        let mut stubs: BTreeMap<(&str, &'static str), BTreeSet<&ObjectKey>> = BTreeMap::new();
-        let folders = after.iter().filter(|((f, _), _)| snippet_of(f).is_none());
-        for ((listed_in, collection), listing) in folders {
+        let mut stubs: BTreeMap<PlaceRef, BTreeSet<&ObjectKey>> = BTreeMap::new();
+        let folders = after
+            .iter()
+            .filter(|(p, _)| snippet_of(&p.container).is_none());
+        for (place, listing) in folders {
+            let (listed_in, collection) = (&place.container, &place.collection);
             let c = collection_named(collection).1;
             let stub = |v: &Value| is_stub(c, v) && !live.manifest().is_marker(v, listed_in);
             for (key, _) in listing.iter().filter(|(_, v)| stub(v)) {
                 stubs
-                    .entry((key.folder.as_str(), *collection))
+                    .entry(PlaceRef::new(&key.folder, collection))
                     .or_default()
                     .insert(key);
             }
         }
-        for ((folder, collection), rules) in &stubs {
+        for (place, rules) in &stubs {
+            let (folder, collection) = (place.container, place.collection);
             let in_reach = nameable
                 .iter()
                 .filter(|p| cx.can_name(folder, &p.key.folder))
@@ -331,7 +335,8 @@ pub(super) fn copies_and_counts(unplanned: Unplanned, snap: &Snapshot, st: &mut 
             snap.shown()
         ));
     }
-    for ((folder, collection), count) in &nameless {
+    for (place, count) in &nameless {
+        let (folder, collection) = (&place.container, place.collection);
         st.notes.push(format!(
             "{}/{collection}: {count} change(s) to objects without a name, which cannot be \
              addressed; not planned",

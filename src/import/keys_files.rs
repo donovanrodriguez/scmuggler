@@ -440,7 +440,7 @@ pub(super) fn with_keys_given(
     given: &diff::MissingSecrets,
     replan: impl FnOnce() -> Result<Plan>,
 ) -> Result<Plan> {
-    let mut bodies = BTreeMap::new();
+    let mut bodies: BTreeMap<ObjectAt, Value> = BTreeMap::new();
     for op in plan.ops {
         let (Op::Create { at, body } | Op::Update { at, body, .. }) = op else {
             continue;
@@ -455,7 +455,7 @@ pub(super) fn with_keys_given(
         });
         if from_file {
             given.key_from_file(&at.folder, &at.name);
-            bodies.insert((at.folder, at.collection, at.name), body);
+            bodies.insert(ObjectAt::new(at.folder, at.collection, at.name), body);
         }
     }
     let mut plan = replan()?;
@@ -463,8 +463,7 @@ pub(super) fn with_keys_given(
         let (Op::Create { at, body } | Op::Update { at, body, .. }) = op else {
             continue;
         };
-        if let Some(with_key) = bodies.remove(&(at.folder.clone(), at.collection, at.name.clone()))
-        {
+        if let Some(with_key) = bodies.remove(ObjectAtRef::of(at).key()) {
             *body = with_key;
         }
     }

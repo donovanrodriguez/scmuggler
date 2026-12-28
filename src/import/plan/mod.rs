@@ -5,7 +5,7 @@ use crate::client::Collection;
 use crate::diff::{self, Snapshot};
 use crate::error::Result;
 use crate::folders::Tree;
-use crate::import::{plan_tenant, Held, Plan};
+use crate::import::{plan_tenant, ObjectAt, ObjectAtRef, Plan};
 use crate::snapshot::IdMap;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -161,24 +161,24 @@ pub(super) struct HeldBack {
     /// The rules whose change of rulebase is not planned, by the collection
     /// the rule would be created in, each with the reason as a note says
     /// it.
-    rules: BTreeMap<Held, String>,
+    rules: BTreeMap<ObjectAt, String>,
     /// The creates and updates that name an object this plan does not
     /// create because another object holds its value
     /// (`Collection::unique_in_line`), or that name such a write.
-    dependents: BTreeMap<Held, Dependent>,
+    dependents: BTreeMap<ObjectAt, Dependent>,
     /// The creates whose value an object holds that this plan deletes,
     /// where that delete cannot be sent right before the create, and those
     /// objects, which then stay.
-    no_swap: BTreeSet<Held>,
-    kept_holders: BTreeSet<Held>,
+    no_swap: BTreeSet<ObjectAt>,
+    kept_holders: BTreeSet<ObjectAt>,
     /// The rules of a rulebase without a move request that are deleted and
     /// created again, because that is the only way to give them the place
     /// the snapshot has them in (a created rule lands below the other rules
     /// of its folder).
-    recreate: BTreeSet<Held>,
+    recreate: BTreeSet<ObjectAt>,
     /// Of those, the ones whose create may be refused, which therefore
     /// stay as they are.
-    no_recreate: BTreeSet<Held>,
+    no_recreate: BTreeSet<ObjectAt>,
 }
 
 impl HeldBack {
@@ -192,18 +192,14 @@ impl HeldBack {
     }
 
     /// True when the rule is deleted and created again by this pass.
-    fn recreates(&self, folder: &str, collection: &str, name: &str) -> bool {
-        let found = |set: &BTreeSet<Held>| {
-            set.iter()
-                .any(|(f, c, n)| f == folder && *c == collection && n == name)
-        };
+    fn recreates(&self, rule: ObjectAtRef) -> bool {
         // A place in which one rule cannot be created again does not
         // reach the snapshot's order, so none of its rules is deleted.
         let place_left = self
             .no_recreate
             .iter()
-            .any(|(f, c, _)| f == folder && *c == collection);
-        found(&self.recreate) && !place_left
+            .any(|left| left.container == rule.container && left.collection == rule.collection);
+        self.recreate.contains(rule.key()) && !place_left
     }
 
     fn extend(&mut self, more: HeldBack) {

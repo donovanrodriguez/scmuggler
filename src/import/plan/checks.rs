@@ -10,7 +10,7 @@ use crate::diff::{self, Item, Snapshot};
 use crate::error::Result;
 use crate::import::{
     at_of, collection_named, listing_of, references, shown_container, snippet_key, snippet_of,
-    target_label, Place, Target, REFERRERS_SHOWN,
+    target_label, ObjectAt, ObjectAtRef, Place, PlaceRef, Target, REFERRERS_SHOWN,
 };
 use crate::json::Value;
 use crate::snapshot::ObjectKey;
@@ -19,11 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The names of the objects the snapshot lists in a collection of a
 /// container, read once per pass; `None` where the snapshot has no listing.
-pub(super) type SnapshotNames<'p> = BTreeMap<(&'p str, &'static str), Option<BTreeSet<String>>>;
+pub(super) type SnapshotNames<'p> = BTreeMap<PlaceRef<'p>, Option<BTreeSet<String>>>;
 
-/// The rules of folders that the plan deletes, by collection, folder, and
-/// name.
-pub(super) type RuleDeletes<'p> = BTreeSet<(&'static str, &'p str, &'p str)>;
+/// The rules of folders that the plan deletes.
+pub(super) type RuleDeletes<'p> = BTreeSet<ObjectAtRef<'p>>;
 
 /// Collects the folder rules among the planned deletes.
 pub(super) fn rule_deletes(pending: &[Pending]) -> RuleDeletes<'_> {
@@ -33,19 +32,39 @@ pub(super) fn rule_deletes(pending: &[Pending]) -> RuleDeletes<'_> {
         .map(|p| at_of(&p.op))
         .filter(|at| at.tenant.is_none() && snippet_of(&at.folder).is_none())
         .filter(|at| collection_named(at.collection).1.rulebase().is_some())
-        .map(|at| (at.collection, at.folder.as_str(), at.name.as_str()))
+        .map(ObjectAtRef::of)
         .collect()
 }
 
 /// The objects a converted snapshot holds that the tenant provides from
 /// above with other content, by name.
 struct InheritedNames<'r> {
-    /// The ones that are not created, each with its folder, its collection,
-    /// and why. A write that names one would use the tenant's object.
-    shadowed: BTreeMap<&'r str, Vec<(&'r str, &'static str, String)>>,
-    /// With `--use-inherited`: the ones a write names on purpose, each with
-    /// where the tenant's object comes from and how it differs.
-    used: BTreeMap<&'r str, Vec<(&'r str, &'static str, String, String)>>,
+    /// The ones that are not created. A write that names one would use the
+    /// tenant's object.
+    shadowed: BTreeMap<&'r str, Vec<Shadowed<'r>>>,
+    /// With `--use-inherited`: the ones a write names on purpose.
+    used: BTreeMap<&'r str, Vec<Used<'r>>>,
+}
+
+/// A converted object that is not created because the tenant provides one
+/// of its name.
+struct Shadowed<'r> {
+    /// The folder and the collection of the converted object.
+    home: &'r str,
+    collection: &'static str,
+    /// Why it is not created, as a note says it.
+    cause: String,
+}
+
+/// A converted object whose name a write uses for the tenant's object.
+struct Used<'r> {
+    /// The folder and the collection of the converted object.
+    home: &'r str,
+    collection: &'static str,
+    /// Where the tenant's object comes from.
+    provider: String,
+    /// How the tenant's object differs from the converted one.
+    diff: String,
 }
 
 impl<'r> InheritedNames<'r> {
@@ -55,11 +74,11 @@ impl<'r> InheritedNames<'r> {
         // folder above holds one of their name with other content, or in the
         // other collection of a pair that shares names. A write that names one
         // would use the tenant's object, so it is held back with it.
-        let mut shadowed: BTreeMap<&str, Vec<(&str, &'static str, String)>> = BTreeMap::new();
+        let mut shadowed: BTreeMap<&str, Vec<Shadowed>> = BTreeMap::new();
         // With `--use-inherited`: the same objects, which a write names on
         // purpose, each with where the tenant's object comes from and how it
         // differs, for one note per write that uses it.
-        let mut used: BTreeMap<&str, Vec<(&str, &'static str, String, String)>> = BTreeMap::new();
+        let mut used: BTreeMap<&str, Vec<Used>> = BTreeMap::new();
         for item in &report.items {
             let Item::Provided {
                 place,
@@ -85,23 +104,23 @@ impl<'r> InheritedNames<'r> {
             // purpose; a name the other collection of a pair holds is still
             // held back, because the write would name another kind of object.
             if same_collection && inherited == Inherited::Use {
-                used.entry(name).or_default().push((
-                    place.folder.as_str(),
-                    place.collection,
-                    diff::provided_by(by, *locked),
-                    diff::provided_diff(place.collection, value, by),
-                ));
+                used.entry(name).or_default().push(Used {
+                    home: place.folder.as_str(),
+                    collection: place.collection,
+                    provider: diff::provided_by(by, *locked),
+                    diff: diff::provided_diff(place.collection, value, by),
+                });
                 continue;
             }
             let cause = match same_collection {
                 true => "a folder above holds with other content".to_string(),
                 false => format!("a folder above holds as an object of {by_collection}"),
             };
-            shadowed.entry(name).or_default().push((
-                place.folder.as_str(),
-                place.collection,
+            shadowed.entry(name).or_default().push(Shadowed {
+                home: place.folder.as_str(),
+                collection: place.collection,
                 cause,
-            ));
+            });
         }
         InheritedNames { shadowed, used }
     }
@@ -147,7 +166,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             p.kind == Kind::Create
                 && self
                     .rule_deletes
-                    .contains(&(twin.name, at.folder.as_str(), at.name.as_str()))
+                    .contains(&ObjectAtRef::new(&at.folder, twin.name, &at.name))
         })
     }
 
@@ -169,13 +188,19 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             .get(name)
             .into_iter()
             .flatten()
-            .find(|(home, c, _)| reference.to.contains(c) && cx.can_name(&at.folder, home));
+            .find(|s| reference.to.contains(&s.collection) && cx.can_name(&at.folder, s.home));
         let uses = used
             .get(name)
             .into_iter()
             .flatten()
-            .find(|(home, c, ..)| reference.to.contains(c) && cx.can_name(&at.folder, home));
-        if let Some((_, c, provider, diff)) = uses {
+            .find(|u| reference.to.contains(&u.collection) && cx.can_name(&at.folder, u.home));
+        if let Some(Used {
+            collection: c,
+            provider,
+            diff,
+            ..
+        }) = uses
+        {
             st.notes.push(format!(
                 "{}: its `{}` names `{}`, which {provider} holds with other content than the \
                  converted {c} object; this write uses the tenant's object (--use-inherited). \
@@ -186,10 +211,10 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                 diff.trim_end()
             ));
         }
-        if let Some((_, _, cause)) = shadow {
+        if let Some(Shadowed { cause, .. }) = shadow {
             st.risky
                 .dependents
-                .entry((at.folder.clone(), at.collection, at.name.clone()))
+                .entry(ObjectAt::of(at))
                 .or_insert(Dependent {
                     field: reference.field,
                     names: name.to_string(),
@@ -205,7 +230,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             // the tenant loses the rule.
             if self.swaps_rulebase(p) {
                 st.risky.rules.insert(
-                    (at.folder.clone(), at.collection, at.name.clone()),
+                    ObjectAt::of(at),
                     format!(
                         "the create needs the private key of the certificate `{}` (`{}`), \
                          which the tenant would hold without that key, so the tenant would \
@@ -218,7 +243,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             }
             st.risky
                 .dependents
-                .entry((at.folder.clone(), at.collection, at.name.clone()))
+                .entry(ObjectAt::of(at))
                 .or_insert(Dependent {
                     field: reference.field,
                     names: name.to_string(),
@@ -345,7 +370,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         let mut in_snapshot = false;
         let mut tenant_read = true;
         for t in reference.to.iter().filter(|t| self.either_holds(t)) {
-            let place = (at.folder.as_str(), *t);
+            let place = PlaceRef::new(&at.folder, t);
             if let std::collections::btree_map::Entry::Vacant(e) = snapshot_names.entry(place) {
                 e.insert(listing_of(snap, &at.folder, t)?.map(|items| {
                     items
@@ -390,8 +415,10 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         // one of the collections the reference can name: the name is
         // the one of the object that was left out, and no listing that
         // was read resolves it.
-        let cause = st.not_created.iter().find(|((home, collection, held), _)| {
-            held == name && reference.to.contains(collection) && cx.can_name(&at.folder, home)
+        let cause = st.not_created.iter().find(|(held, _)| {
+            held.name == name
+                && reference.to.contains(&held.collection)
+                && cx.can_name(&at.folder, &held.container)
         });
         // A field that holds only object names and a few words: a
         // member that is neither, anywhere, is a name the API refuses.
@@ -403,7 +430,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             let leaves = self.swaps_rulebase(p);
             if leaves {
                 st.risky.rules.insert(
-                    (at.folder.clone(), at.collection, at.name.clone()),
+                    ObjectAt::of(at),
                     format!(
                         "the create names an object the tenant will not have after this plan \
                          (`{}` names `{}`), so the tenant may refuse it and would then be \
@@ -415,12 +442,9 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             }
             // A rule that would be deleted and created again for its
             // place stays as it is when its create may be refused.
-            let again =
-                p.kind == Kind::Create && held_back.recreates(&at.folder, at.collection, &at.name);
+            let again = p.kind == Kind::Create && held_back.recreates(ObjectAtRef::of(at));
             if again {
-                st.risky
-                    .no_recreate
-                    .insert((at.folder.clone(), at.collection, at.name.clone()));
+                st.risky.no_recreate.insert(ObjectAt::of(at));
                 return Ok(());
             }
             // The API refuses a write that names an object the tenant
@@ -439,7 +463,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                 };
                 st.risky
                     .dependents
-                    .entry((at.folder.clone(), at.collection, at.name.clone()))
+                    .entry(ObjectAt::of(at))
                     .or_insert(Dependent {
                         field: reference.field,
                         names: name.to_string(),
@@ -499,26 +523,29 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                 naming.entry(name).or_default().push((p, reference));
             }
         }
-        let mut held: BTreeSet<(&'static str, String, String)> = BTreeSet::new();
-        let mut work: Vec<(&'static str, String, String, String)> = Vec::new();
+        // The creates held back so far, and the ones whose referrers are
+        // still to be looked at, each with its cause.
+        let mut held: BTreeSet<ObjectAt> = BTreeSet::new();
+        let mut work: Vec<(ObjectAt, String)> = Vec::new();
         for p in pending.iter().filter(|p| p.kind == Kind::Create) {
             let at = at_of(&p.op);
-            let key = (at.folder.clone(), at.collection, at.name.clone());
-            if let Some(d) = st.risky.dependents.get(&key) {
-                held.insert((at.collection, at.folder.clone(), at.name.clone()));
-                work.push((
-                    at.collection,
-                    at.folder.clone(),
-                    at.name.clone(),
-                    cause_of(d),
-                ));
+            if let Some(d) = st.risky.dependents.get(ObjectAtRef::of(at).key()) {
+                held.insert(ObjectAt::of(at));
+                work.push((ObjectAt::of(at), cause_of(d)));
             }
         }
-        while let Some((collection, home, name, cause)) = work.pop() {
+        while let Some((left_out, cause)) = work.pop() {
+            let ObjectAt {
+                container: home,
+                collection,
+                name,
+            } = left_out;
             for (p, reference) in naming.get(name.as_str()).into_iter().flatten() {
                 let at = at_of(&p.op);
-                let key = (at.folder.clone(), at.collection, at.name.clone());
-                if st.risky.dependents.contains_key(&key) || st.risky.rules.contains_key(&key) {
+                let key = ObjectAtRef::of(at);
+                if st.risky.dependents.contains_key(key.key())
+                    || st.risky.rules.contains_key(key.key())
+                {
                     continue;
                 }
                 if !reference.to.contains(&collection) || !cx.can_name(&at.folder, &home) {
@@ -527,22 +554,17 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                 if self.swaps_rulebase(p) {
                     continue;
                 }
-                if p.kind == Kind::Create
-                    && held_back.recreates(&at.folder, at.collection, &at.name)
-                {
-                    st.risky.no_recreate.insert((
-                        at.folder.clone(),
-                        at.collection,
-                        at.name.clone(),
-                    ));
+                if p.kind == Kind::Create && held_back.recreates(ObjectAtRef::of(at)) {
+                    st.risky.no_recreate.insert(ObjectAt::of(at));
                     continue;
                 }
                 let only_held = reference.to.iter().all(|t| {
                     named(after_names, &at.folder, t, &name).iter().all(|k| {
-                        k.snippet.is_none() && held.contains(&(*t, k.folder.clone(), name.clone()))
+                        k.snippet.is_none()
+                            && held.contains(ObjectAtRef::new(&k.folder, t, &name).key())
                     })
                 });
-                let in_snapshot = match snapshot_names.get(&(at.folder.as_str(), collection)) {
+                let in_snapshot = match snapshot_names.get(&PlaceRef::new(&at.folder, collection)) {
                     Some(names) => names.as_ref().is_some_and(|n| n.contains(&name)),
                     None => listing_of(snap, &at.folder, collection)?.is_some_and(|items| {
                         items
@@ -560,17 +582,10 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                     shadowed: false,
                     keyless: false,
                 };
-                if p.kind == Kind::Create
-                    && held.insert((at.collection, at.folder.clone(), at.name.clone()))
-                {
-                    work.push((
-                        at.collection,
-                        at.folder.clone(),
-                        at.name.clone(),
-                        cause_of(&d),
-                    ));
+                if p.kind == Kind::Create && held.insert(ObjectAt::of(at)) {
+                    work.push((ObjectAt::of(at), cause_of(&d)));
                 }
-                st.risky.dependents.insert(key, d);
+                st.risky.dependents.insert(ObjectAt::of(at), d);
             }
         }
         Ok(())
@@ -634,7 +649,7 @@ fn candidates<'x>(
     after: &'x BTreeMap<Place, Listing>,
 ) -> Vec<(&'x str, &'static str, String, &'x Value)> {
     let tree = &cx.tree;
-    let listed_folders: BTreeSet<&str> = after.keys().map(|(folder, _)| folder.as_str()).collect();
+    let listed_folders: BTreeSet<&str> = after.keys().map(|p| p.container.as_str()).collect();
     // The folders each snippet is attached to once the plan ran.
     let mut attached_in: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let attaching = live
@@ -652,7 +667,8 @@ fn candidates<'x>(
         }
     }
     let mut candidates: Vec<(&str, &'static str, String, &Value)> = Vec::new();
-    for ((folder, collection), listing) in after {
+    for (place, listing) in after {
+        let (folder, collection) = (&place.container, &place.collection);
         for (referrer, value) in listing {
             let label = format!(
                 "{}/{}/{}",
@@ -733,7 +749,7 @@ fn find_referrers<'x>(
                     for hit in listed.map(|key| (*t, *key)) {
                         if deleted.contains(&hit) {
                             left.push(hit);
-                        } else if gone.contains(&(folder.to_string(), hit.0, hit.1.clone())) {
+                        } else if gone.contains(&(Place::new(folder, hit.0), hit.1.clone())) {
                             lost.push(hit);
                         }
                     }

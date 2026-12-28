@@ -7,7 +7,9 @@ use super::HeldBack;
 use crate::client;
 use crate::diff::{self, Snapshot};
 use crate::error::{bail, Result};
-use crate::import::{at_of, listing_of, snippet_of, target_label, Op, Plan, TenantPlan};
+use crate::import::{
+    at_of, listing_of, snippet_of, target_label, ObjectAt, ObjectAtRef, Op, Plan, TenantPlan,
+};
 use crate::json::Value;
 use crate::text::printable;
 use std::collections::BTreeMap;
@@ -96,14 +98,12 @@ fn fail_on_problems(st: &mut PassState) -> Result<()> {
 fn lone_recreate_deletes(ops: &[Op], held_back: &HeldBack, st: &mut PassState) {
     for (i, op) in ops.iter().enumerate() {
         let Op::Delete { at, .. } = op else { continue };
-        if at.tenant.is_some() || !held_back.recreates(&at.folder, at.collection, &at.name) {
+        if at.tenant.is_some() || !held_back.recreates(ObjectAtRef::of(at)) {
             continue;
         }
         let paired = matches!(ops.get(i + 1), Some(Op::Create { at: new, .. }) if new == at);
         if !paired {
-            st.risky
-                .no_recreate
-                .insert((at.folder.clone(), at.collection, at.name.clone()));
+            st.risky.no_recreate.insert(ObjectAt::of(at));
         }
     }
 }
@@ -141,7 +141,11 @@ fn lone_swap_deletes(ops: &[Op], snap: &Snapshot, st: &mut PassState) -> Result<
         if moved && !paired {
             st.risky
                 .rules
-                .entry((at.folder.clone(), twin.name, at.name.clone()))
+                .entry(ObjectAt::new(
+                    at.folder.as_str(),
+                    twin.name,
+                    at.name.as_str(),
+                ))
                 .or_insert_with(|| {
                     "the snapshot's rule cannot be created as it is (it holds no content, or \
                      something a write request cannot carry), so the tenant would be without \

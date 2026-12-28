@@ -65,10 +65,11 @@ pub(super) fn rewrite(
 fn split_recreated(report: &mut diff::Report, inp: &PassInput) -> Result<Vec<String>> {
     let (live, snap, held_back) = (inp.live, inp.snap, inp.held_back);
     let mut content_info: Vec<String> = Vec::new();
-    for (folder, collection, name) in &held_back.recreate {
-        if !held_back.recreates(folder, collection, name) {
+    for rule in &held_back.recreate {
+        if !held_back.recreates(rule.as_ref()) {
             continue;
         }
+        let (folder, collection, name) = (&rule.container, &rule.collection, &rule.name);
         let home = |place: &diff::Place, key: &diff::Key| {
             place.scope == diff::Scope::Folder
                 && place.folder == *folder
