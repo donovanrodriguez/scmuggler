@@ -12,6 +12,9 @@ mod secret;
 mod update;
 mod write;
 
+#[cfg(test)]
+mod tests;
+
 use crate::diff::{self, Snapshot};
 use crate::error::Result;
 use crate::folders::Tree;
@@ -20,7 +23,7 @@ use crate::scope::{self, TenantApi};
 use crate::snapshot::IdMap;
 use crate::text::printable;
 use changes::{changes_of, pushed_down, resets_of};
-use cx::{find_locked, find_member_locked, folder_names, holdings, ApiCx, ApiState};
+use cx::{find_locked, find_member_locked, folder_names, holdings, ApiCx, ApiState, Listings};
 use delete::plan_deletes;
 use std::collections::{BTreeMap, BTreeSet};
 use write::plan_writes;
@@ -75,6 +78,7 @@ pub(super) fn plan_tenant(
         tree,
         snap,
         ids,
+        listings: Listings::new(live, snap),
     };
     let mut out = Outputs {
         notes: &mut *notes,
@@ -84,7 +88,7 @@ pub(super) fn plan_tenant(
     for api in scope::TENANT_APIS.iter().copied() {
         plan_tenant_api(api, &inputs, &mut out)?;
     }
-    write_needed_first(&mut plan, live, notes)?;
+    write_needed_first(&mut plan, &inputs.listings, notes)?;
     Ok(plan)
 }
 
@@ -94,7 +98,7 @@ pub(super) fn plan_tenant(
 /// refuses it. Nothing is left out when the tenant's objects were not read.
 fn write_needed_first(
     plan: &mut TenantPlan,
-    live: &Snapshot,
+    listings: &Listings,
     notes: &mut Vec<String>,
 ) -> Result<()> {
     let of = |op: &Op| {
@@ -121,7 +125,8 @@ fn write_needed_first(
             else {
                 continue;
             };
-            let Some(listed) = live.tenant_listing(api, to)? else {
+            let listed = listings.live(api, to)?;
+            let Some(listed) = listed.get() else {
                 continue;
             };
             let mut there: BTreeSet<String> = listed.iter().filter_map(|v| to.key_of(v)).collect();
@@ -165,6 +170,8 @@ struct Inputs<'a> {
     snap: &'a Snapshot,
     /// The ids the tenant listed its objects with.
     ids: &'a IdMap,
+    /// The tenant-level listings of both sides, each read once.
+    listings: Listings<'a>,
 }
 
 /// What the plan of each API adds to.
@@ -184,25 +191,27 @@ fn plan_tenant_api(api: &'static TenantApi, inputs: &Inputs, out: &mut Outputs) 
         tree: pulled_tree,
         snap,
         ids,
+        ref listings,
     } = *inputs;
-    let tenant_folder_names = folder_names(api, live, pulled_tree)?;
+    let tenant_folder_names = folder_names(api, live, pulled_tree, listings)?;
     // An object of the vendor's that only the tenant changed goes back to
     // what the vendor ships.
     let resets = resets_of(api, report);
-    let pushed = pushed_down(api, report, live, snap)?;
+    let pushed = pushed_down(api, report, listings)?;
     let changes = changes_of(api, report, &resets, &pushed, out);
-    let (held, elsewhere) = holdings(api, live, ids, out.plan)?;
+    let (held, elsewhere) = holdings(api, listings, ids, out.plan)?;
     let cx = ApiCx {
         api,
         live,
         snap,
         ids,
+        listings,
         same_tenant: snap.manifest().tsg_id == live.manifest().tsg_id,
         tenant_folder_names,
         pushed: &pushed,
         held,
-        locked: find_locked(api, live, snap)?,
-        member_locked: find_member_locked(api, live, snap)?,
+        locked: find_locked(api, listings)?,
+        member_locked: find_member_locked(api, snap, listings)?,
     };
     // Writes, collection by collection, so that a reference is checked
     // against what the earlier collections will hold after the plan.

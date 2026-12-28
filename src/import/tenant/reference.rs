@@ -1,6 +1,6 @@
 //! What a tenant-level write names, and what it does besides writing.
 
-use super::cx::{holds, strings, usable_in, ApiCx, ApiState};
+use super::cx::{holds, strings, usable_in, ApiCx, ApiState, Listing};
 use super::write::{CollectionWrites, Step, Stop, Writing};
 use crate::diff;
 use crate::import::Kind;
@@ -92,7 +92,6 @@ pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &W
 /// the one it updates.
 pub(super) fn effects(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &Value) -> Step {
     let api = cx.api;
-    let live = cx.live;
     let c = w.c;
     let change = w.change;
     let verb = w.verb;
@@ -145,9 +144,10 @@ pub(super) fn effects(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &Value) 
     if let (Kind::Update, Some(m)) = (change.kind, c.membership) {
         let by = api.collection(m.by);
         let listed = match by {
-            Some(by) => live.tenant_listing(api, by)?.unwrap_or_default(),
-            None => Vec::new(),
+            Some(by) => Some(cx.listings.live(api, by)?),
+            None => None,
         };
+        let listed = listed.as_ref().map(Listing::items).unwrap_or_default();
         let holders: Vec<String> = listed
             .iter()
             .filter(|v| strings(v.get(m.key)).iter().any(|n| n == change.name))

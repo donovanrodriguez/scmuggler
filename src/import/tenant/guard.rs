@@ -293,7 +293,7 @@ pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step {
         st.notes.push(unaddressable(label, c));
         return Err(Stop::Skip);
     }
-    if two_of_a_name(live, api, change)? {
+    if two_of_a_name(cx.listings, api, change)? {
         st.notes.push(by_name_note(label, c));
         return Err(Stop::Skip);
     }

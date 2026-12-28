@@ -12,10 +12,88 @@ use crate::json::Value;
 use crate::scope::{self, TenantApi, TenantCollection};
 use crate::snapshot::IdMap;
 use crate::text::printable;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// What the tenant holds of each collection: `None` when it listed none.
 pub(super) type Held = BTreeMap<&'static str, Option<BTreeSet<String>>>;
+
+/// One side of the plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Side {
+    /// The tenant as it was read.
+    Live,
+    /// The snapshot to import.
+    Snap,
+}
+
+/// What one side holds of one tenant-level collection.
+#[derive(Clone)]
+pub(super) struct Listing(Rc<Option<Vec<Value>>>);
+
+impl Listing {
+    /// The objects, or `None` when the side holds no data for the
+    /// collection.
+    pub(super) fn get(&self) -> Option<&[Value]> {
+        self.0.as_deref()
+    }
+
+    /// The objects, and none when the side holds no data for the
+    /// collection.
+    pub(super) fn items(&self) -> &[Value] {
+        self.get().unwrap_or_default()
+    }
+}
+
+/// The tenant-level listings of both sides. `Snapshot::tenant_listing`
+/// reads and parses a file, or copies every object, on each call, so a
+/// planning pass asks for each listing here: it is read the first time
+/// something asks for it, at the place that asks, and kept for the pass.
+/// A read that fails is not kept: its error ends the plan.
+pub(super) struct Listings<'a> {
+    live: &'a Snapshot,
+    snap: &'a Snapshot,
+    /// The listings read so far, by side, API, and collection.
+    read: RefCell<BTreeMap<(Side, &'static str, &'static str), Listing>>,
+}
+
+impl<'a> Listings<'a> {
+    pub(super) fn new(live: &'a Snapshot, snap: &'a Snapshot) -> Self {
+        Listings {
+            live,
+            snap,
+            read: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    /// What `side` holds of the collection `c` of `api`.
+    pub(super) fn of(&self, side: Side, api: &TenantApi, c: &TenantCollection) -> Result<Listing> {
+        let key = (side, api.name, c.name);
+        if let Some(kept) = self.read.borrow().get(&key) {
+            return Ok(kept.clone());
+        }
+        let from = match side {
+            Side::Live => self.live,
+            Side::Snap => self.snap,
+        };
+        #[cfg(test)]
+        counted::count(key);
+        let listing = Listing(Rc::new(from.tenant_listing(api, c)?));
+        self.read.borrow_mut().insert(key, listing.clone());
+        Ok(listing)
+    }
+
+    /// What the tenant holds of the collection.
+    pub(super) fn live(&self, api: &TenantApi, c: &TenantCollection) -> Result<Listing> {
+        self.of(Side::Live, api, c)
+    }
+
+    /// What the snapshot holds of the collection.
+    pub(super) fn snap(&self, api: &TenantApi, c: &TenantCollection) -> Result<Listing> {
+        self.of(Side::Snap, api, c)
+    }
+}
 
 /// The read-only context of the plan of one API.
 pub(super) struct ApiCx<'a> {
@@ -26,6 +104,8 @@ pub(super) struct ApiCx<'a> {
     pub(super) snap: &'a Snapshot,
     /// The ids the tenant listed its objects with.
     pub(super) ids: &'a IdMap,
+    /// The tenant-level listings of both sides, as far as they were read.
+    pub(super) listings: &'a Listings<'a>,
     /// True when the snapshot was exported from this tenant. A write that
     /// would carry ids of the tenant the snapshot was exported from is
     /// planned only into that tenant.
@@ -151,6 +231,7 @@ pub(super) fn folder_names(
     api: &'static TenantApi,
     live: &Snapshot,
     pulled_tree: &Tree,
+    listings: &Listings,
 ) -> Result<BTreeSet<String>> {
     let live_tree = match api.name == scope::SETUP.name {
         true => live.folder_tree()?,
@@ -160,8 +241,8 @@ pub(super) fn folder_names(
     let setup = api.name == scope::SETUP.name;
     let folders_of = scope::SETUP.collections.iter().find(|c| c.is_folders);
     if let (true, Some(c)) = (setup, folders_of) {
-        for item in live.tenant_listing(&scope::SETUP, c)?.unwrap_or_default() {
-            tenant_folder_names.extend(c.name_of(&item).map(str::to_string));
+        for item in listings.live(&scope::SETUP, c)?.items() {
+            tenant_folder_names.extend(c.name_of(item).map(str::to_string));
         }
     }
     let pulled = setup.then_some(pulled_tree);
@@ -185,7 +266,7 @@ pub(super) fn folder_names(
 /// listed object in the plan.
 pub(super) fn holdings(
     api: &'static TenantApi,
-    live: &Snapshot,
+    listings: &Listings,
     ids: &IdMap,
     plan: &mut TenantPlan,
 ) -> Result<(Held, BTreeMap<&'static str, BTreeSet<String>>)> {
@@ -199,8 +280,9 @@ pub(super) fn holdings(
                     .map(|(name, _)| name.to_string())
                     .collect(),
             ),
-            false => live
-                .tenant_listing(api, c)?
+            false => listings
+                .live(api, c)?
+                .get()
                 .map(|items| items.iter().filter_map(|v| c.key_of(v)).collect()),
         };
         held.insert(c.name, names);
@@ -240,15 +322,14 @@ pub(super) fn holdings(
 /// `TenantCollection::locked`), on either side.
 pub(super) fn find_locked(
     api: &'static TenantApi,
-    live: &Snapshot,
-    snap: &Snapshot,
+    listings: &Listings,
 ) -> Result<BTreeMap<&'static str, BTreeSet<String>>> {
     let mut locked: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
     for c in api.collections {
         let mut names = BTreeSet::new();
-        for side in [live, snap] {
-            for item in side.tenant_listing(api, c)?.unwrap_or_default() {
-                if let (true, Some(name)) = (c.is_locked(&item), c.key_of(&item)) {
+        for side in [Side::Live, Side::Snap] {
+            for item in listings.of(side, api, c)?.items() {
+                if let (true, Some(name)) = (c.is_locked(item), c.key_of(item)) {
                     names.insert(name);
                 }
             }
@@ -262,8 +343,8 @@ pub(super) fn find_locked(
 /// `TenantCollection::member_lock`), on either side.
 pub(super) fn find_member_locked(
     api: &'static TenantApi,
-    live: &Snapshot,
     snap: &Snapshot,
+    listings: &Listings,
 ) -> Result<BTreeMap<&'static str, BTreeSet<String>>> {
     let mut member_locked: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
     for c in api.collections {
@@ -278,15 +359,14 @@ pub(super) fn find_member_locked(
         // tenant side holds its full listing. A member such a snapshot
         // names that neither side holds counts as one of the lock's kind,
         // so the object is not written on a guess.
-        let listed = live.tenant_listing(api, of)?;
+        let listed = listings.live(api, of)?;
         // The tenant's members were not listed in this run (the listing
         // was refused or left out).
-        let unlisted = listed.is_none();
-        let mut members = listed.unwrap_or_default();
-        members.extend(snap.tenant_listing(api, of)?.unwrap_or_default());
+        let unlisted = listed.get().is_none();
+        let wanted = listings.snap(api, of)?;
         // By key once: the listing can hold tens of thousands of members.
         let mut by_key: BTreeMap<String, &Value> = BTreeMap::new();
-        for member in &members {
+        for member in listed.items().iter().chain(wanted.items()) {
             if let Some(key) = of.key_of(member) {
                 by_key.entry(key).or_insert(member);
             }
@@ -308,11 +388,10 @@ pub(super) fn find_member_locked(
                 }
             }
         };
-        for (side, unresolved_locks) in [(live, unlisted), (snap, guess)] {
+        for (side, unresolved_locks) in [(Side::Live, unlisted), (Side::Snap, guess)] {
             let field_of = field_of(unresolved_locks);
-            for item in side.tenant_listing(api, c)?.unwrap_or_default() {
-                if let (true, Some(name)) = (c.locked_by_members(&item, &field_of), c.key_of(&item))
-                {
+            for item in listings.of(side, api, c)?.items() {
+                if let (true, Some(name)) = (c.locked_by_members(item, &field_of), c.key_of(item)) {
                     names.insert(name);
                 }
             }
@@ -346,7 +425,7 @@ pub(super) fn usable_in(api: &TenantApi, ids: &IdMap, collection: &str, name: &s
 /// one name, or put such a name into its body, where it says nothing about
 /// which of them is meant (`TenantCollection::number_copies`).
 pub(super) fn two_of_a_name(
-    live: &Snapshot,
+    listings: &Listings,
     api: &TenantApi,
     change: &TenantChange,
 ) -> Result<bool> {
@@ -369,9 +448,32 @@ pub(super) fn two_of_a_name(
     if sides.any(numbered) {
         return Ok(true);
     }
-    let listed = live.tenant_listing(api, c)?.unwrap_or_default();
-    Ok(listed.iter().any(|v| {
+    let listed = listings.live(api, c)?;
+    Ok(listed.items().iter().any(|v| {
         let key = c.key_of(v);
         numbered(v) && key.is_some_and(|key| scope::without_copy(&key) == change.name)
     }))
+}
+
+/// How often each listing was read from its side, for the tests.
+#[cfg(test)]
+pub(super) mod counted {
+    use super::Side;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    pub(in crate::import::tenant) type Key = (Side, &'static str, &'static str);
+
+    thread_local! {
+        static READS: RefCell<BTreeMap<Key, usize>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    pub(super) fn count(key: Key) {
+        READS.with(|reads| *reads.borrow_mut().entry(key).or_default() += 1);
+    }
+
+    /// Takes the counts of this thread and starts anew.
+    pub(in crate::import::tenant) fn take() -> BTreeMap<Key, usize> {
+        READS.with(|reads| std::mem::take(&mut *reads.borrow_mut()))
+    }
 }

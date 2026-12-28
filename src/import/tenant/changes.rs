@@ -1,9 +1,9 @@
 //! The changes the comparison found for one API, as the planner works
 //! with them.
 
-use super::cx::change_label;
+use super::cx::{change_label, Listings};
 use super::Outputs;
-use crate::diff::{self, Item, Snapshot};
+use crate::diff::{self, Item};
 use crate::error::Result;
 use crate::import::Kind;
 use crate::json::Value;
@@ -179,8 +179,7 @@ pub(super) type Pushed = (&'static TenantCollection, String, Value, Value);
 pub(super) fn pushed_down(
     api: &'static TenantApi,
     report: &diff::Report,
-    live: &Snapshot,
-    snap: &Snapshot,
+    listings: &Listings,
 ) -> Result<Vec<Pushed>> {
     let mut pushed = Vec::new();
     for c in api.collections {
@@ -215,17 +214,18 @@ pub(super) fn pushed_down(
             }
         }
         let Some(first) = first else { continue };
-        let theirs = live.tenant_listing(api, c)?.unwrap_or_default();
-        for ours in snap.tenant_listing(api, c)?.unwrap_or_default() {
-            let Some(name) = c.key_of(&ours) else {
+        let theirs = listings.live(api, c)?;
+        for ours in listings.snap(api, c)?.items() {
+            let Some(name) = c.key_of(ours) else {
                 continue;
             };
-            if changed.contains(name.as_str()) || rank(&ours).is_none_or(|n| n < first) {
+            if changed.contains(name.as_str()) || rank(ours).is_none_or(|n| n < first) {
                 continue;
             }
-            let held = theirs.iter().find(|v| c.key_of(v).as_ref() == Some(&name));
+            let mut held = theirs.items().iter();
+            let held = held.find(|v| c.key_of(v).as_ref() == Some(&name));
             if let Some(held) = held {
-                pushed.push((c, name, ours, held.clone()));
+                pushed.push((c, name, ours.clone(), held.clone()));
             }
         }
     }

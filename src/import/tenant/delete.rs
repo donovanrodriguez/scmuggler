@@ -18,6 +18,9 @@ struct Deletes<'r> {
     deleting: BTreeSet<(&'static str, &'r str)>,
     /// Those of them that stay in the tenant all the same.
     staying: BTreeSet<(&'static str, &'r str)>,
+    /// The deletes whose request would name one of several objects of one
+    /// name (`two_of_a_name`), which was looked up once for each.
+    named_twice: BTreeSet<*const TenantChange<'r>>,
     /// How many objects of the collection at hand are left alone with each
     /// parent that stays, by the parent's name.
     left_with: BTreeMap<&'r str, usize>,
@@ -56,10 +59,11 @@ pub(super) fn plan_deletes<'r>(
         .filter(|ch| ch.kind == Kind::Delete)
         .map(|ch| (ch.c.name, ch.name))
         .collect();
-    let staying = staying(cx, changes)?;
+    let (staying, named_twice) = staying(cx, changes)?;
     let mut del = Deletes {
         deleting,
         staying,
+        named_twice,
         left_with: BTreeMap::new(),
     };
     for c in cx.api.collections.iter().rev() {
@@ -69,13 +73,18 @@ pub(super) fn plan_deletes<'r>(
     Ok(())
 }
 
+/// Objects of the tenant, by collection and name.
+type Named<'r> = BTreeSet<(&'static str, &'r str)>;
+
 /// The objects the snapshot lacks that stay in the tenant, with what
-/// belongs to them and the views of them.
+/// belongs to them and the views of them, and the deletes whose request
+/// would name one of several objects of one name.
 fn staying<'r>(
     cx: &ApiCx,
     changes: &[TenantChange<'r>],
-) -> Result<BTreeSet<(&'static str, &'r str)>> {
-    let (api, live) = (cx.api, cx.live);
+) -> Result<(Named<'r>, BTreeSet<*const TenantChange<'r>>)> {
+    let api = cx.api;
+    let mut named_twice = BTreeSet::new();
     // The objects the snapshot lacks that stay in the tenant all the same,
     // because the tool never deletes them. What belongs to such an object
     // (`within`) stays with it: the snapshot says nothing about the parent,
@@ -94,8 +103,9 @@ fn staying<'r>(
         .map(|ch| (ch.c.name, ch.name))
         .collect();
     for ch in changes.iter().filter(|ch| ch.kind == Kind::Delete) {
-        if two_of_a_name(live, api, ch)? {
+        if two_of_a_name(cx.listings, api, ch)? {
             staying.insert((ch.c.name, ch.name));
+            named_twice.insert(std::ptr::from_ref(ch));
         }
     }
     // What belongs to a staying or locked object, and the view of a staying
@@ -117,7 +127,7 @@ fn staying<'r>(
             }
         }
     }
-    Ok(staying)
+    Ok((staying, named_twice))
 }
 
 /// Plans the deletes of one collection in name order, and notes what the
@@ -276,7 +286,7 @@ fn left_alone<'r>(
     d: &Deleting<'_, 'r>,
 ) -> Step {
     let (c, change, label) = (d.c, d.change, &d.label);
-    let (api, live, snap, ids) = (cx.api, cx.live, cx.snap, cx.ids);
+    let (api, snap, ids) = (cx.api, cx.snap, cx.ids);
     if let Some(why) = cx.held_back(c, change.name) {
         st.notes.push(format!(
             "{label}: in the tenant and not in {}; {why}, so it is left alone",
@@ -326,7 +336,7 @@ fn left_alone<'r>(
         st.notes.push(unaddressable(label, c));
         return Err(Stop::Skip);
     }
-    if two_of_a_name(live, api, change)? {
+    if del.named_twice.contains(&std::ptr::from_ref(change)) {
         st.notes.push(by_name_note(label, c));
         return Err(Stop::Skip);
     }
@@ -367,7 +377,7 @@ fn referrers(
     d: &Deleting,
 ) -> Result<Referrers> {
     let (c, change) = (d.c, d.change);
-    let (api, live, ids) = (cx.api, cx.live, cx.ids);
+    let (api, ids) = (cx.api, cx.ids);
     let own_ids: Vec<&str> = ids
         .revisions(api.name, c.name, change.name)
         .iter()
@@ -396,7 +406,8 @@ fn referrers(
                 .iter()
                 .any(|(to, id)| to.contains(&c.name) && own_ids.contains(&id.as_str()))
         };
-        let Some(items) = live.tenant_listing(api, referrer)? else {
+        let listed = cx.listings.live(api, referrer)?;
+        let Some(items) = listed.get() else {
             unread.push(referrer.name);
             continue;
         };
@@ -411,7 +422,7 @@ fn referrers(
                 .any(|(_, to, n)| *to == c.name && *n == change.name);
             by_ref || by_name
         };
-        for item in &items {
+        for item in items {
             let Some(name) = referrer.key_of(item) else {
                 continue;
             };
