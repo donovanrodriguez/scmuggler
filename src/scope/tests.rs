@@ -542,6 +542,35 @@ fn the_setup_collections_say_what_is_written_and_what_never_is() {
     );
 }
 
+/// A literal that ends in `..SDWAN_OBJECT` and writes `..PLAIN.request`
+/// inside its `request` group would lose what the SD-WAN base sets there,
+/// and the compiler would say nothing. Every entry had the etag key before
+/// the fields were grouped, and every entry but these five the schema fill.
+#[test]
+fn every_sdwan_entry_keeps_the_request_fields_of_its_base() {
+    const WITHOUT_SCHEMA_FILL: [&str; 5] = [
+        "sites-service-binding",
+        "appdefs",
+        "natpolicyset-order",
+        "ngfwsecuritypolicyset-order",
+        "perfmgmtpolicyset-order",
+    ];
+    let entries = crate::sdwan::SDWAN.collections;
+    assert_eq!(entries.len(), 96);
+    for name in WITHOUT_SCHEMA_FILL {
+        assert!(entries.iter().any(|c| c.name == name), "{name}");
+    }
+    for c in entries {
+        assert_eq!(c.request.body_etag, Some("_etag"), "{}", c.name);
+        assert_eq!(
+            c.request.whole_schema,
+            !WITHOUT_SCHEMA_FILL.contains(&c.name),
+            "{}",
+            c.name
+        );
+    }
+}
+
 fn product(api: &str, name: &str) -> &'static TenantCollection {
     super::api(api).unwrap().collection(name).unwrap()
 }
