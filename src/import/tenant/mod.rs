@@ -159,6 +159,9 @@ struct TenantChange<'r> {
     current: Option<&'r Value>,
 }
 
+/// Plans the changes of one API: the changes of the report, what the
+/// tenant holds and what is locked, then the writes of each collection in
+/// registry order, and then the deletes in reverse order.
 #[allow(clippy::too_many_arguments)]
 fn plan_tenant_api(
     api: &'static TenantApi,
