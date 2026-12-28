@@ -8156,7 +8156,7 @@ mod rev52_mut {
     /// the line is pinned in the source.
     #[test]
     fn rev52_mut_the_export_command_asks_for_stored_secrets() {
-        let source = include_str!("export.rs");
+        let source = include_str!("export/mod.rs");
         let start = source.find("\npub fn run(").expect("export::run");
         let end = start
             + source[start..]

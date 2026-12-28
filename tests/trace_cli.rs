@@ -282,7 +282,7 @@ fn mutation_review_the_trace_is_installed_and_handed_to_both_transports() {
             && main.contains("count.saturating_sub(1)"),
         "main no longer warns from the level that writes bodies"
     );
-    let client = squeezed(&source("client.rs"));
+    let client = squeezed(&source("client/mod.rs"));
     for transport in ["ReqwestTransport::new()?", "ReqwestTransport::for_reads()?"] {
         let wired =
             format!("RetryTransport::new(Traced::new( {transport}, crate::trace::current(), ))");
