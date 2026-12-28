@@ -296,9 +296,17 @@ What differs from the products above:
   Users (by email address), user groups, device groups, applications,
   application groups, and DLP profiles are names, and an import puts the ids
   of the target tenant back. A baseline rule is changed and never created or
-  deleted. A rule that names an uploaded file (a logo, an icon, a PAC file, a
-  license text) by its id is written only into the tenant it came from,
-  because the API takes such a file and never gives it back.
+  deleted. A rule can name an uploaded file by its id: a company logo, a browser
+  icon, a background image, a PAC file, a license text, or a web app icon.
+  The API takes such a file and never gives it back, so for another tenant
+  you name the file: `import --apply` asks for its path at a terminal, and a
+  dry run writes a line for it into `missing-secrets.yaml` of the snapshot
+  (`tenant browser/<policy>/<rule>/uploaded_files.<place>`), which takes the
+  path. The plan names each file it reads, and the apply uploads it and puts
+  the new id into the rule. Without the file the rule is left out with a `?`
+  line. Where the tenant's rule already has a file in that place, its file
+  stays. The icon of a shortcut has no upload request, so another tenant gets
+  the rule without that icon, and a `note:` line of the plan says so.
 - The value of a custom HTTP header, the extra user agent text, the
   configuration of a forced extension, the value of an enterprise browser
   policy, and the two preference texts of a browser rule are secret fields:

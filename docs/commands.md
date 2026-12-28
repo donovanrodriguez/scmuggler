@@ -511,7 +511,8 @@ again: the object is then created with it, and the plan shows `<secret>` in
 its place and names the objects that get a secret from the file. An object
 whose line is still empty is left out with a `?` line, and so is what names
 it. The file also takes the path of each training
-file of a DLP document type (see
+file of a DLP document type and of each file a Prisma Access Browser rule
+uses (see
 [Other tenant-level products](tenant-level.md#other-tenant-level-products)).
 The file must be readable by you alone (`chmod 600`); an import refuses
 one that others can read. With `--map-folder` a key holds the folder's new

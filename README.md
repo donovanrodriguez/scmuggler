@@ -176,9 +176,11 @@ complete.
 - **Other secrets the API hides.** A profile that authenticates with a
   certificate, or uses a second secret, is not created, and the plan says
   so. Create it by hand.
-- **Training files.** A DLP document type is made from documents that the
-  API does not give back. Have them ready: `import --apply` asks for each
-  file at a terminal, and `missing-secrets.yaml` takes the paths.
+- **Files the API does not give back.** A DLP document type is made from
+  training documents, and a Prisma Access Browser rule can use an uploaded
+  logo, icon, background image, PAC file, or license text. Have them
+  ready: `import --apply` asks for each file at a terminal, and
+  `missing-secrets.yaml` takes the paths.
 - **Access.** Each tenant needs a service account whose role covers what
   you move, and the target tenant needs the licenses for the products in
   the snapshot.
@@ -203,10 +205,11 @@ complete.
   `missing-secrets.yaml`.
 - The API gives out the private key of a leaf certificate but never the
   key of a CA certificate, so that key has to come from a file.
-- A DLP document type needs its training files, a DLP EDM dataset cannot be
-  created through the API, and a browser rule that uses an uploaded file
-  (a logo or a PAC file, for example) stays in its own tenant, because the
-  API never gives such files back.
+- A DLP document type needs its training files, and a browser rule that
+  uses an uploaded file needs that file again in another tenant, because
+  the API never gives such files back. The icon of a browser shortcut or
+  application has no upload request, so it is left out in another tenant,
+  and a DLP EDM dataset cannot be created through the API.
 - NAT, PBF, DoS protection, SD-WAN, and packet broker rules cannot be
   moved through the API. To change their order, `import` deletes the rules
   that are in the way and creates them again, each delete right before its

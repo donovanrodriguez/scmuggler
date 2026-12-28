@@ -463,6 +463,29 @@ pub fn without_copy(key: &str) -> &str {
 /// The key a planned create holds the paths of its training files under.
 pub const TRAINING: &str = "training_files";
 
+/// What a place of the file of missing secrets is called when it takes
+/// the path of a file an object names by an id (`Asset`).
+pub const UPLOADED: &str = "uploaded_files";
+
+/// A file an object names by the id its upload gave it (a logo, a PAC
+/// file). The API takes such a file and never gives it back, so the id
+/// means nothing in another tenant: the user names the file, and it is
+/// uploaded again there.
+#[derive(Debug)]
+pub struct Asset {
+    /// The key that holds the id, at any depth of the object.
+    pub key: &'static str,
+    /// The path the file is sent to. Without one the API has no upload
+    /// request for the file, and another tenant gets the object without
+    /// it.
+    pub path: &'static str,
+    /// The key of the answer that holds the new id.
+    pub reply: &'static str,
+    /// What the file is, for a question and a note.
+    pub what: &'static str,
+    pub headers: &'static [(&'static str, &'static str)],
+}
+
 /// What stands in a create path for the text of `path_name`.
 pub const NAMED: &str = "{named}";
 
@@ -751,6 +774,8 @@ pub struct TenantCollection {
     /// is sent: a snapshot leaves them out (they name devices), and the
     /// request would remove them.
     pub carried: &'static [&'static str],
+    /// The files objects of this collection name by an id.
+    pub assets: &'static [Asset],
     /// Fixed query pairs of a create and an update.
     pub write_query: &'static [(&'static str, &'static str)],
     /// The key a request holds the id of the parent under, next to the one
@@ -1162,6 +1187,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     delete_put: None,
     unlisted_secrets: &[],
     carried: &[],
+    assets: &[],
     write_query: &[],
     parent_in_body: None,
     path_name: None,
@@ -3691,6 +3717,53 @@ macro_rules! browser_policy_sends {
     };
 }
 
+const fn asset(key: &'static str, path: &'static str, what: &'static str) -> Asset {
+    Asset {
+        key,
+        path,
+        reply: key,
+        what,
+        headers: &[],
+    }
+}
+
+/// The files a rule of a browser policy can name (lab tenant, 2026-12-27:
+/// each upload answers 201 with the id under the key of the control, and
+/// the same file gets a new id each time). The icon of a shortcut has no
+/// upload request.
+const BROWSER_ASSETS: &[Asset] = &[
+    asset(
+        "companyLogoId",
+        "/seb-api/v1/assets/company-logo",
+        "company logo (.png)",
+    ),
+    asset(
+        "browserIconId",
+        "/seb-api/v1/assets/browser-icon",
+        "browser icon (.png)",
+    ),
+    asset(
+        "backgroundImageId",
+        "/seb-api/v1/assets/background-image",
+        "background image (.png, .svg, .jpg)",
+    ),
+    asset("pacFileId", "/seb-api/v1/assets/pac-file", "PAC file"),
+    asset(
+        "webAppIconId",
+        "/seb-api/v1/assets/web-app-icon",
+        "web app icon (.png, .jpg, .gif)",
+    ),
+    // Uploaded in the console alone (spec); a shortcut needs none.
+    asset("shortcutIconId", "", "shortcut icon"),
+    Asset {
+        key: "contentId",
+        path: "/seb-api/v1/assets/eula",
+        reply: "eulaId",
+        what: "license text (.html)",
+        headers: &[("x-prisma-browser-preview", "eula-upload")],
+    },
+];
+
 /// One of the four policies of the browser: its rules and sections, and for
 /// each rule the scope and the settings its answer by id holds (`detail`,
 /// set per policy). What a rule names is `browser::RULE_REFS`; a bare id of
@@ -3718,6 +3791,7 @@ const BROWSER_POLICY: TenantCollection = TenantCollection {
         "pacFileId",
         "webAppIconId",
     ],
+    assets: BROWSER_ASSETS,
     detail_when: Some(("type", "Rule")),
     standing: Some("isBaseline"),
     update_nulls: &["description"],
@@ -5237,6 +5311,100 @@ impl TenantCollection {
                 fields.insert(INHERITED_FROM.to_string(), Value::from(owner));
             }
         }
+    }
+
+    /// Calls `f` for each file `v` names (`assets`) with its place (the
+    /// keys from the object down, a list member by its name), and puts
+    /// what `f` gives in its place. A `null` and an empty text name none.
+    pub fn each_asset_mut(
+        &self,
+        v: &mut Value,
+        f: &mut dyn FnMut(&str, &'static Asset, &Value) -> Option<Value>,
+    ) {
+        fn walk(
+            v: &mut Value,
+            at: &mut String,
+            assets: &'static [Asset],
+            f: &mut dyn FnMut(&str, &'static Asset, &Value) -> Option<Value>,
+        ) {
+            let len = at.len();
+            match v {
+                Value::Object(map) => {
+                    for (key, child) in map.iter_mut() {
+                        if len > 0 {
+                            at.push('.');
+                        }
+                        at.push_str(key);
+                        let named = !matches!(child, Value::Null) && child.as_str() != Some("");
+                        match assets.iter().find(|a| a.key == key).filter(|_| named) {
+                            Some(asset) => {
+                                if let Some(new) = f(at, asset, child) {
+                                    *child = new;
+                                }
+                            }
+                            None => walk(child, at, assets, f),
+                        }
+                        at.truncate(len);
+                    }
+                }
+                Value::Array(members) => {
+                    // A member goes by its name where it alone has it
+                    // (`[=name]`), so that a place stays with its member
+                    // when the list changes, and by its index otherwise
+                    // (`[0]`), which no name can look like.
+                    let named = |m: &Value| {
+                        let keys = ["name", "displayName", "url"];
+                        keys.iter()
+                            .find_map(|k| m.get(k)?.as_str().map(str::to_string))
+                    };
+                    let names: Vec<Option<String>> = members.iter().map(named).collect();
+                    for (i, member) in members.iter_mut().enumerate() {
+                        let alone =
+                            |n: &&String| names.iter().flatten().filter(|o| o == n).count() == 1;
+                        match names[i].as_ref().filter(alone) {
+                            Some(name) => at.push_str(&format!("[={name}]")),
+                            None => at.push_str(&format!("[{i}]")),
+                        }
+                        walk(member, at, assets, f);
+                        at.truncate(len);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !self.assets.is_empty() {
+            walk(v, &mut String::new(), self.assets, f);
+        }
+    }
+
+    /// The files `v` names by an id, each with its place.
+    pub fn assets_of(&self, v: &Value) -> Vec<(String, &'static Asset, String)> {
+        let mut found = Vec::new();
+        self.each_asset_mut(&mut v.clone(), &mut |place, asset, id| {
+            if let Some(id) = id.as_str() {
+                found.push((place.to_string(), asset, id.to_string()));
+            }
+            None
+        });
+        found
+    }
+
+    /// True when `v` holds something that is no text where it names a file.
+    /// Only the planner puts a path there, for a file the user named.
+    pub fn holds_no_id_at_a_file(&self, v: &Value) -> bool {
+        let mut odd = false;
+        self.each_asset_mut(&mut v.clone(), &mut |_, _, id| {
+            odd |= id.as_str().is_none();
+            None
+        });
+        odd
+    }
+
+    /// `v` without the ids of the files it names.
+    pub fn without_assets(&self, v: &Value) -> Value {
+        let mut rest = v.clone();
+        self.each_asset_mut(&mut rest, &mut |_, _, _| Some(Value::Null));
+        rest
     }
 
     /// True when `v` holds an id under one of the `id_keys`, at any depth.
@@ -9944,6 +10112,85 @@ mod tests {
             assert!(below("airs-model-security").is_empty(), "item 72");
             assert!(below("sdwan").is_empty());
             assert!(read_only.is_empty(), "{read_only:?}");
+        }
+
+        /// Each file a rule can name is an id key too, is sent below the
+        /// prefix of its API, and is found at any depth with its place.
+        #[test]
+        fn the_files_a_browser_rule_names_are_found_with_their_places() {
+            let c = product("browser", "customization-policy");
+            let keys: Vec<_> = c.assets.iter().map(|a| (a.key, a.path, a.reply)).collect();
+            let at = |kind: &str| format!("/seb-api/v1/assets/{kind}");
+            let want = [
+                ("companyLogoId", at("company-logo"), "companyLogoId"),
+                ("browserIconId", at("browser-icon"), "browserIconId"),
+                (
+                    "backgroundImageId",
+                    at("background-image"),
+                    "backgroundImageId",
+                ),
+                ("pacFileId", at("pac-file"), "pacFileId"),
+                ("webAppIconId", at("web-app-icon"), "webAppIconId"),
+                ("shortcutIconId", String::new(), "shortcutIconId"),
+                ("contentId", at("eula"), "eulaId"),
+            ];
+            assert_eq!(keys.len(), want.len());
+            for ((key, path, reply), (k, p, r)) in keys.iter().zip(&want) {
+                assert_eq!((key, *path, reply), (k, p.as_str(), r));
+                assert!(c.id_keys.contains(key));
+                assert!(path.is_empty() || path.starts_with(BROWSER.prefix));
+            }
+            for other in BROWSER.collections {
+                let policy = other.name.ends_with("-policy");
+                assert_eq!(!other.assets.is_empty(), policy, "{}", other.name);
+            }
+            let rule = json!({"name": "r", "controls": {
+                "companyLogo": {"companyLogoId": "a"},
+                "none": {"companyLogoId": "", "pacFileId": null},
+                "webAppForceList": {"webApps": [{"x": 1}, {"webAppIcon": {"webAppIconId": "b"}}]},
+                "twice": [{"name": "n", "pacFileId": "d"}, {"name": "n", "pacFileId": "e"}],
+                "managedShortcuts": {"shortcuts": [{"name": "s", "shortcutIconId": "c"}]}}});
+            let found: Vec<_> = c
+                .assets_of(&rule)
+                .into_iter()
+                .map(|(at, _, id)| (at, id))
+                .collect();
+            let want = [
+                ("controls.companyLogo.companyLogoId", "a"),
+                (
+                    "controls.managedShortcuts.shortcuts[=s].shortcutIconId",
+                    "c",
+                ),
+                ("controls.twice[0].pacFileId", "d"),
+                ("controls.twice[1].pacFileId", "e"),
+                (
+                    "controls.webAppForceList.webApps[1].webAppIcon.webAppIconId",
+                    "b",
+                ),
+            ];
+            assert_eq!(found, want.map(|(at, id)| (at.to_string(), id.to_string())));
+            assert!(!c.holds_ids(&c.without_assets(&rule)));
+            let other = json!({"controls": {"x": {"idpAppsProviderId": "i", "pacFileId": "p"}}});
+            assert!(
+                c.holds_ids(&c.without_assets(&other)),
+                "no file, so it stays an id"
+            );
+        }
+
+        /// Second review of item 74 (r74b): a member whose name reads like
+        /// an index and a member that goes by its index must not share a
+        /// place, or one file goes to both and one of the tenant's files
+        /// stands for the other.
+        #[test]
+        fn r74b_two_members_of_a_list_never_share_a_place() {
+            let c = product("browser", "customization-policy");
+            let app = |name: &str, icon: &str| json!({"displayName": (name), "webAppIcon": {"webAppIconId": (icon)}});
+            let list = vec![app("1", "a"), app("dup", "b"), app("dup", "c")];
+            let rule = json!({"controls": {"webAppForceList": {"webApps": (list)}}});
+            let places: Vec<String> = c.assets_of(&rule).into_iter().map(|(at, ..)| at).collect();
+            let distinct: std::collections::BTreeSet<&String> = places.iter().collect();
+            assert_eq!(places.len(), 3, "{places:?}");
+            assert_eq!(distinct.len(), 3, "two files share a place: {places:?}");
         }
 
         /// A collection that no tenant showed, in an API that tenants did

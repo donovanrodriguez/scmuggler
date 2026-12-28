@@ -2787,6 +2787,11 @@ pub struct ScmClient {
     catalogs: std::collections::HashMap<&'static str, usize>,
     /// Set while a write goes out as a form with a file.
     uploading: Option<scope::Upload>,
+    /// The form the next request carries in place of a JSON body.
+    form: Option<(String, Vec<u8>)>,
+    /// The ids the files uploaded in this run got, by upload path, file,
+    /// and digest, so that a file two objects name is sent once.
+    uploaded: BTreeMap<(&'static str, String, String), String>,
     page_size: usize,
     max_pages: usize,
     /// Page size for tenant-level APIs in place of `TenantApi::page_size`.
@@ -2899,6 +2904,8 @@ impl ScmClient {
             prefetched: std::collections::HashMap::new(),
             catalogs: std::collections::HashMap::new(),
             uploading: None,
+            form: None,
+            uploaded: BTreeMap::new(),
             page_size: PAGE_SIZE,
             max_pages: MAX_PAGES,
             tenant_page_size: None,
@@ -5099,6 +5106,7 @@ impl ScmClient {
                 new.set(&mut body, Value::from(encoded));
             }
         }
+        self.upload_assets(api, c, &mut body)?;
         let sent = wrapped(c, body);
         let headers = self.headers_of(api, c)?;
         let base = api.base_url;
@@ -5116,6 +5124,101 @@ impl ScmClient {
             self.drop_half_made(api, c, parent, &sent, &before);
         }
         tenant_reply(c, c.create_reply, method, &path, &resp?)
+    }
+
+    /// Uploads each file `body` names by its path (`scope::Asset`: where
+    /// the plan put `{path, sha256}` in the place of an id) and puts the id
+    /// the upload gave there. A file that changed since the plan was made
+    /// is refused, and a file two objects name is sent once.
+    fn upload_assets(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        body: &mut Value,
+    ) -> Result<(), ClientError> {
+        let mut failed = None;
+        c.each_asset_mut(body, &mut |_, asset, named| {
+            if failed.is_some() || named.as_object().is_none() {
+                return None;
+            }
+            match self.upload_asset(api, asset, named) {
+                Ok(id) => Some(Value::from(id)),
+                Err(e) => {
+                    failed = Some(e);
+                    None
+                }
+            }
+        });
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn upload_asset(
+        &mut self,
+        api: &TenantApi,
+        asset: &'static scope::Asset,
+        named: &Value,
+    ) -> Result<String, ClientError> {
+        let told = |key: &str| {
+            named
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|_| !asset.path.is_empty())
+        };
+        let (Some(path), Some(digest)) = (told("path"), told("sha256")) else {
+            return Err(ClientError::BadArgument(format!(
+                "no file is named for the {}",
+                asset.what
+            )));
+        };
+        let file = training_file(path).map_err(ClientError::BadArgument)?;
+        if file.path != path || file.digest != digest {
+            return Err(ClientError::BadArgument(format!(
+                "{} changed since the plan was made",
+                crate::text::printable(path)
+            )));
+        }
+        let key = (asset.path, file.path.clone(), file.digest.clone());
+        if let Some(id) = self.uploaded.get(&key) {
+            return Ok(id.clone());
+        }
+        let kind = match file
+            .name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+        {
+            Some(e) if e == "png" => "image/png",
+            Some(e) if e == "jpg" || e == "jpeg" => "image/jpeg",
+            Some(e) if e == "gif" => "image/gif",
+            Some(e) if e == "svg" => "image/svg+xml",
+            Some(e) if e == "html" || e == "htm" => "text/html",
+            Some(e) if e == "pac" || e == "dat" || e == "js" => "application/x-ns-proxy-autoconfig",
+            _ => "application/octet-stream",
+        };
+        let digest = crate::sha256::sha256(&[file.bytes.as_slice()]);
+        let boundary = format!("scmuggler-{}", crate::sha256::hex(&digest));
+        let mut form = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"{}\"\r\nContent-Type: {kind}\r\n\r\n",
+            file.name
+        )
+        .into_bytes();
+        form.extend_from_slice(&file.bytes);
+        form.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mut headers = self.api_headers(api)?;
+        headers.extend(asset.headers.iter().map(|(k, v)| (*k, v.to_string())));
+        self.form = Some((format!("multipart/form-data; boundary={boundary}"), form));
+        let sent = self.send_with(api.base_url, Method::Post, asset.path, &[], None, &headers);
+        self.form = None;
+        let answer = parse_body(Method::Post, asset.path, &sent?)?;
+        let Some(id) = answer[asset.reply].as_str().filter(|id| !id.is_empty()) else {
+            return Err(ClientError::InvalidJson {
+                method: Method::Post,
+                path: asset.path.to_string(),
+                msg: format!("the response holds no `{}`", asset.reply),
+            });
+        };
+        self.uploaded.insert(key, id.to_string());
+        Ok(id.to_string())
     }
 
     /// Deletes the object that a refused create with training files left
@@ -5414,6 +5517,7 @@ impl ScmClient {
             body = Value::Object(merged);
         }
         self.decode_given(c, &mut body);
+        self.upload_assets(api, c, &mut body)?;
         let sent = wrapped(c, body.clone());
         if let Some(header) = c.etag {
             let read = format!("{list_path}/{}", id_segment(c, id)?);
@@ -5591,6 +5695,10 @@ impl ScmClient {
                 wire
             });
             let req = match (&wire, upload) {
+                _ if self.form.is_some() => {
+                    let (kind, form) = self.form.clone().unwrap_or_default();
+                    req.body(kind, form)
+                }
                 (Some(body), Some(upload)) => {
                     let (kind, form) = form_of(upload, body).map_err(ClientError::BadArgument)?;
                     req.body(kind, form)

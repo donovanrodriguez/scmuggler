@@ -125,8 +125,13 @@ mislead.
 - scmuggler cannot wait out the rate limit of Prisma Access Browser (600
   requests a minute). It never writes a browser application group that holds
   only catalog applications, also one you made. A browser rule that uses an
-  uploaded file (a logo, an icon, a PAC file, a license text) is written only
-  into the tenant it came from. The members of a browser user group were never
+  uploaded logo, icon, background image, PAC file, license text, or web app
+  icon is written into another tenant only with that file, which you name
+  (see [Prisma Access Browser](tenant-level.md)); the icon of a shortcut has
+  no upload request, so another tenant gets the rule without that icon, with a
+  `note:` line, and an application is created without its custom icon. Where the rule of the target tenant already has a file in the
+  same place, that file stays, and scmuggler cannot tell whether it is the
+  same one. The members of a browser user group were never
   written on a lab tenant, because neither has browser users.
 - A DLP document type cannot be copied without its training files, and a DLP
   EDM dataset cannot be created through the API at all. The credentials of a

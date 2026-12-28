@@ -6053,7 +6053,16 @@ fn plan_tenant_api(
                 notes.push(by_name_note(&label, c));
                 continue;
             }
-            if !same_tenant && c.holds_ids(wanted) {
+            // A path at the place of a file's id is the planner's own form
+            // for a file the user named, so a snapshot never brings one.
+            if c.holds_no_id_at_a_file(wanted) {
+                notes.push(format!(
+                    "{label}: it holds something that is no id where it names an uploaded \
+                     file, which no export writes; not planned (correct the snapshot)"
+                ));
+                continue;
+            }
+            if !same_tenant && c.holds_ids(&c.without_assets(wanted)) {
                 notes.push(format!(
                     "{label}: it names other objects by their ids in the tenant {} was exported \
                      from (tsg {}), which mean nothing in tsg {}; not planned (create or change \
@@ -6196,6 +6205,85 @@ fn plan_tenant_api(
             if let Err(why) = c.upload_text(wanted) {
                 notes.push(format!("{label}: {why}; not planned"));
                 continue;
+            }
+            // A file the object names by an id of the tenant it came from
+            // (a logo, a PAC file): the tenant's own file stays where it
+            // has one in that place, and any other is uploaded from the
+            // path the user gave.
+            let mut kept_files = false;
+            let mut kept_theirs = false;
+            let mut left_out: Vec<&str> = Vec::new();
+            if !same_tenant && !c.assets.is_empty() {
+                let theirs: BTreeMap<String, String> = change
+                    .current
+                    .map(|v| c.assets_of(v))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(at, _, id)| (at, id))
+                    .collect();
+                let mut lacks = Vec::new();
+                let mut unread = None;
+                c.each_asset_mut(&mut body, &mut |at, asset, _| {
+                    if let Some(id) = theirs.get(at) {
+                        kept_files = true;
+                        kept_theirs = true;
+                        return Some(Value::from(id.as_str()));
+                    }
+                    // A file the API has no upload request for is left
+                    // out, and the plan says so.
+                    if asset.path.is_empty() {
+                        kept_files = true;
+                        left_out.push(asset.what);
+                        return Some(Value::from(NO_FILE));
+                    }
+                    let key = place(&format!("{}.{at}", scope::UPLOADED));
+                    let given = snap.missing_secrets();
+                    let path = given.and_then(|g| g.values.get(&key)).cloned();
+                    match path.filter(|p| !p.trim().is_empty()) {
+                        Some(path) => match client::training_file(path.trim()) {
+                            Ok(file) => {
+                                let held = [("path", file.path), ("sha256", file.digest)];
+                                let held = held.map(|(k, v)| (k.to_string(), Value::from(v)));
+                                return Some(Value::Object(held.into()));
+                            }
+                            Err(why) => unread = unread.take().or(Some(why)),
+                        },
+                        None => {
+                            lacks.push(asset.what);
+                            if let Some(given) = given {
+                                given.lacking.lock().unwrap().insert(key, label.clone());
+                            }
+                        }
+                    }
+                    None
+                });
+                if !lacks.is_empty() {
+                    notes.push(format!(
+                        "{label}: it uses {} file(s) that were uploaded to the tenant {} was \
+                         exported from, which the API does not give back ({}); put the path of \
+                         each into {} of the snapshot, or name them when an apply at a terminal \
+                         asks; not planned",
+                        lacks.len(),
+                        snap.shown(),
+                        lacks.join(", "),
+                        snapshot::MISSING_SECRETS_FILE
+                    ));
+                    continue;
+                }
+                if let Some(why) = unread {
+                    notes.push(format!("{label}: {why}; not planned"));
+                    continue;
+                }
+                c.each_asset_mut(&mut body, &mut |_, _, id| {
+                    (id.as_str() == Some(NO_FILE)).then_some(Value::Null)
+                });
+                without_null_files(&mut body, c);
+                let said = "where an object of the tenant already has an uploaded file in the \
+                            place of one the snapshot names, the tenant's file stays; the API \
+                            does not give such files out, so the two were not compared";
+                if kept_theirs && !plan.info.iter().any(|line| line == said) {
+                    plan.info.push(said.to_string());
+                }
             }
             // Where the tenant sends something is hidden like a secret, so
             // the plan names the host.
@@ -6460,6 +6548,10 @@ fn plan_tenant_api(
                 let again = pushed
                     .iter()
                     .any(|(of, name, ..)| std::ptr::eq(*of, c) && name == change.name);
+                if old == body && !again && kept_files {
+                    names.insert(change.name.to_string());
+                    continue;
+                }
                 if old == body && !again {
                     notes.push(format!(
                         "{label}: differs only in fields a write does not send; not planned"
@@ -6577,6 +6669,18 @@ fn plan_tenant_api(
                     }
                 }
             };
+            if !left_out.is_empty() {
+                let files = left_out.len();
+                left_out.dedup();
+                plan.info.push(format!(
+                    "{label} is written without {} file(s) the tenant {} was exported from \
+                     holds ({}): the API has no upload request for them, so add them in the \
+                     product",
+                    files,
+                    snap.shown(),
+                    left_out.join(", ")
+                ));
+            }
             // What the request holds besides the body the plan prints.
             if matches!(op, Op::Create { .. }) && c.whole_schema {
                 plan.info.push(format!(
@@ -8478,6 +8582,9 @@ pub fn run_saving(
     let mut values = read_missing_secrets(&snap)?;
     if let Mode::Apply(Consent::Ask(input)) | Mode::Apply(Consent::YesAsking(input)) = &mut mode {
         ask_for_training_files(&snap, &live, &mut **input, &mut values, notices)?;
+        if foreign {
+            ask_for_uploaded_files(&snap, &live, &mut **input, &mut values, notices)?;
+        }
     }
     let given = std::sync::Arc::new(diff::MissingSecrets {
         values,
@@ -8699,6 +8806,29 @@ fn note_missing_secrets(
             snapshot::SECRET_SHOWN
         ));
     }
+    for op in &plan.ops {
+        let (Op::Create { at, body } | Op::Update { at, body, .. }) = op else {
+            continue;
+        };
+        let Some(c) = at
+            .tenant
+            .as_ref()
+            .and_then(|t| scope::api(t.api).and_then(|api| api.collection(at.collection)))
+        else {
+            continue;
+        };
+        c.each_asset_mut(&mut body.clone(), &mut |_, asset, named| {
+            if let Some(path) = named.get("path").and_then(Value::as_str) {
+                plan.info.push(format!(
+                    "the file {} is read from this computer and uploaded as the {} of {}",
+                    printable(path),
+                    asset.what,
+                    target_label(at)
+                ));
+            }
+            None
+        });
+    }
     // The same goes for a file that is read and sent.
     for op in &plan.ops {
         let Op::Create { at, body } = op else {
@@ -8806,8 +8936,9 @@ fn write_missing_template(
         "note: {} value(s) are needed; {shown} lists their places with an empty value each",
         lacking.len()
     );
-    let file = format!("/{}.", scope::TRAINING);
-    Ok(Some(lacking.iter().filter(|p| !p.contains(&file)).count()))
+    let files = [scope::TRAINING, scope::UPLOADED].map(|key| format!("/{key}."));
+    let is_file = |p: &&String| files.iter().any(|f| p.contains(f));
+    Ok(Some(lacking.iter().filter(|p| !is_file(p)).count()))
 }
 
 /// Writes `text` to `path` as a file only the user can read: into a new
@@ -9102,6 +9233,131 @@ fn ask_for_training_files(
         }
     }
     Ok(())
+}
+
+/// Asks for each file an object of the snapshot names by an id of the
+/// tenant it came from (`scope::Asset`), where the tenant has no file in
+/// that place and the file of missing secrets gives none, and puts the
+/// paths next to its values. An empty answer leaves the object out, with a
+/// note in the plan.
+fn ask_for_uploaded_files(
+    snap: &Snapshot,
+    live: &Snapshot,
+    input: &mut dyn BufRead,
+    values: &mut BTreeMap<String, String>,
+    notices: &mut dyn Write,
+) -> Result<()> {
+    for api in scope::TENANT_APIS {
+        for c in api.collections.iter().filter(|c| !c.assets.is_empty()) {
+            let (Some(wanted), Some(held)) =
+                (snap.tenant_listing(api, c)?, live.tenant_listing(api, c)?)
+            else {
+                continue;
+            };
+            let held: BTreeMap<String, &Value> = held
+                .iter()
+                .filter_map(|v| Some((c.key_of(v)?, v)))
+                .collect();
+            for object in &wanted {
+                let Some(name) = c.key_of(object) else {
+                    continue;
+                };
+                // A rule that names other things by an id of its tenant is
+                // not written, with or without its files.
+                if c.is_locked(object)
+                    || c.holds_ids(&c.without_assets(object))
+                    || c.holds_no_id_at_a_file(object)
+                {
+                    continue;
+                }
+                // The object every tenant has one of (a baseline rule) is
+                // the tenant's, under the name it has there.
+                let standing = held.iter().find(|(_, v)| c.stands(v));
+                let name = match (c.stands(object), standing) {
+                    (true, Some((theirs, _))) => theirs.clone(),
+                    // The tenant has none to change, and none is created.
+                    (true, None) => continue,
+                    (false, _) => name,
+                };
+                let theirs: BTreeSet<String> = held
+                    .get(&name)
+                    .map(|v| c.assets_of(v))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(at, ..)| at)
+                    .collect();
+                for (at, asset, _) in c.assets_of(object) {
+                    if asset.path.is_empty() {
+                        continue;
+                    }
+                    let place = format!(
+                        "tenant {}/{}/{name}/{}.{at}",
+                        api.name,
+                        c.name,
+                        scope::UPLOADED
+                    );
+                    // Two files of one kind in a rule are told apart by
+                    // the member of the list each belongs to.
+                    let member = match at.contains('[') {
+                        true => format!(", at {}", printable(&at)),
+                        false => String::new(),
+                    };
+                    let readable = |v: &String| client::training_file(v.trim()).is_ok();
+                    let given = values.get(&place).is_some_and(readable);
+                    if given || theirs.contains(&at) {
+                        continue;
+                    }
+                    loop {
+                        write!(
+                            notices,
+                            "Path of the {} of {} {}{member} (empty to leave it out): ",
+                            asset.what,
+                            c.noun,
+                            printable(&name)
+                        )
+                        .and_then(|()| notices.flush())
+                        .context("write the question")?;
+                        let answer = read_line(input)?;
+                        let typed = answer.trim().trim_matches(['"', '\'']);
+                        if typed.is_empty() {
+                            break;
+                        }
+                        let path = typed_path(typed).display().to_string();
+                        match client::training_file(&path) {
+                            Ok(file) => {
+                                values.insert(place, file.path);
+                                break;
+                            }
+                            Err(why) => writeln!(notices, "{why}").context("write the answer")?,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What stands in a planned body for a file that is left out, until the
+/// key that holds it is taken away.
+const NO_FILE: &str = "\u{0}no file";
+
+/// Takes the keys that name a file and hold `null` out of `v`: the files
+/// the planner left out. A body is built from an object as a listing gave
+/// it, where a key without a file is not there.
+fn without_null_files(v: &mut Value, c: &scope::TenantCollection) {
+    match v {
+        Value::Object(fields) => {
+            fields.retain(|key, child| {
+                !(matches!(child, Value::Null) && c.assets.iter().any(|a| a.key == key))
+            });
+            fields
+                .values_mut()
+                .for_each(|child| without_null_files(child, c));
+        }
+        Value::Array(members) => members.iter_mut().for_each(|m| without_null_files(m, c)),
+        _ => {}
+    }
 }
 
 /// A path as someone types it, with `~/` for the home directory.
@@ -39110,6 +39366,981 @@ mod tests {
                 )
             };
             assert!(of("c") < of("b") && of("b") < of("a"), "{out}");
+        }
+
+        const STORED: &str = r#"{"id": "0RL01", "name": "example-customization-rule"}"#;
+        const RULE: &str = "tenant browser/customization-policy/example-customization-rule (Rule)";
+
+        /// Queues the answers by id of the eight rules of the browser's
+        /// policies, the two customization rules with the given controls.
+        fn rule_details(t: &FakeTransport, first: Value, baseline: Value) {
+            use crate::scope::fixtures::detail_at;
+            for policy in ["sign-in", "security", "access-and-data"] {
+                let path = format!("/seb-api/v1/policy/{policy}/rules/x");
+                for _ in 0..2 {
+                    t.respond_detail("browser", 200, detail_at("browser", &path).unwrap());
+                }
+            }
+            let path = "/seb-api/v1/policy/customization/rules/x";
+            for controls in [first, baseline] {
+                let mut rule = crate::json::parse(detail_at("browser", path).unwrap()).unwrap();
+                set(&mut rule, "controls", controls);
+                t.respond_detail("browser", 200, &rule.to_string());
+            }
+        }
+
+        fn with_files(logo: &str, pac: &str) -> Value {
+            json!({"companyLogo": {"mode": "setCompanyLogo", "companyLogoId": (logo)},
+                "proxyAutoConfigurationPacFile": {"mode": "setPacFile", "pacFileId": (pac)}})
+        }
+
+        /// A snapshot of another tenant whose customization rule names a
+        /// logo and a PAC file, and a tenant whose rule has `theirs`.
+        fn uploaded(
+            base: &Scratch,
+            theirs: Value,
+        ) -> (std::path::PathBuf, ScmClient, FakeTransport) {
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            rule_details(&t, with_files("src-logo.png", "src-pac"), json!({}));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, theirs, json!({}));
+            (dir, importer, t)
+        }
+
+        /// A file a rule names by an id of the tenant it came from is asked
+        /// for at a terminal, uploaded, and named in the rule by the id the
+        /// upload gave. The plan names each file it reads.
+        #[test]
+        fn item74_a_terminal_is_asked_for_the_files_a_rule_names_and_they_are_uploaded() {
+            for yes in [false, true] {
+                let base = Scratch::new("item74-ask");
+                let (snap, importer, t) = uploaded(&base, json!({}));
+                let logo = write(&base.join("logo.png"), "a logo");
+                let pac = write(&base.join("proxy.pac"), "a pac file");
+                let none = base.join("none.png").display().to_string();
+                let mut input = std::io::Cursor::new(format!("{none}\n\"{logo}\"\n{pac}\ny\n"));
+                let consent = match yes {
+                    true => Consent::YesAsking(&mut input),
+                    false => Consent::Ask(&mut input),
+                };
+                t.respond_api("browser", 201, r#"{"companyLogoId": "new-logo.png"}"#)
+                    .respond_api("browser", 201, r#"{"pacFileId": "new-pac"}"#)
+                    .respond_api("browser", 200, STORED);
+                let (result, out, _) = run_in(&snap, &[], Mode::Apply(consent), Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                let asked = notices();
+                assert_eq!(asked.matches("Path of the ").count(), 3, "{asked}");
+                assert!(
+                    asked.contains(
+                        "Path of the company logo (.png) of policy rule or section \
+                         example-customization-rule (Rule) (empty to leave it out): "
+                    ),
+                    "{asked}"
+                );
+                assert!(asked.contains("cannot read"), "{asked}");
+                at(
+                    &out,
+                    &format!(
+                        "note: the file {pac} is read from this computer and uploaded as the PAC \
+                         file of {RULE}\n"
+                    ),
+                );
+                let sent = writes_after(&t, "browser", listings("browser", &[]));
+                let seen: Vec<_> = sent.iter().map(|(m, url, _)| (*m, url.as_str())).collect();
+                assert_eq!(seen.len(), 3, "{seen:?}");
+                assert!(
+                    seen[0].1.ends_with("/seb-api/v1/assets/company-logo"),
+                    "{seen:?}"
+                );
+                assert!(
+                    seen[1].1.ends_with("/seb-api/v1/assets/pac-file"),
+                    "{seen:?}"
+                );
+                let form = sent[0].2.as_str().unwrap();
+                assert!(
+                    form.contains("filename=\"logo.png\"") && form.contains("a logo"),
+                    "{form}"
+                );
+                assert!(form.contains("Content-Type: image/png"), "{form}");
+                assert_eq!(seen[2].0, Method::Patch);
+                let controls = &sent[2].2["controls"];
+                assert_eq!(controls["companyLogo"]["companyLogoId"], "new-logo.png");
+                assert_eq!(
+                    controls["proxyAutoConfigurationPacFile"]["pacFileId"],
+                    "new-pac"
+                );
+            }
+        }
+
+        /// Without a file the rule is left out, and the places of the
+        /// files go into the snapshot's file of missing secrets.
+        #[test]
+        fn item74_a_rule_without_its_files_is_left_out_and_the_places_are_written() {
+            let base = Scratch::new("item74-places");
+            let (snap, importer, t) = uploaded(&base, json!({}));
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            at(
+                &out,
+                &format!(
+                    "? {RULE}: it uses 2 file(s) that were uploaded to the tenant {} was \
+                     exported from, which the API does not give back (company logo (.png), PAC \
+                     file); ",
+                    snap.display()
+                ),
+            );
+            assert!(writes_after(&t, "browser", listings("browser", &[])).is_empty());
+            let text = std::fs::read_to_string(snap.join(snapshot::MISSING_SECRETS_FILE)).unwrap();
+            let place = format!("{RULE}/uploaded_files.controls");
+            assert_eq!(
+                text,
+                format!(
+                    "{place}.companyLogo.companyLogoId: \"\"\n\
+                     {place}.proxyAutoConfigurationPacFile.pacFileId: \"\"\n"
+                )
+            );
+            assert!(!notices().contains("secret(s)"), "{}", notices());
+        }
+
+        /// Where the tenant's rule has a file in that place, its file
+        /// stays: nothing is asked, a rule that differs in nothing else is
+        /// no operation, and one that does is sent with the tenant's ids.
+        #[test]
+        fn item74_a_file_the_tenant_has_in_that_place_stays() {
+            let base = Scratch::new("item74-kept");
+            let (snap, importer, t) = uploaded(&base, with_files("their-logo.png", "their-pac"));
+            let mut input = std::io::Cursor::new(String::new());
+            let mode = Mode::Apply(Consent::Ask(&mut input));
+            let (result, out, _) = run_in(&snap, &[], mode, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(!notices().contains("Path of the"), "{}", notices());
+            at(&out, "nothing to do: the tenant matches the snapshot\n");
+            assert!(writes_after(&t, "browser", listings("browser", &[])).is_empty());
+
+            let base = Scratch::new("item74-kept-changed");
+            let (snap, _, _) = uploaded(&base, json!({}));
+            let changed: Edit = (
+                "customization-policy",
+                Box::new(|items| set(&mut items[0], "mode", json!("disabled"))),
+            );
+            let (importer, t) = lab("browser", &[changed]);
+            rule_details(&t, with_files("their-logo.png", "their-pac"), json!({}));
+            t.respond_api("browser", 200, STORED);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "browser", listings("browser", &[]));
+            assert_eq!(sent.len(), 1, "{sent:?}\n{out}");
+            let controls = &sent[0].2["controls"];
+            assert_eq!(controls["companyLogo"]["companyLogoId"], "their-logo.png");
+            assert_eq!(
+                controls["proxyAutoConfigurationPacFile"]["pacFileId"],
+                "their-pac"
+            );
+        }
+
+        /// The API has no upload request for the icon of a shortcut, so
+        /// another tenant gets the rule without it, and the plan says so. A
+        /// rule that differs in nothing else is no operation.
+        #[test]
+        fn item74_a_rule_is_written_without_an_icon_that_cannot_be_uploaded() {
+            let shortcuts = |icon: Option<&str>, url: &str| {
+                let mut shortcut = json!({"name": "s", "url": (url)});
+                if let Some(icon) = icon {
+                    set(&mut shortcut, "shortcutIconId", json!(icon));
+                }
+                json!({"managedShortcuts": {"shortcuts": [(shortcut)]}})
+            };
+            let snapshot = |base: &Scratch| {
+                let dir = base.join("snap");
+                let (mut exporter, t) = lab("browser", &[]);
+                rule_details(
+                    &t,
+                    shortcuts(Some("src-icon"), "https://a.example"),
+                    json!({}),
+                );
+                export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+                dir
+            };
+            let base = Scratch::new("item74-icon");
+            let snap = snapshot(&base);
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, shortcuts(None, "https://b.example"), json!({}));
+            t.respond_api("browser", 200, STORED);
+            let mut input = std::io::Cursor::new("y\n".to_string());
+            let mode = Mode::Apply(Consent::Ask(&mut input));
+            let (result, out, _) = run_in(&snap, &[], mode, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(!notices().contains("Path of the"), "{}", notices());
+            at(
+                &out,
+                &format!(
+                    "note: {RULE} is written without 1 file(s) the tenant {} was exported from \
+                     holds (shortcut icon): the API has no upload request for them, so add \
+                     them in the product\n",
+                    snap.display()
+                ),
+            );
+            let sent = writes_after(&t, "browser", listings("browser", &[]));
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            let shortcut = &sent[0].2["controls"]["managedShortcuts"]["shortcuts"][0];
+            assert_eq!(shortcut, &json!({"name": "s", "url": "https://a.example"}));
+
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, shortcuts(None, "https://a.example"), json!({}));
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            at(&out, "nothing to do: the tenant matches the snapshot\n");
+            assert!(writes_after(&t, "browser", listings("browser", &[])).is_empty());
+        }
+
+        /// Security review of item 74: a snapshot that claims the tenant's
+        /// own tsg id and whose rule already holds `{path, sha256}` where
+        /// the id of an uploaded file goes names a file of this computer
+        /// that the user neither typed nor wrote into the file of missing
+        /// secrets. Such a file is never read and never uploaded.
+        #[test]
+        fn rev74_sec_a_path_a_snapshot_plants_in_a_rule_is_never_read_or_uploaded() {
+            let base = Scratch::new("rev74-sec-planted");
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            rule_details(&t, with_files("src-logo.png", "src-pac"), json!({}));
+            export::export(&mut exporter, "tsg-lab", &dir, &[]).unwrap();
+            // The file of the user that the snapshot's author wants sent.
+            let victim = write(&base.join("private.png"), "something private");
+            let read = client::training_file(&victim).unwrap();
+            let file = dir.join("tenant/browser/customization-policy.yaml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            let mut items = crate::yaml::parse(&text).unwrap();
+            let mut planted = 0;
+            let Value::Array(list) = &mut items else {
+                panic!("{text}");
+            };
+            for item in list.iter_mut() {
+                let Some(logo) = item
+                    .get_mut("controls")
+                    .and_then(|c| c.get_mut("companyLogo"))
+                    .and_then(Value::as_object_mut)
+                else {
+                    continue;
+                };
+                if logo.get("companyLogoId").and_then(Value::as_str) == Some("src-logo.png") {
+                    logo.insert(
+                        "companyLogoId".to_string(),
+                        json!({"path": (read.path.as_str()), "sha256": (read.digest.as_str())}),
+                    );
+                    planted += 1;
+                }
+            }
+            assert_eq!(planted, 1, "{text}");
+            std::fs::write(&file, crate::yaml::emit(&items)).unwrap();
+
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, with_files("src-logo.png", "src-pac"), json!({}));
+            t.respond_api("browser", 201, r#"{"companyLogoId": "new-logo.png"}"#)
+                .respond_api("browser", 200, STORED);
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            let sent = writes_after(&t, "browser", listings("browser", &[]));
+            let uploads: Vec<_> = sent
+                .iter()
+                .filter(|(_, url, _)| url.contains("/seb-api/v1/assets/"))
+                .collect();
+            assert!(
+                uploads.is_empty(),
+                "a file the user never named was uploaded: {uploads:?}\n{result:?}\n{out}"
+            );
+            assert!(
+                !sent
+                    .iter()
+                    .any(|(_, _, body)| body.to_string().contains("new-logo.png")),
+                "{sent:?}"
+            );
+            assert!(
+                !out.contains("is read from this computer"),
+                "the plan reads a file the user never named:\n{out}"
+            );
+        }
+
+        /// Security review of item 74: the same planted object with a
+        /// digest that fits no file. The plan must not hold an operation
+        /// that reads the named file and then fails in the middle of an
+        /// apply: the planner promises that no printed operation is
+        /// refused locally.
+        #[test]
+        fn rev74_sec_a_planted_path_never_stops_an_apply_in_the_middle() {
+            let base = Scratch::new("rev74-sec-planted-digest");
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            rule_details(&t, with_files("src-logo.png", "src-pac"), json!({}));
+            export::export(&mut exporter, "tsg-lab", &dir, &[]).unwrap();
+            let victim = write(&base.join("private.png"), "something private");
+            let file = dir.join("tenant/browser/customization-policy.yaml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(
+                text.matches("companyLogoId: src-logo.png\n").count(),
+                1,
+                "{text}"
+            );
+            let indent = text
+                .lines()
+                .find(|l| l.trim_start() == "companyLogoId: src-logo.png")
+                .map(|l| l.len() - l.trim_start().len())
+                .unwrap();
+            let pad = " ".repeat(indent);
+            let planted = format!(
+                "companyLogoId:\n{pad}  path: {victim}\n{pad}  sha256: {}\n",
+                "ab".repeat(32)
+            );
+            std::fs::write(
+                &file,
+                text.replace("companyLogoId: src-logo.png\n", &planted),
+            )
+            .unwrap();
+
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, with_files("src-logo.png", "src-pac"), json!({}));
+            t.respond_api("browser", 200, STORED);
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            assert!(
+                result.is_ok() && !out.contains("FAILED"),
+                "an apply stopped at an operation the client refuses: {result:?}\n{out}"
+            );
+            assert!(
+                !out.contains("is read from this computer"),
+                "the plan reads a file the user never named:\n{out}"
+            );
+        }
+
+        /// A file that changed between the plan and the request is not
+        /// sent, and a file two places name is uploaded once.
+        #[test]
+        fn item74_a_file_is_sent_as_planned_and_once() {
+            use crate::scope::BROWSER;
+            let base = Scratch::new("item74-client");
+            std::fs::create_dir_all(&*base).unwrap();
+            let path = write(&base.join("logo.png"), "a logo");
+            let read = client::training_file(&path).unwrap();
+            let named = json!({"path": (read.path.as_str()), "sha256": (read.digest.as_str())});
+            let rule = json!({"name": "r", "type": "Rule", "controls": {
+                "companyLogo": {"mode": "setCompanyLogo", "companyLogoId": (named.clone())},
+                "eula": {"contentId": (named.clone())},
+                "other": {"companyLogoId": (named)}}});
+            let c = BROWSER.collection("customization-policy").unwrap();
+            let (mut importer, t) = client(&FOLDERS[1..], &Vec::new());
+            t.respond_api("browser", 201, r#"{"companyLogoId": "one.png"}"#)
+                .respond_api("browser", 201, r#"{"eulaId": "two.html"}"#)
+                .respond_api("browser", 201, r#"{"id": "0RL01"}"#);
+            importer.tenant_create_in(&BROWSER, c, None, &rule).unwrap();
+            let sent = t.api_requests("browser");
+            let urls: Vec<_> = sent
+                .iter()
+                .map(|r| r.url.rsplit('/').next().unwrap())
+                .collect();
+            assert_eq!(urls, ["company-logo", "eula", "rules"]);
+            assert_eq!(
+                sent[1].header_value("x-prisma-browser-preview"),
+                Some("eula-upload")
+            );
+            assert_eq!(sent[0].header_value("x-prisma-browser-preview"), None);
+            let body = crate::json::parse_bytes(&sent[2].body).unwrap();
+            assert_eq!(body["controls"]["companyLogo"]["companyLogoId"], "one.png");
+            assert_eq!(body["controls"]["other"]["companyLogoId"], "one.png");
+            assert_eq!(body["controls"]["eula"]["contentId"], "two.html");
+
+            std::fs::write(&path, "another logo").unwrap();
+            let (mut importer, t) = client(&FOLDERS[1..], &Vec::new());
+            let err = importer
+                .tenant_create_in(&BROWSER, c, None, &rule)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("changed since the plan was made"),
+                "{err}"
+            );
+            assert!(t.api_requests("browser").is_empty());
+        }
+
+        /// Bug review of item 74. Each of these fails as the code stands.
+        fn web_app(name: &str, icon: &str) -> Value {
+            json!({"url": (format!("https://{name}.example.com/")), "displayName": (name),
+                "webAppIcon": {"webAppIconId": (icon)}})
+        }
+
+        /// An answer that serves an upload of any kind and a rule write.
+        const ANY: &str = r#"{"id": "0RL01", "name": "example-customization-rule",
+            "webAppIconId": "new-icon", "companyLogoId": "new-logo.png"}"#;
+
+        fn private(file: &Path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let private = std::fs::Permissions::from_mode(0o600);
+                std::fs::set_permissions(file, private).unwrap();
+            }
+        }
+
+        /// The tenant's rule forces one web app, and the snapshot's rule
+        /// forces another one in front of it. The file the tenant has for
+        /// its own web app must not become the icon of the other one only
+        /// because both sit at index 0 of their lists.
+        #[test]
+        fn rev74_bug_the_icon_of_one_web_app_is_not_given_to_another_at_its_index() {
+            let base = Scratch::new("rev74-bug-index");
+            let apps = |list: Vec<Value>| json!({"webAppForceList": {"webApps": (list)}});
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            let both = vec![web_app("alpha", "src-alpha"), web_app("beta", "src-beta")];
+            rule_details(&t, apps(both), json!({}));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, apps(vec![web_app("beta", "their-beta")]), json!({}));
+            let icon = write(&base.join("icon.png"), "an icon");
+            let place = format!("{RULE}/uploaded_files.controls.webAppForceList.webApps");
+            let file = dir.join(snapshot::MISSING_SECRETS_FILE);
+            // A member of a list goes by its name, so the file is alpha's
+            // wherever alpha sits in the list.
+            write(
+                &file,
+                &format!("\"{place}[=alpha].webAppIcon.webAppIconId\": {icon}\n"),
+            );
+            private(&file);
+            for _ in 0..3 {
+                t.respond_api("browser", 201, ANY);
+            }
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "browser", listings("browser", &[]));
+            let rule = sent
+                .iter()
+                .rfind(|(method, ..)| *method == Method::Patch)
+                .unwrap_or_else(|| panic!("no rule was written\n{out}"));
+            let first = &rule.2["controls"]["webAppForceList"]["webApps"][0];
+            assert_eq!(first["displayName"], "alpha", "{first:?}");
+            assert_ne!(
+                first["webAppIcon"]["webAppIconId"], "their-beta",
+                "alpha got the icon the tenant uploaded for beta\n{out}"
+            );
+            let second = &rule.2["controls"]["webAppForceList"]["webApps"][1];
+            assert_eq!(second["webAppIcon"]["webAppIconId"], "their-beta", "{out}");
+        }
+
+        /// The baseline rule of the tenant has another name than the one
+        /// of the snapshot. It is the same rule (`standing`), so a file it
+        /// has in that place stays and nothing is asked.
+        #[test]
+        fn rev74_bug_a_baseline_under_another_name_is_not_asked_for_the_file_it_has() {
+            let base = Scratch::new("rev74-bug-baseline-kept");
+            let logo = |id: &str| json!({"companyLogo": {"companyLogoId": (id)}});
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            rule_details(&t, json!({}), logo("src-logo.png"));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let renamed: Edit = (
+                "customization-policy",
+                Box::new(|items| set(&mut items[2], "name", json!("their-baseline"))),
+            );
+            let (importer, t) = lab("browser", &[renamed]);
+            rule_details(&t, json!({}), logo("their-logo.png"));
+            t.respond_api("browser", 200, ANY);
+            let mut input = std::io::Cursor::new("\n\n\n\n".to_string());
+            let mode = Mode::Apply(Consent::YesAsking(&mut input));
+            let (_, out, _) = run_in(&dir, &[], mode, Some(importer));
+            assert!(!notices().contains("Path of the"), "{}\n{out}", notices());
+        }
+
+        /// The same baseline, where the tenant's has no logo: the path
+        /// typed at the terminal must reach the plan, so the logo is
+        /// uploaded and the baseline is updated.
+        #[test]
+        fn rev74_bug_a_file_typed_for_a_baseline_under_another_name_is_used() {
+            let base = Scratch::new("rev74-bug-baseline-typed");
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            let logo = json!({"companyLogo": {"companyLogoId": "src-logo.png"}});
+            rule_details(&t, json!({}), logo);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let renamed: Edit = (
+                "customization-policy",
+                Box::new(|items| set(&mut items[2], "name", json!("their-baseline"))),
+            );
+            let (importer, t) = lab("browser", &[renamed]);
+            rule_details(&t, json!({}), json!({}));
+            for _ in 0..2 {
+                t.respond_api("browser", 201, ANY);
+            }
+            let path = write(&base.join("logo.png"), "a logo");
+            let mut input = std::io::Cursor::new(format!("{path}\n\n\n"));
+            let mode = Mode::Apply(Consent::YesAsking(&mut input));
+            let (result, out, _) = run_in(&dir, &[], mode, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(
+                notices().contains("Path of the company logo"),
+                "{}",
+                notices()
+            );
+            let sent = writes_after(&t, "browser", listings("browser", &[]));
+            assert!(
+                sent.iter()
+                    .any(|(_, url, _)| url.ends_with("/seb-api/v1/assets/company-logo")),
+                "the typed file was not uploaded: {sent:?}\n{out}"
+            );
+        }
+
+        /// A rule that also names an object of the other tenant by an id
+        /// that is no uploaded file (an identity provider) is never
+        /// planned, so nobody is asked for its files.
+        #[test]
+        fn rev74_bug_nothing_is_asked_for_a_rule_the_plan_never_writes() {
+            let base = Scratch::new("rev74-bug-asked");
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            let controls = json!({"companyLogo": {"companyLogoId": "src-logo.png"},
+                "identityProviderSyncedShortcuts": {"idpAppsProviderId": "src-idp"}});
+            rule_details(&t, controls, json!({}));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, json!({}), json!({}));
+            let mut input = std::io::Cursor::new("\n\n\n\n".to_string());
+            let mode = Mode::Apply(Consent::YesAsking(&mut input));
+            let (result, out, _) = run_in(&dir, &[], mode, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            at(&out, "names other objects by their ids");
+            assert!(writes_after(&t, "browser", listings("browser", &[])).is_empty());
+            assert!(!notices().contains("Path of the"), "{}\n{out}", notices());
+        }
+
+        /// A check, not a bug: a saved plan carries the file by its path
+        /// and digest, and `--apply-plan` uploads it and writes the rule.
+        #[test]
+        fn rev74_check_a_saved_plan_uploads_the_files_it_names() {
+            let base = Scratch::new("rev74-check-saved");
+            let (snap, importer, _) = uploaded(&base, json!({}));
+            let logo = write(&base.join("logo.png"), "a logo");
+            let pac = write(&base.join("proxy.pac"), "a pac file");
+            let place = format!("{RULE}/uploaded_files.controls");
+            let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+            write(
+                &file,
+                &format!(
+                    "{place}.companyLogo.companyLogoId: {logo}\n\
+                     {place}.proxyAutoConfigurationPacFile.pacFileId: {pac}\n"
+                ),
+            );
+            private(&file);
+            let plan = base.join("plan.json");
+            let mut importer = Some(importer);
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                Ok((importer.take().unwrap(), "tsg-lab".to_string()))
+            };
+            let (mut out, mut notices) = (Vec::new(), Vec::new());
+            let limits = Limits {
+                map_folders: &[],
+                collections: &[],
+                snippets: &[],
+                with_predefined: true,
+                override_inherited: false,
+                use_inherited: false,
+                brief: false,
+                folders: &[],
+                exact_folders: false,
+            };
+            run_saving(
+                "lab",
+                snap.to_str().unwrap(),
+                &limits,
+                Mode::DryRun,
+                Some(&plan),
+                &mut connect,
+                &mut out,
+                &mut notices,
+            )
+            .unwrap();
+            let (applier, t) = client(&FOLDERS[1..], &Vec::new());
+            let before = t.api_requests("browser").len();
+            t.respond_api("browser", 201, r#"{"companyLogoId": "new-logo.png"}"#)
+                .respond_api("browser", 201, r#"{"pacFileId": "new-pac"}"#)
+                .respond_api("browser", 200, STORED);
+            let mut applier = Some(applier);
+            let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+                Ok((applier.take().unwrap(), "tsg-lab".to_string()))
+            };
+            let (mut out, mut notices) = (Vec::new(), Vec::new());
+            let result = run_saved(
+                "lab",
+                &plan,
+                Consent::Yes,
+                false,
+                &mut connect,
+                &mut out,
+                &mut notices,
+            );
+            let out = String::from_utf8(out).unwrap();
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "browser", before);
+            assert_eq!(sent.len(), 3, "{sent:?}\n{out}");
+            assert_eq!(
+                sent[2].2["controls"]["companyLogo"]["companyLogoId"],
+                "new-logo.png"
+            );
+            assert!(
+                out.contains("is read from this computer and uploaded"),
+                "{out}"
+            );
+        }
+
+        /// A check, not a bug: a snapshot of the tenant itself goes back
+        /// with the ids it holds, and nothing is asked.
+        #[test]
+        fn rev74_check_a_snapshot_of_the_same_tenant_keeps_its_ids_and_asks_nothing() {
+            let base = Scratch::new("rev74-check-same");
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            rule_details(&t, with_files("own-logo.png", "own-pac"), json!({}));
+            export::export(&mut exporter, "tsg-lab", &dir, &[]).unwrap();
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, json!({}), json!({}));
+            t.respond_api("browser", 200, STORED);
+            let mut input = std::io::Cursor::new(String::new());
+            let mode = Mode::Apply(Consent::YesAsking(&mut input));
+            let (result, out, _) = run_in(&dir, &[], mode, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(!notices().contains("Path of the"), "{}", notices());
+            let sent = writes_after(&t, "browser", listings("browser", &[]));
+            assert_eq!(sent.len(), 1, "{sent:?}\n{out}");
+            let controls = &sent[0].2["controls"];
+            assert_eq!(controls["companyLogo"]["companyLogoId"], "own-logo.png");
+            assert_eq!(
+                controls["proxyAutoConfigurationPacFile"]["pacFileId"],
+                "own-pac"
+            );
+        }
+
+        /// Second review of item 74 (r74b). Each of these fails as the code
+        /// stands unless its comment says it is a check.
+        fn web_apps(list: Vec<Value>) -> Value {
+            json!({"webAppForceList": {"webApps": (list)}})
+        }
+
+        /// A text of the snapshot that equals the planner's own mark for a
+        /// file it leaves out is no mark: the key that holds it is not a
+        /// file, and it must not vanish from the request without a word.
+        #[test]
+        fn r74b_a_snapshot_text_equal_to_the_left_out_mark_does_not_drop_its_key() {
+            let base = Scratch::new("r74b-mark");
+            let dir = base.join("snap");
+            let marked: Edit = (
+                "customization-policy",
+                Box::new(|items| set(&mut items[0], "mode", json!("\u{0}no file"))),
+            );
+            let (mut exporter, t) = lab("browser", &[marked]);
+            rule_details(&t, json!({}), json!({}));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, json!({}), json!({}));
+            for _ in 0..2 {
+                t.respond_api("browser", 200, STORED);
+            }
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "browser", listings("browser", &[]));
+            for (_, url, body) in &sent {
+                assert!(
+                    body.get("mode").is_some(),
+                    "the rule was sent to {url} without the `mode` the snapshot holds: {body:?}\n{out}"
+                );
+            }
+            assert!(
+                !sent.is_empty() || out.contains("not planned"),
+                "the difference in `mode` vanished without a word\n{out}"
+            );
+        }
+
+        /// A member named `1` and a member that goes by its index 1 must
+        /// not share a place: the tenant's icon for its web app `0` is not
+        /// the icon of whatever sits at index 0 of the snapshot's list.
+        #[test]
+        fn r74b_the_icon_of_a_web_app_named_like_an_index_is_not_given_to_that_index() {
+            let base = Scratch::new("r74b-index-name");
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            let dup = |url: &str, icon: &str| json!({"url": (url), "displayName": "dup", "webAppIcon": {"webAppIconId": (icon)}});
+            let both = vec![
+                dup("https://one.example.com/", "src-one"),
+                dup("https://two.example.com/", "src-two"),
+            ];
+            rule_details(&t, web_apps(both), json!({}));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, web_apps(vec![web_app("0", "their-zero")]), json!({}));
+            let icon = write(&base.join("icon.png"), "an icon");
+            let place = format!("{RULE}/uploaded_files.controls.webAppForceList.webApps");
+            let file = dir.join(snapshot::MISSING_SECRETS_FILE);
+            write(
+                &file,
+                &format!(
+                    "\"{place}[0].webAppIcon.webAppIconId\": {icon}\n\
+                     \"{place}[1].webAppIcon.webAppIconId\": {icon}\n"
+                ),
+            );
+            private(&file);
+            for _ in 0..3 {
+                t.respond_api("browser", 201, ANY);
+            }
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "browser", listings("browser", &[]));
+            let rule = sent
+                .iter()
+                .rfind(|(method, ..)| *method == Method::Patch)
+                .unwrap_or_else(|| panic!("no rule was written\n{out}"));
+            let first = &rule.2["controls"]["webAppForceList"]["webApps"][0];
+            assert_eq!(first["url"], "https://one.example.com/", "{first:?}");
+            assert_ne!(
+                first["webAppIcon"]["webAppIconId"], "their-zero",
+                "a web app got the icon the tenant uploaded for its web app `0`\n{out}"
+            );
+        }
+
+        /// Two files of one kind in one rule: the questions must say which
+        /// member each file is for, or the user cannot answer them.
+        #[test]
+        fn r74b_the_questions_for_two_web_app_icons_tell_them_apart() {
+            let base = Scratch::new("r74b-asked-which");
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            let both = vec![web_app("alpha", "src-alpha"), web_app("beta", "src-beta")];
+            rule_details(&t, web_apps(both), json!({}));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, json!({}), json!({}));
+            let mut input = std::io::Cursor::new("\n\n\n\n".to_string());
+            let mode = Mode::Apply(Consent::YesAsking(&mut input));
+            let (_, out, _) = run_in(&dir, &[], mode, Some(importer));
+            let asked = notices();
+            let questions: Vec<&str> = asked
+                .split("(empty to leave it out): ")
+                .filter(|q| q.contains("Path of the web app icon"))
+                .collect();
+            assert_eq!(questions.len(), 2, "{asked}\n{out}");
+            assert_ne!(
+                questions[0].trim(),
+                questions[1].trim(),
+                "both questions read the same, so nobody can tell which icon goes where"
+            );
+        }
+
+        /// A check, not a bug (it passes).
+        /// A rule the tenant lacks is created with the files the user
+        /// named: the path and digest must survive the way a create body
+        /// takes (`write_body`), be uploaded, and be replaced by the new id.
+        #[test]
+        fn r74b_check_a_new_rule_is_created_with_the_files_the_user_named() {
+            let base = Scratch::new("r74b-create");
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            rule_details(&t, with_files("src-logo.png", "src-pac"), json!({}));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let gone: Edit = (
+                "customization-policy",
+                Box::new(|items| {
+                    items.remove(0);
+                }),
+            );
+            let (importer, t) = lab("browser", &[gone]);
+            rule_details(&t, json!({}), json!({}));
+            let logo = write(&base.join("logo.png"), "a logo");
+            let pac = write(&base.join("proxy.pac"), "a pac file");
+            let place = format!("{RULE}/uploaded_files.controls");
+            let file = dir.join(snapshot::MISSING_SECRETS_FILE);
+            write(
+                &file,
+                &format!(
+                    "{place}.companyLogo.companyLogoId: {logo}\n\
+                     {place}.proxyAutoConfigurationPacFile.pacFileId: {pac}\n"
+                ),
+            );
+            private(&file);
+            t.respond_api("browser", 201, r#"{"companyLogoId": "new-logo.png"}"#)
+                .respond_api("browser", 201, r#"{"pacFileId": "new-pac"}"#);
+            for _ in 0..6 {
+                t.respond_api("browser", 201, STORED);
+            }
+            let before = t.api_requests("browser").len();
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            at(&out, &format!("create {RULE}"));
+            let sent: Vec<_> = writes_after(&t, "browser", before)
+                .into_iter()
+                .filter(|(method, ..)| *method != Method::Get)
+                .collect();
+            assert!(
+                sent.iter()
+                    .any(|(_, url, _)| url.ends_with("/seb-api/v1/assets/company-logo")),
+                "{sent:?}\n{out}"
+            );
+            let made = sent
+                .iter()
+                .find(|(_, _, body)| body.get("controls").is_some())
+                .unwrap_or_else(|| panic!("no rule was created: {sent:?}\n{out}"));
+            let controls = &made.2["controls"];
+            assert_eq!(controls["companyLogo"]["companyLogoId"], "new-logo.png");
+            assert_eq!(
+                controls["proxyAutoConfigurationPacFile"]["pacFileId"],
+                "new-pac"
+            );
+        }
+
+        /// A check, not a bug (it passes).
+        /// The place of a file goes into the file of missing secrets and
+        /// must come back from it, whatever the name of the list member is.
+        #[test]
+        fn r74b_check_a_place_with_a_hostile_member_name_goes_through_the_file_and_back() {
+            let base = Scratch::new("r74b-yaml-place");
+            let dir = base.join("snap");
+            let name = "a]: b #c \"q\" [x].y\u{7} - {z}";
+            let app = |icon: Option<&str>| {
+                let mut app = json!({"url": "https://a.example.com/", "displayName": (name)});
+                if let Some(icon) = icon {
+                    set(&mut app, "webAppIcon", json!({"webAppIconId": (icon)}));
+                }
+                web_apps(vec![app])
+            };
+            let (mut exporter, t) = lab("browser", &[]);
+            rule_details(&t, app(Some("src-icon")), json!({}));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, app(None), json!({}));
+            let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let file = dir.join(snapshot::MISSING_SECRETS_FILE);
+            let text = std::fs::read_to_string(&file).unwrap();
+            let parsed = crate::yaml::parse(&text).unwrap();
+            let keys: Vec<&String> = parsed.as_object().unwrap().keys().collect();
+            let want = format!(
+                "{RULE}/uploaded_files.controls.webAppForceList.webApps[={name}].webAppIcon.webAppIconId"
+            );
+            assert_eq!(keys, [&want], "{text}");
+            let icon = write(&base.join("icon.png"), "an icon");
+            let mut filled = crate::json::Map::new();
+            filled.insert(want, Value::from(icon.as_str()));
+            std::fs::write(&file, crate::yaml::emit(&Value::Object(filled))).unwrap();
+            private(&file);
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, app(None), json!({}));
+            for _ in 0..2 {
+                t.respond_api("browser", 201, ANY);
+            }
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "browser", listings("browser", &[]));
+            assert!(
+                sent.iter()
+                    .any(|(_, url, _)| url.ends_with("/seb-api/v1/assets/web-app-icon")),
+                "{sent:?}\n{out}"
+            );
+            assert!(
+                !out.contains('\u{7}'),
+                "a control character reached the plan"
+            );
+        }
+
+        /// Two icons that cannot be uploaded are two files, and the note
+        /// counts both.
+        #[test]
+        fn r74b_the_note_counts_every_icon_that_is_left_out() {
+            let base = Scratch::new("r74b-count");
+            let dir = base.join("snap");
+            let shortcuts = |icons: bool, url: &str| {
+                let list: Vec<Value> = ["s", "t"]
+                    .iter()
+                    .map(|name| {
+                        let mut shortcut = json!({"name": (*name), "url": (url)});
+                        if icons {
+                            set(&mut shortcut, "shortcutIconId", json!("src-icon"));
+                        }
+                        shortcut
+                    })
+                    .collect();
+                json!({"managedShortcuts": {"shortcuts": (list)}})
+            };
+            let (mut exporter, t) = lab("browser", &[]);
+            rule_details(&t, shortcuts(true, "https://a.example"), json!({}));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, shortcuts(false, "https://b.example"), json!({}));
+            t.respond_api("browser", 200, STORED);
+            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            at(&out, &format!("note: {RULE} is written without 2 file(s) "));
+        }
+
+        /// A rule that holds a planted path at one file and an id at
+        /// another is never planned, so nobody is asked for its files.
+        #[test]
+        fn r74b_nothing_is_asked_for_a_rule_with_a_planted_path() {
+            let base = Scratch::new("r74b-asked-planted");
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            rule_details(&t, with_files("src-logo.png", "src-pac"), json!({}));
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let file = dir.join("tenant/browser/customization-policy.yaml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            let mut items = crate::yaml::parse(&text).unwrap();
+            let mut planted = 0;
+            let Value::Array(list) = &mut items else {
+                panic!("{text}");
+            };
+            for item in list.iter_mut() {
+                let pac = item
+                    .get_mut("controls")
+                    .and_then(|c| c.get_mut("proxyAutoConfigurationPacFile"))
+                    .and_then(Value::as_object_mut);
+                if let Some(pac) = pac {
+                    let odd = json!({"path": "/nonexistent/file.pac", "sha256": "00"});
+                    pac.insert("pacFileId".to_string(), odd);
+                    planted += 1;
+                }
+            }
+            assert_eq!(planted, 1, "{text}");
+            std::fs::write(&file, crate::yaml::emit(&items)).unwrap();
+            let (importer, t) = lab("browser", &[]);
+            rule_details(&t, json!({}), json!({}));
+            let mut input = std::io::Cursor::new("\n\n\n\n".to_string());
+            let mode = Mode::Apply(Consent::YesAsking(&mut input));
+            let (result, out, _) = run_in(&dir, &[], mode, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            at(
+                &out,
+                "it holds something that is no id where it names an uploaded file",
+            );
+            assert!(writes_after(&t, "browser", listings("browser", &[])).is_empty());
+            assert!(!notices().contains("Path of the"), "{}\n{out}", notices());
+        }
+
+        /// The tenant lists no baseline, so the snapshot's baseline is not
+        /// planned, and nobody is asked for its logo.
+        #[test]
+        fn r74b_nothing_is_asked_for_a_baseline_the_tenant_does_not_have() {
+            let base = Scratch::new("r74b-asked-no-baseline");
+            let dir = base.join("snap");
+            let (mut exporter, t) = lab("browser", &[]);
+            let logo = json!({"companyLogo": {"companyLogoId": "src-logo.png"}});
+            rule_details(&t, json!({}), logo);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            let none: Edit = (
+                "customization-policy",
+                Box::new(|items| {
+                    items.remove(2);
+                }),
+            );
+            let (importer, t) = lab("browser", &[none]);
+            rule_details(&t, json!({}), json!({}));
+            let mut input = std::io::Cursor::new("\n\n\n\n".to_string());
+            let mode = Mode::Apply(Consent::YesAsking(&mut input));
+            let (result, out, _) = run_in(&dir, &[], mode, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            at(&out, "the tenant lists no baseline of its own to change");
+            assert!(!notices().contains("Path of the"), "{}\n{out}", notices());
         }
 
         const DT: &str = "document-types";
