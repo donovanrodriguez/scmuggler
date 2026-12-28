@@ -308,30 +308,29 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         Ok(keyless)
     }
 
-    /// Holds back a write whose name the snapshot lists and the tenant will
-    /// not have after the plan, or notes it where the API does not check.
-    fn missing(
+    /// A collection neither side holds (one that is read on request only)
+    /// says nothing about a name.
+    fn either_holds(&self, collection: &str) -> bool {
+        let (live, snap) = (self.pass.inp.live, self.pass.inp.snap);
+        live.manifest().may_hold(collection) || snap.manifest().may_hold(collection)
+    }
+
+    /// Whether the snapshot lists `name` for the folder of the write in a
+    /// collection the reference can name, and whether the tenant listed
+    /// every such collection for that folder.
+    fn listed_for(
         &self,
         p: &'p Pending,
         reference: &'static Reference,
         name: &str,
         snapshot_names: &mut SnapshotNames<'p>,
-        st: &mut PassState,
-    ) -> Result<()> {
-        let (live, snap, held_back) = (
-            self.pass.inp.live,
-            self.pass.inp.snap,
-            self.pass.inp.held_back,
-        );
-        let cx = self.pass.cx;
-        let (before_names, after_names) = (&self.views.before_names, &self.views.after_names);
+    ) -> Result<(bool, bool)> {
+        let (live, snap) = (self.pass.inp.live, self.pass.inp.snap);
+        let before_names = &self.views.before_names;
         let at = at_of(&p.op);
         let mut in_snapshot = false;
         let mut tenant_read = true;
-        // A collection neither side holds (one that is read on request
-        // only) says nothing about the name.
-        let held = |t: &&&str| live.manifest().may_hold(t) || snap.manifest().may_hold(t);
-        for t in reference.to.iter().filter(held) {
+        for t in reference.to.iter().filter(|t| self.either_holds(t)) {
             let place = (at.folder.as_str(), *t);
             if let std::collections::btree_map::Entry::Vacant(e) = snapshot_names.entry(place) {
                 e.insert(listing_of(snap, &at.folder, t)?.map(|items| {
@@ -349,6 +348,24 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             // object of it, which is as good as a listing.
             tenant_read &= has_listing(before_names, &at.folder, t) || live.does_not_serve(t);
         }
+        Ok((in_snapshot, tenant_read))
+    }
+
+    /// Holds back a write whose name the snapshot lists and the tenant will
+    /// not have after the plan, or notes it where the API does not check.
+    fn missing(
+        &self,
+        p: &'p Pending,
+        reference: &'static Reference,
+        name: &str,
+        snapshot_names: &mut SnapshotNames<'p>,
+        st: &mut PassState,
+    ) -> Result<()> {
+        let held_back = self.pass.inp.held_back;
+        let cx = self.pass.cx;
+        let after_names = &self.views.after_names;
+        let at = at_of(&p.op);
+        let (in_snapshot, tenant_read) = self.listed_for(p, reference, name, snapshot_names)?;
         let resolves = reference
             .to
             .iter()
@@ -365,7 +382,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         // A field that holds only object names and a few words: a
         // member that is neither, anywhere, is a name the API refuses.
         let nowhere = !in_snapshot
-            && reference.to.iter().any(|t| held(&t))
+            && reference.to.iter().any(|t| self.either_holds(t))
             && !reference.words.is_empty()
             && !reference.words.contains(&name);
         if (in_snapshot || nowhere) && (tenant_read || cause.is_some()) && !resolves {

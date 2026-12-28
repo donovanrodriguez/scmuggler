@@ -1702,57 +1702,15 @@ pub(super) fn classify<'r>(
             | Item::TenantNotCompared { .. }
             | Item::PredefinedNotCompared { .. }
             | Item::ShippedOnOneSide { .. } => {
-                let texts: Vec<String> = match item {
-                    Item::NotHeld { collection } => {
-                        vec![format!("{collection}: {}", diff::NOT_HELD)]
-                    }
-                    Item::NotServed { collection } => {
-                        vec![format!("{collection}: {}", diff::not_served(collection))]
-                    }
-                    Item::NotCompared {
-                        folder,
-                        collection,
-                        why,
-                    } => {
-                        let subject = match collection {
-                            None => printable(folder),
-                            Some(c) => format!("{}/{c}", printable(folder)),
-                        };
-                        if let (Some(c), diff::Why::OrderNotRecorded(_)) = (collection, why) {
-                            unordered.insert((folder.clone(), c));
-                        }
-                        vec![format!(
-                            "{subject}: {}",
-                            diff::why_not_compared(why, &shown)
-                        )]
-                    }
-                    Item::SnippetNotCompared {
-                        snippet,
-                        collection,
-                        why,
-                    } => vec![format!(
-                        "{}: {}",
-                        diff::snippet_subject(snippet, *collection, why),
-                        diff::why_not_compared(why, &shown)
-                    )],
-                    Item::TenantNotCompared {
-                        api,
-                        collection,
-                        why,
-                    } => vec![format!(
-                        "{}: {}",
-                        diff::tenant_subject(api, *collection),
-                        diff::why_not_compared(why, &shown)
-                    )],
-                    Item::PredefinedNotCompared { .. } => {
-                        diff::predefined_not_compared(item, &shown)
-                            .into_iter()
-                            .collect()
-                    }
-                    _ => diff::shipped_on_one_side(item, &shown)
-                        .into_iter()
-                        .collect(),
-                };
+                if let Item::NotCompared {
+                    folder,
+                    collection: Some(c),
+                    why: diff::Why::OrderNotRecorded(_),
+                } = item
+                {
+                    unordered.insert((folder.clone(), c));
+                }
+                let texts = not_compared_texts(item, &shown);
                 let why = match item {
                     Item::NotCompared { why, .. }
                     | Item::SnippetNotCompared { why, .. }
@@ -1804,4 +1762,49 @@ pub(super) fn classify<'r>(
         }
     }
     classified
+}
+
+/// The notes for an item that says what the comparison left out.
+fn not_compared_texts<'s>(item: &Item, shown: &dyn Fn(&Which) -> &'s str) -> Vec<String> {
+    match item {
+        Item::NotHeld { collection } => {
+            vec![format!("{collection}: {}", diff::NOT_HELD)]
+        }
+        Item::NotServed { collection } => {
+            vec![format!("{collection}: {}", diff::not_served(collection))]
+        }
+        Item::NotCompared {
+            folder,
+            collection,
+            why,
+        } => {
+            let subject = match collection {
+                None => printable(folder),
+                Some(c) => format!("{}/{c}", printable(folder)),
+            };
+            vec![format!("{subject}: {}", diff::why_not_compared(why, shown))]
+        }
+        Item::SnippetNotCompared {
+            snippet,
+            collection,
+            why,
+        } => vec![format!(
+            "{}: {}",
+            diff::snippet_subject(snippet, *collection, why),
+            diff::why_not_compared(why, shown)
+        )],
+        Item::TenantNotCompared {
+            api,
+            collection,
+            why,
+        } => vec![format!(
+            "{}: {}",
+            diff::tenant_subject(api, *collection),
+            diff::why_not_compared(why, shown)
+        )],
+        Item::PredefinedNotCompared { .. } => diff::predefined_not_compared(item, shown)
+            .into_iter()
+            .collect(),
+        _ => diff::shipped_on_one_side(item, shown).into_iter().collect(),
+    }
 }

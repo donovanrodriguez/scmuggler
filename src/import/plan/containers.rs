@@ -45,88 +45,12 @@ impl<'a> Containers<'a> {
         tenant: &TenantPlan,
     ) -> Result<Containers<'a>> {
         let (live, snap) = (inp.live, inp.snap);
-        let created_in = |collection: &str| -> Vec<&Target> {
-            let creates = tenant.writes.iter().filter_map(|op| match op {
-                Op::Create { at, .. } => Some(at),
-                _ => None,
-            });
-            creates
-                .filter(|at| at.collection == collection)
-                .filter(|at| {
-                    at.tenant
-                        .as_ref()
-                        .is_some_and(|t| t.api == scope::SETUP.name)
-                })
-                .collect()
-        };
-        let new_snippets: BTreeSet<String> = created_in(scope::SETUP_SNIPPETS)
+        let new_snippets: BTreeSet<String> = created_in(tenant, scope::SETUP_SNIPPETS)
             .iter()
             .map(|at| at.name.clone())
             .collect();
-        // The folders the plan creates that the snapshot holds config of,
-        // parents first, each with its parent's config name.
-        let config_name = |listed: &str| -> String {
-            let entries = live.manifest().folders.iter();
-            let found = entries
-                .into_iter()
-                .find(|f| f.listed_as.as_deref() == Some(listed));
-            found.map_or(listed, |f| f.name.as_str()).to_string()
-        };
-        let folder_definitions = match scope::SETUP.collection(scope::SETUP_FOLDERS) {
-            Some(c) => snap.tenant_listing(&scope::SETUP, c)?.unwrap_or_default(),
-            None => Vec::new(),
-        };
-        let mut definitions: BTreeMap<&str, &Value> = BTreeMap::new();
-        for v in &folder_definitions {
-            if let Some(name) = v.get("name").and_then(Value::as_str) {
-                definitions.entry(name).or_insert(v);
-            }
-        }
-        let definition = |name: &str| definitions.get(name).copied();
-        // A tenant folder by its config or its listed name.
-        let tenant_folder = |name: &str| {
-            let entries = live.manifest().folders.iter();
-            entries
-                .into_iter()
-                .any(|f| f.name == name || f.listed_as.as_deref() == Some(name))
-        };
-        let mut new_folders: Vec<(String, String)> = Vec::new();
-        // A converted snapshot also defines folders it holds no config of (the
-        // parents `convert --create-parents` adds), which pass on what the
-        // tenant lists above them to the converted folders below.
-        for at in created_in(scope::SETUP_FOLDERS) {
-            let parent = definition(&at.name)
-                .and_then(|v| v.get("parent"))
-                .and_then(Value::as_str);
-            let held = converted || snap.manifest().folder(&at.name).is_some();
-            // A definition that is its own parent, or that names a folder the
-            // tenant has, is a plan problem of the tenant-level plan; it must not
-            // replace the tenant's place of that folder in the tree.
-            if let (Some(parent), true) = (parent, held) {
-                let parent = config_name(parent);
-                if parent != at.name && !tenant_folder(&at.name) {
-                    new_folders.push((at.name.clone(), parent));
-                }
-            }
-        }
-        // The snippets each folder has attached once the plan ran, for the
-        // folders whose definition this plan writes.
-        let mut attached_after: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for op in &tenant.writes {
-            let (at, body) = match op {
-                Op::Create { at, body } | Op::Update { at, body, .. } => (at, body),
-                _ => continue,
-            };
-            let setup = at
-                .tenant
-                .as_ref()
-                .is_some_and(|t| t.api == scope::SETUP.name);
-            if setup && at.collection == scope::SETUP_FOLDERS {
-                let names = body.get("snippets").and_then(Value::as_array);
-                let names = names.into_iter().flatten().filter_map(Value::as_str);
-                attached_after.insert(config_name(&at.name), names.map(str::to_string).collect());
-            }
-        }
+        let new_folders = new_folders(live, snap, converted, tenant)?;
+        let attached_after = attached_after(live, tenant);
         let tree = new_folders
             .iter()
             .fold(inp.tree.clone(), |tree, (name, parent)| {
@@ -318,4 +242,103 @@ impl<'a> Containers<'a> {
             }
         }
     }
+}
+
+/// The targets of the setup creates of the tenant-level plan in one
+/// collection.
+fn created_in<'t>(tenant: &'t TenantPlan, collection: &str) -> Vec<&'t Target> {
+    let creates = tenant.writes.iter().filter_map(|op| match op {
+        Op::Create { at, .. } => Some(at),
+        _ => None,
+    });
+    creates
+        .filter(|at| at.collection == collection)
+        .filter(|at| {
+            at.tenant
+                .as_ref()
+                .is_some_and(|t| t.api == scope::SETUP.name)
+        })
+        .collect()
+}
+
+/// The config name of the folder the tenant lists as `listed`.
+fn config_name(live: &Snapshot, listed: &str) -> String {
+    let entries = live.manifest().folders.iter();
+    let found = entries
+        .into_iter()
+        .find(|f| f.listed_as.as_deref() == Some(listed));
+    found.map_or(listed, |f| f.name.as_str()).to_string()
+}
+
+/// The folders the plan creates that the snapshot holds config of,
+/// parents first, each with its parent's config name.
+fn new_folders(
+    live: &Snapshot,
+    snap: &Snapshot,
+    converted: bool,
+    tenant: &TenantPlan,
+) -> Result<Vec<(String, String)>> {
+    let folder_definitions = match scope::SETUP.collection(scope::SETUP_FOLDERS) {
+        Some(c) => snap.tenant_listing(&scope::SETUP, c)?.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let mut definitions: BTreeMap<&str, &Value> = BTreeMap::new();
+    for v in &folder_definitions {
+        if let Some(name) = v.get("name").and_then(Value::as_str) {
+            definitions.entry(name).or_insert(v);
+        }
+    }
+    let definition = |name: &str| definitions.get(name).copied();
+    // A tenant folder by its config or its listed name.
+    let tenant_folder = |name: &str| {
+        let entries = live.manifest().folders.iter();
+        entries
+            .into_iter()
+            .any(|f| f.name == name || f.listed_as.as_deref() == Some(name))
+    };
+    let mut new_folders: Vec<(String, String)> = Vec::new();
+    // A converted snapshot also defines folders it holds no config of (the
+    // parents `convert --create-parents` adds), which pass on what the
+    // tenant lists above them to the converted folders below.
+    for at in created_in(tenant, scope::SETUP_FOLDERS) {
+        let parent = definition(&at.name)
+            .and_then(|v| v.get("parent"))
+            .and_then(Value::as_str);
+        let held = converted || snap.manifest().folder(&at.name).is_some();
+        // A definition that is its own parent, or that names a folder the
+        // tenant has, is a plan problem of the tenant-level plan; it must not
+        // replace the tenant's place of that folder in the tree.
+        if let (Some(parent), true) = (parent, held) {
+            let parent = config_name(live, parent);
+            if parent != at.name && !tenant_folder(&at.name) {
+                new_folders.push((at.name.clone(), parent));
+            }
+        }
+    }
+    Ok(new_folders)
+}
+
+/// The snippets each folder has attached once the plan ran, for the
+/// folders whose definition this plan writes.
+fn attached_after(live: &Snapshot, tenant: &TenantPlan) -> BTreeMap<String, BTreeSet<String>> {
+    let mut attached_after: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for op in &tenant.writes {
+        let (at, body) = match op {
+            Op::Create { at, body } | Op::Update { at, body, .. } => (at, body),
+            _ => continue,
+        };
+        let setup = at
+            .tenant
+            .as_ref()
+            .is_some_and(|t| t.api == scope::SETUP.name);
+        if setup && at.collection == scope::SETUP_FOLDERS {
+            let names = body.get("snippets").and_then(Value::as_array);
+            let names = names.into_iter().flatten().filter_map(Value::as_str);
+            attached_after.insert(
+                config_name(live, &at.name),
+                names.map(str::to_string).collect(),
+            );
+        }
+    }
+    attached_after
 }
