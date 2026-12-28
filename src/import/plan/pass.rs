@@ -16,6 +16,16 @@ pub(super) struct PassInput<'a> {
     pub(super) inherited: Inherited,
     /// What the passes before this one found must be left out.
     pub(super) held_back: &'a HeldBack,
+    /// The certificates that got a private key from a file in this run.
+    pub(super) keys_from_files: BTreeSet<(String, String)>,
+}
+
+/// What every phase after the tenant-level plan reads.
+#[derive(Clone, Copy)]
+pub(super) struct Pass<'c, 'a> {
+    pub(super) inp: &'c PassInput<'a>,
+    pub(super) scope: &'c Scope,
+    pub(super) cx: &'c Containers<'a>,
 }
 
 /// What a pass compares and plans, from the snapshot and `--collection`.
