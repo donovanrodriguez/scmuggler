@@ -519,6 +519,12 @@ struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
+    /// What an export leaves out of its files. A pull for a diff or an
+    /// import keeps it in memory, where the reference checks read it.
+    fn unwritten(&self, cx: &PullCx) -> Option<&snapshot::Shipped> {
+        self.shipped.as_ref().filter(|_| !cx.lenient)
+    }
+
     /// Reads the setup listings a pull of the tenant level needs ahead
     /// (into `out.listed_ahead`), finds the snippets SCM ships with when they
     /// are left out, and takes the folder names and attachments from the
@@ -611,6 +617,320 @@ fn locked_snippets(
     })
 }
 
+/// One folder while its collections are read: where its files go, and
+/// what the API refused for it so far.
+struct FolderRead<'a> {
+    folder: &'a folders::Folder,
+    /// The folder's name as a message shows it.
+    shown: String,
+    /// The folder's directory in the snapshot.
+    dir: String,
+    /// The collections the API refused for this folder.
+    unavailable: Vec<String>,
+    /// The refusals that get a warning for this folder: one for a
+    /// collection the tenant does not serve at all is said once.
+    loud: Vec<String>,
+    /// The split listings of each rulebase path that were not taken yet.
+    rule_listings: BTreeMap<&'static str, Vec<(&'static str, Listed)>>,
+}
+
+/// True when the snapshot an export replaces holds the collection for the
+/// folder `name`.
+fn was_held(previous: Option<&Manifest>, name: &str, c: &Collection) -> bool {
+    previous.is_some_and(|p| {
+        p.may_hold(c.name)
+            && p.folder(name)
+                .is_some_and(|f| !f.unavailable.iter().any(|u| u == c.name))
+    })
+}
+
+/// Reads every selected collection one folder is served for, and records
+/// the folder's manifest entry, or the folder as skipped when the API
+/// refused all of them.
+fn read_folder(
+    client: &mut ScmClient,
+    cx: &PullCx,
+    prep: &Prepared,
+    out: &mut PullOut,
+    folder: &folders::Folder,
+    dir: String,
+) -> Result<()> {
+    let name = &folder.name;
+    let mut at = FolderRead {
+        folder,
+        shown: text::printable(name),
+        dir,
+        unavailable: Vec::new(),
+        loud: Vec::new(),
+        rule_listings: BTreeMap::new(),
+    };
+    // A collection that is bound to other folders is not asked here.
+    let served: Vec<&'static Collection> = cx
+        .collections
+        .iter()
+        .copied()
+        .filter(|c| c.serves(name))
+        .collect();
+    // A folder none of the selected collections is served for was not
+    // asked anything. It is no skipped folder: the manifest lists it,
+    // and it has no file and so no directory.
+    if served.is_empty() {
+        out.entries.push(FolderEntry {
+            name: name.clone(),
+            dir: at.dir,
+            listed_as: folder.listed_as.clone(),
+            unavailable: at.unavailable,
+        });
+        return Ok(());
+    }
+    out.asked += 1;
+    let ahead: Vec<(&Collection, &str)> = served
+        .iter()
+        .map(|c| (*c, c.folder_query(name, folder.listed_as.as_deref())))
+        .collect();
+    client
+        .prefetch(&ahead)
+        .with_context(|| format!("export folder `{}`", at.shown))?;
+    for &c in &served {
+        read_folder_collection(client, cx, prep, out, &mut at, c)?;
+    }
+    let shown = &at.shown;
+    // A folder that was refused everything is skipped. A collection
+    // the tenant does not serve at all is no refusal of the folder.
+    if !at.loud.is_empty() && at.unavailable.len() == served.len() {
+        if prep.named.contains(name) && !cx.lenient {
+            bail!(
+                "folder `{shown}` was named with --folder, but the API lists no \
+                 collection for it"
+            );
+        }
+        eprintln!("warning: folder `{shown}` is skipped: the API lists no collection for it");
+        out.skipped_folders.push(name.clone());
+        return Ok(());
+    }
+    if !at.loud.is_empty() {
+        eprintln!(
+            "warning: folder `{shown}` has no {}: the API does not list them for this \
+             folder",
+            short_list(&at.loud)
+        );
+    }
+    out.answered += 1;
+    out.entries.push(FolderEntry {
+        name: name.clone(),
+        dir: at.dir,
+        listed_as: folder.listed_as.clone(),
+        unavailable: at.unavailable,
+    });
+    Ok(())
+}
+
+/// Lists one collection for a folder. The rulebases of one path are listed
+/// together the first time one of them is asked for, and split.
+fn list_for_folder(
+    client: &mut ScmClient,
+    rule_listings: &mut BTreeMap<&'static str, Vec<(&'static str, Listed)>>,
+    folder: &folders::Folder,
+    c: &'static Collection,
+) -> Listed {
+    let asked = c.folder_query(&folder.name, folder.listed_as.as_deref());
+    if rulebase(c).is_some() {
+        let listings = rule_listings
+            .entry(c.path)
+            .or_insert_with(|| list_rulebases(client, c.path, asked));
+        match listings.iter().position(|(n, _)| *n == c.name) {
+            Some(at) => listings.swap_remove(at).1,
+            None => client
+                .list_collection(c, asked)
+                .map(|items| split_position(c, items)),
+        }
+    } else {
+        client.list_collection(c, asked).map(|items| Ok((items, 0)))
+    }
+}
+
+/// Reads one collection of one folder: lists it, shapes the items into
+/// their file, prints the progress line and the warnings, and records a
+/// refusal of the API in `at`.
+fn read_folder_collection(
+    client: &mut ScmClient,
+    cx: &PullCx,
+    prep: &Prepared,
+    out: &mut PullOut,
+    at: &mut FolderRead,
+    c: &'static Collection,
+) -> Result<()> {
+    let folder = at.folder;
+    let name = &folder.name;
+    eprint!("{} {}/{} ... ", cx.verb, at.shown, c.name);
+    let listed = list_for_folder(client, &mut at.rule_listings, folder, c);
+    let is_marker = |item: &Value| snapshot::is_marker(&prep.attached, item, name);
+    let (items, position_note, devices) = match listed {
+        Ok(Ok(split)) => shape_folder_items(client, cx, prep, out, at, c, split)?,
+        Ok(Err(e)) => {
+            eprintln!("failed");
+            return Err(e).with_context(|| format!("export folder `{}`", at.shown));
+        }
+        Err(e @ ClientError::FolderUnavailable { .. }) => {
+            return folder_refusal(cx, out, at, c, e);
+        }
+        Err(e) => {
+            eprintln!("failed");
+            return Err(e).with_context(|| format!("export folder `{}`", at.shown));
+        }
+    };
+    eprintln!("{}", items.len());
+    if let Some(w) = device_warning(&at.shown, c.name, devices) {
+        warn(&mut out.warnings, w);
+    }
+    if let Some(note) = position_note {
+        warn(&mut out.warnings, note);
+    }
+    if c.warns_without_content() {
+        if let Some(w) = content_warning(c, "", &items, cx.purpose_noun, &is_marker) {
+            warn(&mut out.warnings, w);
+        }
+    }
+    if c.ordered {
+        let names = items.iter().filter(|i| is_marker(i));
+        out.marked
+            .extend(names.filter_map(|i| Some(i.get("name")?.as_str()?.to_string())));
+    }
+    out.files.push((at.dir.clone(), c.name, items));
+    Ok(())
+}
+
+/// Turns the listed items of one collection of a folder into the items of
+/// its file: without the items of a device, with ids recorded, secrets and
+/// keys read where the pull keeps them, canonical, and without what SCM
+/// ships with for an export that leaves it out. It also gives the warning
+/// about rules placed by inference and the number of device items.
+fn shape_folder_items(
+    client: &mut ScmClient,
+    cx: &PullCx,
+    prep: &Prepared,
+    out: &mut PullOut,
+    at: &FolderRead,
+    c: &'static Collection,
+    (mut items, inferred): (Vec<Value>, usize),
+) -> Result<(Vec<Value>, Option<String>, usize)> {
+    let (name, shown) = (&at.folder.name, &at.shown);
+    let (keep_secrets, descend) = (cx.keep_secrets, cx.descend);
+    let unwritten = prep.unwritten(cx);
+    let attached = &prep.attached;
+    let is_marker = |item: &Value| snapshot::is_marker(attached, item, name);
+    let dropped = drop_device_items(&mut items);
+    let devices = dropped.len();
+    if descend && !dropped.is_empty() {
+        out.device_scoped.push((name.to_string(), c.name, dropped));
+    }
+    if c.listed_folder_name {
+        use_config_names(&mut items, &prep.config_names);
+    }
+    // A marker has an id of its own, and nothing addresses it.
+    match c.ordered {
+        true => {
+            let (markers, rules): (Vec<Value>, Vec<Value>) =
+                items.iter().cloned().partition(|i| is_marker(i));
+            out.ids.record(c.name, name, &rules);
+            out.ids.record_markers(c.name, name, &markers);
+        }
+        false => out.ids.record(c.name, name, &items),
+    }
+    let inferred = inferred_rules(&items, inferred, &is_marker);
+    // The settings a folder holds as its own are listed
+    // with the snippet their inherited form comes from
+    // (seen live): without that key they are the folder's
+    // own object and no copy of the snippet's.
+    if c.address == client::Address::Folder {
+        let here = attached.get(name).map(Vec::as_slice).unwrap_or_default();
+        items
+            .iter_mut()
+            .for_each(|item| snapshot::own_settings(item, name, here));
+    }
+    // An import hands a hash out as the placeholder, which
+    // is what the listing's mask becomes too, so it does
+    // not ask for one.
+    if keep_secrets && !descend {
+        read_secrets_by_id(client, c, &mut items, &mut out.secrets_read)
+            .with_context(|| format!("export folder `{shown}`"))?;
+    }
+    if keep_secrets {
+        for item in &mut items {
+            snapshot::encode_listed_secrets(item, c.secrets);
+        }
+    }
+    if let Some(keys) = out.keys_read.as_mut() {
+        // What the export leaves out anyway is not asked.
+        let shipped = |item: &Value| unwritten.is_some_and(|s| s.folder_item(item));
+        keys.read(client, c, &mut items, &shipped)
+            .with_context(|| format!("export folder `{shown}`"))?;
+    }
+    let mut items = snapshot::canonicalize_keeping(items, c, keep_secrets);
+    if let Some(shipped) = unwritten {
+        items.retain(|item| !shipped.folder_item(item));
+    }
+    Ok((items, position_warning(c.name, shown, inferred), devices))
+}
+
+/// Handles the API's refusal of one collection for a folder. It ends the
+/// export when the previous snapshot holds the collection there, and
+/// records the collection as unavailable for the folder otherwise.
+fn folder_refusal(
+    cx: &PullCx,
+    out: &mut PullOut,
+    at: &mut FolderRead,
+    c: &'static Collection,
+    e: ClientError,
+) -> Result<()> {
+    eprintln!("not available");
+    if was_held(cx.previous, &at.folder.name, c) {
+        return Err(e).with_context(|| {
+            format!(
+                "the snapshot in --out holds {}/{}, and the API does not list \
+                 it for this folder now; the export stops and the previous \
+                 snapshot is unchanged (export to another directory if the \
+                 tenant no longer serves it)",
+                at.shown, c.name
+            )
+        });
+    }
+    let nowhere = c.unserved && matches!(e, ClientError::FolderUnavailable { status: 404, .. });
+    if nowhere {
+        if out.unserved.insert(c.name) {
+            eprintln!(
+                "warning: the tenant does not serve {} (HTTP 404 for its \
+                 path), so no folder has it",
+                c.name
+            );
+        }
+    } else {
+        if at.loud.is_empty() {
+            eprintln!("warning: {e}");
+        }
+        at.loud.push(c.name.to_string());
+    }
+    at.unavailable.push(c.name.to_string());
+    Ok(())
+}
+
+/// Fails when no folder was asked anything, or when the API refused every
+/// folder that was asked, unless the purpose allows an empty read.
+fn ensure_answered(cx: &PullCx, out: &PullOut) -> Result<()> {
+    if out.asked == 0 && !cx.lenient && !cx.snippets_alone {
+        let bound: Vec<String> = cx.collections.iter().map(|c| bound_note(c)).collect();
+        bail!(
+            "none of the folders of this export has any of the selected collections, so \
+             nothing was asked for: {}",
+            bound.join(", ")
+        );
+    }
+    if out.asked > 0 && out.answered == 0 && (!cx.lenient || cx.only.is_empty()) && !cx.by_snippet {
+        bail!("the API lists no collection for any of the tenant's folders");
+    }
+    Ok(())
+}
+
 /// Lists the tenant's folders and every wanted collection for each selected
 /// one, canonicalized, then the same collections for every snippet the pull
 /// covers, as far as a snippet has them (`client::snippet_collections`):
@@ -660,229 +980,19 @@ pub fn pull(
         definitions.as_deref(),
         named,
     )?;
+    for (folder, dir) in selected.iter().zip(dirs) {
+        read_folder(client, &cx, &prep, &mut out, folder, dir)?;
+    }
+    ensure_answered(&cx, &out)?;
     let Prepared {
-        named,
         read_tenant,
         locked_snippets,
         shipped,
-        config_names,
         attached,
+        ..
     } = prep;
     let unwritten = shipped.as_ref().filter(|_| !lenient);
     let (by_snippet, snippets_alone) = (cx.by_snippet, cx.snippets_alone);
-    for (folder, dir) in selected.iter().zip(dirs) {
-        let name = &folder.name;
-        let shown = text::printable(name);
-        let mut unavailable = Vec::new();
-        // The refusals that get a warning for this folder: one for a
-        // collection the tenant does not serve at all is said once.
-        let mut loud: Vec<String> = Vec::new();
-        let mut rule_listings: BTreeMap<&str, Vec<(&'static str, Listed)>> = BTreeMap::new();
-        let was_held = |c: &Collection| {
-            previous.is_some_and(|p| {
-                p.may_hold(c.name)
-                    && p.folder(name)
-                        .is_some_and(|f| !f.unavailable.iter().any(|u| u == c.name))
-            })
-        };
-        // A collection that is bound to other folders is not asked here.
-        let served: Vec<&Collection> = collections
-            .iter()
-            .copied()
-            .filter(|c| c.serves(name))
-            .collect();
-        // A folder none of the selected collections is served for was not
-        // asked anything. It is no skipped folder: the manifest lists it,
-        // and it has no file and so no directory.
-        if served.is_empty() {
-            out.entries.push(FolderEntry {
-                name: name.clone(),
-                dir,
-                listed_as: folder.listed_as.clone(),
-                unavailable,
-            });
-            continue;
-        }
-        out.asked += 1;
-        let ahead: Vec<(&Collection, &str)> = served
-            .iter()
-            .map(|c| (*c, c.folder_query(name, folder.listed_as.as_deref())))
-            .collect();
-        client
-            .prefetch(&ahead)
-            .with_context(|| format!("export folder `{shown}`"))?;
-        for &c in &served {
-            eprint!("{verb} {shown}/{} ... ", c.name);
-            let asked = c.folder_query(name, folder.listed_as.as_deref());
-            let listed = if rulebase(c).is_some() {
-                let listings = rule_listings
-                    .entry(c.path)
-                    .or_insert_with(|| list_rulebases(client, c.path, asked));
-                match listings.iter().position(|(n, _)| *n == c.name) {
-                    Some(at) => listings.swap_remove(at).1,
-                    None => client
-                        .list_collection(c, asked)
-                        .map(|items| split_position(c, items)),
-                }
-            } else {
-                client.list_collection(c, asked).map(|items| Ok((items, 0)))
-            };
-            let is_marker = |item: &Value| snapshot::is_marker(&attached, item, name);
-            let devices;
-            let (items, position_note) = match listed {
-                Ok(Ok((mut items, inferred))) => {
-                    let dropped = drop_device_items(&mut items);
-                    devices = dropped.len();
-                    if descend && !dropped.is_empty() {
-                        out.device_scoped.push((name.to_string(), c.name, dropped));
-                    }
-                    if c.listed_folder_name {
-                        use_config_names(&mut items, &config_names);
-                    }
-                    // A marker has an id of its own, and nothing addresses it.
-                    match c.ordered {
-                        true => {
-                            let (markers, rules): (Vec<Value>, Vec<Value>) =
-                                items.iter().cloned().partition(|i| is_marker(i));
-                            out.ids.record(c.name, name, &rules);
-                            out.ids.record_markers(c.name, name, &markers);
-                        }
-                        false => out.ids.record(c.name, name, &items),
-                    }
-                    let inferred = inferred_rules(&items, inferred, &is_marker);
-                    // The settings a folder holds as its own are listed
-                    // with the snippet their inherited form comes from
-                    // (seen live): without that key they are the folder's
-                    // own object and no copy of the snippet's.
-                    if c.address == client::Address::Folder {
-                        let here = attached.get(name).map(Vec::as_slice).unwrap_or_default();
-                        items
-                            .iter_mut()
-                            .for_each(|item| snapshot::own_settings(item, name, here));
-                    }
-                    // An import hands a hash out as the placeholder, which
-                    // is what the listing's mask becomes too, so it does
-                    // not ask for one.
-                    if keep_secrets && !descend {
-                        read_secrets_by_id(client, c, &mut items, &mut out.secrets_read)
-                            .with_context(|| format!("export folder `{shown}`"))?;
-                    }
-                    if keep_secrets {
-                        for item in &mut items {
-                            snapshot::encode_listed_secrets(item, c.secrets);
-                        }
-                    }
-                    if let Some(keys) = out.keys_read.as_mut() {
-                        // What the export leaves out anyway is not asked.
-                        let shipped = |item: &Value| unwritten.is_some_and(|s| s.folder_item(item));
-                        keys.read(client, c, &mut items, &shipped)
-                            .with_context(|| format!("export folder `{shown}`"))?;
-                    }
-                    let mut items = snapshot::canonicalize_keeping(items, c, keep_secrets);
-                    if let Some(shipped) = unwritten {
-                        items.retain(|item| !shipped.folder_item(item));
-                    }
-                    (items, position_warning(c.name, &shown, inferred))
-                }
-                Ok(Err(e)) => {
-                    eprintln!("failed");
-                    return Err(e).with_context(|| format!("export folder `{shown}`"));
-                }
-                Err(e @ ClientError::FolderUnavailable { .. }) => {
-                    eprintln!("not available");
-                    if was_held(c) {
-                        return Err(e).with_context(|| {
-                            format!(
-                                "the snapshot in --out holds {}/{}, and the API does not list \
-                                 it for this folder now; the export stops and the previous \
-                                 snapshot is unchanged (export to another directory if the \
-                                 tenant no longer serves it)",
-                                shown, c.name
-                            )
-                        });
-                    }
-                    let nowhere = c.unserved
-                        && matches!(e, ClientError::FolderUnavailable { status: 404, .. });
-                    if nowhere {
-                        if out.unserved.insert(c.name) {
-                            eprintln!(
-                                "warning: the tenant does not serve {} (HTTP 404 for its \
-                                 path), so no folder has it",
-                                c.name
-                            );
-                        }
-                    } else {
-                        if loud.is_empty() {
-                            eprintln!("warning: {e}");
-                        }
-                        loud.push(c.name.to_string());
-                    }
-                    unavailable.push(c.name.to_string());
-                    continue;
-                }
-                Err(e) => {
-                    eprintln!("failed");
-                    return Err(e).with_context(|| format!("export folder `{shown}`"));
-                }
-            };
-            eprintln!("{}", items.len());
-            if let Some(w) = device_warning(&shown, c.name, devices) {
-                warn(&mut out.warnings, w);
-            }
-            if let Some(note) = position_note {
-                warn(&mut out.warnings, note);
-            }
-            if c.warns_without_content() {
-                if let Some(w) = content_warning(c, "", &items, purpose_noun, &is_marker) {
-                    warn(&mut out.warnings, w);
-                }
-            }
-            if c.ordered {
-                let names = items.iter().filter(|i| is_marker(i));
-                out.marked
-                    .extend(names.filter_map(|i| Some(i.get("name")?.as_str()?.to_string())));
-            }
-            out.files.push((dir.clone(), c.name, items));
-        }
-        // A folder that was refused everything is skipped. A collection
-        // the tenant does not serve at all is no refusal of the folder.
-        if !loud.is_empty() && unavailable.len() == served.len() {
-            if named.contains(name) && !lenient {
-                bail!(
-                    "folder `{shown}` was named with --folder, but the API lists no \
-                     collection for it"
-                );
-            }
-            eprintln!("warning: folder `{shown}` is skipped: the API lists no collection for it");
-            out.skipped_folders.push(name.clone());
-            continue;
-        }
-        if !loud.is_empty() {
-            eprintln!(
-                "warning: folder `{shown}` has no {}: the API does not list them for this \
-                 folder",
-                short_list(&loud)
-            );
-        }
-        out.answered += 1;
-        out.entries.push(FolderEntry {
-            name: name.clone(),
-            dir,
-            listed_as: folder.listed_as.clone(),
-            unavailable,
-        });
-    }
-    if out.asked == 0 && !lenient && !snippets_alone {
-        let bound: Vec<String> = collections.iter().map(|c| bound_note(c)).collect();
-        bail!(
-            "none of the folders of this export has any of the selected collections, so \
-             nothing was asked for: {}",
-            bound.join(", ")
-        );
-    }
-    if out.asked > 0 && out.answered == 0 && (!lenient || only.is_empty()) && !by_snippet {
-        bail!("the API lists no collection for any of the tenant's folders");
-    }
     // An export of snippets alone holds no folder, so it does not record
     // which folder has which snippet attached either.
     let recorded = match snippets_alone && !lenient {
