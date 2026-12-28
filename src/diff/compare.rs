@@ -1449,3 +1449,75 @@ fn diff_collection(
         }
     }
 }
+
+/// The position index of a `Loaded` after its keys changed.
+#[cfg(test)]
+mod reveff_index {
+    use super::*;
+    use crate::json::json;
+
+    fn loaded(side: &Snapshot, items: Vec<Value>) -> Loaded {
+        let place = Place {
+            folder: "Shared".to_string(),
+            collection: "security-rules",
+            scope: Scope::Folder,
+        };
+        side.load(items, &place, false, &mut Vec::new()).unwrap()
+    }
+
+    fn side() -> Snapshot {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/snap_a");
+        Snapshot::open(&dir).unwrap()
+    }
+
+    fn same_as_a_scan(l: &Loaded, keys: &[Key]) {
+        for key in keys {
+            let scanned = l.order.iter().position(|k| k == key).map(|i| i + 1);
+            let found = l.position(key, "Shared").map(|p| p.index);
+            assert_eq!(found, scanned, "{key:?}");
+        }
+    }
+
+    /// The copies of identical nameless rules get new numbers after the
+    /// index of their file was built; the places must follow.
+    #[test]
+    fn reveff_new_copy_numbers_drop_the_position_index() {
+        let side = side();
+        let (x, y) = (json!({"action": "allow"}), json!({"action": "deny"}));
+        let mut a = loaded(&side, vec![x.clone(), y.clone(), x.clone()]);
+        let mut b = loaded(&side, vec![y, x]);
+        let before: Vec<Key> = a.order.clone();
+        same_as_a_scan(&a, &before);
+        same_as_a_scan(&b, &before);
+        pair_copies(&mut a, &mut b);
+        assert_ne!(a.order, before, "the copies were renumbered");
+        let keys: Vec<Key> = before
+            .iter()
+            .chain(&a.order)
+            .chain(&b.order)
+            .cloned()
+            .collect();
+        same_as_a_scan(&a, &keys);
+        same_as_a_scan(&b, &keys);
+        for key in &a.order {
+            assert!(a.position(key, "Shared").is_some(), "{key:?}");
+        }
+    }
+
+    /// A renamed entry whose new key sorts elsewhere than its old one.
+    #[test]
+    fn reveff_a_renamed_entry_drops_the_position_index() {
+        let side = side();
+        let rule = |name: &str| json!({"name": name, "action": "allow"});
+        let mut l = loaded(&side, vec![rule("c"), rule("a"), rule("b")]);
+        let before: Vec<Key> = l.order.clone();
+        same_as_a_scan(&l, &before);
+        let mut new = before[1].clone();
+        new.object.name = Some("zz".to_string());
+        rename_entries(&mut l, &BTreeMap::from([(before[1].clone(), new.clone())]));
+        assert_eq!(l.position(&new, "Shared").map(|p| p.index), Some(2));
+        assert_eq!(l.position(&before[1], "Shared"), None);
+        let keys: Vec<Key> = before.iter().chain([&new]).cloned().collect();
+        same_as_a_scan(&l, &keys);
+    }
+}

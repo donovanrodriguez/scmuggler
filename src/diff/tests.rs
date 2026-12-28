@@ -6126,3 +6126,152 @@ mod position_index {
         }
     }
 }
+
+/// What a kept listing looks like follows the tenant secret settings of
+/// its side, for a tenant-level listing and for a folder listing.
+mod reveff_kept {
+    use super::*;
+
+    const TOKEN: &str = "token-of-the-receiver";
+    const HASH: &str = "$5$simsalt$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRS";
+
+    fn syslog() -> (&'static TenantApi, &'static TenantCollection) {
+        scope::TENANT_APIS
+            .iter()
+            .find_map(|api| {
+                let c = api
+                    .collections
+                    .iter()
+                    .find(|c| c.secrets.contains(&"destination.profileToken"))?;
+                Some((*api, c))
+            })
+            .expect("a collection with a token of its receiver")
+    }
+
+    fn side() -> Snapshot {
+        let (api, c) = syslog();
+        let user = json!({"name": "u", "folder": "Shared", "password": HASH});
+        let mut side = memory_of("m", "local-users", vec![user]);
+        side.manifest.secrets_kept = true;
+        side.manifest.tenant_secrets = true;
+        side.manifest.tenant = Some(vec![snapshot::TenantEntry {
+            api: api.name.to_string(),
+            collections: vec![c.name.to_string()],
+            unavailable: Vec::new(),
+        }]);
+        let Source::Memory(files) = &mut side.source else {
+            panic!("memory builds a snapshot in memory")
+        };
+        let profile = json!({"destination": {"displayName": "d", "profileToken": TOKEN}});
+        files.insert(
+            (snapshot::tenant_dir(api.name), c.name.to_string()),
+            vec![profile],
+        );
+        side.secrets_as(true)
+    }
+
+    fn token(side: &Snapshot) -> Value {
+        let (api, c) = syslog();
+        let listed = side.shared_tenant_listing(api, c).unwrap().unwrap();
+        let copy = side.tenant_listing(api, c).unwrap().unwrap();
+        assert_eq!(copy.len(), listed.len());
+        listed[0]["destination"]["profileToken"].clone()
+    }
+
+    fn password(side: &Snapshot) -> Value {
+        let listed = side.shared_listing("Shared", "local-users").unwrap();
+        listed.unwrap()[0]["password"].clone()
+    }
+
+    #[test]
+    fn reveff_a_tenant_listing_read_before_follows_tenant_secrets_as() {
+        let hidden = Value::from(snapshot::SECRET_PLACEHOLDER);
+        let side = side().tenant_secrets_as(false);
+        for _ in 0..2 {
+            assert_eq!(token(&side), hidden);
+            assert_eq!(password(&side), hidden);
+        }
+        let side = side.tenant_secrets_as(true);
+        for _ in 0..2 {
+            assert_eq!(token(&side), Value::from(TOKEN));
+            assert_eq!(password(&side), Value::from(HASH));
+        }
+        let side = side.tenant_secrets_as(false);
+        assert_eq!(token(&side), hidden);
+        assert_eq!(password(&side), hidden);
+    }
+
+    #[test]
+    fn reveff_a_tenant_listing_read_before_follows_tenant_secrets_sent() {
+        let side = side().tenant_secrets_as(true);
+        assert_eq!(token(&side), Value::from(TOKEN));
+        let side = side.tenant_secrets_sent(true);
+        for _ in 0..2 {
+            let sent = token(&side);
+            assert_ne!(sent, Value::from(TOKEN));
+            assert_eq!(snapshot::plain_text(&sent).as_deref(), Some(TOKEN));
+        }
+        let side = side.tenant_secrets_sent(false);
+        assert_eq!(token(&side), Value::from(TOKEN));
+    }
+
+    /// The values of the file of missing secrets are those of the handle
+    /// the side holds now: a listing read under an earlier handle is read
+    /// again, and the place is recorded in the new handle and no longer
+    /// in the old one.
+    #[test]
+    fn reveff_a_second_handle_of_missing_secrets_replaces_the_first() {
+        use std::sync::Arc;
+        let stored =
+            "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        let radius = json!({"name": "r", "folder": "Shared", "protocol": {"PAP": {}},
+            "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": stored}]});
+        let mut side = memory_of("m", "radius-server-profiles", vec![radius]);
+        side.manifest.secrets_kept = true;
+        let place = "Shared/radius-server-profiles/r/server[s1].secret".to_string();
+        let handle = |value: Option<&str>| {
+            Arc::new(MissingSecrets {
+                values: value
+                    .map(|v| (place.clone(), v.to_string()))
+                    .into_iter()
+                    .collect(),
+                foreign: true,
+                records: true,
+                ..Default::default()
+            })
+        };
+        let secret = |side: &Snapshot| {
+            let listed = side.shared_listing("Shared", "radius-server-profiles");
+            listed.unwrap().unwrap()[0]["server"][0]["secret"].clone()
+        };
+        let places = |of: &std::sync::Mutex<BTreeMap<String, String>>| -> Vec<String> {
+            of.lock().unwrap().keys().cloned().collect()
+        };
+        let first = handle(None);
+        let side = side.secrets_as(true).with_missing_secrets(first.clone());
+        assert_eq!(secret(&side), Value::from(snapshot::SECRET_PLACEHOLDER));
+        assert_eq!(places(&first.lacking), vec![place.clone()]);
+        let second = handle(Some("given"));
+        let side = side.with_missing_secrets(second.clone());
+        for _ in 0..2 {
+            assert_eq!(
+                snapshot::plain_text(&secret(&side)).as_deref(),
+                Some("given")
+            );
+        }
+        assert_eq!(places(&second.filled), vec![place.clone()]);
+        assert!(places(&second.lacking).is_empty());
+        assert!(places(&first.filled).is_empty());
+        // The copy a caller got is its own: a change of it is in no later
+        // listing.
+        let mut copy = side
+            .listing("Shared", "radius-server-profiles")
+            .unwrap()
+            .unwrap();
+        copy[0] = json!({"name": "changed"});
+        assert_eq!(
+            snapshot::plain_text(&secret(&side)).as_deref(),
+            Some("given")
+        );
+    }
+}
