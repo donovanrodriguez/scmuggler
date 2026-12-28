@@ -155,8 +155,9 @@ complete.
   certificate it creates without a key, when the snapshot uses that
   certificate for decryption, a TLS service profile, GlobalProtect cookies,
   or an IKE gateway and the command runs at a terminal, also with `--yes`.
-  With an empty answer, or without a terminal, the certificate is created
-  without its key.
+  What uses the certificate is written in the same run. With an empty
+  answer, or without a terminal, the certificate is created without its
+  key and what needs the key is left out.
 - **Local user passwords.** The API never returns a password, so an import
   gives each local user it creates a new random password and names the file
   it wrote them to. Hand the passwords out or reset them, and delete the
@@ -186,6 +187,10 @@ complete.
 - **Access.** Each tenant needs a service account whose role covers what
   you move, and the target tenant needs the licenses for the products in
   the snapshot.
+- **Mobile Users setup.** Run through the initial Mobile Users setup in
+  the target tenant in SCM before the import. Until then the tenant has no Mobile Users
+  infrastructure settings and locations, and the ones in the snapshot
+  have nowhere to go.
 - **Folders and firewalls.** The Prisma Access folders exist only once the
   product is set up, and firewalls are onboarded and moved into their
   folders in SCM.

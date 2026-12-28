@@ -1,0 +1,25 @@
+{
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-00000000a001",
+      "name": "example-ha-interfaces",
+      "folder": "Shared",
+      "description": "Example",
+      "ha1": {
+        "port": "management",
+        "encryption": {
+          "enabled": false
+        },
+        "monitor_hold_time": 3000
+      },
+      "ha2": {
+        "port": "$example-ha2",
+        "ip_address": "192.0.2.1",
+        "netmask": "255.255.255.252"
+      }
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

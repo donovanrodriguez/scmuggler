@@ -496,6 +496,8 @@ pub struct Snapshot {
     /// the other side (`covered_by`): a folder of these that it lacks was in
     /// its scope, so it is not in its tenant, and not merely not exported.
     covered_below: BTreeSet<String>,
+    /// The collections a tenant side was found not to serve at all.
+    unserved: BTreeSet<&'static str>,
     /// For a tenant side read for an import, the items scoped to a device
     /// that the folder listings held (`Pulled::device_scoped`). No
     /// comparison sees them; the import's delete check does.
@@ -542,6 +544,25 @@ pub struct MissingSecrets {
     pub lacking: std::sync::Mutex<BTreeMap<String, String>>,
     /// The places that got their value from the file, with the label.
     pub filled: std::sync::Mutex<BTreeMap<String, String>>,
+    /// The certificates that got their private key from a file in this
+    /// run, by container and name: the plan is made again with them, so
+    /// that what uses such a certificate is written in the same run.
+    pub(crate) keyed: std::sync::Mutex<BTreeSet<(String, String)>>,
+}
+
+impl MissingSecrets {
+    /// Records that the certificate `name` of `container` got its private
+    /// key from a file in this run.
+    pub fn key_from_file(&self, container: &str, name: &str) {
+        let mut keyed = self.keyed.lock().unwrap_or_else(|e| e.into_inner());
+        keyed.insert((container.to_string(), name.to_string()));
+    }
+
+    /// The certificates that got their key from a file, by container and
+    /// name.
+    pub fn keys_from_files(&self) -> BTreeSet<(String, String)> {
+        self.keyed.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 /// The keys of the tenant-level objects of one API a side left out, by
@@ -640,6 +661,7 @@ impl Snapshot {
             missing: None,
             root: None,
             filter_children,
+            unserved: BTreeSet::new(),
             covered_below: BTreeSet::new(),
             device_scoped: Vec::new(),
         })
@@ -680,6 +702,12 @@ impl Snapshot {
     pub fn with_missing_secrets(mut self, missing: std::sync::Arc<MissingSecrets>) -> Snapshot {
         self.missing = Some(missing);
         self
+    }
+
+    /// True when this side is a tenant that does not serve `collection`
+    /// at all, so that it holds no object of it anywhere.
+    pub fn does_not_serve(&self, collection: &str) -> bool {
+        self.unserved.contains(collection)
     }
 
     /// How this side hands out the secrets no request can carry, when an
@@ -922,6 +950,7 @@ impl Snapshot {
             lookup_only: BTreeSet::new(),
             filter_children: false,
             covered_below: BTreeSet::new(),
+            unserved: pulled.unserved,
             shown: printable(shown),
             manifest: pulled.manifest,
             source: Source::Memory(
@@ -1386,6 +1415,7 @@ impl Snapshot {
             root,
             filter_children: self.filter_children,
             covered_below: BTreeSet::new(),
+            unserved: self.unserved,
             device_scoped: self.device_scoped,
         })
     }
@@ -1411,6 +1441,15 @@ impl Snapshot {
             items
                 .iter_mut()
                 .for_each(|item| snapshot::own_settings(item, &entry.name, attached));
+        }
+        // What an export strips at a path today is no part of an older
+        // snapshot either. A converted snapshot keeps it, so that a plan
+        // can say what it does not write.
+        let strip = client::collection_named(name).map_or(&[][..], |(_, c)| c.strip);
+        if let (None, Some(items)) = (&self.manifest.converted_from, held.as_mut()) {
+            items
+                .iter_mut()
+                .for_each(|item| snapshot::strip_nested(item, strip));
         }
         Ok(held.map(|items| self.handed_out(name, &entry.name, items)))
     }
@@ -1649,6 +1688,12 @@ impl Snapshot {
         }
         if !self.serves(c, folder) {
             return Ok(Have::Unserved);
+        }
+        // A tenant that does not serve the collection at all holds no
+        // object of it, which is something known: what the other side
+        // holds there is a difference.
+        if self.does_not_serve(c.name) {
+            return Ok(Have::Items(Loaded::default()));
         }
         if entry.unavailable.iter().any(|u| u == c.name) {
             return Ok(Have::Not(NoData::Refused));
@@ -2687,6 +2732,15 @@ pub fn compare_selected(
                 (Have::Moved(_), _) | (_, Have::Moved(_)) => continue,
                 (Have::Unserved, _) | (_, Have::Unserved) => continue,
                 (Have::Not(_), Have::Not(_)) => continue,
+                // A snapshot of a tenant that does not serve a collection
+                // records it as refused for every folder. Against a side
+                // that holds nothing there, there is nothing to say.
+                (Have::Not(NoData::Refused), Have::Items(held))
+                | (Have::Items(held), Have::Not(NoData::Refused))
+                    if c.unserved && held.order.is_empty() =>
+                {
+                    continue
+                }
                 (Have::Not(no), Have::Items(_)) => {
                     lacking(&mut items, no, Which::A);
                     continue;
@@ -4122,6 +4176,10 @@ fn compare_tenant(
                     (items_a, items_b)
                 }
             };
+            let items_b = match a.manifest.tsg_id == b.manifest.tsg_id {
+                true => items_b,
+                false => same_but_files(c, &items_a, items_b),
+            };
             let la = a.load(items_a, &place, false, warnings)?;
             let lb = b.load(items_b, &place, false, warnings)?;
             diff_collection(&place, &la, &lb, (false, false), items);
@@ -4489,6 +4547,42 @@ fn diff_order(place: &Place, a: &Loaded, b: &Loaded, items: &mut Vec<Item>) {
         before,
         after,
     });
+}
+
+/// The items of the second side, where an object that differs from the
+/// first side's object of its key only in the ids of uploaded files
+/// (`scope::Asset`) is that object. Each tenant gives an uploaded file an
+/// id of its own and never gives the file back, so between two tenants
+/// such ids say nothing: a file in the same place on both sides is no
+/// difference. A place that only one side fills is one.
+fn same_but_files(c: &TenantCollection, first: &[Value], second: Vec<Value>) -> Vec<Value> {
+    if c.assets.is_empty() {
+        return second;
+    }
+    let by_key: BTreeMap<String, &Value> = first
+        .iter()
+        .filter_map(|v| Some((c.key_of(v)?, v)))
+        .collect();
+    let places =
+        |v: &Value| -> Vec<String> { c.assets_of(v).into_iter().map(|(at, ..)| at).collect() };
+    second
+        .into_iter()
+        .map(|item| {
+            let twin = c.key_of(&item).and_then(|key| by_key.get(&key).copied());
+            match twin {
+                Some(twin)
+                    if *twin != item
+                        && !c.holds_no_id_at_a_file(twin)
+                        && !c.holds_no_id_at_a_file(&item)
+                        && places(twin) == places(&item)
+                        && c.without_assets(twin) == c.without_assets(&item) =>
+                {
+                    twin.clone()
+                }
+                _ => item,
+            }
+        })
+        .collect()
 }
 
 /// The secret paths of the collection of `place`. Whatever a printed
@@ -5746,6 +5840,7 @@ mod tests {
                 warnings: Vec::new(),
                 tenant_warnings: Vec::new(),
                 refused_parents: Vec::new(),
+                unserved: Default::default(),
                 left_out: Default::default(),
             },
         )
@@ -8110,6 +8205,7 @@ mod tests {
                     warnings: Vec::new(),
                     tenant_warnings: Vec::new(),
                     refused_parents: Vec::new(),
+                    unserved: Default::default(),
                     left_out: Default::default(),
                 },
             )
@@ -8348,6 +8444,7 @@ mod tests {
                     warnings: Vec::new(),
                     tenant_warnings: Vec::new(),
                     refused_parents: Vec::new(),
+                    unserved: Default::default(),
                     left_out: Default::default(),
                 },
             )
@@ -10281,6 +10378,52 @@ mod tests {
     mod item_27 {
         use super::*;
         use crate::scope::fixtures;
+
+        /// Item 77: between two tenants the id of an uploaded file says
+        /// nothing, so a rule that has a file in the same place on both
+        /// sides is no difference. A place only one side fills is one, and
+        /// so is any other difference.
+        #[test]
+        fn item77_a_file_in_the_same_place_is_no_difference_between_two_tenants() {
+            let c = crate::scope::api("browser")
+                .unwrap()
+                .collections
+                .iter()
+                .find(|c| c.name == "customization-policy")
+                .unwrap();
+            let rule = |logo: Option<&str>, description: &str| {
+                let mut controls = crate::json::Map::new();
+                if let Some(logo) = logo {
+                    controls.insert("companyLogoId".to_string(), Value::from(logo));
+                }
+                json!({
+                    "name": "branding", "type": "Rule", "description": description,
+                    "controls": {"branding": (Value::Object(controls))},
+                })
+            };
+            let first = vec![rule(Some("id-of-a"), "x")];
+            let same = same_but_files(c, &first, vec![rule(Some("id-of-b"), "x")]);
+            assert_eq!(same, first);
+            for other in [rule(None, "x"), rule(Some("id-of-b"), "y")] {
+                let kept = same_but_files(c, &first, vec![other.clone()]);
+                assert_eq!(kept, [other]);
+            }
+            // The planner's own form in the place of an id is never a twin.
+            let path = json!({
+                "name": "branding", "type": "Rule", "description": "x",
+                "controls": {"branding": {"companyLogoId": {"path": "/p", "sha256": "00"}}},
+            });
+            assert_eq!(same_but_files(c, &first, vec![path.clone()]), [path]);
+            // A collection without such files is left as it is.
+            let tags = crate::scope::api("browser")
+                .unwrap()
+                .collections
+                .iter()
+                .find(|c| c.name == "tags")
+                .unwrap();
+            let b = vec![json!({"name": "branding", "x": 1})];
+            assert_eq!(same_but_files(tags, &first, b.clone()), b);
+        }
 
         #[test]
         fn a_snapshot_of_the_apis_of_item_27_diffs_clean_and_a_change_shows_by_name() {

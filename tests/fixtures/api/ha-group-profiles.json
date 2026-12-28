@@ -1,0 +1,22 @@
+{
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-00000000a002",
+      "name": "example-ha-group",
+      "folder": "Shared",
+      "description": "Example",
+      "election_option": {
+        "preemptive": true,
+        "heartbeat_backup": false,
+        "device_priority": "100"
+      },
+      "peer_ip": "192.0.2.2",
+      "mode": {
+        "active_passive": {}
+      }
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

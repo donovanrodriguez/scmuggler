@@ -56,6 +56,8 @@ these ways, and scmuggler handles each as the table says.
 | Identity and decryption | `authentication-portals`, `ssl-decryption-settings` (written by folder), `url-admin-override` (an update deletes the settings and creates them again) | settings object per folder |
 | Device context | `device-context-segments`, `device-context-segment-association` | named objects per folder |
 | Routing | `route-access-lists`, `route-prefix-lists` | named objects per folder |
+| High availability | `ha-interface-profiles`, `ha-group-profiles`, `ha-monitoring-profiles`, `ha-templates` | named objects per folder. A tenant that does not serve the interface profiles yet is exported without them, with one warning. HA pairs are not read, because a pair names its two firewalls |
+| VM-Series | `steering-rules` | named objects per folder; a tenant that does not serve them yet is exported without them, with one warning |
 | Threat signatures | `anti-spyware-signatures`, and on request `vulnerability-protection-signatures` | identified by `threat_id`; the predefined vulnerability signatures are left out |
 | Prisma Access, folder `Remote Networks` | `remote-networks`, `sites`, `bandwidth-allocations` (written by name) | named objects |
 | Prisma Access, folder `Service Connections` | `service-connections`, `service-connection-groups`, `traffic-steering-rules` (ordered), `bgp-routing` (one object, replaced whole) | named objects and one settings object |

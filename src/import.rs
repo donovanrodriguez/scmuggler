@@ -1274,6 +1274,11 @@ fn plan_pass(
     held_back: &HeldBack,
 ) -> Result<(Plan, HeldBack)> {
     let mut risky = HeldBack::default();
+    // The certificates that got a private key from a file in this run.
+    let keys_from_files = snap
+        .missing_secrets()
+        .map(diff::MissingSecrets::keys_from_files)
+        .unwrap_or_default();
     // The creates of this pass that are not planned because another object
     // holds their value or because they name such a create, each with the
     // reason as a note says it. What names one of them is held back.
@@ -2245,6 +2250,16 @@ fn plan_pass(
             ));
             continue;
         }
+        // The path of such a collection answers HTTP 404 in this tenant
+        // (`ScmClient::serves`), so a write to it would stop an apply.
+        if kind != Kind::Delete && live.does_not_serve(c.name) {
+            note_once(format!(
+                "{label}: the tenant does not serve {} (its path answers HTTP 404), so the \
+                 object cannot be written there; not planned",
+                c.name
+            ));
+            continue;
+        }
         if let (Kind::Create, Some(why)) = (kind, c.no_create) {
             note_once(format!(
                 "{label}: the tenant holds no such object, and {why}; not planned"
@@ -2587,6 +2602,22 @@ fn plan_pass(
                 if is_stub(c, value) {
                     note_once(stub_note("created"));
                     continue;
+                }
+                // A snapshot that an older version converted can hold
+                // config in a place no request stores (the decryption
+                // exclusions inside the decryption settings). The create
+                // goes out without it, and the plan says so.
+                if snap.manifest().converted_from.is_some() {
+                    for key in c.strip.iter().filter(|k| k.contains('.')) {
+                        if snapshot::holds_strip_key(value, key) {
+                            note_once(format!(
+                                "{label}: its `{key}` is not written, because a request does \
+                                 not store it. This snapshot was converted by an older \
+                                 version of scmuggler; convert the Panorama config again to \
+                                 get that config as objects of its own"
+                            ));
+                        }
+                    }
                 }
                 // A snippet has one list of rules per rulebase path.
                 if let Some((own, other)) = rulebases(c).filter(|_| !in_snippet) {
@@ -3112,18 +3143,25 @@ fn plan_pass(
             ));
         }
         for folder in &live.manifest().folders {
-            if folder.unavailable.len() > MANY_UNAVAILABLE {
+            // A collection the tenant was found not to serve at all holds
+            // no object anywhere, so nothing of it names a deleted object.
+            let unlisted: Vec<&String> = folder
+                .unavailable
+                .iter()
+                .filter(|c| !live.does_not_serve(c))
+                .collect();
+            if unlisted.len() > MANY_UNAVAILABLE {
                 notes.push(format!(
                     "{}: {} did not list {} collections for this folder ({}, and others), \
                      {unchecked}",
                     printable(&folder.name),
                     live.shown(),
-                    folder.unavailable.len(),
-                    printable(&folder.unavailable[0]),
+                    unlisted.len(),
+                    printable(unlisted[0]),
                 ));
                 continue;
             }
-            for collection in &folder.unavailable {
+            for collection in unlisted {
                 notes.push(format!(
                     "{}/{}: {} did not list it, {unchecked}",
                     printable(&folder.name),
@@ -3612,10 +3650,22 @@ fn plan_pass(
                         continue;
                     };
                     let of = |side: &Snapshot| -> Result<Option<Value>> {
+                        // The folder's own certificate of the name is the
+                        // one a name resolves to there, before a copy from
+                        // a folder above or a snippet.
+                        let own = |v: &Value| {
+                            v.get("snippet").is_none()
+                                && v.get("folder").and_then(Value::as_str) == Some(&at.folder)
+                        };
                         Ok(listing_of(side, &at.folder, t)?.and_then(|items| {
+                            let named =
+                                |v: &&Value| v.get("name").and_then(Value::as_str) == Some(name);
                             items
-                                .into_iter()
-                                .find(|v| v.get("name").and_then(Value::as_str) == Some(name))
+                                .iter()
+                                .filter(named)
+                                .find(|v| own(v))
+                                .or_else(|| items.iter().find(named))
+                                .cloned()
                         }))
                     };
                     // The tenant did not list this collection for the
@@ -3630,21 +3680,45 @@ fn plan_pass(
                         matches!(v.get("ca"), Some(Value::Bool(true)))
                             || v.get("ca").and_then(Value::as_str) == Some("true")
                     };
+                    // A key the user gave from a file in this run counts
+                    // like a key of the snapshot.
+                    let home = |v: &Value| match v.get("snippet").and_then(Value::as_str) {
+                        Some(snippet) => snippet_key(snippet),
+                        None => v
+                            .get("folder")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&at.folder)
+                            .to_string(),
+                    };
+                    let from_file =
+                        |v: &Value| keys_from_files.contains(&(home(v), name.to_string()));
+                    let has_key = |v: &Value| {
+                        v.get(keyed.key).is_some_and(|k| k.as_str().is_some()) || from_file(v)
+                    };
                     keyless |= match (of(live)?, of(snap)?) {
+                        // The snapshot's certificate of the name is another
+                        // object than the one the tenant lists there (an
+                        // override of a copy from above): the plan creates
+                        // it, with the key the snapshot or a file gives.
+                        (Some(theirs), Some(ours)) if home(&theirs) != home(&ours) => {
+                            !has_key(&ours)
+                        }
                         // The tenant's read says that a certificate has no
                         // key only when it asked for the keys.
                         (Some(theirs), ours) => {
                             // A key of the snapshot is added by this plan.
-                            let given = ours.is_some_and(|v| {
-                                v.get(keyed.key).is_some_and(|k| k.as_str().is_some())
-                            });
+                            // The name resolves to the snapshot's
+                            // certificate once the plan is applied, and
+                            // to the tenant's where the snapshot has none.
+                            let given = match &ours {
+                                Some(ours) => has_key(ours),
+                                None => from_file(&theirs),
+                            };
                             theirs.get(keyed.key) == Some(&Value::Null) && !ca(&theirs) && !given
                         }
                         // The plan creates it from the snapshot, without a
                         // key when the snapshot holds none.
-                        (None, Some(ours)) => {
-                            !ours.get(keyed.key).is_some_and(|k| k.as_str().is_some())
-                        }
+                        (None, Some(ours)) => !has_key(&ours),
                         (None, None) => false,
                     };
                 }
@@ -3681,7 +3755,9 @@ fn plan_pass(
                 in_snapshot |= snapshot_names[&place]
                     .as_ref()
                     .is_some_and(|names| names.contains(name));
-                tenant_read &= has_listing(&before_names, &at.folder, t);
+                // A tenant that does not serve the collection holds no
+                // object of it, which is as good as a listing.
+                tenant_read &= has_listing(&before_names, &at.folder, t) || live.does_not_serve(t);
             }
             let resolves = reference
                 .to
@@ -8660,6 +8736,11 @@ pub fn run_saving(
     };
     let supplied =
         supply_keys(&mut plan, &snap, asked, notices).context("nothing was sent to the tenant")?;
+    if supplied > 0 {
+        plan = with_keys_given(plan, &given, || {
+            plan_with(&live, &snap, &ids, &tree, scope, over)
+        })?;
+    }
     // A key the user gave in this run, and what `convert` read from a
     // Panorama config, is sent also for a snapshot that says nothing of
     // secrets: a converted side hands out only what `convert` writes.
@@ -9454,6 +9535,54 @@ fn supply_keys<'x>(
     Ok(supplied)
 }
 
+/// The plan made again now that `plan` holds private keys from files: the
+/// certificates with such a key are recorded in `given`, so `replan`
+/// leaves in what uses them, and the bodies with the keys go into the new
+/// plan. Without this what uses such a certificate waited for a second
+/// run.
+fn with_keys_given(
+    plan: Plan,
+    given: &diff::MissingSecrets,
+    replan: impl FnOnce() -> Result<Plan>,
+) -> Result<Plan> {
+    let mut bodies = BTreeMap::new();
+    for op in plan.ops {
+        let (Op::Create { at, body } | Op::Update { at, body, .. }) = op else {
+            continue;
+        };
+        let keyed = match at.tenant {
+            Some(_) => None,
+            None => client::collection_named(at.collection).and_then(|(_, c)| c.keyed),
+        };
+        let from_file = keyed.is_some_and(|k| {
+            body.get(k.passphrase)
+                .is_some_and(|v| snapshot::supplied_text(v).is_some())
+        });
+        if from_file {
+            given.key_from_file(&at.folder, &at.name);
+            bodies.insert((at.folder, at.collection, at.name), body);
+        }
+    }
+    let mut plan = replan()?;
+    for op in &mut plan.ops {
+        let (Op::Create { at, body } | Op::Update { at, body, .. }) = op else {
+            continue;
+        };
+        if let Some(with_key) = bodies.remove(&(at.folder.clone(), at.collection, at.name.clone()))
+        {
+            *body = with_key;
+        }
+    }
+    if !bodies.is_empty() {
+        bail!(
+            "the plan changed after the key files were read: {} certificate(s) with a key from \
+             a file are no longer written; nothing was sent to the tenant",
+            bodies.len()
+        );
+    }
+    Ok(plan)
+}
+
 /// A new random password in the form `snapshot::new_password` makes.
 fn fresh_password() -> String {
     let mut random = [0u8; 16];
@@ -10181,6 +10310,7 @@ mod tests {
             warnings: Vec::new(),
             tenant_warnings: Vec::new(),
             refused_parents: Vec::new(),
+            unserved: Default::default(),
             left_out: Default::default(),
         };
         (Snapshot::pulled(shown, pulled), ids)
@@ -10257,6 +10387,7 @@ mod tests {
                 warnings: Vec::new(),
                 tenant_warnings: Vec::new(),
                 refused_parents: Vec::new(),
+                unserved: Default::default(),
                 left_out: Default::default(),
             },
         )
@@ -12375,6 +12506,38 @@ mod tests {
                  the 2 object(s) to delete were not checked",
             ]
         );
+    }
+
+    /// Security review of item 76. A manifest records that a collection
+    /// was not listed for a folder and not why. A collection that carries
+    /// the `unserved` flag can be unavailable for one folder for another
+    /// reason (a folder refusal, a 404 that came after other folders
+    /// listed objects), and its objects can carry tags and name variables,
+    /// so a plan with a delete still says that it was not checked.
+    #[test]
+    fn rev76_sec_a_delete_still_notes_an_unread_collection_that_may_be_unserved() {
+        let mut target = manifest("tsg-lab", &["All", "Half"]);
+        target.folders[1].unavailable = vec![
+            "steering-rules".to_string(),
+            "ha-interface-profiles".to_string(),
+        ];
+        let (live_side, ids) = side_with(
+            "tenant:lab",
+            target,
+            vec![("All", "tags", vec![tag(1, "old", "All")])],
+        );
+        let (snap, _) = side_with("snap", manifest("tsg-src", &["All", "Half"]), Vec::new());
+        let plan = plan(&live_side, &snap, &ids, &chain(&live_side)).unwrap();
+        assert_eq!(brief(&plan), ["delete All/tags/old"]);
+        for collection in ["steering-rules", "ha-interface-profiles"] {
+            assert!(
+                plan.notes.iter().any(|n| n.starts_with(&format!(
+                    "Half/{collection}: tenant:lab did not list it, so references from it"
+                ))),
+                "no note about {collection}: {:?}",
+                plan.notes
+            );
+        }
     }
 
     /// Nothing refers to anything here, so only the fixed order decides:
@@ -26496,6 +26659,7 @@ mod tests {
                     warnings: Vec::new(),
                     tenant_warnings: Vec::new(),
                     refused_parents: Vec::new(),
+                    unserved: Default::default(),
                     left_out: Default::default(),
                 };
                 (Snapshot::pulled(shown, pulled), ids)
@@ -37155,6 +37319,7 @@ mod tests {
                 warnings: Vec::new(),
                 tenant_warnings: Vec::new(),
                 refused_parents: Vec::new(),
+                unserved: Default::default(),
                 left_out: Default::default(),
             };
             (Snapshot::pulled(shown, pulled), ids)
@@ -37555,6 +37720,7 @@ mod tests {
                 warnings: Vec::new(),
                 tenant_warnings: Vec::new(),
                 refused_parents: Vec::new(),
+                unserved: Default::default(),
                 left_out: Default::default(),
             };
             let wanted = Snapshot::pulled("snap", pulled);
@@ -37628,6 +37794,7 @@ mod tests {
                 warnings: Vec::new(),
                 tenant_warnings: Vec::new(),
                 refused_parents: Vec::new(),
+                unserved: Default::default(),
                 left_out: Default::default(),
             };
             (Snapshot::pulled(shown, pulled), ids)
@@ -37786,6 +37953,7 @@ mod tests {
                     warnings: Vec::new(),
                     tenant_warnings: Vec::new(),
                     refused_parents: Vec::new(),
+                    unserved: Default::default(),
                     left_out: Default::default(),
                 };
                 (Snapshot::pulled(shown, pulled), ids)
@@ -38600,6 +38768,512 @@ mod tests {
                     _ => None,
                 })
                 .unwrap()
+        }
+
+        /// Item 76: a key file given at the prompt counts in the same run.
+        /// The profile that uses the certificate was held back while the
+        /// certificate had no key, and is planned once the key is there.
+        #[test]
+        fn item76_what_uses_a_certificate_is_written_in_the_run_that_gets_its_key() {
+            let dir = Scratch::new("keys76-same-run");
+            let path = file(&dir, "trust.key", PLAIN);
+            let f = "Shared";
+            let cert = |n: u32, name: &str| with(named(n, name, f), json!({"public_key": PEM}));
+            let files: Files = vec![
+                (f, "certificates", vec![cert(1, "trust")]),
+                (
+                    f,
+                    "tls-service-profiles",
+                    vec![
+                        json!({"id": (id(3)), "name": "tls", "folder": f, "certificate": "trust"}),
+                    ],
+                ),
+            ];
+            let given = std::sync::Arc::new(diff::MissingSecrets {
+                records: true,
+                ..Default::default()
+            });
+            let wanted = snap(&[f], files).with_missing_secrets(given.clone());
+            let tenant = live(
+                &[f],
+                vec![
+                    (f, "certificates", Vec::new()),
+                    (f, "tls-service-profiles", Vec::new()),
+                ],
+            );
+            let tls = "create Shared/tls-service-profiles/tls".to_string();
+            let mut plan = planned(&tenant, &wanted);
+            assert!(!brief(&plan).contains(&tls), "{:?}", brief(&plan));
+            // Without a key from a file a second plan is the same.
+            let same = with_keys_given(planned(&tenant, &wanted), &given, || {
+                Ok(planned(&tenant, &wanted))
+            })
+            .unwrap();
+            assert!(!brief(&same).contains(&tls), "{:?}", brief(&same));
+            let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new()).unwrap();
+            assert_eq!(got, 1);
+            let plan = with_keys_given(plan, &given, || Ok(planned(&tenant, &wanted))).unwrap();
+            assert_eq!(
+                brief(&plan),
+                ["create Shared/certificates/trust".to_string(), tls]
+            );
+            assert_eq!(body_of(&plan, "trust")["private_key"], PLAIN);
+            assert!(
+                !plan
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("without its private key")),
+                "{:?}",
+                plan.notes
+            );
+        }
+
+        /// Second review of item 76. The tenant lists, for the folder, the
+        /// certificate of the folder above, which has its key. The snapshot
+        /// gives the folder a certificate of its own under that name,
+        /// without a key, and the plan creates it. Once it is there the
+        /// name resolves to the folder's own certificate, so the profile
+        /// that needs the key would be refused and the apply would stop:
+        /// the profile is held back like any other user of a certificate
+        /// the plan creates without a key.
+        #[test]
+        fn rev76b_what_uses_an_override_created_without_a_key_is_held_back() {
+            let cert =
+                |n: u32, folder: &str| with(named(n, "trust", folder), json!({"public_key": PEM}));
+            let files: Files = vec![
+                ("All", "certificates", vec![cert(1, "All")]),
+                (
+                    "Shared",
+                    "certificates",
+                    vec![cert(1, "All"), cert(2, "Shared")],
+                ),
+                (
+                    "Shared",
+                    "tls-service-profiles",
+                    vec![json!({"id": (id(3)), "name": "tls", "folder": "Shared",
+                                "certificate": "trust"})],
+                ),
+            ];
+            let wanted = snap(&["All", "Shared"], files);
+            let above = with(cert(1, "All"), json!({"private_key": PLAIN}));
+            let tenant = live(
+                &["All", "Shared"],
+                vec![
+                    ("All", "certificates", vec![above.clone()]),
+                    ("Shared", "certificates", vec![above]),
+                    ("Shared", "tls-service-profiles", Vec::new()),
+                ],
+            );
+            let plan = planned(&tenant, &wanted);
+            let ops = brief(&plan);
+            assert!(
+                ops.contains(&"create Shared/certificates/trust".to_string()),
+                "{ops:?}"
+            );
+            assert!(
+                !ops.contains(&"create Shared/tls-service-profiles/tls".to_string()),
+                "the profile is written for the keyless certificate its folder gets: {ops:?}"
+            );
+        }
+
+        /// Security review of item 76.
+        mod rev76_sec {
+            use super::*;
+
+            fn given() -> std::sync::Arc<diff::MissingSecrets> {
+                std::sync::Arc::new(diff::MissingSecrets {
+                    records: true,
+                    ..Default::default()
+                })
+            }
+
+            fn cert(n: u32, name: &str, folder: &str) -> Value {
+                with(named(n, name, folder), json!({"public_key": PEM}))
+            }
+
+            fn tls(n: u32, name: &str, folder: &str, certificate: &str) -> Value {
+                json!({"id": (id(n)), "name": (name), "folder": (folder),
+                       "certificate": (certificate)})
+            }
+
+            /// The answers for the key questions in plan order: `path` for
+            /// the certificate labelled `label`, an empty line for the rest.
+            fn answers(plan: &Plan, label: &str, path: &std::path::Path) -> String {
+                plan.ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        Op::Create { at, .. } | Op::Update { at, .. }
+                            if at.collection == "certificates" =>
+                        {
+                            Some(match target_label(at) == label {
+                                true => format!("{}\n", path.display()),
+                                false => "\n".to_string(),
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            /// Control: a snapshot holds a passphrase in the runtime form of a
+            /// key from a file for a certificate the user gave no key for. Once
+            /// the user gives a key for another certificate, that one must
+            /// not count as keyed: what uses it would go out for a
+            /// certificate without a key.
+            #[test]
+            fn rev76_sec_ok_a_passphrase_form_in_a_snapshot_is_no_key_from_a_file() {
+                let dir = Scratch::new("rev76-sec-typed-form");
+                let path = file(&dir, "trust.key", PLAIN);
+                let f = "Shared";
+                let evil = with(
+                    cert(2, "evil", f),
+                    json!({"passphrase": (snapshot::supplied("typed"))}),
+                );
+                let files: Files = vec![
+                    (f, "certificates", vec![cert(1, "trust", f), evil]),
+                    (
+                        f,
+                        "tls-service-profiles",
+                        vec![tls(3, "tls", f, "trust"), tls(4, "tls2", f, "evil")],
+                    ),
+                ];
+                let given = given();
+                let wanted = snap(&[f], files).with_missing_secrets(given.clone());
+                let tenant = live(
+                    &[f],
+                    vec![
+                        (f, "certificates", Vec::new()),
+                        (f, "tls-service-profiles", Vec::new()),
+                    ],
+                );
+                let mut plan = planned(&tenant, &wanted);
+                let typed = answers(&plan, "Shared/certificates/trust", &path);
+                let mut input = std::io::Cursor::new(typed);
+                let got =
+                    supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new()).unwrap();
+                assert_eq!(got, 1);
+                let plan = with_keys_given(plan, &given, || Ok(planned(&tenant, &wanted))).unwrap();
+                assert!(
+                    !brief(&plan).contains(&"create Shared/tls-service-profiles/tls2".to_string()),
+                    "{:?}",
+                    brief(&plan)
+                );
+                assert!(!given
+                    .keyed
+                    .lock()
+                    .unwrap()
+                    .contains(&(f.to_string(), "evil".to_string())));
+            }
+
+            /// The key the user gave is for the certificate of `All`. The
+            /// folder below holds its own certificate of that name without
+            /// a key, in the tenant and in the snapshot, and the snapshot's
+            /// listing of that folder also holds the copy from above. The
+            /// profile of the folder below uses the folder's own
+            /// certificate, so it stays held back.
+            #[test]
+            fn rev76_sec_a_key_for_the_certificate_above_is_no_key_for_the_override_below() {
+                let dir = Scratch::new("rev76-sec-override");
+                let path = file(&dir, "trust.key", PLAIN);
+                let files: Files = vec![
+                    ("All", "certificates", vec![cert(1, "trust", "All")]),
+                    (
+                        "Shared",
+                        "certificates",
+                        vec![cert(1, "trust", "All"), cert(2, "trust", "Shared")],
+                    ),
+                    (
+                        "Shared",
+                        "tls-service-profiles",
+                        vec![tls(3, "tls", "Shared", "trust")],
+                    ),
+                ];
+                let given = given();
+                let wanted = snap(&["All", "Shared"], files).with_missing_secrets(given.clone());
+                let own = with(cert(2, "trust", "Shared"), json!({"private_key": null}));
+                let tenant = live(
+                    &["All", "Shared"],
+                    vec![
+                        ("All", "certificates", Vec::new()),
+                        ("Shared", "certificates", vec![own]),
+                        ("Shared", "tls-service-profiles", Vec::new()),
+                    ],
+                );
+                let tls = "create Shared/tls-service-profiles/tls".to_string();
+                let mut plan = planned(&tenant, &wanted);
+                assert_eq!(brief(&plan), ["create All/certificates/trust"]);
+                let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+                let got =
+                    supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new()).unwrap();
+                assert_eq!(got, 1);
+                let plan = with_keys_given(plan, &given, || Ok(planned(&tenant, &wanted))).unwrap();
+                assert!(
+                    !brief(&plan).contains(&tls),
+                    "the profile is written for the keyless certificate of its own folder: {:?}",
+                    brief(&plan)
+                );
+            }
+
+            /// Control: a key for the certificate of one folder does not
+            /// count for a certificate of that name in a sibling folder,
+            /// the key lands in the body of the certificate that was asked
+            /// about and no other, and the plan that is printed after the
+            /// second planning shows neither key nor passphrase.
+            #[test]
+            fn rev76_sec_ok_a_key_counts_for_its_own_certificate_and_is_never_printed() {
+                let dir = Scratch::new("rev76-sec-ok-sibling");
+                let path = file(&dir, "trust.key", PLAIN);
+                let mut files: Files = Vec::new();
+                for (n, f) in [(10, "A"), (20, "B")] {
+                    files.push((f, "certificates", vec![cert(n, "trust", f)]));
+                    files.push((
+                        f,
+                        "tls-service-profiles",
+                        vec![tls(n + 1, "tls", f, "trust")],
+                    ));
+                }
+                let given = given();
+                let wanted = snap(&["All", "A", "B"], files).with_missing_secrets(given.clone());
+                let mut listed: Files = Vec::new();
+                for f in ["A", "B"] {
+                    listed.push((f, "certificates", Vec::new()));
+                    listed.push((f, "tls-service-profiles", Vec::new()));
+                }
+                let tenant = live(&["All", "A", "B"], listed);
+                let tree = siblings(&["A", "B"]);
+                let make = || plan(&tenant.0, &wanted, &tenant.1, &tree).unwrap();
+                let mut first = make();
+                assert_eq!(
+                    brief(&first),
+                    ["create A/certificates/trust", "create B/certificates/trust"]
+                );
+                let typed = answers(&first, "B/certificates/trust", &path);
+                let mut input = std::io::Cursor::new(typed);
+                let mut notices = Vec::new();
+                let got = supply_keys(&mut first, &wanted, Some(&mut input), &mut notices).unwrap();
+                assert_eq!(got, 1);
+                let plan = with_keys_given(first, &given, || Ok(make())).unwrap();
+                assert_eq!(
+                    brief(&plan),
+                    [
+                        "create A/certificates/trust",
+                        "create B/certificates/trust",
+                        "create B/tls-service-profiles/tls"
+                    ]
+                );
+                let body = |folder: &str| {
+                    plan.ops
+                        .iter()
+                        .find_map(|op| match op {
+                            Op::Create { at, body }
+                                if at.folder == folder && at.collection == "certificates" =>
+                            {
+                                Some(body)
+                            }
+                            _ => None,
+                        })
+                        .unwrap()
+                };
+                assert!(body("A").get("private_key").is_none());
+                assert!(body("A").get("passphrase").is_none());
+                assert_eq!(body("B")["private_key"], PLAIN);
+                assert_eq!(
+                    *given.keyed.lock().unwrap(),
+                    BTreeSet::from([("B".to_string(), "trust".to_string())])
+                );
+                let mut shown = render(&plan);
+                shown.push_str(&render_brief(&plan));
+                shown.push_str(&String::from_utf8(notices).unwrap());
+                shown.push_str(&plan.notes.join("\n"));
+                for secret in ["BBBB", snapshot::SUPPLIED_PREFIX, "scmk1-"] {
+                    assert!(!shown.contains(secret), "{shown}");
+                }
+            }
+
+            /// Control: when the second plan no longer writes a certificate
+            /// that got a key, nothing is sent, and the error holds neither
+            /// the key nor the passphrase.
+            #[test]
+            fn rev76_sec_ok_a_lost_key_body_stops_the_run_without_printing_it() {
+                let dir = Scratch::new("rev76-sec-ok-lost");
+                let path = file(&dir, "trust.key", PLAIN);
+                let (mut plan, wanted) = setup();
+                let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+                supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new()).unwrap();
+                let given = given();
+                let empty = planned(
+                    &live(&["Shared"], Vec::new()),
+                    &snap(&["Shared"], Vec::new()),
+                );
+                let err = with_keys_given(plan, &given, || Ok(empty)).unwrap_err();
+                let text = format!("{err:?}");
+                assert!(text.contains("nothing was sent to the tenant"), "{text}");
+                for secret in ["BBBB", snapshot::SUPPLIED_PREFIX, "scmk1-"] {
+                    assert!(!text.contains(secret), "{text}");
+                }
+            }
+        }
+
+        /// A key for the certificate of the folder above says nothing of
+        /// the certificate of the same name that the folder itself gets
+        /// from this plan without a key. The profile of the folder names
+        /// its own certificate, so it still has to wait: the API refuses a
+        /// profile whose certificate has no key.
+        #[test]
+        fn rev76_bug_a_key_for_the_certificate_above_is_no_key_for_the_folders_own_one() {
+            const OTHER: &str = "-----BEGIN CERTIFICATE-----\nDDDD\n-----END CERTIFICATE-----";
+            let dir = Scratch::new("rev76-bug-key-above");
+            let path = file(&dir, "above.key", PLAIN);
+            let cert = |n: u32, folder: &str, pem: &str| {
+                with(named(n, "server", folder), json!({"public_key": pem}))
+            };
+            let tls = json!({"id": (id(9)), "name": "tls", "folder": "Mid",
+                             "certificate": "server"});
+            let given = std::sync::Arc::new(diff::MissingSecrets {
+                records: true,
+                ..Default::default()
+            });
+            // The snapshot: a certificate in `All`, and another one of that
+            // name in `Mid`, which lists its own alone.
+            let wanted = snap(
+                &["All", "Mid"],
+                vec![
+                    ("All", "certificates", vec![cert(1, "All", PEM)]),
+                    ("Mid", "certificates", vec![cert(2, "Mid", PEM)]),
+                    ("All", "tls-service-profiles", Vec::new()),
+                    ("Mid", "tls-service-profiles", vec![tls]),
+                ],
+            )
+            .with_missing_secrets(given.clone());
+            // The tenant: another certificate in `All` without a key, which
+            // `Mid` lists as the copy from above.
+            let theirs = || with(cert(3, "All", OTHER), json!({"private_key": null}));
+            let tenant = live(
+                &["All", "Mid"],
+                vec![
+                    ("All", "certificates", vec![theirs()]),
+                    ("Mid", "certificates", vec![theirs()]),
+                    ("All", "tls-service-profiles", Vec::new()),
+                    ("Mid", "tls-service-profiles", Vec::new()),
+                ],
+            );
+            let profile = "create Mid/tls-service-profiles/tls".to_string();
+            let mut plan = planned(&tenant, &wanted);
+            assert_eq!(
+                brief(&plan),
+                [
+                    "update All/certificates/server",
+                    "create Mid/certificates/server"
+                ]
+            );
+            // The key for the certificate of `All`, none for the one of `Mid`.
+            let mut input = std::io::Cursor::new(format!("{}\n\n", path.display()));
+            let mut notices = Vec::new();
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
+            let notices = String::from_utf8(notices).unwrap();
+            assert_eq!(got, 1, "{notices}");
+            let plan = with_keys_given(plan, &given, || Ok(planned(&tenant, &wanted))).unwrap();
+            let own = plan
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::Create { at, body } if at.folder == "Mid" && at.name == "server" => {
+                        Some(body)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(own.get("private_key").is_none(), "{own:?}");
+            assert!(
+                !brief(&plan).contains(&profile),
+                "the profile of Mid is planned although the certificate it names, the one \
+                 of Mid, is created without a key: {:?}",
+                brief(&plan)
+            );
+        }
+
+        /// The other way round: the tenant lists the certificate of the
+        /// folder above without a key, and the folder gets its own
+        /// certificate of that name with a key from a file. The profile
+        /// names the folder's own certificate and is planned.
+        #[test]
+        fn rev76_mut_a_key_for_the_folders_own_certificate_counts_over_a_bare_one_above() {
+            let dir = Scratch::new("rev76-mut-key-own");
+            let path = file(&dir, "own.key", PLAIN);
+            let cert =
+                |n: u32, folder: &str| with(named(n, "server", folder), json!({"public_key": PEM}));
+            let tls = json!({"id": (id(9)), "name": "tls", "folder": "Mid",
+                             "certificate": "server"});
+            let given = std::sync::Arc::new(diff::MissingSecrets {
+                records: true,
+                ..Default::default()
+            });
+            let wanted = snap(
+                &["All", "Mid"],
+                vec![
+                    ("All", "certificates", vec![cert(1, "All")]),
+                    ("Mid", "certificates", vec![cert(2, "Mid")]),
+                    ("All", "tls-service-profiles", Vec::new()),
+                    ("Mid", "tls-service-profiles", vec![tls]),
+                ],
+            )
+            .with_missing_secrets(given.clone());
+            // The tenant holds the certificate of `All` as the snapshot
+            // does, without a key, and `Mid` lists that copy.
+            let theirs = || with(cert(1, "All"), json!({"private_key": null}));
+            let tenant = live(
+                &["All", "Mid"],
+                vec![
+                    ("All", "certificates", vec![theirs()]),
+                    ("Mid", "certificates", vec![theirs()]),
+                    ("All", "tls-service-profiles", Vec::new()),
+                    ("Mid", "tls-service-profiles", Vec::new()),
+                ],
+            );
+            let mut plan = planned(&tenant, &wanted);
+            assert_eq!(brief(&plan), ["create Mid/certificates/server"]);
+            let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new()).unwrap();
+            assert_eq!(got, 1);
+            let plan = with_keys_given(plan, &given, || Ok(planned(&tenant, &wanted))).unwrap();
+            assert_eq!(
+                brief(&plan),
+                [
+                    "create Mid/certificates/server",
+                    "create Mid/tls-service-profiles/tls"
+                ]
+            );
+            assert_eq!(body_of(&plan, "server")["private_key"], PLAIN);
+        }
+
+        /// A second plan that no longer writes a certificate that got its
+        /// key from a file is no plan to go on with: the key would be
+        /// dropped without a word.
+        #[test]
+        fn rev76_mut_a_second_plan_without_the_keyed_certificate_stops_the_import() {
+            let dir = Scratch::new("rev76-mut-plan-changed");
+            let path = file(&dir, "trust.key", PLAIN);
+            let (mut plan, wanted) = setup();
+            let given = diff::MissingSecrets::default();
+            let mut input = std::io::Cursor::new(format!("{}\n", path.display()));
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut Vec::new()).unwrap();
+            assert_eq!(got, 1);
+            let (tenant, ids) = live(&["Shared"], Vec::new());
+            let nothing = snap(&["Shared"], Vec::new());
+            let empty = || super::plan(&tenant, &nothing, &ids, &chain(&tenant));
+            let err = with_keys_given(plan, &given, empty)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("the plan changed after the key files were read: 1 certificate(s)")
+                    && err.contains("nothing was sent to the tenant"),
+                "{err}"
+            );
+            assert_eq!(
+                *given.keyed.lock().unwrap(),
+                [("Shared".to_string(), "trust".to_string())].into()
+            );
         }
 
         /// At a terminal the import asks only for the certificate that is

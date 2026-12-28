@@ -1,0 +1,31 @@
+{
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-00000000a003",
+      "name": "example-ha-monitoring",
+      "folder": "Shared",
+      "description": "Example",
+      "link_monitoring": {
+        "enabled": true,
+        "failure_condition": "any",
+        "link_group": [
+          {
+            "name": "uplinks",
+            "enabled": true,
+            "failure_condition": "any",
+            "interface": [
+              "$example-uplink"
+            ]
+          }
+        ]
+      },
+      "path_monitoring": {
+        "enabled": false,
+        "failure_condition": "any"
+      }
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

@@ -121,11 +121,11 @@ match exactly, including letter case. With `--no-children`, which is accepted
 only together with `--folder`, the named folders alone are exported, as in
 the third example.
 
-Without `--collection`, 156 collections are exported;
-[Collections](collections.md) lists them. 131 of them are read for every folder, and 24 exist
+Without `--collection`, 161 collections are exported;
+[Collections](collections.md) lists them. 139 of them are read for every folder, and 22 exist
 in one folder only and are read there. With `--collection` (repeatable), only
 the named ones are read. The name is the file name without `.yaml`, and the
-word `default` stands for all 156. One collection,
+word `default` stands for all 161. One collection,
 `vulnerability-protection-signatures`, is read only when it is named,
 because every folder lists a whole predefined catalog of about 25,000
 entries and answers slowly (about two minutes for one folder on the lab
@@ -192,7 +192,7 @@ A snippet is exported like a folder. Export reads every collection that a
 snippet can hold, with or without a marker, and writes what the snippet
 itself defines to `snippets/<snippet>/<collection>.yaml` (`tags.yaml`,
 `addresses.yaml`, `security-rules.yaml`, and so on). A snippet holds the
-collections that are not tied to one folder, which are 123 of the 156 that
+collections that are not tied to one folder, which are 128 of the 161 that
 an export reads. Its rules are one list per rulebase, in the order the API
 lists them, in the file of the pre rulebase. A collection the snippet has
 nothing of gets an empty file. The objects that every snippet sees, such as
@@ -334,7 +334,7 @@ Left out by default:
 
 - Every snippet that the tenant's snippet definitions mark as predefined or
   read-only (any `type` other than `custom`, and `predefined-snippet`). It is
-  not read at all, which saves 123 list requests for each such snippet, and
+  not read at all, which saves 128 list requests for each such snippet, and
   it has no directory.
 - In the file of a folder, every object whose `snippet` field names such a
   snippet, or is `predefined` or `predefined-snippet` (the entries of the
@@ -585,7 +585,7 @@ definition of each named snippet, which lets an import create the snippet in
 a tenant that lacks it. Without `--folder` nothing else is exported: no
 folder, no label, no folder definition, and no other tenant-level config.
 The tenant is asked for its folders listing, its snippets listing, and the
-collections of the named snippets, which is 123 list requests for each
+collections of the named snippets, which is 128 list requests for each
 snippet with the default collections.
 
 ```

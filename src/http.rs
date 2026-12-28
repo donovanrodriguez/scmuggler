@@ -629,6 +629,8 @@ pub mod fake {
         catalog_responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
         catalog_requests: Rc<RefCell<Vec<Request>>>,
         catalog_size: Rc<std::cell::Cell<usize>>,
+        not_served: Rc<RefCell<Vec<&'static str>>>,
+        service_requests: Rc<RefCell<Vec<Request>>>,
         tenant_responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
         tenant_requests: Rc<RefCell<Vec<Request>>>,
         setup_responses: Rc<RefCell<VecDeque<Result<Response, HttpError>>>>,
@@ -809,7 +811,30 @@ pub mod fake {
             })
     }
 
+    /// The collection a request asks about when it asks whether the tenant
+    /// serves it at all (`ScmClient::serves`): one item, of no folder or
+    /// snippet, of a collection that may not be served.
+    fn service_request(req: &Request) -> Option<&'static crate::client::Collection> {
+        let (path, query) = req.url.split_once('?')?;
+        let path = path.strip_prefix(CONFIG_API)?;
+        (req.method == Method::Get && query == "limit=1&offset=0")
+            .then(|| crate::client::all_collections().find(|c| c.unserved && c.path == path))
+            .flatten()
+    }
+
     impl FakeTransport {
+        /// Makes the tenant answer the path of `collection` like a path
+        /// that does not exist.
+        pub fn does_not_serve(&self, collection: &'static str) -> &Self {
+            self.not_served.borrow_mut().push(collection);
+            self
+        }
+
+        /// The requests that asked whether a collection is served.
+        pub fn service_requests(&self) -> Vec<Request> {
+            self.service_requests.borrow().clone()
+        }
+
         /// Queues an answer for the next folder listing of a collection
         /// with a predefined catalog (`applications`).
         pub fn respond_catalog(&self, status: u16, body: &str) -> &Self {
@@ -1192,6 +1217,18 @@ pub mod fake {
                         body: br#"{"description": "", "labels": []}"#.to_vec(),
                     }),
                     _ => panic!("unexpected request: {:?} {}", req.method, req.url),
+                });
+            }
+            if let Some(c) = service_request(req) {
+                self.service_requests.borrow_mut().push(req.clone());
+                let (status, body) = match self.not_served.borrow().contains(&c.name) {
+                    true => (404, r#"{"statusCode": 404, "error": "Not Found"}"#),
+                    false => (200, r#"{"data": [], "limit": 1, "offset": 0, "total": 0}"#),
+                };
+                return Ok(Response {
+                    status,
+                    headers: Vec::new(),
+                    body: body.as_bytes().to_vec(),
                 });
             }
             if catalog_size_request(req) {

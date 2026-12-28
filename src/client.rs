@@ -276,6 +276,12 @@ pub struct Collection {
     /// tenant whose mobile users are not set up). Any other collection
     /// fails on them.
     pub unset_statuses: &'static [u16],
+    /// The spec has this collection and a tenant was seen to answer its
+    /// path with HTTP 404 `Not Found`, as for a path that does not exist
+    /// (seen live on 2026-12-28): such an answer means the tenant does
+    /// not serve the collection, for a folder as a refusal and for a
+    /// snippet as an empty listing.
+    pub unserved: bool,
     /// Page size for this collection in place of the default.
     pub page_size: Option<usize>,
     /// True when the API moves a rule of this rulebase with
@@ -545,6 +551,11 @@ impl Collection {
 
     const fn unset_answers(mut self, statuses: &'static [u16]) -> Self {
         self.unset_statuses = statuses;
+        self
+    }
+
+    const fn may_be_unserved(mut self) -> Self {
+        self.unserved = true;
         self
     }
 
@@ -856,6 +867,22 @@ const DECRYPTION_RULE_REFS: &[Reference] = &[
         &["certificates"],
     ),
 ];
+
+/// **spec** field names (`ha-templates` and `link-group` of
+/// `device-settings.yaml`); none was seen on a tenant.
+const HA_TEMPLATE_REFS: &[Reference] = &[
+    to("ha_interface_profile", &["ha-interface-profiles"]),
+    to("ha_group_profile", &["ha-group-profiles"]),
+    to("ha_monitoring_profile", &["ha-monitoring-profiles"]),
+];
+
+/// `location` repeats the folder and `type` says that it is one (seen live
+/// for the device context segments and, on 2026-12-28, for the HA group
+/// and monitoring profiles; taken to hold for the other three).
+const FOLDER_ECHO_KEYS: &[&str] = &["location", "type"];
+
+const HA_MONITORING_REFS: &[Reference] =
+    &[to("link_monitoring.link_group.interface", ANY_INTERFACE)];
 
 const AUTHENTICATION_RULE_REFS: &[Reference] = &[
     to("source", ADDRESS_KINDS),
@@ -1266,6 +1293,7 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         drop_predefined: false,
         listed_folder_name: false,
         unset_statuses: &[],
+        unserved: false,
         page_size: None,
         movable: false,
         content_key: None,
@@ -2049,6 +2077,12 @@ pub const SHAPED_PATHS: &[Collection] = &[
     )
     .single()
     .by_listed_folder_name()
+    // The listing repeats here the decryption exclusions the folder lists
+    // (seen live on 2026-12-28: the same names in five folders), which
+    // are a collection of their own. A request does not store the list
+    // (item 72), and a create that carried it made the tenant list
+    // exclusions in that folder that no later plan settles (item 70).
+    .strip(&["ssl_decrypt.ssl_exclude_cert"])
     .refs(&[
         to(
             "ssl_decrypt.forward_trust_certificate.rsa",
@@ -2137,7 +2171,7 @@ pub const SHAPED_PATHS: &[Collection] = &[
     .by_listed_folder_name()
     // Listed by folder with inheritance (seen live); `location` is the
     // folder again and `type` says that it is one.
-    .strip(&["location", "type"])
+    .strip(FOLDER_ECHO_KEYS)
     .everywhere_since((0, 4)),
     collection(
         "device-context-segment-association",
@@ -2146,7 +2180,7 @@ pub const SHAPED_PATHS: &[Collection] = &[
     .by_listed_folder_name()
     // Listed by folder with inheritance (seen live); `location` is the
     // folder again and `type` says that it is one.
-    .strip(&["location", "type"])
+    .strip(FOLDER_ECHO_KEYS)
     .everywhere_since((0, 4)),
     collection("auto-vpn-clusters", "/config/network/v1/auto-vpn-clusters")
         .bound_to(ROOT)
@@ -2340,6 +2374,38 @@ pub const SHAPED_PATHS: &[Collection] = &[
         "/config/mobile-agent/v1/forwarding-profiles",
     )
     .refs(FORWARDING_PROFILE_REFS),
+    // High availability of firewalls and the steering rules of a
+    // VM-Series firewall (`device-settings.yaml` as of 2026-12-22; the
+    // lab tenant listed the group and monitoring profiles and the
+    // templates as empty paged lists on 2026-12-28 and answered the other
+    // two paths with HTTP 404). They have the standard shape and sit here
+    // so that no older rank changes. `ha-pairs` is not read: a pair names
+    // its two firewalls.
+    collection(
+        "ha-interface-profiles",
+        "/config/device/v1/ha-interface-profiles",
+    )
+    .by_listed_folder_name()
+    .strip(FOLDER_ECHO_KEYS)
+    .may_be_unserved(),
+    collection("ha-group-profiles", "/config/device/v1/ha-group-profiles")
+        .by_listed_folder_name()
+        .strip(FOLDER_ECHO_KEYS),
+    collection(
+        "ha-monitoring-profiles",
+        "/config/device/v1/ha-monitoring-profiles",
+    )
+    .by_listed_folder_name()
+    .strip(FOLDER_ECHO_KEYS)
+    .refs(HA_MONITORING_REFS),
+    collection("ha-templates", "/config/device/v1/ha-templates")
+        .by_listed_folder_name()
+        .strip(FOLDER_ECHO_KEYS)
+        .refs(HA_TEMPLATE_REFS),
+    collection("steering-rules", "/config/device/v1/steering-rules")
+        .by_listed_folder_name()
+        .strip(FOLDER_ECHO_KEYS)
+        .may_be_unserved(),
 ];
 
 /// Collections that are read only when `--collection` names them, because
@@ -2785,6 +2851,9 @@ pub struct ScmClient {
     /// The size of the predefined catalog of each collection that has one
     /// (`Collection::catalog`), asked once per run.
     catalogs: std::collections::HashMap<&'static str, usize>,
+    /// Whether this tenant serves a collection that it may not serve
+    /// (`Collection::unserved`), as `serves` found out once in this run.
+    served: BTreeMap<&'static str, bool>,
     /// Set while a write goes out as a form with a file.
     uploading: Option<scope::Upload>,
     /// The form the next request carries in place of a JSON body.
@@ -2903,6 +2972,7 @@ impl ScmClient {
             jobs: DEFAULT_JOBS,
             prefetched: std::collections::HashMap::new(),
             catalogs: std::collections::HashMap::new(),
+            served: BTreeMap::new(),
             uploading: None,
             form: None,
             uploaded: BTreeMap::new(),
@@ -3080,6 +3150,8 @@ impl ScmClient {
         let token = self.auth.token(self.transport.as_ref())?;
         let urls: Vec<String> = listings
             .iter()
+            // A collection the tenant does not serve is never listed.
+            .filter(|(c, _)| self.served.get(c.name) != Some(&false))
             // A folder listing behind a predefined catalog starts where
             // the catalog ends, which is not known before the first one.
             .filter(|(c, container)| {
@@ -3164,6 +3236,9 @@ impl ScmClient {
         if collection.answer != Answer::Paged {
             return self.list_unpaged(collection, container, &unavailable);
         }
+        if !self.serves(collection)? {
+            return not_served(collection, container);
+        }
         let usual = self.page_size;
         if let Some(size) = collection.page_size {
             self.page_size = size;
@@ -3181,6 +3256,55 @@ impl ScmClient {
             Ok(items) if is_count_only(&items) => Err(unavailable("a count and no rules")),
             other => other,
         }
+    }
+
+    /// False when the tenant does not serve `collection` at all. Only a
+    /// collection marked `unserved` is asked, once per run, for one item
+    /// and no folder or snippet (seen live on 2026-12-28: a served path
+    /// answers HTTP 200, 400, or 500 to that, and an unserved one HTTP
+    /// 404). The answer counts as "not served" only when it is HTTP 404
+    /// with the body of a path that does not exist, twice in a row, so
+    /// that one passing failure hides nothing. After that every
+    /// listing of a served collection fails on a 404 like any other.
+    pub fn serves(&mut self, collection: &Collection) -> Result<bool, ClientError> {
+        if !collection.unserved {
+            return Ok(true);
+        }
+        if let Some(known) = self.served.get(collection.name) {
+            return Ok(*known);
+        }
+        let query = [("limit", "1"), ("offset", "0")];
+        let mut served = false;
+        for _ in 0..2 {
+            served = match self.send(Method::Get, collection.path, &query, None) {
+                Err(ClientError::Status {
+                    status: 404, body, ..
+                }) => !(body.contains("Not Found") && !body.contains("_errors")),
+                // A transport failure, a refused token, and an interrupt
+                // say nothing about the path.
+                Err(
+                    e @ (ClientError::Network { .. }
+                    | ClientError::Auth(_)
+                    | ClientError::Unauthorized { .. }
+                    | ClientError::Interrupted { .. }),
+                ) => return Err(e),
+                _ => true,
+            };
+            if served {
+                break;
+            }
+        }
+        self.served.insert(collection.name, served);
+        Ok(served)
+    }
+
+    /// The collections `serves` found the tenant not to serve in this run.
+    pub fn unserved(&self) -> BTreeSet<&'static str> {
+        self.served
+            .iter()
+            .filter(|(_, served)| !**served)
+            .map(|(name, _)| *name)
+            .collect()
     }
 
     /// How many entries the predefined catalog of `collection` has: the
@@ -5841,6 +5965,25 @@ fn fetch_ahead(
     answers.into_inner().unwrap_or_default()
 }
 
+/// What an error says for a collection the tenant does not serve.
+const NOT_SERVED: &str = "the tenant answers this path with HTTP 404 `Not Found`, as for a path \
+                          that does not exist";
+
+/// The answer for a collection the tenant does not serve: a refusal for
+/// a folder, so that an export records it and never drops what an earlier
+/// snapshot holds, and no object for a snippet, because a refused snippet
+/// is skipped as a whole.
+fn not_served(collection: &Collection, container: Container) -> Result<Vec<Value>, ClientError> {
+    match container {
+        Container::Folder(_) => Err(ClientError::FolderUnavailable {
+            path: collection.path.to_string(),
+            status: 404,
+            body: NOT_SERVED.to_string(),
+        }),
+        Container::Snippet(_) => Ok(Vec::new()),
+    }
+}
+
 /// True for the answer two rulebases give in place of a rule listing for a
 /// folder they do not serve (seen live for `sdwan-rules` and
 /// `network_packet_broker_rules` in `Mobile Users`, `Remote Networks`, and
@@ -6850,6 +6993,66 @@ mod tests {
         }
     }
 
+    /// Item 76: the lab tenant answers two paths of the spec with the HTTP
+    /// 404 of a path that does not exist. The client asks about such a
+    /// collection once per run, without a folder: when that answer is the
+    /// 404 twice, a folder gets a refusal and a snippet no object, and no
+    /// listing is sent. A served collection fails on a 404 like any other.
+    #[test]
+    fn a_collection_the_tenant_does_not_serve_is_asked_about_once_and_never_listed() {
+        const NOT_FOUND: &str = r#"{"statusCode": 404, "error": "Not Found"}"#;
+        let only: Vec<&str> = super::all_collections()
+            .filter(|c| c.unserved)
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(only, ["ha-interface-profiles", "steering-rules"]);
+        let of = |name: &str| super::collection_named(name).unwrap().1;
+        let (steering, interfaces) = (of("steering-rules"), of("ha-interface-profiles"));
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.does_not_serve(steering.name);
+        let mut c = client(&t, 200);
+        for folder in ["Branch", "Other"] {
+            assert!(matches!(
+                c.list_collection(steering, folder),
+                Err(ClientError::FolderUnavailable { status: 404, .. })
+            ));
+        }
+        assert!(c
+            .list_in(steering, Container::Snippet("s"))
+            .unwrap()
+            .is_empty());
+        // Asked twice, so that one passing failure hides nothing, and
+        // never listed.
+        assert_eq!(t.service_requests().len(), 2);
+        assert!(t.shaped_requests().is_empty() && t.snippet_requests().is_empty());
+        assert_eq!(
+            c.unserved().into_iter().collect::<Vec<_>>(),
+            [steering.name]
+        );
+        // A served collection of that kind is listed, and a 404 of its
+        // listing is an error on any page, for a folder and a snippet.
+        t.respond_shaped_for(interfaces.name, 404, NOT_FOUND);
+        assert!(matches!(
+            c.list_collection(interfaces, "Branch"),
+            Err(ClientError::Status { status: 404, .. })
+        ));
+        t.respond_snippet(interfaces.name, 404, NOT_FOUND);
+        assert!(matches!(
+            c.list_in(interfaces, Container::Snippet("s")),
+            Err(ClientError::Status { status: 404, .. })
+        ));
+        assert_eq!(t.service_requests().len(), 3);
+        // A collection without the mark is never asked about.
+        let groups = of("ha-group-profiles");
+        t.respond_shaped_for(groups.name, 404, NOT_FOUND);
+        assert!(matches!(
+            c.list_collection(groups, "Branch"),
+            Err(ClientError::Status { status: 404, .. })
+        ));
+        assert_eq!(t.service_requests().len(), 3);
+    }
+
     /// A tenant whose mobile users are not set up answers the
     /// infrastructure settings with an empty object in place of a list and
     /// the locations with HTTP 500 (seen live on 2026-12-25): both hold
@@ -7130,6 +7333,8 @@ mod tests {
                 .all_requests()
                 .into_iter()
                 .filter(|r| !r.url.contains("?snippet="))
+                // A collection the tenant may not serve is asked about once.
+                .filter(|r| !r.url.ends_with("?limit=1&offset=0"))
                 .collect();
             assert_eq!(requests.len(), 2, "{name}: one page is enough");
             assert!(requests[1].url.contains(&format!("{path}?folder=Shared")));
@@ -10507,6 +10712,22 @@ mod tests {
                 "type.ztna_agent.forwarding_rules.connectivity",
                 &["forwarding-profile-regional-and-custom-proxies"],
             ),
+            (
+                "ha-monitoring-profiles",
+                "link_monitoring.link_group.interface",
+                ANY_INTERFACE,
+            ),
+            (
+                "ha-templates",
+                "ha_interface_profile",
+                &["ha-interface-profiles"],
+            ),
+            ("ha-templates", "ha_group_profile", &["ha-group-profiles"]),
+            (
+                "ha-templates",
+                "ha_monitoring_profile",
+                &["ha-monitoring-profiles"],
+            ),
         ];
         let actual: Vec<(&str, &str, &[&str])> = all_collections()
             .flat_map(|c| c.refs.iter().map(|r| (c.name, r.field, r.to)))
@@ -10594,13 +10815,18 @@ mod tests {
             "vpn-settings",
             "device-context-segments",
             "device-context-segment-association",
+            "ha-interface-profiles",
+            "ha-group-profiles",
+            "ha-monitoring-profiles",
+            "ha-templates",
+            "steering-rules",
         ];
         let actual: Vec<&str> = all_collections()
             .filter(|c| c.listed_folder_name)
             .map(|c| c.name)
             .collect();
         assert_eq!(actual, expected);
-        assert_eq!(actual.len(), 70);
+        assert_eq!(actual.len(), 75);
     }
 
     #[test]
@@ -12343,6 +12569,11 @@ mod tests {
                     false,
                 ),
                 ("forwarding-profiles", Paged, name, Id, Query, mu, false),
+                ("ha-interface-profiles", Paged, name, Id, Body, any, false),
+                ("ha-group-profiles", Paged, name, Id, Body, any, false),
+                ("ha-monitoring-profiles", Paged, name, Id, Body, any, false),
+                ("ha-templates", Paged, name, Id, Body, any, false),
+                ("steering-rules", Paged, name, Id, Body, any, false),
             ];
             let actual: Vec<_> = SHAPED_PATHS
                 .iter()
@@ -12879,11 +13110,17 @@ mod tests {
                 .filter(|c| !c.strip.is_empty())
                 .map(|c| (c.name, c.strip))
                 .collect();
-            let expected: [(&str, &[&str]); 4] = [
+            let expected: [(&str, &[&str]); 10] = [
+                ("ssl-decryption-settings", &["ssl_decrypt.ssl_exclude_cert"]),
                 ("device-context-segments", &["location", "type"]),
                 ("device-context-segment-association", &["location", "type"]),
                 ("remote-networks", &["details"]),
                 ("sites", &["members.id"]),
+                ("ha-interface-profiles", &["location", "type"]),
+                ("ha-group-profiles", &["location", "type"]),
+                ("ha-monitoring-profiles", &["location", "type"]),
+                ("ha-templates", &["location", "type"]),
+                ("steering-rules", &["location", "type"]),
             ];
             assert_eq!(with, expected);
             let path = format!("{}/CLAUDE.md", env!("CARGO_MANIFEST_DIR"));
@@ -13967,7 +14204,7 @@ mod tests {
                 }
             }
             let held = snippet_collections(&default_collections().collect::<Vec<_>>());
-            assert_eq!(held.len(), 123);
+            assert_eq!(held.len(), 128);
             assert_eq!(held.iter().filter(|c| c.ordered).count(), 10);
         }
 
@@ -19153,5 +19390,168 @@ mod rev71_sec {
         let two = json!({"name": "d", "keywords": ["alpha", "beta"]});
         let form = |v: &Value| form_of(upload("dlp", "dictionaries"), v).map(|(_, form)| form);
         assert_ne!(form(&one), form(&two));
+    }
+}
+
+/// Review of item 76: the HTTP 404 of a path a tenant does not serve.
+#[cfg(test)]
+mod rev76 {
+    use super::*;
+    use crate::auth::test_support::{authenticator, token_body, FakeClock};
+    use crate::http::fake::FakeTransport;
+    use crate::json::json;
+
+    const NOT_FOUND: &str = r#"{"statusCode": 404, "error": "Not Found"}"#;
+
+    fn client(t: &FakeTransport, page_size: usize) -> ScmClient {
+        let mut c = ScmClient::new(Box::new(t.clone()), authenticator(&FakeClock::new()));
+        c.page_size = page_size;
+        c
+    }
+
+    /// The first page of two: two items of three.
+    fn first_page(container: (&str, &str)) -> String {
+        let item = |n: &str| {
+            let mut object = json::Map::new();
+            for (key, value) in [("id", n), ("name", n), container] {
+                object.insert(key.to_string(), Value::from(value));
+            }
+            Value::from(object)
+        };
+        json!({"data": [(item("a")), (item("b"))], "limit": 2, "offset": 0, "total": 3}).to_string()
+    }
+
+    /// A path that answered its first page is served. An HTTP 404 for a
+    /// later page is a failure of that listing, as for every other
+    /// collection (and as a tenant-level listing treats a later page): it
+    /// is no refusal that an export records, and the collection is still
+    /// asked for the next folder.
+    #[test]
+    fn rev76_bug_a_404_for_a_later_page_does_not_mean_the_tenant_does_not_serve_the_path() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(&t, 2);
+        let steering = collection_named("steering-rules").unwrap().1;
+        t.respond_shaped_for(steering.name, 200, &first_page(("folder", "Branch")));
+        t.respond_shaped_for(steering.name, 404, NOT_FOUND);
+        let listed = c.list_collection(steering, "Branch");
+        assert!(
+            matches!(listed, Err(ClientError::Status { status: 404, .. })),
+            "{listed:?}"
+        );
+        // The next folder is asked: the path was seen to answer.
+        let before = t.shaped_requests().len();
+        let next = c.list_collection(steering, "Other");
+        assert!(
+            matches!(next, Ok(ref items) if items.is_empty()),
+            "{next:?}"
+        );
+        assert_eq!(t.shaped_requests().len(), before + 1);
+    }
+
+    /// The same for a snippet, where the answer of the change is an empty
+    /// listing: the two objects of the first page are gone without an
+    /// error.
+    #[test]
+    fn rev76_bug_a_404_for_a_later_page_of_a_snippet_is_not_an_empty_listing() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(&t, 2);
+        let steering = collection_named("steering-rules").unwrap().1;
+        t.respond_snippet(steering.name, 200, &first_page(("snippet", "s")));
+        t.respond_snippet(steering.name, 404, NOT_FOUND);
+        let listed = c.list_in(steering, Container::Snippet("s"));
+        assert!(
+            matches!(listed, Err(ClientError::Status { status: 404, .. })),
+            "{listed:?}"
+        );
+    }
+
+    /// Only the HTTP 404 of a path that does not exist says that a tenant
+    /// does not serve a collection: a 403 fails the read as before, and
+    /// the path is asked again.
+    #[test]
+    fn rev76_mut_a_403_is_no_sign_of_a_path_the_tenant_does_not_serve() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(&t, 200);
+        let steering = collection_named("steering-rules").unwrap().1;
+        t.respond_shaped_for(steering.name, 403, r#"{"error": "AUTHZ_DENIED"}"#);
+        let listed = c.list_collection(steering, "Branch");
+        assert!(
+            matches!(listed, Err(ClientError::Status { status: 403, .. })),
+            "{listed:?}"
+        );
+        let before = t.shaped_requests().len();
+        assert!(c.list_collection(steering, "Other").unwrap().is_empty());
+        assert_eq!(t.shaped_requests().len(), before + 1);
+    }
+
+    /// A worker transport that answers the steering rules with the HTTP
+    /// 404 of a path that does not exist and everything else with an
+    /// empty listing.
+    #[derive(Clone, Default)]
+    struct Workers {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Transport for Workers {
+        fn send(&self, req: &Request) -> Result<Response, HttpError> {
+            self.seen.lock().unwrap().push(req.url.clone());
+            let (status, body) = match req.url.contains("/steering-rules?") {
+                true => (404, NOT_FOUND.to_string()),
+                false => (
+                    200,
+                    r#"{"data": [], "limit": 200, "offset": 0, "total": 0}"#.to_string(),
+                ),
+            };
+            Ok(Response {
+                status,
+                headers: Vec::new(),
+                body: body.into_bytes(),
+            })
+        }
+    }
+
+    /// The answer a worker fetched ahead settles the question like one
+    /// received in order, and the listings of the next folder are fetched
+    /// ahead without the path the tenant does not serve.
+    #[test]
+    fn rev76_mut_an_unserved_path_is_not_fetched_ahead_for_the_next_folder() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let workers = Workers::default();
+        let mut c = client(&t, 200);
+        let shared = workers.clone();
+        c.workers = Some(Box::new(move || {
+            Ok(Box::new(shared.clone()) as Box<dyn Transport>)
+        }));
+        c.jobs = 2;
+        let of = |name: &str| collection_named(name).unwrap().1;
+        let (steering, templates, tags) = (of("steering-rules"), of("ha-templates"), of("tags"));
+        let listings =
+            |folder: &'static str| [(steering, folder), (templates, folder), (tags, folder)];
+        // The question is settled before anything is fetched ahead.
+        t.does_not_serve(steering.name);
+        assert!(!c.serves(steering).unwrap());
+        let asked = |workers: &Workers, folder: &str| {
+            let seen = workers.seen.lock().unwrap();
+            seen.iter()
+                .filter(|u| u.contains("/steering-rules?"))
+                .filter(|u| u.contains(&format!("folder={folder}")))
+                .count()
+        };
+        for folder in ["One", "Two"] {
+            c.prefetch(&listings(folder)).unwrap();
+            assert_eq!(asked(&workers, folder), 0);
+            assert!(matches!(
+                c.list_collection(steering, folder),
+                Err(ClientError::FolderUnavailable { status: 404, .. })
+            ));
+            assert!(c.list_collection(templates, folder).unwrap().is_empty());
+        }
+        assert_eq!(workers.seen.lock().unwrap().len(), 4);
+        // The token and the two questions went through the main transport.
+        assert_eq!(t.all_requests().len(), 3);
     }
 }

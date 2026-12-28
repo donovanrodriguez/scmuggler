@@ -106,7 +106,7 @@ mislead.
   the place only. A device group that defines an object whose name a folder
   above it in the conversion also defines counts as overriding it on
   purpose, and its object is created as before.
-- The 157 collections under [Collections](collections.md), the folder, snippet, and label
+- The 162 collections under [Collections](collections.md), the folder, snippet, and label
   definitions, the two AI Security collections, and the 19 collections under
   [Other tenant-level products](tenant-level.md#other-tenant-level-products) are handled. Not handled:
   devices and config that belongs to one device, device onboarding, snippet
@@ -178,7 +178,7 @@ mislead.
   Keep it where you would keep the tenant's config.
 - A Cloud NGFW managed by Strata Cloud Manager is covered through the same
   API as an NGFW folder and was never run against a tenant. Its API spec has
-  66 of the 157 collections; a folder that holds a Cloud NGFW may refuse the
+  66 of the 162 collections; a folder that holds a Cloud NGFW may refuse the
   others with an answer scmuggler does not know, and then a default export
   fails, so name the collections to read with `--collection`. A Cloud NGFW
   managed natively in AWS or Azure (local rulestacks) or by Panorama is not
@@ -290,8 +290,8 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - What uses a certificate with its private key (a TLS service profile,
   inbound inspection, the decryption trust settings, an IKE gateway) is
   left out of a plan while the certificate would have no key in the
-  tenant. Give the key file when the import asks for it, then run the
-  import again.
+  tenant. Give the key file when the import asks for it, and it is
+  written in the same run.
 - Custom vulnerability signatures are exported only when `--collection`
   names `vulnerability-protection-signatures`, because every folder lists
   the whole predefined catalog with them. A profile that names one is
@@ -306,7 +306,7 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - AI Security: see the limits at the end of [AI Security](tenant-level.md#ai-security).
 - Without `--snippet`, a predefined snippet is exported only when it is
   attached to an exported folder or to a folder above it, and an export of
-  the whole tenant reads every snippet you made, with 123 list requests for
+  the whole tenant reads every snippet you made, with 128 list requests for
   each, so a tenant with many custom snippets takes long to export.
   `--snippet` reads only the snippets it names.
 - `--snippet` was built against the fake transport and the model tenant and

@@ -1,0 +1,22 @@
+{
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-00000000a005",
+      "name": "example-steering",
+      "folder": "Shared",
+      "rules": [
+        {
+          "name": "inspect-web",
+          "description": "Example",
+          "enable": true,
+          "in_port": "uplink0",
+          "priority": 10,
+          "action": "inspect"
+        }
+      ]
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

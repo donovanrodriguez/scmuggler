@@ -1303,8 +1303,15 @@ const MAPPINGS: &[Mapping] = &[
         "ssl-decryption-settings",
         "ssl_decrypt",
         "forward_trust_certificate:{rsa:s ecdsa:s} forward_untrust_certificate:{rsa:s \
-                ecdsa:s} ssl_exclude_cert:[{description:s exclude:b}] root_ca_exclude_list:[s] \
+                ecdsa:s} ssl_exclude_cert:! root_ca_exclude_list:[s] \
                 trusted_root_CA:[s] disabled_ssl_exclude_cert_from_predefined:[s]",
+    ),
+    // SCM holds the exclusions as objects of their own; the settings
+    // object only repeats them in a listing.
+    m(
+        &["ssl-decrypt", "ssl-exclude-cert"],
+        "decryption-exclusions",
+        "description:s exclude:!",
     ),
     m(
         &["profiles", "virus"],
@@ -7388,6 +7395,16 @@ fn convert_entries(
 /// Why an entry is not converted at all, when converting it would give a
 /// rule that matches more traffic or enforces less than the Panorama rule.
 fn refusal(collection: &str, entry: &Element, fields: &[Field]) -> Option<String> {
+    if collection == "decryption-exclusions" {
+        let off = entry
+            .child("exclude")
+            .is_some_and(|e| e.text.trim() == "no");
+        return off.then(|| {
+            "it is switched off (`exclude no`), and a decryption exclusion of SCM has no such \
+             state"
+                .to_string()
+        });
+    }
     if collection == "external-dynamic-lists" {
         let kinds = entry.child("type").map(|t| t.children.as_slice());
         let urls: Vec<&Element> = kinds
@@ -8500,9 +8517,12 @@ mod tests {
         assert_eq!(
             file(&c, "DG-BRANCH", "ssl-decryption-settings"),
             [json!({"folder": "DG-BRANCH", "ssl_decrypt": {
-                "forward_trust_certificate": {"rsa": "CA-ROOT"},
-                "ssl_exclude_cert": [{"description": "pinned", "exclude": true,
-                                      "name": "*.example.com"}]}})]
+                "forward_trust_certificate": {"rsa": "CA-ROOT"}}})]
+        );
+        // The exclusions are objects of their own in SCM.
+        assert_eq!(
+            file(&c, "DG-BRANCH", "decryption-exclusions"),
+            [json!({"folder": "DG-BRANCH", "name": "*.example.com", "description": "pinned"})]
         );
         assert_eq!(
             f("config-match-list", "CFG-ALL")["send_syslog"],
@@ -10902,6 +10922,7 @@ mod tests {
             warnings: Vec::new(),
             tenant_warnings: Vec::new(),
             refused_parents: Vec::new(),
+            unserved: Default::default(),
             left_out: Default::default(),
         };
         (Snapshot::pulled("tenant:lab", pulled), ids)
@@ -11499,6 +11520,34 @@ mod tests {
             [json!({"folder": "ngfw-shared",
                     "ssl_decrypt": {"root_ca_exclude_list": ["CA-X"]}})]
         );
+    }
+
+    /// Second review of item 76. A Panorama `ssl-decrypt` that holds only
+    /// exclusions has no decryption settings left once the exclusions are
+    /// objects of their own: no settings object is written for the folder
+    /// (an empty one would override the settings the folder inherits), and
+    /// an exclusion that is switched off is not converted, with a line.
+    #[test]
+    fn rev76b_ok_exclusions_alone_give_no_settings_object() {
+        let doc = "<config><shared><ssl-decrypt><ssl-exclude-cert>\
+                   <entry name='*.a.example'><exclude>yes</exclude></entry>\
+                   <entry name='*.b.example'><exclude>no</exclude></entry>\
+                   </ssl-exclude-cert></ssl-decrypt></shared></config>";
+        let c = convert(&xml::parse(doc).unwrap(), &options()).unwrap();
+        assert_eq!(
+            file(&c, "ngfw-shared", "decryption-exclusions"),
+            [json!({"folder": "ngfw-shared", "name": "*.a.example"})]
+        );
+        let settings: Vec<_> = c
+            .files
+            .iter()
+            .filter(|(_, collection, items)| {
+                *collection == "ssl-decryption-settings" && !items.is_empty()
+            })
+            .collect();
+        assert!(settings.is_empty(), "{settings:?}");
+        let report = c.report.render(true);
+        assert!(report.contains("*.b.example"), "{report}");
     }
 
     /// Kills the removal of each `TEMPLATE_REFS` entry item 25 added: a

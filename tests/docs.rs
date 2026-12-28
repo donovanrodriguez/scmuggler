@@ -659,7 +659,7 @@ fn the_registry_table_in_claude_md_matches_the_source() {
     assert_eq!(declared.len(), source.len());
     let count = |kind: &str| declared.iter().filter(|d| d.2 == kind).count();
     assert_eq!((count("moves"), count("no move")), (10, 10));
-    assert_eq!(declared.iter().filter(|d| d.1 == "listed").count(), 70);
+    assert_eq!(declared.iter().filter(|d| d.1 == "listed").count(), 75);
     declared.sort();
     columns.sort();
     assert_eq!(columns, declared);
@@ -918,5 +918,29 @@ fn rev61_bug_no_doc_calls_the_folder_settings_never_written() {
         ] {
             assert!(!flat.contains(stale), "{file} still says: {stale}");
         }
+    }
+}
+
+/// Review of item 76: two statements of the user docs that the change
+/// left as they were. Since item 76 what uses a certificate is written in
+/// the run that gets its key file, so the docs no longer send the reader
+/// to a second run, and a snippet holds 128 collections of the default
+/// set, not 123, so a snippet costs 128 list requests.
+#[test]
+fn rev76_bug_the_docs_say_what_a_key_file_and_a_snippet_cost_since_item_76() {
+    let flat = |file: &str| read(file).split_whitespace().collect::<Vec<_>>().join(" ");
+    let limitations = flat("docs/limitations.md");
+    assert!(
+        !limitations
+            .contains("Give the key file when the import asks for it, then run the import again"),
+        "docs/limitations.md still says that a key file needs a second run"
+    );
+    for file in ["docs/commands.md", "docs/limitations.md"] {
+        let text = flat(file);
+        assert!(
+            !text.contains("123 list requests"),
+            "{file} still counts 123 list requests for a snippet; `snippet_collections` of \
+             the default set holds 128"
+        );
     }
 }

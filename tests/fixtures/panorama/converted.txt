@@ -1311,6 +1311,10 @@
       enabled: true
       max_concurrent_limit: 32768
   type: classified
+# DG-BRANCH/decryption-exclusions
+- description: pinned
+  folder: DG-BRANCH
+  name: "*.example.com"
 # DG-BRANCH/profile-groups
 - folder: All
   name: AV-Only
@@ -1724,10 +1728,6 @@
   ssl_decrypt:
     forward_trust_certificate:
       rsa: CA-ROOT
-    ssl_exclude_cert:
-      - description: pinned
-        exclude: true
-        name: "*.example.com"
 # DG-BRANCH/content-id-settings
 - content_id:
     strip_x_fwd_for: true
@@ -2573,6 +2573,10 @@
       enabled: true
       max_concurrent_limit: 32768
   type: classified
+# DG-STORE/decryption-exclusions
+- description: pinned
+  folder: DG-BRANCH
+  name: "*.example.com"
 # DG-STORE/profile-groups
 - folder: All
   name: AV-Only
@@ -3047,10 +3051,6 @@
   ssl_decrypt:
     forward_trust_certificate:
       rsa: CA-ROOT
-    ssl_exclude_cert:
-      - description: pinned
-        exclude: true
-        name: "*.example.com"
 # DG-STORE/content-id-settings
 - content_id:
     strip_x_fwd_for: true

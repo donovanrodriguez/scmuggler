@@ -305,7 +305,9 @@ What differs from the products above:
   path. The plan names each file it reads, and the apply uploads it and puts
   the new id into the rule. Without the file the rule is left out with a `?`
   line. Where the tenant's rule already has a file in that place, its file
-  stays. The icon of a shortcut has no upload request, so another tenant gets
+  stays, and `diff` between two tenants takes a file in the same place on
+  both sides for no difference, because each tenant gives the file an id of
+  its own. The icon of a shortcut has no upload request, so another tenant gets
   the rule without that icon, and a `note:` line of the plan says so.
 - The value of a custom HTTP header, the extra user agent text, the
   configuration of a forced extension, the value of an enterprise browser

@@ -997,6 +997,7 @@ fn copy_of(manifest: &snapshot::Manifest, files: &[(String, &'static str, Vec<Va
         warnings: Vec::new(),
         tenant_warnings: Vec::new(),
         refused_parents: Vec::new(),
+        unserved: Default::default(),
         left_out: Default::default(),
     }
 }
@@ -11211,5 +11212,729 @@ mod rev72_mut {
                 assert!(old.contains(&line), "{line}\n{old}");
             }
         }
+    }
+}
+
+/// Review of item 76: a key file given at the prompt counts in the same
+/// run, through the whole import and against the model tenant.
+#[cfg(test)]
+mod rev76 {
+    use super::*;
+
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+    const OTHER: &str = "-----BEGIN CERTIFICATE-----\nDDDD\n-----END CERTIFICATE-----";
+    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n";
+
+    fn export_keeping(sim: &Sim, out: &Path) {
+        let mut client = sim.client().with_stored_secrets(true);
+        export::export_of(&mut client, TSG, out, &[], &[]).unwrap();
+    }
+
+    fn key_file(base: &Path) -> std::path::PathBuf {
+        std::fs::create_dir_all(base.join("keys")).unwrap();
+        let key = base.join("keys").join("server.key");
+        std::fs::write(&key, KEY).unwrap();
+        key
+    }
+
+    /// `import --apply --yes` at a terminal with `answers` typed.
+    fn apply_asking(target: &Sim, dir: &Path, answers: &str) -> Imported {
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let mut input = std::io::Cursor::new(answers.to_string());
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let result = import::run_for(
+            "x",
+            dir.to_str().unwrap(),
+            &limits,
+            Mode::Apply(Consent::YesAsking(&mut input)),
+            &mut connect_to(target),
+            &mut out,
+            &mut notices,
+        );
+        Imported {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            notices: String::from_utf8(notices).unwrap(),
+        }
+    }
+
+    /// The accepted creates of TLS service profiles, by folder.
+    fn profiles_created(sim: &Sim) -> Vec<String> {
+        sim.written()
+            .iter()
+            .filter(|w| w.method == Method::Post && w.status < 300)
+            .filter(|w| w.url.contains("tls-service-profiles"))
+            .filter_map(|w| Some(w.body.as_ref()?.get("folder")?.as_str()?.to_string()))
+            .collect()
+    }
+
+    /// The certificate imports, by container, with whether a key went along.
+    fn imports(sim: &Sim) -> Vec<(String, bool)> {
+        sim.written()
+            .iter()
+            .filter(|w| w.url.ends_with(":import"))
+            .filter_map(|w| {
+                let body = w.body.as_ref()?;
+                let place = body
+                    .get("folder")
+                    .or_else(|| body.get("snippet"))?
+                    .as_str()?
+                    .to_string();
+                Some((place, body.get("key_file").is_some()))
+            })
+            .collect()
+    }
+
+    /// The call in `run_saving`: the profile of a folder below, which
+    /// names the certificate of the folder above, is created in the run
+    /// that gets the key, and a second run has nothing to do.
+    #[test]
+    fn rev76_mut_the_whole_import_writes_what_uses_the_certificate_in_the_same_run() {
+        let base = Scratch::new("rev76-mut-same-run");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "certificates",
+            Home::folder("All"),
+            &json!({"name": "server", "public_key": PEM}),
+        );
+        sim.seed(
+            "tls-service-profiles",
+            Home::folder("Mid"),
+            &json!({"name": "tls", "certificate": "server"}),
+        );
+        sim.know(["server".to_string()]);
+        let dir = base.join("snap");
+        export_keeping(&sim, &dir);
+        let key = key_file(&base);
+        let target = sim.emptied();
+        let done = apply_asking(&target, &dir, &format!("{}\n", key.display()));
+        assert!(done.result.is_ok(), "{:?}\n{}", done.result, done.notices);
+        assert!(target.has_key("server"));
+        assert_eq!(imports(&target), [("All".to_string(), true)]);
+        assert_eq!(profiles_created(&target), ["Mid"], "{}", done.out);
+        assert!(
+            !done.out.contains("without its private key"),
+            "{}",
+            done.out
+        );
+        let again = import_into(&target, &dir, false);
+        assert!(again.out.contains("nothing to do"), "{}", again.out);
+    }
+
+    /// A key for the certificate of one folder is no key for the
+    /// certificate of that name in the folder next to it: the second
+    /// profile still waits, and the second certificate goes out bare.
+    #[test]
+    fn rev76_mut_a_key_for_one_folder_is_no_key_for_the_same_name_next_to_it() {
+        let base = Scratch::new("rev76-mut-siblings");
+        let sim = Sim::new(&[("All", ""), ("A", "All"), ("B", "All")]);
+        for folder in ["A", "B"] {
+            sim.seed(
+                "certificates",
+                Home::folder(folder),
+                &json!({"name": "server", "public_key": PEM}),
+            );
+            sim.seed(
+                "tls-service-profiles",
+                Home::folder(folder),
+                &json!({"name": "tls", "certificate": "server"}),
+            );
+        }
+        sim.know(["server".to_string()]);
+        let dir = base.join("snap");
+        export_keeping(&sim, &dir);
+        let key = key_file(&base);
+        let target = sim.emptied();
+        // The key for the first certificate asked about, none for the second.
+        let done = apply_asking(&target, &dir, &format!("{}\n\n", key.display()));
+        assert!(done.result.is_ok(), "{:?}\n{}", done.result, done.notices);
+        assert!(
+            done.notices
+                .contains("A/certificates/server is used with its private key")
+                && done
+                    .notices
+                    .contains("B/certificates/server is used with its private key"),
+            "{}",
+            done.notices
+        );
+        let first = done.notices.find("A/certificates/server is used").unwrap();
+        let second = done.notices.find("B/certificates/server is used").unwrap();
+        assert!(first < second, "{}", done.notices);
+        assert_eq!(
+            imports(&target),
+            [("A".to_string(), true), ("B".to_string(), false)]
+        );
+        assert_eq!(profiles_created(&target), ["A"], "{}", done.out);
+    }
+
+    /// The certificate of a snippet: its key from a file counts for the
+    /// profile of the folder the snippet is attached to.
+    #[test]
+    fn rev76_mut_a_key_for_a_certificate_of_a_snippet_counts_in_the_folder() {
+        let base = Scratch::new("rev76-mut-snippet");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet("certs");
+        sim.attach("Mid", "certs");
+        sim.seed(
+            "certificates",
+            Home::snippet("certs"),
+            &json!({"name": "server", "public_key": PEM}),
+        );
+        sim.seed(
+            "tls-service-profiles",
+            Home::folder("Mid"),
+            &json!({"name": "tls", "certificate": "server"}),
+        );
+        sim.know(["server".to_string()]);
+        let dir = base.join("snap");
+        export_keeping(&sim, &dir);
+        let key = key_file(&base);
+        let target = sim.emptied();
+        let done = apply_asking(&target, &dir, &format!("{}\n", key.display()));
+        assert!(done.result.is_ok(), "{:?}\n{}", done.result, done.notices);
+        assert_eq!(imports(&target), [("certs".to_string(), true)]);
+        assert_eq!(profiles_created(&target), ["Mid"], "{}", done.out);
+    }
+
+    /// The tenant holds another certificate of the name without a key:
+    /// the plan replaces it, the key of the file goes with the
+    /// replacement, and the profile is written in the same run.
+    #[test]
+    fn rev76_mut_a_key_for_a_replaced_certificate_counts_in_the_same_run() {
+        let base = Scratch::new("rev76-mut-replace");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "certificates",
+            Home::folder("All"),
+            &json!({"name": "server", "public_key": PEM}),
+        );
+        sim.seed(
+            "tls-service-profiles",
+            Home::folder("Mid"),
+            &json!({"name": "tls", "certificate": "server"}),
+        );
+        sim.know(["server".to_string()]);
+        let dir = base.join("snap");
+        export_keeping(&sim, &dir);
+        let key = key_file(&base);
+        let target = sim.emptied();
+        target.seed(
+            "certificates",
+            Home::folder("All"),
+            &json!({"name": "server", "public_key": OTHER}),
+        );
+        // Without a key the profile waits, as before item 76.
+        let bare = target.fork();
+        let waits = apply_asking(&bare, &dir, "\n");
+        assert!(
+            waits.result.is_ok(),
+            "{:?}\n{}",
+            waits.result,
+            waits.notices
+        );
+        assert!(profiles_created(&bare).is_empty(), "{}", waits.out);
+        let done = apply_asking(&target, &dir, &format!("{}\n", key.display()));
+        assert!(done.result.is_ok(), "{:?}\n{}", done.result, done.notices);
+        assert_eq!(imports(&target), [("All".to_string(), true)]);
+        assert!(target.has_key("server"));
+        assert_eq!(profiles_created(&target), ["Mid"], "{}", done.out);
+    }
+}
+
+/// Review of item 76: a tenant that answers the path of a collection with
+/// the HTTP 404 of a path it does not serve, as a model tenant behind a
+/// transport that gives that answer.
+#[cfg(test)]
+mod rev76_unserved {
+    use super::*;
+    use crate::auth::test_support::{authenticator, FakeClock};
+    use crate::http::{HttpError, Request, Response, Transport};
+
+    const STEERING: &str = "/config/device/v1/steering-rules";
+    const HA_INTERFACES: &str = "/config/device/v1/ha-interface-profiles";
+
+    /// The model tenant without one collection: every request for its
+    /// path is answered as a path that does not exist.
+    struct Without(Sim, &'static str);
+
+    impl Transport for Without {
+        fn send(&self, req: &Request) -> std::result::Result<Response, HttpError> {
+            match req.url.contains(self.1) {
+                true => Ok(Response {
+                    status: 404,
+                    headers: Vec::new(),
+                    body: br#"{"statusCode": 404, "error": "Not Found"}"#.to_vec(),
+                }),
+                false => self.0.send(req),
+            }
+        }
+    }
+
+    fn import_without(path: &'static str, target: &Sim, from: &Path, apply: bool) -> Imported {
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        };
+        let mode = match apply {
+            true => Mode::Apply(Consent::Yes),
+            false => Mode::DryRun,
+        };
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            let transport = Without(target.clone(), path);
+            let client = ScmClient::new(Box::new(transport), authenticator(&FakeClock::new()));
+            Ok((client, TSG.to_string()))
+        };
+        let result = import::run_for(
+            "x",
+            from.to_str().unwrap(),
+            &limits,
+            mode,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        Imported {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            notices: String::from_utf8(notices).unwrap(),
+        }
+    }
+
+    /// A snapshot of a tenant that serves the steering rules goes into a
+    /// tenant that does not. For a folder the tenant side says that it
+    /// does not list the collection, so the rule of the folder is not
+    /// planned. For a snippet the tenant side reads as holding none, so
+    /// the rule of the snippet is planned as a create, which the tenant
+    /// answers with the same HTTP 404, and the apply stops there.
+    #[test]
+    fn rev76_bug_a_snippet_object_of_a_collection_the_tenant_does_not_serve_is_not_planned() {
+        let base = Scratch::new("rev76-bug-unserved-snippet");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet("custom");
+        sim.attach("Mid", "custom");
+        sim.seed(
+            "steering-rules",
+            Home::folder("Mid"),
+            &json!({"name": "of-folder"}),
+        );
+        sim.seed(
+            "steering-rules",
+            Home::snippet("custom"),
+            &json!({"name": "of-snippet"}),
+        );
+        sim.seed("tags", Home::folder("Mid"), &json!({"name": "tag"}));
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        let target = sim.emptied();
+        let plan = import_without(STEERING, &target, &dir, false);
+        assert!(plan.result.is_ok(), "{:?}", plan.result);
+        assert!(
+            !plan.out.contains("create Mid/steering-rules/of-folder"),
+            "{}",
+            plan.out
+        );
+        assert!(
+            !plan
+                .out
+                .contains("create snippet custom/steering-rules/of-snippet"),
+            "a create the tenant can only answer with HTTP 404 is planned:\n{}",
+            plan.out
+        );
+        let done = import_without(STEERING, &target, &dir, true);
+        assert!(done.result.is_ok(), "{:?}\n{}", done.result, done.out);
+    }
+
+    /// The same two tenants in `diff`. The reviewer asked that a snippet be
+    /// no more "empty" than a folder. A tenant that does not serve the
+    /// collection is known to hold none of it, so what the snapshot holds
+    /// is a difference in both places, and neither is a `?` line.
+    #[test]
+    fn rev76_bug_what_a_tenant_does_not_serve_is_a_difference_for_a_snippet_as_for_a_folder() {
+        let base = Scratch::new("rev76-bug-unserved-diff");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet("custom");
+        sim.attach("Mid", "custom");
+        sim.seed(
+            "steering-rules",
+            Home::snippet("custom"),
+            &json!({"name": "of-snippet"}),
+        );
+        sim.seed(
+            "steering-rules",
+            Home::folder("Mid"),
+            &json!({"name": "of-folder"}),
+        );
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            let transport = Without(sim.clone(), STEERING);
+            let client = ScmClient::new(Box::new(transport), authenticator(&FakeClock::new()));
+            Ok((client, TSG.to_string()))
+        };
+        let mut out = Vec::new();
+        let dir_text = dir.to_str().unwrap().to_string();
+        diff::run(&dir_text, "tenant:x", &[], &mut connect, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for line in [
+            "D snippet custom/steering-rules/of-snippet",
+            "D Mid/steering-rules/of-folder",
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
+        assert!(!text.contains("steering-rules: not available"), "{text}");
+    }
+
+    /// A plan that deletes something gets no note about references from
+    /// a collection the tenant does not serve, and the delete is planned.
+    #[test]
+    fn rev76_mut_a_delete_gets_no_note_about_a_collection_the_tenant_does_not_serve() {
+        let base = Scratch::new("rev76-mut-unserved-note");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        let target = sim.fork();
+        target.seed("tags", Home::folder("Mid"), &json!({"name": "extra"}));
+        let plan = import_without(STEERING, &target, &dir, false);
+        assert!(plan.result.is_ok(), "{:?}", plan.result);
+        assert!(plan.out.contains("delete Mid/tags/extra"), "{}", plan.out);
+        assert!(!plan.out.contains("tenant:x did not list"), "{}", plan.out);
+    }
+
+    /// The lab tenant serves the HA templates and not the HA interface
+    /// profiles. A template of the snapshot names an interface profile of
+    /// the snapshot, which such a tenant can never hold: the profile is
+    /// not planned (the tenant did not list the collection), and the
+    /// template is planned all the same, with no note, although no object
+    /// of that name can be there. The model tenant refuses it as it
+    /// refuses every write that names an object it does not hold, and the
+    /// apply stops.
+    #[test]
+    fn rev76_bug_what_names_an_object_of_a_collection_the_tenant_does_not_serve_is_not_sent() {
+        let base = Scratch::new("rev76-bug-unserved-reference");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            "ha-interface-profiles",
+            Home::folder("Mid"),
+            &json!({"name": "ifp"}),
+        );
+        sim.seed(
+            "ha-templates",
+            Home::folder("Mid"),
+            &json!({"name": "tpl", "ha_interface_profile": "ifp"}),
+        );
+        sim.know(["ifp".to_string()]);
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        let target = sim.emptied();
+        let plan = import_without(HA_INTERFACES, &target, &dir, false);
+        assert!(plan.result.is_ok(), "{:?}", plan.result);
+        assert!(
+            !plan.out.contains("create Mid/ha-interface-profiles/ifp"),
+            "{}",
+            plan.out
+        );
+        assert!(
+            !plan.out.contains("create Mid/ha-templates/tpl"),
+            "{}",
+            plan.out
+        );
+        let done = import_without(HA_INTERFACES, &target, &dir, true);
+        assert!(done.result.is_ok(), "{:?}\n{}", done.result, done.out);
+    }
+}
+
+/// Second review of item 76 (the form after the fixes).
+#[cfg(test)]
+mod rev76b {
+    use super::*;
+    use crate::auth::test_support::{authenticator, FakeClock};
+    use crate::http::{HttpError, Request, Response, Transport};
+
+    const STEERING: &str = "/config/device/v1/steering-rules";
+    const SSL: &str = "ssl-decryption-settings";
+
+    /// The model tenant without one collection: every request for its
+    /// path is answered as a path that does not exist.
+    struct Without(Sim, &'static str);
+
+    impl Transport for Without {
+        fn send(&self, req: &Request) -> std::result::Result<Response, HttpError> {
+            match req.url.contains(self.1) {
+                true => Ok(Response {
+                    status: 404,
+                    headers: Vec::new(),
+                    body: br#"{"statusCode": 404, "error": "Not Found"}"#.to_vec(),
+                }),
+                false => self.0.send(req),
+            }
+        }
+    }
+
+    fn client_without(sim: &Sim, path: &'static str) -> ScmClient {
+        let transport = Without(sim.clone(), path);
+        ScmClient::new(Box::new(transport), authenticator(&FakeClock::new()))
+    }
+
+    fn with_steering_rules() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.add_snippet("custom");
+        sim.attach("Mid", "custom");
+        sim.seed(
+            "steering-rules",
+            Home::folder("Mid"),
+            &json!({"name": "of-folder"}),
+        );
+        sim.seed(
+            "steering-rules",
+            Home::snippet("custom"),
+            &json!({"name": "of-snippet"}),
+        );
+        sim.seed("tags", Home::folder("Mid"), &json!({"name": "tag"}));
+        sim
+    }
+
+    fn limited_to<'a>(collections: &'a [String]) -> Limits<'a> {
+        Limits {
+            map_folders: &[],
+            collections,
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: false,
+            folders: &[],
+            exact_folders: false,
+        }
+    }
+
+    /// `diff <snapshot> tenant:x --collection steering-rules` against a
+    /// tenant that does not serve the steering rules. The design says that
+    /// such a tenant is known to hold none, so what the snapshot holds is
+    /// a difference. With the selection limited to collections the tenant
+    /// does not serve, every folder is refused for everything it was asked,
+    /// so the pull takes the tenant for one that refuses every folder and
+    /// the diff ends in an error.
+    #[test]
+    fn rev76b_a_diff_limited_to_a_collection_the_tenant_does_not_serve_still_compares() {
+        let base = Scratch::new("rev76b-unserved-alone");
+        let sim = with_steering_rules();
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            Ok((client_without(&sim, STEERING), TSG.to_string()))
+        };
+        let mut out = Vec::new();
+        let result = diff::run_in(
+            dir.to_str().unwrap(),
+            "tenant:x",
+            &[],
+            &["steering-rules".to_string()],
+            &[],
+            &mut connect,
+            &mut out,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(result.is_ok(), "{result:?}\n{text}");
+        assert!(text.contains("D Mid/steering-rules/of-folder"), "{text}");
+    }
+
+    /// Control: the same selection in an import, which reads more
+    /// collections for its reference check, gets the note and no error.
+    #[test]
+    fn rev76b_ok_an_import_limited_to_a_collection_the_tenant_does_not_serve_gets_its_note() {
+        let base = Scratch::new("rev76b-unserved-alone-import");
+        let sim = with_steering_rules();
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        let target = sim.emptied();
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let only = ["steering-rules".to_string()];
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            Ok((client_without(&target, STEERING), TSG.to_string()))
+        };
+        let result = import::run_for(
+            "x",
+            dir.to_str().unwrap(),
+            &limited_to(&only),
+            Mode::DryRun,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(result.is_ok(), "{result:?}\n{text}");
+        assert!(text.contains("does not serve steering-rules"), "{text}");
+    }
+
+    /// A snapshot that was exported while the tenant did not serve the
+    /// steering rules (or answered the question with a passing HTTP 404
+    /// twice) records the collection as refused for every folder, so an
+    /// import of it never deletes a steering rule of a folder. For a
+    /// snippet the same snapshot reads as "the snippet holds none", and
+    /// the import plans the delete of the snippet's steering rule.
+    #[test]
+    fn rev76b_a_snapshot_made_while_a_path_was_not_served_deletes_nothing_of_it_in_a_snippet() {
+        let base = Scratch::new("rev76b-unserved-then-served");
+        let sim = with_steering_rules();
+        let dir = base.join("snap");
+        let mut client = client_without(&sim, STEERING);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).expect("the export works");
+        let plan = import_into(&sim, &dir, false);
+        assert!(plan.result.is_ok(), "{:?}\n{}", plan.result, plan.out);
+        assert!(
+            !plan.out.contains("delete Mid/steering-rules/of-folder"),
+            "{}",
+            plan.out
+        );
+        assert!(
+            !plan
+                .out
+                .contains("delete snippet custom/steering-rules/of-snippet"),
+            "the rule of the snippet is deleted on the word of a snapshot that never read \
+             it:\n{}",
+            plan.out
+        );
+    }
+
+    /// The same snapshot in `diff`: the folder gets a `?` line and the
+    /// snippet an `A` line, as if the snapshot knew that the snippet holds
+    /// no steering rule.
+    #[test]
+    fn rev76b_a_snapshot_made_while_a_path_was_not_served_says_nothing_about_a_snippet() {
+        let base = Scratch::new("rev76b-unserved-then-served-diff");
+        let sim = with_steering_rules();
+        let dir = base.join("snap");
+        let mut client = client_without(&sim, STEERING);
+        export::export_of(&mut client, TSG, &dir, &[], &[]).expect("the export works");
+        let text = diff_of(&dir, &sim);
+        assert!(
+            !text.contains("A snippet custom/steering-rules/of-snippet"),
+            "{text}"
+        );
+    }
+
+    fn with_decryption_settings() -> Sim {
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        sim.seed(
+            SSL,
+            Home::folder("Mid"),
+            &json!({"ssl_decrypt": {"tcp_use_ts": true}}),
+        );
+        sim
+    }
+
+    /// Puts an exclusion list into the decryption settings of `Mid`, as a
+    /// snapshot from before item 76 holds it.
+    fn with_exclusion_list(dir: &Path) {
+        let file = dir.join("Mid").join(format!("{SSL}.yaml"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut items = crate::yaml::parse(&text).unwrap();
+        let Value::Array(list) = &mut items else {
+            panic!("no list: {text}")
+        };
+        let Some(Value::Object(settings)) = list[0].get_mut("ssl_decrypt") else {
+            panic!("no settings: {text}")
+        };
+        settings.insert(
+            "ssl_exclude_cert".to_string(),
+            json!([{"name": "*.example.com", "exclude": true}]),
+        );
+        std::fs::write(&file, crate::yaml::emit(&items)).unwrap();
+    }
+
+    /// A snapshot from before item 76 holds the exclusion list the listing
+    /// repeats inside the decryption settings (`ssl_exclude_cert`). The
+    /// tenant side is now read without it, so such a snapshot must still
+    /// match the tenant it was exported from.
+    #[test]
+    fn rev76b_an_older_snapshot_with_the_exclusion_list_in_its_settings_still_matches() {
+        let base = Scratch::new("rev76b-older-exclusions");
+        let sim = with_decryption_settings();
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        with_exclusion_list(&dir);
+        let text = diff_of(&dir, &sim);
+        assert!(text.ends_with("\nno differences\n"), "{text}");
+    }
+
+    /// The same snapshot in an import: nothing to do, and no `?` line.
+    #[test]
+    fn rev76b_an_older_snapshot_with_the_exclusion_list_imports_as_nothing_to_do() {
+        let base = Scratch::new("rev76b-older-exclusions-import");
+        let sim = with_decryption_settings();
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        with_exclusion_list(&dir);
+        let plan = import_into(&sim, &dir, false);
+        assert!(plan.result.is_ok(), "{:?}", plan.result);
+        assert!(plan.out.contains("nothing to do"), "{}", plan.out);
+        assert!(!plan.out.contains("? Mid/"), "{}", plan.out);
+    }
+
+    /// Marks the snapshot in `dir` as one `convert` wrote.
+    fn as_converted(dir: &Path) {
+        let file = dir.join("manifest.yaml");
+        let mut manifest = crate::yaml::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let Value::Object(keys) = &mut manifest else {
+            panic!("no manifest")
+        };
+        keys.insert("converted_from".to_string(), Value::from("panorama"));
+        let Some(Value::Array(tenant)) = keys.get_mut("tenant") else {
+            panic!("no tenant key")
+        };
+        tenant.push(json!({"api": "Converted_From_Panorama", "collections": []}));
+        std::fs::write(&file, crate::yaml::emit(&manifest)).unwrap();
+    }
+
+    /// A snapshot that `convert` wrote before item 76 holds the exclusions
+    /// of Panorama only inside the decryption settings, which no request
+    /// stores. The settings are created without the list, and the plan
+    /// says so. (The reviewer's form of this test used an exported
+    /// snapshot, which holds the exclusions as objects of their own, so
+    /// that nothing is lost there and nothing is said.)
+    #[test]
+    fn rev76b_exclusions_inside_the_settings_of_an_older_conversion_are_named_in_the_plan() {
+        let base = Scratch::new("rev76b-older-exclusions-create");
+        let sim = with_decryption_settings();
+        let dir = base.join("snap");
+        export_to(&sim, &dir);
+        with_exclusion_list(&dir);
+        let target = sim.emptied();
+        let plan = import_into(&target, &dir, false);
+        assert!(plan.result.is_ok(), "{:?}", plan.result);
+        assert!(
+            plan.out.contains("create Mid/ssl-decryption-settings"),
+            "{}",
+            plan.out
+        );
+        assert!(!plan.out.contains("ssl_exclude_cert"), "{}", plan.out);
+        as_converted(&dir);
+        let plan = import_into(&target, &dir, false);
+        assert!(plan.result.is_ok(), "{:?}", plan.result);
+        assert!(
+            plan.out
+                .contains("`ssl_decrypt.ssl_exclude_cert` is not written")
+                && plan.out.contains("convert the Panorama config again"),
+            "{}",
+            plan.out
+        );
     }
 }

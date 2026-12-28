@@ -672,6 +672,9 @@ pub struct Pulled {
     /// The objects that did not answer the listing of a collection below
     /// them, while others did (see `RefusedParents`).
     pub refused_parents: Vec<RefusedParents>,
+    /// The collections the tenant does not serve at all
+    /// (`ScmClient::serves`). They hold no object anywhere.
+    pub unserved: BTreeSet<&'static str>,
     /// For an export without predefined content, the keys of the
     /// tenant-level objects it left out, by API and collection, with an
     /// entry for every collection the API was read for. `export` writes
@@ -1358,10 +1361,14 @@ pub fn pull(
     // Folders that were asked for at least one collection, and how many of
     // them answered for one.
     let (mut asked, mut answered) = (0usize, 0usize);
+    let mut unserved: BTreeSet<&'static str> = BTreeSet::new();
     for (folder, dir) in selected.iter().zip(dirs) {
         let name = &folder.name;
         let shown = text::printable(name);
         let mut unavailable = Vec::new();
+        // The refusals that get a warning for this folder: one for a
+        // collection the tenant does not serve at all is said once.
+        let mut loud: Vec<String> = Vec::new();
         let mut rule_listings: BTreeMap<&str, Vec<(&'static str, Listed)>> = BTreeMap::new();
         let was_held = |c: &Collection| {
             previous.is_some_and(|p| {
@@ -1486,8 +1493,21 @@ pub fn pull(
                             )
                         });
                     }
-                    if unavailable.is_empty() {
-                        eprintln!("warning: {e}");
+                    let nowhere = c.unserved
+                        && matches!(e, ClientError::FolderUnavailable { status: 404, .. });
+                    if nowhere {
+                        if unserved.insert(c.name) {
+                            eprintln!(
+                                "warning: the tenant does not serve {} (HTTP 404 for its \
+                                 path), so no folder has it",
+                                c.name
+                            );
+                        }
+                    } else {
+                        if loud.is_empty() {
+                            eprintln!("warning: {e}");
+                        }
+                        loud.push(c.name.to_string());
                     }
                     unavailable.push(c.name.to_string());
                     continue;
@@ -1515,7 +1535,9 @@ pub fn pull(
             }
             files.push((dir.clone(), c.name, items));
         }
-        if unavailable.len() == served.len() {
+        // A folder that was refused everything is skipped. A collection
+        // the tenant does not serve at all is no refusal of the folder.
+        if !loud.is_empty() && unavailable.len() == served.len() {
             if named.contains(name) && !lenient {
                 bail!(
                     "folder `{shown}` was named with --folder, but the API lists no \
@@ -1526,11 +1548,11 @@ pub fn pull(
             skipped_folders.push(name.clone());
             continue;
         }
-        if !unavailable.is_empty() {
+        if !loud.is_empty() {
             eprintln!(
                 "warning: folder `{shown}` has no {}: the API does not list them for this \
                  folder",
-                short_list(&unavailable)
+                short_list(&loud)
             );
         }
         answered += 1;
@@ -1905,6 +1927,29 @@ pub fn pull(
             warn(&mut warnings, w);
         }
     }
+    // A snippet reads as holding none of a collection the tenant does not
+    // serve, so what the snapshot in `--out` holds of it there would go
+    // without a word.
+    let exporting = matches!(purpose, Purpose::Export { .. });
+    for name in client.unserved().into_iter().filter(|_| exporting) {
+        // A snapshot says of a snippet what it says of a folder: that the
+        // collection was not available, and never that there is none.
+        snippets.collections.retain(|held| held != name);
+        let file = format!("/{name}.yaml");
+        let held = previous
+            .and_then(|p| p.files.as_ref())
+            .into_iter()
+            .flatten()
+            .find(|f| f.starts_with("snippets/") && f.ends_with(&file));
+        if let Some(held) = held {
+            bail!(
+                "the snapshot in --out holds {}, and the tenant does not serve {name} now \
+                 (its path answers HTTP 404); the export stops and the previous snapshot is \
+                 unchanged (export to another directory if the tenant no longer serves it)",
+                text::printable(held)
+            );
+        }
+    }
     Ok(Pulled {
         manifest: Manifest {
             tsg_id: tsg_id.to_string(),
@@ -1931,6 +1976,7 @@ pub fn pull(
         warnings,
         tenant_warnings,
         refused_parents,
+        unserved: client.unserved(),
         left_out,
         device_scoped,
     })
@@ -7769,6 +7815,70 @@ mod tests {
             assert_eq!(tree_of(&out), before);
         }
 
+        /// Security review of item 76. A snippet whose steering rules the
+        /// previous snapshot holds answers the listing with HTTP 404 (a
+        /// passing failure, or a hostile answer): the re-export must stop
+        /// as it does for a folder, and never read the 404 as "the snippet
+        /// holds none", which drops the file and later reads as deletes.
+        #[test]
+        fn rev76_sec_a_404_for_a_snippet_never_drops_what_the_snapshot_holds_of_it() {
+            const NOT_FOUND: &str = r#"{"statusCode": 404, "error": "Not Found"}"#;
+            let out = scratch("rev76-sec-snippet-404");
+            let listing = listing_with_snippets(&[("Shared", "", &["s"])]);
+            let held = json!({"data": [{"name": "steer", "snippet": "s",
+                "rules": [{"name": "r", "in_port": "p0", "action": "drop"}]}],
+                "limit": 200, "offset": 0, "total": 1})
+            .to_string();
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_snippet("steering-rules", 200, &held);
+            export_of(&mut client, "0", &out, &[], &["steering-rules"]).unwrap();
+            let before = tree_of(&out);
+            assert!(
+                before
+                    .iter()
+                    .any(|(f, _)| f == "snippets/s/steering-rules.yaml"),
+                "{before:?}"
+            );
+
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_snippet("steering-rules", 404, NOT_FOUND);
+            let again = export_of(&mut client, "0", &out, &[], &["steering-rules"]);
+            let after = tree_of(&out);
+            assert!(
+                again.is_err() && after == before,
+                "the export went on and the snapshot lost the steering rules of the snippet: \
+                 {:?}",
+                after.iter().map(|(f, _)| f).collect::<Vec<_>>()
+            );
+        }
+
+        /// Control: for a folder the same answer stops the re-export and
+        /// leaves the previous snapshot as it was.
+        #[test]
+        fn rev76_sec_ok_a_404_for_a_folder_never_drops_what_the_snapshot_holds_of_it() {
+            let out = scratch("rev76-sec-folder-404");
+            let listing = listing_with_snippets(&[("Shared", "", &[])]);
+            let held = json!({"data": [{"name": "steer", "folder": "Shared",
+                "rules": [{"name": "r", "in_port": "p0", "action": "drop"}]}],
+                "limit": 200, "offset": 0, "total": 1})
+            .to_string();
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.respond_shaped_for("steering-rules", 200, &held);
+            export_of(&mut client, "0", &out, &[], &["steering-rules"]).unwrap();
+            let before = tree_of(&out);
+            assert!(before
+                .iter()
+                .any(|(f, _)| f == "Shared/steering-rules.yaml"));
+            let (mut client, t) = client_for(&listing, Vec::new());
+            t.does_not_serve("steering-rules");
+            let err = export_of(&mut client, "0", &out, &[], &["steering-rules"]).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("the previous snapshot is unchanged"),
+                "{err:#}"
+            );
+            assert_eq!(tree_of(&out), before);
+        }
+
         /// The same for a snapshot from before item 20, whose snippets hold
         /// security rules only.
         #[test]
@@ -7825,6 +7935,8 @@ mod tests {
             let rule_files = snippet_files()
                 .iter()
                 .filter(|f| f.ends_with("-rules.yaml") || f.ends_with("_rules.yaml"))
+                // The steering rules of a VM-Series firewall are no rulebase.
+                .filter(|f| *f != "steering-rules.yaml")
                 .count();
             assert_eq!(rule_files, 10);
             let rules = snapshot::read_collection(&dir, "decryption-rules").unwrap();
@@ -13404,6 +13516,184 @@ mod tests {
                 .filter(|r| r.url.contains("/policy/security"))
                 .count();
             assert_eq!(asked, 1);
+        }
+    }
+
+    /// Review of item 76: collections a tenant may not serve at all.
+    mod rev76 {
+        use super::*;
+
+        const NOT_FOUND: &str = r#"{"statusCode": 404, "error": "Not Found"}"#;
+        const UNSERVED: [&str; 2] = ["ha-interface-profiles", "steering-rules"];
+
+        /// Empty answers for the standard collections of one folder.
+        fn standard() -> Vec<(u16, String)> {
+            EXPORT_PATHS.iter().map(|_| page(Vec::new())).collect()
+        }
+
+        /// Queues the answers of the shaped collections of one folder:
+        /// what `special` gives, or an empty answer.
+        fn shaped(
+            t: &FakeTransport,
+            folder: &str,
+            special: &dyn Fn(&Collection) -> Option<(u16, String)>,
+        ) {
+            for c in client::SHAPED_PATHS.iter().filter(|c| c.serves(folder)) {
+                let (status, body) = special(c).unwrap_or_else(|| (200, client::answer_of(c, &[])));
+                // A collection the tenant does not serve is asked about
+                // and never listed.
+                match status {
+                    404 => t.does_not_serve(c.name),
+                    _ => t.respond_shaped_for(c.name, status, &body),
+                };
+            }
+        }
+
+        fn not_served(c: &Collection) -> Option<(u16, String)> {
+            UNSERVED
+                .contains(&c.name)
+                .then(|| (404, NOT_FOUND.to_string()))
+        }
+
+        fn asked_for(t: &FakeTransport, name: &str) -> usize {
+            let path = client::collection_named(name).unwrap().1.path;
+            t.shaped_requests()
+                .iter()
+                .filter(|r| r.url.contains(&format!("{path}?")))
+                .count()
+        }
+
+        /// A tenant that does not serve two collections: the export works,
+        /// every folder records both as not available, each was asked
+        /// about twice and never listed, and the collections next to them
+        /// are read for every folder.
+        #[test]
+        fn rev76_mut_an_unserved_collection_is_recorded_for_every_folder_and_asked_once() {
+            let out = scratch("rev76-mut-unserved");
+            let listing = listing_with_snippets(&[("Top", "", &[]), ("Branch", "Top", &[])]);
+            let mut all = standard();
+            all.extend(standard());
+            let (mut client, t) = client_for(&listing, all);
+            shaped(&t, "Top", &not_served);
+            export(&mut client, "0", &out, &[]).unwrap();
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(manifest.folders.len(), 2);
+            for folder in &manifest.folders {
+                assert_eq!(folder.unavailable, UNSERVED, "{}", folder.name);
+            }
+            assert!(manifest.skipped_folders.is_empty());
+            for name in UNSERVED {
+                assert_eq!(asked_for(&t, name), 0, "{name}");
+            }
+            assert_eq!(t.service_requests().len(), 4);
+            assert_eq!(asked_for(&t, "ha-templates"), 2);
+            // A second export of the same tenant into the same directory
+            // is no narrowing.
+            let mut all = standard();
+            all.extend(standard());
+            let (mut client, t) = client_for(&listing, all);
+            shaped(&t, "Top", &not_served);
+            export(&mut client, "0", &out, &[]).unwrap();
+        }
+
+        /// A collection the snapshot in `--out` holds for a folder may not
+        /// turn into one the tenant does not serve: the export stops and
+        /// the snapshot stays as it was.
+        #[test]
+        fn rev76_mut_a_held_collection_that_answers_404_stops_the_export() {
+            let out = scratch("rev76-mut-held");
+            let listing = listing_with_snippets(&[("Top", "", &[])]);
+            let steering = client::collection_named("steering-rules").unwrap().1;
+            let held = |c: &Collection| {
+                let item = json!({"id": "11111111-1111-4111-8111-111111111111",
+                                  "name": "st", "folder": "Top"});
+                (c.name == steering.name).then(|| (200, client::answer_of(c, &[item])))
+            };
+            let (mut client, t) = client_for(&listing, standard());
+            shaped(&t, "Top", &held);
+            export(&mut client, "0", &out, &[]).unwrap();
+            let before = tree_of(&out);
+            assert!(before.iter().any(|(f, _)| f == "Top/steering-rules.yaml"));
+            let (mut client, t) = client_for(&listing, standard());
+            shaped(&t, "Top", &not_served);
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("the snapshot in --out holds Top/")
+                    && text.contains("the previous snapshot is unchanged"),
+                "{text}"
+            );
+            assert_eq!(tree_of(&out), before);
+        }
+
+        /// The same for a snippet, which reads as holding none of a
+        /// collection the tenant does not serve.
+        #[test]
+        fn item76_a_snippet_file_of_a_collection_the_tenant_stopped_serving_stops_the_export() {
+            let out = scratch("item76-snippet-held");
+            let listing = listing_with_snippets(&[("Top", "", &["s"])]);
+            let tenant = || {
+                let mut all = standard();
+                all.extend(snippet_pages(vec![page(Vec::new())]));
+                client_for(&listing, all)
+            };
+            let (mut client, t) = tenant();
+            let rule = json!({"id": "11111111-1111-4111-8111-111111111111",
+                              "name": "st", "snippet": "s"});
+            t.respond_snippet("steering-rules", 200, &page(vec![rule]).1);
+            export(&mut client, "0", &out, &[]).unwrap();
+            let before = tree_of(&out);
+            let (mut client, t) = tenant();
+            t.does_not_serve("steering-rules");
+            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            let text = format!("{err:#}");
+            // The folder that held the collection stops the export first;
+            // an export of snippets alone is stopped for the snippet's file.
+            assert!(
+                text.contains("the previous snapshot is unchanged"),
+                "{text}"
+            );
+            assert_eq!(tree_of(&out), before);
+        }
+
+        /// The objects of a snippet have no such protection. The snapshot
+        /// in `--out` holds a steering rule of the snippet, and the next
+        /// export gets an HTTP 404 for that listing: the export goes on
+        /// with an empty listing, with no warning, and the rule is gone
+        /// from the snapshot.
+        #[test]
+        fn rev76_bug_a_404_for_a_snippet_listing_drops_what_the_snapshot_holds_of_it() {
+            let out = scratch("rev76-bug-snippet-held");
+            let listing = listing_with_snippets(&[("Top", "", &["s"])]);
+            let tenant = || {
+                let mut all = standard();
+                all.extend(snippet_pages(vec![page(Vec::new())]));
+                client_for(&listing, all)
+            };
+            let (mut client, t) = tenant();
+            let rule = json!({"id": "11111111-1111-4111-8111-111111111111",
+                              "name": "st", "snippet": "s"});
+            t.respond_snippet("steering-rules", 200, &page(vec![rule]).1);
+            export(&mut client, "0", &out, &[]).unwrap();
+            let before = tree_of(&out);
+            assert!(before
+                .iter()
+                .any(|(f, _)| f == "snippets/s/steering-rules.yaml"));
+            let (mut client, t) = tenant();
+            t.respond_snippet("steering-rules", 404, NOT_FOUND);
+            let again = export(&mut client, "0", &out, &[]);
+            let after = tree_of(&out);
+            assert!(
+                again.is_err() && after == before,
+                "the export answered {again:?} and the snapshot {} the rule of the snippet",
+                match after
+                    .iter()
+                    .any(|(f, _)| f == "snippets/s/steering-rules.yaml")
+                {
+                    true => "still holds",
+                    false => "lost",
+                }
+            );
         }
     }
 }

@@ -1,0 +1,15 @@
+{
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-00000000a004",
+      "name": "example-ha-template",
+      "folder": "Shared",
+      "ha_interface_profile": "example-ha-interfaces",
+      "ha_group_profile": "example-ha-group",
+      "ha_monitoring_profile": "example-ha-monitoring"
+    }
+  ],
+  "limit": 200,
+  "offset": 0,
+  "total": 1
+}

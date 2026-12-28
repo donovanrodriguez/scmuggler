@@ -1571,10 +1571,18 @@ fn strip_path(v: &mut Value, parts: &[&str]) {
     }
 }
 
+/// Takes out of `item` what the dotted strip keys of `strip` name. A
+/// snapshot from before such a key was stripped still holds the value,
+/// and a side that reads it leaves it out as an export does now.
+pub fn strip_nested(item: &mut Value, strip: &[&str]) {
+    for key in strip.iter().filter(|k| k.contains('.')) {
+        strip_path(item, &key.split('.').collect::<Vec<_>>());
+    }
+}
+
 /// True when `item` holds the key a strip key names: a top-level key, or
 /// for a dotted strip key the key at that path, where an array on the way
 /// adds no part.
-#[cfg(test)]
 pub fn holds_strip_key(item: &Value, key: &str) -> bool {
     fn walk(v: &Value, parts: &[&str]) -> bool {
         match v {
