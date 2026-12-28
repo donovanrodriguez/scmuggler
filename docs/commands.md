@@ -438,6 +438,14 @@ and gave its key out again.
   When the tenant holds the old one with its private key and the snapshot
   has no key for the new one, the certificate is left as it is with a `?`
   line, because the key would not fit.
+- A CA certificate is never replaced by another one without its private
+  key. A tenant makes its own CA certificates (forward trust, forward
+  untrust, the cookie CAs), each with a key that never leaves it, and the
+  key of the other tenant's CA cannot be exported. The target keeps its own
+  CA, with a `?` line, so decryption keeps working there, and whatever
+  trusted the other tenant's CA has to trust this one. A certificate that
+  comes with its key is replaced as before. To bring a CA of your own, give
+  its key file when `import --apply` asks, or import it in SCM.
 - When the API refuses the import of a key, it can leave the certificate
   behind without its key (seen with a passphrase that was too long). The
   report says that the outcome is not known. An import asks the tenant for

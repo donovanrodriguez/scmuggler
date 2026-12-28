@@ -9721,7 +9721,17 @@ fn note_keys(plan: &mut Plan) {
     // The tenant holds this certificate with its key and would get another
     // one, which that key does not fit: whatever uses the key would break.
     let text = |v: Option<&Value>| v.is_some_and(|v| v.as_str().is_some());
-    let mut held = Vec::new();
+    // The API never gives out the key of a CA certificate, so nothing
+    // says whether the tenant holds one for its CA. A tenant makes its own
+    // CA certificates (forward trust, cookies), each with a key only the
+    // tenant has, and an import under the name keeps that key (seen
+    // live): another CA certificate without its key would not fit it.
+    let is_ca = |v: &Value| match v.get("ca") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(word)) => !word.trim().eq_ignore_ascii_case("false") && !word.is_empty(),
+        Some(_) => true,
+    };
+    let (mut held, mut held_cas) = (Vec::new(), Vec::new());
     plan.ops.retain(|op| {
         let Op::Update {
             at, before, body, ..
@@ -9730,19 +9740,32 @@ fn note_keys(plan: &mut Plan) {
             return true;
         };
         let Some(k) = keyed(at) else { return true };
-        let unfit = text(before.get(k.key))
-            && !text(body.get(k.key))
-            && before.get(k.public) != body.get(k.public);
-        if unfit {
+        let other = before.get(k.public) != body.get(k.public) && !text(body.get(k.key));
+        if other && text(before.get(k.key)) {
             held.push(target_label(at));
+            return false;
         }
-        !unfit
+        if other && (is_ca(before) || is_ca(body)) {
+            held_cas.push(target_label(at));
+            return false;
+        }
+        true
     });
     for label in held {
         plan.notes.push(format!(
             "{label}: the snapshot holds another certificate without its private key, and the \
              tenant's has one, which would not fit; not planned (an apply at a terminal asks for \
              the key file of a certificate that is used with its key)"
+        ));
+    }
+    for label in held_cas {
+        plan.notes.push(format!(
+            "{label}: the snapshot holds another CA certificate under this name and no private \
+             key for it (the API never gives out the key of a CA). A tenant makes its own CA \
+             certificates, and a key it holds for this one would not fit the other, so the \
+             tenant keeps its certificate and what trusted the other CA has to trust this one. \
+             To replace it all the same, import the CA in SCM, with its key where it signs; \
+             not planned"
         ));
     }
     let (mut bare, mut renewed, mut replaced, mut deleted) =
@@ -34346,6 +34369,171 @@ mod tests {
                 assert!(plan.ops.is_empty(), "{}", render_brief(&plan));
             }
 
+            /// A tenant makes its own CA certificates, and the API never
+            /// says whether one has a key. Another CA certificate without
+            /// a key would not fit the key the tenant holds, so the
+            /// tenant's stays; with a key the snapshot's replaces it, and a
+            /// certificate that is no CA is replaced as before.
+            #[test]
+            fn item75_a_ca_certificate_is_not_replaced_without_its_key() {
+                let ca = json!({"ca": "true", "common_name": "Forward Trust"});
+                let plan = replaced(ca.clone(), ca.clone());
+                assert!(plan.ops.is_empty(), "{}", render_brief(&plan));
+                let note = "Shared/certificates/ca: the snapshot holds another CA certificate \
+                            under this name and no private key for it";
+                assert!(
+                    plan.notes.iter().any(|n| n.starts_with(note)),
+                    "{:?}",
+                    plan.notes
+                );
+
+                let mut ours = key();
+                set(&mut ours, "ca", json!("true"));
+                assert_eq!(replaced(ca.clone(), ours).ops.len(), 1);
+                assert_eq!(replaced(json!({"ca": true}), json!({})).ops.len(), 0);
+                assert_eq!(replaced(json!({"ca": "false"}), json!({})).ops.len(), 1);
+                assert_eq!(replaced(json!({}), json!({"ca": "true"})).ops.len(), 0);
+            }
+
+            /// A certificate the other tenant's CA issued comes with its
+            /// own key, so it replaces the tenant's also when that CA
+            /// stays: what needs its key is written in the same plan.
+            #[test]
+            fn item75_a_certificate_with_its_key_is_replaced_also_when_its_ca_stays() {
+                let f = "Shared";
+                let cert = |n: u32, name: &str, pem: &str, more: Value| {
+                    with(with(named(n, name, f), json!({"public_key": pem})), more)
+                };
+                let ca = json!({"ca": "true", "common_name": "Cookie CA"});
+                let issued = json!({"ca": "false", "issuer": "/O=Example/CN=Cookie CA"});
+                let other = json!({"ca": "false", "issuer": "Another CA"});
+                let all = |pem: &str, leaf: Value| {
+                    vec![
+                        cert(1, "cookie-ca", pem, ca.clone()),
+                        cert(2, "cookie", pem, with(issued.clone(), leaf.clone())),
+                        cert(3, "server", pem, with(other.clone(), leaf)),
+                    ]
+                };
+                let mut kept = manifest("tsg-src", &[f]);
+                kept.secrets_kept = true;
+                let wanted: Files = vec![(f, "certificates", all(NEW, key()))];
+                let snap = side_with("snap", kept, wanted).0.secrets_as(true);
+                let (tenant, ids) = live(&[f], vec![(f, "certificates", all(PEM, json!({})))]);
+                let mut plan = planned(&(tenant.secrets_as(true), ids), &snap);
+                note_keys(&mut plan);
+                let left: Vec<_> = plan.ops.iter().map(|op| at_of(op).name.as_str()).collect();
+                assert_eq!(left, ["cookie", "server"], "{}", render_brief(&plan));
+                let said = |name: &str, text: &str| {
+                    let start = format!("Shared/certificates/{name}: ");
+                    plan.notes
+                        .iter()
+                        .any(|n| n.starts_with(&start) && n.contains(text))
+                };
+                assert!(
+                    said("cookie-ca", "the tenant keeps its certificate"),
+                    "{:?}",
+                    plan.notes
+                );
+            }
+
+            /// A leaf certificate the tenant holds without its key, the
+            /// snapshot's with its key, and a rule that uses that key: the
+            /// planner plans the rule because the update of the certificate
+            /// brings the key. When `note_keys` then takes that update out
+            /// (its issuer is a CA that stays), the rule is still sent, and
+            /// the API refuses a rule whose certificate has no key (seen
+            /// live), so the apply stops there.
+            #[test]
+            fn rev75_bug_what_needs_the_key_of_a_certificate_that_stays_is_not_sent() {
+                let f = "Shared";
+                let cert = |n: u32, name: &str, pem: &str, more: Value| {
+                    with(with(named(n, name, f), json!({"public_key": pem})), more)
+                };
+                let ca = json!({"ca": "true", "common_name": "Site CA"});
+                let leaf = json!({"ca": "false", "issuer": "/CN=Site CA"});
+                let rule = with(
+                    named(9, "inbound", f),
+                    json!({"action": "decrypt",
+                        "type": {"ssl_inbound_inspection": {"certificates": ["site"]}}}),
+                );
+                let mut kept = manifest("tsg-src", &[f]);
+                kept.secrets_kept = true;
+                let wanted: Files = vec![
+                    (
+                        f,
+                        "certificates",
+                        vec![
+                            cert(1, "site-ca", NEW, ca.clone()),
+                            cert(2, "site", NEW, with(leaf.clone(), key())),
+                        ],
+                    ),
+                    (f, "decryption-rules", vec![rule]),
+                ];
+                let snap = side_with("snap", kept, wanted).0.secrets_as(true);
+                let (tenant, ids) = live(
+                    &[f],
+                    vec![
+                        (
+                            f,
+                            "certificates",
+                            vec![
+                                cert(1, "site-ca", PEM, ca.clone()),
+                                cert(
+                                    2,
+                                    "site",
+                                    PEM,
+                                    with(leaf.clone(), json!({"private_key": null})),
+                                ),
+                            ],
+                        ),
+                        (f, "decryption-rules", Vec::new()),
+                    ],
+                );
+                let mut plan = planned(&(tenant.secrets_as(true), ids), &snap);
+                let create = "create Shared/decryption-rules/inbound";
+                let update = "update Shared/certificates/site\n";
+                // Before the certificates are looked at, the rule is planned
+                // because the update of `site` brings the key.
+                assert!(render(&plan).contains(create), "{}", render(&plan));
+                assert!(render(&plan).contains(update), "{}", render(&plan));
+                note_keys(&mut plan);
+                assert!(
+                    render(&plan).contains(update) || !render(&plan).contains(create),
+                    "the rule is sent although the certificate keeps no key:\n{}",
+                    render(&plan)
+                );
+            }
+
+            /// A CA that comes with its key (as after a key file was given
+            /// at the prompt) fits and is replaced. That another CA of the
+            /// same subject stays under another name does not make it a
+            /// certificate "issued by a CA of the other tenant that this
+            /// plan does not bring": it is that CA, and the plan brings it.
+            #[test]
+            fn rev75_bug_a_ca_that_gets_its_key_is_not_held_for_a_namesake() {
+                let f = "Shared";
+                let cert = |n: u32, name: &str, pem: &str, more: Value| {
+                    with(with(named(n, name, f), json!({"public_key": pem})), more)
+                };
+                let root = json!({"ca": "true", "common_name": "Corp Root",
+                    "subject": "/CN=Corp Root", "issuer": "/CN=Corp Root"});
+                let all = |pem: &str, more: Value| {
+                    vec![
+                        cert(1, "root-old-name", pem, root.clone()),
+                        cert(2, "root", pem, with(root.clone(), more)),
+                    ]
+                };
+                let mut kept = manifest("tsg-src", &[f]);
+                kept.secrets_kept = true;
+                let wanted: Files = vec![(f, "certificates", all(NEW, key()))];
+                let snap = side_with("snap", kept, wanted).0.secrets_as(true);
+                let (tenant, ids) = live(&[f], vec![(f, "certificates", all(PEM, json!({})))]);
+                let mut plan = planned(&(tenant.secrets_as(true), ids), &snap);
+                note_keys(&mut plan);
+                let left: Vec<_> = plan.ops.iter().map(|op| at_of(op).name.as_str()).collect();
+                assert_eq!(left, ["root"], "{}\n{:?}", render_brief(&plan), plan.notes);
+            }
+
             /// A trust anchor or a server certificate that other objects
             /// use is swapped for another one. The short plan shows a
             /// changed block of base64 and no word about it.
@@ -40790,6 +40978,65 @@ mod tests {
                              -----END ENCRYPTED PRIVATE KEY-----";
             let plan = planned(&held(), &wanted(Some(json!(encrypted))));
             assert!(render(&plan).contains(create), "{}", render(&plan));
+        }
+
+        /// A CA certificate that nothing uses with its key (a trust anchor
+        /// of a certificate profile) is never asked for at a terminal. The
+        /// note of the update that is left out must not say that an apply
+        /// at a terminal asks for its key file.
+        #[test]
+        fn rev75_bug_the_note_of_a_ca_nobody_asks_for_promises_no_question() {
+            let f = "Shared";
+            let cert = |pem: &str| {
+                with(
+                    named(1, "anchor", f),
+                    json!({"public_key": pem, "ca": "true", "common_name": "Corp Root"}),
+                )
+            };
+            let held = live(&[f], vec![(f, "certificates", vec![cert(PEM)])]);
+            let wanted = snap(&[f], vec![(f, "certificates", vec![cert(NEW)])]);
+            let mut plan = planned(&held, &wanted);
+            let mut input = std::io::Cursor::new("\n\n\n".to_string());
+            let mut notices = Vec::new();
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
+            assert_eq!(got, 0);
+            assert!(notices.is_empty(), "{}", String::from_utf8_lossy(&notices));
+            note_keys(&mut plan);
+            assert!(plan.ops.is_empty(), "{}", render(&plan));
+            let note = plan
+                .notes
+                .iter()
+                .find(|n| n.starts_with("Shared/certificates/anchor: "))
+                .unwrap_or_else(|| panic!("{:?}", plan.notes));
+            assert!(!note.contains("asks for the key file"), "{note}");
+        }
+
+        /// Whether the tenant's certificate is a CA decides whether it may
+        /// be replaced without a key. A value of `ca` that is neither a
+        /// known yes nor a known no must not count as no.
+        #[test]
+        fn rev75_sec_an_unknown_ca_value_of_the_tenant_does_not_count_as_no_ca() {
+            let f = "Shared";
+            for theirs in [json!("True"), json!("TRUE"), json!("yes"), json!(1)] {
+                let cert = |pem: &str, more: Value| {
+                    with(with(named(1, "ca", f), json!({"public_key": pem})), more)
+                };
+                let held = live(
+                    &[f],
+                    vec![(
+                        f,
+                        "certificates",
+                        vec![cert(PEM, json!({"ca": (theirs.clone())}))],
+                    )],
+                );
+                let wanted = snap(
+                    &[f],
+                    vec![(f, "certificates", vec![cert(NEW, json!({"ca": "false"}))])],
+                );
+                let mut plan = planned(&held, &wanted);
+                note_keys(&mut plan);
+                assert!(plan.ops.is_empty(), "ca {theirs:?}:\n{}", render(&plan));
+            }
         }
     }
 }

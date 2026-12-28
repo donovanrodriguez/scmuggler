@@ -148,7 +148,9 @@ complete.
   from Panorama with the key (PEM).
 - **CA certificates.** SCM gives out the private key of a leaf certificate
   but never the key of a CA certificate, so have the key files of your CAs
-  ready (the forward trust CA, for one).
+  ready (the forward trust CA, for one). A CA that SCM made itself has no
+  key file: the target tenant keeps its own, and clients have to trust
+  that one.
 - **Key files at import.** `import --apply` asks for a key file for each
   certificate it creates without a key, when the snapshot uses that
   certificate for decryption, a TLS service profile, GlobalProtect cookies,
