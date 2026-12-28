@@ -163,41 +163,54 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// Plans one item of the report: a pending operation, a note, a count,
     /// or nothing.
     fn plan_item(&self, item: &'r Item, found: &mut Found<'r>, st: &mut PassState) -> Result<()> {
-        let inp = self.pass.inp;
-        let (live, snap, ids, held_back) = (inp.live, inp.snap, inp.ids, inp.held_back);
-        let (scope, cx, tree) = (self.pass.scope, self.pass.cx, &self.pass.cx.tree);
-        let Indexes {
-            unmatched_entries,
-            doomed,
-            updated_to,
-        } = self.indexes;
-        let own_names = &self.own_names;
-        let Found {
-            planned,
-            pending,
-            one_sided,
-            other_rulebase,
-            snapshot_order,
-            seen,
-            ..
-        } = found;
-        let Seen {
-            at_home,
-            away,
-            snippet_away,
-            snippet_changes,
-            nameless,
-        } = seen;
+        let Some(s) = self.locate(item, found, st) else {
+            return Ok(());
+        };
+        if self.snippet_copy(&s, found, st) || self.inherited_copy(&s, found, st) {
+            return Ok(());
+        }
+        found
+            .seen
+            .at_home
+            .insert((s.place.collection, s.object.clone()));
+        if let Some(note) = self.registry_refusal(&s) {
+            st.note_once(note);
+            return Ok(());
+        }
+        if self.marker(&s, st)?
+            || self.shared_name_swap(&s, st)?
+            || self.rulebase_change(&s, st)?
+            || self.held_back(&s, st)
+        {
+            return Ok(());
+        }
+        self.write(s, found, st)
+    }
+
+    /// Finds where an item is planned: the container, the key there, and the
+    /// name. `None` for an item that is not planned as an object, which is
+    /// counted or reported here where that is due.
+    fn locate(
+        &self,
+        item: &'r Item,
+        found: &mut Found<'r>,
+        st: &mut PassState,
+    ) -> Option<Subject<'r>> {
+        let cx = self.pass.cx;
+        let one_sided = &found.one_sided;
+        let at_home = &mut found.seen.at_home;
+        let snippet_changes = &mut found.seen.snippet_changes;
+        let nameless = &mut found.seen.nameless;
         let (place, key, kind) = match item {
             Item::Added { place, key, .. } => (place, key, Kind::Create),
             Item::Modified { place, key, .. } => (place, key, Kind::Update),
             Item::Deleted { place, key, .. } => (place, key, Kind::Delete),
-            _ => return Ok(()),
+            _ => return None,
         };
         let in_snippet = place.scope == diff::Scope::Snippet;
         // Tenant-level objects are planned in `plan_tenant`.
         if place.scope == diff::Scope::Tenant {
-            return Ok(());
+            return None;
         }
         // No name of SCM holds a NUL character, and the planner keeps the
         // objects of a snippet under a key that starts with one.
@@ -212,7 +225,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                     false => format!("folder {}", printable(&place.folder)),
                 }
             ));
-            return Ok(());
+            return None;
         }
         if in_snippet && !cx.written_snippet(&place.folder) {
             let subject = (place.folder.as_str(), place.collection);
@@ -225,10 +238,10 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                     snippet: None,
                 },
             ));
-            return Ok(());
+            return None;
         }
         if !in_snippet && one_sided.contains(place.folder.as_str()) {
-            return Ok(());
+            return None;
         }
         // The container the object is planned in, and its key there.
         let folder_key = match in_snippet {
@@ -247,8 +260,44 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             *nameless
                 .entry((folder_key.clone(), place.collection))
                 .or_default() += 1;
-            return Ok(());
+            return None;
         };
+        let (c_index, c) = collection_named(place.collection);
+        let at = Target {
+            collection: c.name,
+            folder: folder_key.clone(),
+            name: name.clone(),
+            tenant: None,
+        };
+        let label = target_label(&at);
+        Some(Subject {
+            item,
+            place,
+            key,
+            kind,
+            in_snippet,
+            folder_key,
+            object,
+            name,
+            c_index,
+            c,
+            at,
+            label,
+        })
+    }
+
+    /// Handles the copy a folder lists of a snippet's object. True when the
+    /// item is such a copy, which is planned where the snippet holds it.
+    fn snippet_copy(&self, s: &Subject<'r>, found: &mut Found<'r>, st: &mut PassState) -> bool {
+        let item = s.item;
+        let place = s.place;
+        let in_snippet = s.in_snippet;
+        let object = &s.object;
+        let name = &s.name;
+        let live = self.pass.inp.live;
+        let snap = self.pass.inp.snap;
+        let cx = self.pass.cx;
+        let snippet_away = &mut found.seen.snippet_away;
         // The copy a folder lists of a snippet's object. The object is
         // compared, and planned or noted, where the snippet holds it.
         if let Some(snippet) = object.snippet.as_deref().filter(|_| !in_snippet) {
@@ -256,7 +305,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             if cx.is_new_folder(&place.folder)
                 && !cx.attached_final(&place.folder).contains(snippet)
             {
-                return Ok(());
+                return true;
             }
             let at_snippet = holds_snippet(snap, snippet)
                 && (holds_snippet(live, snippet) || cx.new_snippets.contains(snippet));
@@ -265,10 +314,10 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                     "{}/{} (snippet {}): defined in a snippet whose objects this import does \
                      not compare; not planned",
                     place.collection,
-                    printable(&name),
+                    printable(name),
                     printable(snippet)
                 ));
-                return Ok(());
+                return true;
             }
             // The folder lists the snippet's objects on one side only when
             // the snippet is attached on one side only.
@@ -286,12 +335,12 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                     printable(&place.folder),
                     printable(snippet)
                 ));
-                return Ok(());
+                return true;
             }
             // The plan attaches or detaches the snippet as the snapshot
             // has it, and the copies come and go with that.
             if cx.was_attached(&place.folder, snippet) != will {
-                return Ok(());
+                return true;
             }
             let unsent_only = match item {
                 Item::Modified { before, after, .. } => {
@@ -303,11 +352,28 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             if !unsent_only {
                 snippet_away.push((place.collection, home_key(object.clone())));
             }
-            return Ok(());
+            return true;
         }
+        false
+    }
+
+    /// Handles the copy a folder lists of an object a folder above defines.
+    /// True when the item is such a copy.
+    fn inherited_copy(&self, s: &Subject<'r>, found: &mut Found<'r>, st: &mut PassState) -> bool {
+        let item = s.item;
+        let place = s.place;
+        let key = s.key;
+        let kind = s.kind;
+        let in_snippet = s.in_snippet;
+        let object = &s.object;
+        let name = &s.name;
+        let snap = self.pass.inp.snap;
+        let cx = self.pass.cx;
+        let tree = &self.pass.cx.tree;
+        let away = &mut found.seen.away;
         // A new folder lists what it inherits, which is no change.
         if !in_snippet && object.folder != place.folder && cx.is_new_folder(&place.folder) {
-            return Ok(());
+            return true;
         }
         if !in_snippet && key.object.folder != place.folder {
             if !cx.compared(&key.object.folder) {
@@ -315,7 +381,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                     "{}/{} (folder {}): defined in a folder this import does not cover; \
                      not planned",
                     place.collection,
-                    printable(&name),
+                    printable(name),
                     printable(&key.object.folder)
                 ));
             } else if kind == Kind::Create && !tree.sees(&place.folder, &key.object.folder) {
@@ -323,7 +389,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                     "{}/{} (folder {}): {} lists it in folder {}, which is not below {} in the \
                      tenant, so {} will not have it",
                     place.collection,
-                    printable(&name),
+                    printable(name),
                     printable(&key.object.folder),
                     snap.shown(),
                     printable(&place.folder),
@@ -342,17 +408,455 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                     away.push((place.collection, &key.object));
                 }
             }
-            return Ok(());
+            return true;
         }
-        at_home.insert((place.collection, object.clone()));
-        let (c_index, c) = collection_named(place.collection);
-        let at = Target {
-            collection: c.name,
-            folder: folder_key.clone(),
-            name: name.clone(),
-            tenant: None,
+        false
+    }
+
+    /// The note for an object the registry says is not written this way: a
+    /// collection that is never written, a request the API or scmuggler does
+    /// not have, or a name no request can carry. `None` when it can be planned.
+    fn registry_refusal(&self, s: &Subject) -> Option<String> {
+        let kind = s.kind;
+        let in_snippet = s.in_snippet;
+        let name = &s.name;
+        let c = s.c;
+        let label = &s.label;
+        let live = self.pass.inp.live;
+        let snap = self.pass.inp.snap;
+        if let Writes::Never(why) = c.writes {
+            return Some(format!(
+                "{label}: scmuggler never writes {} ({why}); not planned",
+                c.name
+            ));
+        }
+        // A settings object the API can only replace is neither created
+        // nor deleted.
+        if c.address == Address::Whole && kind != Kind::Update {
+            return Some(format!(
+                "{label}: only {} holds it, and the API has no request that creates or deletes \
+                 it; not planned",
+                match kind {
+                    Kind::Create => snap.shown(),
+                    _ => live.shown(),
+                }
+            ));
+        }
+        // Settings that their folder names have no request for a snippet.
+        if c.address == Address::Folder && in_snippet {
+            return Some(format!(
+                "{label}: the API changes {} by the folder that holds them, and scmuggler has \
+                 no request for those of a snippet; not planned",
+                c.name
+            ));
+        }
+        // An object that is written by name has no request for a snippet
+        // (none was ever sent), also not the delete by id.
+        if c.address == Address::Name && in_snippet && kind == Kind::Delete {
+            return Some(format!(
+                "{label}: scmuggler has no delete request for an object of {} in a snippet; \
+                 not planned",
+                c.name
+            ));
+        }
+        // The path of such a collection answers HTTP 404 in this tenant
+        // (`ScmClient::serves`), so a write to it would stop an apply.
+        if kind != Kind::Delete && live.does_not_serve(c.name) {
+            return Some(format!(
+                "{label}: the tenant does not serve {} (its path answers HTTP 404), so the \
+                 object cannot be written there; not planned",
+                c.name
+            ));
+        }
+        if let (Kind::Create, Some(why)) = (kind, c.no_create) {
+            return Some(format!(
+                "{label}: the tenant holds no such object, and {why}; not planned"
+            ));
+        }
+        if let (Kind::Delete, Some(why)) = (kind, c.no_delete) {
+            return Some(format!(
+                "{label}: the snapshot holds no such object, and {why}; not planned"
+            ));
+        }
+        // A name that differs from another only in whitespace at an end
+        // reads as that other in a plan line.
+        if kind == Kind::Create
+            && c.address == Address::Name
+            && client::is_usable_name(name)
+            && name != name.trim()
+        {
+            return Some(format!(
+                "{label}: its name begins or ends with whitespace, and a request for {} names \
+                 its object by name; not planned",
+                c.name
+            ));
+        }
+        if c.address == Address::Name && !client::is_usable_name(name) {
+            return Some(format!(
+                "{label}: its name is empty, and a request for {} names its object by name; \
+                 not planned",
+                c.name
+            ));
+        }
+        None
+    }
+
+    /// Handles a snippet marker, which comes and goes with the attachment of
+    /// its snippet and is never written. True when the item is one.
+    fn marker(&self, s: &Subject, st: &mut PassState) -> Result<bool> {
+        let item = s.item;
+        let place = s.place;
+        let kind = s.kind;
+        let in_snippet = s.in_snippet;
+        let name = &s.name;
+        let c = s.c;
+        let label = &s.label;
+        let live = self.pass.inp.live;
+        let snap = self.pass.inp.snap;
+        let cx = self.pass.cx;
+        // A marker stands for the rules of a snippet attached to the folder.
+        let marker = c.ordered
+            && !in_snippet
+            && match item {
+                Item::Added { value, .. } => snap.manifest().is_marker(value, &place.folder),
+                Item::Deleted { value, .. } => live.manifest().is_marker(value, &place.folder),
+                Item::Modified { before, after, .. } => {
+                    live.manifest().is_marker(before, &place.folder)
+                        || snap.manifest().is_marker(after, &place.folder)
+                }
+                _ => false,
+            };
+        // A marker comes and goes with the attachment of its snippet. When
+        // this plan attaches or detaches that snippet as the snapshot has
+        // it, the marker follows and there is nothing to say.
+        let follows = match (kind, cx.attached_after.get(place.folder.as_str())) {
+            (Kind::Create, Some(snippets)) => snippets.contains(name),
+            (Kind::Delete, Some(snippets)) => !snippets.contains(name),
+            _ => false,
         };
-        let label = target_label(&at);
+        if marker && follows {
+            // A marker that comes with a new folder is the first item of
+            // that folder (the order check knows it). One that comes to a
+            // folder the tenant has gets a place this plan cannot know or
+            // change, because it has no id before the folder is written.
+            let arrives = kind == Kind::Create
+                && !cx.is_new_folder(&place.folder)
+                && !cx.attached_before(&place.folder).contains(name.as_str());
+            let own_rules = || -> Result<bool> {
+                let wanted = listing_of(snap, &place.folder, c.name)?.unwrap_or_default();
+                Ok(wanted.iter().any(|v| {
+                    v.get("folder").and_then(Value::as_str) == Some(place.folder.as_str())
+                        && v.get("snippet").is_none()
+                        && !snap.manifest().is_marker(v, &place.folder)
+                }))
+            };
+            if arrives && own_rules()? {
+                st.note_once(format!(
+                    "{}/{}: this plan attaches the snippet {} to the folder, and where the API \
+                     puts the marker of a newly attached snippet among the rules of the folder \
+                     was never seen, so the rules are not arranged around it; run the import \
+                     again after this plan was applied",
+                    printable(&place.folder),
+                    c.name,
+                    printable(name)
+                ));
+            }
+            return Ok(true);
+        }
+        if marker {
+            st.note_once(format!(
+                "{label}: marks where the rules of the snippet {} sit in this rulebase, and it \
+                 comes and goes with the attachment of that snippet, which this plan does not \
+                 change, so it is not {}",
+                printable(name),
+                match kind {
+                    Kind::Create => "created",
+                    Kind::Update => "updated",
+                    Kind::Delete => "deleted",
+                }
+            ));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The own objects of this container that a side lists in a
+    /// collection under this name. A snippet's own listing holds them
+    /// with `snippet` and no `folder`.
+    fn own(&self, s: &Subject, side: &Snapshot, collection: &str) -> Result<bool> {
+        let place = s.place;
+        let in_snippet = s.in_snippet;
+        let folder_key = &s.folder_key;
+        let name = &s.name;
+        let live = self.pass.inp.live;
+        let own_names = &self.own_names;
+        let cached = (
+            std::ptr::eq(side, live),
+            folder_key.clone(),
+            collection.to_string(),
+            place.folder.clone(),
+        );
+        if let Some(names) = own_names.borrow().get(&cached) {
+            return Ok(names.contains(name.as_str()));
+        }
+        let listing = listing_of(side, folder_key, collection)?.unwrap_or_default();
+        let (here, elsewhere) = match in_snippet {
+            true => ("snippet", "folder"),
+            false => ("folder", "snippet"),
+        };
+        let names: BTreeSet<String> = listing
+            .iter()
+            .filter(|v| {
+                v.get(here).and_then(Value::as_str) == Some(place.folder.as_str())
+                    && v.get(elsewhere).is_none()
+                    && !side.manifest().is_marker(v, &place.folder)
+            })
+            .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let found = names.contains(name.as_str());
+        own_names.borrow_mut().insert(cached, names);
+        Ok(found)
+    }
+
+    /// Leaves an object alone that the snapshot holds in one collection and
+    /// the tenant in another that shares its names. True when it is one.
+    fn shared_name_swap(&self, s: &Subject, st: &mut PassState) -> Result<bool> {
+        let kind = s.kind;
+        let folder_key = &s.folder_key;
+        let name = &s.name;
+        let c = s.c;
+        let live = self.pass.inp.live;
+        let snap = self.pass.inp.snap;
+        let own = |side: &Snapshot, collection: &str| self.own(s, side, collection);
+        // An object that the snapshot holds in one collection and the
+        // tenant in another collection that shares its names (an address
+        // that became an address group) can be neither created, while the
+        // old object exists, nor swapped in one request. Both are left.
+        // The API was asked for a folder; a snippet is taken to behave the
+        // same.
+        if kind != Kind::Update {
+            let shared = client::SHARED_NAMES.iter().filter(|g| g.contains(&c.name));
+            let mut swapped: Option<(&str, &str)> = None;
+            for other in shared.flat_map(|g| g.iter()).filter(|o| **o != c.name) {
+                // (the collection the tenant holds it in, the one wanted)
+                let (held, wanted) = match kind {
+                    Kind::Create => (*other, c.name),
+                    _ => (c.name, *other),
+                };
+                if own(live, held)? && own(snap, wanted)? && !own(live, wanted)? {
+                    swapped = Some((held, wanted));
+                }
+            }
+            if let Some((held, wanted)) = swapped {
+                let shown = shown_container(folder_key);
+                let name = printable(name);
+                st.note_once(format!(
+                    "{shown}/{wanted}/{name}: the tenant holds an object of this name in {held}, \
+                     and the API refuses a create under a name that {held} still holds (seen \
+                     live: `is already in use`); nothing is planned for either. Delete the \
+                     object in the tenant by hand, after removing whatever names it there, and \
+                     run the import again"
+                ));
+                st.left_in_place.insert(
+                    format!("{shown}/{held}/{name}"),
+                    format!(
+                        "is left in place because the snapshot holds an object of that name in \
+                         {wanted}, and the API refuses that create while the old object exists"
+                    ),
+                );
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Leaves out the create or delete of a rule whose other rulebase stands
+    /// in the way. True when the item is left out.
+    fn rulebase_change(&self, s: &Subject, st: &mut PassState) -> Result<bool> {
+        let kind = s.kind;
+        let in_snippet = s.in_snippet;
+        let folder_key = &s.folder_key;
+        let name = &s.name;
+        let c = s.c;
+        let label = &s.label;
+        let live = self.pass.inp.live;
+        let held_back = self.pass.inp.held_back;
+        let scope = self.pass.scope;
+        let own = |side: &Snapshot, collection: &str| self.own(s, side, collection);
+        // A rule name is unique over both rulebases of a folder (seen
+        // live). A snippet has one list of rules per path.
+        if let Some(other) = c.other_rulebase().filter(|_| !in_snippet) {
+            let (created_in, deleted_from) = match kind {
+                Kind::Create => (c.name, other.name),
+                _ => (other.name, c.name),
+            };
+            let pair = (folder_key.clone(), created_in, name.clone());
+            if let Some(why) = held_back.rules.get(&pair).filter(|_| kind != Kind::Update) {
+                st.note_once(format!(
+                    "{}/{created_in}/{}: the tenant holds this rule in {deleted_from}, and it \
+                     would be deleted there before it is created here; the create names an \
+                     object the tenant will not have after this plan ({why}), so the tenant may \
+                     refuse it and would then be without the rule. Neither the delete nor the \
+                     create is planned",
+                    shown_container(folder_key),
+                    printable(name)
+                ));
+                return Ok(true);
+            }
+            // The rule the tenant holds in the other rulebase stays when
+            // that rulebase is not part of this import.
+            let left_out = !scope.in_scope.iter().any(|s| s.name == other.name);
+            if kind == Kind::Create && left_out && own(live, other.name)? {
+                st.note_once(format!(
+                    "{label}: the tenant holds a rule of this name in {}, which this import \
+                     leaves out (--collection), and the API refuses a rule under a name the \
+                     other rulebase holds; not planned (name both rulebases)",
+                    other.name
+                ));
+                return Ok(true);
+            }
+            // A converted import never deletes, so the rule the tenant holds
+            // in the other rulebase stays and the create would be refused.
+            if kind == Kind::Create && scope.converted && own(live, other.name)? {
+                st.note_once(format!(
+                    "{label}: the tenant holds a rule of this name in {}, and the API refuses a \
+                     rule under a name the other rulebase holds; an import of a converted \
+                     snapshot never deletes, so this create is not planned (rename or delete \
+                     the tenant's rule by hand)",
+                    other.name
+                ));
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Leaves out what an earlier pass held back: the holder of a value that
+    /// stays, and a write that names an object this plan does not create.
+    /// True when the item is left out.
+    fn held_back(&self, s: &Subject, st: &mut PassState) -> bool {
+        let kind = s.kind;
+        let folder_key = &s.folder_key;
+        let name = &s.name;
+        let c = s.c;
+        let label = &s.label;
+        let held_back = self.pass.inp.held_back;
+        let this = (folder_key.clone(), c.name, name.clone());
+        // The holder of a value whose delete an earlier pass could not send
+        // right before the create that needs the value: it stays, and the
+        // note of that create says so.
+        if kind == Kind::Delete && held_back.kept_holders.contains(&this) {
+            return true;
+        }
+        // A write that names an object this plan does not create would be
+        // refused (seen live), so it is left out with it.
+        if let Some(d) = held_back
+            .dependents
+            .get(&this)
+            .filter(|_| kind != Kind::Delete)
+        {
+            if kind == Kind::Create && c.rulebase().is_some() {
+                st.rules_left.push(label.clone());
+            }
+            if d.shadowed {
+                st.note_once(format!(
+                    "{label}: its `{}` names `{}`, which {}; creating this would make it use \
+                     the tenant's object, so this {} is not planned either",
+                    d.field,
+                    printable(&d.names),
+                    d.cause,
+                    match kind {
+                        Kind::Create => "create",
+                        _ => "update",
+                    }
+                ));
+                let names = format!(
+                    "its `{}` names `{}`, which {}",
+                    d.field,
+                    printable(&d.names),
+                    d.cause
+                );
+                match kind {
+                    Kind::Create => st.not_created.insert(this, names),
+                    _ => st.not_updated.insert(label.clone(), names),
+                };
+                return true;
+            }
+            if d.keyless {
+                let names = format!(
+                    "its `{}` names `{}`, which the tenant will hold without its private key",
+                    d.field,
+                    printable(&d.names)
+                );
+                st.note_once(format!(
+                    "{label}: {names}, and the field needs the key ({}), so this {} is not \
+                     planned either",
+                    d.cause,
+                    match kind {
+                        Kind::Create => "create",
+                        _ => "update",
+                    }
+                ));
+                match kind {
+                    Kind::Create => st.not_created.insert(this, names),
+                    _ => st.not_updated.insert(label.clone(), names),
+                };
+                return true;
+            }
+            let names = format!(
+                "its `{}` names `{}`, which this plan does not create",
+                d.field,
+                printable(&d.names)
+            );
+            st.note_once(format!(
+                "{label}: {names} ({}); the API refuses a write that names an object the tenant \
+                 does not have, so this {} is not planned either",
+                d.cause,
+                match kind {
+                    Kind::Create => "create",
+                    _ => "update",
+                }
+            ));
+            if kind == Kind::Create {
+                st.not_created.insert(this, names);
+            } else {
+                st.not_updated
+                    .insert(label.clone(), format!("{names} ({})", d.cause));
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Builds the operation of an object that is planned and adds it to the
+    /// pending operations, or notes why it is not planned.
+    fn write(&self, s: Subject<'r>, found: &mut Found<'r>, st: &mut PassState) -> Result<()> {
+        let Subject {
+            item,
+            place,
+            key,
+            kind,
+            in_snippet,
+            folder_key,
+            object,
+            name,
+            c_index,
+            c,
+            at,
+            label,
+        } = s;
+        let live = self.pass.inp.live;
+        let snap = self.pass.inp.snap;
+        let ids = self.pass.inp.ids;
+        let held_back = self.pass.inp.held_back;
+        let cx = self.pass.cx;
+        let unmatched_entries = &self.indexes.unmatched_entries;
+        let doomed = &self.indexes.doomed;
+        let updated_to = &self.indexes.updated_to;
+        let planned = &mut found.planned;
+        let pending = &mut found.pending;
+        let other_rulebase = &mut found.other_rulebase;
+        let snapshot_order = &mut found.snapshot_order;
         // Only a collection that is addressed by id needs one.
         let id = |problems: &mut Vec<String>, verb: &str| match ids.get(c.name, &id_key(&object)) {
             _ if c.address != Address::Id && !(c.delete_by_id && verb == "delete") => {
@@ -385,267 +889,6 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 c.content_key.unwrap_or_default()
             )
         };
-        if let Writes::Never(why) = c.writes {
-            st.note_once(format!(
-                "{label}: scmuggler never writes {} ({why}); not planned",
-                c.name
-            ));
-            return Ok(());
-        }
-        // A settings object the API can only replace is neither created
-        // nor deleted.
-        if c.address == Address::Whole && kind != Kind::Update {
-            st.note_once(format!(
-                "{label}: only {} holds it, and the API has no request that creates or deletes \
-                 it; not planned",
-                match kind {
-                    Kind::Create => snap.shown(),
-                    _ => live.shown(),
-                }
-            ));
-            return Ok(());
-        }
-        // Settings that their folder names have no request for a snippet.
-        if c.address == Address::Folder && in_snippet {
-            st.note_once(format!(
-                "{label}: the API changes {} by the folder that holds them, and scmuggler has \
-                 no request for those of a snippet; not planned",
-                c.name
-            ));
-            return Ok(());
-        }
-        // An object that is written by name has no request for a snippet
-        // (none was ever sent), also not the delete by id.
-        if c.address == Address::Name && in_snippet && kind == Kind::Delete {
-            st.note_once(format!(
-                "{label}: scmuggler has no delete request for an object of {} in a snippet; \
-                 not planned",
-                c.name
-            ));
-            return Ok(());
-        }
-        // The path of such a collection answers HTTP 404 in this tenant
-        // (`ScmClient::serves`), so a write to it would stop an apply.
-        if kind != Kind::Delete && live.does_not_serve(c.name) {
-            st.note_once(format!(
-                "{label}: the tenant does not serve {} (its path answers HTTP 404), so the \
-                 object cannot be written there; not planned",
-                c.name
-            ));
-            return Ok(());
-        }
-        if let (Kind::Create, Some(why)) = (kind, c.no_create) {
-            st.note_once(format!(
-                "{label}: the tenant holds no such object, and {why}; not planned"
-            ));
-            return Ok(());
-        }
-        if let (Kind::Delete, Some(why)) = (kind, c.no_delete) {
-            st.note_once(format!(
-                "{label}: the snapshot holds no such object, and {why}; not planned"
-            ));
-            return Ok(());
-        }
-        // A name that differs from another only in whitespace at an end
-        // reads as that other in a plan line.
-        if kind == Kind::Create
-            && c.address == Address::Name
-            && client::is_usable_name(&name)
-            && name != name.trim()
-        {
-            st.note_once(format!(
-                "{label}: its name begins or ends with whitespace, and a request for {} names \
-                 its object by name; not planned",
-                c.name
-            ));
-            return Ok(());
-        }
-        if c.address == Address::Name && !client::is_usable_name(&name) {
-            st.note_once(format!(
-                "{label}: its name is empty, and a request for {} names its object by name; \
-                 not planned",
-                c.name
-            ));
-            return Ok(());
-        }
-        // A marker stands for the rules of a snippet attached to the folder.
-        let marker = c.ordered
-            && !in_snippet
-            && match item {
-                Item::Added { value, .. } => snap.manifest().is_marker(value, &place.folder),
-                Item::Deleted { value, .. } => live.manifest().is_marker(value, &place.folder),
-                Item::Modified { before, after, .. } => {
-                    live.manifest().is_marker(before, &place.folder)
-                        || snap.manifest().is_marker(after, &place.folder)
-                }
-                _ => false,
-            };
-        // A marker comes and goes with the attachment of its snippet. When
-        // this plan attaches or detaches that snippet as the snapshot has
-        // it, the marker follows and there is nothing to say.
-        let follows = match (kind, cx.attached_after.get(place.folder.as_str())) {
-            (Kind::Create, Some(snippets)) => snippets.contains(&name),
-            (Kind::Delete, Some(snippets)) => !snippets.contains(&name),
-            _ => false,
-        };
-        if marker && follows {
-            // A marker that comes with a new folder is the first item of
-            // that folder (the order check knows it). One that comes to a
-            // folder the tenant has gets a place this plan cannot know or
-            // change, because it has no id before the folder is written.
-            let arrives = kind == Kind::Create
-                && !cx.is_new_folder(&place.folder)
-                && !cx.attached_before(&place.folder).contains(name.as_str());
-            let own_rules = || -> Result<bool> {
-                let wanted = listing_of(snap, &place.folder, c.name)?.unwrap_or_default();
-                Ok(wanted.iter().any(|v| {
-                    v.get("folder").and_then(Value::as_str) == Some(place.folder.as_str())
-                        && v.get("snippet").is_none()
-                        && !snap.manifest().is_marker(v, &place.folder)
-                }))
-            };
-            if arrives && own_rules()? {
-                st.note_once(format!(
-                    "{}/{}: this plan attaches the snippet {} to the folder, and where the API \
-                     puts the marker of a newly attached snippet among the rules of the folder \
-                     was never seen, so the rules are not arranged around it; run the import \
-                     again after this plan was applied",
-                    printable(&place.folder),
-                    c.name,
-                    printable(&name)
-                ));
-            }
-            return Ok(());
-        }
-        if marker {
-            st.note_once(format!(
-                "{label}: marks where the rules of the snippet {} sit in this rulebase, and it \
-                 comes and goes with the attachment of that snippet, which this plan does not \
-                 change, so it is not {}",
-                printable(&name),
-                match kind {
-                    Kind::Create => "created",
-                    Kind::Update => "updated",
-                    Kind::Delete => "deleted",
-                }
-            ));
-            return Ok(());
-        }
-        // The own objects of this container that a side lists in a
-        // collection under this name. A snippet's own listing holds them
-        // with `snippet` and no `folder`.
-        let own = |side: &Snapshot, collection: &str| -> Result<bool> {
-            let cached = (
-                std::ptr::eq(side, live),
-                folder_key.clone(),
-                collection.to_string(),
-                place.folder.clone(),
-            );
-            if let Some(names) = own_names.borrow().get(&cached) {
-                return Ok(names.contains(name.as_str()));
-            }
-            let listing = listing_of(side, &folder_key, collection)?.unwrap_or_default();
-            let (here, elsewhere) = match in_snippet {
-                true => ("snippet", "folder"),
-                false => ("folder", "snippet"),
-            };
-            let names: BTreeSet<String> = listing
-                .iter()
-                .filter(|v| {
-                    v.get(here).and_then(Value::as_str) == Some(place.folder.as_str())
-                        && v.get(elsewhere).is_none()
-                        && !side.manifest().is_marker(v, &place.folder)
-                })
-                .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
-                .collect();
-            let found = names.contains(name.as_str());
-            own_names.borrow_mut().insert(cached, names);
-            Ok(found)
-        };
-        // An object that the snapshot holds in one collection and the
-        // tenant in another collection that shares its names (an address
-        // that became an address group) can be neither created, while the
-        // old object exists, nor swapped in one request. Both are left.
-        // The API was asked for a folder; a snippet is taken to behave the
-        // same.
-        if kind != Kind::Update {
-            let shared = client::SHARED_NAMES.iter().filter(|g| g.contains(&c.name));
-            let mut swapped: Option<(&str, &str)> = None;
-            for other in shared.flat_map(|g| g.iter()).filter(|o| **o != c.name) {
-                // (the collection the tenant holds it in, the one wanted)
-                let (held, wanted) = match kind {
-                    Kind::Create => (*other, c.name),
-                    _ => (c.name, *other),
-                };
-                if own(live, held)? && own(snap, wanted)? && !own(live, wanted)? {
-                    swapped = Some((held, wanted));
-                }
-            }
-            if let Some((held, wanted)) = swapped {
-                let shown = shown_container(&folder_key);
-                let name = printable(&name);
-                st.note_once(format!(
-                    "{shown}/{wanted}/{name}: the tenant holds an object of this name in {held}, \
-                     and the API refuses a create under a name that {held} still holds (seen \
-                     live: `is already in use`); nothing is planned for either. Delete the \
-                     object in the tenant by hand, after removing whatever names it there, and \
-                     run the import again"
-                ));
-                st.left_in_place.insert(
-                    format!("{shown}/{held}/{name}"),
-                    format!(
-                        "is left in place because the snapshot holds an object of that name in \
-                         {wanted}, and the API refuses that create while the old object exists"
-                    ),
-                );
-                return Ok(());
-            }
-        }
-        // A rule name is unique over both rulebases of a folder (seen
-        // live). A snippet has one list of rules per path.
-        if let Some(other) = c.other_rulebase().filter(|_| !in_snippet) {
-            let (created_in, deleted_from) = match kind {
-                Kind::Create => (c.name, other.name),
-                _ => (other.name, c.name),
-            };
-            let pair = (folder_key.clone(), created_in, name.clone());
-            if let Some(why) = held_back.rules.get(&pair).filter(|_| kind != Kind::Update) {
-                st.note_once(format!(
-                    "{}/{created_in}/{}: the tenant holds this rule in {deleted_from}, and it \
-                     would be deleted there before it is created here; the create names an \
-                     object the tenant will not have after this plan ({why}), so the tenant may \
-                     refuse it and would then be without the rule. Neither the delete nor the \
-                     create is planned",
-                    shown_container(&folder_key),
-                    printable(&name)
-                ));
-                return Ok(());
-            }
-            // The rule the tenant holds in the other rulebase stays when
-            // that rulebase is not part of this import.
-            let left_out = !scope.in_scope.iter().any(|s| s.name == other.name);
-            if kind == Kind::Create && left_out && own(live, other.name)? {
-                st.note_once(format!(
-                    "{label}: the tenant holds a rule of this name in {}, which this import \
-                     leaves out (--collection), and the API refuses a rule under a name the \
-                     other rulebase holds; not planned (name both rulebases)",
-                    other.name
-                ));
-                return Ok(());
-            }
-            // A converted import never deletes, so the rule the tenant holds
-            // in the other rulebase stays and the create would be refused.
-            if kind == Kind::Create && scope.converted && own(live, other.name)? {
-                st.note_once(format!(
-                    "{label}: the tenant holds a rule of this name in {}, and the API refuses a \
-                     rule under a name the other rulebase holds; an import of a converted \
-                     snapshot never deletes, so this create is not planned (rename or delete \
-                     the tenant's rule by hand)",
-                    other.name
-                ));
-                return Ok(());
-            }
-        }
         // Some collections know a folder only by the name the folders
         // listing gives it (`Prisma Access` for `Shared`): a create with the
         // config name is refused and one with the listed name is accepted
@@ -686,90 +929,6 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 format!("{label}: a write request cannot carry this object ({why}); not planned")
             })
         };
-        let this = (folder_key.clone(), c.name, name.clone());
-        // The holder of a value whose delete an earlier pass could not send
-        // right before the create that needs the value: it stays, and the
-        // note of that create says so.
-        if kind == Kind::Delete && held_back.kept_holders.contains(&this) {
-            return Ok(());
-        }
-        // A write that names an object this plan does not create would be
-        // refused (seen live), so it is left out with it.
-        if let Some(d) = held_back
-            .dependents
-            .get(&this)
-            .filter(|_| kind != Kind::Delete)
-        {
-            if kind == Kind::Create && c.rulebase().is_some() {
-                st.rules_left.push(label.clone());
-            }
-            if d.shadowed {
-                st.note_once(format!(
-                    "{label}: its `{}` names `{}`, which {}; creating this would make it use \
-                     the tenant's object, so this {} is not planned either",
-                    d.field,
-                    printable(&d.names),
-                    d.cause,
-                    match kind {
-                        Kind::Create => "create",
-                        _ => "update",
-                    }
-                ));
-                let names = format!(
-                    "its `{}` names `{}`, which {}",
-                    d.field,
-                    printable(&d.names),
-                    d.cause
-                );
-                match kind {
-                    Kind::Create => st.not_created.insert(this, names),
-                    _ => st.not_updated.insert(label.clone(), names),
-                };
-                return Ok(());
-            }
-            if d.keyless {
-                let names = format!(
-                    "its `{}` names `{}`, which the tenant will hold without its private key",
-                    d.field,
-                    printable(&d.names)
-                );
-                st.note_once(format!(
-                    "{label}: {names}, and the field needs the key ({}), so this {} is not \
-                     planned either",
-                    d.cause,
-                    match kind {
-                        Kind::Create => "create",
-                        _ => "update",
-                    }
-                ));
-                match kind {
-                    Kind::Create => st.not_created.insert(this, names),
-                    _ => st.not_updated.insert(label.clone(), names),
-                };
-                return Ok(());
-            }
-            let names = format!(
-                "its `{}` names `{}`, which this plan does not create",
-                d.field,
-                printable(&d.names)
-            );
-            st.note_once(format!(
-                "{label}: {names} ({}); the API refuses a write that names an object the tenant \
-                 does not have, so this {} is not planned either",
-                d.cause,
-                match kind {
-                    Kind::Create => "create",
-                    _ => "update",
-                }
-            ));
-            if kind == Kind::Create {
-                st.not_created.insert(this, names);
-            } else {
-                st.not_updated
-                    .insert(label.clone(), format!("{names} ({})", d.cause));
-            }
-            return Ok(());
-        }
         let mut sent_old: Option<Value> = None;
         let mut after_delete: Option<(String, String, String)> = None;
         let (op, value) = match item {
@@ -1234,4 +1393,23 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         });
         Ok(())
     }
+}
+
+/// One added, changed, or deleted object at the container it is planned in.
+struct Subject<'r> {
+    item: &'r Item,
+    place: &'r diff::Place,
+    key: &'r diff::Key,
+    kind: Kind,
+    in_snippet: bool,
+    /// The container the object is planned in, and its key there.
+    folder_key: String,
+    object: ObjectKey,
+    name: String,
+    /// The rank of the collection, and the collection.
+    c_index: usize,
+    c: &'static Collection,
+    /// The target of the operation, and how a note names it.
+    at: Target,
+    label: String,
 }
