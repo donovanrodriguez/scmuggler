@@ -385,6 +385,77 @@ pub(in crate::import) fn snapshot_lacks(why: &diff::Why) -> bool {
 /// collections that provide them.
 pub(super) type ProvidedNames<'a> = (Vec<String>, BTreeSet<&'a str>);
 
+/// What the provided objects of one note have in common. The notes of a
+/// place come in the order of the variants.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ProvidedKind {
+    /// Objects with the same content.
+    Same,
+    /// Objects with other content in the same collection.
+    Other,
+    /// Objects whose name the other collection of a pair holds.
+    Partner,
+    /// As `Same`, from a predefined or read-only snippet.
+    SameLocked,
+    /// As `Other`, from a predefined or read-only snippet.
+    OtherLocked,
+    /// Rules a snippet holds with the same content.
+    SnippetRules,
+    /// As `SnippetRules`, of a predefined or read-only snippet.
+    SnippetRulesLocked,
+    /// Rules a folder above holds with the same content.
+    RulesAbove,
+    /// Rules of a folder above that are marked as locked, which only a
+    /// snippet is. No comparison was seen to report one; it gets the text
+    /// of `Partner`, as it always did.
+    RulesAboveLocked,
+}
+
+impl ProvidedKind {
+    /// The kind of the objects of a collection that is no rulebase.
+    fn of_objects(same: bool, same_collection: bool, locked: bool) -> ProvidedKind {
+        match (same, same_collection, locked) {
+            (true, _, false) => ProvidedKind::Same,
+            (true, _, true) => ProvidedKind::SameLocked,
+            (false, true, true) => ProvidedKind::OtherLocked,
+            (false, true, false) => ProvidedKind::Other,
+            (false, false, _) => ProvidedKind::Partner,
+        }
+    }
+
+    /// The kind of rules with the same content: a rule is evaluated where
+    /// the snippet's marker is and nothing names it, so its notes speak of
+    /// the policy and not of an override. A rule of a folder above is no
+    /// rule of a snippet.
+    fn of_same_rules(above: bool, locked: bool) -> ProvidedKind {
+        match (above, locked) {
+            (true, false) => ProvidedKind::RulesAbove,
+            (true, true) => ProvidedKind::RulesAboveLocked,
+            (false, false) => ProvidedKind::SnippetRules,
+            (false, true) => ProvidedKind::SnippetRulesLocked,
+        }
+    }
+
+    /// True for the kinds the short plan only counts.
+    fn quiet(self) -> bool {
+        matches!(
+            self,
+            ProvidedKind::Same | ProvidedKind::SnippetRules | ProvidedKind::RulesAbove
+        )
+    }
+}
+
+/// The fields of an `Item::Provided` that its notes read.
+struct ProvidedItem<'r> {
+    place: &'r diff::Place,
+    key: &'r diff::Key,
+    value: &'r Value,
+    by: &'r Value,
+    same: bool,
+    locked: bool,
+    also: &'r [Value],
+}
+
 /// One note per folder, collection, and kind for the objects of a
 /// converted snapshot that the tenant already lists in their folder,
 /// defined in a folder above or in a snippet (`Item::Provided`), with the
@@ -394,18 +465,19 @@ pub(in crate::import) fn provided_notes(
     shown: &str,
     inherited: Inherited,
 ) -> Vec<(String, bool)> {
-    // (folder, collection, kind) to names; kind 0 is the same content, 1
-    // other content, and 2 a name the other collection of a pair holds.
-    let mut found: BTreeMap<(&str, &str, u8), ProvidedNames> = BTreeMap::new();
+    // (folder, collection, kind) to names.
+    let mut found: BTreeMap<(&str, &str, ProvidedKind), ProvidedNames> = BTreeMap::new();
     let mut settings = Vec::new();
     for item in &report.items {
         let Item::Provided {
             place,
             key,
+            value,
             by_collection,
             same,
             locked,
             by,
+            also,
             names_other,
             ..
         } = item
@@ -415,41 +487,40 @@ pub(in crate::import) fn provided_notes(
         if key.object.folder != place.folder || key.object.snippet.is_some() {
             continue;
         }
+        let provided = ProvidedItem {
+            place,
+            key,
+            value,
+            by,
+            same: *same,
+            locked: *locked,
+            also,
+        };
         // Nothing names a settings object, so its note stands alone: it
         // says where the tenant's object comes from and, for other
         // content, shows what stays in effect.
         let single = client::collection_named(place.collection)
             .is_some_and(|(_, c)| c.identity == client::Identity::Single);
         if single {
-            settings.push(provided_settings_note(item));
+            settings.push(provided_settings_note(&provided));
             continue;
         }
-        let kind = match (*same, *by_collection == place.collection, *locked) {
-            (true, _, false) => 0,
-            (true, _, true) => 3,
-            (false, true, true) => 4,
-            (false, true, false) => 1,
-            (false, false, _) => 2,
-        };
-        // A rule is evaluated where the snippet's marker is and nothing
-        // names it, so its notes speak of the policy and not of an
-        // override (10 and up).
         let rule = client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
         // Nothing names a rule, so one with other content gets a note of
         // its own that says where the tenant's rule is and shows it.
         if let (true, Some(objects)) = (rule, names_other) {
-            settings.push((rule_on_tenant_objects_note(report, item, objects), false));
+            let note = rule_on_tenant_objects_note(report, &provided, objects);
+            settings.push((note, false));
             continue;
         }
         if rule && !*same {
-            settings.push((rule_of_other_content_note(item), false));
+            settings.push((rule_of_other_content_note(&provided), false));
             continue;
         }
-        // A rule of a folder above (20 and up) is no rule of a snippet.
-        let kind = match (rule, by["snippet"] == Value::Null) {
-            (true, true) => kind + 20,
-            (true, false) => kind + 10,
-            (false, _) => kind,
+        // A rule that is left here has the same content.
+        let kind = match rule {
+            true => ProvidedKind::of_same_rules(by["snippet"] == Value::Null, *locked),
+            false => ProvidedKind::of_objects(*same, *by_collection == place.collection, *locked),
         };
         let entry = found
             .entry((place.folder.as_str(), place.collection, kind))
@@ -474,12 +545,18 @@ pub(in crate::import) fn provided_notes(
             printable(folder)
         );
         let text = match kind {
-            10 | 13 | 20 => same_rules_note(&subject, kind),
-            0 | 3 => same_objects_note(&subject, kind),
-            1 | 4 => other_objects_note(&subject, kind, inherited),
-            _ => partner_names_note(&subject, partners, shown),
+            ProvidedKind::SnippetRules => snippet_rules_note(&subject, false),
+            ProvidedKind::SnippetRulesLocked => snippet_rules_note(&subject, true),
+            ProvidedKind::RulesAbove => rules_above_note(&subject),
+            ProvidedKind::Same => same_objects_note(&subject, false),
+            ProvidedKind::SameLocked => same_objects_note(&subject, true),
+            ProvidedKind::Other => other_objects_note(&subject, false, inherited),
+            ProvidedKind::OtherLocked => other_objects_note(&subject, true, inherited),
+            ProvidedKind::Partner | ProvidedKind::RulesAboveLocked => {
+                partner_names_note(&subject, partners, shown)
+            }
         };
-        notes.push((text, kind == 0 || kind == 10 || kind == 20));
+        notes.push((text, kind.quiet()));
     }
     notes
 }
@@ -487,8 +564,8 @@ pub(in crate::import) fn provided_notes(
 /// The note of a provided settings object, and whether the short plan only
 /// counts it: where the tenant's object comes from and, for other content,
 /// what stays in effect.
-fn provided_settings_note(item: &Item) -> (String, bool) {
-    let Item::Provided {
+fn provided_settings_note(item: &ProvidedItem) -> (String, bool) {
+    let ProvidedItem {
         place,
         same,
         locked,
@@ -496,10 +573,7 @@ fn provided_settings_note(item: &Item) -> (String, bool) {
         by,
         also,
         ..
-    } = item
-    else {
-        unreachable!("only a provided item gets this note");
-    };
+    } = item;
     let subject = format!("{}/{}", printable(&place.folder), place.collection);
     let from = diff::provided_by(by, *locked);
     let more = match also.len() {
@@ -527,19 +601,16 @@ fn provided_settings_note(item: &Item) -> (String, bool) {
 /// objects the tenant holds otherwise, with how each such object differs.
 fn rule_on_tenant_objects_note(
     report: &diff::Report,
-    item: &Item,
+    item: &ProvidedItem,
     objects: &[diff::OtherObject],
 ) -> String {
-    let Item::Provided {
+    let ProvidedItem {
         place,
         key,
         locked,
         by,
         ..
-    } = item
-    else {
-        unreachable!("only a provided item gets this note");
-    };
+    } = item;
     let text = format!(
         "{}/{}: the rule `{}`, which {} already holds with the same content, {}; the \
          tenant's rule uses the tenant's objects, as --use-inherited asks, and the \
@@ -583,18 +654,15 @@ fn rule_on_tenant_objects_note(
 }
 
 /// The note of a rule a snippet or a folder above holds with other content.
-fn rule_of_other_content_note(item: &Item) -> String {
-    let Item::Provided {
+fn rule_of_other_content_note(item: &ProvidedItem) -> String {
+    let ProvidedItem {
         place,
         key,
         locked,
         value,
         by,
         ..
-    } = item
-    else {
-        unreachable!("only a provided item gets this note");
-    };
+    } = item;
     let from = diff::provided_by(by, *locked);
     format!(
         "{}/{}: the rule `{}`, which {from} holds with other content; the tenant \
@@ -610,38 +678,42 @@ fn rule_of_other_content_note(item: &Item) -> String {
     )
 }
 
-/// The note for the rules of a place that a snippet (kinds 10 and 13) or a
-/// folder above (kind 20) already holds with the same content.
-fn same_rules_note(subject: &str, kind: u8) -> String {
-    match kind {
-        20 => format!(
-            "{subject} that a folder above already holds with the same content, above this \
-             folder's own rules and in the same order, so the tenant already evaluates them \
-             there; not created"
-        ),
-        _ => format!(
-            "{subject} that a snippet attached to this folder or a folder above already holds \
-             with the same content, above this folder's own rules and in the same order, so \
-             the tenant already evaluates them there; not created{}",
-            match kind {
-                13 =>
-                    ", and that snippet is predefined or read-only, so its rules can change \
+/// The note for the rules of a place that a folder above already holds
+/// with the same content.
+fn rules_above_note(subject: &str) -> String {
+    format!(
+        "{subject} that a folder above already holds with the same content, above this \
+         folder's own rules and in the same order, so the tenant already evaluates them \
+         there; not created"
+    )
+}
+
+/// The note for the rules of a place that a snippet already holds with the
+/// same content; `locked` for a predefined or read-only snippet.
+fn snippet_rules_note(subject: &str, locked: bool) -> String {
+    format!(
+        "{subject} that a snippet attached to this folder or a folder above already holds \
+         with the same content, above this folder's own rules and in the same order, so \
+         the tenant already evaluates them there; not created{}",
+        match locked {
+            true =>
+                ", and that snippet is predefined or read-only, so its rules can change \
                        with content updates",
-                _ => "",
-            }
-        ),
-    }
+            false => "",
+        }
+    )
 }
 
 /// The note for the objects of a place that the tenant already has with
-/// the same content (kind 0, or 3 from a predefined or read-only snippet).
-fn same_objects_note(subject: &str, kind: u8) -> String {
-    match kind {
-        0 => format!(
+/// the same content; `locked` when they come from a predefined or
+/// read-only snippet.
+fn same_objects_note(subject: &str, locked: bool) -> String {
+    match locked {
+        false => format!(
             "{subject} that the tenant already has in this folder, defined in a folder \
              above or in a snippet, with the same content; not created"
         ),
-        _ => format!(
+        true => format!(
             "{subject} that the tenant already has in this folder from a predefined or \
              read-only snippet with the same content; not created, and that content can \
              change with content updates"
@@ -650,26 +722,26 @@ fn same_objects_note(subject: &str, kind: u8) -> String {
 }
 
 /// The note for the objects of a place that the tenant has with other
-/// content (kind 1, or 4 from a predefined or read-only snippet).
-fn other_objects_note(subject: &str, kind: u8, inherited: Inherited) -> String {
-    match kind {
-        1 if inherited == Inherited::Use => format!(
+/// content; `locked` when they come from a predefined or read-only snippet.
+fn other_objects_note(subject: &str, locked: bool, inherited: Inherited) -> String {
+    match (locked, inherited == Inherited::Use) {
+        (false, true) => format!(
             "{subject} that the tenant has in this folder from a folder above or a snippet \
              with other content; not created, and what names them uses the tenant's object \
              (--use-inherited)"
         ),
-        1 => format!(
+        (false, false) => format!(
             "{subject} that the tenant has in this folder from a folder above or a snippet \
              with other content; creating them here would override those, so they are not \
              created (--override-inherited creates them, --use-inherited plans what names \
              them with the tenant's object), and what names them is held back"
         ),
-        _ if inherited == Inherited::Use => format!(
+        (true, true) => format!(
             "{subject} that the tenant has in this folder from a predefined or read-only \
              snippet with other content; not created, and what names them uses the tenant's \
              object (--use-inherited), whose content can change with content updates"
         ),
-        _ => format!(
+        (true, false) => format!(
             "{subject} that the tenant has in this folder from a predefined or read-only \
              snippet with other content, which can change with content updates; creating \
              them here would override those, so they are not created (--override-inherited \
