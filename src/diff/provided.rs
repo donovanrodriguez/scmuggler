@@ -42,7 +42,7 @@ pub(super) fn without_providers(items: Vec<Item>) -> Vec<Item> {
 /// One listing of a side with its objects by name, read once per
 /// comparison.
 struct Indexed {
-    items: Vec<Value>,
+    items: SharedItems,
     by_name: HashMap<String, Vec<usize>>,
 }
 
@@ -65,7 +65,7 @@ impl<'s> Listings<'s> {
         if let Some(found) = self.cache.get(&key) {
             return Ok(found.clone());
         }
-        let loaded = self.side.listing(folder, collection)?.map(|items| {
+        let loaded = self.side.shared_listing(folder, collection)?.map(|items| {
             let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
             for (i, v) in items.iter().enumerate() {
                 if let Some(name) = ObjectKey::keyed(collection, v, folder).name {
@@ -129,7 +129,7 @@ pub(super) fn provided_above(
         .iter()
         .map(|n| n.to_string())
         .collect();
-    if let (Some(c), Some(defined)) = (snippets, other.snippet_definitions()?) {
+    if let (Some(c), Some(defined)) = (snippets, other.shared_snippet_definitions()?) {
         let names = defined.iter().filter(|v| c.is_locked(v));
         locked.extend(names.filter_map(|v| c.name_of(v)).map(str::to_string));
     }
@@ -338,7 +338,7 @@ impl Lookup<'_> {
                     let Some(listing) = self.mine.get(folder, c.name)? else {
                         continue;
                     };
-                    for v in &listing.items {
+                    for v in listing.items.iter() {
                         let own = ObjectKey::keyed(c.name, v, folder);
                         if own.folder != *folder || own.snippet.is_some() {
                             continue;
@@ -604,7 +604,7 @@ fn other_parents(side: &Snapshot) -> Result<BTreeMap<String, String>> {
     let Some(c) = scope::SETUP.collections.iter().find(|c| c.is_folders) else {
         return Ok(BTreeMap::new());
     };
-    let Some(defined) = side.tenant_listing(&scope::SETUP, c)? else {
+    let Some(defined) = side.shared_tenant_listing(&scope::SETUP, c)? else {
         return Ok(BTreeMap::new());
     };
     let name_of = |item: &Value, key: &str| -> Option<String> {
@@ -696,7 +696,7 @@ fn provided_prefix(
     };
     let mut last: Option<usize> = None;
     let mut snippet: Option<String> = None;
-    for v in &own.items {
+    for v in own.items.iter() {
         let Some(name) = v["name"].as_str() else {
             break;
         };
@@ -853,7 +853,7 @@ fn snippet_rule(
     }
     for at in &line {
         for snippet in snippets.attached.get(at).into_iter().flatten() {
-            let Some(rules) = side.snippet_listing(snippet, of_snippet.name)? else {
+            let Some(rules) = side.shared_snippet_listing(snippet, of_snippet.name)? else {
                 continue;
             };
             let Some(index) = rules.iter().position(|v| v["name"].as_str() == Some(name)) else {

@@ -5710,3 +5710,230 @@ mod rev52_sec {
         );
     }
 }
+
+/// The listings a side keeps (`Handed`): each is read and put into its
+/// handed-out form once, and no setting of the side changes without the
+/// kept listings being dropped.
+mod kept_listings {
+    use super::*;
+    use std::sync::Arc;
+
+    const STORED: &str =
+        "-AQ==AAAAAAAAAAAAAAAAAAAAAAAAAAA=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+
+    fn fixture(name: &str) -> Snapshot {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        Snapshot::open(&root).unwrap()
+    }
+
+    fn radius() -> Value {
+        json!({"name": "r", "folder": "Shared", "protocol": {"PAP": {}},
+               "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812,
+                           "secret": STORED}]})
+    }
+
+    /// A side in memory that keeps the stored secret of its one object.
+    fn keeping() -> Snapshot {
+        let mut side = memory_of("m", "radius-server-profiles", vec![radius()]);
+        side.manifest.secrets_kept = true;
+        side.secrets_as(true)
+    }
+
+    fn secret_of(side: &Snapshot) -> Value {
+        let items = side
+            .shared_listing("Shared", "radius-server-profiles")
+            .unwrap()
+            .unwrap();
+        items[0]["server"][0]["secret"].clone()
+    }
+
+    fn all_once(side: &Snapshot) {
+        let reads = side.reads();
+        assert!(!reads.is_empty());
+        for (place, count) in reads {
+            assert_eq!(count, 1, "{place:?} was read {count} times");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_directory_is_parsed_once_however_often_a_listing_is_asked_for() {
+        let side = fixture("snap_snippet_whole");
+        let first = side.shared_listing("Shared", "tags").unwrap().unwrap();
+        for _ in 0..3 {
+            let again = side.shared_listing("Shared", "tags").unwrap().unwrap();
+            assert!(Arc::ptr_eq(&first, &again));
+            assert_eq!(side.listing("Shared", "tags").unwrap().unwrap(), *first);
+        }
+        let snippet = side
+            .shared_snippet_listing("mine", "tags")
+            .unwrap()
+            .unwrap();
+        let copy = side.snippet_listing("mine", "tags").unwrap().unwrap();
+        assert_eq!(copy, *snippet);
+        let rules = side.snippet_rules("mine").unwrap().unwrap();
+        assert!(rules
+            .iter()
+            .any(|(c, items)| c.name == "tags" && *items == copy));
+        let c = scope::SETUP.collection(scope::SETUP_SNIPPETS).unwrap();
+        let defined = side
+            .shared_tenant_listing(&scope::SETUP, c)
+            .unwrap()
+            .unwrap();
+        let again = side.shared_snippet_definitions().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&defined, &again));
+        assert_eq!(
+            side.tenant_listing(&scope::SETUP, c).unwrap().unwrap(),
+            *defined
+        );
+        side.folder_tree().unwrap();
+        side.defined_parents().unwrap();
+        let reads = side.reads();
+        let at = |dir: &str, name: &str| reads.get(&(dir.to_string(), name.to_string())).copied();
+        assert_eq!(at("Shared", "tags"), Some(1));
+        assert_eq!(at("snippets/mine", "tags"), Some(1));
+        assert_eq!(at("tenant/setup", "snippets"), Some(1));
+        assert_eq!(at("tenant/setup", "folders"), Some(1));
+        all_once(&side);
+    }
+
+    #[test]
+    fn two_comparisons_of_two_directories_parse_each_file_once() {
+        let (a, b) = (fixture("snap_snippet_part"), fixture("snap_snippet_whole"));
+        let first = render(&compare(&a, &b, &[]).unwrap());
+        let second = render(&compare(&a, &b, &[]).unwrap());
+        assert_eq!(first, second);
+        all_once(&a);
+        all_once(&b);
+        let (a, b) = (fixture("snap_a"), fixture("snap_b"));
+        let first = render(&compare(&a, &b, &[]).unwrap());
+        assert_eq!(first, render(&compare(&a, &b, &[]).unwrap()));
+        all_once(&a);
+        all_once(&b);
+        assert!(b.reads().len() >= 3, "{:?}", b.reads());
+    }
+
+    /// The planner asks for the listings of both sides from many places
+    /// and in at least two passes.
+    #[test]
+    fn an_import_plan_parses_each_file_of_both_sides_once() {
+        let (live, snap) = (fixture("snap_a"), fixture("snap_b"));
+        let tree = folders::Tree::from_parents([("Shared", "")]);
+        let ids = snapshot::IdMap::default();
+        // Without ids the plan has problems; the listings are read all
+        // the same.
+        let _ = crate::import::plan(&live, &snap, &ids, &tree);
+        all_once(&live);
+        all_once(&snap);
+        for side in [&live, &snap] {
+            assert!(side.reads().len() >= 3, "{:?}", side.reads());
+        }
+        let same = fixture("snap_b");
+        crate::import::plan(&same, &snap, &ids, &tree).unwrap();
+        all_once(&same);
+        all_once(&snap);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_an_error_at_every_read_and_is_not_kept() {
+        let side = fixture("snap_bad_yaml");
+        let first = format!("{:#}", side.listing("Shared", "tags").unwrap_err());
+        let again = format!("{:#}", side.shared_listing("Shared", "tags").unwrap_err());
+        assert_eq!(first, again);
+        assert!(first.contains("tags.yaml"), "{first}");
+        assert!(side.reads().is_empty());
+    }
+
+    #[test]
+    fn a_side_whose_secret_setting_changes_hands_out_the_new_form() {
+        let side = keeping();
+        assert_eq!(secret_of(&side), Value::from(STORED));
+        assert_eq!(secret_of(&side), Value::from(STORED));
+        all_once(&side);
+        let side = side.secrets_as(false);
+        assert!(side.reads().is_empty());
+        assert_eq!(secret_of(&side), Value::from(snapshot::SECRET_PLACEHOLDER));
+        let side = side.secrets_as(true);
+        assert_eq!(secret_of(&side), Value::from(STORED));
+    }
+
+    #[test]
+    fn the_file_of_missing_secrets_is_asked_at_the_first_read_after_it_is_set() {
+        let side = keeping();
+        assert_eq!(secret_of(&side), Value::from(STORED));
+        let missing = Arc::new(MissingSecrets {
+            foreign: true,
+            records: true,
+            ..Default::default()
+        });
+        let side = side.with_missing_secrets(missing.clone());
+        assert!(missing.lacking.lock().unwrap().is_empty());
+        for _ in 0..3 {
+            assert_eq!(secret_of(&side), Value::from(snapshot::SECRET_PLACEHOLDER));
+        }
+        let place = "Shared/radius-server-profiles/r/server[s1].secret".to_string();
+        let lacking: Vec<String> = missing.lacking.lock().unwrap().keys().cloned().collect();
+        assert_eq!(lacking, vec![place]);
+        all_once(&side);
+    }
+
+    #[test]
+    fn every_method_that_changes_a_side_drops_what_it_kept() {
+        let read = || {
+            let side = keeping();
+            secret_of(&side);
+            assert_eq!(side.reads().len(), 1);
+            side
+        };
+        let pair = [("Shared".to_string(), "Elsewhere".to_string())];
+        let other = memory("other", Vec::new());
+        type Change<'a> = Box<dyn Fn(Snapshot) -> Snapshot + 'a>;
+        let changes: Vec<(&str, Change)> = vec![
+            ("secrets_as", Box::new(|s| s.secrets_as(true))),
+            ("tenant_secrets_as", Box::new(|s| s.tenant_secrets_as(true))),
+            (
+                "tenant_secrets_sent",
+                Box::new(|s| s.tenant_secrets_sent(true)),
+            ),
+            (
+                "with_missing_secrets",
+                Box::new(|s| s.with_missing_secrets(Arc::new(MissingSecrets::default()))),
+            ),
+            (
+                "with_tenant_apis",
+                Box::new(|s| s.with_tenant_apis(&["airs".to_string()])),
+            ),
+            (
+                "with_lookup_only",
+                Box::new(|s| s.with_lookup_only(BTreeSet::new())),
+            ),
+            ("asked_for_folders", Box::new(|s| s.asked_for_folders(true))),
+            ("renamed", Box::new(|s| s.renamed(&pair).unwrap())),
+            (
+                "with_config_names",
+                Box::new(|s| s.with_config_names(&pair).unwrap()),
+            ),
+            (
+                "with_listed_definitions",
+                Box::new(|s| s.with_listed_definitions(&pair).unwrap()),
+            ),
+            (
+                "with_snippet_rules",
+                Box::new(|mut s| {
+                    s.manifest.snippets = Some(Default::default());
+                    s.with_snippet_rules(vec![("x".to_string(), None)])
+                }),
+            ),
+            (
+                "only_folders",
+                Box::new(|s| s.only_folders(&["Shared".to_string()], true).unwrap().0),
+            ),
+            ("covered_by", Box::new(|s| s.covered_by(&other).unwrap())),
+        ];
+        for (name, change) in &changes {
+            let side = change(read());
+            assert!(side.reads().is_empty(), "{name} kept a listing");
+        }
+    }
+}

@@ -60,6 +60,59 @@ pub struct Snapshot {
     /// The directory this side was opened from, also after a rename of
     /// its folders put its files into memory.
     root: Option<PathBuf>,
+    /// The listings this side handed out so far (`Handed`).
+    handed: Handed,
+}
+
+/// The items of one listing as a side hands them out, shared with the
+/// side's own store of them: a clone of it copies no item.
+pub type SharedItems = std::sync::Arc<Vec<Value>>;
+
+/// The listings a side read and handed out so far, so that each is read,
+/// parsed, and put into its handed-out form once. What a listing looks
+/// like depends on the settings of the side (whether secrets are hidden,
+/// the file of missing secrets, the manifest), so every method that
+/// changes one of them starts with an empty store (`Snapshot::changed`).
+/// A read that fails is not kept: the next read fails again. A lock and
+/// not a `RefCell`, so that a side can be shared between threads as it
+/// could before; the lock is never held while a listing is read.
+#[derive(Default)]
+struct Handed {
+    /// By the directory of a folder and the collection. `None` is a
+    /// collection the side has no file of.
+    folders: Store<Option<SharedItems>>,
+    /// By the directory of a snippet and the collection.
+    snippets: Store<Option<SharedItems>>,
+    /// By the directory of a tenant-level API and the collection.
+    tenant: Store<SharedItems>,
+    /// How often each listing was read and put into its handed-out form,
+    /// by directory and collection.
+    #[cfg(test)]
+    reads: std::sync::Mutex<BTreeMap<(String, String), usize>>,
+}
+
+type Store<T> = std::sync::Mutex<HashMap<String, HashMap<String, T>>>;
+
+impl Handed {
+    fn get<T: Clone>(store: &Store<T>, dir: &str, name: &str) -> Option<T> {
+        let held = store.lock().unwrap_or_else(|e| e.into_inner());
+        held.get(dir).and_then(|names| names.get(name)).cloned()
+    }
+
+    /// Keeps `value` unless the listing was kept meanwhile, and gives the
+    /// kept one.
+    fn keep<T: Clone>(&self, store: &Store<T>, dir: &str, name: &str, value: T) -> T {
+        #[cfg(test)]
+        {
+            let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+            *reads
+                .entry((dir.to_string(), name.to_string()))
+                .or_default() += 1;
+        }
+        let mut held = store.lock().unwrap_or_else(|e| e.into_inner());
+        let names = held.entry(dir.to_string()).or_default();
+        names.entry(name.to_string()).or_insert(value).clone()
+    }
 }
 
 /// The secrets of a snapshot that a tenant does not take as the snapshot
@@ -198,6 +251,7 @@ impl Snapshot {
             send_tenant: false,
             missing: None,
             root: None,
+            handed: Handed::default(),
             filter_children,
             unserved: BTreeSet::new(),
             covered_below: BTreeSet::new(),
@@ -217,7 +271,7 @@ impl Snapshot {
     /// with a side that holds the secret.
     pub fn secrets_as(mut self, other_keeps: bool) -> Snapshot {
         self.hide_secrets = !(self.manifest.secrets_kept && other_keeps);
-        self
+        self.changed()
     }
 
     /// This side as it is compared with a side whose tenant-level files
@@ -225,21 +279,37 @@ impl Snapshot {
     /// `false`: it never sends a tenant-level secret.
     pub fn tenant_secrets_as(mut self, other_holds: bool) -> Snapshot {
         self.hide_tenant = !(self.manifest.tenant_secrets && other_holds);
-        self
+        self.changed()
     }
 
     /// This side for an import, whose tenant-level secrets are sent when
     /// this side and the other (`other_holds`) both hold them.
     pub fn tenant_secrets_sent(mut self, other_holds: bool) -> Snapshot {
         self.send_tenant = self.manifest.tenant_secrets && other_holds;
-        self
+        self.changed()
     }
 
     /// This side with the secrets no request can carry handed out as
     /// `missing` says.
     pub fn with_missing_secrets(mut self, missing: std::sync::Arc<MissingSecrets>) -> Snapshot {
         self.missing = Some(missing);
+        self.changed()
+    }
+
+    /// This side after one of its settings changed: what it handed out
+    /// before may look different now, so nothing of it is kept.
+    fn changed(mut self) -> Snapshot {
+        self.handed = Handed::default();
         self
+    }
+
+    /// How often this side read each listing and put it into its
+    /// handed-out form since its settings last changed, by directory and
+    /// collection.
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> BTreeMap<(String, String), usize> {
+        let reads = self.handed.reads.lock().unwrap();
+        reads.clone()
     }
 
     /// True when this side is a tenant that does not serve `collection`
@@ -370,7 +440,7 @@ impl Snapshot {
                 self.covered_below = tree.below(&self.manifest.filter).into_iter().collect();
             }
         }
-        Ok(self)
+        Ok(self.changed())
     }
 
     /// The folders of a snapshot that does not cover its whole tenant (an
@@ -418,7 +488,7 @@ impl Snapshot {
         let Some(c) = scope::SETUP.collections.iter().find(|c| c.is_folders) else {
             return Ok(None);
         };
-        let Some(defined) = self.tenant_listing(&scope::SETUP, c)? else {
+        let Some(defined) = self.shared_tenant_listing(&scope::SETUP, c)? else {
             return Ok(None);
         };
         let name_of = |item: &Value, key: &str| -> Option<String> {
@@ -480,6 +550,7 @@ impl Snapshot {
             send_tenant: false,
             missing: None,
             root: None,
+            handed: Handed::default(),
             device_scoped: pulled.device_scoped,
             left_out: left_out.collect(),
             tree: Some(pulled.tree),
@@ -534,7 +605,7 @@ impl Snapshot {
             }
             data.exported.push(SnippetEntry { name, dir });
         }
-        self
+        self.changed()
     }
 
     /// Marks folders this side read only for the listings of folders the
@@ -547,7 +618,7 @@ impl Snapshot {
         if let (false, Some(entries)) = (names.is_empty(), &mut self.manifest.tenant) {
             entries.retain(|e| e.api == scope::SETUP.name || names.contains(&e.api));
         }
-        self
+        self.changed()
     }
 
     /// This snapshot limited to the folders `names` and, unless `exact`,
@@ -626,8 +697,9 @@ impl Snapshot {
                 .filter(|c| self.manifest.may_hold(c.name));
             for c in rulebases {
                 for folder in &kept {
-                    for item in self.listing(folder, c.name)?.unwrap_or_default() {
-                        if self.manifest.is_marker(&item, folder) {
+                    let listed = self.shared_listing(folder, c.name)?;
+                    for item in listed.iter().flat_map(|items| items.iter()) {
+                        if self.manifest.is_marker(item, folder) {
                             wanted.extend(item["name"].as_str().map(str::to_string));
                         }
                     }
@@ -653,19 +725,19 @@ impl Snapshot {
         self.left_out.clear();
         self.filter_children = false;
         self.covered_below.clear();
-        Ok((self, exact || tree.is_some()))
+        Ok((self.changed(), exact || tree.is_some()))
     }
 
     pub fn with_lookup_only(mut self, folders: BTreeSet<String>) -> Self {
         self.lookup_only = folders;
-        self
+        self.changed()
     }
 
     /// Marks a tenant side that `export::pull` read for named folders
     /// (`asked` is false when no folder was named).
     pub fn asked_for_folders(mut self, asked: bool) -> Self {
         self.asked_folders = asked;
-        self
+        self.changed()
     }
 
     /// True when `--map-folder` gave a folder of this side the name `name`.
@@ -702,7 +774,10 @@ impl Snapshot {
         let readable = c.serves(first)
             && self.manifest.may_hold(c.name)
             && !entry.unavailable.iter().any(|u| u == c.name);
-        let holds = readable && self.items(entry, c.name)?.is_some_and(|i| !i.is_empty());
+        let holds = readable
+            && self
+                .shared_items(entry, c.name)?
+                .is_some_and(|i| !i.is_empty());
         Ok(Some(holds))
     }
 
@@ -712,7 +787,8 @@ impl Snapshot {
         let Some(c) = scope::SETUP.collections.iter().find(|c| c.is_folders) else {
             return Ok(parents);
         };
-        for item in self.tenant_listing(&scope::SETUP, c)?.unwrap_or_default() {
+        let defined = self.shared_tenant_listing(&scope::SETUP, c)?;
+        for item in defined.iter().flat_map(|items| items.iter()) {
             let name = item.get("name").and_then(Value::as_str);
             let parent = c
                 .parent_key
@@ -729,6 +805,13 @@ impl Snapshot {
     /// when this side does not list the folder or holds no data for the
     /// collection there.
     pub fn listing(&self, folder: &str, collection: &str) -> Result<Option<Vec<Value>>> {
+        let shared = self.shared_listing(folder, collection)?;
+        Ok(shared.map(|items| items.to_vec()))
+    }
+
+    /// `listing` without a copy of the items: the listing as this side
+    /// keeps it, read and put into its handed-out form at the first call.
+    pub fn shared_listing(&self, folder: &str, collection: &str) -> Result<Option<SharedItems>> {
         let Some(entry) = self.manifest.folder(folder) else {
             return Ok(None);
         };
@@ -740,7 +823,7 @@ impl Snapshot {
         {
             return Ok(None);
         }
-        self.items(entry, collection)
+        self.shared_items(entry, collection)
     }
 
     /// This side with folders renamed: each `(from, to)` pair gives the
@@ -794,7 +877,7 @@ impl Snapshot {
             }
         }
         self.source = Source::Memory(files);
-        Ok(self)
+        Ok(self.changed())
     }
 
     fn rename_with(self, renames: &[(String, String)], definitions: bool) -> Result<Snapshot> {
@@ -951,6 +1034,7 @@ impl Snapshot {
             send_tenant: self.send_tenant,
             missing: self.missing.clone(),
             root,
+            handed: Handed::default(),
             filter_children: self.filter_children,
             covered_below: BTreeSet::new(),
             unserved: self.unserved,
@@ -962,6 +1046,23 @@ impl Snapshot {
     /// when it has no file for it. An unreadable or malformed file is an
     /// error.
     fn items(&self, entry: &FolderEntry, name: &str) -> Result<Option<Vec<Value>>> {
+        let shared = self.shared_items(entry, name)?;
+        Ok(shared.map(|items| items.to_vec()))
+    }
+
+    /// `items` without a copy: the listing as this side keeps it.
+    fn shared_items(&self, entry: &FolderEntry, name: &str) -> Result<Option<SharedItems>> {
+        let store = &self.handed.folders;
+        if let Some(kept) = Handed::get(store, &entry.dir, name) {
+            return Ok(kept);
+        }
+        let read = self.read_items(entry, name)?.map(SharedItems::new);
+        Ok(self.handed.keep(store, &entry.dir, name, read))
+    }
+
+    /// Reads the items of one collection of a folder and puts them into
+    /// the form this side hands out.
+    fn read_items(&self, entry: &FolderEntry, name: &str) -> Result<Option<Vec<Value>>> {
         let mut held = self.items_as_held(entry, name)?;
         // A snapshot from before the own settings of a folder were stored
         // as its own object holds them as the API lists them, with the
@@ -1021,15 +1122,30 @@ impl Snapshot {
     /// The rules of one rulebase of a snippet this side's manifest lists.
     /// A missing file means a damaged snapshot.
     fn snippet_items(&self, entry: &SnippetEntry, name: &str) -> Result<Vec<Value>> {
+        let shared = self.shared_snippet_items(entry, name)?;
+        Ok(shared.to_vec())
+    }
+
+    /// `snippet_items` without a copy.
+    fn shared_snippet_items(&self, entry: &SnippetEntry, name: &str) -> Result<SharedItems> {
         let dir = snapshot::snippet_dir(&entry.dir);
-        let found = match &self.source {
-            Source::Dir(root) => {
-                snapshot::read_listed(root, &dir, name, self.manifest.files.as_deref(), true)?
+        let store = &self.handed.snippets;
+        let found = match Handed::get(store, &dir, name) {
+            Some(kept) => kept,
+            None => {
+                let found = match &self.source {
+                    Source::Dir(root) => {
+                        let files = self.manifest.files.as_deref();
+                        snapshot::read_listed(root, &dir, name, files, true)?
+                    }
+                    Source::Memory(files) => files.get(&(dir.clone(), name.to_string())).cloned(),
+                };
+                let listed = format!("snippet {}", entry.name);
+                let found = found.map(|items| self.handed_out(name, &listed, items));
+                self.handed
+                    .keep(store, &dir, name, found.map(SharedItems::new))
             }
-            Source::Memory(files) => files.get(&(dir, name.to_string())).cloned(),
         };
-        let listed = format!("snippet {}", entry.name);
-        let found = found.map(|items| self.handed_out(name, &listed, items));
         found.with_context(|| {
             format!(
                 "{}: manifest.yaml lists the snippet {}, but the snapshot has no {name} file \
@@ -1054,10 +1170,12 @@ impl Snapshot {
         Ok(Some(rules))
     }
 
-    /// The objects of one collection of the snippet `name` in file order,
-    /// or `None` when this side does not hold the snippet or holds no file
-    /// of that collection for its snippets.
-    pub fn snippet_listing(&self, name: &str, collection: &str) -> Result<Option<Vec<Value>>> {
+    /// `snippet_listing` without a copy of the items.
+    pub fn shared_snippet_listing(
+        &self,
+        name: &str,
+        collection: &str,
+    ) -> Result<Option<SharedItems>> {
         let Some(entry) = self.manifest.snippets.as_ref().and_then(|s| s.entry(name)) else {
             return Ok(None);
         };
@@ -1068,7 +1186,15 @@ impl Snapshot {
         {
             return Ok(None);
         }
-        self.snippet_items(entry, collection).map(Some)
+        self.shared_snippet_items(entry, collection).map(Some)
+    }
+
+    /// The objects of one collection of the snippet `name` in file order,
+    /// or `None` when this side does not hold the snippet or holds no file
+    /// of that collection for its snippets.
+    pub fn snippet_listing(&self, name: &str, collection: &str) -> Result<Option<Vec<Value>>> {
+        let shared = self.shared_snippet_listing(name, collection)?;
+        Ok(shared.map(|items| items.to_vec()))
     }
 
     /// The tenant's snippet definitions as this side holds them (the
@@ -1076,8 +1202,14 @@ impl Snapshot {
     /// none. A side with definitions read every snippet that is not locked,
     /// so a snippet it does not define is not in its tenant.
     pub fn snippet_definitions(&self) -> Result<Option<Vec<Value>>> {
+        let shared = self.shared_snippet_definitions()?;
+        Ok(shared.map(|items| items.to_vec()))
+    }
+
+    /// `snippet_definitions` without a copy of the items.
+    pub fn shared_snippet_definitions(&self) -> Result<Option<SharedItems>> {
         match scope::SETUP.collection(scope::SETUP_SNIPPETS) {
-            Some(c) => self.tenant_listing(&scope::SETUP, c),
+            Some(c) => self.shared_tenant_listing(&scope::SETUP, c),
             None => Ok(None),
         }
     }
@@ -1088,7 +1220,7 @@ impl Snapshot {
         if !self.covers_snippet(name) {
             return Ok(false);
         }
-        let Some(defined) = self.snippet_definitions()? else {
+        let Some(defined) = self.shared_snippet_definitions()? else {
             return Ok(false);
         };
         let named = |v: &Value| v.get("name").and_then(Value::as_str) == Some(name);
@@ -1098,24 +1230,41 @@ impl Snapshot {
     /// What this side holds for one collection of a tenant-level API. A
     /// collection the manifest says it holds must have its file.
     pub(super) fn tenant_have(&self, api: &TenantApi, c: &TenantCollection) -> Result<TenantHave> {
+        Ok(match self.shared_tenant_have(api, c)? {
+            Ok(items) => TenantHave::Items(items.to_vec()),
+            Err(other) => other,
+        })
+    }
+
+    /// `tenant_have` without a copy: the items as this side keeps them,
+    /// or what it holds in their place (never `TenantHave::Items`).
+    fn shared_tenant_have(
+        &self,
+        api: &TenantApi,
+        c: &TenantCollection,
+    ) -> Result<std::result::Result<SharedItems, TenantHave>> {
         if self.manifest.tenant.is_none() {
-            return Ok(TenantHave::NoTenantData);
+            return Ok(Err(TenantHave::NoTenantData));
         }
         let Some(entry) = self.manifest.tenant_entry(api.name) else {
-            return Ok(TenantHave::ApiNotExported);
+            return Ok(Err(TenantHave::ApiNotExported));
         };
         if entry.unavailable.iter().any(|u| u == c.name) {
-            return Ok(TenantHave::Not(NoData::Refused));
+            return Ok(Err(TenantHave::Not(NoData::Refused)));
         }
         if !entry.collections.iter().any(|n| n == c.name) {
-            return Ok(TenantHave::Not(NoData::NotExported));
+            return Ok(Err(TenantHave::Not(NoData::NotExported)));
         }
         let dir = snapshot::tenant_dir(api.name);
+        let store = &self.handed.tenant;
+        if let Some(kept) = Handed::get(store, &dir, c.name) {
+            return Ok(Ok(kept));
+        }
         let found = match &self.source {
             Source::Dir(root) => {
                 snapshot::read_listed(root, &dir, c.name, self.manifest.files.as_deref(), true)?
             }
-            Source::Memory(files) => files.get(&(dir, c.name.to_string())).cloned(),
+            Source::Memory(files) => files.get(&(dir.clone(), c.name.to_string())).cloned(),
         };
         let items = found.with_context(|| {
             format!(
@@ -1124,14 +1273,25 @@ impl Snapshot {
                 self.shown, api.name, c.name
             )
         })?;
-        Ok(TenantHave::Items(match self.hide_tenant {
+        let items = match self.hide_tenant {
             _ if self.send_tenant => items
                 .into_iter()
                 .map(|i| c.with_listed_secrets(i))
                 .collect(),
             true => items.into_iter().map(|i| c.without_secrets(i)).collect(),
             false => items,
-        }))
+        };
+        let items = SharedItems::new(items);
+        Ok(Ok(self.handed.keep(store, &dir, c.name, items)))
+    }
+
+    /// `tenant_listing` without a copy of the items.
+    pub fn shared_tenant_listing(
+        &self,
+        api: &TenantApi,
+        c: &TenantCollection,
+    ) -> Result<Option<SharedItems>> {
+        Ok(self.shared_tenant_have(api, c)?.ok())
     }
 
     /// The current objects of one tenant-level collection, or `None` when
@@ -1171,8 +1331,9 @@ impl Snapshot {
                 names.extend(data.attached.get(*folder).into_iter().flatten().cloned());
             }
             for c in EXPORT_PATHS.iter().filter(|c| c.ordered) {
-                for item in self.listing(folder, c.name)?.unwrap_or_default() {
-                    if self.manifest.is_marker(&item, folder) {
+                let listed = self.shared_listing(folder, c.name)?;
+                for item in listed.iter().flat_map(|items| items.iter()) {
+                    if self.manifest.is_marker(item, folder) {
                         names.extend(item.get("name").and_then(Value::as_str).map(String::from));
                     }
                 }
@@ -1247,7 +1408,7 @@ impl Snapshot {
         if elsewhere || !self.manifest.may_hold(c.name) {
             return Ok(Have::Not(NoData::NotExported));
         }
-        let Some(mut items) = self.items(entry, c.name)? else {
+        let Some(shared) = self.shared_items(entry, c.name)? else {
             if self.manifest.collections.is_empty() {
                 return Ok(Have::Not(NoData::NoFile));
             }
@@ -1259,24 +1420,28 @@ impl Snapshot {
                 printable(folder)
             );
         };
-        if let Some((shipped, left_out)) = shipped {
+        let items: Vec<Value> = match shipped {
             // An object of a snippet this side itself counts as shipped is
             // counted; one of a snippet only the other side locks is the
             // user's, and the snippet gets a line of its own.
-            items.retain(|item| {
-                if !shipped.folder_item(item) {
-                    return true;
-                }
-                match left_out.own.folder_item(item) {
-                    true => left_out.folder_objects += 1,
-                    false => {
-                        let name = item.get("snippet").and_then(Value::as_str);
-                        left_out.foreign.extend(name.map(str::to_string));
+            Some((shipped, left_out)) => {
+                let kept = shared.iter().filter(|item| {
+                    if !shipped.folder_item(item) {
+                        return true;
                     }
-                }
-                false
-            });
-        }
+                    match left_out.own.folder_item(item) {
+                        true => left_out.folder_objects += 1,
+                        false => {
+                            let name = item.get("snippet").and_then(Value::as_str);
+                            left_out.foreign.extend(name.map(str::to_string));
+                        }
+                    }
+                    false
+                });
+                kept.cloned().collect()
+            }
+            None => shared.to_vec(),
+        };
         let place = Place {
             folder: folder.to_string(),
             collection: c.name,
@@ -1419,12 +1584,13 @@ impl Snapshot {
         // is taken to agree with the other.
         let own = |side: &Snapshot| -> Result<Option<BTreeSet<String>>> {
             let recorded = side.manifest.without_predefined.as_ref();
-            let defined = side.snippet_definitions()?;
+            let defined = side.shared_snippet_definitions()?;
             if recorded.is_none() && defined.is_none() {
                 return Ok(None);
             }
             let mut names: BTreeSet<String> = recorded.into_iter().flatten().cloned().collect();
-            names.extend(Shipped::locked_snippets(&defined.unwrap_or_default()));
+            let defined = defined.as_deref().map_or(&[][..], Vec::as_slice);
+            names.extend(Shipped::locked_snippets(defined));
             Ok(Some(names))
         };
         let (own_a, own_b) = (own(a)?, own(b)?);
@@ -1466,7 +1632,8 @@ impl Snapshot {
         api: &TenantApi,
         parent: &TenantCollection,
     ) -> Result<BTreeSet<String>> {
-        let listed = self.tenant_listing(api, parent)?.unwrap_or_default();
-        Ok(parent.locked_names(&listed))
+        let listed = self.shared_tenant_listing(api, parent)?;
+        let listed = listed.as_deref().map_or(&[][..], Vec::as_slice);
+        Ok(parent.locked_names(listed))
     }
 }
