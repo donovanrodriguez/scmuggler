@@ -3,17 +3,23 @@
 
 use super::*;
 
+mod body;
 mod changes;
 mod cx;
 mod delete;
+mod guard;
 mod order;
+mod reference;
+mod secret;
 mod state;
+mod update;
 mod write;
 
 use changes::*;
 use cx::*;
 use delete::*;
 use order::*;
+use secret::{given, Given};
 use state::*;
 use write::*;
 

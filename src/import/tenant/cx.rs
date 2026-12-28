@@ -75,6 +75,23 @@ impl ApiCx<'_> {
         let locked = member_locked.get(c.name).is_some_and(|n| n.contains(name));
         c.member_lock.filter(|_| locked).map(|lock| lock.why)
     }
+
+    /// True when the tenant holds the object now.
+    pub(super) fn in_tenant(&self, collection: &str, name: &str) -> bool {
+        let held = &self.held;
+        held.get(collection)
+            .and_then(Option::as_ref)
+            .is_some_and(|n| n.contains(name))
+    }
+}
+
+/// True when `sets` holds the object `name` under `collection`.
+pub(super) fn holds(
+    collection: &str,
+    name: &str,
+    sets: &BTreeMap<&'static str, BTreeSet<String>>,
+) -> bool {
+    sets.get(collection).is_some_and(|n| n.contains(name))
 }
 
 /// The label of an object of `api` in a note or a problem.

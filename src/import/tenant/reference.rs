@@ -1,0 +1,161 @@
+//! What a tenant-level write names, and what it does besides writing.
+
+use super::*;
+
+/// Every object the write names must be one the tenant will have with a
+/// usable id after the plan, and a name must say which object is meant.
+pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &Writing) -> Flow {
+    let api = cx.api;
+    let ids = cx.ids;
+    let c = w.c;
+    let change = w.change;
+    let wanted = w.wanted;
+    let verb = w.verb;
+    let label = &w.label;
+    // A name that two of the collections a reference can point
+    // into hold does not say which object is meant.
+    let twice = c.referenced(wanted).into_iter().find(|(reference, name)| {
+        let points = reference.points(name);
+        let homes = points
+            .iter()
+            .filter(|(to, name)| holds(to, name, &st.after));
+        homes.count() > 1
+    });
+    if let Some((reference, name)) = twice {
+        let all: Vec<String> = reference
+            .targets()
+            .map(|to| diff::tenant_subject(api.name, Some(to)))
+            .collect();
+        st.notes.push(format!(
+            "{label}: names `{}`, and more than one of {} will hold an object of that \
+             name after this plan, so the name does not say which is meant; the {verb} \
+             is not planned",
+            printable(name),
+            all.join(", ")
+        ));
+        return Flow::Skip;
+    }
+    let missing = c.referenced(wanted).into_iter().find(|(reference, name)| {
+        // The parent of a folder has a check of its own below.
+        if reference.to == c.name && c.parent_key.is_some() {
+            return false;
+        }
+        // `names` holds what the tenant has and what this plan
+        // wrote so far of the object's own collection.
+        let home = reference
+            .points(name)
+            .into_iter()
+            .find(|(to, name)| match *to == c.name {
+                true => col.names.contains(*name),
+                false => holds(to, name, &st.after),
+            });
+        match home {
+            // An id no listing had goes back to its own tenant.
+            None => !(cx.same_tenant && scope::looks_listed(name)),
+            Some((to, name)) => cx.in_tenant(to, name) && !usable_in(api, ids, to, name),
+        }
+    });
+    if let Some((reference, name)) = missing {
+        st.notes.push(format!(
+            "{label}: names `{}` of {}, which the tenant will not have with a usable id \
+             after this plan, and the API drops a reference it cannot resolve; the \
+             {verb} is not planned",
+            printable(name),
+            diff::tenant_subject(api.name, Some(reference.to))
+        ));
+        return Flow::Skip;
+    }
+    let parent = c
+        .parent_key
+        .filter(|_| change.kind == Kind::Create)
+        .and_then(|key| wanted.get(key))
+        .and_then(Value::as_str);
+    if let Some(parent) = parent.filter(|p| !col.names.contains(*p)) {
+        st.notes.push(format!(
+            "{label}: its parent `{}` is not in the tenant and is not created by this \
+             plan; not planned",
+            printable(parent)
+        ));
+        return Flow::Skip;
+    }
+    Flow::Go(())
+}
+
+/// A name the write would add must be one the tenant will have. Notes
+/// what the write grants, opens, and brings about, and which objects list
+/// the one it updates.
+pub(super) fn effects(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &Value) -> Result<Flow> {
+    let api = cx.api;
+    let live = cx.live;
+    let c = w.c;
+    let change = w.change;
+    let verb = w.verb;
+    let label = &w.label;
+    // A name the tenant's object already carries stays, known or
+    // not; the check is for what this write would add.
+    let carried = |field: &str, name: &str| {
+        let now = change.current.and_then(|v| v.get(field));
+        strings(now).iter().any(|n| n == name)
+    };
+    let unknown = c.named(body).into_iter().find(|(field, to, name)| {
+        !st.after.get(to).is_some_and(|n| n.contains(*name)) && !carried(field, name)
+    });
+    if let Some((field, to, name)) = unknown {
+        st.notes.push(format!(
+            "{label}: its `{field}` name `{}` of {}, which the tenant will not have \
+             after this plan; the {verb} is not planned",
+            printable(name),
+            diff::tenant_subject(api.name, Some(to))
+        ));
+        return Ok(Flow::Skip);
+    }
+    let granted = c.granted(body);
+    if !granted.is_empty() {
+        let shown: Vec<String> = granted
+            .iter()
+            .map(|g| format!("`{}`", printable(g)))
+            .collect();
+        st.notes.push(format!(
+            "{label}: this {verb} grants {}, which control who can manage access to the \
+             tenant; check it before applying (the {verb} stays planned)",
+            shown.join(", ")
+        ));
+    }
+    if !c.opens.is_empty() {
+        st.notes.push(format!(
+            "{label}: this {verb} changes {}; check it before applying (the {verb} stays \
+             planned)",
+            c.opens
+        ));
+    }
+    if change.kind == Kind::Create && !c.side_effect.is_empty() {
+        st.notes.push(format!(
+            "{label}: this create {} (the create stays planned)",
+            c.side_effect
+        ));
+    }
+    // An object that an object of another collection lists: the
+    // update request may not carry that membership.
+    if let (Kind::Update, Some(m)) = (change.kind, c.membership) {
+        let by = api.collection(m.by);
+        let listed = match by {
+            Some(by) => live.tenant_listing(api, by)?.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let holders: Vec<String> = listed
+            .iter()
+            .filter(|v| strings(v.get(m.key)).iter().any(|n| n == change.name))
+            .filter_map(|v| by.and_then(|by| by.key_of(v)))
+            .map(|name| format!("`{}`", printable(&name)))
+            .collect();
+        if !holders.is_empty() {
+            st.notes.push(format!(
+                "{label}: {} of {} lists it, and {} (the update stays planned)",
+                holders.join(", "),
+                diff::tenant_subject(api.name, Some(m.by)),
+                m.note
+            ));
+        }
+    }
+    Ok(Flow::Go(()))
+}
