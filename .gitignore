@@ -1,8 +1,9 @@
 /target
 
 # Snapshots can contain real tenant config
-snapshots/
-snapshot/
+# (anchored to the repo root, so that src/snapshot/ is tracked)
+/snapshots/
+/snapshot/
 *.snapshot/
 # What an interrupted or failed export leaves next to --out
 *.partial-*/
