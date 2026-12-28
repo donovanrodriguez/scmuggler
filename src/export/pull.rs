@@ -970,7 +970,7 @@ struct ListedCounts {
 }
 
 /// Takes the items of a device out of the listed items of one collection of
-/// a folder, gives the folder its config name, records the ids, and makes
+/// a folder, writes the folder's config name into their `folder` field, records the ids, and makes
 /// the settings a folder holds its own. It sends nothing.
 fn record_folder_items(
     cx: &PullCx,

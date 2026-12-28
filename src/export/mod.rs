@@ -797,3 +797,8 @@ mod rev54_mut;
 /// Review of the decomposition of `pull` (purpose flags and early returns).
 #[cfg(test)]
 mod revpull;
+
+/// Second review of the restructuring of `pull` (the purpose kind, the
+/// working state, and the split phases).
+#[cfg(test)]
+mod revpull2;

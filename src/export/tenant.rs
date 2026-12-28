@@ -797,7 +797,8 @@ fn tenant_listing_failed(
 
 /// Handles a listing the API refused as a whole, or was not configured
 /// for: the collection is recorded as unavailable, with a warning for the
-/// first one of the API. It ends the export when the previous snapshot
+/// first one of the API, and for every later one of an API no tenant was
+/// seen to answer. It ends the export when the previous snapshot
 /// holds the collection, and the pull when the token is refused after the
 /// API answered.
 fn tenant_api_refused(
