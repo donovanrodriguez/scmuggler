@@ -642,10 +642,10 @@ fn compare_snippets(
             // A snippet the other side's tenant does not have is a real
             // difference: its objects are compared with nothing.
             (SnippetState::Held(rules), SnippetState::Absent) if b.lacks_snippet(&name)? => {
-                (rules, SnippetRules::new())
+                (rules, SharedRules::new())
             }
             (SnippetState::Absent, SnippetState::Held(rules)) if a.lacks_snippet(&name)? => {
-                (SnippetRules::new(), rules)
+                (SharedRules::new(), rules)
             }
             (SnippetState::Held(_), SnippetState::Absent) => {
                 items.push(not_compared(match b.covers_snippet(&name) {
@@ -668,7 +668,7 @@ fn compare_snippets(
                 continue;
             }
         };
-        let of = |rules: &SnippetRules, c: &Collection| -> Vec<Value> {
+        let of = |rules: &SharedRules, c: &Collection| -> SharedItems {
             let found = rules.iter().find(|(held, _)| held.name == c.name);
             found.map(|(_, items)| items.clone()).unwrap_or_default()
         };
@@ -678,8 +678,8 @@ fn compare_snippets(
                 collection: c.name,
                 scope: Scope::Snippet,
             };
-            let mut la = a.load(of(&rules_a, c), &place, false, warnings)?;
-            let mut lb = b.load(of(&rules_b, c), &place, false, warnings)?;
+            let mut la = a.load_kept(&of(&rules_a, c), None, &place, false, warnings)?;
+            let mut lb = b.load_kept(&of(&rules_b, c), None, &place, false, warnings)?;
             if !c.ordered {
                 diff_collection(&place, &la, &lb, (false, false), items);
                 continue;
@@ -1016,9 +1016,40 @@ impl Key {
 }
 
 /// One collection: its objects by key, and the keys in file order.
+/// One object of a loaded file: the item of a listing its side keeps, or
+/// a value of its own. Loading a listing therefore copies no object.
+pub(super) enum Held {
+    Kept(SharedItems, usize),
+    Own(Value),
+}
+
+impl std::ops::Deref for Held {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        match self {
+            Held::Kept(items, at) => &items[*at],
+            Held::Own(value) => value,
+        }
+    }
+}
+
+impl Held {
+    /// The object to change, as a copy of its own from here on.
+    fn to_mut(&mut self) -> &mut Value {
+        if let Held::Kept(items, at) = self {
+            *self = Held::Own(items[*at].clone());
+        }
+        match self {
+            Held::Own(value) => value,
+            Held::Kept(..) => unreachable!("made its own above"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Loaded {
-    pub(super) objects: BTreeMap<Key, Value>,
+    pub(super) objects: BTreeMap<Key, Held>,
     pub(super) order: Vec<Key>,
     /// The indexes of `order` sorted by their key (equal keys in file
     /// order), built at the first `position` and dropped by whatever
@@ -1182,7 +1213,7 @@ fn pair_server_names(a: &Loaded, b: &mut Loaded) {
     let side = |l: &Loaded| -> Vec<(Key, Value)> {
         l.order
             .iter()
-            .filter_map(|k| l.objects.get(k).map(|v| (k.clone(), v.clone())))
+            .filter_map(|k| l.objects.get(k).map(|v| (k.clone(), Value::clone(v))))
             .collect()
     };
     let (sa, sb) = (side(a), side(b));
@@ -1199,7 +1230,7 @@ pub(super) fn rename_entries(b: &mut Loaded, renamed: &BTreeMap<Key, Key>) {
         let Some(mut value) = b.objects.remove(old) else {
             continue;
         };
-        if let (Some(fields), Some(name)) = (value.as_object_mut(), &new.object.name) {
+        if let (Some(fields), Some(name)) = (value.to_mut().as_object_mut(), &new.object.name) {
             fields.insert("name".to_string(), Value::from(name.as_str()));
         }
         b.objects.insert(new.clone(), value);
@@ -1395,14 +1426,14 @@ fn diff_collection(
             None => items.push(Item::Added {
                 place: place.clone(),
                 key: k.clone(),
-                value: vb.clone(),
+                value: Value::clone(vb),
                 position: position(b, recorded.1, k),
             }),
             Some(va) if differ(place, va, vb) => items.push(Item::Modified {
                 place: place.clone(),
                 key: k.clone(),
-                before: va.clone(),
-                after: vb.clone(),
+                before: Value::clone(va),
+                after: Value::clone(vb),
             }),
             _ => {}
         }
@@ -1412,7 +1443,7 @@ fn diff_collection(
             items.push(Item::Deleted {
                 place: place.clone(),
                 key: k.clone(),
-                value: va.clone(),
+                value: Value::clone(va),
                 position: position(a, recorded.0, k),
             });
         }

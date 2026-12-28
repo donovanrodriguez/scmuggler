@@ -476,9 +476,12 @@ enum TenantHave {
 /// The rules of one snippet, per rule collection.
 pub type SnippetRules = Vec<(&'static Collection, Vec<Value>)>;
 
+/// `SnippetRules` with each list as its side keeps it.
+type SharedRules = Vec<(&'static Collection, SharedItems)>;
+
 /// What a side holds for the rules of one snippet.
 enum SnippetState {
-    Held(SnippetRules),
+    Held(SharedRules),
     /// The export recorded it under `skipped_snippets`.
     Skipped,
     /// The manifest does not name the snippet.

@@ -1344,8 +1344,11 @@ impl Snapshot {
         let Some(data) = &self.manifest.snippets else {
             return Ok(SnippetState::Absent);
         };
-        if data.entry(name).is_some() {
-            let rules = self.snippet_rules(name)?.unwrap_or_default();
+        if let Some(entry) = data.entry(name) {
+            let mut rules = SharedRules::new();
+            for c in self.snippet_collections() {
+                rules.push((c, self.shared_snippet_items(entry, c.name)?));
+            }
             return Ok(SnippetState::Held(rules));
         }
         Ok(match data.skipped.iter().any(|s| s == name) {
@@ -1418,34 +1421,32 @@ impl Snapshot {
                 printable(folder)
             );
         };
-        let items: Vec<Value> = match shipped {
-            // An object of a snippet this side itself counts as shipped is
-            // counted; one of a snippet only the other side locks is the
-            // user's, and the snippet gets a line of its own.
-            Some((shipped, left_out)) => {
-                let kept = shared.iter().filter(|item| {
-                    if !shipped.folder_item(item) {
-                        return true;
+        // An object of a snippet this side itself counts as shipped is
+        // counted; one of a snippet only the other side locks is the
+        // user's, and the snippet gets a line of its own.
+        let kept: Option<Vec<usize>> = shipped.map(|(shipped, left_out)| {
+            let mut stays = |item: &Value| {
+                if !shipped.folder_item(item) {
+                    return true;
+                }
+                match left_out.own.folder_item(item) {
+                    true => left_out.folder_objects += 1,
+                    false => {
+                        let name = item.get("snippet").and_then(Value::as_str);
+                        left_out.foreign.extend(name.map(str::to_string));
                     }
-                    match left_out.own.folder_item(item) {
-                        true => left_out.folder_objects += 1,
-                        false => {
-                            let name = item.get("snippet").and_then(Value::as_str);
-                            left_out.foreign.extend(name.map(str::to_string));
-                        }
-                    }
-                    false
-                });
-                kept.cloned().collect()
-            }
-            None => shared.to_vec(),
-        };
+                }
+                false
+            };
+            (0..shared.len()).filter(|&at| stays(&shared[at])).collect()
+        });
         let place = Place {
             folder: folder.to_string(),
             collection: c.name,
             scope: Scope::Folder,
         };
-        self.load(items, &place, flag_markers && c.ordered, warnings)
+        let flag = flag_markers && c.ordered;
+        self.load_kept(&shared, kept.as_deref(), &place, flag, warnings)
             .map(Have::Items)
     }
 
@@ -1455,6 +1456,35 @@ impl Snapshot {
     pub(super) fn load(
         &self,
         items: Vec<Value>,
+        place: &Place,
+        flag_markers: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Loaded> {
+        let items = items.into_iter().map(Held::Own).collect();
+        self.load_held(items, place, flag_markers, warnings)
+    }
+
+    /// `load` for the items of a listing this side keeps, of which no
+    /// copy is made: all of them, or the ones at the indexes `only`.
+    pub(super) fn load_kept(
+        &self,
+        items: &SharedItems,
+        only: Option<&[usize]>,
+        place: &Place,
+        flag_markers: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Loaded> {
+        let kept = |at: usize| Held::Kept(items.clone(), at);
+        let items = match only {
+            Some(only) => only.iter().copied().map(kept).collect(),
+            None => (0..items.len()).map(kept).collect(),
+        };
+        self.load_held(items, place, flag_markers, warnings)
+    }
+
+    fn load_held(
+        &self,
+        items: Vec<Held>,
         place: &Place,
         flag_markers: bool,
         warnings: &mut Vec<String>,

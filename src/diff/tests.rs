@@ -5878,6 +5878,53 @@ mod kept_listings {
         all_once(&side);
     }
 
+    /// A comparison loads the objects of a folder and of a snippet as the
+    /// items of the listing the side keeps, and a change of a loaded
+    /// object (a renamed entry) leaves that listing as it was.
+    #[test]
+    fn a_comparison_loads_the_kept_items_and_copies_none() {
+        let side = fixture("snap_snippet_whole");
+        let (_, c) = client::collection_named("tags").unwrap();
+        let kept = side.shared_listing("Shared", "tags").unwrap().unwrap();
+        let Have::Items(mut loaded) = side
+            .have("Shared", c, false, None, &mut Vec::new())
+            .unwrap()
+        else {
+            panic!("the folder holds tags");
+        };
+        assert_eq!(loaded.objects.len(), kept.len());
+        for (at, key) in loaded.order.iter().enumerate() {
+            match &loaded.objects[key] {
+                Held::Kept(items, index) => {
+                    assert!(Arc::ptr_eq(items, &kept));
+                    assert_eq!(*index, at);
+                }
+                Held::Own(_) => panic!("{key:?} was copied"),
+            }
+        }
+        let SnippetState::Held(rules) = side.snippet_state("mine").unwrap() else {
+            panic!("the snippet is held");
+        };
+        let of_snippet = side
+            .shared_snippet_listing("mine", "tags")
+            .unwrap()
+            .unwrap();
+        let found = rules.iter().find(|(c, _)| c.name == "tags").unwrap();
+        assert!(Arc::ptr_eq(&found.1, &of_snippet));
+        // A renamed entry is a copy of its own.
+        let before = kept.to_vec();
+        let old = loaded.order[0].clone();
+        let mut new = old.clone();
+        new.object.name = Some("another name".to_string());
+        rename_entries(&mut loaded, &BTreeMap::from([(old, new.clone())]));
+        assert!(matches!(&loaded.objects[&new], Held::Own(v) if v["name"] == "another name"));
+        assert_eq!(
+            *side.shared_listing("Shared", "tags").unwrap().unwrap(),
+            before
+        );
+        all_once(&side);
+    }
+
     #[test]
     fn every_method_that_changes_a_side_drops_what_it_kept() {
         let read = || {
