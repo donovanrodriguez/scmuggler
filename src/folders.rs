@@ -259,6 +259,26 @@ pub fn with_descendants(found: &[Folder], selected: &[Folder]) -> Vec<Folder> {
     kept
 }
 
+/// A walk from a folder up to its root (`Tree::up`).
+pub struct Up<'a> {
+    tree: &'a Tree,
+    next: Option<&'a str>,
+    given: usize,
+}
+
+impl<'a> Iterator for Up<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let at = self.next.take()?;
+        self.given += 1;
+        if self.given <= self.tree.parents.len() {
+            self.next = self.tree.parents.get(at).map(String::as_str);
+        }
+        Some(at)
+    }
+}
+
 /// Which folder is below which in a tenant, from one folders listing.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Tree {
@@ -398,22 +418,29 @@ impl Tree {
 
     /// The folder itself, then its parent, and so on up to its root.
     pub fn lineage<'a>(&'a self, folder: &'a str) -> Vec<&'a str> {
-        let mut line = vec![folder];
-        let mut at = folder;
-        while let Some(parent) = self.parents.get(at) {
-            if line.len() > self.parents.len() {
-                break;
-            }
-            line.push(parent);
-            at = parent;
+        self.up(folder).collect()
+    }
+
+    /// What `lineage` holds, one folder at a time and without a list of
+    /// them. A walk ends after one step more than the tree has parents,
+    /// so a loop of parents ends it too.
+    pub fn up<'a>(&'a self, folder: &'a str) -> Up<'a> {
+        Up {
+            tree: self,
+            next: Some(folder),
+            given: 0,
         }
-        line
+    }
+
+    /// The folder right above `folder`, when it has one.
+    pub fn parent(&self, folder: &str) -> Option<&str> {
+        self.parents.get(folder).map(String::as_str)
     }
 
     /// True when an object defined in `defining` is listed in `folder`:
     /// the two are the same folder, or `folder` is below `defining`.
     pub fn sees(&self, folder: &str, defining: &str) -> bool {
-        self.lineage(folder).contains(&defining)
+        self.up(folder).any(|at| at == defining)
     }
 
     #[cfg(test)]
@@ -1281,6 +1308,48 @@ mod tests {
         assert_eq!(tree.below(&["a".to_string()]), ["x"]);
         assert!(Tree::from_parents_without_loops([("a", "b"), ("b", "a")]).is_none());
         assert!(Tree::from_parents_without_loops([("a", "b"), ("b", "")]).is_some());
+    }
+
+    /// The form of `lineage` before `Tree::up`, which built a list.
+    fn listed_lineage<'a>(tree: &'a Tree, folder: &'a str) -> Vec<&'a str> {
+        let mut line = vec![folder];
+        let mut at = folder;
+        while let Some(parent) = tree.parents.get(at) {
+            if line.len() > tree.parents.len() {
+                break;
+            }
+            line.push(parent);
+            at = parent;
+        }
+        line
+    }
+
+    #[test]
+    fn the_walk_up_gives_the_lineage_without_a_list_also_on_a_loop() {
+        let looped = Tree {
+            parents: [("a", "b"), ("b", "c"), ("c", "a"), ("x", "a"), ("s", "s")]
+                .iter()
+                .map(|(n, p)| (n.to_string(), p.to_string()))
+                .collect(),
+            roots: BTreeSet::new(),
+        };
+        let plain = Tree::from_parents([("b", "a"), ("c", "b"), ("d", "c"), ("e", "z"), ("r", "")]);
+        for tree in [&looped, &plain, &Tree::default()] {
+            let mut names: Vec<&str> = tree.names().into_iter().collect();
+            names.push("unknown");
+            for folder in &names {
+                let line = listed_lineage(tree, folder);
+                assert_eq!(tree.up(folder).collect::<Vec<_>>(), line);
+                assert_eq!(tree.lineage(folder), line);
+                assert_eq!(tree.parent(folder), line.get(1).copied());
+                for defining in &names {
+                    assert_eq!(tree.sees(folder, defining), line.contains(defining));
+                }
+            }
+        }
+        // The walk holds two references and a count: nothing it owns.
+        assert!(std::mem::size_of::<Up>() <= 5 * std::mem::size_of::<usize>());
+        assert!(!std::mem::needs_drop::<Up>());
     }
 
     #[test]

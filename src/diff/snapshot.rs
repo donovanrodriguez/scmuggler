@@ -683,11 +683,9 @@ impl Snapshot {
         let mut wanted: BTreeSet<String> = BTreeSet::new();
         if let Some(snippets) = &self.manifest.snippets {
             for folder in &kept {
-                let line = match &tree {
-                    Some(tree) => tree.lineage(folder),
-                    None => vec![folder.as_str()],
-                };
-                for at in line {
+                let line = tree.as_ref().map(|tree| tree.up(folder));
+                let alone = line.is_none().then_some(folder.as_str());
+                for at in line.into_iter().flatten().chain(alone) {
                     let attached = snippets.attached.get(at).into_iter().flatten();
                     wanted.extend(attached.cloned());
                 }

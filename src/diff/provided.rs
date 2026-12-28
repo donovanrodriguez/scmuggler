@@ -300,10 +300,8 @@ impl Lookup<'_> {
         loop {
             if let Some(name) = has(at) {
                 let wanted = self.parents.get(at).map(|p| config_name(&[side], p));
-                let tenant = self.tree.as_ref().and_then(|t| {
-                    let line = t.lineage(&name);
-                    line.get(1).map(|p| p.to_string())
-                });
+                let tenant = self.tree.as_ref().and_then(|t| t.parent(&name));
+                let tenant = tenant.map(str::to_string);
                 return match (wanted, tenant) {
                     (Some(wanted), Some(tenant)) if wanted != tenant => None,
                     _ => Some(name),
@@ -842,7 +840,7 @@ fn snippet_rule(
         let from_tree = lookup
             .tree
             .as_ref()
-            .and_then(|t| t.lineage(&at).get(1).map(|p| p.to_string()));
+            .and_then(|t| t.parent(&at).map(str::to_string));
         let parent = from_tree
             .or_else(|| defined.get(&at).cloned())
             .or_else(|| lookup.parents.get(&at).map(|p| config_name(&[side], p)));
