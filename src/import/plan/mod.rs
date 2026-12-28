@@ -236,37 +236,7 @@ fn plan_pass(
     let scope = Scope::of(snap, collections);
     let mut report =
         diff::compare_selected(live, snap, &[], snippets, &scope.in_scope, scope.whole)?;
-    // A rule that is deleted and created again for its place (an earlier
-    // pass found that the order cannot be reached otherwise) is a delete
-    // of the tenant's rule and a create of the snapshot's, whether or not
-    // its content differs.
-    // The rules that are created again with other content than the
-    // tenant's rule has, each with the difference: a create shows no
-    // body in the short plan, and no plan shows what the tenant's rule
-    // loses.
-    let mut content_info = rewrite::split_recreated(&mut report, &inp)?;
-    // An object a folder above provides with other content overrides that
-    // object when it is created; only `--override-inherited` asks for that.
-    // A rule the tenant holds with the same text that names an object the
-    // tenant holds with other content is provided only when the tenant's
-    // objects are accepted; otherwise it is a rule to plan like any other.
-    let rules_below = rewrite::apply_inherited(&mut report, inp.inherited);
-    let provided_notes = provided_notes(&report, snap.shown(), inherited);
-    // A converted snapshot only creates: an object the tenant already holds
-    // with other content is not updated, because a whole-object PUT would
-    // drop every field the converted config does not have. It gets one note
-    // at the folder that defines it (a copy a lower folder lists gets none),
-    // and with no update planned, a rule of the tenant is not moved either.
-    let left_as_is = rewrite::drop_converted_updates(&mut report, snap);
-    st.notes = left_as_is;
-    st.notes.extend(rules_below);
-    for (note, same) in provided_notes {
-        if same {
-            st.quiet.insert(note.clone(), Quiet::AlreadyThere);
-        }
-        st.notes.push(note);
-    }
-    rewrite::refuse_nul_folders(live, snap)?;
+    let content_info = rewrite::rewrite(&mut report, &inp, &mut st)?;
     // Tenant-level objects are in no folder. They are planned first,
     // because a folder or a snippet that this plan creates can then hold
     // the objects the snapshot has in it.
@@ -339,34 +309,6 @@ fn plan_pass(
     st.notes.append(&mut tenant_notes);
     st.problems.append(&mut tenant_problems);
     let pairs = graph.pair_deletes(pass, &mut st);
-    let Emitted {
-        ops: emitted,
-        mut order_info,
-    } = graph.emit(sequence, &pairs, moves, snap, &mut st);
-    let mut ops: Vec<Op> = Vec::new();
-    ops.extend(tenant.writes);
-    ops.extend(emitted);
-    ops.extend(tenant.deletes);
-    ops.extend(tenant.late);
-
-    finish::fail_on_problems(&mut st)?;
-    finish::lone_recreate_deletes(&ops, held_back, &mut st);
-    finish::lone_swap_deletes(&ops, snap, &mut st)?;
-    let plan = Plan {
-        source: (snap.shown().to_string(), report.b.1.clone()),
-        target: (live.shown().to_string(), report.a.1.clone()),
-        ops,
-        notes: st.notes,
-        warnings: report.warnings,
-        tenant_ids: tenant.ids,
-        info: {
-            let mut info = tenant.info;
-            info.append(&mut order_info);
-            info.append(&mut content_info);
-            info.extend(finish::rules_left_info(&st.rules_left));
-            info
-        },
-        quiet: st.quiet,
-    };
-    Ok((plan, st.risky))
+    let emitted = graph.emit(sequence, &pairs, moves, snap, &mut st);
+    finish::finish(&inp, report, tenant, emitted, content_info, st)
 }

@@ -16,151 +16,183 @@ pub(super) fn unread_for_deletes(
     if deleting > 0 {
         let unchecked =
             format!("so references from it to the {deleting} object(s) to delete were not checked");
-        // An object of a collection that is stored under one folder (an
-        // auto VPN cluster under `All`) can name an object of a folder
-        // below it. A tenant side that was read for some folders only does
-        // not hold such a folder, so those references were not looked at.
-        let mut unread: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for c in client::all_collections().filter(|c| !c.refs.is_empty()) {
-            for folder in c.bound_to {
-                if tree.holds(folder) && live.manifest().folder(folder).is_none() {
-                    unread.entry(folder).or_default().push(c.name);
-                }
+        unread_bound_folders(live, tree, &unchecked, notes);
+        refused_folders(live, &unchecked, notes);
+        unlisted_collections(live, &unchecked, notes);
+        unlisted_snippets(live, &unchecked, notes);
+        unread_folders_of_snippets(live, pending, notes);
+        snippets_outside_the_filter(live, &unchecked, notes);
+        unread_predefined_snippets(live, notes);
+    }
+}
+
+/// An object of a collection that is stored under one folder (an auto VPN
+/// cluster under `All`) can name an object of a folder below it. A tenant
+/// side that was read for some folders only does not hold such a folder,
+/// so those references were not looked at.
+fn unread_bound_folders(live: &Snapshot, tree: &Tree, unchecked: &str, notes: &mut Vec<String>) {
+    let mut unread: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for c in client::all_collections().filter(|c| !c.refs.is_empty()) {
+        for folder in c.bound_to {
+            if tree.holds(folder) && live.manifest().folder(folder).is_none() {
+                unread.entry(folder).or_default().push(c.name);
             }
         }
-        for (folder, collections) in unread {
+    }
+    for (folder, collections) in unread {
+        notes.push(format!(
+            "{}: {} was not read for this folder, which this import does not cover, and \
+             the collections that exist only there ({}) can name objects of the folders \
+             below it, {unchecked}",
+            printable(folder),
+            live.shown(),
+            collections.join(", ")
+        ));
+    }
+}
+
+/// The folders the tenant refused every request for.
+fn refused_folders(live: &Snapshot, unchecked: &str, notes: &mut Vec<String>) {
+    for folder in &live.manifest().skipped_folders {
+        notes.push(format!(
+            "{}: {} refused every request for this folder, {unchecked}",
+            printable(folder),
+            live.shown()
+        ));
+    }
+}
+
+/// The collections the tenant did not list for a folder it has.
+fn unlisted_collections(live: &Snapshot, unchecked: &str, notes: &mut Vec<String>) {
+    for folder in &live.manifest().folders {
+        // A collection the tenant was found not to serve at all holds
+        // no object anywhere, so nothing of it names a deleted object.
+        let unlisted: Vec<&String> = folder
+            .unavailable
+            .iter()
+            .filter(|c| !live.does_not_serve(c))
+            .collect();
+        if unlisted.len() > MANY_UNAVAILABLE {
             notes.push(format!(
-                "{}: {} was not read for this folder, which this import does not cover, and \
-                 the collections that exist only there ({}) can name objects of the folders \
-                 below it, {unchecked}",
-                printable(folder),
+                "{}: {} did not list {} collections for this folder ({}, and others), \
+                 {unchecked}",
+                printable(&folder.name),
                 live.shown(),
-                collections.join(", ")
+                unlisted.len(),
+                printable(unlisted[0]),
             ));
+            continue;
         }
-        for folder in &live.manifest().skipped_folders {
+        for collection in unlisted {
             notes.push(format!(
-                "{}: {} refused every request for this folder, {unchecked}",
-                printable(folder),
+                "{}/{}: {} did not list it, {unchecked}",
+                printable(&folder.name),
+                printable(collection),
                 live.shown()
             ));
         }
-        for folder in &live.manifest().folders {
-            // A collection the tenant was found not to serve at all holds
-            // no object anywhere, so nothing of it names a deleted object.
-            let unlisted: Vec<&String> = folder
-                .unavailable
-                .iter()
-                .filter(|c| !live.does_not_serve(c))
-                .collect();
-            if unlisted.len() > MANY_UNAVAILABLE {
+    }
+}
+
+/// The snippets the tenant refused to list.
+fn unlisted_snippets(live: &Snapshot, unchecked: &str, notes: &mut Vec<String>) {
+    for snippet in live.manifest().snippets.iter().flat_map(|s| &s.skipped) {
+        notes.push(format!(
+            "snippet {}: {} did not list it, {unchecked}",
+            printable(snippet),
+            live.shown()
+        ));
+    }
+}
+
+/// A folder that has a snippet attached lists the snippet's objects, so an
+/// object of it, or of a folder below it, can name one the plan deletes in
+/// that snippet. The import pull reads such a folder; this is the second
+/// line for a side that lacks one.
+fn unread_folders_of_snippets(live: &Snapshot, pending: &[Pending], notes: &mut Vec<String>) {
+    let mut gone_in: BTreeMap<&str, usize> = BTreeMap::new();
+    for p in pending.iter().filter(|p| p.kind == Kind::Delete) {
+        if let Some(snippet) = snippet_of(&at_of(&p.op).folder) {
+            *gone_in.entry(snippet).or_default() += 1;
+        }
+    }
+    let m = live.manifest();
+    for (folder, names) in m.snippets.iter().flat_map(|s| &s.attached) {
+        if m.folder(folder).is_some() || m.skipped_folders.contains(folder) {
+            continue;
+        }
+        for (snippet, count) in &gone_in {
+            if names.iter().any(|n| n == snippet) {
                 notes.push(format!(
-                    "{}: {} did not list {} collections for this folder ({}, and others), \
-                     {unchecked}",
-                    printable(&folder.name),
+                    "{}: {} did not read this folder, which has snippet {} attached, so \
+                     references from it and from the folders below it to the {count} \
+                     object(s) to delete in that snippet were not checked",
+                    printable(folder),
                     live.shown(),
-                    unlisted.len(),
-                    printable(unlisted[0]),
-                ));
-                continue;
-            }
-            for collection in unlisted {
-                notes.push(format!(
-                    "{}/{}: {} did not list it, {unchecked}",
-                    printable(&folder.name),
-                    printable(collection),
-                    live.shown()
+                    printable(snippet)
                 ));
             }
         }
-        for snippet in live.manifest().snippets.iter().flat_map(|s| &s.skipped) {
-            notes.push(format!(
-                "snippet {}: {} did not list it, {unchecked}",
-                printable(snippet),
-                live.shown()
-            ));
-        }
-        // A folder that has a snippet attached lists the snippet's objects,
-        // so an object of it, or of a folder below it, can name one the
-        // plan deletes in that snippet. The import pull reads such a
-        // folder; this is the second line for a side that lacks one.
-        let mut gone_in: BTreeMap<&str, usize> = BTreeMap::new();
-        for p in pending.iter().filter(|p| p.kind == Kind::Delete) {
-            if let Some(snippet) = snippet_of(&at_of(&p.op).folder) {
-                *gone_in.entry(snippet).or_default() += 1;
-            }
-        }
-        let m = live.manifest();
-        for (folder, names) in m.snippets.iter().flat_map(|s| &s.attached) {
-            if m.folder(folder).is_some() || m.skipped_folders.contains(folder) {
-                continue;
-            }
-            for (snippet, count) in &gone_in {
-                if names.iter().any(|n| n == snippet) {
-                    notes.push(format!(
-                        "{}: {} did not read this folder, which has snippet {} attached, so \
-                         references from it and from the folders below it to the {count} \
-                         object(s) to delete in that snippet were not checked",
-                        printable(folder),
-                        live.shown(),
-                        printable(snippet)
-                    ));
-                }
-            }
-        }
-        // A tenant side that was read for some snippets alone holds no other
-        // snippet, and an object of one that a folder has attached next to
-        // them can name an object to delete.
-        let data = live.manifest().snippets.as_ref();
-        let unread: BTreeSet<&str> = data
-            .filter(|_| !live.manifest().snippet_filter.is_empty())
-            .into_iter()
-            .flat_map(|s| {
-                let attached = s.attached.values().flatten();
-                attached.filter(|n| s.entry(n).is_none() && !s.skipped.contains(n))
-            })
-            .map(String::as_str)
-            .collect();
-        if !unread.is_empty() {
-            let names: Vec<String> = unread.iter().map(|n| printable(n)).collect();
-            let listed = match names.len() {
-                0..=5 => names.join(", "),
-                n => format!("{}, and {} more", names[..3].join(", "), n - 3),
-            };
-            notes.push(format!(
-                "snippets {listed}: {} was read only for the snippets this import is limited \
-                 to, {unchecked}",
-                live.shown()
-            ));
-        }
-        // A tenant side that left out what SCM ships with did not read the
-        // predefined snippets, so their rules were not looked at. Their
-        // other objects are in the folder listings and were checked.
-        let unread: BTreeSet<&str> = data
-            .into_iter()
-            .flat_map(|s| {
-                let attached = s.attached.values().flatten();
-                attached.filter(|n| s.entry(n).is_none() && !s.skipped.contains(n))
-            })
-            .filter(|n| {
-                let left_out = live.manifest().without_predefined.as_ref();
-                left_out.is_some_and(|locked| locked.contains(n))
-            })
-            .map(String::as_str)
-            .collect();
-        if !unread.is_empty() {
-            let names: Vec<String> = unread.iter().map(|n| printable(n)).collect();
-            let listed = match names.len() {
-                0..=5 => names.join(", "),
-                n => format!("{}, and {} more", names[..3].join(", "), n - 3),
-            };
-            notes.push(format!(
-                "predefined snippets {listed}: {} was read without what SCM ships with, so the \
-                 rules of these snippets were not read and references from them to the \
-                 object(s) to delete were not checked (--with-predefined reads them)",
-                live.shown()
-            ));
-        }
+    }
+}
+
+/// A tenant side that was read for some snippets alone holds no other
+/// snippet, and an object of one that a folder has attached next to them
+/// can name an object to delete.
+fn snippets_outside_the_filter(live: &Snapshot, unchecked: &str, notes: &mut Vec<String>) {
+    let data = live.manifest().snippets.as_ref();
+    let unread: BTreeSet<&str> = data
+        .filter(|_| !live.manifest().snippet_filter.is_empty())
+        .into_iter()
+        .flat_map(|s| {
+            let attached = s.attached.values().flatten();
+            attached.filter(|n| s.entry(n).is_none() && !s.skipped.contains(n))
+        })
+        .map(String::as_str)
+        .collect();
+    if !unread.is_empty() {
+        let names: Vec<String> = unread.iter().map(|n| printable(n)).collect();
+        let listed = match names.len() {
+            0..=5 => names.join(", "),
+            n => format!("{}, and {} more", names[..3].join(", "), n - 3),
+        };
+        notes.push(format!(
+            "snippets {listed}: {} was read only for the snippets this import is limited \
+             to, {unchecked}",
+            live.shown()
+        ));
+    }
+}
+
+/// A tenant side that left out what SCM ships with did not read the
+/// predefined snippets, so their rules were not looked at. Their other
+/// objects are in the folder listings and were checked.
+fn unread_predefined_snippets(live: &Snapshot, notes: &mut Vec<String>) {
+    let data = live.manifest().snippets.as_ref();
+    let unread: BTreeSet<&str> = data
+        .into_iter()
+        .flat_map(|s| {
+            let attached = s.attached.values().flatten();
+            attached.filter(|n| s.entry(n).is_none() && !s.skipped.contains(n))
+        })
+        .filter(|n| {
+            let left_out = live.manifest().without_predefined.as_ref();
+            left_out.is_some_and(|locked| locked.contains(n))
+        })
+        .map(String::as_str)
+        .collect();
+    if !unread.is_empty() {
+        let names: Vec<String> = unread.iter().map(|n| printable(n)).collect();
+        let listed = match names.len() {
+            0..=5 => names.join(", "),
+            n => format!("{}, and {} more", names[..3].join(", "), n - 3),
+        };
+        notes.push(format!(
+            "predefined snippets {listed}: {} was read without what SCM ships with, so the \
+             rules of these snippets were not read and references from them to the \
+             object(s) to delete were not checked (--with-predefined reads them)",
+            live.shown()
+        ));
     }
 }
 
@@ -261,9 +293,7 @@ pub(super) fn copies_and_counts(unplanned: Unplanned, snap: &Snapshot, st: &mut 
             snap.shown(),
             printable(&key.folder)
         );
-        if st.noted.insert(text.clone()) {
-            st.notes.push(text);
-        }
+        st.note_once(text);
     }
     for (collection, key) in snippet_away {
         if at_home.contains(&(collection, key.clone())) {
@@ -277,9 +307,7 @@ pub(super) fn copies_and_counts(unplanned: Unplanned, snap: &Snapshot, st: &mut 
             shown_container(&key.folder),
             snap.shown()
         );
-        if st.noted.insert(text.clone()) {
-            st.notes.push(text);
-        }
+        st.note_once(text);
     }
     for ((snippet, collection), count) in &snippet_changes {
         st.notes.push(format!(

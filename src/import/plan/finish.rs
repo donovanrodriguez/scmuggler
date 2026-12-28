@@ -3,9 +3,54 @@
 
 use super::*;
 
+/// Puts the operations of a pass together and makes its plan: the writes
+/// of the tenant-level plan first and its deletes last, so that a folder
+/// object that names a tenant-level one finds it. Fails on the problems of
+/// the pass. Next to the plan it gives what the next pass must leave out.
+pub(super) fn finish(
+    inp: &PassInput,
+    report: diff::Report,
+    tenant: TenantPlan,
+    emitted: Emitted,
+    mut content_info: Vec<String>,
+    mut st: PassState,
+) -> Result<(Plan, HeldBack)> {
+    let (live, snap, held_back) = (inp.live, inp.snap, inp.held_back);
+    let Emitted {
+        ops: emitted,
+        mut order_info,
+    } = emitted;
+    let mut ops: Vec<Op> = Vec::new();
+    ops.extend(tenant.writes);
+    ops.extend(emitted);
+    ops.extend(tenant.deletes);
+    ops.extend(tenant.late);
+
+    fail_on_problems(&mut st)?;
+    lone_recreate_deletes(&ops, held_back, &mut st);
+    lone_swap_deletes(&ops, snap, &mut st)?;
+    let plan = Plan {
+        source: (snap.shown().to_string(), report.b.1.clone()),
+        target: (live.shown().to_string(), report.a.1.clone()),
+        ops,
+        notes: st.notes,
+        warnings: report.warnings,
+        tenant_ids: tenant.ids,
+        info: {
+            let mut info = tenant.info;
+            info.append(&mut order_info);
+            info.append(&mut content_info);
+            info.extend(rules_left_info(&st.rules_left));
+            info
+        },
+        quiet: st.quiet,
+    };
+    Ok((plan, st.risky))
+}
+
 /// Fails with every problem of the pass. A failed plan prints no notes, so
 /// a problem that an object left in place causes says why it was left.
-pub(super) fn fail_on_problems(st: &mut PassState) -> Result<()> {
+fn fail_on_problems(st: &mut PassState) -> Result<()> {
     for problem in st.problems.iter_mut() {
         for (label, why) in &st.left_in_place {
             if problem.contains(&format!("{label} (")) {
@@ -39,7 +84,7 @@ pub(super) fn fail_on_problems(st: &mut PassState) -> Result<()> {
 /// The last word on that rule: in the operations as they will be sent,
 /// the delete of a rule for its place is followed at once by its
 /// create. Anything else leaves the place alone in the next pass.
-pub(super) fn lone_recreate_deletes(ops: &[Op], held_back: &HeldBack, st: &mut PassState) {
+fn lone_recreate_deletes(ops: &[Op], held_back: &HeldBack, st: &mut PassState) {
     for (i, op) in ops.iter().enumerate() {
         let Op::Delete { at, .. } = op else { continue };
         if at.tenant.is_some() || !held_back.recreates(&at.folder, at.collection, &at.name) {
@@ -59,7 +104,7 @@ pub(super) fn lone_recreate_deletes(ops: &[Op], held_back: &HeldBack, st: &mut P
 /// other rulebase. Whatever keeps that create out of the plan (a rule
 /// without content, a body no request can carry) keeps the delete out of
 /// the next pass, so the tenant never loses the rule.
-pub(super) fn lone_swap_deletes(ops: &[Op], snap: &Snapshot, st: &mut PassState) -> Result<()> {
+fn lone_swap_deletes(ops: &[Op], snap: &Snapshot, st: &mut PassState) -> Result<()> {
     for (i, op) in ops.iter().enumerate() {
         let Op::Delete { at, .. } = op else { continue };
         if at.tenant.is_some() || snippet_of(&at.folder).is_some() {
@@ -101,7 +146,7 @@ pub(super) fn lone_swap_deletes(ops: &[Op], snap: &Snapshot, st: &mut PassState)
 
 /// The `note:` line that counts and names the rules a plan leaves out
 /// because they name an object it does not write, when there is one.
-pub(super) fn rules_left_info(rules_left: &[String]) -> Option<String> {
+fn rules_left_info(rules_left: &[String]) -> Option<String> {
     if !rules_left.is_empty() {
         let more = rules_left.len().saturating_sub(3);
         let mut names = rules_left[..rules_left.len().min(3)].join(", ");

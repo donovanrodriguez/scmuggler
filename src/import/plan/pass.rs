@@ -72,7 +72,7 @@ pub(super) struct PassState {
     /// The `?` notes of the plan, in the order the phases wrote them.
     pub(super) notes: Vec<String>,
     /// The notes that `note_once` wrote already.
-    pub(super) noted: BTreeSet<String>,
+    noted: BTreeSet<String>,
     /// The notes the short plan only counts, each with its kind.
     pub(super) quiet: BTreeMap<String, Quiet>,
     /// What keeps the plan from being made; a pass with one fails.
