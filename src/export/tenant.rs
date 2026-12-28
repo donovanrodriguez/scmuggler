@@ -1,9 +1,9 @@
-use super::{warn, Listings, RefusedParents};
+use super::{warn, PullCx, PullOut, RefusedParents};
 use crate::client::{ClientError, ScmClient};
 use crate::error::{bail, Context, Error, Result};
 use crate::json::Value;
 use crate::scope;
-use crate::snapshot::{self, IdMap, Manifest, TenantEntry};
+use crate::snapshot::{self, IdMap, TenantEntry};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The definitions of the snippets `names` holds, from the raw listing of
@@ -144,20 +144,25 @@ fn pull_lookup(
 /// collection, the refusal ends the export instead, because a passing
 /// authorization failure must not remove exported config. Every listed revision goes into `ids`; the files hold the current
 /// revision of each object in canonical form.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pull_tenant(
     client: &mut ScmClient,
-    tsg: &str,
-    verb: &str,
-    previous: Option<&Manifest>,
-    (named, licensed): (&[String], Option<&BTreeSet<String>>),
-    listed_ahead: &mut Listings,
-    files: &mut Vec<(String, &'static str, Vec<Value>)>,
-    ids: &mut IdMap,
-    warnings: &mut Vec<String>,
-    refused: &mut Vec<RefusedParents>,
-    mut left_out: Option<&mut BTreeMap<String, snapshot::LeftOutKeys>>,
+    cx: &PullCx,
+    out: &mut PullOut,
+    licensed: Option<&BTreeSet<String>>,
+    record_left_out: bool,
 ) -> Result<Vec<TenantEntry>> {
+    let (tsg, verb, previous) = (cx.tsg_id, cx.verb, cx.previous);
+    let named = cx.named_apis.as_slice();
+    let PullOut {
+        listed_ahead,
+        files,
+        ids,
+        tenant_warnings: warnings,
+        refused_parents: refused,
+        left_out,
+        ..
+    } = out;
+    let mut left_out = record_left_out.then_some(left_out);
     let mut entries = Vec::new();
     for api in scope::TENANT_APIS {
         // The locked objects of each collection read so far, by collection:
