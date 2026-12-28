@@ -1,0 +1,479 @@
+//! The deletes of one tenant API.
+
+use super::*;
+
+/// The objects the snapshot lacks, by collection and name.
+struct Deletes<'r> {
+    /// Every object the snapshot lacks and the tenant has.
+    deleting: BTreeSet<(&'static str, &'r str)>,
+    /// Those of them that stay in the tenant all the same.
+    staying: BTreeSet<(&'static str, &'r str)>,
+}
+
+/// What still names an object the plan would delete.
+struct Referrers {
+    /// Objects the plan writes or leaves as they are that name this one.
+    named_by: Vec<String>,
+    /// Stored revisions of remaining objects that name it.
+    revisions_naming: Vec<String>,
+    /// The collections the tenant did not list, whose references were not
+    /// checked.
+    unread: Vec<&'static str>,
+}
+
+/// Plans the deletes of an API, the last collection first, and puts the
+/// updates that release what a delete needs in front of them.
+pub(super) fn plan_deletes<'r>(
+    cx: &ApiCx,
+    st: &mut ApiState<'_, '_, 'r>,
+    changes: &[TenantChange<'r>],
+) -> Result<()> {
+    // Deletes, the last collection first.
+    let first_delete = st.plan.deletes.len();
+    let deleting: BTreeSet<(&'static str, &'r str)> = changes
+        .iter()
+        .filter(|ch| ch.kind == Kind::Delete)
+        .map(|ch| (ch.c.name, ch.name))
+        .collect();
+    let staying = staying(cx, changes)?;
+    let mut del = Deletes { deleting, staying };
+    for c in cx.api.collections.iter().rev() {
+        delete_collection(cx, st, &mut del, changes, c)?;
+    }
+    release_before(cx, st, changes, first_delete);
+    Ok(())
+}
+
+/// The objects the snapshot lacks that stay in the tenant, with what
+/// belongs to them and the views of them.
+fn staying<'r>(
+    cx: &ApiCx,
+    changes: &[TenantChange<'r>],
+) -> Result<BTreeSet<(&'static str, &'r str)>> {
+    let (api, live) = (cx.api, cx.live);
+    // The objects the snapshot lacks that stay in the tenant all the same,
+    // because the tool never deletes them. What belongs to such an object
+    // (`within`) stays with it: the snapshot says nothing about the parent,
+    // so its lack of the children is no statement about them either.
+    let mut staying: BTreeSet<(&'static str, &'r str)> = changes
+        .iter()
+        .filter(|ch| ch.kind == Kind::Delete && ch.c.view_of.is_none())
+        .filter(|ch| {
+            !ch.c.deletes
+                || ch
+                    .current
+                    .is_some_and(|v| ch.c.is_locked(v) || ch.c.stands(v))
+                || cx.held_back(ch.c, ch.name).is_some()
+                || !ch.c.name_ok(ch.name)
+        })
+        .map(|ch| (ch.c.name, ch.name))
+        .collect();
+    for ch in changes.iter().filter(|ch| ch.kind == Kind::Delete) {
+        if two_of_a_name(live, api, ch)? {
+            staying.insert((ch.c.name, ch.name));
+        }
+    }
+    // What belongs to a staying or locked object, and the view of a staying
+    // object, stay too. Parents rank before their children, so one walk in
+    // registry order reaches every level.
+    for c in api.collections {
+        for ch in changes
+            .iter()
+            .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind == Kind::Delete)
+        {
+            let by_parent = c.within.is_some_and(|w| {
+                ch.current.and_then(|v| c.parent_of(v)).is_some_and(|p| {
+                    staying.contains(&(w.parent, p)) || cx.locked[w.parent].contains(p)
+                })
+            });
+            let by_view = c.view_of.is_some_and(|of| staying.contains(&(of, ch.name)));
+            if by_parent || by_view {
+                staying.insert((c.name, ch.name));
+            }
+        }
+    }
+    Ok(staying)
+}
+
+/// Plans the deletes of one collection in name order, and notes what the
+/// collection says about many deletes and about a create next to a delete.
+fn delete_collection<'r>(
+    cx: &ApiCx,
+    st: &mut ApiState<'_, '_, 'r>,
+    del: &mut Deletes<'r>,
+    changes: &[TenantChange<'r>],
+    c: &'static TenantCollection,
+) -> Result<()> {
+    let (api, snap) = (cx.api, cx.snap);
+    let mut mine: Vec<&TenantChange> = changes
+        .iter()
+        .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind == Kind::Delete)
+        .collect();
+    mine.sort_by_key(|ch| ch.name);
+    let deletes_before = st.plan.deletes.len();
+    let mut left_with: BTreeMap<&'r str, usize> = BTreeMap::new();
+    for change in mine {
+        plan_delete(cx, st, del, c, change, &mut left_with)?;
+    }
+    let subject = diff::tenant_subject(api.name, Some(c.name));
+    if let Some(within) = c.within {
+        for (parent, count) in &left_with {
+            st.notes.push(format!(
+                "{subject}: {count} object(s) of {} are in the tenant and not in {}; that \
+                 object is not in the snapshot either and scmuggler never deletes it, so what \
+                 belongs to it is left alone",
+                printable(&label_of(
+                    api,
+                    api.collection(within.parent).unwrap_or(c),
+                    parent
+                )),
+                snap.shown()
+            ));
+        }
+    }
+    let deleted = st.plan.deletes.len() - deletes_before;
+    st.plan
+        .deletes
+        .extend(st.ranked.remove(c.name).unwrap_or_default());
+    if deleted > 1 && !c.many_deletes.is_empty() {
+        st.notes.push(format!(
+            "{subject}: {deleted} deletes are planned, and {} (the deletes stay planned)",
+            c.many_deletes
+        ));
+    }
+    let created = st.plan.writes.iter().any(|op| {
+        let here = at_of(op);
+        let api_here = here.tenant.as_ref().is_some_and(|t| t.api == api.name);
+        matches!(op, Op::Create { .. }) && api_here && here.collection == c.name
+    });
+    if created && deleted > 0 && !c.no_rename.is_empty() {
+        st.notes.push(format!(
+            "{subject}: this plan creates and deletes objects, and {} (both stay planned)",
+            c.no_rename
+        ));
+    }
+    Ok(())
+}
+
+/// Plans the delete of one object, or says why it is left alone.
+fn plan_delete<'r>(
+    cx: &ApiCx,
+    st: &mut ApiState<'_, '_, 'r>,
+    del: &mut Deletes<'r>,
+    c: &'static TenantCollection,
+    change: &TenantChange<'r>,
+    left_with: &mut BTreeMap<&'r str, usize>,
+) -> Result<()> {
+    let (api, live, snap, ids) = (cx.api, cx.live, cx.snap, cx.ids);
+    let label = cx.label(c, change.name);
+    if let Some(why) = cx.held_back(c, change.name) {
+        st.notes.push(format!(
+            "{label}: in the tenant and not in {}; {why}, so it is left alone",
+            snap.shown()
+        ));
+        return Ok(());
+    }
+    // A view goes with the object it is a view of, which has a
+    // change of its own.
+    if c.view_of.is_some() {
+        return Ok(());
+    }
+    // What goes with the object it is told by needs no line.
+    let goes_along = c.names.iter().any(|(field, to)| {
+        let parent = change.current.and_then(|v| v.get(field)?.as_str());
+        (c.key_also.contains(field) || c.name_key == *field)
+            && parent.is_some_and(|p| {
+                del.deleting.contains(&(*to, p)) && !del.staying.contains(&(*to, p))
+            })
+    });
+    if !c.deletes && goes_along {
+        return Ok(());
+    }
+    if !c.deletes {
+        st.notes.push(format!(
+            "{label}: in the tenant and not in {}; scmuggler never deletes {}{}, so it \
+             is left alone",
+            snap.shown(),
+            a(c.noun),
+            because(c)
+        ));
+        return Ok(());
+    }
+    if change
+        .current
+        .is_some_and(|v| c.is_locked(v) || c.stands(v))
+    {
+        st.notes.push(format!(
+            "{label}: in the tenant and not in {}; a predefined or default {}, which \
+             scmuggler never deletes, so it is left alone",
+            snap.shown(),
+            c.noun
+        ));
+        return Ok(());
+    }
+    if !c.name_ok(change.name) {
+        st.notes.push(unaddressable(&label, c));
+        return Ok(());
+    }
+    if two_of_a_name(live, api, change)? {
+        st.notes.push(by_name_note(&label, c));
+        return Ok(());
+    }
+    if let Some(within) = c.within {
+        let parent = change.current.and_then(|v| c.parent_of(v));
+        if let Some(p) = parent.filter(|p| del.staying.contains(&(within.parent, *p))) {
+            *left_with.entry(p).or_default() += 1;
+            return Ok(());
+        }
+        if parent.is_some_and(|p| cx.locked[within.parent].contains(p)) {
+            st.notes.push(format!(
+                "{label}: in the tenant and not in {}; it belongs to a predefined or \
+                 default object of {}, whose content scmuggler never changes, so it is \
+                 left alone",
+                snap.shown(),
+                diff::tenant_subject(api.name, Some(within.parent))
+            ));
+            return Ok(());
+        }
+        if !parent.is_some_and(|p| usable_in(api, ids, within.parent, p)) {
+            st.problems.push(format!(
+                "cannot delete {label}: the tenant listed no usable id for the object \
+                 of {} it belongs to",
+                diff::tenant_subject(api.name, Some(within.parent))
+            ));
+            return Ok(());
+        }
+    }
+    let found = referrers(cx, del, &st.written, c, change)?;
+    let shown = |found: &[String]| {
+        let mut names: Vec<String> = found.iter().take(REFERRERS_SHOWN).cloned().collect();
+        if found.len() > REFERRERS_SHOWN {
+            names.push(format!("{} more", found.len() - REFERRERS_SHOWN));
+        }
+        names.join(", ")
+    };
+    if !found.named_by.is_empty() {
+        st.problems.push(format!(
+            "cannot delete {label}: still named by {}, which the plan leaves in place; \
+             remove the reference in the snapshot's source or keep the object",
+            shown(&found.named_by)
+        ));
+        return Ok(());
+    }
+    if !found.revisions_naming.is_empty() {
+        st.notes.push(format!(
+            "{label}: still named by {}; the API keeps every revision of an object and \
+             refuses this delete while one of them names it, so it is not planned",
+            shown(&found.revisions_naming)
+        ));
+        del.staying.insert((c.name, change.name));
+        return Ok(());
+    }
+    for referrer in found.unread {
+        st.notes.push(format!(
+            "{}: {} did not list it, so references from it to {label} were not checked",
+            diff::tenant_subject(api.name, Some(referrer)),
+            live.shown()
+        ));
+    }
+    if !cx.usable(c, change.name) {
+        st.problems.push(format!(
+            "cannot delete {label}: the tenant listed no usable id for it"
+        ));
+        return Ok(());
+    }
+    let stored = ids.revisions(api.name, c.name, change.name);
+    // Without revisions, two entries are copies of one object (a
+    // subnet listed once per segment), and one delete removes it.
+    let stored = match c.every_revision_listed {
+        true => stored,
+        false => &stored[stored.len().saturating_sub(1)..],
+    };
+    for stored in stored {
+        let revision = match c.every_revision_listed {
+            true => stored.revision,
+            false => None,
+        };
+        st.plan.deletes.push(Op::Delete {
+            at: cx.at(c, change, revision),
+            id: stored.id.clone(),
+        });
+    }
+    if !c.side_effect.is_empty() {
+        st.notes.push(format!(
+            "{label}: this delete {} (the delete stays planned)",
+            c.side_effect
+        ));
+    }
+    Ok(())
+}
+
+/// Looks through every collection that can name an object of `c` for what
+/// still names the object after the plan.
+fn referrers(
+    cx: &ApiCx,
+    del: &Deletes,
+    written: &[&TenantChange],
+    c: &'static TenantCollection,
+    change: &TenantChange,
+) -> Result<Referrers> {
+    let (api, live, ids) = (cx.api, cx.live, cx.ids);
+    let own_ids: Vec<&str> = ids
+        .revisions(api.name, c.name, change.name)
+        .iter()
+        .map(|l| l.id.as_str())
+        .filter(|id| !id.is_empty())
+        .collect();
+    // Objects the plan writes or leaves as they are that name this one.
+    let mut named_by: Vec<String> = Vec::new();
+    // Stored revisions of remaining objects that name it.
+    let mut revisions_naming: Vec<String> = Vec::new();
+    let mut unread: Vec<&'static str> = Vec::new();
+    for referrer in api.collections {
+        let by_name = referrer.names.iter().any(|(_, to)| *to == c.name);
+        let by_id = referrer.id_links.iter().any(|l| l.to.contains(&c.name));
+        if !referrer.refs.iter().any(|r| r.names(c.name)) && !by_name && !by_id {
+            continue;
+        }
+        // The API takes a deleted object out of an order that is
+        // written after the deletes.
+        if referrer.after_deletes {
+            continue;
+        }
+        let links_it = |v: &Value| {
+            referrer
+                .linked_ids(v)
+                .iter()
+                .any(|(to, id)| to.contains(&c.name) && own_ids.contains(&id.as_str()))
+        };
+        let Some(items) = live.tenant_listing(api, referrer)? else {
+            unread.push(referrer.name);
+            continue;
+        };
+        let names_it = |v: &Value| {
+            let by_ref = referrer
+                .referenced(v)
+                .iter()
+                .any(|(r, n)| r.points(n).contains(&(c.name, change.name)));
+            let by_name = referrer
+                .named(v)
+                .iter()
+                .any(|(_, to, n)| *to == c.name && *n == change.name);
+            by_ref || by_name
+        };
+        for item in &items {
+            let Some(name) = referrer.key_of(item) else {
+                continue;
+            };
+            let name = name.as_str();
+            let key = (referrer.name, name);
+            // What cannot be deleted by itself goes with the object
+            // it is told by (a value of a tag, a rule instance).
+            let part_of = !referrer.deletes
+                && referrer.names.iter().any(|(field, to)| {
+                    *to == c.name
+                        && (referrer.key_also.contains(field) || referrer.name_key == *field)
+                        && item.get(field).and_then(Value::as_str) == Some(change.name)
+                });
+            if part_of {
+                continue;
+            }
+            if del.deleting.contains(&key) && !del.staying.contains(&key) {
+                continue;
+            }
+            // A write that names an object the plan deletes is never
+            // planned, so a written referrer no longer names it.
+            // The same goes for a write of another view of it.
+            let rewritten = written.iter().any(|w| {
+                let view = [w.c.reuse, w.c.view_of].contains(&Some(referrer.name));
+                (std::ptr::eq(w.c, referrer) || view) && w.name == name
+            });
+            if !rewritten && names_it(item) {
+                named_by.push(label_of(api, referrer, name));
+                continue;
+            }
+            // An id survives a rewrite when the new body holds it.
+            let rewrite = written
+                .iter()
+                .find(|w| std::ptr::eq(w.c, referrer) && w.name == name)
+                .and_then(|w| w.wanted);
+            if rewrite.map_or(links_it(item), links_it) {
+                named_by.push(format!("{} (by id)", label_of(api, referrer, name)));
+                continue;
+            }
+            for stored in ids.revisions(api.name, referrer.name, name) {
+                if stored
+                    .names
+                    .iter()
+                    .any(|(to, n)| *to == c.name && n == change.name)
+                {
+                    revisions_naming.push(match stored.revision {
+                        Some(r) => {
+                            format!("revision {r} of {}", label_of(api, referrer, name))
+                        }
+                        None => label_of(api, referrer, name),
+                    });
+                }
+            }
+        }
+    }
+    Ok(Referrers {
+        named_by,
+        revisions_naming,
+        unread,
+    })
+}
+
+/// Puts updates in front of the deletes of this API for the views whose
+/// lists keep the objects they name from being deleted.
+fn release_before(cx: &ApiCx, st: &mut ApiState, changes: &[TenantChange], first_delete: usize) {
+    let (api, ids) = (cx.api, cx.ids);
+    // A view whose lists keep the objects they name from being deleted
+    // (`blocks_deletes`). An update of such a view is among the writes, so
+    // it is sent before the deletes. A view that goes with its object has
+    // no update: when the plan deletes objects its lists name, one update
+    // takes those names out, right before the deletes of this API.
+    let planned: BTreeSet<(&'static str, String)> = st.plan.deletes[first_delete..]
+        .iter()
+        .filter(|op| matches!(op, Op::Delete { .. }))
+        .map(at_of)
+        .map(|at| (at.collection, at.name.clone()))
+        .collect();
+    let mut releases: Vec<Op> = Vec::new();
+    for change in changes.iter().filter(|ch| ch.kind == Kind::Delete) {
+        let c = change.c;
+        let (true, Some(_), Some(current)) = (c.blocks_deletes, c.view_of, change.current) else {
+            continue;
+        };
+        let old = c.sent_for(true, &c.sendable_one(current.clone()));
+        let gone = |r: &'static scope::IdRef, name: &str| {
+            r.targets()
+                .any(|t| planned.contains(&(t, name.to_string())))
+        };
+        let Some(body) = c.without_listed(&old, &gone) else {
+            continue;
+        };
+        let label = cx.label(c, change.name);
+        let latest = ids.revisions(api.name, c.name, change.name).last();
+        let Some(id) = latest.map(|l| &l.id).filter(|id| c.usable_id(id)) else {
+            st.problems.push(format!(
+                "cannot update {label}: the tenant listed no usable id for it, and its lists \
+                 name objects this plan deletes"
+            ));
+            continue;
+        };
+        st.plan.info.push(format!(
+            "{label}: it is updated before the deletes although it goes with its {}: the API \
+             refuses the delete of an object that this list names (seen live), so the names \
+             of the objects this plan deletes are taken out of it first",
+            c.view_of.unwrap_or_default()
+        ));
+        releases.push(Op::Update {
+            at: cx.at(c, change, None),
+            id: id.clone(),
+            before: old,
+            body,
+        });
+    }
+    st.plan.deletes.splice(first_delete..first_delete, releases);
+}
