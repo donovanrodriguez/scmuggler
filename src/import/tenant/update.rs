@@ -10,9 +10,10 @@ pub(super) fn against_current(
     st: &mut ApiState,
     col: &mut CollectionWrites,
     w: &Writing,
-    body: &mut Value,
-    kept_files: bool,
+    draft: &mut Draft,
 ) -> Step<Option<Value>> {
+    let kept_files = draft.kept_files;
+    let body = &mut draft.body;
     let c = w.c;
     let change = w.change;
     let wanted = w.wanted;
@@ -83,8 +84,8 @@ pub(super) fn against_current(
                 ));
             }
         }
-        if let Some(allowed) = c.updates {
-            *body = only_allowed(cx, st, w, current, &old, allowed);
+        if c.updates.is_some() {
+            *body = only_allowed(cx, st, w, current, &old);
         }
         // A part that was left as it is has its own note.
         if old == *body && st.notes.len() > said {
@@ -113,15 +114,9 @@ pub(super) fn against_current(
 /// the tenant's object with the allowed fields of the snapshot's, where a
 /// list of names keeps the locked and the unknown names as the tenant has
 /// them. Notes what is left as it is.
-fn only_allowed(
-    cx: &ApiCx,
-    st: &mut ApiState,
-    w: &Writing,
-    current: &Value,
-    old: &Value,
-    allowed: &[&str],
-) -> Value {
+fn only_allowed(cx: &ApiCx, st: &mut ApiState, w: &Writing, current: &Value, old: &Value) -> Value {
     let c = w.c;
+    let allowed = c.updates.unwrap_or_default();
     let wanted = w.wanted;
     let label = &w.label;
     let mut new = old.clone();

@@ -50,7 +50,6 @@ pub(super) fn build(
 /// gave. An object without one of its files, or with an upload text that
 /// cannot be sent, is not planned.
 pub(super) fn files(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step<json::Map> {
-    let api = cx.api;
     let snap = cx.snap;
     let c = w.c;
     let change = w.change;
@@ -64,7 +63,7 @@ pub(super) fn files(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step<json::Ma
         let mut lacks = Vec::new();
         let mut unread = None;
         for part in parts_of(wanted) {
-            let key = w.place(api, &format!("{}.{part}", scope::TRAINING));
+            let key = w.place(&format!("{}.{part}", scope::TRAINING));
             let given = snap.missing_secrets();
             let path = given.and_then(|g| g.values.get(&key)).cloned();
             match path.filter(|p| !p.trim().is_empty()) {
@@ -106,19 +105,11 @@ pub(super) fn files(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step<json::Ma
     Ok(files)
 }
 
-/// What became of the uploaded files an object names.
-pub(super) struct Assets {
-    /// True when a file of the tenant stayed or a file was left out.
-    pub(super) kept_files: bool,
-    /// The files the API has no upload request for, by what they are.
-    pub(super) left_out: Vec<&'static str>,
-}
-
 /// Puts the tenant's own file, or the path the user gave, where the body
 /// names an uploaded file by an id of another tenant. An object without one
 /// of its files is not planned.
-pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &mut Value) -> Step<Assets> {
-    let api = cx.api;
+pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, draft: &mut Draft) -> Step {
+    let body = &mut draft.body;
     let snap = cx.snap;
     let c = w.c;
     let change = w.change;
@@ -153,7 +144,7 @@ pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &mut Valu
                 left_out.push(asset.what);
                 return Some(Value::from(NO_FILE));
             }
-            let key = w.place(api, &format!("{}.{at}", scope::UPLOADED));
+            let key = w.place(&format!("{}.{at}", scope::UPLOADED));
             let given = snap.missing_secrets();
             let path = given.and_then(|g| g.values.get(&key)).cloned();
             match path.filter(|p| !p.trim().is_empty()) {
@@ -202,10 +193,9 @@ pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &mut Valu
             st.plan.info.push(said.to_string());
         }
     }
-    Ok(Assets {
-        kept_files,
-        left_out,
-    })
+    draft.kept_files = kept_files;
+    draft.left_out = left_out;
+    Ok(())
 }
 
 /// Notes the hosts the object sends to, checks that a request can carry
@@ -216,9 +206,10 @@ pub(super) fn finish(
     st: &mut ApiState,
     w: &Writing,
     secrets: &Given,
-    files: json::Map,
-    body: &mut Value,
+    draft: &mut Draft,
 ) -> Step {
+    let files = std::mem::take(&mut draft.training);
+    let body = &mut draft.body;
     let c = w.c;
     let change = w.change;
     let wanted = w.wanted;

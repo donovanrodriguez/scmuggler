@@ -8,6 +8,17 @@ struct Deletes<'r> {
     deleting: BTreeSet<(&'static str, &'r str)>,
     /// Those of them that stay in the tenant all the same.
     staying: BTreeSet<(&'static str, &'r str)>,
+    /// How many objects of the collection at hand are left alone with each
+    /// parent that stays, by the parent's name.
+    left_with: BTreeMap<&'r str, usize>,
+}
+
+/// The delete that is planned, with what every step reads.
+struct Deleting<'c, 'r> {
+    c: &'static TenantCollection,
+    change: &'c TenantChange<'r>,
+    /// The object as a note or a problem names it.
+    label: String,
 }
 
 /// What still names an object the plan would delete.
@@ -36,7 +47,11 @@ pub(super) fn plan_deletes<'r>(
         .map(|ch| (ch.c.name, ch.name))
         .collect();
     let staying = staying(cx, changes)?;
-    let mut del = Deletes { deleting, staying };
+    let mut del = Deletes {
+        deleting,
+        staying,
+        left_with: BTreeMap::new(),
+    };
     for c in cx.api.collections.iter().rev() {
         delete_collection(cx, st, &mut del, changes, c)?;
     }
@@ -111,10 +126,10 @@ fn delete_collection<'r>(
         .collect();
     mine.sort_by_key(|ch| ch.name);
     let deletes_before = st.plan.deletes.len();
-    let mut left_with: BTreeMap<&'r str, usize> = BTreeMap::new();
     for change in mine {
-        plan_delete(cx, st, del, c, change, &mut left_with)?;
+        plan_delete(cx, st, del, c, change)?;
     }
+    let left_with = std::mem::take(&mut del.left_with);
     let subject = diff::tenant_subject(api.name, Some(c.name));
     if let Some(within) = c.within {
         for (parent, count) in &left_with {
@@ -162,9 +177,9 @@ fn plan_delete<'r>(
     del: &mut Deletes<'r>,
     c: &'static TenantCollection,
     change: &TenantChange<'r>,
-    left_with: &mut BTreeMap<&'r str, usize>,
 ) -> Result<()> {
-    settled(delete_steps(cx, st, del, c, change, left_with))
+    let label = cx.label(c, change.name);
+    settled(delete_steps(cx, st, del, &Deleting { c, change, label }))
 }
 
 /// The steps of `plan_delete`.
@@ -172,14 +187,12 @@ fn delete_steps<'r>(
     cx: &ApiCx,
     st: &mut ApiState<'_, '_, 'r>,
     del: &mut Deletes<'r>,
-    c: &'static TenantCollection,
-    change: &TenantChange<'r>,
-    left_with: &mut BTreeMap<&'r str, usize>,
+    d: &Deleting<'_, 'r>,
 ) -> Step {
     let (api, live, ids) = (cx.api, cx.live, cx.ids);
-    let label = cx.label(c, change.name);
-    left_alone(cx, st, del, c, change, &label, left_with)?;
-    let found = referrers(cx, del, &st.written, c, change)?;
+    let (c, change, label) = (d.c, d.change, &d.label);
+    left_alone(cx, st, del, d)?;
+    let found = referrers(cx, del, &st.written, d)?;
     let shown = |found: &[String]| {
         let mut names: Vec<String> = found.iter().take(REFERRERS_SHOWN).cloned().collect();
         if found.len() > REFERRERS_SHOWN {
@@ -249,12 +262,10 @@ fn delete_steps<'r>(
 fn left_alone<'r>(
     cx: &ApiCx,
     st: &mut ApiState,
-    del: &Deletes,
-    c: &'static TenantCollection,
-    change: &TenantChange<'r>,
-    label: &str,
-    left_with: &mut BTreeMap<&'r str, usize>,
+    del: &mut Deletes<'r>,
+    d: &Deleting<'_, 'r>,
 ) -> Step {
+    let (c, change, label) = (d.c, d.change, &d.label);
     let (api, live, snap, ids) = (cx.api, cx.live, cx.snap, cx.ids);
     if let Some(why) = cx.held_back(c, change.name) {
         st.notes.push(format!(
@@ -312,7 +323,7 @@ fn left_alone<'r>(
     if let Some(within) = c.within {
         let parent = change.current.and_then(|v| c.parent_of(v));
         if let Some(p) = parent.filter(|p| del.staying.contains(&(within.parent, *p))) {
-            *left_with.entry(p).or_default() += 1;
+            *del.left_with.entry(p).or_default() += 1;
             return Err(Stop::Skip);
         }
         if parent.is_some_and(|p| cx.locked[within.parent].contains(p)) {
@@ -343,9 +354,9 @@ fn referrers(
     cx: &ApiCx,
     del: &Deletes,
     written: &[&TenantChange],
-    c: &'static TenantCollection,
-    change: &TenantChange,
+    d: &Deleting,
 ) -> Result<Referrers> {
+    let (c, change) = (d.c, d.change);
     let (api, live, ids) = (cx.api, cx.live, cx.ids);
     let own_ids: Vec<&str> = ids
         .revisions(api.name, c.name, change.name)

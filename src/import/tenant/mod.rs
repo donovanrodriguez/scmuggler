@@ -67,17 +67,20 @@ pub(super) fn plan_tenant(
         ids: TenantIds::new(),
         info: Vec::new(),
     };
+    let inputs = Inputs {
+        report,
+        live,
+        tree,
+        snap,
+        ids,
+    };
+    let mut out = Outputs {
+        notes: &mut *notes,
+        problems,
+        plan: &mut plan,
+    };
     for api in scope::TENANT_APIS.iter().copied() {
-        plan_tenant_api(
-            api,
-            report,
-            (live, tree),
-            snap,
-            ids,
-            notes,
-            problems,
-            &mut plan,
-        )?;
+        plan_tenant_api(api, &inputs, &mut out)?;
     }
     write_needed_first(&mut plan, live, notes)?;
     Ok(plan)
@@ -159,27 +162,45 @@ struct TenantChange<'r> {
     current: Option<&'r Value>,
 }
 
+/// What the tenant-level plan is made from.
+struct Inputs<'a> {
+    /// The comparison of the tenant with the snapshot.
+    report: &'a diff::Report,
+    /// The tenant as it was read.
+    live: &'a Snapshot,
+    /// The folder tree of the pull.
+    tree: &'a Tree,
+    /// The snapshot to import.
+    snap: &'a Snapshot,
+    /// The ids the tenant listed its objects with.
+    ids: &'a IdMap,
+}
+
+/// What the plan of each API adds to.
+struct Outputs<'s> {
+    notes: &'s mut Vec<String>,
+    problems: &'s mut Vec<String>,
+    plan: &'s mut TenantPlan,
+}
+
 /// Plans the changes of one API: the changes of the report, what the
 /// tenant holds and what is locked, then the writes of each collection in
 /// registry order, and then the deletes in reverse order.
-#[allow(clippy::too_many_arguments)]
-fn plan_tenant_api(
-    api: &'static TenantApi,
-    report: &diff::Report,
-    (live, pulled_tree): (&Snapshot, &Tree),
-    snap: &Snapshot,
-    ids: &IdMap,
-    notes: &mut Vec<String>,
-    problems: &mut Vec<String>,
-    plan: &mut TenantPlan,
-) -> Result<()> {
+fn plan_tenant_api(api: &'static TenantApi, inputs: &Inputs, out: &mut Outputs) -> Result<()> {
+    let Inputs {
+        report,
+        live,
+        tree: pulled_tree,
+        snap,
+        ids,
+    } = *inputs;
     let tenant_folder_names = folder_names(api, live, pulled_tree)?;
     // An object of the vendor's that only the tenant changed goes back to
     // what the vendor ships.
     let resets = resets_of(api, report);
     let pushed = pushed_down(api, report, live, snap)?;
-    let changes = changes_of(api, report, &resets, &pushed, notes, plan);
-    let (held, elsewhere) = holdings(api, live, ids, plan)?;
+    let changes = changes_of(api, report, &resets, &pushed, out);
+    let (held, elsewhere) = holdings(api, live, ids, out.plan)?;
     let cx = ApiCx {
         api,
         live,
@@ -195,9 +216,9 @@ fn plan_tenant_api(
     // Writes, collection by collection, so that a reference is checked
     // against what the earlier collections will hold after the plan.
     let mut st = ApiState {
-        notes,
-        problems,
-        plan,
+        notes: out.notes,
+        problems: out.problems,
+        plan: out.plan,
         after: elsewhere,
         written: Vec::new(),
         ranked: BTreeMap::new(),

@@ -120,7 +120,6 @@ fn blocks(c: &TenantCollection, both_use: bool, creates: bool, v: &Value) -> boo
 /// of missing secrets, by its place. A place without a value is recorded
 /// when `record` is set. Returns the paths that got a value.
 pub(super) fn given(cx: &ApiCx, w: &Writing, v: &mut Value, record: bool) -> BTreeSet<String> {
-    let api = cx.api;
     let snap = cx.snap;
     let c = w.c;
     let label = &w.label;
@@ -133,7 +132,7 @@ pub(super) fn given(cx: &ApiCx, w: &Writing, v: &mut Value, record: bool) -> BTr
         if !unread || !c.may_be_given(path) {
             return None;
         }
-        let key = w.place(api, path);
+        let key = w.place(path);
         match file.values.get(&key).filter(|text| !text.is_empty()) {
             Some(text) => {
                 filled.insert(path.to_string());

@@ -28,9 +28,9 @@ pub(super) fn changes_of<'r>(
     report: &'r diff::Report,
     resets: &'r [Option<Value>],
     pushed: &'r [Pushed],
-    notes: &mut Vec<String>,
-    plan: &mut TenantPlan,
+    out: &mut Outputs,
 ) -> Vec<TenantChange<'r>> {
+    let (notes, plan) = (&mut *out.notes, &mut *out.plan);
     let (mut changes, nameless) = listed_changes(api, report, resets, notes);
     stand_in(api, &mut changes, notes);
     for (c, name, wanted, current) in pushed {
