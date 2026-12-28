@@ -1,5 +1,6 @@
-//! What the planner of one API reads and never changes: the two sides,
-//! what the tenant holds, and what is locked.
+//! What the planner of one API works with: the context it reads and never
+//! changes (the two sides, what the tenant holds, and what is locked), and
+//! the state it adds to.
 
 use super::*;
 
@@ -83,6 +84,26 @@ impl ApiCx<'_> {
             .and_then(Option::as_ref)
             .is_some_and(|n| n.contains(name))
     }
+}
+
+/// The accumulators of the plan of one API: the notes and problems of the
+/// pass, the tenant-level plan, and what the writes leave for the deletes.
+pub(super) struct ApiState<'s, 'c, 'r> {
+    /// The `?` notes of the plan, in the order the phases wrote them.
+    pub(super) notes: &'s mut Vec<String>,
+    /// What keeps the plan from being made.
+    pub(super) problems: &'s mut Vec<String>,
+    /// The tenant-level plan of every API so far.
+    pub(super) plan: &'s mut TenantPlan,
+    /// What each collection will hold after the plan, as far as the writes
+    /// got, with what the APIs planned before this one will hold of the
+    /// collections this one names.
+    pub(super) after: BTreeMap<&'static str, BTreeSet<String>>,
+    /// The creates and updates that were planned, in plan order.
+    pub(super) written: Vec<&'c TenantChange<'r>>,
+    /// The writes of a collection that is written by number, which go
+    /// behind the deletes of that collection.
+    pub(super) ranked: BTreeMap<&'static str, Vec<Op>>,
 }
 
 /// True when `sets` holds the object `name` under `collection`.
@@ -207,7 +228,7 @@ pub(super) fn holdings(
 
 /// The objects of each collection that are never written (see
 /// `TenantCollection::locked`), on either side.
-pub(super) fn locked_names(
+pub(super) fn find_locked(
     api: &'static TenantApi,
     live: &Snapshot,
     snap: &Snapshot,
@@ -229,7 +250,7 @@ pub(super) fn locked_names(
 
 /// The objects that are never written because of what they hold (see
 /// `TenantCollection::member_lock`), on either side.
-pub(super) fn member_locked_names(
+pub(super) fn find_member_locked(
     api: &'static TenantApi,
     live: &Snapshot,
     snap: &Snapshot,
@@ -289,4 +310,58 @@ pub(super) fn member_locked_names(
         member_locked.insert(c.name, names);
     }
     Ok(member_locked)
+}
+
+/// True when the tenant listed the object with ids that can be sent.
+pub(super) fn usable_in(api: &TenantApi, ids: &IdMap, collection: &str, name: &str) -> bool {
+    let (home, collection) = scope::home_of(api.name, collection);
+    let Some(api) = scope::api(home) else {
+        return false;
+    };
+    let Some(c) = api.collection(collection) else {
+        return false;
+    };
+    let listed = ids.revisions(api.name, collection, name);
+    // Where a listing holds one entry per object, two ids under one name
+    // are two objects (two entries of the browser's catalog), and a
+    // reference by that name cannot say which one is meant.
+    let ids_of: BTreeSet<&str> = listed.iter().map(|l| l.id.as_str()).collect();
+    if !c.every_revision_listed && ids_of.len() > 1 {
+        return false;
+    }
+    listed.last().is_some_and(|l| c.usable_id(&l.id))
+}
+
+/// Whether a request for this change would name one of several objects of
+/// one name, or put such a name into its body, where it says nothing about
+/// which of them is meant (`TenantCollection::number_copies`).
+pub(super) fn two_of_a_name(
+    live: &Snapshot,
+    api: &TenantApi,
+    change: &TenantChange,
+) -> Result<bool> {
+    let c = change.c;
+    let sides = [change.wanted, change.current];
+    let mut sides = sides.into_iter().flatten();
+    let numbered = |v: &Value| v.get(scope::COPY).is_some();
+    let to_copy = |v: &Value| {
+        c.id_names.iter().any(|n| {
+            let name = v.get(n.into).and_then(Value::as_str);
+            name.is_some_and(|name| scope::without_copy(name) != name)
+        })
+    };
+    if change.wanted.is_some_and(to_copy) {
+        return Ok(true);
+    }
+    if !c.addressed_by_name() {
+        return Ok(false);
+    }
+    if sides.any(numbered) {
+        return Ok(true);
+    }
+    let listed = live.tenant_listing(api, c)?.unwrap_or_default();
+    Ok(listed.iter().any(|v| {
+        let key = c.key_of(v);
+        numbered(v) && key.is_some_and(|key| scope::without_copy(&key) == change.name)
+    }))
 }

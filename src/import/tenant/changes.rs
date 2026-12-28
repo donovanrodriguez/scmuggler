@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// A change to one named tenant-level object.
+pub(super) struct TenantChange<'r> {
+    pub(super) c: &'static TenantCollection,
+    pub(super) name: &'r str,
+    pub(super) kind: Kind,
+    /// The snapshot's object for a create or update.
+    pub(super) wanted: Option<&'r Value>,
+    /// The tenant's object for an update or delete.
+    pub(super) current: Option<&'r Value>,
+}
+
 /// What the vendor ships for each item of the report: `Some` for an object
 /// of the vendor's that only the tenant changed, which goes back to that.
 pub(super) fn resets_of(api: &'static TenantApi, report: &diff::Report) -> Vec<Option<Value>> {

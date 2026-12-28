@@ -5,7 +5,7 @@ use super::*;
 
 /// A predefined or default object, and one that is never written because
 /// of what it holds, is not planned.
-pub(super) fn locked(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step {
+pub(super) fn writable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step {
     let c = w.c;
     let change = w.change;
     let wanted = w.wanted;

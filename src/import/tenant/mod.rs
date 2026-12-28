@@ -11,7 +11,6 @@ mod guard;
 mod order;
 mod reference;
 mod secret;
-mod state;
 mod update;
 mod write;
 
@@ -19,8 +18,7 @@ use changes::*;
 use cx::*;
 use delete::*;
 use order::*;
-use secret::{given, Given};
-use state::*;
+use secret::{fill_from_file, Given};
 use write::*;
 
 /// The tenant-level part of a plan.
@@ -151,17 +149,6 @@ fn write_needed_first(
     Ok(())
 }
 
-/// A change to one named tenant-level object.
-struct TenantChange<'r> {
-    c: &'static TenantCollection,
-    name: &'r str,
-    kind: Kind,
-    /// The snapshot's object for a create or update.
-    wanted: Option<&'r Value>,
-    /// The tenant's object for an update or delete.
-    current: Option<&'r Value>,
-}
-
 /// What the tenant-level plan is made from.
 struct Inputs<'a> {
     /// The comparison of the tenant with the snapshot.
@@ -210,8 +197,8 @@ fn plan_tenant_api(api: &'static TenantApi, inputs: &Inputs, out: &mut Outputs) 
         tenant_folder_names,
         pushed: &pushed,
         held,
-        locked: locked_names(api, live, snap)?,
-        member_locked: member_locked_names(api, live, snap)?,
+        locked: find_locked(api, live, snap)?,
+        member_locked: find_member_locked(api, live, snap)?,
     };
     // Writes, collection by collection, so that a reference is checked
     // against what the earlier collections will hold after the plan.
@@ -227,53 +214,4 @@ fn plan_tenant_api(api: &'static TenantApi, inputs: &Inputs, out: &mut Outputs) 
         plan_writes(&cx, &mut st, &changes, c)?;
     }
     plan_deletes(&cx, &mut st, &changes)
-}
-
-/// True when the tenant listed the object with ids that can be sent.
-fn usable_in(api: &TenantApi, ids: &IdMap, collection: &str, name: &str) -> bool {
-    let (home, collection) = scope::home_of(api.name, collection);
-    let Some(api) = scope::api(home) else {
-        return false;
-    };
-    let Some(c) = api.collection(collection) else {
-        return false;
-    };
-    let listed = ids.revisions(api.name, collection, name);
-    // Where a listing holds one entry per object, two ids under one name
-    // are two objects (two entries of the browser's catalog), and a
-    // reference by that name cannot say which one is meant.
-    let ids_of: BTreeSet<&str> = listed.iter().map(|l| l.id.as_str()).collect();
-    if !c.every_revision_listed && ids_of.len() > 1 {
-        return false;
-    }
-    listed.last().is_some_and(|l| c.usable_id(&l.id))
-}
-/// Whether a request for this change would name one of several objects of
-/// one name, or put such a name into its body, where it says nothing about
-/// which of them is meant (`TenantCollection::number_copies`).
-fn two_of_a_name(live: &Snapshot, api: &TenantApi, change: &TenantChange) -> Result<bool> {
-    let c = change.c;
-    let sides = [change.wanted, change.current];
-    let mut sides = sides.into_iter().flatten();
-    let numbered = |v: &Value| v.get(scope::COPY).is_some();
-    let to_copy = |v: &Value| {
-        c.id_names.iter().any(|n| {
-            let name = v.get(n.into).and_then(Value::as_str);
-            name.is_some_and(|name| scope::without_copy(name) != name)
-        })
-    };
-    if change.wanted.is_some_and(to_copy) {
-        return Ok(true);
-    }
-    if !c.addressed_by_name() {
-        return Ok(false);
-    }
-    if sides.any(numbered) {
-        return Ok(true);
-    }
-    let listed = live.tenant_listing(api, c)?.unwrap_or_default();
-    Ok(listed.iter().any(|v| {
-        let key = c.key_of(v);
-        numbered(v) && key.is_some_and(|key| scope::without_copy(&key) == change.name)
-    }))
 }

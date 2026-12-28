@@ -64,8 +64,8 @@ pub(super) fn files(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step<json::Ma
         let mut unread = None;
         for part in parts_of(wanted) {
             let key = w.place(&format!("{}.{part}", scope::TRAINING));
-            let given = snap.missing_secrets();
-            let path = given.and_then(|g| g.values.get(&key)).cloned();
+            let missing = snap.missing_secrets();
+            let path = missing.and_then(|m| m.values.get(&key)).cloned();
             match path.filter(|p| !p.trim().is_empty()) {
                 Some(path) => match client::training_file(path.trim()) {
                     Ok(file) => {
@@ -77,8 +77,8 @@ pub(super) fn files(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step<json::Ma
                 },
                 None => {
                     lacks.push(*part);
-                    if let Some(given) = given {
-                        given.lacking.lock().unwrap().insert(key, label.clone());
+                    if let Some(missing) = missing {
+                        missing.lacking.lock().unwrap().insert(key, label.clone());
                     }
                 }
             }
@@ -145,8 +145,8 @@ pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, draft: &mut Dra
                 return Some(Value::from(NO_FILE));
             }
             let key = w.place(&format!("{}.{at}", scope::UPLOADED));
-            let given = snap.missing_secrets();
-            let path = given.and_then(|g| g.values.get(&key)).cloned();
+            let missing = snap.missing_secrets();
+            let path = missing.and_then(|m| m.values.get(&key)).cloned();
             match path.filter(|p| !p.trim().is_empty()) {
                 Some(path) => match client::training_file(path.trim()) {
                     Ok(file) => {
@@ -158,8 +158,8 @@ pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, draft: &mut Dra
                 },
                 None => {
                     lacks.push(asset.what);
-                    if let Some(given) = given {
-                        given.lacking.lock().unwrap().insert(key, label.clone());
+                    if let Some(missing) = missing {
+                        missing.lacking.lock().unwrap().insert(key, label.clone());
                     }
                 }
             }
@@ -257,7 +257,7 @@ pub(super) fn finish(
     // The canonical body holds the placeholder where the file gave
     // a secret; the value goes in again.
     if !from_file.is_empty() {
-        given(cx, w, body, false);
+        fill_from_file(cx, w, body, false);
     }
     Ok(())
 }

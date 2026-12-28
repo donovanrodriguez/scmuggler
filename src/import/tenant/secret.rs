@@ -31,7 +31,7 @@ pub(super) fn fill_in(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step<Given>
     });
     let creates = change.kind == Kind::Create;
     let mut with_given = wanted.clone();
-    let from_file = given(cx, w, &mut with_given, true);
+    let from_file = fill_from_file(cx, w, &mut with_given, true);
     let wanted_given = &with_given;
     if blocks(c, both_use, creates, wanted_given) {
         st.notes.push(format!(
@@ -119,7 +119,12 @@ fn blocks(c: &TenantCollection, both_use: bool, creates: bool, v: &Value) -> boo
 /// A secret the snapshot holds only as the placeholder comes from the file
 /// of missing secrets, by its place. A place without a value is recorded
 /// when `record` is set. Returns the paths that got a value.
-pub(super) fn given(cx: &ApiCx, w: &Writing, v: &mut Value, record: bool) -> BTreeSet<String> {
+pub(super) fn fill_from_file(
+    cx: &ApiCx,
+    w: &Writing,
+    v: &mut Value,
+    record: bool,
+) -> BTreeSet<String> {
     let snap = cx.snap;
     let c = w.c;
     let label = &w.label;

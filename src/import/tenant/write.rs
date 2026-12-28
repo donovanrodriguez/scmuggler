@@ -176,7 +176,7 @@ fn write_steps<'c, 'r>(
     change: &'c TenantChange<'r>,
 ) -> Step {
     let w = Writing::of(cx, col.c, change);
-    guard::locked(cx, st, &w)?;
+    guard::writable(cx, st, &w)?;
     guard::folder_create(cx, st, col, &w)?;
     guard::snippet_create(cx, st, col, &w)?;
     guard::holder(cx, st, &w)?;
