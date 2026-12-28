@@ -5,6 +5,7 @@ use super::containers::holds_snippet;
 use super::notes::snapshot_lacks;
 use super::pass::{Pass, PassState};
 use super::state::{key_in, HolderSwap, Kind, Pending, Rank};
+use super::DependentWhy;
 use crate::client::{self, Address, Collection, FolderIn, Writes};
 use crate::diff::{self, Item, Snapshot, Which};
 use crate::error::Result;
@@ -832,57 +833,57 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             if kind == Kind::Create && c.rulebase().is_some() {
                 st.rules_left.push(label.clone());
             }
-            if d.shadowed {
-                st.note_once(format!(
-                    "{label}: its `{}` names `{}`, which {}; creating this would make it use \
+            match d.why {
+                DependentWhy::Shadowed => {
+                    st.note_once(format!(
+                        "{label}: its `{}` names `{}`, which {}; creating this would make it use \
                      the tenant's object, so this {} is not planned either",
-                    d.field,
-                    printable(&d.names),
-                    d.cause,
+                        d.field,
+                        printable(&d.names),
+                        d.cause,
+                        match kind {
+                            Kind::Create => "create",
+                            _ => "update",
+                        }
+                    ));
+                    let names = format!(
+                        "its `{}` names `{}`, which {}",
+                        d.field,
+                        printable(&d.names),
+                        d.cause
+                    );
                     match kind {
-                        Kind::Create => "create",
-                        _ => "update",
-                    }
-                ));
-                let names = format!(
-                    "its `{}` names `{}`, which {}",
-                    d.field,
-                    printable(&d.names),
-                    d.cause
-                );
-                match kind {
-                    Kind::Create => st.not_created.insert(this, names),
-                    _ => st.not_updated.insert(label.clone(), names),
-                };
-                return true;
-            }
-            if d.keyless {
-                let names = format!(
-                    "its `{}` names `{}`, which the tenant will hold without its private key",
-                    d.field,
-                    printable(&d.names)
-                );
-                st.note_once(format!(
-                    "{label}: {names}, and the field needs the key ({}), so this {} is not \
+                        Kind::Create => st.not_created.insert(this, names),
+                        _ => st.not_updated.insert(label.clone(), names),
+                    };
+                }
+                DependentWhy::Keyless => {
+                    let names = format!(
+                        "its `{}` names `{}`, which the tenant will hold without its private key",
+                        d.field,
+                        printable(&d.names)
+                    );
+                    st.note_once(format!(
+                        "{label}: {names}, and the field needs the key ({}), so this {} is not \
                      planned either",
-                    d.cause,
+                        d.cause,
+                        match kind {
+                            Kind::Create => "create",
+                            _ => "update",
+                        }
+                    ));
                     match kind {
-                        Kind::Create => "create",
-                        _ => "update",
-                    }
-                ));
-                match kind {
-                    Kind::Create => st.not_created.insert(this, names),
-                    _ => st.not_updated.insert(label.clone(), names),
-                };
-                return true;
-            }
-            let names = format!(
-                "its `{}` names `{}`, which this plan does not create",
-                d.field,
-                printable(&d.names)
-            );
-            st.note_once(format!(
+                        Kind::Create => st.not_created.insert(this, names),
+                        _ => st.not_updated.insert(label.clone(), names),
+                    };
+                }
+                DependentWhy::NotCreated => {
+                    let names = format!(
+                        "its `{}` names `{}`, which this plan does not create",
+                        d.field,
+                        printable(&d.names)
+                    );
+                    st.note_once(format!(
                 "{label}: {names} ({}); the API refuses a write that names an object the tenant \
                  does not have, so this {} is not planned either",
                 d.cause,
@@ -891,11 +892,13 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                     _ => "update",
                 }
             ));
-            if kind == Kind::Create {
-                st.not_created.insert(this, names);
-            } else {
-                st.not_updated
-                    .insert(label.clone(), format!("{names} ({})", d.cause));
+                    if kind == Kind::Create {
+                        st.not_created.insert(this, names);
+                    } else {
+                        st.not_updated
+                            .insert(label.clone(), format!("{names} ({})", d.cause));
+                    }
+                }
             }
             return true;
         }

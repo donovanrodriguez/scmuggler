@@ -4,7 +4,7 @@
 use super::containers::Containers;
 use super::pass::{Pass, PassState};
 use super::state::{has_listing, named, Changes, Kind, Listing, Pending, Views};
-use super::{Dependent, Inherited};
+use super::{Dependent, DependentWhy, Inherited};
 use crate::client::{self, Reference};
 use crate::diff::{self, Item, Snapshot};
 use crate::error::Result;
@@ -219,8 +219,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                     field: reference.field,
                     names: name.to_string(),
                     cause: cause.clone(),
-                    shadowed: true,
-                    keyless: false,
+                    why: DependentWhy::Shadowed,
                 });
             return Ok(());
         }
@@ -248,8 +247,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                     field: reference.field,
                     names: name.to_string(),
                     cause: KEYLESS_CAUSE.to_string(),
-                    shadowed: false,
-                    keyless: true,
+                    why: DependentWhy::Keyless,
                 });
             return Ok(());
         }
@@ -468,8 +466,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                         field: reference.field,
                         names: name.to_string(),
                         cause,
-                        shadowed: false,
-                        keyless: false,
+                        why: DependentWhy::NotCreated,
                     });
             }
             st.notes.push(format!(
@@ -504,14 +501,14 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         let (snap, held_back) = (self.pass.inp.snap, self.pass.inp.held_back);
         let cx = self.pass.cx;
         let after_names = &self.views.after_names;
-        let cause_of = |d: &Dependent| match d.shadowed {
-            true => format!(
+        let cause_of = |d: &Dependent| match d.why {
+            DependentWhy::Shadowed => format!(
                 "its `{}` names `{}`, which {}",
                 d.field,
                 printable(&d.names),
                 d.cause
             ),
-            false => format!(
+            DependentWhy::Keyless | DependentWhy::NotCreated => format!(
                 "its `{}` names `{}`, which this plan does not create",
                 d.field,
                 printable(&d.names)
@@ -584,8 +581,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                     field: reference.field,
                     names: name.clone(),
                     cause: cause.clone(),
-                    shadowed: false,
-                    keyless: false,
+                    why: DependentWhy::NotCreated,
                 };
                 if p.kind == Kind::Create && held.insert(ObjectAt::of(at)) {
                     work.push((ObjectAt::of(at), cause_of(&d)));

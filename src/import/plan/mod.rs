@@ -146,13 +146,22 @@ pub(super) struct Dependent {
     names: String,
     /// Why the named object is not created, as a note says it.
     cause: String,
-    /// The named object is not created because a folder above holds one of
-    /// its name with other content or in the other collection of a pair
-    /// that shares names: this write would use the tenant's object.
-    shadowed: bool,
+    /// What the note of the write says about the named object.
+    why: DependentWhy,
+}
+
+/// What is the matter with the object a held-back write names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DependentWhy {
+    /// This plan does not create it.
+    NotCreated,
+    /// It is not created because a folder above holds one of its name with
+    /// other content or in the other collection of a pair that shares
+    /// names: this write would use the tenant's object.
+    Shadowed,
     /// The named certificate exists and lacks its private key, which the
     /// field needs: the note says that, and not that nothing creates it.
-    keyless: bool,
+    Keyless,
 }
 
 /// What one pass of the planner found that the next pass must leave out.
