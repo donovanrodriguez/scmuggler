@@ -2,7 +2,15 @@
 //! ones the tenant-level plan creates, and which snippet is attached where
 //! before and after the plan.
 
-use super::*;
+use super::pass::PassInput;
+use crate::client;
+use crate::diff::Snapshot;
+use crate::error::Result;
+use crate::folders::Tree;
+use crate::import::{snippet_key, snippet_of, Op, Target, TenantPlan};
+use crate::json::Value;
+use crate::scope;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// True when the side holds the objects of the snippet `name`.
 pub(super) fn holds_snippet(side: &Snapshot, name: &str) -> bool {

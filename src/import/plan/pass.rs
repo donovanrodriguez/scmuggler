@@ -1,6 +1,13 @@
 //! The shared state of one planning pass.
 
-use super::*;
+use super::containers::Containers;
+use super::{HeldBack, Inherited};
+use crate::client::{self, Collection};
+use crate::diff::Snapshot;
+use crate::folders::Tree;
+use crate::import::{Held, Quiet};
+use crate::snapshot::IdMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The parameters of a pass, which no phase changes.
 pub(super) struct PassInput<'a> {

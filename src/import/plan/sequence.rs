@@ -2,7 +2,18 @@
 //! waits for, the loops that are broken, the deletes that are sent right
 //! before a create, and the operations as they are sent.
 
-use super::*;
+use super::containers::Containers;
+use super::pass::{Pass, PassState};
+use super::state::{has_listing, named, Kind, Pending, Views};
+use crate::client::{Address, Reference};
+use crate::diff::Snapshot;
+use crate::import::{
+    at_of, collection_named, references, shown_container, shown_left_out, snippet_of, target_label,
+    without_entries, LeftOut, Op,
+};
+use crate::json::Value;
+use crate::snapshot::ObjectKey;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The references behind each dependency, by the pair of indexes.
 type Why = BTreeMap<(usize, usize), Vec<(&'static Reference, String)>>;

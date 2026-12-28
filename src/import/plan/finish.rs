@@ -1,7 +1,16 @@
 //! The end of a pass: the plan fails on its problems, and a rule that is
 //! deleted for its place without its create is left alone next time.
 
-use super::*;
+use super::pass::{PassInput, PassState};
+use super::sequence::Emitted;
+use super::HeldBack;
+use crate::client;
+use crate::diff::{self, Snapshot};
+use crate::error::{bail, Result};
+use crate::import::{at_of, listing_of, snippet_of, target_label, Op, Plan, TenantPlan};
+use crate::json::Value;
+use crate::text::printable;
+use std::collections::BTreeMap;
 
 /// Puts the operations of a pass together and makes its plan: the writes
 /// of the tenant-level plan first and its deletes last, so that a folder

@@ -1,7 +1,21 @@
 //! The reference checks of a pass: a write must not name an object the
 //! tenant will not have, and a delete must not leave a referrer behind.
 
-use super::*;
+use super::containers::Containers;
+use super::pass::{Pass, PassState};
+use super::state::{has_listing, named, Changes, Kind, Listing, Pending, Views};
+use super::{Dependent, Inherited};
+use crate::client::{self, Reference};
+use crate::diff::{self, Item, Snapshot};
+use crate::error::Result;
+use crate::import::{
+    at_of, collection_named, listing_of, references, shown_container, snippet_key, snippet_of,
+    target_label, Place, Target, REFERRERS_SHOWN,
+};
+use crate::json::Value;
+use crate::snapshot::ObjectKey;
+use crate::text::printable;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The names of the objects the snapshot lists in a collection of a
 /// container, read once per pass; `None` where the snapshot has no listing.

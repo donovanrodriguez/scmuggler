@@ -1,7 +1,21 @@
 //! The item loop of a pass: one pending operation, or one note, for each
 //! object the comparison reports as added, changed, or deleted.
 
-use super::*;
+use super::containers::holds_snippet;
+use super::notes::snapshot_lacks;
+use super::pass::{Pass, PassState};
+use super::state::{key_in, Kind, Pending};
+use crate::client::{self, Address, Collection, FolderIn, Writes};
+use crate::diff::{self, Item, Snapshot, Which};
+use crate::error::Result;
+use crate::import::{
+    collection_named, container_of, fresh_password, home_key, id_key, listing_of, shown_container,
+    snippet_key, snippet_of, target_label, Op, Place, Quiet, Target,
+};
+use crate::json::Value;
+use crate::snapshot::{self, IdLookup, ObjectKey};
+use crate::text::printable;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Fields a snapshot keeps that the API's request schema does not have (see
 /// "Strip keys" in CLAUDE.md). They are left out of a write body.

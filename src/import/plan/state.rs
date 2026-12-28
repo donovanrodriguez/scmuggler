@@ -1,7 +1,17 @@
 //! The listings of the tenant as a pass works with them: as they were read,
 //! and as they will be once the planned operations ran.
 
-use super::*;
+use super::containers::{holds_snippet, Containers};
+use super::pass::{PassInput, PassState, Scope};
+use crate::client;
+use crate::diff::Snapshot;
+use crate::error::Result;
+use crate::folders::Tree;
+use crate::import::{at_of, home_key, snippet_key, snippet_of, Op, Place};
+use crate::json::Value;
+use crate::snapshot::ObjectKey;
+use crate::text::printable;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The planned operations by what they do to a listing.
 pub(super) struct Changes<'p> {

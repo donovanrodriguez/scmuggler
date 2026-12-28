@@ -1,6 +1,19 @@
 //! Notes of a pass that follow from the planned operations as a whole.
 
-use super::*;
+use super::containers::Containers;
+use super::items::{is_stub, Unplanned};
+use super::pass::PassState;
+use super::state::{Kind, Listing, Pending};
+use super::Inherited;
+use crate::client;
+use crate::diff::{self, Item, Snapshot, Which};
+use crate::error::Result;
+use crate::folders::Tree;
+use crate::import::{at_of, collection_named, shown_container, snippet_of, Place};
+use crate::json::Value;
+use crate::snapshot::ObjectKey;
+use crate::text::printable;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Adds the notes about tenant data that was not read and may name an
 /// object the plan deletes. Nothing is added for a plan without a delete.

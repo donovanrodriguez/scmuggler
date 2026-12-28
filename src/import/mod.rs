@@ -32,21 +32,27 @@
 
 use crate::client::{
     self, Address, ClientError, Collection, Container, FolderIn, MoveTo, Reference, ScmClient,
-    WriteOutcome, Writes,
+    WriteOutcome,
 };
-use crate::diff::{self, Item, Snapshot, Which};
+use crate::diff::{self, Item, Snapshot};
 use crate::error::{bail, Context, Result};
 use crate::export::{self, Purpose};
 use crate::folders::Tree;
 use crate::json::{self, Value};
 use crate::linediff;
 use crate::scope::{self, Effect, TenantApi, TenantCollection};
-use crate::snapshot::{self, IdLookup, IdMap, Manifest, ObjectKey};
+use crate::snapshot::{self, IdMap, Manifest, ObjectKey};
 use crate::text::printable;
 use crate::yaml;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::path::Path;
+
+// What only the tests name through this module.
+#[cfg(test)]
+use crate::client::Writes;
+#[cfg(test)]
+use crate::diff::Which;
 
 /// Unchanged lines printed around each change of an update.
 const CONTEXT_LINES: usize = 2;
@@ -860,7 +866,15 @@ mod tenant_text;
 pub use apply::*;
 pub use keys::*;
 use keys_files::*;
-pub use plan::*;
+use plan::Kind;
+#[cfg(test)]
+use plan::{
+    body, in_dependency_order, is_stub, longest_increasing, order_breaking_loops, provided_notes,
+    snapshot_lacks,
+};
+#[cfg(test)]
+pub use plan::{plan, plan_for, plan_in};
+pub use plan::{plan_with, Inherited};
 pub(crate) use refs::*;
 pub use render::*;
 pub use report::*;

@@ -2,7 +2,19 @@
 //! rules that are created again for their place, objects a folder above
 //! provides, and the updates a converted import never sends.
 
-use super::*;
+use super::items::comparable;
+use super::notes::provided_notes;
+use super::pass::{PassInput, PassState};
+use super::Inherited;
+use crate::client;
+use crate::diff::{self, Item, Snapshot};
+use crate::error::{bail, Result};
+use crate::import::{collection_named, shown_container, snippet_of, Quiet, CONTEXT_LINES};
+use crate::json::Value;
+use crate::linediff;
+use crate::snapshot::{self, ObjectKey};
+use crate::text::printable;
+use crate::yaml;
 
 /// Rewrites the comparison of a pass before its objects are planned, and
 /// writes the first notes of the pass. Returns the `note:` lines about

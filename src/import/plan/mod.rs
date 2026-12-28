@@ -1,7 +1,13 @@
 //! The planner of folder and snippet config: `plan_with` runs passes of
 //! `plan_pass` until a pass finds nothing more to hold back.
 
-use super::*;
+use crate::client::Collection;
+use crate::diff::{self, Snapshot};
+use crate::error::Result;
+use crate::folders::Tree;
+use crate::import::{plan_tenant, Held, Plan};
+use crate::snapshot::IdMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod checks;
 mod containers;
@@ -14,19 +20,23 @@ mod rewrite;
 mod sequence;
 mod state;
 
-use checks::*;
-use containers::*;
+use checks::{check_deletes, rule_deletes, WriteCheck};
+use containers::Containers;
 use finish::{note_effects, note_left_entries};
-use items::*;
-pub(super) use items::{body, is_stub};
-pub(super) use notes::{provided_notes, snapshot_lacks};
-use order::*;
-use pass::*;
-use sequence::*;
+use items::{classify, Classified, ItemPlan, ItemPlanner, ReportIndex, Unplanned};
+use order::OrderCheck;
+use pass::{Pass, PassInput, PassState, Scope};
+use sequence::Graph;
+use state::{Changes, Listings, Views};
+
+// What the rest of `import` uses of the planner's parts.
 pub(super) use state::Kind;
-use state::*;
 
 // What only the tests of `import` call from outside the planner.
+#[cfg(test)]
+pub(super) use items::{body, is_stub};
+#[cfg(test)]
+pub(super) use notes::{provided_notes, snapshot_lacks};
 #[cfg(test)]
 pub(super) use order::longest_increasing;
 #[cfg(test)]

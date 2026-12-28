@@ -1,7 +1,19 @@
 //! Rule order: the moves a pass plans, and the check that the planned
 //! operations leave the rules in the order of the snapshot.
 
-use super::*;
+use super::items::{body, comparable, is_stub};
+use super::pass::{Pass, PassState};
+use super::state::{key_in, listed, Changes, Kind, Listing, Pending, Views};
+use crate::client::{self, Address, Collection};
+use crate::diff::{self, Snapshot};
+use crate::error::Result;
+use crate::import::{
+    container_of, id_key, listing_of, shown_container, snippet_of, Anchor, Held, Op, Place, Target,
+};
+use crate::json::{self, Value};
+use crate::snapshot::{IdLookup, ObjectKey};
+use crate::text::printable;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What the order phases read.
 pub(super) struct OrderCheck<'c, 'a, 'p> {
