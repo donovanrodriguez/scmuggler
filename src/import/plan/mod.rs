@@ -16,11 +16,21 @@ mod state;
 
 use checks::*;
 use containers::*;
+use finish::{note_effects, note_left_entries};
 use items::*;
+pub(super) use items::{body, is_stub};
+pub(super) use notes::{provided_notes, snapshot_lacks};
 use order::*;
 use pass::*;
 use sequence::*;
+pub(super) use state::Kind;
 use state::*;
+
+// What only the tests of `import` call from outside the planner.
+#[cfg(test)]
+pub(super) use order::longest_increasing;
+#[cfg(test)]
+pub(super) use sequence::{in_dependency_order, order_breaking_loops};
 
 /// The plan that turns the tenant read into `live` into what `snap` holds.
 /// `ids` are the ids the tenant listed its objects with, and `tree` says

@@ -566,3 +566,133 @@ fn reduced_body(full: &Value, left_out: &[LeftOut]) -> Value {
     }
     body
 }
+
+/// Indexes `0..deps.len()` in an order that puts every index after the ones
+/// in its `deps`, taking the lowest index that is ready each time. When the
+/// dependencies form a loop, one index on the loop goes next, and the loop
+/// is returned in the second list with that index first: the first index
+/// met twice when following the lowest unfinished dependency from the
+/// lowest index left, and after it the indexes the walk went through until
+/// it came back, each one a dependency of the one before. An index that
+/// only waits for a loop is therefore never part of what is reported.
+pub(in crate::import) fn in_dependency_order(
+    deps: &[BTreeSet<usize>],
+) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let mut waiting: Vec<usize> = deps.iter().map(BTreeSet::len).collect();
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); deps.len()];
+    for (i, needed) in deps.iter().enumerate() {
+        for &d in needed {
+            dependents[d].push(i);
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..deps.len()).filter(|&i| waiting[i] == 0).collect();
+    let mut done = vec![false; deps.len()];
+    let mut order = Vec::with_capacity(deps.len());
+    let mut forced = Vec::new();
+    let mut lowest = 0;
+    while order.len() < deps.len() {
+        let next = ready.pop_first().unwrap_or_else(|| {
+            while done[lowest] {
+                lowest += 1;
+            }
+            let mut walked: Vec<usize> = Vec::new();
+            let mut at = lowest;
+            while !walked.contains(&at) {
+                walked.push(at);
+                at = *deps[at]
+                    .iter()
+                    .find(|&&d| !done[d])
+                    .expect("an index that is not ready waits for one that is not done");
+            }
+            let start = walked.iter().position(|&w| w == at).unwrap_or(0);
+            forced.push(walked[start..].to_vec());
+            at
+        });
+        done[next] = true;
+        order.push(next);
+        for &d in &dependents[next] {
+            waiting[d] -= 1;
+            if waiting[d] == 0 && !done[d] {
+                ready.insert(d);
+            }
+        }
+    }
+    (order, forced)
+}
+
+/// `deps` ordered as `in_dependency_order` does, after breaking every loop
+/// that can be broken. `why` gives for a dependency the references that
+/// cause it, each with the name it holds, and `holder` the index of the
+/// object that holds those references (the one a reduced write is for). A
+/// dependency can go when `reducible(holder)` and every reference behind it
+/// is deferrable; `fixed` are dependencies that never go. A loop is broken
+/// at the first dependency on it that can go: the references behind it are
+/// recorded for the holder in the third value, and every dependency that
+/// rests on recorded references alone goes with it. The fourth value lists,
+/// per holder, the indexes it no longer waits for.
+#[allow(clippy::type_complexity)]
+pub(in crate::import) fn order_breaking_loops(
+    deps: &mut [BTreeSet<usize>],
+    why: &BTreeMap<(usize, usize), Vec<(&'static Reference, String)>>,
+    fixed: &BTreeSet<(usize, usize)>,
+    holder: impl Fn((usize, usize)) -> usize,
+    reducible: impl Fn(usize) -> bool,
+) -> (
+    Vec<usize>,
+    Vec<Vec<usize>>,
+    BTreeMap<usize, BTreeSet<(&'static str, String)>>,
+    BTreeMap<usize, BTreeSet<usize>>,
+) {
+    let mut left_out: BTreeMap<usize, BTreeSet<(&'static str, String)>> = BTreeMap::new();
+    let mut freed: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let can_go = |edge: (usize, usize)| {
+        !fixed.contains(&edge)
+            && reducible(holder(edge))
+            && why
+                .get(&edge)
+                .is_some_and(|refs| !refs.is_empty() && refs.iter().all(|(r, _)| r.deferrable))
+    };
+    loop {
+        let (order, loops) = in_dependency_order(deps);
+        let broken = loops.iter().find_map(|members| {
+            (0..members.len())
+                .map(|k| (members[k], members[(k + 1) % members.len()]))
+                .find(|&edge| can_go(edge))
+        });
+        let Some(edge) = broken else {
+            return (order, loops, left_out, freed);
+        };
+        let at = holder(edge);
+        let gone = left_out.entry(at).or_default();
+        gone.extend(why[&edge].iter().map(|(r, name)| (r.field, name.clone())));
+        for (&(waits, waited), refs) in why {
+            let other = (waits, waited);
+            let rests_on_gone = holder(other) == at
+                && !fixed.contains(&other)
+                && refs
+                    .iter()
+                    .all(|(r, name)| gone.contains(&(r.field, name.clone())));
+            if rests_on_gone && deps[waits].remove(&waited) {
+                let named = if waits == at { waited } else { waits };
+                freed.entry(at).or_default().insert(named);
+            }
+        }
+    }
+}
+
+/// Where each pending operation of `kind` (or of any kind) sits in `group`,
+/// by collection and object.
+pub(super) fn index_of<'p>(
+    group: &[&'p Pending],
+    kind: Option<Kind>,
+) -> BTreeMap<(&'static str, &'p ObjectKey), usize> {
+    group
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| match kind {
+            Some(kind) => p.kind == kind,
+            None => true,
+        })
+        .map(|(i, p)| ((at_of(&p.op).collection, &p.key), i))
+        .collect()
+}

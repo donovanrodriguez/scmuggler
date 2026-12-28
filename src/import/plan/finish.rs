@@ -117,3 +117,96 @@ pub(super) fn rules_left_info(rules_left: &[String]) -> Option<String> {
     }
     None
 }
+
+/// Says what a request does beyond what its line shows: an update that is a
+/// delete and a create, and a delete that takes capacity along.
+pub(super) fn note_effects(plan: &mut Plan) {
+    let mut told = Vec::new();
+    for op in &plan.ops {
+        let c = match (at_of(op), op) {
+            (at, Op::Update { .. } | Op::Delete { .. }) if at.tenant.is_none() => {
+                client::collection_named(at.collection).map(|(_, c)| c)
+            }
+            _ => None,
+        };
+        let label = target_label(at_of(op));
+        match (c, op) {
+            (Some(c), Op::Update { .. }) if c.recreated => told.push(format!(
+                "the API has no update for {label}, so the settings are deleted and created \
+                 again; the tenant is without them in between"
+            )),
+            (Some(c), Op::Delete { .. }) if c.takes_capacity => told.push(format!(
+                "the delete of {label} takes the capacity of that region away from the remote \
+                 networks in it"
+            )),
+            _ => {}
+        }
+    }
+    plan.info.extend(told);
+}
+
+/// Says which created objects lose entries the API lists and does not
+/// take back (`Collection::sent_entries`: the app settings of an agent
+/// profile). The body of the create holds none of them, so nothing else
+/// in a plan shows that the server sets its defaults there.
+pub(super) fn note_left_entries(plan: &mut Plan, snap: &Snapshot) {
+    let mut by_collection: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    for op in &plan.ops {
+        let Op::Create { at, .. } = op else { continue };
+        if at.tenant.is_some() {
+            continue;
+        }
+        let Some((_, c)) = client::collection_named(at.collection) else {
+            continue;
+        };
+        let Some((path, names, _)) = c.sent_entries else {
+            continue;
+        };
+        let held = listing_of(snap, &at.folder, at.collection)
+            .ok()
+            .flatten()
+            .and_then(|items| {
+                items
+                    .into_iter()
+                    .find(|v| v.get("name").and_then(Value::as_str) == Some(at.name.as_str()))
+            });
+        let mut entries = held.as_ref();
+        for part in path.split('.') {
+            entries = entries.and_then(|v| v.get(part));
+        }
+        let loses = entries.and_then(Value::as_array).is_some_and(|list| {
+            list.iter().any(|e| {
+                !e.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| names.contains(&n))
+            })
+        });
+        if loses {
+            by_collection
+                .entry(c.name)
+                .or_default()
+                .push(printable(&at.name));
+        }
+    }
+    for (name, objects) in by_collection {
+        let Some((_, c)) = client::collection_named(name) else {
+            continue;
+        };
+        let Some((_, names, what)) = c.sent_entries else {
+            continue;
+        };
+        plan.info.push(format!(
+            "note: {} object(s) of {name} are created without the {what} the API lists and does \
+             not take back (it takes {} alone); the server sets its defaults for the others, so \
+             check them in the tenant ({})",
+            objects.len(),
+            names.join(", "),
+            objects
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+}

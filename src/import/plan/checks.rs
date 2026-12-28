@@ -770,3 +770,23 @@ fn shown_referrers(found: &BTreeSet<String>) -> String {
     }
     names.join(", ")
 }
+
+/// The start of the label of a referrer scoped to a device.
+pub(super) const DEVICE_REFERRER: &str = "an object scoped to a device";
+
+/// The remedy of a refused detach that keeps the attachment.
+pub(super) const DETACH_KEEP: &str = "keep the snippet attached";
+
+/// Why a write is held back when the object it names is in the snapshot
+/// and is not written for a reason its own note gives.
+pub(super) const KEYLESS_CAUSE: &str =
+    "the API refuses such a write; give the key file when an apply at a \
+                             terminal asks for it, or import the certificate with its key by \
+                             hand, and run the import again";
+
+pub(super) const NOWHERE_CAUSE: &str =
+    "no object of that name is in the snapshot or in the tenant, and the \
+                             field takes nothing else but a few fixed words";
+
+pub(super) const NOT_WRITTEN_CAUSE: &str =
+    "the snapshot's object of that name is not written by this plan";

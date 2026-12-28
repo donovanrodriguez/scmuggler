@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// Fields a snapshot keeps that the API's request schema does not have (see
+/// "Strip keys" in CLAUDE.md). They are left out of a write body.
+use crate::diff::NOT_WRITTEN;
+
 /// The names of the own objects of a container in a collection of a
 /// side, read once per pass: asking the listing again for every item
 /// made a plan of many addresses quadratic.
@@ -1615,4 +1619,42 @@ impl Subject<'_> {
             format!("{label}: a write request cannot carry this object ({why}); not planned")
         })
     }
+}
+
+/// The value as a write sends it: in today's canonical form, also when the
+/// snapshot was written before an export stripped or sorted a field, and
+/// without the fields the request schema does not have.
+pub(in crate::import) fn body(c: &Collection, value: &Value) -> Option<Value> {
+    // `canonicalize` leaves out an object of the predefined catalog in a
+    // collection that drops such objects, which no write may carry.
+    let mut body = snapshot::canonicalize_keeping(vec![value.clone()], c, true).pop()?;
+    if let Some(fields) = body.as_object_mut() {
+        for key in NOT_WRITTEN {
+            fields.remove(*key);
+        }
+    }
+    c.drop_refused_empties(&mut body);
+    c.keep_sent(&mut body);
+    Some(body)
+}
+
+/// `body`, or the object as it is for a comparison when no write can carry
+/// it.
+pub(super) fn comparable(c: &Collection, value: &Value) -> Value {
+    body(c, value).unwrap_or_else(|| value.clone())
+}
+
+/// For a rule collection, the rulebase it holds and the name of the
+/// collection that holds the other one.
+pub(in crate::import) fn rulebases(c: &Collection) -> Option<(&'static str, &'static str)> {
+    Some((c.rulebase()?.as_str(), c.other_rulebase()?.name))
+}
+
+/// A rule held without its content: it lacks the key every rule of its
+/// rulebase carries (`Collection::content_key`, `action` for security
+/// rules; three rulebases name no such key). Writing one would replace the
+/// rule with an empty one. A snapshot from before item 9.5 holds snippet
+/// markers this way, and a web security rule has no `action` either.
+pub(in crate::import) fn is_stub(c: &Collection, value: &Value) -> bool {
+    c.content_key.is_some_and(|key| value.get(key).is_none())
 }

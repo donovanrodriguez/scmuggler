@@ -591,3 +591,107 @@ fn order_note(c: &'static Collection, folder: &str, snap: &Snapshot) -> String {
         ),
     }
 }
+
+/// Indexes into `positions` of one longest strictly increasing run, the
+/// first one found. The rules at those indexes are already in the right
+/// order relative to each other and do not move.
+pub(in crate::import) fn longest_increasing(positions: &[usize]) -> BTreeSet<usize> {
+    let mut length = vec![1usize; positions.len()];
+    let mut previous: Vec<Option<usize>> = vec![None; positions.len()];
+    for i in 0..positions.len() {
+        for j in 0..i {
+            if positions[j] < positions[i] && length[j] + 1 > length[i] {
+                length[i] = length[j] + 1;
+                previous[i] = Some(j);
+            }
+        }
+    }
+    let mut kept = BTreeSet::new();
+    let mut at = (0..positions.len()).max_by_key(|&i| (length[i], std::cmp::Reverse(i)));
+    while let Some(i) = at {
+        kept.insert(i);
+        at = previous[i];
+    }
+    kept
+}
+
+/// A rule in a listing: its key, and for a rule without a name also the
+/// content a write would send, because every such rule of a folder has the
+/// same key.
+pub(super) type RuleToken = (ObjectKey, Option<String>);
+
+pub(super) fn rule_token(c: &Collection, key: &ObjectKey, value: &Value) -> RuleToken {
+    let content = match key.name {
+        Some(_) => None,
+        None => Some(json::to_string(&comparable(c, value))),
+    };
+    (key.clone(), content)
+}
+
+/// The listing as the planned moves are expected to leave it. `arranged`
+/// gives, per folder, its own named rules in the wanted order and whether
+/// each one stays. A rule that does not stay goes right below the item
+/// above it in that order. The first one goes to the top, which is the
+/// place of the first item of that folder in the listing (seen live: below
+/// the inherited rules, and above the marker of a snippet attached to the
+/// folder itself), or, when the listing has no item of the folder, right
+/// above the first rule of a folder `below` it, which was not seen. A
+/// marker in `arranged` never moves, and a rule can be put right below it.
+/// A created rule is not in `list` yet and is put in the same way.
+pub(super) fn after_moves(
+    mut list: Vec<RuleToken>,
+    collection: &str,
+    arranged: &BTreeMap<Place, Vec<(ObjectKey, bool)>>,
+    below: &dyn Fn(&str, &str) -> bool,
+) -> Vec<RuleToken> {
+    for ((folder, _), order) in arranged.iter().filter(|((_, c), _)| *c == collection) {
+        let mut above: Option<RuleToken> = None;
+        for (key, stays) in order {
+            let token = (key.clone(), None);
+            if !stays {
+                list.retain(|t| *t != token);
+                let at = match &above {
+                    Some(above) => list.iter().position(|t| t == above).map(|i| i + 1),
+                    None => list
+                        .iter()
+                        .position(|t| t.0.folder == *folder)
+                        .or_else(|| list.iter().position(|t| below(&t.0.folder, folder))),
+                };
+                list.insert(at.unwrap_or(list.len()), token.clone());
+            }
+            above = Some(token);
+        }
+    }
+    list
+}
+
+/// The listing after the creates of a rulebase without a move request.
+/// `appended` gives, per folder, its created rules in the order they are
+/// sent. Each one lands right below the last rule of its folder in the
+/// listing (seen live for NAT, PBF, and DoS protection rules), which can be
+/// the marker of a snippet attached to the folder (seen live for a NAT
+/// rule), or, when the listing has none, right above the first rule of a
+/// folder `below` it.
+pub(super) fn after_appends(
+    mut list: Vec<RuleToken>,
+    collection: &str,
+    appended: &BTreeMap<Place, Vec<ObjectKey>>,
+    below: &dyn Fn(&str, &str) -> bool,
+) -> Vec<RuleToken> {
+    for ((folder, _), keys) in appended.iter().filter(|((_, c), _)| *c == collection) {
+        for key in keys {
+            // A rule that is deleted and created again leaves its place.
+            list.retain(|t| *t != (key.clone(), None));
+            let own = list.iter().rposition(|t| t.0.folder == *folder);
+            let at = match own {
+                Some(last) => last + 1,
+                None => list
+                    .iter()
+                    .position(|t| below(&t.0.folder, folder))
+                    .unwrap_or(list.len()),
+            };
+            list.insert(at, (key.clone(), None));
+        }
+    }
+    list
+}

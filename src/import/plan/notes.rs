@@ -298,3 +298,270 @@ pub(super) fn copies_and_counts(seen: Seen, snap: &Snapshot, st: &mut PassState)
         ));
     }
 }
+
+/// A folder with more unavailable collections than this gets one note for
+/// all of them when the plan deletes something.
+pub(super) const MANY_UNAVAILABLE: usize = 3;
+
+/// True when `why` says that the snapshot of an import (side B) does not
+/// hold the data, so nothing of the snapshot was left out of the plan. Any
+/// other reason (the tenant did not list something, a folder was skipped or
+/// renamed, rule order was not recorded) may leave part of the snapshot
+/// unwritten and stays a note the short plan shows.
+pub(in crate::import) fn snapshot_lacks(why: &diff::Why) -> bool {
+    use diff::Why;
+    match why {
+        Why::OnlyInOther(..) => true,
+        // A file that may be lost (`NoFile`) is no data the snapshot is known
+        // not to hold, so its note is shown.
+        Why::Collection(diff::NoData::Refused | diff::NoData::NotExported, side) => {
+            *side == Which::B
+        }
+        Why::FolderNotSelected(side)
+        | Why::FolderInNoSnippetExport(side)
+        | Why::FolderBeforeDiscovery(side)
+        | Why::SnippetsNotExported(side)
+        | Why::SnippetsNotConverted(side)
+        | Why::SnippetsNotSelected(side)
+        | Why::SnippetNotHeld(side)
+        | Why::SnippetNotSelected(side)
+        | Why::SnippetCollectionNotExported(side)
+        | Why::SnippetCollectionsNotExported(side, ..)
+        | Why::TenantNotExported(side)
+        | Why::TenantApiNotExported(side) => *side == Which::B,
+        // Shown: a new export brings these objects over.
+        Why::TenantOlderForm(_) => false,
+        _ => false,
+    }
+}
+
+/// The names of the provided objects of one place and kind, and the
+/// collections that provide them.
+pub(super) type ProvidedNames<'a> = (Vec<String>, BTreeSet<&'a str>);
+
+/// One note per folder, collection, and kind for the objects of a
+/// converted snapshot that the tenant already lists in their folder,
+/// defined in a folder above or in a snippet (`Item::Provided`), with the
+/// count and the first names. The copies a lower folder lists get none.
+pub(in crate::import) fn provided_notes(
+    report: &diff::Report,
+    shown: &str,
+    inherited: Inherited,
+) -> Vec<(String, bool)> {
+    // (folder, collection, kind) to names; kind 0 is the same content, 1
+    // other content, and 2 a name the other collection of a pair holds.
+    let mut found: BTreeMap<(&str, &str, u8), ProvidedNames> = BTreeMap::new();
+    let mut settings = Vec::new();
+    for item in &report.items {
+        let Item::Provided {
+            place,
+            key,
+            by_collection,
+            same,
+            locked,
+            value,
+            by,
+            also,
+            names_other,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        if key.object.folder != place.folder || key.object.snippet.is_some() {
+            continue;
+        }
+        // Nothing names a settings object, so its note stands alone: it
+        // says where the tenant's object comes from and, for other
+        // content, shows what stays in effect.
+        let single = client::collection_named(place.collection)
+            .is_some_and(|(_, c)| c.identity == client::Identity::Single);
+        if single {
+            let subject = format!("{}/{}", printable(&place.folder), place.collection);
+            let from = diff::provided_by(by, *locked);
+            let more = match also.len() {
+                0 => String::new(),
+                n => format!(" (the folder lists {n} more from above)"),
+            };
+            let text = match same {
+                true => format!(
+                    "{subject}: the tenant already gives this folder a settings object with \
+                     the same content, from {from}{more}; not created, so the folder keeps \
+                     inheriting it"
+                ),
+                false => format!(
+                    "{subject}: the tenant gives this folder a settings object with other \
+                     content, from {from}{more}; the converted one is not created, so the \
+                     tenant's stays in effect (--override-inherited creates the converted one \
+                     in this folder). The converted settings (-) against the tenant's (+):\n{}",
+                    diff::provided_diff(place.collection, value, by).trim_end()
+                ),
+            };
+            settings.push((text, *same && !*locked));
+            continue;
+        }
+        let kind = match (*same, *by_collection == place.collection, *locked) {
+            (true, _, false) => 0,
+            (true, _, true) => 3,
+            (false, true, true) => 4,
+            (false, true, false) => 1,
+            (false, false, _) => 2,
+        };
+        // A rule is evaluated where the snippet's marker is and nothing
+        // names it, so its notes speak of the policy and not of an
+        // override (10 and up).
+        let rule = client::collection_named(place.collection).is_some_and(|(_, c)| c.ordered);
+        // Nothing names a rule, so one with other content gets a note of
+        // its own that says where the tenant's rule is and shows it.
+        if let (true, Some(objects)) = (rule, names_other) {
+            let text = format!(
+                "{}/{}: the rule `{}`, which {} already holds with the same content, {}; the \
+                 tenant's rule uses the tenant's objects, as --use-inherited asks, and the \
+                 converted rule is not created",
+                printable(&place.folder),
+                place.collection,
+                printable(key.object.name.as_deref().unwrap_or_default()),
+                diff::provided_by(by, *locked),
+                diff::names_other_text(objects)
+            );
+            // The rule is no write, so no note of a write shows how the
+            // tenant's object differs: this one does.
+            let mut text = text;
+            for o in objects.iter().filter(|o| !o.partner()) {
+                let found = report.items.iter().find_map(|i| match i {
+                    Item::Provided {
+                        place: at,
+                        key,
+                        value,
+                        by,
+                        locked,
+                        ..
+                    } if at.folder == place.folder
+                        && at.collection == o.collection
+                        && key.object.name.as_deref() == Some(o.name.as_str()) =>
+                    {
+                        Some((value, by, *locked))
+                    }
+                    _ => None,
+                });
+                if let Some((value, by, locked)) = found {
+                    text.push_str(&format!(
+                        ". The converted `{}` (-) against the tenant's (+), from {}:\n{}",
+                        printable(&o.name),
+                        diff::provided_by(by, locked),
+                        diff::provided_diff(o.collection, value, by).trim_end()
+                    ));
+                }
+            }
+            settings.push((text, false));
+            continue;
+        }
+        if rule && !*same {
+            let from = diff::provided_by(by, *locked);
+            let text = format!(
+                "{}/{}: the rule `{}`, which {from} holds with other content; the tenant \
+                 evaluates that rule above this folder's own rules, and the converted rule is \
+                 not created, so its policy is not in the tenant (--override-inherited creates \
+                 it in this folder, below that rule, which still matches first; whether the API \
+                 takes a rule of a name that a snippet or a folder above holds was not tried). \
+                 The converted rule (-) against the tenant's (+):\n{}",
+                printable(&place.folder),
+                place.collection,
+                printable(key.object.name.as_deref().unwrap_or_default()),
+                diff::provided_diff(place.collection, value, by).trim_end()
+            );
+            settings.push((text, false));
+            continue;
+        }
+        // A rule of a folder above (20 and up) is no rule of a snippet.
+        let kind = match (rule, by["snippet"] == Value::Null) {
+            (true, true) => kind + 20,
+            (true, false) => kind + 10,
+            (false, _) => kind,
+        };
+        let entry = found
+            .entry((place.folder.as_str(), place.collection, kind))
+            .or_default();
+        entry.0.push(key.object.name.clone().unwrap_or_default());
+        entry.1.insert(by_collection);
+    }
+    let mut notes = settings;
+    for ((folder, collection, kind), (names, partners)) in found {
+        let n = names.len();
+        let mut shown_names: Vec<String> = names
+            .iter()
+            .take(3)
+            .map(|n| format!("`{}`", printable(n)))
+            .collect();
+        if n > 3 {
+            shown_names.push(format!("and {} more", n - 3));
+        }
+        let names = shown_names.join(", ");
+        let subject = format!(
+            "{}/{collection}: {n} object(s) ({names})",
+            printable(folder)
+        );
+        let text = match kind {
+            10 | 13 => format!(
+                "{subject} that a snippet attached to this folder or a folder above already holds \
+                 with the same content, above this folder's own rules and in the same order, so \
+                 the tenant already evaluates them there; not created{}",
+                match kind {
+                    13 =>
+                        ", and that snippet is predefined or read-only, so its rules can change \
+                           with content updates",
+                    _ => "",
+                }
+            ),
+            20 => format!(
+                "{subject} that a folder above already holds with the same content, above this \
+                 folder's own rules and in the same order, so the tenant already evaluates them \
+                 there; not created"
+            ),
+            0 => format!(
+                "{subject} that the tenant already has in this folder, defined in a folder \
+                 above or in a snippet, with the same content; not created"
+            ),
+            1 if inherited == Inherited::Use => format!(
+                "{subject} that the tenant has in this folder from a folder above or a snippet \
+                 with other content; not created, and what names them uses the tenant's object \
+                 (--use-inherited)"
+            ),
+            1 => format!(
+                "{subject} that the tenant has in this folder from a folder above or a snippet \
+                 with other content; creating them here would override those, so they are not \
+                 created (--override-inherited creates them, --use-inherited plans what names \
+                 them with the tenant's object), and what names them is held back"
+            ),
+            3 => format!(
+                "{subject} that the tenant already has in this folder from a predefined or \
+                 read-only snippet with the same content; not created, and that content can \
+                 change with content updates"
+            ),
+            4 if inherited == Inherited::Use => format!(
+                "{subject} that the tenant has in this folder from a predefined or read-only \
+                 snippet with other content; not created, and what names them uses the tenant's \
+                 object (--use-inherited), whose content can change with content updates"
+            ),
+            4 => format!(
+                "{subject} that the tenant has in this folder from a predefined or read-only \
+                 snippet with other content, which can change with content updates; creating \
+                 them here would override those, so they are not created (--override-inherited \
+                 creates them, --use-inherited plans what names them with the tenant's object), \
+                 and what names them is held back"
+            ),
+            _ => {
+                let partners: Vec<&str> = partners.into_iter().collect();
+                format!(
+                    "{subject} whose name the tenant lists in this folder in {} from a folder \
+                     above or a snippet; the API refuses a name that the other collection holds \
+                     in the same folder, and across folders this was not tried, so {shown} \
+                     gets no create for them, and what names them is held back",
+                    partners.join(", ")
+                )
+            }
+        };
+        notes.push((text, kind == 0 || kind == 10 || kind == 20));
+    }
+    notes
+}

@@ -329,3 +329,96 @@ fn follow_attachments(
     }
     gone
 }
+
+pub(super) type Listing = Vec<(ObjectKey, Value)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::import) enum Kind {
+    Create,
+    Update,
+    Delete,
+}
+
+/// An operation before the plan is put in order.
+pub(super) struct Pending {
+    /// Collection index, folder index, and name: the order when no
+    /// reference says otherwise.
+    /// Collection rank, folder index, place in the snapshot's rulebase (for
+    /// a create in a rulebase without a move request, else 0), and name.
+    pub(super) rank: (usize, usize, usize, String),
+    pub(super) kind: Kind,
+    pub(super) key: ObjectKey,
+    pub(super) op: Op,
+    /// For a create or update the snapshot's object, for a delete the
+    /// tenant's. Its references decide the order.
+    pub(super) value: Value,
+    /// For a delete in a collection with a deferrable reference: the
+    /// tenant's object as an update would send it, when an update can
+    /// carry it. A loop of deletes is broken by sending it without the
+    /// entries that form the loop.
+    pub(super) sent: Option<Value>,
+    /// For a create whose value another object of the tenant holds
+    /// (`Collection::unique_in_line`) while this plan deletes that object:
+    /// the folder and name of that object, whose delete is sent right
+    /// before this create, and the note for the case that it cannot be.
+    pub(super) after_delete: Option<(String, String, String)>,
+}
+
+/// The key of `value` in the planner's listing of `container`.
+pub(super) fn key_in(collection: &str, value: &Value, container: &str) -> ObjectKey {
+    home_key(ObjectKey::keyed(collection, value, container))
+}
+
+/// The listing of one collection of a folder; empty when there is none.
+pub(super) fn listed<'a>(
+    state: &'a BTreeMap<Place, Listing>,
+    folder: &str,
+    collection: &'static str,
+) -> &'a [(ObjectKey, Value)] {
+    state
+        .get(&(folder.to_string(), collection))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The named objects of every listing, by folder, collection, and name. A
+/// place the tenant did not list has no entry.
+pub(super) type Names<'a> =
+    BTreeMap<&'a str, BTreeMap<&'static str, BTreeMap<&'a str, Vec<&'a ObjectKey>>>>;
+
+pub(super) fn names_of(state: &BTreeMap<Place, Listing>) -> Names<'_> {
+    let mut names = Names::new();
+    for ((folder, collection), listing) in state {
+        let here = names
+            .entry(folder.as_str())
+            .or_default()
+            .entry(*collection)
+            .or_default();
+        for (key, _) in listing {
+            if let Some(name) = key.name.as_deref() {
+                here.entry(name).or_default().push(key);
+            }
+        }
+    }
+    names
+}
+
+/// True when the tenant listed `collection` for `folder`.
+pub(super) fn has_listing(names: &Names, folder: &str, collection: &str) -> bool {
+    names
+        .get(folder)
+        .is_some_and(|here| here.contains_key(collection))
+}
+
+/// The objects called `name` that `folder` lists in `collection`.
+pub(super) fn named<'n, 'a>(
+    names: &'n Names<'a>,
+    folder: &str,
+    collection: &str,
+    name: &str,
+) -> &'n [&'a ObjectKey] {
+    names
+        .get(folder)
+        .and_then(|here| here.get(collection))
+        .and_then(|here| here.get(name))
+        .map_or(&[], Vec::as_slice)
+}
