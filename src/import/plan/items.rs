@@ -270,6 +270,21 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             tenant: None,
         };
         let label = target_label(&at);
+        // Some collections know a folder only by the name the folders
+        // listing gives it (`Prisma Access` for `Shared`): a create with the
+        // config name is refused and one with the listed name is accepted
+        // (seen live). The body of a write there carries the listed name,
+        // and the plan prints it that way.
+        let sent_folder = match c.listed_folder_name && !in_snippet {
+            true => self
+                .pass
+                .inp
+                .live
+                .manifest()
+                .folder(&place.folder)
+                .and_then(|f| f.listed_as.clone()),
+            false => None,
+        };
         Some(Subject {
             item,
             place,
@@ -283,6 +298,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             c,
             at,
             label,
+            sent_folder,
         })
     }
 
@@ -831,34 +847,42 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// Builds the operation of an object that is planned and adds it to the
     /// pending operations, or notes why it is not planned.
     fn write(&self, s: Subject<'r>, found: &mut Found<'r>, st: &mut PassState) -> Result<()> {
-        let Subject {
-            item,
-            place,
-            key,
-            kind,
-            in_snippet,
-            folder_key,
-            object,
-            name,
-            c_index,
-            c,
-            at,
-            label,
-        } = s;
-        let live = self.pass.inp.live;
-        let snap = self.pass.inp.snap;
+        let mut sent_old: Option<Value> = None;
+        let mut after_delete: Option<(String, String, String)> = None;
+        let (op, value) = match s.item {
+            Item::Added { value, .. } => {
+                let Some((op, holder)) = self.create(&s, value, found, st)? else {
+                    return Ok(());
+                };
+                after_delete = holder;
+                (op, value)
+            }
+            Item::Modified { before, after, .. } => {
+                let Some(op) = self.update(&s, before, after, st)? else {
+                    return Ok(());
+                };
+                (op, after)
+            }
+            Item::Deleted { value, .. } => {
+                let Some((op, sent)) = self.delete(&s, value, st) else {
+                    return Ok(());
+                };
+                sent_old = sent;
+                (op, value)
+            }
+            _ => unreachable!("only adds, changes, and deletes reach this point"),
+        };
+        self.push(s, op, value, (sent_old, after_delete), found)
+    }
+
+    /// The id an update or a delete names its object by, or a problem. Only
+    /// a collection that is addressed by id needs one.
+    fn id(&self, s: &Subject, problems: &mut Vec<String>, verb: &str) -> Option<String> {
+        let object = &s.object;
+        let c = s.c;
+        let label = &s.label;
         let ids = self.pass.inp.ids;
-        let held_back = self.pass.inp.held_back;
-        let cx = self.pass.cx;
-        let unmatched_entries = &self.indexes.unmatched_entries;
-        let doomed = &self.indexes.doomed;
-        let updated_to = &self.indexes.updated_to;
-        let planned = &mut found.planned;
-        let pending = &mut found.pending;
-        let other_rulebase = &mut found.other_rulebase;
-        let snapshot_order = &mut found.snapshot_order;
-        // Only a collection that is addressed by id needs one.
-        let id = |problems: &mut Vec<String>, verb: &str| match ids.get(c.name, &id_key(&object)) {
+        match ids.get(c.name, &id_key(object)) {
             _ if c.address != Address::Id && !(c.delete_by_id && verb == "delete") => {
                 Some(String::new())
             }
@@ -881,485 +905,613 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 ));
                 None
             }
+        }
+    }
+
+    /// Builds the create of an added object. `None` when it is not planned,
+    /// with a note. Next to the operation it gives the holder of a value
+    /// the object needs, when the delete of that holder goes first.
+    fn create(
+        &self,
+        s: &Subject,
+        value: &Value,
+        found: &mut Found,
+        st: &mut PassState,
+    ) -> Result<Option<(Op, Option<AfterDelete>)>> {
+        if !self.creatable(s, value, found, st)? {
+            return Ok(None);
+        }
+        let Some(after_delete) = self.unique_value(s, value, st)? else {
+            return Ok(None);
         };
-        let stub_note = |verb: &str| {
-            format!(
-                "{label}: the snapshot holds this rule without its content (no `{}`), so it \
-                 is not {verb}",
-                c.content_key.unwrap_or_default()
-            )
+        let this = (s.folder_key.clone(), s.c.name, s.name.clone());
+        let c = s.c;
+        let label = &s.label;
+        let as_sent = |body: Value| s.as_sent(body);
+        let unwritable = |body: &Value| s.unwritable(body);
+        let Some(mut body) = body(c, value) else {
+            st.note_once(format!(
+                "{label}: an object of the predefined catalog (`snippet: {}`), which \
+                 scmuggler never writes; not planned",
+                crate::scope::PREDEFINED_SNIPPET
+            ));
+            return Ok(None);
         };
-        // Some collections know a folder only by the name the folders
-        // listing gives it (`Prisma Access` for `Shared`): a create with the
-        // config name is refused and one with the listed name is accepted
-        // (seen live). The body of a write there carries the listed name,
-        // and the plan prints it that way.
-        let sent_folder = match c.listed_folder_name && !in_snippet {
-            true => live
-                .manifest()
-                .folder(&place.folder)
-                .and_then(|f| f.listed_as.clone()),
-            false => None,
-        };
-        // The plan prints the body the request carries, so a collection
-        // that takes the folder in the query or nowhere has none in it.
-        let as_sent = |mut body: Value| {
-            if let Some(fields) = body.as_object_mut() {
-                match (c.folder_in, &sent_folder) {
-                    (FolderIn::Body, Some(listed)) => {
-                        fields.insert("folder".to_string(), Value::from(listed.as_str()));
-                    }
-                    (FolderIn::Body, None) => {}
-                    (FolderIn::Query | FolderIn::Nowhere, _) => {
-                        fields.remove("folder");
-                    }
+        // A secret the API never gives out (the password of a
+        // local user): a new object gets a fresh one, which an
+        // apply writes to a file before it sends anything.
+        // Whatever the snapshot holds there is never used: a text
+        // in the form of a made password that someone typed into
+        // a file is no password of this run.
+        if let (Some(key), Some(fields)) = (c.new_secret, body.as_object_mut()) {
+            fields.insert(key.to_string(), Value::from(fresh_password()));
+        }
+        // What the server assigns to an object of its own tenant is
+        // no part of a new object.
+        if let Some(fields) = body.as_object_mut() {
+            for key in c.server_kept {
+                fields.remove(*key);
+            }
+        }
+        if let Some(note) = unwritable(&body) {
+            st.note_once(note);
+            // What names it is left out too, and says why.
+            let why = match c.holds_unsendable_secret(&body) {
+                true => "it holds a secret the snapshot does not have in a form that can be sent",
+                false => "a write request cannot carry it",
+            };
+            st.not_created.insert(this, why.to_string());
+            return Ok(None);
+        }
+        let body = as_sent(body);
+        Ok(Some((
+            Op::Create {
+                at: s.at.clone(),
+                body,
+            },
+            after_delete,
+        )))
+    }
+
+    /// The checks of a create that need no listing of the tenant: a rule
+    /// without content, a rule whose rulebase the snapshot does not say, and
+    /// an entry the server names. False when the create is not planned.
+    fn creatable(
+        &self,
+        s: &Subject,
+        value: &Value,
+        found: &mut Found,
+        st: &mut PassState,
+    ) -> Result<bool> {
+        let place = s.place;
+        let key = s.key;
+        let in_snippet = s.in_snippet;
+        let c = s.c;
+        let label = &s.label;
+        let snap = self.pass.inp.snap;
+        let other_rulebase = &mut found.other_rulebase;
+        let stub_note = |verb: &str| s.stub_note(verb);
+        if is_stub(c, value) {
+            st.note_once(stub_note("created"));
+            return Ok(false);
+        }
+        // A snapshot that an older version converted can hold
+        // config in a place no request stores (the decryption
+        // exclusions inside the decryption settings). The create
+        // goes out without it, and the plan says so.
+        if snap.manifest().converted_from.is_some() {
+            for key in c.strip.iter().filter(|k| k.contains('.')) {
+                if snapshot::holds_strip_key(value, key) {
+                    st.note_once(format!(
+                        "{label}: its `{key}` is not written, because a request does \
+                         not store it. This snapshot was converted by an older \
+                         version of scmuggler; convert the Panorama config again to \
+                         get that config as objects of its own"
+                    ));
                 }
             }
-            body
+        }
+        // A snippet has one list of rules per rulebase path.
+        if let Some((own, other)) = rulebases(c).filter(|_| !in_snippet) {
+            let marked = value.get("position").and_then(Value::as_str);
+            if marked.is_some_and(|p| p != own) {
+                st.note_once(format!(
+                    "{label}: the snapshot holds this rule with `position: {}` in the \
+                     file of the {own} rulebase (an export from before roadmap item 9 \
+                     wrote a merged listing into both files), so it is not created",
+                    printable(marked.unwrap_or_default())
+                ));
+                return Ok(false);
+            }
+            // A rule is in one rulebase, so a copy without a
+            // `position` says nothing when the snapshot holds the
+            // rule in both files, whatever its manifest records.
+            // A copy that is marked for its own file is created.
+            let there = (place.folder.clone(), other);
+            if !other_rulebase.contains_key(&there) {
+                let keys = snap
+                    .listing(&place.folder, other)?
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|v| {
+                        let key = ObjectKey::keyed(other, v, &place.folder);
+                        (key, v.get("position").is_some())
+                    })
+                    .collect();
+                other_rulebase.insert(there.clone(), keys);
+            }
+            let twin = other_rulebase[&there].get(&key.object).copied();
+            if let (None, Some(twin_marked)) = (marked, twin) {
+                st.note_once(match twin_marked {
+                    false => format!(
+                        "{label}: {} holds this rule in both rulebase files (an export \
+                         from before the review fixes of roadmap item 9 wrote an \
+                         unmarked rule of a merged listing into both), so its rulebase \
+                         is not known; it is not created",
+                        snap.shown()
+                    ),
+                    true => format!(
+                        "{label}: {} holds this rule in both rulebase files, and only \
+                         the copy in the {other} file has a `position`, so this copy is \
+                         not created",
+                        snap.shown()
+                    ),
+                });
+                return Ok(false);
+            }
+        }
+        if c.server_named {
+            st.note_once(format!(
+                "{label}: the API gives a new entry of this collection a name of its \
+                 own, so a create would add an entry under another name with every \
+                 run; not planned (create it by hand; an entry the tenant holds with \
+                 the same content under any name counts as this one)"
+            ));
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// A folder this plan creates starts with what the first
+    /// folder above it that the tenant has lists.
+    /// Gives what the tenant lists in the collection for the object's line,
+    /// for a collection with a value the API takes once along a line.
+    fn line_listing(&self, s: &Subject, st: &mut PassState) -> Result<Vec<Value>> {
+        let folder_key = &s.folder_key;
+        let c = s.c;
+        let live = self.pass.inp.live;
+        let cx = self.pass.cx;
+        Ok(match c.unique_in_line.is_empty() {
+            true => Vec::new(),
+            false => {
+                let mut listed_in = folder_key.clone();
+                let mut steps = 0;
+                while let Some((_, parent)) = cx
+                    .new_folders
+                    .iter()
+                    .find(|(n, _)| *n == listed_in)
+                    .filter(|_| steps <= cx.new_folders.len())
+                {
+                    listed_in = parent.clone();
+                    steps += 1;
+                }
+                // The import pull reads that folder. A side that
+                // lacks its listing cannot say whether the value is
+                // taken, and the create must not pass as checked.
+                let listing = listing_of(live, &listed_in, c.name)?;
+                // A snippet has no line above it, and one the
+                // plan creates holds nothing.
+                if listing.is_none() && snippet_of(&listed_in).is_none() {
+                    st.note_once(format!(
+                        "{}/{}: {} holds no listing of it, so whether an object there \
+                         already holds the `{}` of a {} this plan creates below it was \
+                         not checked (the API takes that value once along a folder's \
+                         line); the creates stay planned",
+                        shown_container(&listed_in),
+                        c.name,
+                        live.shown(),
+                        c.unique_in_line.join("`, `"),
+                        c.name
+                    ));
+                }
+                listing.unwrap_or_default()
+            }
+        })
+    }
+
+    /// A value the API takes once along a folder's line (the
+    /// port of an interface): a create is refused while another
+    /// object the folder lists holds it (seen live).
+    /// `None` when the create is not planned for that; else the holder whose
+    /// delete this plan sends right before the create, when there is one.
+    fn unique_value(
+        &self,
+        s: &Subject,
+        value: &Value,
+        st: &mut PassState,
+    ) -> Result<Option<Option<AfterDelete>>> {
+        let place = s.place;
+        let folder_key = &s.folder_key;
+        let name = &s.name;
+        let c = s.c;
+        let label = &s.label;
+        let held_back = self.pass.inp.held_back;
+        let doomed = &self.indexes.doomed;
+        let updated_to = &self.indexes.updated_to;
+        let tenant_listing = self.line_listing(s, st)?;
+        let mut after_delete: Option<AfterDelete> = None;
+        let mut swapped: Option<(String, String)> = None;
+        let mut holds = String::new();
+        let taken = c.unique_in_line.iter().find_map(|key| {
+            let wanted = value.get(key).and_then(Value::as_str)?;
+            let holder = tenant_listing.iter().find(|v| {
+                v.get(key).and_then(Value::as_str) == Some(wanted)
+                    && c.key_of(v).is_some_and(|other| other != *name)
+            })?;
+            let place = match (holder.get("snippet"), holder.get("folder")) {
+                (Some(Value::String(snippet)), _) => {
+                    format!("snippet {}", printable(snippet))
+                }
+                (_, Some(Value::String(folder))) => format!("folder {}", printable(folder)),
+                _ => format!("folder {}", printable(&place.folder)),
+            };
+            // The holder may be an object this plan deletes.
+            let home = match (holder.get("snippet"), holder.get("folder")) {
+                (None, Some(Value::String(folder))) => Some(folder.as_str()),
+                _ => None,
+            };
+            let held_as = c.key_of(holder).unwrap_or_default();
+            let mut freed = "";
+            if let Some(home) = home {
+                let at = (c.name, home, held_as.as_str());
+                if doomed.contains(&at) {
+                    swapped = Some((home.to_string(), held_as.clone()));
+                }
+                let moves_off = updated_to
+                    .get(&at)
+                    .is_some_and(|after| after.get(key).and_then(Value::as_str) != Some(wanted));
+                if moves_off {
+                    freed = "; this plan updates that object to another value, but \
+                             that update is not sent before this create, so run the \
+                             import again once it has applied";
+                }
+            }
+            let holder = format!("the tenant's {}/{} ({place})", c.name, printable(&held_as));
+            holds = format!("{holder} holds its `{key}` `{}`", printable(wanted));
+            Some(format!(
+                "{label}: {holder} holds the `{key}` `{}`, and the API takes that value \
+                 once along a folder's line (seen live: `is already in use`); not \
+                 planned. What names this object through a reference field is left out \
+                 of the plan too, each with its own note. To reconcile the names, use \
+                 the tenant's name in the snapshot, or rename the tenant's object{freed}",
+                printable(wanted)
+            ))
+        });
+        let this = (folder_key.clone(), c.name, name.clone());
+        let swapped = swapped.filter(|_| !held_back.no_swap.contains(&this));
+        match (taken, swapped) {
+            (Some(note), Some((home, held_as))) => {
+                after_delete = Some((home, held_as, note));
+            }
+            (Some(note), None) => {
+                st.note_once(note);
+                st.not_created.insert(this, holds);
+                return Ok(None);
+            }
+            (None, _) => {}
+        }
+        Ok(Some(after_delete))
+    }
+
+    /// Builds the update of a changed object. `None` when it is not planned,
+    /// with a note.
+    fn update(
+        &self,
+        s: &Subject,
+        before: &Value,
+        after: &Value,
+        st: &mut PassState,
+    ) -> Result<Option<Op>> {
+        let Some((old, new)) = self.update_bodies(s, before, after, st) else {
+            return Ok(None);
         };
-        let unwritable = |body: &Value| {
-            if c.holds_unsendable_secret(body) {
-                return Some(format!(
-                    "{label}: it holds a secret that the snapshot does not have in a form that \
-                     can be sent, so a write would be incomplete; not planned (create or change \
-                     it by hand)"
+        if self.value_taken(s, before, after, st)? {
+            return Ok(None);
+        }
+        let c = s.c;
+        let at = &s.at;
+        let label = &s.label;
+        let id = |problems: &mut Vec<String>, verb: &str| self.id(s, problems, verb);
+        let as_sent = |body: Value| s.as_sent(body);
+        let Some(id) = id(&mut st.problems, "update") else {
+            return Ok(None);
+        };
+        // The key is left out of the body when the snapshot's list is
+        // empty. The API stored an empty list for such a PUT, but it
+        // was never seen to clear a list that holds entries.
+        for key in c.unsent_when_empty {
+            let listed = |v: &Value| match v.get(key) {
+                Some(Value::Array(entries)) => Some(entries.is_empty()),
+                _ => None,
+            };
+            if listed(before) == Some(false) && listed(after) != Some(false) {
+                st.note_once(format!(
+                    "{label}: the snapshot's `{key}` is empty or absent and the \
+                     tenant's is not; the update leaves the key out, because the API \
+                     refuses an empty list there, and expects that to clear the list, \
+                     which was never seen against a tenant (check the tenant afterwards)"
                 ));
             }
-            client::write_refusal_in(c, container_of(&at.folder), body).map(|why| {
-                format!("{label}: a write request cannot carry this object ({why}); not planned")
-            })
+        }
+        // A key the request sends that the tenant holds and the
+        // snapshot lacks is left out of the request. What the API
+        // does with the tenant's value then was never seen.
+        for (key, _) in c.only_sends {
+            if old.get(key).is_some() && new.get(key).is_none() {
+                st.note_once(format!(
+                    "{label}: the snapshot has no `{key}` and the tenant has one; the \
+                     update leaves the key out, and whether the API then clears it or \
+                     refuses the request was never seen against a tenant (check the \
+                     tenant afterwards)"
+                ));
+            }
+        }
+        let op = Op::Update {
+            at: at.clone(),
+            id,
+            before: as_sent(old),
+            body: as_sent(new),
         };
+        Ok(Some(op))
+    }
+
+    /// The bodies of an update as the tenant has the object and as the
+    /// snapshot has it. `None` when the update is not planned: a rule without
+    /// content, a difference no write sends, a body no request carries, a
+    /// secret the update would remove, or a collection without an update.
+    fn update_bodies(
+        &self,
+        s: &Subject,
+        before: &Value,
+        after: &Value,
+        st: &mut PassState,
+    ) -> Option<(Value, Value)> {
+        let c = s.c;
+        let label = &s.label;
+        let stub_note = |verb: &str| s.stub_note(verb);
+        let unwritable = |body: &Value| s.unwritable(body);
+        if is_stub(c, after) {
+            st.note_once(stub_note("updated"));
+            return None;
+        }
+        let (Some(old), Some(mut new)) = (body(c, before), body(c, after)) else {
+            st.note_once(format!(
+                "{label}: an object of the predefined catalog (`snippet: {}`), which \
+                 scmuggler never writes; not planned",
+                crate::scope::PREDEFINED_SNIPPET
+            ));
+            return None;
+        };
+        // A key the server assigns and an update must carry (seen
+        // live for the SPN names of a bandwidth allocation) goes
+        // out as the tenant has it, whatever the snapshot holds.
+        if let Some(fields) = new.as_object_mut() {
+            for key in c.server_kept {
+                match old.get(key) {
+                    Some(theirs) => fields.insert(key.to_string(), theirs.clone()),
+                    None => fields.remove(*key),
+                };
+            }
+        }
+        if old == new {
+            let empties = c
+                .unsent_when_empty
+                .iter()
+                .map(|k| format!("{k} (when empty)"));
+            let left_out: Vec<String> = NOT_WRITTEN
+                .iter()
+                .chain(snapshot::STRIP_KEYS)
+                .chain(c.strip)
+                .chain(c.server_kept)
+                .map(|k| k.to_string())
+                .chain(empties)
+                .chain(
+                    c.unsent_words
+                        .iter()
+                        .map(|(k, word)| format!("{k} (when it is `{word}` alone)")),
+                )
+                .chain(c.sent_entries.map(|(path, names, what)| {
+                    format!("the {what} under {path} but {}", names.join(", "))
+                }))
+                .chain((!c.only_sends.is_empty()).then(|| {
+                    let sent: Vec<&str> = c.only_sends.iter().map(|(k, _)| *k).collect();
+                    format!("every field but {}", sent.join(", "))
+                }))
+                .collect();
+            st.note_once(format!(
+                "{label}: differs only in fields a write does not send ({}){}; not \
+                 planned",
+                left_out.join(", "),
+                match c.sets.is_empty() {
+                    true => "",
+                    false => " or in the order of set members",
+                }
+            ));
+            return None;
+        }
+        if let Some(note) = unwritable(&new) {
+            st.note_once(note);
+            return None;
+        }
+        // An update is a PUT of the whole object, so a body without
+        // the secret would remove the one the tenant holds.
+        // An import of a certificate leaves the key as it is.
+        if c.keyed.is_none() && c.holds_unsendable_secret(&old) {
+            st.note_once(format!(
+                "{label}: the tenant's object holds a secret and the snapshot's does \
+                 not, so an update would remove it; not planned (change it by hand)"
+            ));
+            return None;
+        }
+        if let Some(why) = c.no_update {
+            st.note_once(format!("{label}: it differs, and {why}; not planned"));
+            return None;
+        }
+        Some((old, new))
+    }
+
+    /// True when the update gives the object a value that another object of
+    /// its line holds, which the API takes once; the update is then noted and
+    /// not planned.
+    fn value_taken(
+        &self,
+        s: &Subject,
+        before: &Value,
+        after: &Value,
+        st: &mut PassState,
+    ) -> Result<bool> {
+        let place = s.place;
+        let in_snippet = s.in_snippet;
+        let folder_key = &s.folder_key;
+        let name = &s.name;
+        let c = s.c;
+        let label = &s.label;
+        let live = self.pass.inp.live;
+        // The value the API takes once along a folder's line: an
+        // update onto a value another object of the line holds is
+        // taken to be refused as a create is (the create was seen).
+        if !in_snippet && !c.unique_in_line.is_empty() {
+            let listing = listing_of(live, folder_key, c.name)?.unwrap_or_default();
+            let taken = c.unique_in_line.iter().find_map(|key| {
+                let wanted = after.get(key).and_then(Value::as_str)?;
+                if before.get(key).and_then(Value::as_str) == Some(wanted) {
+                    return None;
+                }
+                let holder = listing.iter().find(|v| {
+                    v.get(key).and_then(Value::as_str) == Some(wanted)
+                        && c.key_of(v).is_some_and(|other| other != *name)
+                })?;
+                let held_as = c.key_of(holder).unwrap_or_default();
+                let place = match holder.get("folder") {
+                    Some(Value::String(folder)) => printable(folder),
+                    _ => printable(&place.folder),
+                };
+                Some((key, wanted.to_string(), held_as, place))
+            });
+            if let Some((key, wanted, held_as, home)) = taken {
+                st.note_once(format!(
+                    "{label}: the snapshot gives it the `{key}` `{}`, which the \
+                     tenant's {}/{} (folder {home}) holds, and the API takes that value \
+                     once along a folder's line; the update is not planned (free the \
+                     value in the tenant first, or run the import again once this \
+                     plan has freed it)",
+                    printable(&wanted),
+                    c.name,
+                    printable(&held_as)
+                ));
+                st.not_updated.insert(
+                    label.clone(),
+                    format!(
+                        "its `{key}` `{}` is held by {}/{}",
+                        printable(&wanted),
+                        c.name,
+                        printable(&held_as)
+                    ),
+                );
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Builds the delete of an object the snapshot lacks. `None` when it is
+    /// not planned. Next to the operation it gives the object as an update
+    /// would send it, for a collection whose delete loops can be broken.
+    fn delete(
+        &self,
+        s: &Subject,
+        value: &Value,
+        st: &mut PassState,
+    ) -> Option<(Op, Option<Value>)> {
         let mut sent_old: Option<Value> = None;
-        let mut after_delete: Option<(String, String, String)> = None;
-        let (op, value) = match item {
-            Item::Added { value, .. } => {
-                if is_stub(c, value) {
-                    st.note_once(stub_note("created"));
-                    return Ok(());
-                }
-                // A snapshot that an older version converted can hold
-                // config in a place no request stores (the decryption
-                // exclusions inside the decryption settings). The create
-                // goes out without it, and the plan says so.
-                if snap.manifest().converted_from.is_some() {
-                    for key in c.strip.iter().filter(|k| k.contains('.')) {
-                        if snapshot::holds_strip_key(value, key) {
-                            st.note_once(format!(
-                                "{label}: its `{key}` is not written, because a request does \
-                                 not store it. This snapshot was converted by an older \
-                                 version of scmuggler; convert the Panorama config again to \
-                                 get that config as objects of its own"
-                            ));
-                        }
-                    }
-                }
-                // A snippet has one list of rules per rulebase path.
-                if let Some((own, other)) = rulebases(c).filter(|_| !in_snippet) {
-                    let marked = value.get("position").and_then(Value::as_str);
-                    if marked.is_some_and(|p| p != own) {
-                        st.note_once(format!(
-                            "{label}: the snapshot holds this rule with `position: {}` in the \
-                             file of the {own} rulebase (an export from before roadmap item 9 \
-                             wrote a merged listing into both files), so it is not created",
-                            printable(marked.unwrap_or_default())
-                        ));
-                        return Ok(());
-                    }
-                    // A rule is in one rulebase, so a copy without a
-                    // `position` says nothing when the snapshot holds the
-                    // rule in both files, whatever its manifest records.
-                    // A copy that is marked for its own file is created.
-                    let there = (place.folder.clone(), other);
-                    if !other_rulebase.contains_key(&there) {
-                        let keys = snap
-                            .listing(&place.folder, other)?
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|v| {
-                                let key = ObjectKey::keyed(other, v, &place.folder);
-                                (key, v.get("position").is_some())
-                            })
-                            .collect();
-                        other_rulebase.insert(there.clone(), keys);
-                    }
-                    let twin = other_rulebase[&there].get(&key.object).copied();
-                    if let (None, Some(twin_marked)) = (marked, twin) {
-                        st.note_once(match twin_marked {
-                            false => format!(
-                                "{label}: {} holds this rule in both rulebase files (an export \
-                                 from before the review fixes of roadmap item 9 wrote an \
-                                 unmarked rule of a merged listing into both), so its rulebase \
-                                 is not known; it is not created",
-                                snap.shown()
-                            ),
-                            true => format!(
-                                "{label}: {} holds this rule in both rulebase files, and only \
-                                 the copy in the {other} file has a `position`, so this copy is \
-                                 not created",
-                                snap.shown()
-                            ),
-                        });
-                        return Ok(());
-                    }
-                }
-                if c.server_named {
-                    st.note_once(format!(
-                        "{label}: the API gives a new entry of this collection a name of its \
-                         own, so a create would add an entry under another name with every \
-                         run; not planned (create it by hand; an entry the tenant holds with \
-                         the same content under any name counts as this one)"
-                    ));
-                    return Ok(());
-                }
-                // A value the API takes once along a folder's line (the
-                // port of an interface): a create is refused while another
-                // object the folder lists holds it (seen live).
-                // A folder this plan creates starts with what the first
-                // folder above it that the tenant has lists.
-                let tenant_listing = match c.unique_in_line.is_empty() {
-                    true => Vec::new(),
-                    false => {
-                        let mut listed_in = folder_key.clone();
-                        let mut steps = 0;
-                        while let Some((_, parent)) = cx
-                            .new_folders
-                            .iter()
-                            .find(|(n, _)| *n == listed_in)
-                            .filter(|_| steps <= cx.new_folders.len())
-                        {
-                            listed_in = parent.clone();
-                            steps += 1;
-                        }
-                        // The import pull reads that folder. A side that
-                        // lacks its listing cannot say whether the value is
-                        // taken, and the create must not pass as checked.
-                        let listing = listing_of(live, &listed_in, c.name)?;
-                        // A snippet has no line above it, and one the
-                        // plan creates holds nothing.
-                        if listing.is_none() && snippet_of(&listed_in).is_none() {
-                            st.note_once(format!(
-                                "{}/{}: {} holds no listing of it, so whether an object there \
-                                 already holds the `{}` of a {} this plan creates below it was \
-                                 not checked (the API takes that value once along a folder's \
-                                 line); the creates stay planned",
-                                shown_container(&listed_in),
-                                c.name,
-                                live.shown(),
-                                c.unique_in_line.join("`, `"),
-                                c.name
-                            ));
-                        }
-                        listing.unwrap_or_default()
-                    }
-                };
-                let mut swapped: Option<(String, String)> = None;
-                let mut holds = String::new();
-                let taken = c.unique_in_line.iter().find_map(|key| {
-                    let wanted = value.get(key).and_then(Value::as_str)?;
-                    let holder = tenant_listing.iter().find(|v| {
-                        v.get(key).and_then(Value::as_str) == Some(wanted)
-                            && c.key_of(v).is_some_and(|other| other != name)
-                    })?;
-                    let place = match (holder.get("snippet"), holder.get("folder")) {
-                        (Some(Value::String(snippet)), _) => {
-                            format!("snippet {}", printable(snippet))
-                        }
-                        (_, Some(Value::String(folder))) => format!("folder {}", printable(folder)),
-                        _ => format!("folder {}", printable(&place.folder)),
-                    };
-                    // The holder may be an object this plan deletes.
-                    let home = match (holder.get("snippet"), holder.get("folder")) {
-                        (None, Some(Value::String(folder))) => Some(folder.as_str()),
-                        _ => None,
-                    };
-                    let held_as = c.key_of(holder).unwrap_or_default();
-                    let mut freed = "";
-                    if let Some(home) = home {
-                        let at = (c.name, home, held_as.as_str());
-                        if doomed.contains(&at) {
-                            swapped = Some((home.to_string(), held_as.clone()));
-                        }
-                        let moves_off = updated_to.get(&at).is_some_and(|after| {
-                            after.get(key).and_then(Value::as_str) != Some(wanted)
-                        });
-                        if moves_off {
-                            freed = "; this plan updates that object to another value, but \
-                                     that update is not sent before this create, so run the \
-                                     import again once it has applied";
-                        }
-                    }
-                    let holder =
-                        format!("the tenant's {}/{} ({place})", c.name, printable(&held_as));
-                    holds = format!("{holder} holds its `{key}` `{}`", printable(wanted));
-                    Some(format!(
-                        "{label}: {holder} holds the `{key}` `{}`, and the API takes that value \
-                         once along a folder's line (seen live: `is already in use`); not \
-                         planned. What names this object through a reference field is left out \
-                         of the plan too, each with its own note. To reconcile the names, use \
-                         the tenant's name in the snapshot, or rename the tenant's object{freed}",
-                        printable(wanted)
-                    ))
-                });
-                let this = (folder_key.clone(), c.name, name.clone());
-                let swapped = swapped.filter(|_| !held_back.no_swap.contains(&this));
-                match (taken, swapped) {
-                    (Some(note), Some((home, held_as))) => {
-                        after_delete = Some((home, held_as, note));
-                    }
-                    (Some(note), None) => {
-                        st.note_once(note);
-                        st.not_created.insert(this, holds);
-                        return Ok(());
-                    }
-                    (None, _) => {}
-                }
-                let Some(mut body) = body(c, value) else {
-                    st.note_once(format!(
-                        "{label}: an object of the predefined catalog (`snippet: {}`), which \
-                         scmuggler never writes; not planned",
-                        crate::scope::PREDEFINED_SNIPPET
-                    ));
-                    return Ok(());
-                };
-                // A secret the API never gives out (the password of a
-                // local user): a new object gets a fresh one, which an
-                // apply writes to a file before it sends anything.
-                // Whatever the snapshot holds there is never used: a text
-                // in the form of a made password that someone typed into
-                // a file is no password of this run.
-                if let (Some(key), Some(fields)) = (c.new_secret, body.as_object_mut()) {
-                    fields.insert(key.to_string(), Value::from(fresh_password()));
-                }
-                // What the server assigns to an object of its own tenant is
-                // no part of a new object.
-                if let Some(fields) = body.as_object_mut() {
-                    for key in c.server_kept {
-                        fields.remove(*key);
-                    }
-                }
-                if let Some(note) = unwritable(&body) {
-                    st.note_once(note);
-                    // What names it is left out too, and says why.
-                    let why = match c.holds_unsendable_secret(&body) {
-                        true => "it holds a secret the snapshot does not have in a form that can be sent",
-                        false => "a write request cannot carry it",
-                    };
-                    st.not_created.insert(this, why.to_string());
-                    return Ok(());
-                }
-                let body = as_sent(body);
-                (Op::Create { at, body }, value)
-            }
-            Item::Modified { before, after, .. } => {
-                if is_stub(c, after) {
-                    st.note_once(stub_note("updated"));
-                    return Ok(());
-                }
-                let (Some(old), Some(mut new)) = (body(c, before), body(c, after)) else {
-                    st.note_once(format!(
-                        "{label}: an object of the predefined catalog (`snippet: {}`), which \
-                         scmuggler never writes; not planned",
-                        crate::scope::PREDEFINED_SNIPPET
-                    ));
-                    return Ok(());
-                };
-                // A key the server assigns and an update must carry (seen
-                // live for the SPN names of a bandwidth allocation) goes
-                // out as the tenant has it, whatever the snapshot holds.
-                if let Some(fields) = new.as_object_mut() {
-                    for key in c.server_kept {
-                        match old.get(key) {
-                            Some(theirs) => fields.insert(key.to_string(), theirs.clone()),
-                            None => fields.remove(*key),
-                        };
-                    }
-                }
-                if old == new {
-                    let empties = c
-                        .unsent_when_empty
-                        .iter()
-                        .map(|k| format!("{k} (when empty)"));
-                    let left_out: Vec<String> = NOT_WRITTEN
-                        .iter()
-                        .chain(snapshot::STRIP_KEYS)
-                        .chain(c.strip)
-                        .chain(c.server_kept)
-                        .map(|k| k.to_string())
-                        .chain(empties)
-                        .chain(
-                            c.unsent_words
-                                .iter()
-                                .map(|(k, word)| format!("{k} (when it is `{word}` alone)")),
-                        )
-                        .chain(c.sent_entries.map(|(path, names, what)| {
-                            format!("the {what} under {path} but {}", names.join(", "))
-                        }))
-                        .chain((!c.only_sends.is_empty()).then(|| {
-                            let sent: Vec<&str> = c.only_sends.iter().map(|(k, _)| *k).collect();
-                            format!("every field but {}", sent.join(", "))
-                        }))
-                        .collect();
-                    st.note_once(format!(
-                        "{label}: differs only in fields a write does not send ({}){}; not \
-                         planned",
-                        left_out.join(", "),
-                        match c.sets.is_empty() {
-                            true => "",
-                            false => " or in the order of set members",
-                        }
-                    ));
-                    return Ok(());
-                }
-                if let Some(note) = unwritable(&new) {
-                    st.note_once(note);
-                    return Ok(());
-                }
-                // An update is a PUT of the whole object, so a body without
-                // the secret would remove the one the tenant holds.
-                // An import of a certificate leaves the key as it is.
-                if c.keyed.is_none() && c.holds_unsendable_secret(&old) {
-                    st.note_once(format!(
-                        "{label}: the tenant's object holds a secret and the snapshot's does \
-                         not, so an update would remove it; not planned (change it by hand)"
-                    ));
-                    return Ok(());
-                }
-                if let Some(why) = c.no_update {
-                    st.note_once(format!("{label}: it differs, and {why}; not planned"));
-                    return Ok(());
-                }
-                // The value the API takes once along a folder's line: an
-                // update onto a value another object of the line holds is
-                // taken to be refused as a create is (the create was seen).
-                if !in_snippet && !c.unique_in_line.is_empty() {
-                    let listing = listing_of(live, &folder_key, c.name)?.unwrap_or_default();
-                    let taken = c.unique_in_line.iter().find_map(|key| {
-                        let wanted = after.get(key).and_then(Value::as_str)?;
-                        if before.get(key).and_then(Value::as_str) == Some(wanted) {
-                            return None;
-                        }
-                        let holder = listing.iter().find(|v| {
-                            v.get(key).and_then(Value::as_str) == Some(wanted)
-                                && c.key_of(v).is_some_and(|other| other != name)
-                        })?;
-                        let held_as = c.key_of(holder).unwrap_or_default();
-                        let place = match holder.get("folder") {
-                            Some(Value::String(folder)) => printable(folder),
-                            _ => printable(&place.folder),
-                        };
-                        Some((key, wanted.to_string(), held_as, place))
-                    });
-                    if let Some((key, wanted, held_as, home)) = taken {
-                        st.note_once(format!(
-                            "{label}: the snapshot gives it the `{key}` `{}`, which the \
-                             tenant's {}/{} (folder {home}) holds, and the API takes that value \
-                             once along a folder's line; the update is not planned (free the \
-                             value in the tenant first, or run the import again once this \
-                             plan has freed it)",
-                            printable(&wanted),
-                            c.name,
-                            printable(&held_as)
-                        ));
-                        st.not_updated.insert(
-                            label.clone(),
-                            format!(
-                                "its `{key}` `{}` is held by {}/{}",
-                                printable(&wanted),
-                                c.name,
-                                printable(&held_as)
-                            ),
-                        );
-                        return Ok(());
-                    }
-                }
-                let Some(id) = id(&mut st.problems, "update") else {
-                    return Ok(());
-                };
-                // The key is left out of the body when the snapshot's list is
-                // empty. The API stored an empty list for such a PUT, but it
-                // was never seen to clear a list that holds entries.
-                for key in c.unsent_when_empty {
-                    let listed = |v: &Value| match v.get(key) {
-                        Some(Value::Array(entries)) => Some(entries.is_empty()),
-                        _ => None,
-                    };
-                    if listed(before) == Some(false) && listed(after) != Some(false) {
-                        st.note_once(format!(
-                            "{label}: the snapshot's `{key}` is empty or absent and the \
-                             tenant's is not; the update leaves the key out, because the API \
-                             refuses an empty list there, and expects that to clear the list, \
-                             which was never seen against a tenant (check the tenant afterwards)"
-                        ));
-                    }
-                }
-                // A key the request sends that the tenant holds and the
-                // snapshot lacks is left out of the request. What the API
-                // does with the tenant's value then was never seen.
-                for (key, _) in c.only_sends {
-                    if old.get(key).is_some() && new.get(key).is_none() {
-                        st.note_once(format!(
-                            "{label}: the snapshot has no `{key}` and the tenant has one; the \
-                             update leaves the key out, and whether the API then clears it or \
-                             refuses the request was never seen against a tenant (check the \
-                             tenant afterwards)"
-                        ));
-                    }
-                }
-                let op = Op::Update {
-                    at,
-                    id,
-                    before: as_sent(old),
-                    body: as_sent(new),
-                };
-                (op, after)
-            }
-            Item::Deleted { value, .. } => {
-                if c.server_named
-                    && unmatched_entries.contains(&(place.folder.as_str(), place.collection))
-                {
-                    st.note_once(format!(
-                        "{label}: {} does not hold this entry, but it holds one here that the \
-                         tenant lacks, and the API names a new entry itself, so this may be that \
-                         entry made by hand; not deleted (delete it by hand if it is not wanted)",
-                        snap.shown()
-                    ));
-                    return Ok(());
-                }
-                let Some(id) = id(&mut st.problems, "delete") else {
-                    return Ok(());
-                };
-                // A snapshot from before such settings were stored as a
-                // folder's own object may lack settings the tenant had
-                // then, so their absence says nothing.
-                if c.address == Address::Folder
-                    && snap.manifest().converted_from.is_none()
-                    && !snapshot::stores_own_settings(&snap.manifest().tool_version)
-                {
-                    st.note_once(format!(
-                        "{label}: {} was written by a version that did not store a folder's \
-                         own settings of this kind, so it does not say whether they are to go; \
-                         not deleted (export again, or delete them by hand)",
-                        snap.shown()
-                    ));
-                    return Ok(());
-                }
-                // Settings that their folder names are deleted by that
-                // folder's name, the listed one where the collection
-                // knows the folder by it. The operation carries it in
-                // place of an id.
-                let id = match (c.address, &sent_folder) {
-                    (Address::Folder, Some(listed)) => listed.clone(),
-                    _ => id,
-                };
-                if c.refs.iter().any(|r| r.deferrable) {
-                    sent_old = body(c, value)
-                        .filter(|old| c.writes == Writes::Allowed && unwritable(old).is_none())
-                        .map(as_sent);
-                }
-                (Op::Delete { at, id }, value)
-            }
-            _ => unreachable!("only adds, changes, and deletes reach this point"),
+        let place = s.place;
+        let c = s.c;
+        let label = &s.label;
+        let sent_folder = &s.sent_folder;
+        let snap = self.pass.inp.snap;
+        let unmatched_entries = &self.indexes.unmatched_entries;
+        let id = |problems: &mut Vec<String>, verb: &str| self.id(s, problems, verb);
+        let as_sent = |body: Value| s.as_sent(body);
+        let unwritable = |body: &Value| s.unwritable(body);
+        if c.server_named && unmatched_entries.contains(&(place.folder.as_str(), place.collection))
+        {
+            st.note_once(format!(
+                "{label}: {} does not hold this entry, but it holds one here that the \
+                 tenant lacks, and the API names a new entry itself, so this may be that \
+                 entry made by hand; not deleted (delete it by hand if it is not wanted)",
+                snap.shown()
+            ));
+            return None;
+        }
+        let id = id(&mut st.problems, "delete")?;
+        // A snapshot from before such settings were stored as a
+        // folder's own object may lack settings the tenant had
+        // then, so their absence says nothing.
+        if c.address == Address::Folder
+            && snap.manifest().converted_from.is_none()
+            && !snapshot::stores_own_settings(&snap.manifest().tool_version)
+        {
+            st.note_once(format!(
+                "{label}: {} was written by a version that did not store a folder's \
+                 own settings of this kind, so it does not say whether they are to go; \
+                 not deleted (export again, or delete them by hand)",
+                snap.shown()
+            ));
+            return None;
+        }
+        // Settings that their folder names are deleted by that
+        // folder's name, the listed one where the collection
+        // knows the folder by it. The operation carries it in
+        // place of an id.
+        let id = match (c.address, &sent_folder) {
+            (Address::Folder, Some(listed)) => listed.clone(),
+            _ => id,
         };
+        if c.refs.iter().any(|r| r.deferrable) {
+            sent_old = body(c, value)
+                .filter(|old| c.writes == Writes::Allowed && unwritable(old).is_none())
+                .map(as_sent);
+        }
+        Some((
+            Op::Delete {
+                at: s.at.clone(),
+                id,
+            },
+            sent_old,
+        ))
+    }
+
+    /// Ranks an operation and adds it to the pending ones.
+    fn push(
+        &self,
+        s: Subject,
+        op: Op,
+        value: &Value,
+        (sent_old, after_delete): (Option<Value>, Option<AfterDelete>),
+        found: &mut Found,
+    ) -> Result<()> {
+        let Subject {
+            kind,
+            folder_key,
+            object,
+            name,
+            c_index,
+            c,
+            ..
+        } = s;
+        let (snap, cx) = (self.pass.inp.snap, self.pass.cx);
+        let (planned, pending) = (&mut found.planned, &mut found.pending);
+        let snapshot_order = &mut found.snapshot_order;
         // A rulebase without a move request keeps its rules in the order
         // they were created, so the creates follow the snapshot's order.
         // So do the creates in a container that is new.
@@ -1395,6 +1547,11 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     }
 }
 
+/// The holder of a value a create needs, whose delete goes right before
+/// the create: its folder, its name, and the note for the case that the
+/// delete cannot go first.
+type AfterDelete = (String, String, String);
+
 /// One added, changed, or deleted object at the container it is planned in.
 struct Subject<'r> {
     item: &'r Item,
@@ -1412,4 +1569,52 @@ struct Subject<'r> {
     /// The target of the operation, and how a note names it.
     at: Target,
     label: String,
+    /// The folder name a write carries where the collection knows the
+    /// folder by the name the folders listing gives it.
+    sent_folder: Option<String>,
+}
+
+impl Subject<'_> {
+    /// The note for a rule the snapshot holds without its content.
+    fn stub_note(&self, verb: &str) -> String {
+        let (label, c) = (&self.label, self.c);
+        format!(
+            "{label}: the snapshot holds this rule without its content (no `{}`), so it \
+                 is not {verb}",
+            c.content_key.unwrap_or_default()
+        )
+    }
+
+    /// The plan prints the body the request carries, so a collection
+    /// that takes the folder in the query or nowhere has none in it.
+    fn as_sent(&self, mut body: Value) -> Value {
+        let (c, sent_folder) = (self.c, &self.sent_folder);
+        if let Some(fields) = body.as_object_mut() {
+            match (c.folder_in, &sent_folder) {
+                (FolderIn::Body, Some(listed)) => {
+                    fields.insert("folder".to_string(), Value::from(listed.as_str()));
+                }
+                (FolderIn::Body, None) => {}
+                (FolderIn::Query | FolderIn::Nowhere, _) => {
+                    fields.remove("folder");
+                }
+            }
+        }
+        body
+    }
+
+    /// The note for a body no write request can carry, if it is one.
+    fn unwritable(&self, body: &Value) -> Option<String> {
+        let (c, at, label) = (self.c, &self.at, &self.label);
+        if c.holds_unsendable_secret(body) {
+            return Some(format!(
+                "{label}: it holds a secret that the snapshot does not have in a form that \
+                     can be sent, so a write would be incomplete; not planned (create or change \
+                     it by hand)"
+            ));
+        }
+        client::write_refusal_in(c, container_of(&at.folder), body).map(|why| {
+            format!("{label}: a write request cannot carry this object ({why}); not planned")
+        })
+    }
 }
