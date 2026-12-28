@@ -339,9 +339,13 @@ fn plan_pass(
     st.notes.append(&mut tenant_notes);
     st.problems.append(&mut tenant_problems);
     let pairs = graph.pair_deletes(pass, &mut st);
+    let Emitted {
+        ops: emitted,
+        mut order_info,
+    } = graph.emit(sequence, &pairs, moves, snap, &mut st);
     let mut ops: Vec<Op> = Vec::new();
     ops.extend(tenant.writes);
-    let mut order_info = graph.emit(sequence, &pairs, moves, snap, &mut ops, &mut st);
+    ops.extend(emitted);
     ops.extend(tenant.deletes);
     ops.extend(tenant.late);
 

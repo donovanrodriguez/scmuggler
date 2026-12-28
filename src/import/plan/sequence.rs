@@ -57,54 +57,34 @@ pub(super) struct Pairs<'p> {
 impl<'p> Graph<'p> {
     /// Sorts the pending operations and finds what each waits for.
     pub(super) fn build(cx: &Containers, views: &Views, pending: &'p [Pending]) -> Graph<'p> {
-        let (before_names, after_names) = (&views.before_names, &views.after_names);
         let (mut writes, mut deletes): (Vec<&Pending>, Vec<&Pending>) =
             pending.iter().partition(|p| p.kind != Kind::Delete);
         writes.sort_by(|a, b| a.rank.cmp(&b.rank));
         deletes.sort_by(|a, b| b.rank.cmp(&a.rank));
-        // A write waits for the creates it names; a delete waits for the
-        // deletes that name it. A member names the object of that name which
-        // the referrer's own folder lists, so the same names in two folders
-        // that do not see each other give no dependency.
-        // Where the tenant did not list the named collection for the
-        // referrer's folder, the member is taken to name the pending object of
-        // that name in a folder the referrer's folder sees, as the delete check
-        // does.
-        let unlisted = |group: &[&Pending],
-                        kind: Kind,
-                        collection: &str,
-                        name: &str,
-                        folder: &str,
-                        referrer: usize|
-         -> Vec<usize> {
-            group
-                .iter()
-                .enumerate()
-                .filter(|(k, p)| {
-                    let at = at_of(&p.op);
-                    *k != referrer
-                        && p.kind == kind
-                        && at.collection == collection
-                        && at.name == name
-                        && cx.can_name(folder, &p.key.folder)
-                })
-                .map(|(k, _)| k)
-                .collect()
+        let mut graph = Graph {
+            write_deps: vec![BTreeSet::new(); writes.len()],
+            delete_deps: vec![BTreeSet::new(); deletes.len()],
+            writes,
+            deletes,
+            write_hard: BTreeSet::new(),
+            delete_hard: BTreeSet::new(),
+            write_why: BTreeMap::new(),
+            delete_why: BTreeMap::new(),
+            write_fixed: BTreeSet::new(),
         };
-        let creates_at = index_of(&writes, Some(Kind::Create));
-        let deletes_at = index_of(&deletes, None);
-        let mut write_deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); writes.len()];
-        // The dependencies that come from a reference two objects cannot both
-        // satisfy in a loop. A peer reference (`Reference::peer`) is not one.
-        let mut write_hard: BTreeSet<(usize, usize)> = BTreeSet::new();
-        let mut delete_hard: BTreeSet<(usize, usize)> = BTreeSet::new();
-        // The references behind each dependency, and the dependencies that
-        // come from the order of creates and never go.
-        let mut write_why: BTreeMap<(usize, usize), Vec<(&'static Reference, String)>> =
-            BTreeMap::new();
-        let mut delete_why: BTreeMap<(usize, usize), Vec<(&'static Reference, String)>> =
-            BTreeMap::new();
-        let mut write_fixed: BTreeSet<(usize, usize)> = BTreeSet::new();
+        graph.writes_wait_for_creates(cx, views);
+        graph.creates_wait_in_order(cx);
+        graph.deletes_wait_for_referrers(cx, views);
+        graph
+    }
+
+    /// A write waits for the creates it names. A member names the object of
+    /// that name which the referrer's own folder lists, so the same names
+    /// in two folders that do not see each other give no dependency.
+    fn writes_wait_for_creates(&mut self, cx: &Containers, views: &Views) {
+        let after_names = &views.after_names;
+        let writes = &self.writes;
+        let creates_at = index_of(writes, Some(Kind::Create));
         for (i, write) in writes.iter().enumerate() {
             let at = at_of(&write.op);
             for (reference, name) in references(at.collection, &write.value) {
@@ -115,26 +95,29 @@ impl<'p> Graph<'p> {
                             needed.extend(creates_at.get(&(*t, *key)).filter(|&&j| j != i));
                         }
                     } else {
-                        needed.extend(unlisted(&writes, Kind::Create, t, name, &at.folder, i));
+                        needed.extend(unlisted(cx, writes, Kind::Create, (t, name), &at.folder, i));
                     }
                 }
                 for j in needed {
-                    write_deps[i].insert(j);
-                    let why = write_why.entry((i, j)).or_default();
+                    self.write_deps[i].insert(j);
+                    let why = self.write_why.entry((i, j)).or_default();
                     why.push((reference, name.to_string()));
                     if !reference.peer {
-                        write_hard.insert((i, j));
+                        self.write_hard.insert((i, j));
                     }
                 }
             }
         }
-        // In a rulebase without a move request a rule gets its place when it
-        // is created, so each create there also waits for the create before it
-        // in the snapshot's order (`writes` is sorted by rank, which holds that
-        // order). A create that waits for an object it names then holds back
-        // the rules after it too.
+    }
+
+    /// In a rulebase without a move request a rule gets its place when it
+    /// is created, so each create there also waits for the create before it
+    /// in the snapshot's order (`writes` is sorted by rank, which holds that
+    /// order). A create that waits for an object it names then holds back
+    /// the rules after it too.
+    fn creates_wait_in_order(&mut self, cx: &Containers) {
         let mut last_create: BTreeMap<(&'static str, &str), usize> = BTreeMap::new();
-        for (i, write) in writes.iter().enumerate() {
+        for (i, write) in self.writes.iter().enumerate() {
             let at = at_of(&write.op);
             let c = collection_named(at.collection).1;
             let in_order = c.keeps_creation_order() || (c.ordered && cx.is_fresh(&at.folder));
@@ -142,12 +125,18 @@ impl<'p> Graph<'p> {
                 continue;
             }
             if let Some(before) = last_create.insert((at.collection, at.folder.as_str()), i) {
-                write_deps[i].insert(before);
-                write_hard.insert((i, before));
-                write_fixed.insert((i, before));
+                self.write_deps[i].insert(before);
+                self.write_hard.insert((i, before));
+                self.write_fixed.insert((i, before));
             }
         }
-        let mut delete_deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); deletes.len()];
+    }
+
+    /// A delete waits for the deletes that name it.
+    fn deletes_wait_for_referrers(&mut self, cx: &Containers, views: &Views) {
+        let before_names = &views.before_names;
+        let deletes = &self.deletes;
+        let deletes_at = index_of(deletes, None);
         for (j, delete) in deletes.iter().enumerate() {
             let at = at_of(&delete.op);
             for (reference, name) in references(at.collection, &delete.value) {
@@ -158,29 +147,25 @@ impl<'p> Graph<'p> {
                             waiting.extend(deletes_at.get(&(*t, *key)).filter(|&&i| i != j));
                         }
                     } else {
-                        waiting.extend(unlisted(&deletes, Kind::Delete, t, name, &at.folder, j));
+                        waiting.extend(unlisted(
+                            cx,
+                            deletes,
+                            Kind::Delete,
+                            (t, name),
+                            &at.folder,
+                            j,
+                        ));
                     }
                 }
                 for i in waiting {
-                    delete_deps[i].insert(j);
-                    let why = delete_why.entry((i, j)).or_default();
+                    self.delete_deps[i].insert(j);
+                    let why = self.delete_why.entry((i, j)).or_default();
                     why.push((reference, name.to_string()));
                     if !reference.peer {
-                        delete_hard.insert((i, j));
+                        self.delete_hard.insert((i, j));
                     }
                 }
             }
-        }
-        Graph {
-            writes,
-            deletes,
-            write_deps,
-            delete_deps,
-            write_hard,
-            delete_hard,
-            write_why,
-            delete_why,
-            write_fixed,
         }
     }
 
@@ -378,10 +363,10 @@ impl<'p> Graph<'p> {
         }
     }
 
-    /// Adds the folder and snippet operations to `ops` in the order they
-    /// are sent: the writes with the deletes brought forward and the
-    /// updates that complete a reduced create, the moves, the updates that
-    /// free a delete, and the deletes. Returns the `note:` lines about
+    /// The folder and snippet operations in the order they are sent: the
+    /// writes with the deletes brought forward and the updates that
+    /// complete a reduced create, the moves, the updates that free a
+    /// delete, and the deletes. With them come the `note:` lines about
     /// rules that are created again.
     pub(super) fn emit(
         &self,
@@ -389,72 +374,54 @@ impl<'p> Graph<'p> {
         pairs: &Pairs,
         moves: Vec<Op>,
         snap: &Snapshot,
+        st: &mut PassState,
+    ) -> Emitted {
+        let mut ops: Vec<Op> = Vec::new();
+        let mut early = Early::default();
+        self.emit_writes(&sequence, pairs, &mut early, &mut ops, st);
+        // Planned operations, so a `note:` line and no `?` note.
+        let mut order_info: Vec<String> = Vec::new();
+        for ((folder, collection), count) in &early.recreated {
+            order_info.push(format!(
+                "{}/{collection}: {count} rule(s) are deleted and created again to put the rules \
+                 in the order of {} (the API has no working move request for this rulebase, and a \
+                 created rule lands below the other rules of its folder); each is deleted right \
+                 before it is created, and if a create fails, the tenant is without that rule \
+                 until the import runs again",
+                shown_container(folder),
+                snap.shown()
+            ));
+        }
+        ops.extend(moves);
+        self.emit_freeing_updates(&sequence, &mut ops, st);
+        let last = sequence
+            .delete_order
+            .into_iter()
+            .filter(|i| !early.brought_forward.contains(i) && !pairs.kept_holders.contains(i));
+        ops.extend(last.map(|i| self.deletes[i].op.clone()));
+        Emitted { ops, order_info }
+    }
+
+    /// Adds the writes in their order, each after the deletes that go right
+    /// before it, and each update that completes a reduced create right
+    /// after the last create it waited for.
+    fn emit_writes(
+        &self,
+        sequence: &Sequence,
+        pairs: &Pairs,
+        early: &mut Early,
         ops: &mut Vec<Op>,
         st: &mut PassState,
-    ) -> Vec<String> {
-        let (writes, deletes) = (&self.writes, &self.deletes);
-        let Sequence {
-            write_order,
-            reduced_creates,
-            completes_after,
-            delete_order,
-            reduced_deletes,
-            deletes_freed,
-        } = sequence;
-        let Pairs {
-            delete_of,
-            holder_delete,
-            not_swapped,
-            kept_holders,
-        } = pairs;
-        let mut recreated: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
-        let mut brought_forward: BTreeSet<usize> = BTreeSet::new();
+    ) {
+        let writes = &self.writes;
+        let (reduced_creates, completes_after) =
+            (&sequence.reduced_creates, &sequence.completes_after);
         let mut completions: Vec<(BTreeSet<usize>, Op)> = Vec::new();
-        for i in write_order {
-            if not_swapped.contains(&i) {
+        for &i in &sequence.write_order {
+            if pairs.not_swapped.contains(&i) {
                 continue;
             }
-            let at = at_of(&writes[i].op);
-            if let Some(&old) = holder_delete.get(&i) {
-                // Two creates may need the port of one holder (siblings share
-                // it once the holder is gone); the delete goes before the first.
-                let first = brought_forward.insert(old);
-                let when = match first {
-                    true => "right before this one is created",
-                    false => "before an earlier create of this plan that needs the value too",
-                };
-                st.notes.push(format!(
-                    "{}: {} holds a value this object needs, and the API takes that value once \
-                     along a folder's line, so that object is deleted {when}; if the create fails, \
-                     the tenant is without either until the import runs again",
-                    target_label(at),
-                    target_label(at_of(&deletes[old].op))
-                ));
-                if first {
-                    ops.push(deletes[old].op.clone());
-                }
-            }
-            let old = delete_of.get(&(at.collection, at.folder.as_str(), at.name.as_str()));
-            if let Some(&old) = old.filter(|_| writes[i].kind == Kind::Create) {
-                let from = at_of(&deletes[old].op).collection;
-                if from == at.collection {
-                    *recreated
-                        .entry((at.folder.clone(), at.collection))
-                        .or_default() += 1;
-                    ops.push(deletes[old].op.clone());
-                    brought_forward.insert(old);
-                } else {
-                    st.notes.push(format!(
-                        "{}: the tenant holds this rule in {from}, and the API refuses a rule under a \
-                     name the other rulebase holds, so the rule is deleted before it is created \
-                     here; if that create fails, the tenant is without the rule until the import \
-                     runs again",
-                        target_label(at)
-                    ));
-                    ops.push(deletes[old].op.clone());
-                    brought_forward.insert(old);
-                }
-            }
+            self.emit_deletes_before(i, pairs, early, ops, st);
             match (&writes[i].op, reduced_creates.get(&i)) {
                 (Op::Create { at, body }, Some(gone)) => {
                     let left_out = grouped(gone);
@@ -497,29 +464,82 @@ impl<'p> Graph<'p> {
             completions = waiting;
             ops.extend(ready.into_iter().map(|(_, op)| op));
         }
-        // Planned operations, so a `note:` line and no `?` note.
-        let mut order_info: Vec<String> = Vec::new();
-        for ((folder, collection), count) in &recreated {
-            order_info.push(format!(
-                "{}/{collection}: {count} rule(s) are deleted and created again to put the rules \
-                 in the order of {} (the API has no working move request for this rulebase, and a \
-                 created rule lands below the other rules of its folder); each is deleted right \
-                 before it is created, and if a create fails, the tenant is without that rule \
-                 until the import runs again",
-                shown_container(folder),
-                snap.shown()
-            ));
-        }
         ops.extend(completions.into_iter().map(|(_, op)| op));
-        ops.extend(moves);
-        // A delete that an object of its loop names is refused (seen live), so
-        // that object is first updated to a form without those entries.
-        for (&j, gone) in &reduced_deletes {
+    }
+
+    /// Adds the deletes that go right before the write `i`: of the holder
+    /// of a value it needs, and of the rule it creates again or in the
+    /// other rulebase.
+    fn emit_deletes_before(
+        &self,
+        i: usize,
+        pairs: &Pairs,
+        early: &mut Early,
+        ops: &mut Vec<Op>,
+        st: &mut PassState,
+    ) {
+        let (writes, deletes) = (&self.writes, &self.deletes);
+        let Early {
+            recreated,
+            brought_forward,
+        } = early;
+        let at = at_of(&writes[i].op);
+        if let Some(&old) = pairs.holder_delete.get(&i) {
+            // Two creates may need the port of one holder (siblings share
+            // it once the holder is gone); the delete goes before the first.
+            let first = brought_forward.insert(old);
+            let when = match first {
+                true => "right before this one is created",
+                false => "before an earlier create of this plan that needs the value too",
+            };
+            st.notes.push(format!(
+                "{}: {} holds a value this object needs, and the API takes that value once \
+                 along a folder's line, so that object is deleted {when}; if the create fails, \
+                 the tenant is without either until the import runs again",
+                target_label(at),
+                target_label(at_of(&deletes[old].op))
+            ));
+            if first {
+                ops.push(deletes[old].op.clone());
+            }
+        }
+        let old = pairs
+            .delete_of
+            .get(&(at.collection, at.folder.as_str(), at.name.as_str()));
+        if let Some(&old) = old.filter(|_| writes[i].kind == Kind::Create) {
+            let from = at_of(&deletes[old].op).collection;
+            if from == at.collection {
+                *recreated
+                    .entry((at.folder.clone(), at.collection))
+                    .or_default() += 1;
+                ops.push(deletes[old].op.clone());
+                brought_forward.insert(old);
+            } else {
+                st.notes.push(format!(
+                    "{}: the tenant holds this rule in {from}, and the API refuses a rule under a \
+                     name the other rulebase holds, so the rule is deleted before it is created \
+                     here; if that create fails, the tenant is without the rule until the import \
+                     runs again",
+                    target_label(at)
+                ));
+                ops.push(deletes[old].op.clone());
+                brought_forward.insert(old);
+            }
+        }
+    }
+
+    /// Adds the updates that take the entries of a loop out of an object
+    /// before the deletes: a delete that an object of its loop names is
+    /// refused (seen live), so that object is first updated to a form
+    /// without those entries.
+    fn emit_freeing_updates(&self, sequence: &Sequence, ops: &mut Vec<Op>, st: &mut PassState) {
+        let deletes = &self.deletes;
+        for (&j, gone) in &sequence.reduced_deletes {
             let (Op::Delete { at, id }, Some(full)) = (&deletes[j].op, &deletes[j].sent) else {
                 continue;
             };
             let left_out = grouped(gone);
-            let others: Vec<String> = deletes_freed[&j]
+            let others: Vec<String> = sequence.deletes_freed[&j]
                 .iter()
                 .map(|&i| target_label(at_of(&deletes[i].op)))
                 .collect();
@@ -537,12 +557,51 @@ impl<'p> Graph<'p> {
                 body: reduced_body(full, &left_out),
             });
         }
-        let last = delete_order
-            .into_iter()
-            .filter(|i| !brought_forward.contains(i) && !kept_holders.contains(i));
-        ops.extend(last.map(|i| deletes[i].op.clone()));
-        order_info
     }
+}
+
+/// The operations of the folders and snippets as they are sent.
+pub(super) struct Emitted {
+    pub(super) ops: Vec<Op>,
+    /// The `note:` lines about rules that are deleted and created again.
+    pub(super) order_info: Vec<String>,
+}
+
+/// What the writes bring forward.
+#[derive(Default)]
+struct Early {
+    /// How many rules of each place are deleted and created again.
+    recreated: BTreeMap<(String, &'static str), usize>,
+    /// The deletes that were sent before a create.
+    brought_forward: BTreeSet<usize>,
+}
+
+/// Where the tenant did not list the named collection for the referrer's
+/// folder, a member is taken to name the pending object of that name in a
+/// folder the referrer's folder sees, as the delete check does: the indexes
+/// in `group` of the operations of `kind` on such an object, without the
+/// referrer itself.
+fn unlisted(
+    cx: &Containers,
+    group: &[&Pending],
+    kind: Kind,
+    (collection, name): (&str, &str),
+    folder: &str,
+    referrer: usize,
+) -> Vec<usize> {
+    group
+        .iter()
+        .enumerate()
+        .filter(|(k, p)| {
+            let at = at_of(&p.op);
+            *k != referrer
+                && p.kind == kind
+                && at.collection == collection
+                && at.name == name
+                && cx.can_name(folder, &p.key.folder)
+        })
+        .map(|(k, _)| k)
+        .collect()
 }
 
 /// The entries a reduced write leaves out, by reference path.

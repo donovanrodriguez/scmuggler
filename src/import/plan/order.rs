@@ -43,6 +43,18 @@ struct Arrangement {
     markers: BTreeSet<ObjectKey>,
 }
 
+/// The rules of one place as the order check compares them.
+struct PlaceRules<'t> {
+    /// The snapshot's listing, each rule with its key.
+    wanted: &'t [(ObjectKey, &'t Value)],
+    /// The rules the tenant lists now.
+    in_tenant: &'t BTreeSet<&'t RuleToken>,
+    /// The rules the tenant holds once the plan ran.
+    kept: &'t BTreeSet<&'t RuleToken>,
+    /// The tenant's listing after the planned moves and creates.
+    moved: &'t [RuleToken],
+}
+
 impl OrderCheck<'_, '_, '_> {
     /// Rule order. Only the rules a folder or a snippet defines itself are
     /// moved there.
@@ -122,20 +134,15 @@ impl OrderCheck<'_, '_, '_> {
         ) else {
             return Ok(());
         };
-        let Arrangement {
-            desired,
-            stays,
-            markers,
-        } = self.arrangement(container, c, &wanted);
+        let mut arrangement = self.arrangement(container, c, &wanted);
         // A converted snapshot describes only what it converted, so an
         // import of one moves only the rules it creates; a rule the
         // tenant had before the plan stays where it is.
-        let mut stays = stays;
         let mut held_in_place = 0;
         if snap.manifest().converted_from.is_some() {
-            for (i, key) in desired.iter().enumerate() {
+            for (i, key) in arrangement.desired.iter().enumerate() {
                 let created = planned.get(&(c.name, key.clone())) == Some(&Kind::Create);
-                if !created && stays.insert(i) {
+                if !created && arrangement.stays.insert(i) {
                     held_in_place += 1;
                 }
             }
@@ -152,17 +159,13 @@ impl OrderCheck<'_, '_, '_> {
         }
         arranged.insert(
             place.clone(),
-            desired
+            arrangement
+                .desired
                 .iter()
                 .enumerate()
-                .map(|(i, k)| (k.clone(), stays.contains(&i)))
+                .map(|(i, k)| (k.clone(), arrangement.stays.contains(&i)))
                 .collect(),
         );
-        let arrangement = Arrangement {
-            desired,
-            stays,
-            markers,
-        };
         self.emit_moves(container, c, &arrangement, moves, st);
         Ok(())
     }
@@ -399,7 +402,7 @@ impl OrderCheck<'_, '_, '_> {
         st: &mut PassState,
     ) -> Result<()> {
         let inp = self.pass.inp;
-        let (live, snap, ids, held_back) = (inp.live, inp.snap, inp.ids, inp.held_back);
+        let (live, snap, held_back) = (inp.live, inp.snap, inp.held_back);
         let (scope, cx, tree) = (self.pass.scope, self.pass.cx, &self.pass.cx.tree);
         let (before, after) = (self.views.before, self.views.after);
         let (unordered, reordered) = (self.unordered, &self.reordered);
@@ -430,23 +433,7 @@ impl OrderCheck<'_, '_, '_> {
         let now = tokens(before);
         let kept = tokens(after);
         let snapshot_listing = listing_of(snap, folder, collection)?.unwrap_or_default();
-        let mut wanted_keys: Vec<(ObjectKey, &Value)> = snapshot_listing
-            .iter()
-            .map(|value| (key_in(c.name, value, folder), value))
-            .collect();
-        // The entries `diff` paired by content stand for the tenant's.
-        if c.server_named {
-            let tenant: Vec<(ObjectKey, &Value)> = listed(before, folder, collection)
-                .iter()
-                .map(|(k, v)| (k.clone(), v))
-                .collect();
-            let pairs = diff::pair_by_content(&tenant, &wanted_keys);
-            for (key, _) in &mut wanted_keys {
-                if let Some(partner) = pairs.get(key) {
-                    *key = partner.clone();
-                }
-            }
-        }
+        let wanted_keys = self.snapshot_rules(folder, c, &snapshot_listing);
         let wanted: Vec<RuleToken> = wanted_keys
             .iter()
             .map(|(key, value)| rule_token(c, key, value))
@@ -483,57 +470,13 @@ impl OrderCheck<'_, '_, '_> {
             && !c.server_named
             && snap.manifest().converted_from.is_none();
         if by_recreating {
-            let created_here: BTreeSet<&ObjectKey> =
-                appended.get(&place).into_iter().flatten().collect();
-            let tenant_values: BTreeMap<&ObjectKey, &Value> = listed(before, folder, collection)
-                .iter()
-                .map(|(k, v)| (k, v))
-                .collect();
-            let mut last: Option<usize> = None;
-            let mut broken = false;
-            let mut again: Vec<Held> = Vec::new();
-            let mut possible = true;
-            for (key, value) in &wanted_keys {
-                let token = rule_token(c, key, value);
-                let own = key.folder == folder
-                    && key.snippet.is_none()
-                    && !snap.manifest().is_marker(value, folder);
-                if !own || !kept.contains(&token) {
-                    continue;
-                }
-                let existing = in_tenant.contains(&token) && !created_here.contains(key);
-                let at = moved.iter().position(|t| *t == token);
-                if !broken && existing && at.is_some() && at > last {
-                    last = at;
-                    continue;
-                }
-                broken = true;
-                if !existing {
-                    continue;
-                }
-                // Only a named rule with content and a usable id can
-                // be deleted and sent again.
-                let id_known = matches!(
-                    ids.get(collection, &id_key(key)),
-                    IdLookup::Known(id) if client::is_uuid(id)
-                );
-                let sendable = tenant_values.contains_key(key)
-                    && !is_stub(c, value)
-                    && body(c, value).is_some_and(|b| {
-                        client::write_refusal_in(c, container_of(folder), &b).is_none()
-                    });
-                match (&key.name, id_known && sendable) {
-                    (Some(name), true) => {
-                        again.push((folder.to_string(), collection, name.clone()))
-                    }
-                    _ => possible = false,
-                }
-            }
-            let new: Vec<Held> = again
-                .into_iter()
-                .filter(|h| !held_back.recreate.contains(h))
-                .collect();
-            if possible && !new.is_empty() {
+            let rules = PlaceRules {
+                wanted: &wanted_keys,
+                in_tenant: &in_tenant,
+                kept: &kept,
+                moved: &moved,
+            };
+            if let Some(new) = self.rules_to_recreate(folder, c, &rules, appended.get(&place)) {
                 st.risky.recreate.extend(new);
                 return Ok(());
             }
@@ -553,6 +496,105 @@ impl OrderCheck<'_, '_, '_> {
             st.notes.push(order_note(c, folder, snap));
         }
         Ok(())
+    }
+
+    /// The snapshot's listing of a place, each rule with its key. In a
+    /// collection whose entries the server names, the entries `diff` paired
+    /// by content stand for the tenant's.
+    fn snapshot_rules<'v>(
+        &self,
+        folder: &str,
+        c: &'static Collection,
+        snapshot_listing: &'v [Value],
+    ) -> Vec<(ObjectKey, &'v Value)> {
+        let before = self.views.before;
+        let collection = c.name;
+        let mut wanted_keys: Vec<(ObjectKey, &Value)> = snapshot_listing
+            .iter()
+            .map(|value| (key_in(c.name, value, folder), value))
+            .collect();
+        // The entries `diff` paired by content stand for the tenant's.
+        if c.server_named {
+            let tenant: Vec<(ObjectKey, &Value)> = listed(before, folder, collection)
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let pairs = diff::pair_by_content(&tenant, &wanted_keys);
+            for (key, _) in &mut wanted_keys {
+                if let Some(partner) = pairs.get(key) {
+                    *key = partner.clone();
+                }
+            }
+        }
+        wanted_keys
+    }
+
+    /// The rules of a place to delete and create again so that the place
+    /// gets the snapshot's order: the own rules of the folder from the
+    /// first that is not where the snapshot has it, without the ones an
+    /// earlier pass found already. `None` when a rule in the way cannot be
+    /// sent again, or when there is no new rule to create again.
+    fn rules_to_recreate(
+        &self,
+        folder: &str,
+        c: &'static Collection,
+        rules: &PlaceRules,
+        appended: Option<&Vec<ObjectKey>>,
+    ) -> Option<Vec<Held>> {
+        let inp = self.pass.inp;
+        let (snap, ids, held_back) = (inp.snap, inp.ids, inp.held_back);
+        let before = self.views.before;
+        let collection = c.name;
+        let (wanted_keys, in_tenant, kept, moved) =
+            (rules.wanted, rules.in_tenant, rules.kept, rules.moved);
+        let created_here: BTreeSet<&ObjectKey> = appended.into_iter().flatten().collect();
+        let tenant_values: BTreeMap<&ObjectKey, &Value> = listed(before, folder, collection)
+            .iter()
+            .map(|(k, v)| (k, v))
+            .collect();
+        let mut last: Option<usize> = None;
+        let mut broken = false;
+        let mut again: Vec<Held> = Vec::new();
+        let mut possible = true;
+        for (key, value) in wanted_keys {
+            let token = rule_token(c, key, value);
+            let own = key.folder == folder
+                && key.snippet.is_none()
+                && !snap.manifest().is_marker(value, folder);
+            if !own || !kept.contains(&token) {
+                continue;
+            }
+            let existing = in_tenant.contains(&token) && !created_here.contains(key);
+            let at = moved.iter().position(|t| *t == token);
+            if !broken && existing && at.is_some() && at > last {
+                last = at;
+                continue;
+            }
+            broken = true;
+            if !existing {
+                continue;
+            }
+            // Only a named rule with content and a usable id can
+            // be deleted and sent again.
+            let id_known = matches!(
+                ids.get(collection, &id_key(key)),
+                IdLookup::Known(id) if client::is_uuid(id)
+            );
+            let sendable = tenant_values.contains_key(key)
+                && !is_stub(c, value)
+                && body(c, value).is_some_and(|b| {
+                    client::write_refusal_in(c, container_of(folder), &b).is_none()
+                });
+            match (&key.name, id_known && sendable) {
+                (Some(name), true) => again.push((folder.to_string(), collection, name.clone())),
+                _ => possible = false,
+            }
+        }
+        let new: Vec<Held> = again
+            .into_iter()
+            .filter(|h| !held_back.recreate.contains(h))
+            .collect();
+        (possible && !new.is_empty()).then_some(new)
     }
 }
 
