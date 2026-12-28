@@ -3,6 +3,12 @@
 
 use super::*;
 
+mod changes;
+mod cx;
+
+use changes::*;
+use cx::*;
+
 /// The tenant-level part of a plan.
 pub(super) struct TenantPlan {
     /// Creates and updates, each collection after the ones it refers to.
@@ -150,301 +156,34 @@ fn plan_tenant_api(
     problems: &mut Vec<String>,
     plan: &mut TenantPlan,
 ) -> Result<()> {
-    let live_tree = match api.name == scope::SETUP.name {
-        true => live.folder_tree()?,
-        false => None,
-    };
-    let mut tenant_folder_names: BTreeSet<String> = ["All".to_string()].into();
-    let setup = api.name == scope::SETUP.name;
-    let folders_of = scope::SETUP.collections.iter().find(|c| c.is_folders);
-    if let (true, Some(c)) = (setup, folders_of) {
-        for item in live.tenant_listing(&scope::SETUP, c)?.unwrap_or_default() {
-            tenant_folder_names.extend(c.name_of(&item).map(str::to_string));
-        }
-    }
-    let pulled = setup.then_some(pulled_tree);
-    for tree in live_tree.iter().chain(pulled) {
-        let names = tree.names();
-        let listed = crate::folders::SHARED_LISTED_AS;
-        if names.contains("Shared") || names.contains(listed) {
-            tenant_folder_names.extend(["Shared".to_string(), listed.to_string()]);
-        }
-        tenant_folder_names.extend(names.into_iter().map(str::to_string));
-    }
-    for f in &live.manifest().folders {
-        tenant_folder_names.insert(f.name.clone());
-        tenant_folder_names.extend(f.listed_as.clone());
-    }
-    let label = |c: &TenantCollection, name: &str| {
-        format!(
-            "{}/{}",
-            diff::tenant_subject(api.name, Some(c.name)),
-            printable(name)
-        )
-    };
-    let at = |c: &'static TenantCollection, change: &TenantChange, revision: Option<u64>| {
-        let object = change.wanted.or(change.current);
-        Target {
-            collection: c.name,
-            folder: String::new(),
-            name: change.name.to_string(),
-            tenant: Some(TenantAt {
-                api: api.name,
-                revision,
-                within: object.and_then(|v| c.parent_of(v)).map(str::to_string),
-            }),
-        }
-    };
+    let tenant_folder_names = folder_names(api, live, pulled_tree)?;
     // An object of the vendor's that only the tenant changed goes back to
     // what the vendor ships.
-    let resets: Vec<Option<Value>> = report
-        .items
-        .iter()
-        .map(|item| match item {
-            Item::Deleted { place, value, .. }
-                if place.scope == diff::Scope::Tenant && place.folder == api.name =>
-            {
-                place.tenant_collection()?.reset.map(|reset| reset(value))
-            }
-            _ => None,
-        })
-        .collect();
+    let resets = resets_of(api, report);
     let pushed = pushed_down(api, report, live, snap)?;
-    let mut changes: Vec<TenantChange> = Vec::new();
-    let mut nameless: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for (item, reset) in report.items.iter().zip(&resets) {
-        let (place, key, kind, current, wanted) = match item {
-            Item::Added {
-                place, key, value, ..
-            } => (place, key, Kind::Create, None, Some(value)),
-            Item::Deleted {
-                place, key, value, ..
-            } if reset.is_some() => (place, key, Kind::Update, Some(value), reset.as_ref()),
-            Item::Modified {
-                place,
-                key,
-                before,
-                after,
-            } => (place, key, Kind::Update, Some(before), Some(after)),
-            Item::Deleted {
-                place, key, value, ..
-            } => (place, key, Kind::Delete, Some(value), None),
-            _ => continue,
-        };
-        if place.scope != diff::Scope::Tenant || place.folder != api.name {
-            continue;
-        }
-        let Some(c) = place.tenant_collection() else {
-            continue;
-        };
-        if let (Some(name), Some(_)) = (&key.object.name, &key.content) {
-            notes.push(format!(
-                "{}/{}: listed more than once with other content, so its copies are matched by \
-                 their content; scmuggler never writes them; not planned",
-                diff::tenant_subject(api.name, Some(c.name)),
-                printable(name)
-            ));
-            continue;
-        }
-        match key.object.name.as_deref().filter(|_| key.content.is_none()) {
-            Some(name) => changes.push(TenantChange {
-                c,
-                name,
-                kind,
-                wanted,
-                current,
-            }),
-            None => *nameless.entry(c.name).or_default() += 1,
-        }
-    }
-    // The object every tenant has one of (the baseline rule of a policy) is
-    // the same one under another name: it is changed and never created.
-    for c in api
-        .collections
-        .iter()
-        .filter(|c| c.standing.is_some() && !c.server_made)
-    {
-        let of = |changes: &[TenantChange], kind: Kind| {
-            changes.iter().position(|ch| {
-                let object = ch.wanted.or(ch.current);
-                std::ptr::eq(ch.c, c) && ch.kind == kind && object.is_some_and(|v| c.stands(v))
-            })
-        };
-        let Some(create) = of(&changes, Kind::Create) else {
-            continue;
-        };
-        let wanted = changes.remove(create);
-        match of(&changes, Kind::Delete) {
-            Some(theirs) => {
-                changes[theirs].kind = Kind::Update;
-                changes[theirs].wanted = wanted.wanted;
-            }
-            None => notes.push(format!(
-                "{}: the tenant lists no baseline of its own to change, and the API creates \
-                 none; not planned",
-                label(c, wanted.name)
-            )),
-        }
-    }
-    for (c, name, wanted, current) in &pushed {
-        changes.push(TenantChange {
-            c,
-            name,
-            kind: Kind::Update,
-            wanted: Some(wanted),
-            current: Some(current),
-        });
-    }
-    if let Some((c, ..)) = pushed.first() {
-        plan.info.push(format!(
-            "{}: a request puts an object at its number and moves the ones below it, so {} \
-             object(s) below the first change are sent again as they are",
-            diff::tenant_subject(api.name, Some(c.name)),
-            pushed.len()
-        ));
-    }
-    for (collection, count) in &nameless {
-        notes.push(format!(
-            "{}: {count} change(s) to objects without a name, which cannot be addressed; not \
-             planned",
-            diff::tenant_subject(api.name, Some(collection))
-        ));
-    }
-
-    // What the tenant holds now, by collection: `None` when it listed none.
-    let mut held: BTreeMap<&'static str, Option<BTreeSet<String>>> = BTreeMap::new();
-    for c in api.collections {
-        let names = match c.lookup {
-            // Such a collection has no file; the pull recorded its names.
-            true => Some(
-                ids.tenant_objects(api.name, c.name)
-                    .map(|(name, _)| name.to_string())
-                    .collect(),
-            ),
-            false => live
-                .tenant_listing(api, c)?
-                .map(|items| items.iter().filter_map(|v| c.key_of(v)).collect()),
-        };
-        held.insert(c.name, names);
-        for (name, revisions) in ids.tenant_objects(api.name, c.name) {
-            if let Some(latest) = revisions.last() {
-                let known = (latest.id.clone(), latest.revision);
-                plan.ids.insert((api.name, c.name, name.to_string()), known);
-            }
-        }
-    }
-    // What this API's objects name in an API that was planned before it.
-    let mut elsewhere: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
-    let targets = api.collections.iter().flat_map(|c| c.refs);
-    for to in targets
-        .flat_map(|r| r.targets())
-        .filter(|to| to.contains(':'))
-    {
-        let (home, of) = scope::home_of(api.name, to);
-        let listed: BTreeSet<String> = ids
-            .tenant_objects(home, of)
-            .map(|(name, _)| name.to_string())
-            .collect();
-        let mut names = listed.clone();
-        for op in &plan.writes {
-            let target = at_of(op);
-            if target.tenant.as_ref().is_some_and(|t| t.api == home) && target.collection == of {
-                names.insert(target.name.clone());
-            }
-        }
-        held.insert(to, Some(listed));
-        elsewhere.insert(to, names);
-    }
-    let usable = |c: &TenantCollection, name: &str| {
-        let revisions = ids.revisions(api.name, c.name, name);
-        !revisions.is_empty() && revisions.iter().all(|l| c.usable_id(&l.id))
+    let changes = changes_of(api, report, &resets, &pushed, notes, plan);
+    let (held, elsewhere) = holdings(api, live, ids, plan)?;
+    let cx = ApiCx {
+        api,
+        live,
+        snap,
+        ids,
+        same_tenant: snap.manifest().tsg_id == live.manifest().tsg_id,
+        tenant_folder_names,
+        pushed: &pushed,
+        held,
+        locked: locked_names(api, live, snap)?,
+        member_locked: member_locked_names(api, live, snap)?,
     };
-    // A write that would carry ids of the tenant the snapshot was exported
-    // from is planned only into that tenant.
-    let same_tenant = snap.manifest().tsg_id == live.manifest().tsg_id;
-
-    // The objects of each collection that are never written (see
-    // `TenantCollection::locked`), on either side.
-    let mut locked: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
-    for c in api.collections {
-        let mut names = BTreeSet::new();
-        for side in [live, snap] {
-            for item in side.tenant_listing(api, c)?.unwrap_or_default() {
-                if let (true, Some(name)) = (c.is_locked(&item), c.key_of(&item)) {
-                    names.insert(name);
-                }
-            }
-        }
-        locked.insert(c.name, names);
-    }
-    // The objects that are never written because of what they hold (see
-    // `TenantCollection::member_lock`), on either side.
-    let mut member_locked: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
-    for c in api.collections {
-        let Some(lock) = c.member_lock else { continue };
-        let Some(of) = api.collection(lock.of) else {
-            continue;
-        };
-        let mut names = BTreeSet::new();
-        // A member is looked up on both sides, the tenant first: a snapshot
-        // without predefined content does not hold the members that are
-        // shipped content (the browser's catalog applications), and the
-        // tenant side holds its full listing. A member such a snapshot
-        // names that neither side holds counts as one of the lock's kind,
-        // so the object is not written on a guess.
-        let listed = live.tenant_listing(api, of)?;
-        // The tenant's members were not listed in this run (the listing
-        // was refused or left out).
-        let unlisted = listed.is_none();
-        let mut members = listed.unwrap_or_default();
-        members.extend(snap.tenant_listing(api, of)?.unwrap_or_default());
-        // By key once: the listing can hold tens of thousands of members.
-        let mut by_key: BTreeMap<String, &Value> = BTreeMap::new();
-        for member in &members {
-            if let Some(key) = of.key_of(member) {
-                by_key.entry(key).or_insert(member);
-            }
-        }
-        let guess = snap.manifest().without_predefined.is_some();
-        // A member no side holds: for an object of the tenant it locks (no
-        // value locks) when the tenant's members were not listed, because
-        // a delete names no member and nothing else would hold it back. For
-        // an object of the snapshot it is shipped content when the
-        // snapshot is without predefined content, and else a missing
-        // reference, which the reference check notes.
-        let field_of = |unresolved_locks: bool| {
-            let by_key = &by_key;
-            move |_: &str, name: &str, field: &str| -> Option<String> {
-                match by_key.get(name) {
-                    Some(found) => found.get(field)?.as_str().map(str::to_string),
-                    None if unresolved_locks => None,
-                    None => lock.open.first().map(|v| v.to_string()),
-                }
-            }
-        };
-        for (side, unresolved_locks) in [(live, unlisted), (snap, guess)] {
-            let field_of = field_of(unresolved_locks);
-            for item in side.tenant_listing(api, c)?.unwrap_or_default() {
-                if let (true, Some(name)) = (c.locked_by_members(&item, &field_of), c.key_of(&item))
-                {
-                    names.insert(name);
-                }
-            }
-        }
-        member_locked.insert(c.name, names);
-    }
-    let held_back = |c: &TenantCollection, name: &str| -> Option<&'static str> {
-        let locked = member_locked.get(c.name).is_some_and(|n| n.contains(name));
-        c.member_lock.filter(|_| locked).map(|lock| lock.why)
+    let label = |c: &TenantCollection, name: &str| cx.label(c, name);
+    let at = |c: &'static TenantCollection, change: &TenantChange, revision: Option<u64>| {
+        cx.at(c, change, revision)
     };
-    let strings = |v: Option<&Value>| -> Vec<String> {
-        let members = v.and_then(Value::as_array).map(Vec::as_slice);
-        let members = members.unwrap_or_default().iter();
-        members
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect()
-    };
+    let usable = |c: &TenantCollection, name: &str| cx.usable(c, name);
+    let held_back = |c: &TenantCollection, name: &str| cx.held_back(c, name);
+    let (held, locked, same_tenant) = (&cx.held, &cx.locked, cx.same_tenant);
+    let tenant_folder_names = &cx.tenant_folder_names;
+    let (live, snap, pushed) = (cx.live, cx.snap, cx.pushed);
 
     // Writes, collection by collection, so that a reference is checked
     // against what the earlier collections will hold after the plan.
@@ -1953,68 +1692,6 @@ fn usable_in(api: &TenantApi, ids: &IdMap, collection: &str, name: &str) -> bool
     }
     listed.last().is_some_and(|l| c.usable_id(&l.id))
 }
-
-/// The objects of a collection that is written by number (`ranked`) which
-/// both sides hold alike and which the changes above them move: collection,
-/// name, and the object of each side.
-type Pushed = (&'static TenantCollection, String, Value, Value);
-
-fn pushed_down(
-    api: &'static TenantApi,
-    report: &diff::Report,
-    live: &Snapshot,
-    snap: &Snapshot,
-) -> Result<Vec<Pushed>> {
-    let mut pushed = Vec::new();
-    for c in api.collections {
-        let Some(key) = c.ranked else { continue };
-        let rank = |v: &Value| v.get(key).and_then(Value::as_u64);
-        let mut first: Option<u64> = None;
-        let mut changed: BTreeSet<&str> = BTreeSet::new();
-        for item in &report.items {
-            let (place, name, sides) = match item {
-                Item::Added {
-                    place, key, value, ..
-                }
-                | Item::Deleted {
-                    place, key, value, ..
-                } => (place, &key.object.name, [Some(value), None]),
-                Item::Modified {
-                    place,
-                    key,
-                    before,
-                    after,
-                } => (place, &key.object.name, [Some(before), Some(after)]),
-                _ => continue,
-            };
-            let here = place.scope == diff::Scope::Tenant && place.folder == api.name;
-            if !here || place.collection != c.name {
-                continue;
-            }
-            changed.extend(name.as_deref());
-            let ranks: Vec<Option<u64>> = sides.iter().map(|v| v.and_then(rank)).collect();
-            if ranks[0] != ranks[1] {
-                first = ranks.into_iter().flatten().chain(first).min();
-            }
-        }
-        let Some(first) = first else { continue };
-        let theirs = live.tenant_listing(api, c)?.unwrap_or_default();
-        for ours in snap.tenant_listing(api, c)?.unwrap_or_default() {
-            let Some(name) = c.key_of(&ours) else {
-                continue;
-            };
-            if changed.contains(name.as_str()) || rank(&ours).is_none_or(|n| n < first) {
-                continue;
-            }
-            let held = theirs.iter().find(|v| c.key_of(v).as_ref() == Some(&name));
-            if let Some(held) = held {
-                pushed.push((c, name, ours, held.clone()));
-            }
-        }
-    }
-    Ok(pushed)
-}
-
 /// Whether a request for this change would name one of several objects of
 /// one name, or put such a name into its body, where it says nothing about
 /// which of them is meant (`TenantCollection::number_copies`).
