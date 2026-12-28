@@ -1,4 +1,4 @@
-use super::{warn, PullCx, PullOut, RefusedParents};
+use super::{warn, PullCx, PullOut, RefusedParents, Working};
 use crate::client::{ClientError, ScmClient};
 use crate::error::{bail, Context, Error, Result};
 use crate::json::Value;
@@ -148,12 +148,12 @@ pub(super) fn pull_tenant(
     client: &mut ScmClient,
     cx: &PullCx,
     out: &mut PullOut,
+    work: &mut Working,
     licensed: Option<&BTreeSet<String>>,
-    record_left_out: bool,
 ) -> Result<Vec<TenantEntry>> {
     let mut entries = Vec::new();
     for api in scope::TENANT_APIS {
-        if let Some(entry) = read_api(client, cx, out, licensed, record_left_out, api)? {
+        if let Some(entry) = read_api(client, cx, out, work, licensed, api)? {
             entries.push(entry);
         }
     }
@@ -163,8 +163,6 @@ pub(super) fn pull_tenant(
 /// One tenant-level API while its collections are read.
 struct ApiRead {
     api: &'static scope::TenantApi,
-    /// Whether the keys of the objects an export leaves out are recorded.
-    record_left_out: bool,
     /// The manifest entry of the API.
     entry: TenantEntry,
     /// The directory of the API in the snapshot.
@@ -276,8 +274,8 @@ fn read_api(
     client: &mut ScmClient,
     cx: &PullCx,
     out: &mut PullOut,
+    work: &mut Working,
     licensed: Option<&BTreeSet<String>>,
-    record_left_out: bool,
     api: &'static scope::TenantApi,
 ) -> Result<Option<TenantEntry>> {
     let mut entry = TenantEntry {
@@ -312,7 +310,6 @@ fn read_api(
     }
     let mut st = ApiRead {
         api,
-        record_left_out,
         entry,
         dir: snapshot::tenant_dir(api.name),
         locked: BTreeMap::new(),
@@ -322,7 +319,7 @@ fn read_api(
         told: BTreeMap::new(),
     };
     for (at, c) in api.collections.iter().enumerate() {
-        read_tenant_collection(client, cx, out, &mut st, at, c)?;
+        read_tenant_collection(client, cx, out, work, &mut st, at, c)?;
     }
     warn_unavailable(&mut out.tenant_warnings, api, &st.entry);
     Ok(Some(st.entry))
@@ -368,6 +365,7 @@ fn read_tenant_collection(
     client: &mut ScmClient,
     cx: &PullCx,
     out: &mut PullOut,
+    work: &mut Working,
     st: &mut ApiRead,
     at: usize,
     c: &'static scope::TenantCollection,
@@ -414,7 +412,7 @@ fn read_tenant_collection(
         return Ok(());
     }
     eprint!("{verb} tenant {}/{} ... ", api.name, c.name);
-    match list_tenant_collection(client, out, st, c) {
+    match list_tenant_collection(client, out, work, st, c) {
         Ok(raw) => keep_tenant_listing(cx, out, st, at, c, raw),
         Err(e) => tenant_listing_failed(cx, out, st, at, c, e),
     }
@@ -436,14 +434,15 @@ struct RawListing {
 /// object, or the plain listing.
 fn list_raw(
     client: &mut ScmClient,
-    out: &mut PullOut,
+    out: &PullOut,
+    work: &mut Working,
     st: &mut ApiRead,
     c: &'static scope::TenantCollection,
 ) -> RawListing {
     let api = st.api;
     let mut gave_nothing = None;
     let mut unasked_note = None;
-    let listed = match (out.listed_ahead.remove(&(api.name, c.name)), c.within) {
+    let listed = match (work.listed_ahead.remove(&(api.name, c.name)), c.within) {
         (Some(raw), _) => Ok(raw),
         (None, None) => match (c.reuse.and_then(|of| st.again.get(of)), c.asks_for) {
             (Some(raw), _) => Ok(raw.clone()),
@@ -503,6 +502,7 @@ fn list_raw(
 fn list_tenant_collection(
     client: &mut ScmClient,
     out: &mut PullOut,
+    work: &mut Working,
     st: &mut ApiRead,
     c: &'static scope::TenantCollection,
 ) -> std::result::Result<Vec<Value>, ClientError> {
@@ -512,7 +512,7 @@ fn list_tenant_collection(
         listed,
         gave_nothing,
         unasked_note,
-    } = list_raw(client, out, st, c);
+    } = list_raw(client, out, work, st, c);
     let warnings = &mut out.tenant_warnings;
     // The parents that answered the listing with a refusal while
     // others answered it. Their names are in the warning, and the
@@ -699,7 +699,7 @@ fn keep_tenant_listing(
     };
     let mut items = c.canonicalize_keeping(current, cx.keep_secrets);
     st.locked.insert(c.name, c.locked_names(&items));
-    if st.record_left_out {
+    if cx.records_left_out() {
         let none = BTreeSet::new();
         let parents = c.within.and_then(|w| st.locked.get(w.parent));
         let parents = parents.unwrap_or(&none);
