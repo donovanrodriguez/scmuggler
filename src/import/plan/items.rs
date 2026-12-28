@@ -193,15 +193,16 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// Plans one item of the report: a pending operation, a note, a count,
     /// or nothing.
     fn plan_item(&mut self, item: &'r Item, st: &mut PassState) -> Result<()> {
-        let Some(s) = self.locate(item, st) else {
+        let Some(l) = self.locate(item, st) else {
             return Ok(());
         };
-        if self.snippet_copy(&s, st) || self.inherited_copy(&s, st) {
+        if self.snippet_copy(&l, st) || self.inherited_copy(&l, st) {
             return Ok(());
         }
         self.unplanned
             .at_home
-            .insert((s.place.collection, s.object.clone()));
+            .insert((l.place.collection, l.object.clone()));
+        let s = self.subject(l);
         if let Some(note) = self.registry_refusal(&s) {
             st.note_once(note);
             return Ok(());
@@ -219,7 +220,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// Finds where an item is planned: the container, the key there, and the
     /// name. `None` for an item that is not planned as an object, which is
     /// counted or reported here where that is due.
-    fn locate(&mut self, item: &'r Item, st: &mut PassState) -> Option<Subject<'r>> {
+    fn locate(&mut self, item: &'r Item, st: &mut PassState) -> Option<Located<'r>> {
         let cx = self.pass.cx;
         let one_sided = self.one_sided;
         let at_home = &mut self.unplanned.at_home;
@@ -286,30 +287,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 .or_default() += 1;
             return None;
         };
-        let (c_index, c) = collection_named(place.collection);
-        let at = Target {
-            collection: c.name,
-            folder: folder_key.clone(),
-            name: name.clone(),
-            tenant: None,
-        };
-        let label = target_label(&at);
-        // Some collections know a folder only by the name the folders
-        // listing gives it (`Prisma Access` for `Shared`): a create with the
-        // config name is refused and one with the listed name is accepted
-        // (seen live). The body of a write there carries the listed name,
-        // and the plan prints it that way.
-        let sent_folder = match c.listed_folder_name && !in_snippet {
-            true => self
-                .pass
-                .inp
-                .live
-                .manifest()
-                .folder(&place.folder)
-                .and_then(|f| f.listed_as.clone()),
-            false => None,
-        };
-        Some(Subject {
+        Some(Located {
             item,
             place,
             key,
@@ -318,17 +296,48 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             folder_key,
             object,
             name,
+        })
+    }
+
+    /// The write part of a located object that is planned where it is: its
+    /// collection, the target of its operation, and how a note names it.
+    fn subject(&self, loc: Located<'r>) -> Subject<'r> {
+        let (c_index, c) = collection_named(loc.place.collection);
+        let at = Target {
+            collection: c.name,
+            folder: loc.folder_key.clone(),
+            name: loc.name.clone(),
+            tenant: None,
+        };
+        let label = target_label(&at);
+        // Some collections know a folder only by the name the folders
+        // listing gives it (`Prisma Access` for `Shared`): a create with the
+        // config name is refused and one with the listed name is accepted
+        // (seen live). The body of a write there carries the listed name,
+        // and the plan prints it that way.
+        let sent_folder = match c.listed_folder_name && !loc.in_snippet {
+            true => self
+                .pass
+                .inp
+                .live
+                .manifest()
+                .folder(&loc.place.folder)
+                .and_then(|f| f.listed_as.clone()),
+            false => None,
+        };
+        Subject {
+            loc,
             c_index,
             c,
             at,
             label,
             sent_folder,
-        })
+        }
     }
 
     /// Handles the copy a folder lists of a snippet's object. True when the
     /// item is such a copy, which is planned where the snippet holds it.
-    fn snippet_copy(&mut self, s: &Subject<'r>, st: &mut PassState) -> bool {
+    fn snippet_copy(&mut self, s: &Located<'r>, st: &mut PassState) -> bool {
         let item = s.item;
         let place = s.place;
         let in_snippet = s.in_snippet;
@@ -399,7 +408,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
 
     /// Handles the copy a folder lists of an object a folder above defines.
     /// True when the item is such a copy.
-    fn inherited_copy(&mut self, s: &Subject<'r>, st: &mut PassState) -> bool {
+    fn inherited_copy(&mut self, s: &Located<'r>, st: &mut PassState) -> bool {
         let item = s.item;
         let place = s.place;
         let key = s.key;
@@ -457,9 +466,9 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// collection that is never written, a request the API or scmuggler does
     /// not have, or a name no request can carry. `None` when it can be planned.
     fn registry_refusal(&self, s: &Subject) -> Option<String> {
-        let kind = s.kind;
-        let in_snippet = s.in_snippet;
-        let name = &s.name;
+        let kind = s.loc.kind;
+        let in_snippet = s.loc.in_snippet;
+        let name = &s.loc.name;
         let c = s.c;
         let label = &s.label;
         let live = self.pass.inp.live;
@@ -544,11 +553,11 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// Handles a snippet marker, which comes and goes with the attachment of
     /// its snippet and is never written. True when the item is one.
     fn marker(&self, s: &Subject, st: &mut PassState) -> Result<bool> {
-        let item = s.item;
-        let place = s.place;
-        let kind = s.kind;
-        let in_snippet = s.in_snippet;
-        let name = &s.name;
+        let item = s.loc.item;
+        let place = s.loc.place;
+        let kind = s.loc.kind;
+        let in_snippet = s.loc.in_snippet;
+        let name = &s.loc.name;
         let c = s.c;
         let label = &s.label;
         let live = self.pass.inp.live;
@@ -623,7 +632,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// The own objects of this container that a side lists in a
     /// collection under this name. A snippet's own listing holds them
     /// with `snippet` and no `folder`.
-    fn own(&mut self, s: &Subject, side: &Snapshot, collection: &str) -> Result<bool> {
+    fn own(&mut self, s: &Located, side: &Snapshot, collection: &str) -> Result<bool> {
         let place = s.place;
         let in_snippet = s.in_snippet;
         let folder_key = &s.folder_key;
@@ -661,13 +670,13 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// Leaves an object alone that the snapshot holds in one collection and
     /// the tenant in another that shares its names. True when it is one.
     fn shared_name_swap(&mut self, s: &Subject, st: &mut PassState) -> Result<bool> {
-        let kind = s.kind;
-        let folder_key = &s.folder_key;
-        let name = &s.name;
+        let kind = s.loc.kind;
+        let folder_key = &s.loc.folder_key;
+        let name = &s.loc.name;
         let c = s.c;
         let live = self.pass.inp.live;
         let snap = self.pass.inp.snap;
-        let mut own = |side: &Snapshot, collection: &str| self.own(s, side, collection);
+        let mut own = |side: &Snapshot, collection: &str| self.own(&s.loc, side, collection);
         // An object that the snapshot holds in one collection and the
         // tenant in another collection that shares its names (an address
         // that became an address group) can be neither created, while the
@@ -713,16 +722,16 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// Leaves out the create or delete of a rule whose other rulebase stands
     /// in the way. True when the item is left out.
     fn rulebase_change(&mut self, s: &Subject, st: &mut PassState) -> Result<bool> {
-        let kind = s.kind;
-        let in_snippet = s.in_snippet;
-        let folder_key = &s.folder_key;
-        let name = &s.name;
+        let kind = s.loc.kind;
+        let in_snippet = s.loc.in_snippet;
+        let folder_key = &s.loc.folder_key;
+        let name = &s.loc.name;
         let c = s.c;
         let label = &s.label;
         let live = self.pass.inp.live;
         let held_back = self.pass.inp.held_back;
         let scope = self.pass.scope;
-        let mut own = |side: &Snapshot, collection: &str| self.own(s, side, collection);
+        let mut own = |side: &Snapshot, collection: &str| self.own(&s.loc, side, collection);
         // A rule name is unique over both rulebases of a folder (seen
         // live). A snippet has one list of rules per path.
         if let Some(other) = c.other_rulebase().filter(|_| !in_snippet) {
@@ -773,9 +782,9 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// stays, and a write that names an object this plan does not create.
     /// True when the item is left out.
     fn held_back(&self, s: &Subject, st: &mut PassState) -> bool {
-        let kind = s.kind;
-        let folder_key = &s.folder_key;
-        let name = &s.name;
+        let kind = s.loc.kind;
+        let folder_key = &s.loc.folder_key;
+        let name = &s.loc.name;
         let c = s.c;
         let label = &s.label;
         let held_back = self.pass.inp.held_back;
@@ -871,36 +880,36 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     fn write(&mut self, s: Subject<'r>, st: &mut PassState) -> Result<()> {
         let mut sent_old: Option<Value> = None;
         let mut after_delete: Option<(String, String, String)> = None;
-        let (op, value) = match s.item {
+        let (draft, value) = match s.loc.item {
             Item::Added { value, .. } => {
-                let Some((op, holder)) = self.create(&s, value, st)? else {
+                let Some((draft, holder)) = self.create(&s, value, st)? else {
                     return Ok(());
                 };
                 after_delete = holder;
-                (op, value)
+                (draft, value)
             }
             Item::Modified { before, after, .. } => {
-                let Some(op) = self.update(&s, before, after, st)? else {
+                let Some(draft) = self.update(&s, before, after, st)? else {
                     return Ok(());
                 };
-                (op, after)
+                (draft, after)
             }
             Item::Deleted { value, .. } => {
-                let Some((op, sent)) = self.delete(&s, value, st) else {
+                let Some((draft, sent)) = self.delete(&s, value, st) else {
                     return Ok(());
                 };
                 sent_old = sent;
-                (op, value)
+                (draft, value)
             }
             _ => unreachable!("only adds, changes, and deletes reach this point"),
         };
-        self.push(s, op, value, (sent_old, after_delete))
+        self.push(s, draft, value, (sent_old, after_delete))
     }
 
     /// The id an update or a delete names its object by, or a problem. Only
     /// a collection that is addressed by id needs one.
     fn id(&self, s: &Subject, problems: &mut Vec<String>, verb: &str) -> Option<String> {
-        let object = &s.object;
+        let object = &s.loc.object;
         let c = s.c;
         let label = &s.label;
         let ids = self.pass.inp.ids;
@@ -938,14 +947,14 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         s: &Subject,
         value: &Value,
         st: &mut PassState,
-    ) -> Result<Option<(Op, Option<AfterDelete>)>> {
+    ) -> Result<Option<(Draft, Option<AfterDelete>)>> {
         if !self.creatable(s, value, st)? {
             return Ok(None);
         }
         let Some(after_delete) = self.unique_value(s, value, st)? else {
             return Ok(None);
         };
-        let this = (s.folder_key.clone(), s.c.name, s.name.clone());
+        let this = (s.loc.folder_key.clone(), s.c.name, s.loc.name.clone());
         let c = s.c;
         let label = &s.label;
         let as_sent = |body: Value| s.as_sent(body);
@@ -985,22 +994,16 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             return Ok(None);
         }
         let body = as_sent(body);
-        Ok(Some((
-            Op::Create {
-                at: s.at.clone(),
-                body,
-            },
-            after_delete,
-        )))
+        Ok(Some((Draft::Create { body }, after_delete)))
     }
 
     /// The checks of a create that need no listing of the tenant: a rule
     /// without content, a rule whose rulebase the snapshot does not say, and
     /// an entry the server names. False when the create is not planned.
     fn creatable(&mut self, s: &Subject, value: &Value, st: &mut PassState) -> Result<bool> {
-        let place = s.place;
-        let key = s.key;
-        let in_snippet = s.in_snippet;
+        let place = s.loc.place;
+        let key = s.loc.key;
+        let in_snippet = s.loc.in_snippet;
         let c = s.c;
         let label = &s.label;
         let snap = self.pass.inp.snap;
@@ -1092,7 +1095,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// folder this plan creates starts with what the first folder above it
     /// that the tenant has lists.
     fn line_listing(&self, s: &Subject, st: &mut PassState) -> Result<Vec<Value>> {
-        let folder_key = &s.folder_key;
+        let folder_key = &s.loc.folder_key;
         let c = s.c;
         let live = self.pass.inp.live;
         let cx = self.pass.cx;
@@ -1145,9 +1148,9 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         value: &Value,
         st: &mut PassState,
     ) -> Result<Option<Option<AfterDelete>>> {
-        let place = s.place;
-        let folder_key = &s.folder_key;
-        let name = &s.name;
+        let place = s.loc.place;
+        let folder_key = &s.loc.folder_key;
+        let name = &s.loc.name;
         let c = s.c;
         let label = &s.label;
         let held_back = self.pass.inp.held_back;
@@ -1226,7 +1229,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         before: &Value,
         after: &Value,
         st: &mut PassState,
-    ) -> Result<Option<Op>> {
+    ) -> Result<Option<Draft>> {
         let Some((old, new)) = self.update_bodies(s, before, after, st) else {
             return Ok(None);
         };
@@ -1234,7 +1237,6 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             return Ok(None);
         }
         let c = s.c;
-        let at = &s.at;
         let label = &s.label;
         let id = |problems: &mut Vec<String>, verb: &str| self.id(s, problems, verb);
         let as_sent = |body: Value| s.as_sent(body);
@@ -1271,13 +1273,12 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 ));
             }
         }
-        let op = Op::Update {
-            at: at.clone(),
+        let draft = Draft::Update {
             id,
             before: as_sent(old),
             body: as_sent(new),
         };
-        Ok(Some(op))
+        Ok(Some(draft))
     }
 
     /// The bodies of an update as the tenant has the object and as the
@@ -1385,10 +1386,10 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         after: &Value,
         st: &mut PassState,
     ) -> Result<bool> {
-        let place = s.place;
-        let in_snippet = s.in_snippet;
-        let folder_key = &s.folder_key;
-        let name = &s.name;
+        let place = s.loc.place;
+        let in_snippet = s.loc.in_snippet;
+        let folder_key = &s.loc.folder_key;
+        let name = &s.loc.name;
         let c = s.c;
         let label = &s.label;
         let live = self.pass.inp.live;
@@ -1447,9 +1448,9 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         s: &Subject,
         value: &Value,
         st: &mut PassState,
-    ) -> Option<(Op, Option<Value>)> {
+    ) -> Option<(Draft, Option<Value>)> {
         let mut sent_old: Option<Value> = None;
-        let place = s.place;
+        let place = s.loc.place;
         let c = s.c;
         let label = &s.label;
         let sent_folder = &s.sent_folder;
@@ -1497,32 +1498,32 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 .filter(|old| c.writes == Writes::Allowed && unwritable(old).is_none())
                 .map(as_sent);
         }
-        Some((
-            Op::Delete {
-                at: s.at.clone(),
-                id,
-            },
-            sent_old,
-        ))
+        Some((Draft::Delete { id }, sent_old))
     }
 
-    /// Ranks an operation and adds it to the pending ones.
+    /// Gives a drafted operation its target, ranks it, and adds it to the
+    /// pending ones.
     fn push(
         &mut self,
         s: Subject,
-        op: Op,
+        draft: Draft,
         value: &Value,
         (sent_old, after_delete): (Option<Value>, Option<AfterDelete>),
     ) -> Result<()> {
         let Subject {
+            loc,
+            c_index,
+            c,
+            at,
+            ..
+        } = s;
+        let Located {
             kind,
             folder_key,
             object,
             name,
-            c_index,
-            c,
             ..
-        } = s;
+        } = loc;
         let (snap, cx) = (self.pass.inp.snap, self.pass.cx);
         let (planned, pending) = (&mut self.plan.planned, &mut self.plan.pending);
         let snapshot_order = &mut self.cache.snapshot_order;
@@ -1552,7 +1553,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             rank: (c_index, cx.folder_index(&folder_key), listed_at, name),
             kind,
             key: object,
-            op,
+            op: draft.on(at),
             value: value.clone(),
             sent: sent_old,
             after_delete,
@@ -1567,7 +1568,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
 type AfterDelete = (String, String, String);
 
 /// One added, changed, or deleted object at the container it is planned in.
-struct Subject<'r> {
+struct Located<'r> {
     item: &'r Item,
     place: &'r diff::Place,
     key: &'r diff::Key,
@@ -1577,6 +1578,12 @@ struct Subject<'r> {
     folder_key: String,
     object: ObjectKey,
     name: String,
+}
+
+/// A located object that is planned where it is, with what a write of it
+/// needs. It is made only after the copies are sorted out.
+struct Subject<'r> {
+    loc: Located<'r>,
     /// The rank of the collection, and the collection.
     c_index: usize,
     c: &'static Collection,
@@ -1586,6 +1593,37 @@ struct Subject<'r> {
     /// The folder name a write carries where the collection knows the
     /// folder by the name the folders listing gives it.
     sent_folder: Option<String>,
+}
+
+/// A planned operation before it has its target.
+enum Draft {
+    Create {
+        body: Value,
+    },
+    Update {
+        id: String,
+        before: Value,
+        body: Value,
+    },
+    Delete {
+        id: String,
+    },
+}
+
+impl Draft {
+    /// The operation on `at`.
+    fn on(self, at: Target) -> Op {
+        match self {
+            Draft::Create { body } => Op::Create { at, body },
+            Draft::Update { id, before, body } => Op::Update {
+                at,
+                id,
+                before,
+                body,
+            },
+            Draft::Delete { id } => Op::Delete { at, id },
+        }
+    }
 }
 
 impl Subject<'_> {
