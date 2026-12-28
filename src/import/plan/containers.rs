@@ -1,0 +1,321 @@
+//! The folders and snippets a pass plans in: the ones the tenant has, the
+//! ones the tenant-level plan creates, and which snippet is attached where
+//! before and after the plan.
+
+use super::*;
+
+/// True when the side holds the objects of the snippet `name`.
+pub(super) fn holds_snippet(side: &Snapshot, name: &str) -> bool {
+    let data = side.manifest().snippets.as_ref();
+    data.is_some_and(|s| s.entry(name).is_some())
+}
+
+/// The containers of a pass, computed once after the tenant-level plan and
+/// only read afterwards.
+pub(super) struct Containers<'a> {
+    live: &'a Snapshot,
+    snap: &'a Snapshot,
+    /// The snippets the tenant-level plan creates.
+    pub(super) new_snippets: BTreeSet<String>,
+    /// The folders the plan creates that the snapshot holds config of,
+    /// parents first, each with its parent's config name.
+    pub(super) new_folders: Vec<(String, String)>,
+    /// The snippets each folder has attached once the plan ran, for the
+    /// folders whose definition this plan writes.
+    pub(super) attached_after: BTreeMap<String, BTreeSet<String>>,
+    /// The tenant's folder tree with the folders this plan creates.
+    pub(super) tree: Tree,
+    /// The snippet definitions the tenant listed, when it was read for them.
+    live_definitions: Option<Vec<Value>>,
+    /// The snippets whose objects this plan may write: the snapshot holds
+    /// them, and the tenant holds them or gets them from this plan.
+    pub(super) snippet_names: Vec<String>,
+    /// The folders of the tenant once the plan ran, and after them the
+    /// snippets this plan may write.
+    pub(super) containers: Vec<String>,
+}
+
+impl<'a> Containers<'a> {
+    /// Reads the folders and snippets the tenant-level plan creates and the
+    /// attachments it writes, and extends the tenant's tree with the new
+    /// folders.
+    pub(super) fn build(
+        inp: &PassInput<'a>,
+        converted: bool,
+        tenant: &TenantPlan,
+    ) -> Result<Containers<'a>> {
+        let (live, snap) = (inp.live, inp.snap);
+        let created_in = |collection: &str| -> Vec<&Target> {
+            let creates = tenant.writes.iter().filter_map(|op| match op {
+                Op::Create { at, .. } => Some(at),
+                _ => None,
+            });
+            creates
+                .filter(|at| at.collection == collection)
+                .filter(|at| {
+                    at.tenant
+                        .as_ref()
+                        .is_some_and(|t| t.api == scope::SETUP.name)
+                })
+                .collect()
+        };
+        let new_snippets: BTreeSet<String> = created_in(scope::SETUP_SNIPPETS)
+            .iter()
+            .map(|at| at.name.clone())
+            .collect();
+        // The folders the plan creates that the snapshot holds config of,
+        // parents first, each with its parent's config name.
+        let config_name = |listed: &str| -> String {
+            let entries = live.manifest().folders.iter();
+            let found = entries
+                .into_iter()
+                .find(|f| f.listed_as.as_deref() == Some(listed));
+            found.map_or(listed, |f| f.name.as_str()).to_string()
+        };
+        let folder_definitions = match scope::SETUP.collection(scope::SETUP_FOLDERS) {
+            Some(c) => snap.tenant_listing(&scope::SETUP, c)?.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut definitions: BTreeMap<&str, &Value> = BTreeMap::new();
+        for v in &folder_definitions {
+            if let Some(name) = v.get("name").and_then(Value::as_str) {
+                definitions.entry(name).or_insert(v);
+            }
+        }
+        let definition = |name: &str| definitions.get(name).copied();
+        // A tenant folder by its config or its listed name.
+        let tenant_folder = |name: &str| {
+            let entries = live.manifest().folders.iter();
+            entries
+                .into_iter()
+                .any(|f| f.name == name || f.listed_as.as_deref() == Some(name))
+        };
+        let mut new_folders: Vec<(String, String)> = Vec::new();
+        // A converted snapshot also defines folders it holds no config of (the
+        // parents `convert --create-parents` adds), which pass on what the
+        // tenant lists above them to the converted folders below.
+        for at in created_in(scope::SETUP_FOLDERS) {
+            let parent = definition(&at.name)
+                .and_then(|v| v.get("parent"))
+                .and_then(Value::as_str);
+            let held = converted || snap.manifest().folder(&at.name).is_some();
+            // A definition that is its own parent, or that names a folder the
+            // tenant has, is a plan problem of the tenant-level plan; it must not
+            // replace the tenant's place of that folder in the tree.
+            if let (Some(parent), true) = (parent, held) {
+                let parent = config_name(parent);
+                if parent != at.name && !tenant_folder(&at.name) {
+                    new_folders.push((at.name.clone(), parent));
+                }
+            }
+        }
+        // The snippets each folder has attached once the plan ran, for the
+        // folders whose definition this plan writes.
+        let mut attached_after: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for op in &tenant.writes {
+            let (at, body) = match op {
+                Op::Create { at, body } | Op::Update { at, body, .. } => (at, body),
+                _ => continue,
+            };
+            let setup = at
+                .tenant
+                .as_ref()
+                .is_some_and(|t| t.api == scope::SETUP.name);
+            if setup && at.collection == scope::SETUP_FOLDERS {
+                let names = body.get("snippets").and_then(Value::as_array);
+                let names = names.into_iter().flatten().filter_map(Value::as_str);
+                attached_after.insert(config_name(&at.name), names.map(str::to_string).collect());
+            }
+        }
+        let tree = new_folders
+            .iter()
+            .fold(inp.tree.clone(), |tree, (name, parent)| {
+                tree.with(name, parent)
+            });
+        let live_definitions = live.snippet_definitions()?;
+        let mut cx = Containers {
+            live,
+            snap,
+            new_snippets,
+            new_folders,
+            attached_after,
+            tree,
+            live_definitions,
+            snippet_names: Vec::new(),
+            containers: Vec::new(),
+        };
+        // The snippets whose objects this plan may write: the snapshot holds
+        // them, and the tenant holds them or gets them from this plan.
+        cx.snippet_names = snap
+            .manifest()
+            .snippets
+            .iter()
+            .flat_map(|s| &s.exported)
+            .map(|e| e.name.clone())
+            .filter(|n| {
+                cx.writable_snippet(n)
+                    && (holds_snippet(live, n) || cx.new_snippets.contains(n.as_str()))
+            })
+            .collect();
+        // The folders of the tenant once the plan ran, and after them the
+        // snippets this plan may write.
+        let mut containers: Vec<String> = live
+            .manifest()
+            .folders
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+        containers.extend(cx.new_folders.iter().map(|(name, _)| name.clone()));
+        containers.extend(cx.snippet_names.iter().map(|n| snippet_key(n)));
+        cx.containers = containers;
+        Ok(cx)
+    }
+
+    /// True when this plan creates the folder.
+    pub(super) fn is_new_folder(&self, name: &str) -> bool {
+        self.new_folders.iter().any(|(n, _)| n == name)
+    }
+
+    /// A snippet is written when the tenant has it and it is not predefined
+    /// or read-only, or when this plan creates it.
+    fn writable_snippet(&self, name: &str) -> bool {
+        let snippets_of = scope::SETUP.collection(scope::SETUP_SNIPPETS);
+        let (Some(defined), Some(c)) = (&self.live_definitions, snippets_of) else {
+            return false;
+        };
+        let lower = name.trim().to_lowercase();
+        if client::is_locked_snippet_name(name) || name.trim() != name {
+            return false;
+        }
+        // A locked snippet whose name differs only in letter case or in
+        // surrounding whitespace locks this name too.
+        let alike = |v: &&Value| {
+            c.name_of(v)
+                .is_some_and(|n| n.trim().to_lowercase() == lower)
+        };
+        if defined.iter().filter(alike).any(|v| c.is_locked(v)) {
+            return false;
+        }
+        let named = |v: &&Value| c.name_of(v) == Some(name);
+        match defined.iter().find(named) {
+            Some(definition) => !c.is_locked(definition),
+            None => self.new_snippets.contains(name),
+        }
+    }
+
+    /// True when this plan may write the objects of the snippet.
+    pub(super) fn written_snippet(&self, name: &str) -> bool {
+        self.snippet_names.iter().any(|n| n == name)
+    }
+
+    /// The snippets attached to the folder in the tenant now.
+    pub(super) fn attached_before(&self, folder: &str) -> BTreeSet<&'a str> {
+        let data = self.live.manifest().snippets.as_ref();
+        let names = data.and_then(|s| s.attached.get(folder));
+        names.into_iter().flatten().map(String::as_str).collect()
+    }
+
+    /// The snippets attached to the folder once the plan ran: a folder
+    /// whose definition the plan writes has the list of that write, and
+    /// every other folder keeps what it has.
+    pub(super) fn attached_final(&self, folder: &str) -> BTreeSet<&str> {
+        match self.attached_after.get(folder) {
+            Some(names) => names.iter().map(String::as_str).collect(),
+            None => self.attached_before(folder),
+        }
+    }
+
+    /// Whether a folder lists the objects of a snippet now: the snippet is
+    /// attached to it or to a folder above it.
+    pub(super) fn was_attached(&self, folder: &str, snippet: &str) -> bool {
+        let line = self.tree.lineage(folder);
+        line.iter()
+            .any(|f| self.attached_before(f).contains(snippet))
+    }
+
+    /// Whether a folder lists the objects of a snippet once the plan ran.
+    pub(super) fn will_be_attached(&self, folder: &str, snippet: &str) -> bool {
+        let line = self.tree.lineage(folder);
+        line.iter()
+            .any(|f| self.attached_final(f).contains(snippet))
+    }
+
+    /// Whether the snapshot has the snippet attached to the folder or to a
+    /// folder above it.
+    pub(super) fn attached_in_snapshot(&self, folder: &str, snippet: &str) -> bool {
+        let data = self.snap.manifest().snippets.as_ref();
+        self.tree.lineage(folder).iter().any(|f| {
+            let names = data.and_then(|s| s.attached.get(*f));
+            names.is_some_and(|names| names.iter().any(|n| n == snippet))
+        })
+    }
+
+    /// True when `folder` lists the objects of `container`, a folder name or
+    /// a snippet key, now or once the plan ran.
+    pub(super) fn lists(&self, folder: &str, container: &str) -> bool {
+        match snippet_of(container) {
+            Some(snippet) => {
+                self.was_attached(folder, snippet) || self.will_be_attached(folder, snippet)
+            }
+            None => self.tree.sees(folder, container),
+        }
+    }
+
+    /// True when an object of the container `from` can name an object of
+    /// the container `to`. A snippet's object takes effect in every folder
+    /// that lists it, so it can name what such a folder lists, and what a
+    /// folder below one defines.
+    pub(super) fn can_name(&self, from: &str, to: &str) -> bool {
+        let live_folders = self.live.manifest().folders.iter();
+        let mut tenant_folders = live_folders
+            .map(|f| f.name.as_str())
+            .chain(self.new_folders.iter().map(|(name, _)| name.as_str()));
+        match snippet_of(from) {
+            None => self.lists(from, to),
+            Some(_) if from == to => true,
+            Some(_) => tenant_folders.any(|f| {
+                self.lists(f, from)
+                    && (self.lists(f, to) || (snippet_of(to).is_none() && self.tree.sees(to, f)))
+            }),
+        }
+    }
+
+    /// A folder or snippet this plan creates holds no rule yet. A created
+    /// rule lands below the last item of its container (seen live), so the
+    /// rules of such a container are created in the snapshot's order and
+    /// need no move. A marker of a new folder has no id a move could name.
+    pub(super) fn is_fresh(&self, container: &str) -> bool {
+        match snippet_of(container) {
+            Some(snippet) => self.new_snippets.contains(snippet),
+            None => self.is_new_folder(container),
+        }
+    }
+
+    /// The place of a container in the order of a plan: the written
+    /// snippets, then the tenant's folders, then the folders the plan
+    /// creates.
+    pub(super) fn folder_index(&self, name: &str) -> usize {
+        if let Some(snippet) = snippet_of(name) {
+            let at = self.snippet_names.iter().position(|n| n == snippet);
+            return at.unwrap_or(usize::MAX);
+        }
+        let folders = &self.live.manifest().folders;
+        let live_folders = folders.len();
+        let known = folders.iter().position(|f| f.name == name);
+        let new = self.new_folders.iter().position(|(n, _)| n == name);
+        let at = known.or(new.map(|at| live_folders + at));
+        at.map_or(usize::MAX, |at| self.snippet_names.len() + at)
+    }
+
+    /// True when the plan covers the container: a snippet it may write, or
+    /// a folder that the snapshot holds and the tenant has or gets.
+    pub(super) fn compared(&self, folder: &str) -> bool {
+        match snippet_of(folder) {
+            Some(snippet) => self.written_snippet(snippet),
+            None => {
+                (self.live.manifest().folder(folder).is_some() || self.is_new_folder(folder))
+                    && self.snap.manifest().folder(folder).is_some()
+            }
+        }
+    }
+}

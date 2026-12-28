@@ -170,7 +170,7 @@ pub(super) fn stub_rules(
     live: &Snapshot,
     pending: &[Pending],
     after: &BTreeMap<Place, Listing>,
-    can_name: &dyn Fn(&str, &str) -> bool,
+    cx: &Containers,
     notes: &mut Vec<String>,
 ) -> Result<()> {
     // A rule the tenant lists without its content can name an object the
@@ -196,7 +196,7 @@ pub(super) fn stub_rules(
         for ((folder, collection), rules) in &stubs {
             let in_reach = nameable
                 .iter()
-                .filter(|p| can_name(folder, &p.key.folder))
+                .filter(|p| cx.can_name(folder, &p.key.folder))
                 .count();
             if in_reach > 0 {
                 let key = collection_named(collection).1.content_key;

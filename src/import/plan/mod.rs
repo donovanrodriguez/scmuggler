@@ -3,10 +3,12 @@
 
 use super::*;
 
+mod containers;
 mod notes;
 mod pass;
 mod report;
 
+use containers::*;
 use pass::*;
 
 /// The plan that turns the tenant read into `live` into what `snap` holds.
@@ -213,19 +215,9 @@ fn plan_pass(
     // holds their value or because they name such a create, each with the
     // reason as a note says it. What names one of them is held back.
     let mut not_created: BTreeMap<Held, String> = BTreeMap::new();
-    // The tenant side can hold more collections than the snapshot, read
-    // for the reference check; only what the snapshot holds is compared.
-    let held = snap.collections();
-    let in_scope: Vec<&'static Collection> = match collections {
-        Some(named) => named.to_vec(),
-        None => client::all_collections()
-            .filter(|c| held.contains(&c.name))
-            .collect(),
-    };
-    let whole = collections.is_none_or(client::covers_default);
-    // The collections of a snippet that are compared and planned.
-    let of_snippets: Vec<&'static Collection> = client::snippet_collections(&in_scope);
-    let mut report = diff::compare_selected(live, snap, &[], snippets, &in_scope, whole)?;
+    let scope = Scope::of(snap, collections);
+    let mut report =
+        diff::compare_selected(live, snap, &[], snippets, &scope.in_scope, scope.whole)?;
     // A rule that is deleted and created again for its place (an earlier
     // pass found that the order cannot be reached otherwise) is a delete
     // of the tenant's rule and a create of the snapshot's, whether or not
@@ -276,229 +268,8 @@ fn plan_pass(
         &mut tenant_notes,
         &mut tenant_problems,
     )?;
-    let created_in = |collection: &str| -> Vec<&Target> {
-        let creates = tenant.writes.iter().filter_map(|op| match op {
-            Op::Create { at, .. } => Some(at),
-            _ => None,
-        });
-        creates
-            .filter(|at| at.collection == collection)
-            .filter(|at| {
-                at.tenant
-                    .as_ref()
-                    .is_some_and(|t| t.api == scope::SETUP.name)
-            })
-            .collect()
-    };
-    let new_snippets: BTreeSet<&str> = created_in(scope::SETUP_SNIPPETS)
-        .iter()
-        .map(|at| at.name.as_str())
-        .collect();
-    // The folders the plan creates that the snapshot holds config of,
-    // parents first, each with its parent's config name.
-    let config_name = |listed: &str| -> String {
-        let entries = live.manifest().folders.iter();
-        let found = entries
-            .into_iter()
-            .find(|f| f.listed_as.as_deref() == Some(listed));
-        found.map_or(listed, |f| f.name.as_str()).to_string()
-    };
-    let folder_definitions = match scope::SETUP.collection(scope::SETUP_FOLDERS) {
-        Some(c) => snap.tenant_listing(&scope::SETUP, c)?.unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let mut definitions: BTreeMap<&str, &Value> = BTreeMap::new();
-    for v in &folder_definitions {
-        if let Some(name) = v.get("name").and_then(Value::as_str) {
-            definitions.entry(name).or_insert(v);
-        }
-    }
-    let definition = |name: &str| definitions.get(name).copied();
-    // A tenant folder by its config or its listed name.
-    let tenant_folder = |name: &str| {
-        let entries = live.manifest().folders.iter();
-        entries
-            .into_iter()
-            .any(|f| f.name == name || f.listed_as.as_deref() == Some(name))
-    };
-    let mut new_folders: Vec<(String, String)> = Vec::new();
-    // A converted snapshot also defines folders it holds no config of (the
-    // parents `convert --create-parents` adds), which pass on what the
-    // tenant lists above them to the converted folders below.
-    let converted = snap.manifest().converted_from.is_some();
-    for at in created_in(scope::SETUP_FOLDERS) {
-        let parent = definition(&at.name)
-            .and_then(|v| v.get("parent"))
-            .and_then(Value::as_str);
-        let held = converted || snap.manifest().folder(&at.name).is_some();
-        // A definition that is its own parent, or that names a folder the
-        // tenant has, is a plan problem of the tenant-level plan; it must not
-        // replace the tenant's place of that folder in the tree.
-        if let (Some(parent), true) = (parent, held) {
-            let parent = config_name(parent);
-            if parent != at.name && !tenant_folder(&at.name) {
-                new_folders.push((at.name.clone(), parent));
-            }
-        }
-    }
-    let is_new_folder = |name: &str| new_folders.iter().any(|(n, _)| n == name);
-    // The snippets each folder has attached once the plan ran, for the
-    // folders whose definition this plan writes.
-    let mut attached_after: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for op in &tenant.writes {
-        let (at, body) = match op {
-            Op::Create { at, body } | Op::Update { at, body, .. } => (at, body),
-            _ => continue,
-        };
-        let setup = at
-            .tenant
-            .as_ref()
-            .is_some_and(|t| t.api == scope::SETUP.name);
-        if setup && at.collection == scope::SETUP_FOLDERS {
-            let names = body.get("snippets").and_then(Value::as_array);
-            let names = names.into_iter().flatten().filter_map(Value::as_str);
-            attached_after.insert(config_name(&at.name), names.map(str::to_string).collect());
-        }
-    }
-    let extended = new_folders
-        .iter()
-        .fold(tree.clone(), |tree, (name, parent)| tree.with(name, parent));
-    let tree = &extended;
-    // A snippet is written when the tenant has it and it is not predefined
-    // or read-only, or when this plan creates it.
-    let snippets_of = scope::SETUP.collection(scope::SETUP_SNIPPETS);
-    let live_definitions = live.snippet_definitions()?;
-    let writable_snippet = |name: &str| -> bool {
-        let (Some(defined), Some(c)) = (&live_definitions, snippets_of) else {
-            return false;
-        };
-        let lower = name.trim().to_lowercase();
-        if client::is_locked_snippet_name(name) || name.trim() != name {
-            return false;
-        }
-        // A locked snippet whose name differs only in letter case or in
-        // surrounding whitespace locks this name too.
-        let alike = |v: &&Value| {
-            c.name_of(v)
-                .is_some_and(|n| n.trim().to_lowercase() == lower)
-        };
-        if defined.iter().filter(alike).any(|v| c.is_locked(v)) {
-            return false;
-        }
-        let named = |v: &&Value| c.name_of(v) == Some(name);
-        match defined.iter().find(named) {
-            Some(definition) => !c.is_locked(definition),
-            None => new_snippets.contains(name),
-        }
-    };
-    let holds_snippet = |side: &Snapshot, name: &str| {
-        let data = side.manifest().snippets.as_ref();
-        data.is_some_and(|s| s.entry(name).is_some())
-    };
-    // The snippets whose objects this plan may write: the snapshot holds
-    // them, and the tenant holds them or gets them from this plan.
-    let snippet_names: Vec<String> = snap
-        .manifest()
-        .snippets
-        .iter()
-        .flat_map(|s| &s.exported)
-        .map(|e| e.name.clone())
-        .filter(|n| {
-            writable_snippet(n) && (holds_snippet(live, n) || new_snippets.contains(n.as_str()))
-        })
-        .collect();
-    let written_snippet = |name: &str| snippet_names.iter().any(|n| n == name);
-    // The snippets attached to each folder in the tenant now, and once the
-    // plan ran: a folder whose definition the plan writes has the list of
-    // that write, and every other folder keeps what it has.
-    let attached_before = |folder: &str| -> BTreeSet<&str> {
-        let data = live.manifest().snippets.as_ref();
-        let names = data.and_then(|s| s.attached.get(folder));
-        names.into_iter().flatten().map(String::as_str).collect()
-    };
-    let attached_final = |folder: &str| -> BTreeSet<&str> {
-        match attached_after.get(folder) {
-            Some(names) => names.iter().map(String::as_str).collect(),
-            None => attached_before(folder),
-        }
-    };
-    // Whether a folder lists the objects of a snippet: the snippet is
-    // attached to it or to a folder above it.
-    let was_attached = |folder: &str, snippet: &str| {
-        let line = tree.lineage(folder);
-        line.iter().any(|f| attached_before(f).contains(snippet))
-    };
-    let will_be_attached = |folder: &str, snippet: &str| {
-        let line = tree.lineage(folder);
-        line.iter().any(|f| attached_final(f).contains(snippet))
-    };
-    let attached_in_snapshot = |folder: &str, snippet: &str| {
-        let data = snap.manifest().snippets.as_ref();
-        tree.lineage(folder).iter().any(|f| {
-            let names = data.and_then(|s| s.attached.get(*f));
-            names.is_some_and(|names| names.iter().any(|n| n == snippet))
-        })
-    };
-    // True when `folder` lists the objects of `container`, a folder name or
-    // a snippet key, now or once the plan ran.
-    let lists = |folder: &str, container: &str| match snippet_of(container) {
-        Some(snippet) => was_attached(folder, snippet) || will_be_attached(folder, snippet),
-        None => tree.sees(folder, container),
-    };
-    let tenant_folders: Vec<&str> = live
-        .manifest()
-        .folders
-        .iter()
-        .map(|f| f.name.as_str())
-        .chain(new_folders.iter().map(|(name, _)| name.as_str()))
-        .collect();
-    // True when an object of the container `from` can name an object of
-    // the container `to`. A snippet's object takes effect in every folder
-    // that lists it, so it can name what such a folder lists, and what a
-    // folder below one defines.
-    let can_name = |from: &str, to: &str| match snippet_of(from) {
-        None => lists(from, to),
-        Some(_) if from == to => true,
-        Some(_) => tenant_folders.iter().any(|f| {
-            lists(f, from) && (lists(f, to) || (snippet_of(to).is_none() && tree.sees(to, f)))
-        }),
-    };
-    // A folder or snippet this plan creates holds no rule yet. A created
-    // rule lands below the last item of its container (seen live), so the
-    // rules of such a container are created in the snapshot's order and
-    // need no move. A marker of a new folder has no id a move could name.
-    let is_fresh = |container: &str| match snippet_of(container) {
-        Some(snippet) => new_snippets.contains(snippet),
-        None => is_new_folder(container),
-    };
-    let live_folders = live.manifest().folders.len();
-    let folder_index = |name: &str| -> usize {
-        if let Some(snippet) = snippet_of(name) {
-            let at = snippet_names.iter().position(|n| n == snippet);
-            return at.unwrap_or(usize::MAX);
-        }
-        let known = live.manifest().folders.iter().position(|f| f.name == name);
-        let new = new_folders.iter().position(|(n, _)| n == name);
-        let at = known.or(new.map(|at| live_folders + at));
-        at.map_or(usize::MAX, |at| snippet_names.len() + at)
-    };
-    let compared = |folder: &str| match snippet_of(folder) {
-        Some(snippet) => written_snippet(snippet),
-        None => {
-            (live.manifest().folder(folder).is_some() || is_new_folder(folder))
-                && snap.manifest().folder(folder).is_some()
-        }
-    };
-    // The folders of the tenant once the plan ran, and after them the
-    // snippets this plan may write.
-    let mut containers: Vec<String> = live
-        .manifest()
-        .folders
-        .iter()
-        .map(|f| f.name.clone())
-        .collect();
-    containers.extend(new_folders.iter().map(|(name, _)| name.clone()));
-    containers.extend(snippet_names.iter().map(|n| snippet_key(n)));
+    let cx = Containers::build(&inp, scope.converted, &tenant)?;
+    let tree = &cx.tree;
     let mut one_sided: BTreeSet<&str> = BTreeSet::new();
     let mut unordered: BTreeSet<Place> = BTreeSet::new();
     let mut reordered: Vec<(String, &'static str)> = Vec::new();
@@ -579,7 +350,7 @@ fn plan_pass(
                 }
             }
             Item::OrderChanged { place, .. } if place.scope == diff::Scope::Snippet => {
-                if written_snippet(&place.folder) {
+                if cx.written_snippet(&place.folder) {
                     reordered.push((snippet_key(&place.folder), place.collection));
                     continue;
                 }
@@ -594,7 +365,7 @@ fn plan_pass(
             Item::FolderOnlyIn {
                 folder,
                 side: Which::B,
-            } if is_new_folder(folder) => {}
+            } if cx.is_new_folder(folder) => {}
             Item::FolderOnlyIn { folder, side } => {
                 one_sided.insert(folder);
                 notes.push(match side {
@@ -733,7 +504,7 @@ fn plan_pass(
             ));
             continue;
         }
-        if in_snippet && !written_snippet(&place.folder) {
+        if in_snippet && !cx.written_snippet(&place.folder) {
             let subject = (place.folder.as_str(), place.collection);
             *snippet_changes.entry(subject).or_default() += 1;
             at_home.insert((
@@ -777,11 +548,13 @@ fn plan_pass(
         // compared, and planned or noted, where the snippet holds it.
         if let Some(snippet) = object.snippet.as_deref().filter(|_| !in_snippet) {
             // A new folder lists what it inherits, which is no change.
-            if is_new_folder(&place.folder) && !attached_final(&place.folder).contains(snippet) {
+            if cx.is_new_folder(&place.folder)
+                && !cx.attached_final(&place.folder).contains(snippet)
+            {
                 continue;
             }
             let at_snippet = holds_snippet(snap, snippet)
-                && (holds_snippet(live, snippet) || new_snippets.contains(snippet));
+                && (holds_snippet(live, snippet) || cx.new_snippets.contains(snippet));
             if !at_snippet {
                 note_once(format!(
                     "{}/{} (snippet {}): defined in a snippet whose objects this import does \
@@ -794,8 +567,8 @@ fn plan_pass(
             }
             // The folder lists the snippet's objects on one side only when
             // the snippet is attached on one side only.
-            let wanted = attached_in_snapshot(&place.folder, snippet);
-            let will = will_be_attached(&place.folder, snippet);
+            let wanted = cx.attached_in_snapshot(&place.folder, snippet);
+            let will = cx.will_be_attached(&place.folder, snippet);
             if wanted != will {
                 let (with, without) = match wanted {
                     true => (snap.shown(), "the tenant after this plan"),
@@ -812,7 +585,7 @@ fn plan_pass(
             }
             // The plan attaches or detaches the snippet as the snapshot
             // has it, and the copies come and go with that.
-            if was_attached(&place.folder, snippet) != will {
+            if cx.was_attached(&place.folder, snippet) != will {
                 continue;
             }
             let unsent_only = match item {
@@ -828,11 +601,11 @@ fn plan_pass(
             continue;
         }
         // A new folder lists what it inherits, which is no change.
-        if !in_snippet && object.folder != place.folder && is_new_folder(&place.folder) {
+        if !in_snippet && object.folder != place.folder && cx.is_new_folder(&place.folder) {
             continue;
         }
         if !in_snippet && key.object.folder != place.folder {
-            if !compared(&key.object.folder) {
+            if !cx.compared(&key.object.folder) {
                 note_once(format!(
                     "{}/{} (folder {}): defined in a folder this import does not cover; \
                      not planned",
@@ -1005,7 +778,7 @@ fn plan_pass(
         // A marker comes and goes with the attachment of its snippet. When
         // this plan attaches or detaches that snippet as the snapshot has
         // it, the marker follows and there is nothing to say.
-        let follows = match (kind, attached_after.get(place.folder.as_str())) {
+        let follows = match (kind, cx.attached_after.get(place.folder.as_str())) {
             (Kind::Create, Some(snippets)) => snippets.contains(&name),
             (Kind::Delete, Some(snippets)) => !snippets.contains(&name),
             _ => false,
@@ -1016,8 +789,8 @@ fn plan_pass(
             // folder the tenant has gets a place this plan cannot know or
             // change, because it has no id before the folder is written.
             let arrives = kind == Kind::Create
-                && !is_new_folder(&place.folder)
-                && !attached_before(&place.folder).contains(name.as_str());
+                && !cx.is_new_folder(&place.folder)
+                && !cx.attached_before(&place.folder).contains(name.as_str());
             let own_rules = || -> Result<bool> {
                 let wanted = listing_of(snap, &place.folder, c.name)?.unwrap_or_default();
                 Ok(wanted.iter().any(|v| {
@@ -1145,7 +918,7 @@ fn plan_pass(
             }
             // The rule the tenant holds in the other rulebase stays when
             // that rulebase is not part of this import.
-            let left_out = !in_scope.iter().any(|s| s.name == other.name);
+            let left_out = !scope.in_scope.iter().any(|s| s.name == other.name);
             if kind == Kind::Create && left_out && own(live, other.name)? {
                 note_once(format!(
                     "{label}: the tenant holds a rule of this name in {}, which this import \
@@ -1157,7 +930,7 @@ fn plan_pass(
             }
             // A converted import never deletes, so the rule the tenant holds
             // in the other rulebase stays and the create would be refused.
-            if kind == Kind::Create && converted && own(live, other.name)? {
+            if kind == Kind::Create && scope.converted && own(live, other.name)? {
                 note_once(format!(
                     "{label}: the tenant holds a rule of this name in {}, and the API refuses a \
                      rule under a name the other rulebase holds; an import of a converted \
@@ -1383,10 +1156,11 @@ fn plan_pass(
                     false => {
                         let mut listed_in = folder_key.clone();
                         let mut steps = 0;
-                        while let Some((_, parent)) = new_folders
+                        while let Some((_, parent)) = cx
+                            .new_folders
                             .iter()
                             .find(|(n, _)| *n == listed_in)
-                            .filter(|_| steps <= new_folders.len())
+                            .filter(|_| steps <= cx.new_folders.len())
                         {
                             listed_in = parent.clone();
                             steps += 1;
@@ -1724,7 +1498,7 @@ fn plan_pass(
         // A rulebase without a move request keeps its rules in the order
         // they were created, so the creates follow the snapshot's order.
         // So do the creates in a container that is new.
-        let in_order = c.keeps_creation_order() || (c.ordered && is_fresh(&folder_key));
+        let in_order = c.keeps_creation_order() || (c.ordered && cx.is_fresh(&folder_key));
         let listed_at = match (kind, in_order) {
             (Kind::Create, true) => {
                 let there = (folder_key.clone(), c.name);
@@ -1744,7 +1518,7 @@ fn plan_pass(
         };
         planned.insert((c.name, object.clone()), kind);
         pending.push(Pending {
-            rank: (c_index, folder_index(&folder_key), listed_at, name),
+            rank: (c_index, cx.folder_index(&folder_key), listed_at, name),
             kind,
             key: object,
             op,
@@ -1848,19 +1622,19 @@ fn plan_pass(
             before.insert((container.clone(), c.name), listing);
         }
     }
-    for name in snippet_names.iter().filter(|n| !holds_snippet(live, n)) {
-        for c in &of_snippets {
+    for name in cx.snippet_names.iter().filter(|n| !holds_snippet(live, n)) {
+        for c in &scope.of_snippets {
             before.insert((snippet_key(name), c.name), Vec::new());
         }
     }
     // A folder this plan creates lists what its parent lists, and the
     // objects of the snippets attached to it.
-    for (name, parent) in &new_folders {
+    for (name, parent) in &cx.new_folders {
         for c in client::all_collections().filter(|c| c.bound_to.is_empty()) {
             let Some(mut listing) = before.get(&(parent.clone(), c.name)).cloned() else {
                 continue;
             };
-            for snippet in attached_final(name) {
+            for snippet in cx.attached_final(name) {
                 let own = before.get(&(snippet_key(snippet), c.name));
                 listing.extend(own.into_iter().flatten().cloned());
             }
@@ -1977,8 +1751,8 @@ fn plan_pass(
     for ((folder, collection), listing) in after.iter_mut() {
         if snippet_of(folder).is_none() {
             let line = tree.lineage(folder);
-            let was: BTreeSet<&str> = line.iter().flat_map(|f| attached_before(f)).collect();
-            let will: BTreeSet<&str> = line.iter().flat_map(|f| attached_final(f)).collect();
+            let was: BTreeSet<&str> = line.iter().flat_map(|f| cx.attached_before(f)).collect();
+            let will: BTreeSet<&str> = line.iter().flat_map(|f| cx.attached_final(f)).collect();
             listing.retain(|(k, _)| {
                 let from = snippet_of(&k.folder);
                 let detached = from.is_some_and(|s| was.contains(s) && !will.contains(s));
@@ -2003,7 +1777,7 @@ fn plan_pass(
             }
             // The folder also lists the objects of the snippets attached
             // to it or to a folder above it.
-            for snippet in attached_final(defining) {
+            for snippet in cx.attached_final(defining) {
                 let container = snippet_key(snippet);
                 let new = created.get(&(container.as_str(), *collection));
                 for p in new.into_iter().flatten() {
@@ -2015,7 +1789,7 @@ fn plan_pass(
     let before_names = names_of(&before);
     let after_names = names_of(&after);
 
-    notes::stub_rules(live, &pending, &after, &can_name, &mut notes)?;
+    notes::stub_rules(live, &pending, &after, &cx, &mut notes)?;
 
     // A write that names an object the snapshot holds and the tenant will
     // not have (a snippet object, or one from a folder the import does not
@@ -2091,12 +1865,11 @@ fn plan_pass(
                 .get(name)
                 .into_iter()
                 .flatten()
-                .find(|(home, c, _)| reference.to.contains(c) && can_name(&at.folder, home));
-            let uses = used
-                .get(name)
-                .into_iter()
-                .flatten()
-                .find(|(home, c, ..)| reference.to.contains(c) && can_name(&at.folder, home));
+                .find(|(home, c, _)| reference.to.contains(c) && cx.can_name(&at.folder, home));
+            let uses =
+                used.get(name).into_iter().flatten().find(|(home, c, ..)| {
+                    reference.to.contains(c) && cx.can_name(&at.folder, home)
+                });
             if let Some((_, c, provider, diff)) = uses {
                 notes.push(format!(
                     "{}: its `{}` names `{}`, which {provider} holds with other content than the \
@@ -2255,7 +2028,7 @@ fn plan_pass(
             // the one of the object that was left out, and no listing that
             // was read resolves it.
             let cause = not_created.iter().find(|((home, collection, held), _)| {
-                held == name && reference.to.contains(collection) && can_name(&at.folder, home)
+                held == name && reference.to.contains(collection) && cx.can_name(&at.folder, home)
             });
             // A field that holds only object names and a few words: a
             // member that is neither, anywhere, is a name the API refuses.
@@ -2375,7 +2148,7 @@ fn plan_pass(
                 if risky.dependents.contains_key(&key) || risky.rules.contains_key(&key) {
                     continue;
                 }
-                if !reference.to.contains(&collection) || !can_name(&at.folder, &home) {
+                if !reference.to.contains(&collection) || !cx.can_name(&at.folder, &home) {
                     continue;
                 }
                 let twin = collection_named(at.collection).1.other_rulebase();
@@ -2455,11 +2228,11 @@ fn plan_pass(
         .iter()
         .flat_map(|s| s.attached.keys());
     let attaching: BTreeSet<&str> = attaching
-        .chain(attached_after.keys())
+        .chain(cx.attached_after.keys())
         .map(String::as_str)
         .collect();
     for folder in attaching {
-        for name in attached_final(folder) {
+        for name in cx.attached_final(folder) {
             attached_in.entry(name).or_default().push(folder);
         }
     }
@@ -2537,7 +2310,7 @@ fn plan_pass(
                             .get(&(*t, name))
                             .into_iter()
                             .flatten()
-                            .filter(|p| can_name(folder, &p.key.folder))
+                            .filter(|p| cx.can_name(folder, &p.key.folder))
                             .map(|p| (*t, &p.key)),
                     );
                 }
@@ -2626,11 +2399,11 @@ fn plan_pass(
     // The created rules of each place whose rulebase has no move request,
     // in the order their creates are sent.
     let mut appended: BTreeMap<Place, Vec<ObjectKey>> = BTreeMap::new();
-    for container in containers.iter().filter(|c| compared(c)) {
+    for container in cx.containers.iter().filter(|c| cx.compared(c)) {
         let in_snippet = snippet_of(container).is_some();
         let shown = shown_container(container);
         for c in client::default_collections().filter(|c| c.ordered) {
-            if in_snippet && !of_snippets.iter().any(|held| held.name == c.name) {
+            if in_snippet && !scope.of_snippets.iter().any(|held| held.name == c.name) {
                 continue;
             }
             let place = (container.clone(), c.name);
@@ -2655,7 +2428,7 @@ fn plan_pass(
                 }
                 continue;
             }
-            if !c.movable || is_fresh(container) {
+            if !c.movable || cx.is_fresh(container) {
                 let mut new_rules: Vec<&Pending> = created
                     .get(&(container.as_str(), c.name))
                     .cloned()
@@ -2886,10 +2659,10 @@ fn plan_pass(
     // the rules both hold once the plan ran, the created ones included.
     let reordered: BTreeSet<(String, &'static str)> = reordered.into_iter().collect();
     let below = |folder: &str, defining: &str| folder != defining && tree.sees(folder, defining);
-    for folder in containers.iter().map(String::as_str) {
+    for folder in cx.containers.iter().map(String::as_str) {
         let in_snippet = snippet_of(folder).is_some();
         for c in client::default_collections().filter(|c| c.ordered) {
-            if in_snippet && !of_snippets.iter().any(|held| held.name == c.name) {
+            if in_snippet && !scope.of_snippets.iter().any(|held| held.name == c.name) {
                 continue;
             }
             let collection = c.name;
@@ -2899,7 +2672,7 @@ fn plan_pass(
                 || (live.manifest().keeps_order_of(collection)
                     && snap.manifest().keeps_order_of(collection)))
                 && !unordered.contains(&place);
-            if !changed && !(recorded && compared(folder)) {
+            if !changed && !(recorded && cx.compared(folder)) {
                 continue;
             }
             let tokens = |state: &BTreeMap<Place, Listing>| -> Vec<RuleToken> {
@@ -3094,7 +2867,7 @@ fn plan_pass(
                     && p.kind == kind
                     && at.collection == collection
                     && at.name == name
-                    && can_name(folder, &p.key.folder)
+                    && cx.can_name(folder, &p.key.folder)
             })
             .map(|(k, _)| k)
             .collect()
@@ -3145,7 +2918,7 @@ fn plan_pass(
     for (i, write) in writes.iter().enumerate() {
         let at = at_of(&write.op);
         let c = collection_named(at.collection).1;
-        let in_order = c.keeps_creation_order() || (c.ordered && is_fresh(&at.folder));
+        let in_order = c.keeps_creation_order() || (c.ordered && cx.is_fresh(&at.folder));
         if write.kind != Kind::Create || !in_order || at.tenant.is_some() {
             continue;
         }
@@ -3328,7 +3101,7 @@ fn plan_pass(
         // refuse a delete that is sent before the create.
         let named_until_updated = writes.iter().any(|w| match &w.op {
             Op::Update { at, before, .. } => {
-                can_name(&at.folder, home)
+                cx.can_name(&at.folder, home)
                     && references(at.collection, before)
                         .iter()
                         .any(|(r, n)| r.to.contains(&collection) && n == held_as)
