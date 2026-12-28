@@ -25,7 +25,7 @@ pub(super) fn rule_deletes(pending: &[Pending]) -> RuleDeletes<'_> {
 
 /// The objects a converted snapshot holds that the tenant provides from
 /// above with other content, by name.
-struct Provided<'r> {
+struct InheritedNames<'r> {
     /// The ones that are not created, each with its folder, its collection,
     /// and why. A write that names one would use the tenant's object.
     shadowed: BTreeMap<&'r str, Vec<(&'r str, &'static str, String)>>,
@@ -34,9 +34,9 @@ struct Provided<'r> {
     used: BTreeMap<&'r str, Vec<(&'r str, &'static str, String, String)>>,
 }
 
-impl<'r> Provided<'r> {
+impl<'r> InheritedNames<'r> {
     /// Reads the provided items of other content from the report.
-    fn of(report: &'r diff::Report, inherited: Inherited) -> Provided<'r> {
+    fn of(report: &'r diff::Report, inherited: Inherited) -> InheritedNames<'r> {
         // The objects a converted snapshot holds that are not created because a
         // folder above holds one of their name with other content, or in the
         // other collection of a pair that shares names. A write that names one
@@ -89,7 +89,7 @@ impl<'r> Provided<'r> {
                 cause,
             ));
         }
-        Provided { shadowed, used }
+        InheritedNames { shadowed, used }
     }
 }
 
@@ -100,35 +100,50 @@ pub(super) struct WriteCheck<'c, 'a, 'p> {
     pub(super) rule_deletes: &'c RuleDeletes<'p>,
 }
 
-/// A write that names an object the snapshot holds and the tenant will
-/// not have (a snippet object, or one from a folder the import does not
-/// cover) is planned, with a note. A member that names no object in the
-/// snapshot either is a literal such as `any` or an address.
-pub(super) fn check_writes<'p>(
-    check: &WriteCheck<'_, '_, 'p>,
-    report: &diff::Report,
-    pending: &'p [Pending],
-    st: &mut PassState,
-) -> Result<SnapshotNames<'p>> {
-    let mut snapshot_names: SnapshotNames = BTreeMap::new();
-    let provided = Provided::of(report, check.pass.inp.inherited);
-    for p in pending.iter().filter(|p| p.kind != Kind::Delete) {
-        let at = at_of(&p.op);
-        for (reference, name) in references(at.collection, &p.value) {
-            check.reference(&provided, (p, reference, name), &mut snapshot_names, st)?;
-        }
-    }
-    Ok(snapshot_names)
-}
-
 impl<'p> WriteCheck<'_, '_, 'p> {
+    /// A write that names an object the snapshot holds and the tenant will
+    /// not have (a snippet object, or one from a folder the import does not
+    /// cover) is planned, with a note. A member that names no object in the
+    /// snapshot either is a literal such as `any` or an address.
+    pub(super) fn check_writes(
+        &self,
+        report: &diff::Report,
+        pending: &'p [Pending],
+        st: &mut PassState,
+    ) -> Result<SnapshotNames<'p>> {
+        let mut snapshot_names: SnapshotNames = BTreeMap::new();
+        let provided = InheritedNames::of(report, self.pass.inp.inherited);
+        for p in pending.iter().filter(|p| p.kind != Kind::Delete) {
+            let at = at_of(&p.op);
+            for (reference, name) in references(at.collection, &p.value) {
+                self.reference(&provided, (p, reference, name), &mut snapshot_names, st)?;
+            }
+        }
+        Ok(snapshot_names)
+    }
+
+    /// True when the write is the create of a rule whose twin in the other
+    /// rulebase this plan deletes: the delete goes right before the create,
+    /// so without the create the delete must go too, or the tenant loses
+    /// the rule.
+    fn swaps_rulebase(&self, p: &Pending) -> bool {
+        let at = at_of(&p.op);
+        let twin = collection_named(at.collection).1.other_rulebase();
+        twin.is_some_and(|twin| {
+            p.kind == Kind::Create
+                && self
+                    .rule_deletes
+                    .contains(&(twin.name, at.folder.as_str(), at.name.as_str()))
+        })
+    }
+
     /// Checks one name a pending write holds in a reference field: a note
     /// for a name that uses the tenant's object on purpose, and a hold-back
     /// for one that would use it by accident, that needs a key the
     /// certificate lacks, or that the tenant will not have.
     fn reference(
         &self,
-        provided: &Provided,
+        provided: &InheritedNames,
         (p, reference, name): (&'p Pending, &'static Reference, &str),
         snapshot_names: &mut SnapshotNames<'p>,
         st: &mut PassState,
@@ -174,16 +189,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             // A rule that changes its rulebase is deleted right before it
             // is created. Without the create the delete must go too, or
             // the tenant loses the rule.
-            let twin = collection_named(at.collection).1.other_rulebase();
-            let leaves = twin.is_some_and(|twin| {
-                p.kind == Kind::Create
-                    && self.rule_deletes.contains(&(
-                        twin.name,
-                        at.folder.as_str(),
-                        at.name.as_str(),
-                    ))
-            });
-            if leaves {
+            if self.swaps_rulebase(p) {
                 st.risky.rules.insert(
                     (at.folder.clone(), at.collection, at.name.clone()),
                     format!(
@@ -319,7 +325,6 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         );
         let cx = self.pass.cx;
         let (before_names, after_names) = (&self.views.before_names, &self.views.after_names);
-        let rule_deletes = self.rule_deletes;
         let at = at_of(&p.op);
         let mut in_snapshot = false;
         let mut tenant_read = true;
@@ -364,12 +369,8 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             && !reference.words.is_empty()
             && !reference.words.contains(&name);
         if (in_snapshot || nowhere) && (tenant_read || cause.is_some()) && !resolves {
-            let twin = collection_named(at.collection).1.other_rulebase();
-            let leaves = twin.filter(|twin| {
-                p.kind == Kind::Create
-                    && rule_deletes.contains(&(twin.name, at.folder.as_str(), at.name.as_str()))
-            });
-            if leaves.is_some() {
+            let leaves = self.swaps_rulebase(p);
+            if leaves {
                 st.risky.rules.insert(
                     (at.folder.clone(), at.collection, at.name.clone()),
                     format!(
@@ -399,7 +400,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             // that names it is left out of the next pass too.
             // A field the API was seen not to check (the zones of a
             // rule) holds a write back only behind a recorded cause.
-            if leaves.is_none() && (cause.is_some() || !reference.unchecked) {
+            if !leaves && (cause.is_some() || !reference.unchecked) {
                 let cause = match cause {
                     Some((_, cause)) => cause.clone(),
                     None if nowhere => NOWHERE_CAUSE.to_string(),
@@ -432,119 +433,117 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         }
         Ok(())
     }
-}
 
-/// What names a held-back create is held back in the next pass, and so
-/// on down a chain. Each next level is found here from the writes of
-/// this pass, so that one more pass, and not one per level, plans
-/// without them: a write is held back when every object its name
-/// resolves to is a create held back so far, as the next pass would
-/// find once that create is gone.
-pub(super) fn held_back_chain(
-    check: &WriteCheck,
-    pending: &[Pending],
-    snapshot_names: &SnapshotNames,
-    st: &mut PassState,
-) -> Result<()> {
-    let (snap, held_back) = (check.pass.inp.snap, check.pass.inp.held_back);
-    let cx = check.pass.cx;
-    let after_names = &check.views.after_names;
-    let rule_deletes = check.rule_deletes;
-    let cause_of = |d: &Dependent| match d.shadowed {
-        true => format!(
-            "its `{}` names `{}`, which {}",
-            d.field,
-            printable(&d.names),
-            d.cause
-        ),
-        false => format!(
-            "its `{}` names `{}`, which this plan does not create",
-            d.field,
-            printable(&d.names)
-        ),
-    };
-    let mut naming: BTreeMap<&str, Vec<(&Pending, &'static Reference)>> = BTreeMap::new();
-    for p in pending.iter().filter(|p| p.kind != Kind::Delete) {
-        for (reference, name) in references(at_of(&p.op).collection, &p.value) {
-            naming.entry(name).or_default().push((p, reference));
+    /// What names a held-back create is held back in the next pass, and so
+    /// on down a chain. Each next level is found here from the writes of
+    /// this pass, so that one more pass, and not one per level, plans
+    /// without them: a write is held back when every object its name
+    /// resolves to is a create held back so far, as the next pass would
+    /// find once that create is gone.
+    pub(super) fn held_back_chain(
+        &self,
+        pending: &[Pending],
+        snapshot_names: &SnapshotNames,
+        st: &mut PassState,
+    ) -> Result<()> {
+        let (snap, held_back) = (self.pass.inp.snap, self.pass.inp.held_back);
+        let cx = self.pass.cx;
+        let after_names = &self.views.after_names;
+        let cause_of = |d: &Dependent| match d.shadowed {
+            true => format!(
+                "its `{}` names `{}`, which {}",
+                d.field,
+                printable(&d.names),
+                d.cause
+            ),
+            false => format!(
+                "its `{}` names `{}`, which this plan does not create",
+                d.field,
+                printable(&d.names)
+            ),
+        };
+        let mut naming: BTreeMap<&str, Vec<(&Pending, &'static Reference)>> = BTreeMap::new();
+        for p in pending.iter().filter(|p| p.kind != Kind::Delete) {
+            for (reference, name) in references(at_of(&p.op).collection, &p.value) {
+                naming.entry(name).or_default().push((p, reference));
+            }
         }
-    }
-    let mut held: BTreeSet<(&'static str, String, String)> = BTreeSet::new();
-    let mut work: Vec<(&'static str, String, String, String)> = Vec::new();
-    for p in pending.iter().filter(|p| p.kind == Kind::Create) {
-        let at = at_of(&p.op);
-        let key = (at.folder.clone(), at.collection, at.name.clone());
-        if let Some(d) = st.risky.dependents.get(&key) {
-            held.insert((at.collection, at.folder.clone(), at.name.clone()));
-            work.push((
-                at.collection,
-                at.folder.clone(),
-                at.name.clone(),
-                cause_of(d),
-            ));
-        }
-    }
-    while let Some((collection, home, name, cause)) = work.pop() {
-        for (p, reference) in naming.get(name.as_str()).into_iter().flatten() {
+        let mut held: BTreeSet<(&'static str, String, String)> = BTreeSet::new();
+        let mut work: Vec<(&'static str, String, String, String)> = Vec::new();
+        for p in pending.iter().filter(|p| p.kind == Kind::Create) {
             let at = at_of(&p.op);
             let key = (at.folder.clone(), at.collection, at.name.clone());
-            if st.risky.dependents.contains_key(&key) || st.risky.rules.contains_key(&key) {
-                continue;
-            }
-            if !reference.to.contains(&collection) || !cx.can_name(&at.folder, &home) {
-                continue;
-            }
-            let twin = collection_named(at.collection).1.other_rulebase();
-            let swaps = twin.is_some_and(|twin| {
-                p.kind == Kind::Create
-                    && rule_deletes.contains(&(twin.name, at.folder.as_str(), at.name.as_str()))
-            });
-            if swaps {
-                continue;
-            }
-            if p.kind == Kind::Create && held_back.recreates(&at.folder, at.collection, &at.name) {
-                st.risky
-                    .no_recreate
-                    .insert((at.folder.clone(), at.collection, at.name.clone()));
-                continue;
-            }
-            let only_held = reference.to.iter().all(|t| {
-                named(after_names, &at.folder, t, &name).iter().all(|k| {
-                    k.snippet.is_none() && held.contains(&(*t, k.folder.clone(), name.clone()))
-                })
-            });
-            let in_snapshot = match snapshot_names.get(&(at.folder.as_str(), collection)) {
-                Some(names) => names.as_ref().is_some_and(|n| n.contains(&name)),
-                None => listing_of(snap, &at.folder, collection)?.is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|v| v.get("name").and_then(Value::as_str) == Some(name.as_str()))
-                }),
-            };
-            if !only_held || !in_snapshot {
-                continue;
-            }
-            let d = Dependent {
-                field: reference.field,
-                names: name.clone(),
-                cause: cause.clone(),
-                shadowed: false,
-                keyless: false,
-            };
-            if p.kind == Kind::Create
-                && held.insert((at.collection, at.folder.clone(), at.name.clone()))
-            {
+            if let Some(d) = st.risky.dependents.get(&key) {
+                held.insert((at.collection, at.folder.clone(), at.name.clone()));
                 work.push((
                     at.collection,
                     at.folder.clone(),
                     at.name.clone(),
-                    cause_of(&d),
+                    cause_of(d),
                 ));
             }
-            st.risky.dependents.insert(key, d);
         }
+        while let Some((collection, home, name, cause)) = work.pop() {
+            for (p, reference) in naming.get(name.as_str()).into_iter().flatten() {
+                let at = at_of(&p.op);
+                let key = (at.folder.clone(), at.collection, at.name.clone());
+                if st.risky.dependents.contains_key(&key) || st.risky.rules.contains_key(&key) {
+                    continue;
+                }
+                if !reference.to.contains(&collection) || !cx.can_name(&at.folder, &home) {
+                    continue;
+                }
+                if self.swaps_rulebase(p) {
+                    continue;
+                }
+                if p.kind == Kind::Create
+                    && held_back.recreates(&at.folder, at.collection, &at.name)
+                {
+                    st.risky.no_recreate.insert((
+                        at.folder.clone(),
+                        at.collection,
+                        at.name.clone(),
+                    ));
+                    continue;
+                }
+                let only_held = reference.to.iter().all(|t| {
+                    named(after_names, &at.folder, t, &name).iter().all(|k| {
+                        k.snippet.is_none() && held.contains(&(*t, k.folder.clone(), name.clone()))
+                    })
+                });
+                let in_snapshot = match snapshot_names.get(&(at.folder.as_str(), collection)) {
+                    Some(names) => names.as_ref().is_some_and(|n| n.contains(&name)),
+                    None => listing_of(snap, &at.folder, collection)?.is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|v| v.get("name").and_then(Value::as_str) == Some(name.as_str()))
+                    }),
+                };
+                if !only_held || !in_snapshot {
+                    continue;
+                }
+                let d = Dependent {
+                    field: reference.field,
+                    names: name.clone(),
+                    cause: cause.clone(),
+                    shadowed: false,
+                    keyless: false,
+                };
+                if p.kind == Kind::Create
+                    && held.insert((at.collection, at.folder.clone(), at.name.clone()))
+                {
+                    work.push((
+                        at.collection,
+                        at.folder.clone(),
+                        at.name.clone(),
+                        cause_of(&d),
+                    ));
+                }
+                st.risky.dependents.insert(key, d);
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// A delete must not leave a remaining object that names the deleted

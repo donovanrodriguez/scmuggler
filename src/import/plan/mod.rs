@@ -316,8 +316,8 @@ fn plan_pass(
         views: &views,
         rule_deletes: &rule_deletes,
     };
-    let snapshot_names = check_writes(&check, &report, &pending, &mut st)?;
-    held_back_chain(&check, &pending, &snapshot_names, &mut st)?;
+    let snapshot_names = check.check_writes(&report, &pending, &mut st)?;
+    check.held_back_chain(&pending, &snapshot_names, &mut st)?;
     check_deletes(pass, &views, &pending, &changes, &mut st);
 
     let ordering = OrderCheck {
