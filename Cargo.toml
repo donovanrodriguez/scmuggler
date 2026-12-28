@@ -14,3 +14,11 @@ ctrlc = { version = "3.5", features = ["termination"] }
 [profile.release]
 lto = true
 strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
