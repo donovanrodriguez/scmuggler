@@ -1,0 +1,593 @@
+//! Rule order: the moves a pass plans, and the check that the planned
+//! operations leave the rules in the order of the snapshot.
+
+use super::*;
+
+/// What the order phases read.
+pub(super) struct OrderCheck<'c, 'a, 'p> {
+    pub(super) pass: Pass<'c, 'a>,
+    pub(super) views: &'c Views<'c>,
+    pub(super) changes: &'c Changes<'p>,
+    /// What each planned change means for the tenant, by collection and
+    /// object.
+    pub(super) planned: &'c BTreeMap<(&'static str, ObjectKey), Kind>,
+    /// The places whose rule order a side did not record.
+    pub(super) unordered: &'c BTreeSet<Place>,
+    /// The places where the comparison found the order changed.
+    pub(super) reordered: BTreeSet<(String, &'static str)>,
+}
+
+/// The rule order a pass plans.
+#[derive(Default)]
+pub(super) struct OrderPlan {
+    /// The moves, in the order they are sent.
+    pub(super) moves: Vec<Op>,
+    /// The order the moves give a container's own named rules, for each
+    /// place whose moves were computed, and whether each rule stays where it
+    /// is. The markers of the snippets attached to a folder are in it too:
+    /// they never move, and a rule can be put right below one.
+    pub(super) arranged: BTreeMap<Place, Vec<(ObjectKey, bool)>>,
+    /// The places where a converted import leaves rules of the tenant out of
+    /// the snapshot's order; they have their own note.
+    pub(super) held_places: BTreeSet<(String, &'static str)>,
+    /// The created rules of each place whose rulebase has no move request,
+    /// in the order their creates are sent.
+    pub(super) appended: BTreeMap<Place, Vec<ObjectKey>>,
+}
+
+/// The own rules of a place in the order the snapshot has them, the indexes
+/// of the ones that stay where they are, and the markers among them.
+struct Arrangement {
+    desired: Vec<ObjectKey>,
+    stays: BTreeSet<usize>,
+    markers: BTreeSet<ObjectKey>,
+}
+
+impl OrderCheck<'_, '_, '_> {
+    /// Rule order. Only the rules a folder or a snippet defines itself are
+    /// moved there.
+    pub(super) fn plan_moves(&self, st: &mut PassState) -> Result<OrderPlan> {
+        let cx = self.pass.cx;
+        let mut order = OrderPlan::default();
+        for container in cx.containers.iter().filter(|c| cx.compared(c)) {
+            for c in client::default_collections().filter(|c| c.ordered) {
+                self.arrange_place(container, c, &mut order, st)?;
+            }
+        }
+        Ok(order)
+    }
+
+    /// Plans the moves of one rulebase of one container, or records the
+    /// creates of a rulebase that has no move request.
+    fn arrange_place(
+        &self,
+        container: &str,
+        c: &'static Collection,
+        order: &mut OrderPlan,
+        st: &mut PassState,
+    ) -> Result<()> {
+        let (live, snap) = (self.pass.inp.live, self.pass.inp.snap);
+        let (pass, cx) = (self.pass, self.pass.cx);
+        let (before, created) = (self.views.before, &self.changes.created);
+        let (planned, unordered) = (self.planned, self.unordered);
+        let OrderPlan {
+            moves,
+            arranged,
+            held_places,
+            appended,
+        } = order;
+        let in_snippet = snippet_of(container).is_some();
+        let shown = shown_container(container);
+        if in_snippet
+            && !pass
+                .scope
+                .of_snippets
+                .iter()
+                .any(|held| held.name == c.name)
+        {
+            return Ok(());
+        }
+        let place = (container.to_string(), c.name);
+        // A snippet's rule file is always in the listed order.
+        let recorded = in_snippet
+            || (live.manifest().keeps_order_of(c.name) && snap.manifest().keeps_order_of(c.name));
+        if !recorded || unordered.contains(&place) {
+            let new_rules = created.get(&(container, c.name)).map_or(0, Vec::len);
+            if new_rules > 0 {
+                let side = match snap.manifest().keeps_order_of(c.name) {
+                    true => live.shown(),
+                    false => snap.shown(),
+                };
+                st.notes.push(format!(
+                    "{shown}/{}: {side} does not record rule order, so the {new_rules} \
+                     created rule(s) are not moved into place",
+                    c.name
+                ));
+            }
+            return Ok(());
+        }
+        if !c.movable || cx.is_fresh(container) {
+            let mut new_rules: Vec<&Pending> = created
+                .get(&(container, c.name))
+                .cloned()
+                .unwrap_or_default();
+            new_rules.sort_by(|a, b| a.rank.cmp(&b.rank));
+            let keys = new_rules.iter().map(|p| p.key.clone()).collect();
+            appended.insert(place, keys);
+            return Ok(());
+        }
+        let (true, Some(wanted)) = (
+            before.contains_key(&place),
+            listing_of(snap, container, c.name)?,
+        ) else {
+            return Ok(());
+        };
+        let Arrangement {
+            desired,
+            stays,
+            markers,
+        } = self.arrangement(container, c, &wanted);
+        // A converted snapshot describes only what it converted, so an
+        // import of one moves only the rules it creates; a rule the
+        // tenant had before the plan stays where it is.
+        let mut stays = stays;
+        let mut held_in_place = 0;
+        if snap.manifest().converted_from.is_some() {
+            for (i, key) in desired.iter().enumerate() {
+                let created = planned.get(&(c.name, key.clone())) == Some(&Kind::Create);
+                if !created && stays.insert(i) {
+                    held_in_place += 1;
+                }
+            }
+        }
+        if held_in_place > 0 {
+            held_places.insert((container.to_string(), c.name));
+            st.notes.push(format!(
+                "{shown}/{}: {held_in_place} rule(s) the tenant already has are not in the \
+                 order of {}; an import of a converted snapshot moves only the rules it \
+                 creates, so they stay where they are",
+                c.name,
+                snap.shown()
+            ));
+        }
+        arranged.insert(
+            place.clone(),
+            desired
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.clone(), stays.contains(&i)))
+                .collect(),
+        );
+        let arrangement = Arrangement {
+            desired,
+            stays,
+            markers,
+        };
+        self.emit_moves(container, c, &arrangement, moves, st);
+        Ok(())
+    }
+
+    /// Arranges the own named rules of a place: which of them stay where
+    /// they are and which are moved to reach the order of `wanted`.
+    fn arrangement(
+        &self,
+        container: &str,
+        c: &'static Collection,
+        wanted: &[Value],
+    ) -> Arrangement {
+        let (live, snap, ids) = (self.pass.inp.live, self.pass.inp.snap, self.pass.inp.ids);
+        let (before, after) = (self.views.before, self.views.after);
+        let in_snippet = snippet_of(container).is_some();
+        // A snippet marker on either side is no rule and never moves.
+        let live_marker = |v: &Value| !in_snippet && live.manifest().is_marker(v, container);
+        let snap_marker = |v: &Value| !in_snippet && snap.manifest().is_marker(v, container);
+        let in_tenant: BTreeSet<ObjectKey> = listed(before, container, c.name)
+            .iter()
+            .filter(|(_, v)| live_marker(v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut markers = in_tenant.clone();
+        let in_snapshot: BTreeSet<ObjectKey> = wanted
+            .iter()
+            .filter(|v| snap_marker(v))
+            .map(|v| key_in(c.name, v, container))
+            .collect();
+        markers.extend(in_snapshot.iter().cloned());
+        let own = |key: &ObjectKey| {
+            key.folder == *container
+                && key.snippet.is_none()
+                && key.name.is_some()
+                && !markers.contains(key)
+        };
+        // A marker of this folder that both sides hold, with an id the
+        // tenant listed, is a fixed point that a rule can be put below.
+        let fixed = |key: &ObjectKey| {
+            key.folder == *container
+                && in_tenant.contains(key)
+                && in_snapshot.contains(key)
+                && ids.marker(c.name, key).is_some_and(client::is_uuid)
+        };
+        let remaining: BTreeSet<ObjectKey> = listed(after, container, c.name)
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect();
+        let arrange = |with_markers: bool| -> (Vec<ObjectKey>, Vec<ObjectKey>) {
+            let keep = |k: &ObjectKey| own(k) || (with_markers && fixed(k));
+            let current = listed(before, container, c.name)
+                .iter()
+                .map(|(k, _)| k.clone())
+                .filter(|k| keep(k))
+                .collect();
+            let desired = wanted
+                .iter()
+                .map(|v| key_in(c.name, v, container))
+                .filter(|k| (own(k) && remaining.contains(k)) || (with_markers && fixed(k)))
+                .collect();
+            (current, desired)
+        };
+        let (mut current, mut desired) = arrange(true);
+        // Markers that sit in another order on the two sides cannot be
+        // put right, so the rules are then arranged without them.
+        let only_fixed = |keys: &[ObjectKey]| {
+            keys.iter()
+                .filter(|k| fixed(k))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        if only_fixed(&current) != only_fixed(&desired) {
+            (current, desired) = arrange(false);
+        }
+        let current_at: BTreeMap<&ObjectKey, usize> =
+            current.iter().enumerate().map(|(i, k)| (k, i)).collect();
+        let desired_at: BTreeMap<&ObjectKey, usize> =
+            desired.iter().enumerate().map(|(i, k)| (k, i)).collect();
+        let is_fixed = |k: &ObjectKey| markers.contains(k);
+        // A rule can stay only on the side of each marker it is on.
+        let beside = |k: &ObjectKey| {
+            desired.iter().filter(|m| is_fixed(m)).all(|m| {
+                match (current_at.get(k), current_at.get(m)) {
+                    (Some(at), Some(marker)) => (at < marker) == (desired_at[k] < desired_at[m]),
+                    _ => false,
+                }
+            })
+        };
+        let existing: Vec<(usize, usize)> = desired
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| is_fixed(k) || beside(k))
+            .filter_map(|(i, k)| Some((i, *current_at.get(k)?)))
+            .collect();
+        let positions: Vec<usize> = existing.iter().map(|(_, at)| *at).collect();
+        let stays: BTreeSet<usize> = longest_increasing(&positions)
+            .into_iter()
+            .map(|i| existing[i].0)
+            .chain(
+                desired
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| is_fixed(k))
+                    .map(|(i, _)| i),
+            )
+            .collect();
+        Arrangement {
+            desired,
+            stays,
+            markers,
+        }
+    }
+
+    /// Adds one move for every rule of the arrangement that does not stay,
+    /// to the top or to right below the rule above it.
+    fn emit_moves(
+        &self,
+        container: &str,
+        c: &'static Collection,
+        arrangement: &Arrangement,
+        moves: &mut Vec<Op>,
+        st: &mut PassState,
+    ) {
+        let ids = self.pass.inp.ids;
+        let (before, after, planned) = (self.views.before, self.views.after, self.planned);
+        let (desired, stays) = (&arrangement.desired, &arrangement.stays);
+        let is_fixed = |k: &ObjectKey| arrangement.markers.contains(k);
+        let shown = shown_container(container);
+        let name_of = |k: &ObjectKey| k.name.clone().unwrap_or_default();
+        let mut same_id: Vec<String> = Vec::new();
+        let mut id_of = |k: &ObjectKey| -> Option<Option<String>> {
+            if is_fixed(k) {
+                return Some(ids.marker(c.name, k).map(str::to_string));
+            }
+            if planned.get(&(c.name, k.clone())) == Some(&Kind::Create) {
+                return Some(None);
+            }
+            match ids.get(c.name, &id_key(k)) {
+                IdLookup::Known(id) if client::is_uuid(id) => Some(Some(id.to_string())),
+                _ => {
+                    st.problems.push(format!(
+                        "cannot move {shown}/{}/{}: the tenant listed no usable id for it",
+                        c.name,
+                        printable(&name_of(k))
+                    ));
+                    None
+                }
+            }
+        };
+        let moves_before = moves.len();
+        for (i, key) in desired.iter().enumerate() {
+            if stays.contains(&i) {
+                continue;
+            }
+            let Some(id) = id_of(key) else { continue };
+            let to = match i.checked_sub(1) {
+                None => Anchor::Top,
+                Some(above) => {
+                    let Some(id) = id_of(&desired[above]) else {
+                        continue;
+                    };
+                    Anchor::After {
+                        name: name_of(&desired[above]),
+                        id,
+                    }
+                }
+            };
+            if let (
+                Some(moved),
+                Anchor::After {
+                    id: Some(anchor), ..
+                },
+            ) = (&id, &to)
+            {
+                if moved.eq_ignore_ascii_case(anchor) {
+                    same_id.push(format!(
+                        "cannot move {shown}/{}/{}: the tenant listed the same id for it and \
+                         for the rule above it",
+                        c.name,
+                        printable(&name_of(key))
+                    ));
+                    continue;
+                }
+            }
+            moves.push(Op::Move {
+                at: Target {
+                    collection: c.name,
+                    folder: container.to_string(),
+                    name: name_of(key),
+                    tenant: None,
+                },
+                id,
+                to,
+            });
+        }
+        st.problems.append(&mut same_id);
+        let unnamed = |state: &BTreeMap<Place, Listing>| {
+            listed(state, container, c.name)
+                .iter()
+                .any(|(k, _)| k.folder == *container && k.snippet.is_none() && k.name.is_none())
+        };
+        if moves.len() > moves_before && (unnamed(before) || unnamed(after)) {
+            st.notes.push(format!(
+                "{shown}/{}: holds a rule without a name, which cannot be moved, so its \
+                 place among the moved rules is not restored",
+                c.name
+            ));
+        }
+    }
+
+    /// A difference in rule order that the moves do not remove must not
+    /// vanish: the last line of the plan would say that the tenant matches
+    /// the snapshot, or a created rule would end on the wrong side of a rule
+    /// that is never moved. The planned moves are applied to the tenant's
+    /// listing, and the result is compared with the snapshot's listing over
+    /// the rules both hold once the plan ran, the created ones included.
+    pub(super) fn check_order(&self, order: &OrderPlan, st: &mut PassState) -> Result<()> {
+        for folder in self.pass.cx.containers.iter().map(String::as_str) {
+            for c in client::default_collections().filter(|c| c.ordered) {
+                self.check_place(folder, c, order, st)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies the planned moves and creates to the listing of one place
+    /// and compares the result with the snapshot. A difference is reached
+    /// by creating rules again where that is possible, and noted otherwise.
+    fn check_place(
+        &self,
+        folder: &str,
+        c: &'static Collection,
+        order: &OrderPlan,
+        st: &mut PassState,
+    ) -> Result<()> {
+        let inp = self.pass.inp;
+        let (live, snap, ids, held_back) = (inp.live, inp.snap, inp.ids, inp.held_back);
+        let (scope, cx, tree) = (self.pass.scope, self.pass.cx, &self.pass.cx.tree);
+        let (before, after) = (self.views.before, self.views.after);
+        let (unordered, reordered) = (self.unordered, &self.reordered);
+        let (arranged, appended, held_places) =
+            (&order.arranged, &order.appended, &order.held_places);
+        let below =
+            |folder: &str, defining: &str| folder != defining && tree.sees(folder, defining);
+        let in_snippet = snippet_of(folder).is_some();
+        if in_snippet && !scope.of_snippets.iter().any(|held| held.name == c.name) {
+            return Ok(());
+        }
+        let collection = c.name;
+        let place = (folder.to_string(), collection);
+        let changed = reordered.contains(&place);
+        let recorded = (in_snippet
+            || (live.manifest().keeps_order_of(collection)
+                && snap.manifest().keeps_order_of(collection)))
+            && !unordered.contains(&place);
+        if !changed && !(recorded && cx.compared(folder)) {
+            return Ok(());
+        }
+        let tokens = |state: &BTreeMap<Place, Listing>| -> Vec<RuleToken> {
+            listed(state, folder, collection)
+                .iter()
+                .map(|(key, value)| rule_token(c, key, value))
+                .collect()
+        };
+        let now = tokens(before);
+        let kept = tokens(after);
+        let snapshot_listing = listing_of(snap, folder, collection)?.unwrap_or_default();
+        let mut wanted_keys: Vec<(ObjectKey, &Value)> = snapshot_listing
+            .iter()
+            .map(|value| (key_in(c.name, value, folder), value))
+            .collect();
+        // The entries `diff` paired by content stand for the tenant's.
+        if c.server_named {
+            let tenant: Vec<(ObjectKey, &Value)> = listed(before, folder, collection)
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let pairs = diff::pair_by_content(&tenant, &wanted_keys);
+            for (key, _) in &mut wanted_keys {
+                if let Some(partner) = pairs.get(key) {
+                    *key = partner.clone();
+                }
+            }
+        }
+        let wanted: Vec<RuleToken> = wanted_keys
+            .iter()
+            .map(|(key, value)| rule_token(c, key, value))
+            .collect();
+        let in_tenant: BTreeSet<&RuleToken> = now.iter().collect();
+        let kept: BTreeSet<&RuleToken> = kept.iter().collect();
+        let in_snapshot: BTreeSet<&RuleToken> = wanted.iter().collect();
+        let moved = after_moves(now.clone(), collection, arranged, &below);
+        let moved: Vec<RuleToken> = after_appends(moved, collection, appended, &below)
+            .into_iter()
+            .filter(|t| kept.contains(t))
+            .collect();
+        // A place the plan leaves as it is was compared by `diff`.
+        let touched = kept.iter().any(|t| !in_tenant.contains(t))
+            || !moved.iter().eq(now.iter().filter(|t| kept.contains(t)));
+        if !changed && !touched {
+            return Ok(());
+        }
+        let left = moved.iter().filter(|t| in_snapshot.contains(t));
+        let right = wanted.iter().filter(|t| kept.contains(t));
+        let differs = !left.eq(right) && !held_places.contains(&place);
+        // A rulebase without a move request gets its order by deleting
+        // the rules that are in the way and creating them again, in the
+        // snapshot's order: a created rule lands below the other rules
+        // of its folder. The rules that already are where the snapshot
+        // has them (from the top of the folder's own rules down to the
+        // first that is not) stay. A converted import never deletes,
+        // an entry the server names cannot be created, and an object
+        // that is written by name is left as it is.
+        let by_recreating = differs
+            && !in_snippet
+            && c.keeps_creation_order()
+            && c.address == Address::Id
+            && !c.server_named
+            && snap.manifest().converted_from.is_none();
+        if by_recreating {
+            let created_here: BTreeSet<&ObjectKey> =
+                appended.get(&place).into_iter().flatten().collect();
+            let tenant_values: BTreeMap<&ObjectKey, &Value> = listed(before, folder, collection)
+                .iter()
+                .map(|(k, v)| (k, v))
+                .collect();
+            let mut last: Option<usize> = None;
+            let mut broken = false;
+            let mut again: Vec<Held> = Vec::new();
+            let mut possible = true;
+            for (key, value) in &wanted_keys {
+                let token = rule_token(c, key, value);
+                let own = key.folder == folder
+                    && key.snippet.is_none()
+                    && !snap.manifest().is_marker(value, folder);
+                if !own || !kept.contains(&token) {
+                    continue;
+                }
+                let existing = in_tenant.contains(&token) && !created_here.contains(key);
+                let at = moved.iter().position(|t| *t == token);
+                if !broken && existing && at.is_some() && at > last {
+                    last = at;
+                    continue;
+                }
+                broken = true;
+                if !existing {
+                    continue;
+                }
+                // Only a named rule with content and a usable id can
+                // be deleted and sent again.
+                let id_known = matches!(
+                    ids.get(collection, &id_key(key)),
+                    IdLookup::Known(id) if client::is_uuid(id)
+                );
+                let sendable = tenant_values.contains_key(key)
+                    && !is_stub(c, value)
+                    && body(c, value).is_some_and(|b| {
+                        client::write_refusal_in(c, container_of(folder), &b).is_none()
+                    });
+                match (&key.name, id_known && sendable) {
+                    (Some(name), true) => {
+                        again.push((folder.to_string(), collection, name.clone()))
+                    }
+                    _ => possible = false,
+                }
+            }
+            let new: Vec<Held> = again
+                .into_iter()
+                .filter(|h| !held_back.recreate.contains(h))
+                .collect();
+            if possible && !new.is_empty() {
+                st.risky.recreate.extend(new);
+                return Ok(());
+            }
+        }
+        if differs {
+            // The order is out of reach here (a marker or another item
+            // that never moves is in the way), so no rule of the place
+            // is deleted for it: the next pass leaves them all.
+            for held in &held_back.recreate {
+                if held.0 == folder
+                    && held.1 == collection
+                    && held_back.recreates(&held.0, held.1, &held.2)
+                {
+                    st.risky.no_recreate.insert(held.clone());
+                }
+            }
+            st.notes.push(order_note(c, folder, snap));
+        }
+        Ok(())
+    }
+}
+
+/// The note for a place whose order differs from the snapshot in a way the
+/// plan does not change.
+fn order_note(c: &'static Collection, folder: &str, snap: &Snapshot) -> String {
+    let collection = c.name;
+    match (c.movable, c.rulebase().is_some()) {
+        (true, _) => format!(
+            "{}/{collection}: the order of the rules differs in a way the planned \
+                 moves do not change (a rule is moved only in the folder that defines \
+                 it, and a rule without a name, a snippet rule, a snippet marker, or a \
+                 rule of a folder the plan does not cover is never moved); that order \
+                 is left as it is",
+            shown_container(folder)
+        ),
+        // An ordered collection that is no rulebase (the
+        // mobile-agent profiles, traffic steering rules).
+        (false, false) => format!(
+            "{}/{collection}: the order of the entries differs from {}, and \
+                 scmuggler sends no move request for this collection, so the order is \
+                 left as it is (reorder them by hand)",
+            shown_container(folder),
+            snap.shown()
+        ),
+        (false, true) => format!(
+            "{}/{collection}: the order of the rules differs from {}, and the API \
+                 has no working move request for this rulebase; a rule gets its place \
+                 only when it is created, below the other rules of its folder, and \
+                 deleting and creating rules again does not give this order here (a \
+                 rule without a name or content, a snippet marker, a rule whose create \
+                 may be refused, or a rule the plan does not cover is in the way), so \
+                 the order is left as it is",
+            shown_container(folder),
+            snap.shown()
+        ),
+    }
+}
