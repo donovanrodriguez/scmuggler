@@ -7,12 +7,14 @@ use crate::import::Kind;
 use crate::json::Value;
 use crate::scope::TenantCollection;
 use crate::snapshot;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 /// What the file of missing secrets gave for one object.
-pub(super) struct Given {
-    /// The snapshot's object with the values from the file in place.
-    pub(super) with_given: Value,
+pub(super) struct Given<'r> {
+    /// The snapshot's object with the values from the file in place: the
+    /// snapshot's own object when there is no such file.
+    pub(super) with_given: Cow<'r, Value>,
     /// The secret paths that got a value from the file.
     pub(super) from_file: BTreeSet<String>,
 }
@@ -20,7 +22,7 @@ pub(super) struct Given {
 /// Fills in the secrets the file of missing secrets gives, and leaves the
 /// object out when a write of it would be incomplete or would remove a
 /// secret of the tenant.
-pub(super) fn fill_in(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step<Given> {
+pub(super) fn fill_in<'r>(cx: &ApiCx, st: &mut ApiState, w: &Writing<'_, 'r>) -> Step<Given<'r>> {
     let c = w.c;
     let change = w.change;
     let wanted = w.wanted;
@@ -36,9 +38,15 @@ pub(super) fn fill_in(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step<Given>
         new.applies(wanted) && change.current.is_none_or(|current| new.applies(current))
     });
     let creates = change.kind == Kind::Create;
-    let mut with_given = wanted.clone();
-    let from_file = fill_from_file(cx, w, &mut with_given, true);
-    let wanted_given = &with_given;
+    let (with_given, from_file) = match cx.snap.missing_secrets() {
+        None => (Cow::Borrowed(wanted), BTreeSet::new()),
+        Some(_) => {
+            let mut with_given = wanted.clone();
+            let from_file = fill_from_file(cx, w, &mut with_given, true);
+            (Cow::Owned(with_given), from_file)
+        }
+    };
+    let wanted_given: &Value = &with_given;
     if blocks(c, both_use, creates, wanted_given) {
         st.notes.push(format!(
             "{label}: it holds a secret that the snapshot does not have in a form that \

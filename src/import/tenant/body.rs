@@ -25,11 +25,10 @@ pub(super) fn build(
 ) -> Step<Value> {
     let c = w.c;
     let change = w.change;
-    let wanted = w.wanted;
     let viewed = w.viewed;
     let label = &w.label;
     let update = change.kind == Kind::Update || viewed.is_some();
-    let mut body = c.sent_for(update, &c.sendable_one(wanted.clone()));
+    let mut body = c.sent_for(update, w.sendable());
     // A view that holds nothing says nothing the new object lacks.
     let nothing = |v: &Value| match v {
         Value::Null => true,

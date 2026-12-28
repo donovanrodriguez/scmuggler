@@ -29,13 +29,11 @@ pub(super) fn against_current(
     let mut before = None;
     let said = st.notes.len();
     if let (Kind::Update, Some(current)) = (change.kind, change.current) {
-        let old = c.sent_for(true, &c.sendable_one(current.clone()));
+        let theirs = c.sendable_one(current.clone());
+        let old = c.sent_for(true, &theirs);
         // A value the update request marks read-only inside a key
         // it sends: the update would carry the changed value.
-        let fixed = c.fixed_differences(
-            &c.sendable_one(wanted.clone()),
-            &c.sendable_one(current.clone()),
-        );
+        let fixed = c.fixed_differences(w.sendable(), &theirs);
         if !fixed.is_empty() {
             st.notes.push(format!(
                 "{label}: differs in `{}`, which the update request of {} cannot change; \
@@ -68,8 +66,8 @@ pub(super) fn against_current(
         // A key a create sends and an update does not cannot be
         // changed on an object that exists.
         if let Some(changeable) = c.update_sends {
-            let created = c.sent(&c.sendable_one(wanted.clone()));
-            let existing = c.sent(&c.sendable_one(current.clone()));
+            let created = c.sent(w.sendable());
+            let existing = c.sent(&theirs);
             let keys: BTreeSet<&String> = [&created, &existing]
                 .into_iter()
                 .filter_map(Value::as_object)
@@ -191,7 +189,7 @@ fn only_allowed(cx: &ApiCx, st: &mut ApiState, w: &Writing, current: &Value, old
             }
         }
     }
-    let sendable = c.sent_for(true, &c.sendable_one(wanted.clone()));
+    let sendable = c.sent_for(true, w.sendable());
     for (key, value) in sendable.as_object().into_iter().flatten() {
         if !allowed.contains(&key.as_str()) && old.get(key) != Some(value) {
             kept.push(key);

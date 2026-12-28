@@ -8,6 +8,7 @@ use crate::error::Result;
 use crate::import::{Kind, Op};
 use crate::json::{self, Value};
 use crate::scope::{self, TenantApi, TenantCollection};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
 /// Why the planning of one change ends before its operation is planned.
@@ -44,6 +45,9 @@ pub(super) struct Writing<'c, 'r> {
     pub(super) change: &'c TenantChange<'r>,
     /// The snapshot's object.
     pub(super) wanted: &'r Value,
+    /// The snapshot's object as a request can carry it, once a step asked
+    /// for it (see `sendable`).
+    sendable: OnceCell<Value>,
     /// The object as a note or a problem names it.
     pub(super) label: String,
     /// `create` or `update`, for a note.
@@ -74,11 +78,19 @@ impl<'c, 'r> Writing<'c, 'r> {
             c,
             change,
             wanted,
+            sendable: OnceCell::new(),
             label,
             verb,
             snippets,
             viewed,
         }
+    }
+
+    /// The snapshot's object as a request can carry it
+    /// (`TenantCollection::sendable_one`), made once for all the steps.
+    pub(super) fn sendable(&self) -> &Value {
+        let made = || self.c.sendable_one(self.wanted.clone());
+        self.sendable.get_or_init(made)
     }
 
     /// The key of a value of this object in the file of missing secrets.
