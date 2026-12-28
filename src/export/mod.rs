@@ -775,3 +775,7 @@ mod rev69;
 // Goes at the end of src/export.rs, as a new top-level module after `mod rev53_mut`.
 #[cfg(test)]
 mod rev54_mut;
+
+/// Review of the decomposition of `pull` (purpose flags and early returns).
+#[cfg(test)]
+mod revpull;
