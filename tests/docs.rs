@@ -514,7 +514,7 @@ const ENTRY_OPENERS: [&str; 3] = ["collection(", "device_setting(", "mobile_agen
 /// `collection(..)`, `device_setting(..)`, and `mobile_agent(..)` call, of
 /// the two security rulebases, and of every `rulebase(..)` call.
 fn registry_in_the_source() -> Vec<(String, String)> {
-    let source = read("src/client/mod.rs");
+    let source = read("src/client/registry.rs");
     let source = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
     let mut found = Vec::new();
     for opener in ENTRY_OPENERS {
@@ -577,7 +577,7 @@ fn registry_in_the_source() -> Vec<(String, String)> {
 /// rulebase). The block read holds `EXPORT_PATHS`, `SHAPED_PATHS`, and
 /// `ON_REQUEST_PATHS`.
 fn registry_columns_in_the_source() -> Vec<(String, String, String)> {
-    let source = read("src/client/mod.rs");
+    let source = read("src/client/registry.rs");
     let from = source.find("pub const EXPORT_PATHS").expect("EXPORT_PATHS");
     let to = source
         .find("pub fn default_collections")
