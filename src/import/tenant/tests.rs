@@ -168,3 +168,239 @@ fn the_tenant_planner_reads_listings_in_one_place() {
     }
     assert_eq!(found, ["cx.rs"]);
 }
+
+/// A side in memory that holds one API: the manifest lists `listed`, and
+/// `files` are the collections it has a file for.
+fn side_of(
+    shown: &str,
+    api: &scope::TenantApi,
+    listed: &[&str],
+    files: Vec<(&'static str, Vec<Value>)>,
+) -> Snapshot {
+    let mut whole = side(shown, "tsg-lab", Vec::new(), Vec::new());
+    let mut manifest = whole.manifest().clone();
+    manifest.tenant = Some(vec![TenantEntry {
+        api: api.name.to_string(),
+        collections: listed.iter().map(|c| c.to_string()).collect(),
+        unavailable: Vec::new(),
+    }]);
+    let dir = snapshot::tenant_dir(api.name);
+    whole = Snapshot::pulled(
+        shown,
+        Pulled {
+            device_scoped: Vec::new(),
+            manifest,
+            files: files
+                .into_iter()
+                .map(|(c, items)| (dir.clone(), c, items))
+                .collect(),
+            ids: IdMap::default(),
+            tree: Tree::default(),
+            warnings: Vec::new(),
+            tenant_warnings: Vec::new(),
+            refused_parents: Vec::new(),
+            unserved: Default::default(),
+            left_out: Default::default(),
+        },
+    );
+    whole
+}
+
+fn listed(name: &str, id: &str) -> scope::Listed {
+    scope::Listed {
+        name: name.to_string(),
+        id: id.to_string(),
+        revision: Some(1),
+        names: Vec::new(),
+    }
+}
+
+/// A step that skips ends the planning of its change and nothing else; a
+/// step that fails ends the plan with its own error.
+#[test]
+fn revten2_a_skip_ends_one_change_and_a_failure_ends_the_plan() {
+    use super::write::{settled, Stop};
+    assert!(settled(Ok(())).is_ok());
+    assert!(settled(Err(Stop::Skip)).is_ok());
+    let failed = settled(Err(Stop::Fail(crate::error::Error::msg("no file for it"))));
+    assert_eq!(failed.unwrap_err().to_string(), "no file for it");
+    // A `?` on a plain error inside a step is a failure, never a skip.
+    let step = || -> super::write::Step {
+        Err(crate::error::Error::msg("lost"))?;
+        Ok(())
+    };
+    assert_eq!(settled(step()).unwrap_err().to_string(), "lost");
+}
+
+/// A delete that something the plan leaves in place still names is a
+/// problem, and the steps end there: no delete operation is planned next
+/// to the problem.
+#[test]
+fn revten2_a_delete_that_is_a_problem_plans_no_operation() {
+    let live = side(
+        "tenant:lab",
+        "tsg-lab",
+        vec![topic("t1", "d")],
+        vec![profile("p", "t1")],
+    );
+    let snap = side("snap", "tsg-lab", Vec::new(), vec![profile("p", "t1")]);
+    let mut ids = IdMap::default();
+    ids.record_tenant("airs", "topics", listed("t1", T1));
+    ids.record_tenant("airs", "profiles", listed("p", P1));
+    let report = diff::compare(&live, &snap, &[]).unwrap();
+    let (mut notes, mut problems) = (Vec::new(), Vec::new());
+    let tree = Tree::default();
+    let plan = plan_tenant(
+        &report,
+        (&live, &tree),
+        &snap,
+        &ids,
+        &mut notes,
+        &mut problems,
+    )
+    .unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].starts_with("cannot delete tenant airs/topics/t1: still named by"),
+        "{problems:?}"
+    );
+    assert_eq!(plan.deletes, Vec::<Op>::new());
+    assert_eq!(plan.writes, Vec::<Op>::new());
+}
+
+/// A listing the manifest promises and the side cannot give ends the
+/// plan with that error. It is never taken for a collection the side
+/// holds no data for, and a failed read is not kept.
+#[test]
+fn revten2_a_listing_that_cannot_be_read_ends_the_plan_and_is_not_kept() {
+    let good = side(
+        "tenant:lab",
+        "tsg-lab",
+        vec![topic("t1", "old")],
+        vec![profile("p", "t1")],
+    );
+    let snap = side(
+        "snap",
+        "tsg-lab",
+        vec![topic("t1", "new")],
+        vec![profile("p", "t1")],
+    );
+    let report = diff::compare(&good, &snap, &[]).unwrap();
+    let broken = side_of(
+        "tenant:lab",
+        &scope::AIRS,
+        &["topics", "profiles"],
+        vec![("topics", vec![topic("t1", "old")])],
+    );
+    let mut ids = IdMap::default();
+    ids.record_tenant("airs", "topics", listed("t1", T1));
+    let (mut notes, mut problems) = (Vec::new(), Vec::new());
+    let tree = Tree::default();
+    let failed = plan_tenant(
+        &report,
+        (&broken, &tree),
+        &snap,
+        &ids,
+        &mut notes,
+        &mut problems,
+    );
+    let error = match failed {
+        Ok(plan) => panic!("planned without the profiles: {:?}", plan.writes),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        error.contains("airs/profiles") && error.contains("no file for it"),
+        "{error}"
+    );
+
+    let listings = super::cx::Listings::new(&broken, &snap);
+    let profiles = scope::AIRS.collection("profiles").unwrap();
+    counted::take();
+    assert!(listings.live(&scope::AIRS, profiles).is_err());
+    assert!(listings.live(&scope::AIRS, profiles).is_err());
+    assert!(listings.snap(&scope::AIRS, profiles).is_ok());
+    assert!(listings.snap(&scope::AIRS, profiles).is_ok());
+    let reads = counted::take();
+    assert_eq!(reads.get(&(Live, "airs", "profiles")), Some(&2));
+    assert_eq!(reads.get(&(Snap, "airs", "profiles")), Some(&1));
+}
+
+/// What is left alone with a parent that stays is counted for one
+/// collection at a time: the note of each collection names its own parents
+/// with its own count, and none of the collection planned before it.
+#[test]
+fn revten2_what_stays_with_a_parent_is_counted_per_collection() {
+    use crate::sdwan::SDWAN;
+    let set = |name: &str| json!({"name": name, "defaultrule_policyset": true});
+    let rule = |name: &str, set: &str| json!({"name": name, "policyset": set});
+    let collections = [
+        "networkpolicysets",
+        "prioritypolicysets",
+        "networkpolicyrules",
+        "prioritypolicyrules",
+    ];
+    let live = side_of(
+        "tenant:lab",
+        &SDWAN,
+        &collections,
+        vec![
+            ("networkpolicysets", vec![set("N")]),
+            ("prioritypolicysets", vec![set("P")]),
+            (
+                "networkpolicyrules",
+                vec![rule("a", "N"), rule("b", "N"), rule("c", "N")],
+            ),
+            ("prioritypolicyrules", vec![rule("x", "P")]),
+        ],
+    );
+    let snap = side_of(
+        "snap",
+        &SDWAN,
+        &collections,
+        collections.iter().map(|c| (*c, Vec::new())).collect(),
+    );
+    let report = diff::compare(&live, &snap, &[]).unwrap();
+    let ids = IdMap::default();
+    let (mut notes, mut problems) = (Vec::new(), Vec::new());
+    let tree = Tree::default();
+    let plan = plan_tenant(
+        &report,
+        (&live, &tree),
+        &snap,
+        &ids,
+        &mut notes,
+        &mut problems,
+    )
+    .unwrap();
+    assert_eq!(problems, Vec::<String>::new());
+    assert_eq!(plan.deletes, Vec::<Op>::new());
+    let left: Vec<&String> = notes
+        .iter()
+        .filter(|n| n.contains("what belongs to it is left alone"))
+        .collect();
+    assert_eq!(left.len(), 2, "{notes:#?}");
+    assert!(
+        left[0].starts_with("tenant sdwan/prioritypolicyrules: 1 object(s) of ")
+            && left[0].contains("prioritypolicysets/P"),
+        "{left:#?}"
+    );
+    assert!(
+        left[1].starts_with("tenant sdwan/networkpolicyrules: 3 object(s) of ")
+            && left[1].contains("networkpolicysets/N"),
+        "{left:#?}"
+    );
+}
+
+/// `CollectionWrites::hold` records a new folder or snippet only for a
+/// write that is no view. No view in the registry is the folders or the
+/// snippets collection, so that branch decides nothing today; this pins
+/// the fact the equivalence rests on.
+#[test]
+fn revten2_no_view_is_the_folders_or_the_snippets_collection() {
+    for api in scope::TENANT_APIS.iter() {
+        for c in api.collections.iter().filter(|c| c.view_of.is_some()) {
+            let snippets = api.name == scope::SETUP.name && c.name == scope::SETUP_SNIPPETS;
+            assert!(!c.is_folders && !snippets, "{}/{}", api.name, c.name);
+        }
+    }
+}
