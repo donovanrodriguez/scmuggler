@@ -56,9 +56,9 @@ fn every_api_and_collection_has_a_plain_unique_name() {
         for (j, c) in a.collections.iter().enumerate() {
             assert!(plain(c.name), "{}", c.name);
             assert!(a.collections[..j].iter().all(|d| d.name != c.name));
-            assert_eq!(c.creates, !c.create_path.is_empty(), "{}", c.name);
-            assert_eq!(c.changes, !c.update_path.is_empty(), "{}", c.name);
-            assert_eq!(c.deletes, !c.delete_path.is_empty(), "{}", c.name);
+            assert_eq!(c.allow.creates, !c.create_path.is_empty(), "{}", c.name);
+            assert_eq!(c.allow.changes, !c.update_path.is_empty(), "{}", c.name);
+            assert_eq!(c.allow.deletes, !c.delete_path.is_empty(), "{}", c.name);
             let paths = [c.list_path, c.create_path, c.update_path, c.delete_path];
             for path in paths.into_iter().filter(|p| !p.is_empty()) {
                 assert!(!path.ends_with('/'), "{path}");
@@ -73,7 +73,7 @@ fn every_api_and_collection_has_a_plain_unique_name() {
             if c.uses_id() {
                 assert!(!c.id_key.is_empty(), "{} names objects by an id", c.name);
             }
-            if c.create_reply == Reply::Id {
+            if c.request.create_reply == Reply::Id {
                 assert!(!c.id_key.is_empty(), "{}", c.name);
             }
         }
@@ -450,12 +450,12 @@ fn the_setup_collections_say_what_is_written_and_what_never_is() {
         (SETUP.effect, AIRS.effect),
         (Effect::Unknown, Effect::AtOnce)
     );
-    let deletes: Vec<bool> = SETUP.collections.iter().map(|c| c.deletes).collect();
+    let deletes: Vec<bool> = SETUP.collections.iter().map(|c| c.allow.deletes).collect();
     assert_eq!(deletes, [false, false, false]);
 
     let folders = setup(SETUP_FOLDERS);
-    assert!(folders.is_folders);
-    assert_eq!(folders.detail, ["description", "labels", "snippets"]);
+    assert!(folders.identity.is_folders);
+    assert_eq!(folders.detail.keys, ["description", "labels", "snippets"]);
     assert!(folders.holds(&json!({"name": "a", "type": "container"})));
     assert!(folders.holds(&json!({"name": "a", "type": "cloud"})));
     assert!(!folders.holds(&json!({"name": "0001", "type": "on-prem"})));
@@ -485,10 +485,10 @@ fn the_setup_collections_say_what_is_written_and_what_never_is() {
     }
     assert!(!folders.is_locked(&json!({"name": "Branch", "parent": "All", "type": "container"})));
     assert_eq!(
-        folders.updates,
+        folders.body.updates,
         Some(&["description", "labels", "snippets"][..])
     );
-    assert_eq!(folders.parent_key, Some("parent"));
+    assert_eq!(folders.content.parent_key, Some("parent"));
     let full = json!({"name": "b", "parent": "All", "type": "container", "display_name": "B",
                           "description": "d", "labels": ["l"], "snippets": ["s"]});
     assert_eq!(
@@ -696,7 +696,7 @@ fn raw(api: &str, name: &str) -> Vec<Value> {
             _ => panic!("{api}/{name}: no item array"),
         },
     };
-    if let Some(gather) = c.gather {
+    if let Some(gather) = c.list.gather {
         items = gather(items).unwrap();
     }
     if let Some(within) = c.within {
@@ -724,9 +724,15 @@ fn the_product_apis_say_what_is_written_and_what_never_is() {
     let table: Vec<(&str, &str, bool, bool, bool)> = TENANT_APIS[2..ITEM_27]
         .iter()
         .flat_map(|a| {
-            a.collections
-                .iter()
-                .map(move |c| (a.name, c.name, c.creates, c.changes, c.deletes))
+            a.collections.iter().map(move |c| {
+                (
+                    a.name,
+                    c.name,
+                    c.allow.creates,
+                    c.allow.changes,
+                    c.allow.deletes,
+                )
+            })
         })
         .collect();
     assert_eq!(
@@ -762,8 +768,8 @@ fn the_product_apis_say_what_is_written_and_what_never_is() {
         assert_eq!(a.effect, effect, "{}", a.name);
         assert_eq!(a.absent_when, [403, 404], "{}", a.name);
         for c in a.collections {
-            let refuses = !(c.creates && c.changes && c.deletes);
-            assert_eq!(refuses, !c.reason.is_empty(), "{}/{}", a.name, c.name);
+            let refuses = !(c.allow.creates && c.allow.changes && c.allow.deletes);
+            assert_eq!(refuses, !c.allow.reason.is_empty(), "{}/{}", a.name, c.name);
         }
     }
     assert_eq!(
@@ -813,7 +819,7 @@ fn no_secret_of_any_secret_bearing_tenant_collection_reaches_the_snapshot() {
     for a in TENANT_APIS {
         // `raw` holds what the answer by id adds as well, so a secret
         // that only that answer has is checked like any other.
-        for c in a.collections.iter().filter(|c| !c.secrets.is_empty()) {
+        for c in a.collections.iter().filter(|c| !c.secret.paths.is_empty()) {
             let mut items = raw(a.name, c.name);
             c.localize(&mut items, &|_, _| None).unwrap();
             assert!(
@@ -1144,7 +1150,7 @@ fn every_dlp_id_key_marks_an_object_of_each_collection_that_holds_ids() {
     let holding: Vec<&str> = DLP
         .collections
         .iter()
-        .filter(|c| !c.id_keys.is_empty())
+        .filter(|c| !c.links.id_keys.is_empty())
         .map(|c| c.name)
         .collect();
     // Since item 71 the ids of data profiles, patterns, dictionaries,
@@ -1198,7 +1204,7 @@ fn every_product_collection_keeps_only_its_allowlisted_keys() {
                 .sends
                 .into_iter()
                 .flatten()
-                .chain(c.update_sends.into_iter().flatten())
+                .chain(c.body.update_sends.into_iter().flatten())
             {
                 assert!(
                     keep.contains(key),
@@ -1672,9 +1678,15 @@ mod item_27 {
         let table: Vec<(&str, &str, bool, bool, bool)> = TENANT_APIS[ITEM_27..]
             .iter()
             .flat_map(|a| {
-                a.collections
-                    .iter()
-                    .map(move |c| (a.name, c.name, c.creates, c.changes, c.deletes))
+                a.collections.iter().map(move |c| {
+                    (
+                        a.name,
+                        c.name,
+                        c.allow.creates,
+                        c.allow.changes,
+                        c.allow.deletes,
+                    )
+                })
             })
             .collect();
         assert_eq!(
@@ -1908,10 +1920,10 @@ mod item_27 {
         );
         for a in &TENANT_APIS[ITEM_27..] {
             for c in a.collections {
-                let refuses = !(c.creates && c.changes && c.deletes);
-                assert_eq!(refuses, !c.reason.is_empty(), "{}/{}", a.name, c.name);
-                assert_eq!(c.id_shape, IdShape::Token, "{}/{}", a.name, c.name);
-                assert!(!c.every_revision_listed, "{}/{}", a.name, c.name);
+                let refuses = !(c.allow.creates && c.allow.changes && c.allow.deletes);
+                assert_eq!(refuses, !c.allow.reason.is_empty(), "{}/{}", a.name, c.name);
+                assert_eq!(c.identity.id_shape, IdShape::Token, "{}/{}", a.name, c.name);
+                assert!(!c.identity.every_revision_listed, "{}/{}", a.name, c.name);
             }
         }
         let effects: Vec<(&str, Effect, Option<&str>)> = TENANT_APIS[ITEM_27..]
@@ -2020,7 +2032,7 @@ mod item_27 {
                     }
                     // An id under one of the collection's `id_keys`
                     // stays, and marks the object for its own tenant.
-                    for key in c.id_keys {
+                    for key in c.links.id_keys {
                         text = text
                             .split_inclusive(',')
                             .filter(|part| !part.contains(&format!("\"{key}\"")))
@@ -2304,7 +2316,7 @@ mod item_27 {
         assert_eq!(site["vrf_context_profile_id"], "example-vrfcontextprofiles");
         let sites = product("sdwan", "sites");
         assert!(!sites.holds_ids(site), "item 71: every id is a name");
-        assert!(sites.creates && sites.changes && !sites.deletes);
+        assert!(sites.allow.creates && sites.allow.changes && !sites.allow.deletes);
         let endpoints = exported("sdwan", "serviceendpoints");
         assert_eq!(endpoints[0]["site_id"], "example-sites");
         for c in crate::sdwan::SDWAN.collections {
@@ -2321,7 +2333,7 @@ mod item_27 {
                 });
                 assert!(path.is_empty() || versioned, "{path}");
             }
-            assert_eq!(c.body_etag, Some("_etag"), "{}", c.name);
+            assert_eq!(c.request.body_etag, Some("_etag"), "{}", c.name);
             assert!(
                 c.strip.contains(&"_etag") && c.strip.contains(&"id"),
                 "{}",
@@ -2456,9 +2468,9 @@ mod item_27 {
         for api in &TENANT_APIS[ITEM_27..] {
             for c in api.collections {
                 let what = format!("{}/{}", api.name, c.name);
-                assert_eq!(c.creates, !c.create_path.is_empty(), "{what}");
-                assert_eq!(c.changes, !c.update_path.is_empty(), "{what}");
-                assert_eq!(c.deletes, !c.delete_path.is_empty(), "{what}");
+                assert_eq!(c.allow.creates, !c.create_path.is_empty(), "{what}");
+                assert_eq!(c.allow.changes, !c.update_path.is_empty(), "{what}");
+                assert_eq!(c.allow.deletes, !c.delete_path.is_empty(), "{what}");
             }
         }
     }
@@ -2526,13 +2538,13 @@ mod item_27 {
         ] {
             let c = product("adns", name);
             assert_eq!(
-                (c.create_reply, c.update_reply),
+                (c.request.create_reply, c.request.update_reply),
                 (Reply::Under("item"), Reply::Under("item")),
                 "{name}"
             );
         }
         for name in ["security-groups", "supply-chain-security-groups"] {
-            let gone = product("airs-model-security", name).archived.unwrap();
+            let gone = product("airs-model-security", name).list.archived.unwrap();
             assert!(gone(&json!({"name": "g", "is_tombstone": true})), "{name}");
             assert!(
                 !gone(&json!({"name": "g", "is_tombstone": false})),
@@ -3261,7 +3273,7 @@ mod item_27 {
                 "{name}"
             );
             assert_eq!(
-                (c.secrets.len(), c.id_keys.len(), c.refs.len()),
+                (c.secret.paths.len(), c.links.id_keys.len(), c.refs.len()),
                 (secrets, ids, refs),
                 "{name}"
             );
@@ -3320,7 +3332,7 @@ fn a_connection_source_of_any_type_but_custom_is_locked() {
         "a missing type locks, as an unknown one does"
     );
     assert!(sources.keep.unwrap().contains(&"type"));
-    for sent in [sources.sends, sources.update_sends] {
+    for sent in [sources.sends, sources.body.update_sends] {
         assert!(!sent.unwrap().contains(&"type"), "the server sets it");
     }
     // The profile id the lab tenant listed is no UUID.
@@ -3346,7 +3358,7 @@ mod docs_review {
     #[test]
     fn the_fqdn_of_a_ztna_application_is_fixed_and_its_notes_are_data() {
         let apps = product("ztna-connector", "applications");
-        assert_eq!(apps.update_fixed, ["spec.fqdn"]);
+        assert_eq!(apps.body.update_fixed, ["spec.fqdn"]);
         let app = |fqdn: &str, port: &str| {
             json!({"name": "a",
                 "spec": [{"fqdn": fqdn, "tcp_port": port}, {"fqdn": "two.example.com"}]})
@@ -3363,25 +3375,32 @@ mod docs_review {
             apps.fixed_differences(&app("a.example.com", "443"), &fewer),
             ["spec.fqdn"]
         );
-        assert!(apps.many_deletes.contains("at least 30 seconds apart"));
+        assert!(apps
+            .notes
+            .many_deletes
+            .contains("at least 30 seconds apart"));
         let wildcards = product("ztna-connector", "wildcards");
         assert!(wildcards
+            .notes
             .side_effect
             .contains("commit on the Prisma Access side"));
-        assert!(wildcards.update_sends.is_some_and(|k| !k.contains(&"fqdn")));
+        assert!(wildcards
+            .body
+            .update_sends
+            .is_some_and(|k| !k.contains(&"fqdn")));
         // No other collection got one of these by accident.
         let with: Vec<(&str, &str)> = TENANT_APIS
             .iter()
             .flat_map(|a| a.collections.iter().map(move |c| (a.name, c)))
             .filter(|(_, c)| {
-                !c.update_fixed.is_empty()
-                    || !c.many_deletes.is_empty()
-                    || !c.side_effect.is_empty()
-                    || !c.no_rename.is_empty()
-                    || c.member_lock.is_some()
-                    || c.keep_by.is_some()
-                    || !c.send_as.is_empty()
-                    || c.membership.is_some()
+                !c.body.update_fixed.is_empty()
+                    || !c.notes.many_deletes.is_empty()
+                    || !c.notes.side_effect.is_empty()
+                    || !c.notes.no_rename.is_empty()
+                    || c.links.member_lock.is_some()
+                    || c.content.keep_by.is_some()
+                    || !c.body.send_as.is_empty()
+                    || c.links.membership.is_some()
             })
             .map(|(a, c)| (a, c.name))
             .collect();
@@ -3451,7 +3470,7 @@ mod docs_review {
         }
         let named = c.referenced(by_name("example-catalog-app"));
         assert_eq!(named[0].1, "example-app-tag");
-        assert!(c.creates && c.changes && c.deletes);
+        assert!(c.allow.creates && c.allow.changes && c.allow.deletes);
         // A group names a catalog application like any other.
         let groups = exported("browser", "application-groups");
         let catalog = groups.iter().find(|g| g["name"] == "example-catalog-group");
@@ -3466,7 +3485,7 @@ mod docs_review {
     #[test]
     fn a_group_of_only_catalog_applications_is_locked_by_what_it_holds() {
         let groups = product("browser", "application-groups");
-        let lock = groups.member_lock.unwrap();
+        let lock = groups.links.member_lock.unwrap();
         assert_eq!(
             (lock.key, lock.of, lock.field),
             ("applications", "applications", "type")
@@ -3503,10 +3522,10 @@ mod docs_review {
         );
         let users = product("browser", "user-groups");
         assert!(!users.locked_by_members(&group(json!(["docs"])), &kind));
-        assert!(users.reason.contains("user-group-members"));
-        assert!(!users.changes && users.creates);
+        assert!(users.allow.reason.contains("user-group-members"));
+        assert!(!users.allow.changes && users.allow.creates);
         let tags = product("browser", "tags");
-        assert!(!tags.changes && tags.no_rename.contains("a delete and a create"));
+        assert!(!tags.allow.changes && tags.notes.no_rename.contains("a delete and a create"));
         let hinted: Vec<&str> = TENANT_APIS
             .iter()
             .filter(|a| !a.refusal_hint.is_empty())
@@ -3539,7 +3558,7 @@ mod docs_review {
         // An update body goes the same way.
         let update = c.fill_refs(c.sent_for(true, web), &|_, _| None).unwrap();
         assert_eq!(update, body);
-        let m = c.membership.unwrap();
+        let m = c.links.membership.unwrap();
         assert_eq!((m.by, m.key), ("application-groups", "app_ids"));
         assert!(SAA.unseen, "seen in part only");
     }
@@ -3695,7 +3714,7 @@ mod item_28 {
                     }
                     continue;
                 };
-                let written = c.creates || c.changes || c.deletes;
+                let written = c.allow.creates || c.allow.changes || c.allow.deletes;
                 match written {
                     true => found.push((c.name, within.parent)),
                     false => read_only.push((api.name, c.name, within.parent)),
@@ -3706,7 +3725,7 @@ mod item_28 {
                     .find(|p| p.name == within.parent)
                     .unwrap_or_else(|| panic!("{}: its parent is not listed first", c.name));
                 assert!(parent.key_also.is_empty() && parent.within.is_none());
-                assert!(!parent.lookup && parent.view_of.is_none());
+                assert!(!parent.list.lookup && parent.links.view_of.is_none());
                 assert_eq!(parent.name_key, "name", "{}", c.name);
                 // The parent's name is part of what identifies the
                 // item: as the name itself (one object per site) or
@@ -3724,11 +3743,19 @@ mod item_28 {
                 );
                 assert_eq!(c.list_path.matches(PARENT).count(), 1, "{}", c.name);
                 assert_eq!(c.list_path.matches('{').count(), 1, "{}", c.name);
-                assert!(c.detail.is_empty() && c.etag.is_none(), "{}", c.name);
+                assert!(
+                    c.detail.keys.is_empty() && c.request.etag.is_none(),
+                    "{}",
+                    c.name
+                );
                 if !written {
                     let paths = [c.create_path, c.update_path, c.delete_path];
                     assert!(paths.iter().all(|p| p.is_empty()), "{}", c.name);
-                    assert!(c.sends.is_none() && !c.reason.is_empty(), "{}", c.name);
+                    assert!(
+                        c.sends.is_none() && !c.allow.reason.is_empty(),
+                        "{}",
+                        c.name
+                    );
                     continue;
                 }
                 // A prompt of a red teaming set is created with the id
@@ -3739,19 +3766,19 @@ mod item_28 {
                 assert_eq!(in_body, (api.name, c.name) == PARENT_IN_BODY, "{}", c.name);
                 let sent = c.sends.unwrap_or_default().contains(&within.key);
                 assert_eq!(sent, in_body, "{}", c.name);
-                if !c.deletes {
+                if !c.allow.deletes {
                     // What the server makes with its site is updated.
-                    assert!(c.server_made && c.delete_path.is_empty(), "{}", c.name);
+                    assert!(c.plan.server_made && c.delete_path.is_empty(), "{}", c.name);
                     assert_eq!(c.update_path.matches(PARENT).count(), 1, "{}", c.name);
                     continue;
                 }
                 if in_body {
                     assert_eq!(c.create_path.matches('{').count(), 0, "{}", c.name);
-                    let later = c.update_sends.unwrap_or_default();
+                    let later = c.body.update_sends.unwrap_or_default();
                     assert!(!later.contains(&within.key), "{}", c.name);
                 }
                 // A member of a group is only there or not.
-                let update = c.changes.then_some(c.update_path);
+                let update = c.allow.changes.then_some(c.update_path);
                 for path in [c.delete_path]
                     .into_iter()
                     .chain(update)
@@ -3785,7 +3812,12 @@ mod item_28 {
     #[test]
     fn the_files_a_browser_rule_names_are_found_with_their_places() {
         let c = product("browser", "customization-policy");
-        let keys: Vec<_> = c.assets.iter().map(|a| (a.key, a.path, a.reply)).collect();
+        let keys: Vec<_> = c
+            .request
+            .assets
+            .iter()
+            .map(|a| (a.key, a.path, a.reply))
+            .collect();
         let at = |kind: &str| format!("/seb-api/v1/assets/{kind}");
         let want = [
             ("companyLogoId", at("company-logo"), "companyLogoId"),
@@ -3803,12 +3835,12 @@ mod item_28 {
         assert_eq!(keys.len(), want.len());
         for ((key, path, reply), (k, p, r)) in keys.iter().zip(&want) {
             assert_eq!((key, *path, reply), (k, p.as_str(), r));
-            assert!(c.id_keys.contains(key));
+            assert!(c.links.id_keys.contains(key));
             assert!(path.is_empty() || path.starts_with(BROWSER.prefix));
         }
         for other in BROWSER.collections {
             let policy = other.name.ends_with("-policy");
-            assert_eq!(!other.assets.is_empty(), policy, "{}", other.name);
+            assert_eq!(!other.request.assets.is_empty(), policy, "{}", other.name);
         }
         let rule = json!({"name": "r", "controls": {
                 "companyLogo": {"companyLogoId": "a"},
@@ -3867,11 +3899,11 @@ mod item_28 {
         let unseen: Vec<(&str, &str)> = TENANT_APIS
             .iter()
             .flat_map(|a| a.collections.iter().map(move |c| (a, c)))
-            .filter(|(_, c)| c.unseen)
+            .filter(|(_, c)| c.list.unseen)
             .map(|(a, c)| {
                 assert!(!a.unseen, "{}: the API is unseen as a whole", a.name);
                 assert!(
-                    c.changes && c.whole_schema && c.sends.is_some(),
+                    c.allow.changes && c.request.whole_schema && c.sends.is_some(),
                     "{}",
                     c.name
                 );
@@ -3881,7 +3913,7 @@ mod item_28 {
         assert_eq!(unseen.len(), 30, "{unseen:?}");
         assert!(unseen.iter().all(|(api, _)| *api == "sdwan"));
         let seen = sdwan("appdefs-custom");
-        assert!(!seen.unseen && seen.only.is_some());
+        assert!(!seen.list.unseen && seen.list.only.is_some());
         assert!(seen.holds(&json!({"display_name": "x", "app_type": "custom"})));
         assert!(!seen.holds(&json!({"display_name": "x", "app_type": "system"})));
         assert!(!seen.holds(&json!({"display_name": "x"})));
@@ -4152,11 +4184,19 @@ mod item_28 {
         let lookups: Vec<(&str, &str)> = TENANT_APIS
             .iter()
             .flat_map(|a| a.collections.iter().map(move |c| (a.name, c)))
-            .filter(|(_, c)| c.lookup)
+            .filter(|(_, c)| c.list.lookup)
             .map(|(api, c)| {
-                assert!(!c.creates && !c.changes && !c.deletes, "{}", c.name);
-                assert!(c.within.is_none() && c.view_of.is_none(), "{}", c.name);
-                assert!(c.refs.is_empty() && c.secrets.is_empty(), "{}", c.name);
+                assert!(
+                    !c.allow.creates && !c.allow.changes && !c.allow.deletes,
+                    "{}",
+                    c.name
+                );
+                assert!(
+                    c.within.is_none() && c.links.view_of.is_none(),
+                    "{}",
+                    c.name
+                );
+                assert!(c.refs.is_empty() && c.secret.paths.is_empty(), "{}", c.name);
                 (api, c.name)
             })
             .collect();
@@ -4185,8 +4225,8 @@ mod item_28 {
         let views: Vec<(&str, &str)> = crate::sdwan::SDWAN
             .collections
             .iter()
-            .filter(|c| c.changes)
-            .filter_map(|c| Some((c.name, c.view_of?)))
+            .filter(|c| c.allow.changes)
+            .filter_map(|c| Some((c.name, c.links.view_of?)))
             .collect();
         assert_eq!(
             views,
@@ -4207,12 +4247,19 @@ mod item_28 {
             assert_eq!(view.list_path, viewed.list_path, "{name}");
             assert_eq!(view.update_path, viewed.update_path, "{name}");
             assert!(view.create_path.is_empty() && view.delete_path.is_empty());
-            assert!(!view.creates && view.changes && !view.deletes, "{name}");
+            assert!(
+                !view.allow.creates && view.allow.changes && !view.allow.deletes,
+                "{name}"
+            );
             // The NAT set refuses the delete of a rule its order names
             // (seen live), so its order is written before the deletes.
             // The security set took such a delete, and the performance
             // set was not seen either way; both keep the late update.
-            assert_eq!(view.blocks_deletes, name == "natpolicyset-order", "{name}");
+            assert_eq!(
+                view.blocks_deletes(),
+                name == "natpolicyset-order",
+                "{name}"
+            );
             // The lists of a view are top-level lists of names, the
             // form `without_listed` takes names out of.
             assert!(view
@@ -4220,7 +4267,8 @@ mod item_28 {
                 .iter()
                 .all(|r| r.path.is_empty() && r.form == RefForm::Id));
             assert!(
-                view.after_deletes != view.blocks_deletes && view.body_etag == Some("_etag"),
+                view.after_deletes() != view.blocks_deletes()
+                    && view.request.body_etag == Some("_etag"),
                 "{name}"
             );
             assert_eq!(
@@ -4494,13 +4542,13 @@ mod rev72_mut {
                 "{policy}"
             );
             assert_eq!(
-                (c.reuse, c.after_deletes, c.update_at),
+                (c.list.reuse, c.after_deletes(), c.request.update_at),
                 (Some(policy), true, At::Path),
                 "{policy}"
             );
         }
         assert_eq!(
-            product("browser", "catalog-applications").reuse,
+            product("browser", "catalog-applications").list.reuse,
             Some("applications")
         );
     }
@@ -4521,7 +4569,7 @@ mod rev72_mut {
         let marked: Vec<String> = TENANT_APIS
             .iter()
             .flat_map(|a| a.collections.iter().map(move |c| (a, c)))
-            .filter(|(_, c)| c.whole_since == WHOLE_72)
+            .filter(|(_, c)| c.notes.whole_since == WHOLE_72)
             .map(|(a, c)| format!("{}/{}", a.name, c.name))
             .collect();
         assert_eq!(
@@ -4598,7 +4646,7 @@ mod rev72_mut {
         );
         let sent = c.fill_refs(held.clone(), &|_, _| None).unwrap();
         assert_eq!(sent["policy"]["dlp-data-profiles"], json!([]));
-        let (path, target) = c.needs[0];
+        let (path, target) = c.links.needs[0];
         assert_eq!(target, "dlp:data-profiles");
         assert_eq!(texts_at(&held, path), ["one"]);
     }
@@ -4615,7 +4663,7 @@ mod rev72_mut {
             c.canonical_one(items.remove(0)),
             json!({"name": "d", "type": "custom", "original_file_name": "a.pdf"})
         );
-        let parts = c.upload.unwrap().training.unwrap();
+        let parts = c.request.upload.unwrap().training.unwrap();
         let of = |t: &str| parts(&json!({"detection_technique": t}));
         assert_eq!(of("document_fingerprint"), ["file"]);
         assert_eq!(of("trainable_classifier"), ["positive", "negative"]);
@@ -4640,21 +4688,33 @@ mod rev72_mut {
             json!([{"customAttributeValue": "example-value",
                     "filterId": "filters/example-filter"}])
         );
-        assert_eq!(c.delete_at, At::IdInQuery("customAttributeId"));
+        assert_eq!(c.request.delete_at, At::IdInQuery("customAttributeId"));
         assert!(c.uses_id());
         // An update or a delete that names the object by its id in the
         // body or the query needs that id, also on its own.
         let body = TenantCollection {
-            changes: true,
-            update_at: At::Body(&[("id", Part::Id)]),
-            deletes: false,
+            allow: Verbs {
+                changes: true,
+                deletes: false,
+                ..PLAIN.allow
+            },
+            request: RequestSpec {
+                update_at: At::Body(&[("id", Part::Id)]),
+                ..PLAIN.request
+            },
             ..PLAIN
         };
         assert!(body.uses_id());
         let query = TenantCollection {
-            changes: false,
-            delete_at: At::IdInQuery("id"),
-            deletes: true,
+            allow: Verbs {
+                changes: false,
+                deletes: true,
+                ..PLAIN.allow
+            },
+            request: RequestSpec {
+                delete_at: At::IdInQuery("id"),
+                ..PLAIN.request
+            },
             ..PLAIN
         };
         assert!(query.uses_id());
@@ -4688,22 +4748,28 @@ mod rev72_mut {
             .unwrap();
         assert_eq!(sent, json!({"name": "a", "prompt": "Hello"}));
         let targets = product("airs-red-teaming", "targets");
-        assert_eq!(targets.write_query, [("validate", "false")]);
-        assert_eq!(targets.id_keys, ["network_broker_channel_uuid"]);
+        assert_eq!(targets.request.write_query, [("validate", "false")]);
+        assert_eq!(targets.links.id_keys, ["network_broker_channel_uuid"]);
         let sets = product("airs-red-teaming", "custom-prompt-sets");
         assert_eq!(sets.names, [("property_names", "property-names")]);
         let apps = product("browser", "applications");
-        assert_eq!(apps.update_fixed, ["type"]);
+        assert_eq!(apps.body.update_fixed, ["type"]);
         let subnets = product("adns", "connection-source-subnets");
-        assert_eq!(subnets.create_reply, Reply::Under("item"));
+        assert_eq!(subnets.request.create_reply, Reply::Under("item"));
         let segments = product("iot", "network-segments");
-        assert_eq!(segments.carried, ["firewallsList"]);
-        assert_eq!(segments.update_at, At::Body(&[("segmentId", Part::Id)]));
-        let verb = |api: &str, name: &str| product(api, name).update_verb;
+        assert_eq!(segments.body.carried, ["firewallsList"]);
+        assert_eq!(
+            segments.request.update_at,
+            At::Body(&[("segmentId", Part::Id)])
+        );
+        let verb = |api: &str, name: &str| product(api, name).request.update_verb;
         assert_eq!(verb("tls-protect", "issuer-policies"), Verb::Patch);
         assert_eq!(verb("tls-protect", "updates-config"), Verb::Patch);
         assert_eq!(verb("tls-protect", "auto-renewal"), Verb::Put);
-        assert_eq!(product("tls-protect", "tags").delete_at, At::NameInPath);
+        assert_eq!(
+            product("tls-protect", "tags").request.delete_at,
+            At::NameInPath
+        );
     }
 
     /// The credentials of a target are secret fields, and the command
@@ -4812,7 +4878,7 @@ mod rev72_mut {
         assert_eq!(copies(patterns, vec![own, shipped]), [Some(2), None]);
         let apps = product("browser", "catalog-applications");
         let app = |id: &str, class: &str| json!({"id": id, "name": "n", "type": "catalog", "classification": class});
-        assert!(apps.same_name_twice);
+        assert!(apps.identity.same_name_twice);
         assert_eq!(
             copies(apps, vec![app("1", "a"), app("2", "a"), app("3", "b")]),
             [None, None, Some(2)]
@@ -4847,7 +4913,10 @@ mod rev72_mut {
         );
         let flat = TenantCollection {
             key_also: &["kind"],
-            flatten: &[("kind", "code")],
+            content: Content {
+                flatten: &[("kind", "code")],
+                ..PLAIN.content
+            },
             ..PLAIN
         };
         assert_eq!(

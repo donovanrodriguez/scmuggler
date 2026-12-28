@@ -6,10 +6,11 @@ impl TenantCollection {
     /// answer by id (`detail_when`), and it is not a locked one of a
     /// collection that reads only the others (`detail_unlocked`).
     pub fn reads_detail(&self, item: &Value) -> bool {
-        if self.detail.is_empty() || (self.detail_unlocked && self.is_locked(item)) {
+        if self.detail.keys.is_empty() || (self.detail.unlocked && self.is_locked(item)) {
             return false;
         }
-        self.detail_when
+        self.detail
+            .when
             .is_none_or(|(key, value)| item.get(key).and_then(Value::as_str) == Some(value))
     }
 
@@ -21,7 +22,7 @@ impl TenantCollection {
     /// it is no answer by id this version knows, and taking it for an
     /// object without details would give a file that looks complete.
     pub fn merge_detail(&self, item: &mut Value, answer: Value) -> Result<(), String> {
-        let found = match (self.detail_under, answer) {
+        let found = match (self.detail.under, answer) {
             (Some(under), Value::Object(mut outer)) => match outer.remove(under) {
                 Some(Value::Object(found)) => found,
                 _ => return Err(format!("the answer has no object under `{under}`")),
@@ -29,15 +30,15 @@ impl TenantCollection {
             (None, Value::Object(found)) => found,
             _ => return Err("the answer is no JSON object".to_string()),
         };
-        if !self.detail.iter().any(|key| found.contains_key(*key)) {
-            let keys: Vec<String> = self.detail.iter().map(|k| format!("`{k}`")).collect();
+        if !self.detail.keys.iter().any(|key| found.contains_key(*key)) {
+            let keys: Vec<String> = self.detail.keys.iter().map(|k| format!("`{k}`")).collect();
             return Err(format!("the answer holds none of {}", keys.join(", ")));
         }
         let Some(fields) = item.as_object_mut() else {
             return Ok(());
         };
         for (key, value) in found {
-            if self.detail.contains(&key.as_str()) {
+            if self.detail.keys.contains(&key.as_str()) {
                 fields.entry(key).or_insert(value);
             }
         }
@@ -61,7 +62,7 @@ impl TenantCollection {
     /// ones, and equal ones of a collection that may list an object twice)
     /// get none.
     pub fn number_copies(&self, raw: &mut [Value]) {
-        if self.every_revision_listed || self.lookup {
+        if self.identity.every_revision_listed || self.list.lookup {
             return;
         }
         let mut by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -85,7 +86,7 @@ impl TenantCollection {
                 })
                 .collect();
             order.sort();
-            if self.same_name_twice {
+            if self.identity.same_name_twice {
                 order.dedup_by(|a, b| a.0 == b.0);
             }
             // An object really named `x (copy 2)` keeps that key.
@@ -108,9 +109,9 @@ impl TenantCollection {
             .iter()
             .map(|k| {
                 // A raw item holds the id a snapshot has a name for.
-                let raw = self.id_names.iter().find(|n| n.into == *k);
+                let raw = self.links.id_names.iter().find(|n| n.into == *k);
                 let value = v.get(k).or_else(|| v.get(raw?.key))?;
-                let flat = self.flatten.iter().find(|(path, _)| path == k);
+                let flat = self.content.flatten.iter().find(|(path, _)| path == k);
                 match (flat, value) {
                     (Some((_, field)), Value::Object(held)) => held.get(*field),
                     _ => Some(value),
@@ -154,7 +155,7 @@ impl TenantCollection {
     /// For any other collection two items with one name are an error. The
     /// message gives the item index and never the name.
     pub fn current(&self, mut raw: Vec<Value>) -> Result<Vec<Value>, String> {
-        if let Some(archived) = self.archived {
+        if let Some(archived) = self.list.archived {
             raw.retain(|v| !archived(v));
         }
         let mut best: BTreeMap<String, (Option<u64>, usize)> = BTreeMap::new();
@@ -165,10 +166,11 @@ impl TenantCollection {
                 continue;
             };
             let revision = self
+                .identity
                 .revision_key
                 .and_then(|k| item.get(k))
                 .and_then(Value::as_u64);
-            if self.every_revision_listed && revision.is_none() {
+            if self.identity.every_revision_listed && revision.is_none() {
                 return Err(format!("item {i} has no integer revision"));
             }
             let copies = kept.get(&name).map(Vec::as_slice).unwrap_or_default();
@@ -178,16 +180,16 @@ impl TenantCollection {
                     kept.insert(name, vec![i]);
                 }
                 Some(_)
-                    if self.same_name_twice
+                    if self.identity.same_name_twice
                         && copies.iter().any(|at| self.same_object(&raw[*at], item)) => {}
                 Some(_)
-                    if !self.every_revision_listed
+                    if !self.identity.every_revision_listed
                         && self.is_locked(item)
                         && copies.iter().all(|at| self.is_locked(&raw[*at])) =>
                 {
                     kept.entry(name).or_default().push(i);
                 }
-                Some(_) if !self.every_revision_listed => {
+                Some(_) if !self.identity.every_revision_listed => {
                     return Err(format!("item {i} has the name of an earlier item"));
                 }
                 Some((earlier, _)) if *earlier == revision => {
@@ -232,7 +234,7 @@ impl TenantCollection {
     /// As `canonicalize`; with `keep_secrets` the values at the `secrets`
     /// paths stay as the API listed them.
     pub fn canonicalize_keeping(&self, mut items: Vec<Value>, keep_secrets: bool) -> Vec<Value> {
-        if let Some(archived) = self.archived {
+        if let Some(archived) = self.list.archived {
             items.retain(|v| !archived(v));
         }
         let mut items: Vec<Value> = items
@@ -252,7 +254,7 @@ impl TenantCollection {
     /// `item` with the placeholder at every `secrets` path, as a side
     /// that does not compare tenant-level secrets hands it out.
     pub fn without_secrets(&self, mut item: Value) -> Value {
-        crate::snapshot::hide_secret_values(&mut item, self.secrets);
+        crate::snapshot::hide_secret_values(&mut item, self.secret.paths);
         self.each_secret_url(&mut item, &mut |url| {
             crate::snapshot::plain_text(&Value::from(url))
                 .map(|_| crate::snapshot::SECRET_PLACEHOLDER.to_string())
@@ -263,7 +265,7 @@ impl TenantCollection {
     /// Calls `f` with every text at a `secret_urls` path of `v`, and puts
     /// what it returns in its place.
     pub fn each_secret_url(&self, v: &mut Value, f: &mut dyn FnMut(&str) -> Option<String>) {
-        for path in self.secret_urls {
+        for path in self.secret.urls {
             let path = parts(path);
             if let Some((last, above)) = path.split_last() {
                 let _ = each_mut(v, above, &mut |holder| {
@@ -293,7 +295,7 @@ impl TenantCollection {
     /// the plain form) in place.
     pub fn sendable_one(&self, item: Value) -> Value {
         let mut body = self.canonical_one_keeping(item, true);
-        crate::snapshot::each_secret_mut(&mut body, self.secrets, &[], &mut |_, value| {
+        crate::snapshot::each_secret_mut(&mut body, self.secret.paths, &[], &mut |_, value| {
             match crate::snapshot::plain_text(value) {
                 Some(_) => None,
                 None => Some(Value::from(crate::snapshot::SECRET_PLACEHOLDER)),
@@ -305,7 +307,7 @@ impl TenantCollection {
     /// `item` as an import hands it out when both sides hold the secrets
     /// the API listed (`snapshot::listed_form`).
     pub fn with_listed_secrets(&self, mut item: Value) -> Value {
-        crate::snapshot::listed_form(&mut item, self.secrets);
+        crate::snapshot::listed_form(&mut item, self.secret.paths);
         item
     }
 
@@ -321,7 +323,7 @@ impl TenantCollection {
                 if let Some(keep) = self.keep {
                     fields.retain(|key, _| keep.contains(&key.as_str()) || key == COPY);
                 }
-                if let Some(by) = self.keep_by {
+                if let Some(by) = self.content.keep_by {
                     let fewer = fields
                         .get(by.key)
                         .and_then(Value::as_str)
@@ -335,17 +337,17 @@ impl TenantCollection {
                 remove_at(item, &parts(path));
             }
             if let Some(fields) = item.as_object_mut() {
-                for (key, inner) in self.keep_in {
+                for (key, inner) in self.content.keep_in {
                     if let Some(Value::Object(held)) = fields.get_mut(*key) {
                         held.retain(|name, _| inner.contains(&name.as_str()));
                     }
                 }
             }
             match keep_secrets {
-                true => crate::snapshot::hide_secret_values(item, self.never_kept),
-                false => crate::snapshot::hide_secret_values(item, self.secrets),
+                true => crate::snapshot::hide_secret_values(item, self.secret.never_kept),
+                false => crate::snapshot::hide_secret_values(item, self.secret.paths),
             }
-            for path in self.secret_urls {
+            for path in self.secret.urls {
                 let path = parts(path);
                 if let Some((last, above)) = path.split_last() {
                     let _ = each_mut(item, above, &mut |holder| {
@@ -362,7 +364,7 @@ impl TenantCollection {
                     });
                 }
             }
-            for path in self.sets {
+            for path in self.content.sets {
                 let path = parts(path);
                 if let Some((last, above)) = path.split_last() {
                     let _ = each_mut(item, above, &mut |holder| {

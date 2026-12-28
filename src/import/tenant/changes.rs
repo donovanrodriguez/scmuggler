@@ -32,7 +32,11 @@ pub(super) fn resets_of(api: &'static TenantApi, report: &diff::Report) -> Vec<O
             Item::Deleted { place, value, .. }
                 if place.scope == diff::Scope::Tenant && place.folder == api.name =>
             {
-                place.tenant_collection()?.reset.map(|reset| reset(value))
+                place
+                    .tenant_collection()?
+                    .plan
+                    .reset
+                    .map(|reset| reset(value))
             }
             _ => None,
         })
@@ -145,7 +149,7 @@ fn stand_in(api: &'static TenantApi, changes: &mut Vec<TenantChange>, notes: &mu
     for c in api
         .collections
         .iter()
-        .filter(|c| c.standing.is_some() && !c.server_made)
+        .filter(|c| c.plan.standing.is_some() && !c.plan.server_made)
     {
         let of = |changes: &[TenantChange], kind: Kind| {
             changes.iter().position(|ch| {
@@ -183,7 +187,7 @@ pub(super) fn pushed_down(
 ) -> Result<Vec<Pushed>> {
     let mut pushed = Vec::new();
     for c in api.collections {
-        let Some(key) = c.ranked else { continue };
+        let Some(key) = c.plan.ranked else { continue };
         let rank = |v: &Value| v.get(key).and_then(Value::as_u64);
         let mut first: Option<u64> = None;
         let mut changed: BTreeSet<&str> = BTreeSet::new();

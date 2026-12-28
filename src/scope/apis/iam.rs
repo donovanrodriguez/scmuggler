@@ -30,7 +30,10 @@ pub static IAM: TenantApi = TenantApi {
         list_key: "items",
         id_key: "",
         strip: &["id", "tsg_id", "aggregated_permissions"],
-        tenant_key: Some("tsg_id"),
+        identity: Identity {
+            tenant_key: Some("tsg_id"),
+            ..PLAIN.identity
+        },
         locked: &[Lock::Flag(INHERITED_FROM)],
         keep: Some(&[
             "name",
@@ -47,15 +50,27 @@ pub static IAM: TenantApi = TenantApi {
             "permission_sets",
             "permissions",
         ]),
-        update_sends: Some(&["label", "description", "permission_sets", "permissions"]),
-        grants: &[("permissions", "iam."), ("permission_sets.id", "iam")],
+        body: BodySpec {
+            update_sends: Some(&["label", "description", "permission_sets", "permissions"]),
+            ..PLAIN.body
+        },
+        notes: PlanNotes {
+            grants: &[("permissions", "iam."), ("permission_sets.id", "iam")],
+            ..PLAIN.notes
+        },
         create_path: CUSTOM_ROLES,
         update_path: CUSTOM_ROLES,
-        update_at: At::NameInPath,
-        delete_at: At::NameInPath,
-        deletes: false,
-        reason: "a role may be assigned to users and service accounts the snapshot does not \
+        request: RequestSpec {
+            update_at: At::NameInPath,
+            delete_at: At::NameInPath,
+            ..PLAIN.request
+        },
+        allow: Verbs {
+            deletes: false,
+            reason: "a role may be assigned to users and service accounts the snapshot does not \
                  know of",
+            ..PLAIN.allow
+        },
         noun: "custom role",
         ..PLAIN
     }],

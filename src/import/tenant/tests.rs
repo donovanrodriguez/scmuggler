@@ -398,9 +398,14 @@ fn revten2_what_stays_with_a_parent_is_counted_per_collection() {
 #[test]
 fn revten2_no_view_is_the_folders_or_the_snippets_collection() {
     for api in scope::TENANT_APIS.iter() {
-        for c in api.collections.iter().filter(|c| c.view_of.is_some()) {
+        for c in api.collections.iter().filter(|c| c.links.view_of.is_some()) {
             let snippets = api.name == scope::SETUP.name && c.name == scope::SETUP_SNIPPETS;
-            assert!(!c.is_folders && !snippets, "{}/{}", api.name, c.name);
+            assert!(
+                !c.identity.is_folders && !snippets,
+                "{}/{}",
+                api.name,
+                c.name
+            );
         }
     }
 }

@@ -145,8 +145,14 @@ pub static DLP: TenantApi = TenantApi {
             list_path: DATA_PATTERNS,
             list_key: "content",
             strip: DLP_STRIP,
-            id_shape: IdShape::Token,
-            archived: Some(is_deleted_pattern),
+            identity: Identity {
+                id_shape: IdShape::Token,
+                ..PLAIN.identity
+            },
+            list: ListSpec {
+                archived: Some(is_deleted_pattern),
+                ..PLAIN.list
+            },
             locked: DLP_TYPED_LOCKS,
             keep: Some(&[
                 "name",
@@ -166,12 +172,24 @@ pub static DLP: TenantApi = TenantApi {
         },
         TenantCollection {
             name: "dictionaries",
-            whole_since: WHOLE_71,
+            notes: PlanNotes {
+                whole_since: WHOLE_71,
+                ..PLAIN.notes
+            },
             list_path: "/v2/api/dictionaries",
             list_key: "content",
-            query: &[("keywords", "true")],
+            list: ListSpec {
+                query: &[("keywords", "true")],
+                ..PLAIN.list
+            },
             strip: DLP_STRIP,
-            id_shape: IdShape::Token,
+            identity: Identity {
+                id_shape: IdShape::Token,
+
+                // The API takes a second dictionary under a name (seen live).
+                same_name_twice: true,
+                ..PLAIN.identity
+            },
             locked: DLP_LOCKS,
             keep: Some(&[
                 "name",
@@ -191,17 +209,18 @@ pub static DLP: TenantApi = TenantApi {
                 "region_name",
                 "keywords",
             ]),
-            // The API takes a second dictionary under a name (seen live).
-            same_name_twice: true,
-            upload: Some(Upload {
-                json: Some("json"),
-                file: "file",
-                file_name: "keywords.txt",
-                kind: "text/plain",
-                named_by: Some("original_file_name"),
-                from: "keywords",
-                training: None,
-            }),
+            request: RequestSpec {
+                upload: Some(Upload {
+                    json: Some("json"),
+                    file: "file",
+                    file_name: "keywords.txt",
+                    kind: "text/plain",
+                    named_by: Some("original_file_name"),
+                    from: "keywords",
+                    training: None,
+                }),
+                ..PLAIN.request
+            },
             create_path: "/v2/api/dictionaries",
             update_path: "/v2/api/dictionaries",
             delete_path: "/v2/api/dictionaries",
@@ -213,7 +232,10 @@ pub static DLP: TenantApi = TenantApi {
             list_path: "/v2/api/document-types",
             list_key: "content",
             strip: DLP_STRIP,
-            id_shape: IdShape::Token,
+            identity: Identity {
+                id_shape: IdShape::Token,
+                ..PLAIN.identity
+            },
             locked: DLP_LOCKS,
             keep: Some(&[
                 "name",
@@ -225,8 +247,14 @@ pub static DLP: TenantApi = TenantApi {
                 "l2_category_id",
                 "original_file_name",
             ]),
-            from_listing: Some(document_type_listed),
-            whole_since: WHOLE_72,
+            content: Content {
+                from_listing: Some(document_type_listed),
+                ..PLAIN.content
+            },
+            notes: PlanNotes {
+                whole_since: WHOLE_72,
+                ..PLAIN.notes
+            },
             sends: Some(&[
                 "name",
                 "category",
@@ -236,15 +264,18 @@ pub static DLP: TenantApi = TenantApi {
                 "l2_category_id",
                 "original_file_name",
             ]),
-            upload: Some(Upload {
-                json: Some("json"),
-                file: "file",
-                file_name: "",
-                kind: "application/octet-stream",
-                named_by: None,
-                from: "",
-                training: Some(training_parts),
-            }),
+            request: RequestSpec {
+                upload: Some(Upload {
+                    json: Some("json"),
+                    file: "file",
+                    file_name: "",
+                    kind: "application/octet-stream",
+                    named_by: None,
+                    from: "",
+                    training: Some(training_parts),
+                }),
+                ..PLAIN.request
+            },
             create_path: "/v2/api/document-types",
             update_path: "/v2/api/document-types",
             delete_path: "/v2/api/document-types",
@@ -256,17 +287,27 @@ pub static DLP: TenantApi = TenantApi {
             list_path: "/v2/api/edm-datasets",
             list_key: "content",
             strip: &["id", "tenant_id", "audit_metadata", "index_status"],
-            id_shape: IdShape::Token,
+            identity: Identity {
+                id_shape: IdShape::Token,
+                ..READ_ONLY.identity
+            },
             keep: Some(&["name", "region_name", "active_fields", "all_fields"]),
-            reason: "the API has no create or update request for an EDM dataset",
+            allow: Verbs {
+                reason: "the API has no create or update request for an EDM dataset",
+                ..READ_ONLY.allow
+            },
             noun: "EDM dataset",
             ..READ_ONLY
         },
         TenantCollection {
             name: "data-profiles",
-            whole_since: WHOLE_71,
+            notes: PlanNotes {
+                whole_since: WHOLE_71,
+                ..PLAIN.notes
+            },
             list_path: DATA_PROFILES,
             list_key: "content",
+
             // The version a rule names is the one the object has now, and
             // the API fills it in (seen live).
             strip: &[
@@ -276,14 +317,20 @@ pub static DLP: TenantApi = TenantApi {
                 "audit_metadata",
                 "detection_rules.**.version",
             ],
-            id_shape: IdShape::Token,
+            identity: Identity {
+                id_shape: IdShape::Token,
+                ..PLAIN.identity
+            },
             refs: &[
                 IdRef::id("detection_rules.**", "id", "data-patterns")
                     .or(&["dictionaries", "document-types"]),
                 IdRef::id("detection_rules.**", "edm_dataset_id", "edm-datasets"),
                 IdRef::number("detection_rules.**", "data_profile_ids", "data-profiles"),
             ],
-            archived: Some(is_deleted_profile),
+            list: ListSpec {
+                archived: Some(is_deleted_profile),
+                ..PLAIN.list
+            },
             locked: DLP_TYPED_LOCKS,
             keep: Some(&[
                 "name",
@@ -296,29 +343,41 @@ pub static DLP: TenantApi = TenantApi {
             sends: Some(PROFILE_KEYS),
             create_path: DATA_PROFILES,
             update_path: DATA_PROFILES,
-            // The lab tenant answered a delete with 204 and kept the
-            // profile (seen live on 2026-12-27).
-            deletes: false,
-            reason: "the API has no delete request for a data profile",
+            allow: Verbs {
+                // The lab tenant answered a delete with 204 and kept the
+                // profile (seen live on 2026-12-27).
+                deletes: false,
+                reason: "the API has no delete request for a data profile",
+                ..PLAIN.allow
+            },
             noun: "data profile",
             ..PLAIN
         },
         TenantCollection {
             name: "data-filtering-profiles",
-            whole_since: WHOLE_71,
+            notes: PlanNotes {
+                whole_since: WHOLE_71,
+                ..PLAIN.notes
+            },
             list_path: DATA_FILTERING,
             list_key: "content",
             strip: DLP_STRIP,
-            id_shape: IdShape::Token,
-            id_keys: &[
-                "id",
-                "edm_dataset_id",
-                "data_profile_ids",
-                "euc_template_id",
-                "unique_id",
-                "user_ids",
-                "user_group_ids",
-            ],
+            identity: Identity {
+                id_shape: IdShape::Token,
+                ..PLAIN.identity
+            },
+            links: LinkSpec {
+                id_keys: &[
+                    "id",
+                    "edm_dataset_id",
+                    "data_profile_ids",
+                    "euc_template_id",
+                    "unique_id",
+                    "user_ids",
+                    "user_group_ids",
+                ],
+                ..PLAIN.links
+            },
             refs: &[
                 IdRef::number("**", "data_profile_id", "data-profiles"),
                 IdRef::number("**", "dataProfileId", "data-profiles"),
@@ -345,15 +404,22 @@ pub static DLP: TenantApi = TenantApi {
                 "type",
                 "is_parent_managed",
             ]),
+
             // The request schema has no `name`.
             sends: Some(FILTERING_KEYS),
             update_path: DATA_FILTERING,
-            // The server makes one with each data profile and takes it away
-            // with it (seen live).
-            server_made: true,
+            plan: PlanSpec {
+                // The server makes one with each data profile and takes it away
+                // with it (seen live).
+                server_made: true,
+                ..PLAIN.plan
+            },
             create_path: DATA_FILTERING,
-            deletes: false,
-            reason: "a data filtering profile goes with its data profile",
+            allow: Verbs {
+                deletes: false,
+                reason: "a data filtering profile goes with its data profile",
+                ..PLAIN.allow
+            },
             noun: "data filtering profile",
             ..PLAIN
         },
@@ -362,7 +428,11 @@ pub static DLP: TenantApi = TenantApi {
             list_path: PERIPHERALS,
             list_key: "content",
             strip: DLP_STRIP,
-            id_shape: IdShape::Token,
+            identity: Identity {
+                id_shape: IdShape::Token,
+                ..PLAIN.identity
+            },
+
             // The serial number of a peripheral is exported: it is what the
             // rule matches, and the user decided on 2026-12-15 that it is
             // config to copy and no secret.
@@ -376,19 +446,28 @@ pub static DLP: TenantApi = TenantApi {
         },
         TenantCollection {
             name: "endpoint-policies",
-            whole_since: WHOLE_71,
+            notes: PlanNotes {
+                whole_since: WHOLE_71,
+                ..PLAIN.notes
+            },
             list_path: ENDPOINT_POLICIES,
             list_key: "content",
             strip: DLP_STRIP,
-            id_shape: IdShape::Token,
-            id_keys: &[
-                "id",
-                "edm_dataset_id",
-                "euc_template_id",
-                "unique_id",
-                "user_ids",
-                "user_group_ids",
-            ],
+            identity: Identity {
+                id_shape: IdShape::Token,
+                ..PLAIN.identity
+            },
+            links: LinkSpec {
+                id_keys: &[
+                    "id",
+                    "edm_dataset_id",
+                    "euc_template_id",
+                    "unique_id",
+                    "user_ids",
+                    "user_group_ids",
+                ],
+                ..PLAIN.links
+            },
             refs: &[
                 IdRef::number("**", "data_profile_id", "data-profiles"),
                 IdRef::number("**", "data_profile_ids", "data-profiles"),
@@ -414,13 +493,22 @@ pub static DLP: TenantApi = TenantApi {
             strip: &["audit_metadata"],
             keep: Some(&["service_name", "ocr_enablement"]),
             update_path: "/v2/api/ocr",
-            update_at: At::Body(&[("target_service_name", Part::Name)]),
+            request: RequestSpec {
+                update_at: At::Body(&[("target_service_name", Part::Name)]),
+                update_reply: Reply::Ignored,
+                ..PLAIN.request
+            },
             sends: Some(&["ocr_enablement"]),
-            update_needs: &["ocr_enablement"],
-            update_reply: Reply::Ignored,
-            creates: false,
-            deletes: false,
-            reason: "the API keeps one OCR setting per service and only changes it",
+            body: BodySpec {
+                update_needs: &["ocr_enablement"],
+                ..PLAIN.body
+            },
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason: "the API keeps one OCR setting per service and only changes it",
+                ..PLAIN.allow
+            },
             noun: "OCR setting",
             ..PLAIN
         },

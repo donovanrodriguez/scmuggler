@@ -110,10 +110,16 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
             sends: Some(&["name"]),
             create_path: TLS_TAGS,
             delete_path: TLS_TAGS,
-            delete_at: At::NameInPath,
-            create_reply: Reply::Ignored,
-            changes: false,
-            reason: "a tag is only its name",
+            request: RequestSpec {
+                delete_at: At::NameInPath,
+                create_reply: Reply::Ignored,
+                ..UNDER_DATA.request
+            },
+            allow: Verbs {
+                changes: false,
+                reason: "a tag is only its name",
+                ..UNDER_DATA.allow
+            },
             noun: "tag",
             ..UNDER_DATA
         },
@@ -124,12 +130,15 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
             strip: &["id", "companyId", "creationDate", "modificationDate"],
             keep: Some(TLS_POLICY_KEYS),
             sends: Some(TLS_POLICY_KEYS),
-            update_verb: Verb::Patch,
+            request: RequestSpec {
+                update_verb: Verb::Patch,
+                create_reply: Reply::Ignored,
+                update_reply: Reply::Ignored,
+                ..UNDER_DATA.request
+            },
             create_path: TLS_POLICIES,
             update_path: TLS_POLICIES,
             delete_path: TLS_POLICIES,
-            create_reply: Reply::Ignored,
-            update_reply: Reply::Ignored,
             noun: "issuer policy",
             ..UNDER_DATA
         },
@@ -142,26 +151,39 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
                 count: Some("count"),
             }),
             name_key: "value",
+
             // Two tags may have a value of one name.
             key_also: &["tag"],
             strip: &["id", "companyId"],
             keep: Some(&["value", "tag"]),
-            id_names: &[IdName {
-                key: "tagId",
-                into: "tag",
-                from: "tags",
-            }],
+            links: LinkSpec {
+                id_names: &[IdName {
+                    key: "tagId",
+                    into: "tag",
+                    from: "tags",
+                }],
+                ..UNDER_DATA.links
+            },
             names: &[("tag", "tags")],
             sends: Some(&["value", "tag"]),
-            to_request: Some(tag_value_request),
-            path_name: Some("tag"),
-            whole_since: WHOLE_72,
+            request: RequestSpec {
+                to_request: Some(tag_value_request),
+                path_name: Some("tag"),
+                create_reply: Reply::Ignored,
+                ..UNDER_DATA.request
+            },
+            notes: PlanNotes {
+                whole_since: WHOLE_72,
+                ..UNDER_DATA.notes
+            },
             create_path: "/ngts/v1/tags/{named}/values",
-            create_reply: Reply::Ignored,
-            changes: false,
-            deletes: false,
-            reason: "a value of a tag is only its text, and scmuggler does not take one away \
+            allow: Verbs {
+                changes: false,
+                deletes: false,
+                reason: "a value of a tag is only its text, and scmuggler does not take one away \
                      from the certificates that hold it",
+                ..UNDER_DATA.allow
+            },
             noun: "tag value",
             ..UNDER_DATA
         },
@@ -170,15 +192,18 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
             list_path: "/ngts/v1/certificateissuingtemplates",
             list_key: "certificateIssuingTemplates",
             strip: &["id", "companyId", "creationDate", "modificationDate"],
+
             // Without the ids of accounts, drivers, key pairs, locations,
             // workspaces, applications, teams, and users, and without the
             // state the server reports (`status`, `reason`, `trackingData`).
             keep: Some(TLS_TEMPLATE_KEYS),
-            reason: TLS_UNBUILT,
+            allow: Verbs {
+                reason: TLS_UNBUILT,
+                creates: false,
+                changes: false,
+                deletes: false,
+            },
             noun: "certificate issuing template",
-            creates: false,
-            changes: false,
-            deletes: false,
             ..UNDER_DATA
         },
         TenantCollection {
@@ -186,15 +211,18 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
             list_path: "/ngts/v1/certificaterequests/approvalrules",
             list_key: "approvalRules",
             strip: &["id", "creationDate", "modificationDate"],
+
             // The approvers, the final approver, the conditions, and the
             // exceptions of a rule are ids of people, teams, applications,
             // accounts, and workspaces, and are left out.
             keep: Some(TLS_APPROVAL_KEYS),
-            reason: TLS_UNBUILT,
+            allow: Verbs {
+                reason: TLS_UNBUILT,
+                creates: false,
+                changes: false,
+                deletes: false,
+            },
             noun: "certificate request approval rule",
-            creates: false,
-            changes: false,
-            deletes: false,
             ..UNDER_DATA
         },
         TenantCollection {
@@ -203,11 +231,13 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
             list_key: "approvalRules",
             strip: &["id", "creationDate", "modificationDate"],
             keep: Some(TLS_APPROVAL_KEYS),
-            reason: TLS_UNBUILT,
+            allow: Verbs {
+                reason: TLS_UNBUILT,
+                creates: false,
+                changes: false,
+                deletes: false,
+            },
             noun: "certificate revocation approval rule",
-            creates: false,
-            changes: false,
-            deletes: false,
             ..UNDER_DATA
         },
         TenantCollection {
@@ -232,13 +262,19 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
                 "renewalWindow",
             ]),
             update_path: "/ngts/v1/autorenewal/tenantconfiguration",
-            // The request names the configuration by its id.
-            update_at: At::Body(&[("id", Part::Id)]),
-            update_verb: Verb::Put,
-            update_reply: Reply::Ignored,
-            creates: false,
-            deletes: false,
-            reason: "the product keeps one, which is only changed",
+            request: RequestSpec {
+                // The request names the configuration by its id.
+                update_at: At::Body(&[("id", Part::Id)]),
+                update_verb: Verb::Put,
+                update_reply: Reply::Ignored,
+                ..UNDER_DATA.request
+            },
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason: "the product keeps one, which is only changed",
+                ..UNDER_DATA.allow
+            },
             noun: "auto-renewal configuration",
             ..UNDER_DATA
         },
@@ -246,6 +282,7 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
             name: "expiration-notifications",
             list_path: "/ngts/v1/expirationnotifications/tenantconfiguration",
             paging: Some(Paging::Object),
+
             // `additionalRecipients` are ids of users and teams.
             keep: Some(&[
                 "name",
@@ -263,14 +300,23 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
                 "personas",
             ]),
             update_path: "/ngts/v1/expirationnotifications/tenantconfiguration",
-            update_at: At::Path,
-            // The request replaces the object.
-            carried: &["additionalRecipients"],
-            update_verb: Verb::Put,
-            update_reply: Reply::Ignored,
-            creates: false,
-            deletes: false,
-            reason: "the product keeps one, which is only changed",
+            request: RequestSpec {
+                update_at: At::Path,
+                update_verb: Verb::Put,
+                update_reply: Reply::Ignored,
+                ..UNDER_DATA.request
+            },
+            body: BodySpec {
+                // The request replaces the object.
+                carried: &["additionalRecipients"],
+                ..UNDER_DATA.body
+            },
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason: "the product keeps one, which is only changed",
+                ..UNDER_DATA.allow
+            },
             noun: "expiration notification configuration",
             ..UNDER_DATA
         },
@@ -281,12 +327,18 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
             keep: Some(&["name", "updateConfigSchedulerPattern"]),
             sends: Some(&["updateConfigSchedulerPattern"]),
             update_path: "/ngts/v1/updatesconfig",
-            update_at: At::Path,
-            update_verb: Verb::Patch,
-            update_reply: Reply::Ignored,
-            creates: false,
-            deletes: false,
-            reason: "the product keeps one, which is only changed",
+            request: RequestSpec {
+                update_at: At::Path,
+                update_verb: Verb::Patch,
+                update_reply: Reply::Ignored,
+                ..UNDER_DATA.request
+            },
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason: "the product keeps one, which is only changed",
+                ..UNDER_DATA.allow
+            },
             noun: "update schedule",
             ..UNDER_DATA
         },

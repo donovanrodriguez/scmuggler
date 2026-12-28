@@ -68,7 +68,7 @@ pub(super) fn files(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step<json::Ma
     let label = &w.label;
     // The files a new object is made from, which the API never
     // gives back: the user names each one.
-    let training = c.upload.and_then(|u| u.training);
+    let training = c.request.upload.and_then(|u| u.training);
     let mut files = json::Map::new();
     if let (Kind::Create, Some(parts_of)) = (change.kind, training) {
         let mut lacks = Vec::new();
@@ -132,7 +132,7 @@ pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, draft: &mut Dra
     let mut kept_files = false;
     let mut kept_theirs = false;
     let mut left_out: Vec<&str> = Vec::new();
-    if !cx.same_tenant && !c.assets.is_empty() {
+    if !cx.same_tenant && !c.request.assets.is_empty() {
         let theirs: BTreeMap<String, String> = change
             .current
             .map(|v| c.assets_of(v))
@@ -246,7 +246,7 @@ pub(super) fn finish(
     // A value only the tenant holds goes away when the request says
     // so, and stays when it says nothing.
     if let (Some(current), Some(fields)) = (change.current, body.as_object_mut()) {
-        for key in c.update_nulls {
+        for key in c.body.update_nulls {
             let theirs = current.get(key).is_some_and(|v| !matches!(v, Value::Null));
             if theirs && !fields.contains_key(*key) {
                 fields.insert(key.to_string(), Value::Null);
@@ -257,7 +257,7 @@ pub(super) fn finish(
     // without: the new object gets a fresh one, which an apply
     // writes to a file before it sends anything. An update leaves
     // the tenant's secret as it is.
-    if let (Kind::Create, Some(new)) = (change.kind, c.new_secret) {
+    if let (Kind::Create, Some(new)) = (change.kind, c.secret.new) {
         if viewed.is_none() && new.applies(body) {
             new.set(body, Value::from(fresh_password()));
         }

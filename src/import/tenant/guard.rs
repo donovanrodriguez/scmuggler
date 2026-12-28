@@ -64,7 +64,7 @@ pub(super) fn folder_create(
     // trimmed and in any letter case. A limited pull lists only the
     // folders it read, so the tenant's tree, which comes from the
     // whole folders listing, counts, and so does the root `All`.
-    if c.is_folders && change.kind == Kind::Create {
+    if c.identity.is_folders && change.kind == Kind::Create {
         if change.name.trim() != change.name {
             st.notes.push(format!(
                 "{label}: its name begins or ends with whitespace, and whether SCM \
@@ -73,7 +73,7 @@ pub(super) fn folder_create(
             ));
             return Err(Stop::Skip);
         }
-        let parent = c.parent_key.and_then(|k| wanted.get(k)?.as_str());
+        let parent = c.content.parent_key.and_then(|k| wanted.get(k)?.as_str());
         let known = cx
             .tenant_folder_names
             .iter()
@@ -187,7 +187,7 @@ fn unusable_holder(
     }
     let answers = api
         .collection(collection)
-        .is_some_and(|holder| holder.create_reply != scope::Reply::Ignored);
+        .is_some_and(|holder| holder.request.create_reply != scope::Reply::Ignored);
     match cx.in_tenant(collection, name) {
         true if !usable_in(api, ids, collection, name) => Some(format!(
             "the tenant listed no usable id for `{}` of {subject}",
@@ -260,8 +260,8 @@ pub(super) fn allowed(st: &mut ApiState, w: &Writing) -> Step {
     let viewed = w.viewed;
     let label = &w.label;
     let allowed = match change.kind {
-        Kind::Create => c.creates || (viewed.is_some() && c.changes),
-        _ => c.changes,
+        Kind::Create => c.allow.creates || (viewed.is_some() && c.allow.changes),
+        _ => c.allow.changes,
     };
     if !allowed {
         st.notes.push(format!(
@@ -334,7 +334,7 @@ pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step {
                 .map(str::to_string)
         };
         let (want, have) = (parent(change.wanted), parent(change.current));
-        if c.is_folders && want.is_some() && want != have {
+        if c.identity.is_folders && want.is_some() && want != have {
             st.problems.push(format!(
                 "{label}: the tenant has this folder below `{}`, and {} puts it below \
                  `{}`, so it is another folder that only has this name; nothing is \
@@ -354,7 +354,10 @@ pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step {
         ));
         return Err(Stop::Skip);
     }
-    if change.kind == Kind::Create && snap.was_renamed(change.name) && c.parent_key.is_some() {
+    if change.kind == Kind::Create
+        && snap.was_renamed(change.name)
+        && c.content.parent_key.is_some()
+    {
         st.notes.push(format!(
             "{label}: the tenant has no {} of this name, which --map-folder gave it; \
              scmuggler does not create the target of a --map-folder; not planned",
@@ -365,7 +368,7 @@ pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step {
     // The target of a --map-folder is the tenant's own folder. The
     // snapshot's folder of another name says nothing about its
     // description, labels, or snippets.
-    if change.kind == Kind::Update && c.is_folders && snap.was_renamed(change.name) {
+    if change.kind == Kind::Update && c.identity.is_folders && snap.was_renamed(change.name) {
         st.notes.push(format!(
             "{label}: its definition differs from the one of the folder --map-folder \
              gave this name; scmuggler never changes the definition of the target of a \

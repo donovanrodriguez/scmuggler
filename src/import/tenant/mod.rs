@@ -107,7 +107,7 @@ fn write_needed_first(
     };
     let mut waiting = Vec::new();
     for op in std::mem::take(&mut plan.writes) {
-        match of(&op).is_some_and(|c| !c.needs.is_empty()) {
+        match of(&op).is_some_and(|c| !c.links.needs.is_empty()) {
             true => waiting.push(op),
             false => plan.writes.push(op),
         }
@@ -119,7 +119,7 @@ fn write_needed_first(
             continue;
         };
         let mut lacks = None;
-        for (path, target) in c.needs {
+        for (path, target) in c.links.needs {
             let (home, name) = scope::home_of("", target);
             let Some((api, to)) = scope::api(home).and_then(|a| Some((a, a.collection(name)?)))
             else {

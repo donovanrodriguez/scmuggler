@@ -290,7 +290,7 @@ fn read_api(
             let names: Vec<String> = api
                 .collections
                 .iter()
-                .filter(|c| !c.lookup)
+                .filter(|c| !c.list.lookup)
                 .map(|c| c.name.to_string())
                 .collect();
             entry.collections = names.clone();
@@ -329,7 +329,7 @@ fn read_api(
 /// Warns once about the collections of an API that the tenant does not
 /// have: about the whole API when none was served, or about the ones named.
 fn warn_unavailable(warnings: &mut Vec<String>, api: &scope::TenantApi, entry: &TenantEntry) {
-    let all = api.collections.iter().filter(|c| !c.lookup).count();
+    let all = api.collections.iter().filter(|c| !c.list.lookup).count();
     let none = entry.unavailable.len() == all;
     if none && entry.unavailable.len() > 3 {
         warn(
@@ -373,7 +373,7 @@ fn read_tenant_collection(
 ) -> Result<()> {
     let api = st.api;
     let verb = cx.verb();
-    if c.lookup {
+    if c.list.lookup {
         if !st.absent {
             eprint!("{verb} tenant {}/{} ... ", api.name, c.name);
             pull_lookup(client, api, c, &mut out.ids, &mut out.tenant_warnings)
@@ -388,9 +388,9 @@ fn read_tenant_collection(
     let parent_gone = c
         .within
         .map(|within| within.parent)
-        .or(c.view_of)
-        .or(c.reuse)
-        .or(c.asks_for.map(|(_, of)| of))
+        .or(c.links.view_of)
+        .or(c.list.reuse)
+        .or(c.list.asks_for.map(|(_, of)| of))
         .filter(|parent| st.entry.unavailable.iter().any(|u| u == parent));
     let gone = match st.absent {
         true => Some(api.collections[0].name),
@@ -454,7 +454,10 @@ fn list_raw(
     let mut unasked_note = None;
     let listed = match (work.listed_ahead.remove(&(api.name, c.name)), c.within) {
         (Some(raw), _) => Ok(raw),
-        (None, None) => match (c.reuse.and_then(|of| st.again.get(of)), c.asks_for) {
+        (None, None) => match (
+            c.list.reuse.and_then(|of| st.again.get(of)),
+            c.list.asks_for,
+        ) {
             (Some(raw), _) => Ok(raw.clone()),
             (None, Some((param, of))) => {
                 let names = st.told.remove(of).unwrap_or_default();
@@ -598,10 +601,10 @@ fn keep_for_later(
     raw: Vec<Value>,
 ) -> std::result::Result<Vec<Value>, ClientError> {
     let api = st.api;
-    if api.collections.iter().any(|d| d.reuse == Some(c.name)) {
+    if api.collections.iter().any(|d| d.list.reuse == Some(c.name)) {
         st.again.insert(c.name, raw.clone());
     }
-    let raw = match c.gather {
+    let raw = match c.list.gather {
         Some(gather) => gather(raw).map_err(|msg| ClientError::InvalidJson {
             method: crate::http::Method::Get,
             path: c.list_path.to_string(),
@@ -609,7 +612,7 @@ fn keep_for_later(
         })?,
         None => raw,
     };
-    let of = |d: &scope::TenantCollection| d.asks_for.is_some_and(|(_, of)| of == c.name);
+    let of = |d: &scope::TenantCollection| d.list.asks_for.is_some_and(|(_, of)| of == c.name);
     if api.collections.iter().any(of) {
         let names = raw.iter().filter_map(|item| c.key_of(item));
         st.told.insert(c.name, names.collect());
@@ -627,9 +630,9 @@ fn read_details(
     mut raw: Vec<Value>,
     partial: &mut Vec<String>,
 ) -> std::result::Result<Vec<Value>, ClientError> {
-    let archived = |item: &Value| c.archived.is_some_and(|gone| gone(item));
+    let archived = |item: &Value| c.list.archived.is_some_and(|gone| gone(item));
     raw.retain(|item| c.holds(item) && !archived(item));
-    if !c.detail.is_empty() || c.download.is_some() {
+    if !c.detail.keys.is_empty() || c.detail.download.is_some() {
         let short = client.tenant_details(api, c, &mut raw)?;
         partial.extend(short);
     }
@@ -670,7 +673,7 @@ fn shape_tenant_listing(
     // object told by another it names (a prefix of a site)
     // goes by that name now, and no more by its id.
     c.number_copies(&mut raw);
-    if !c.every_revision_listed {
+    if !c.identity.every_revision_listed {
         ids.forget_tenant(api.name, c.name);
         for listed in raw.iter().filter_map(|item| c.listed(item)) {
             ids.record_tenant(api.name, c.name, listed);
@@ -728,7 +731,7 @@ fn keep_tenant_listing(
         // A listing of an API no tenant was seen to answer
         // that scmuggler cannot read is left out, like one
         // the API did not give.
-        Err(msg) if (api.unseen || c.unseen) && !held(cx.previous, api, c) => {
+        Err(msg) if (api.unseen || c.list.unseen) && !held(cx.previous, api, c) => {
             eprintln!("not usable");
             st.absent = api.unseen && at == 0;
             warn(&mut out.tenant_warnings, unusable(api, c, &msg));
@@ -781,7 +784,7 @@ fn tenant_listing_failed(
         // 429, and a 401 after the first request of the API still
         // are (a refused token on the first request is
         // `TenantApiUnavailable` from the client).
-        e if (api.unseen || c.unseen) && is_soft(&e) && !held(cx.previous, api, c) => {
+        e if (api.unseen || c.list.unseen) && is_soft(&e) && !held(cx.previous, api, c) => {
             eprintln!("not usable");
             st.absent = api.unseen && at == 0;
             warn(&mut out.tenant_warnings, unusable(api, c, &e.to_string()));

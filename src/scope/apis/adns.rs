@@ -67,27 +67,39 @@ pub static ADNS: TenantApi = TenantApi {
     collections: &[
         TenantCollection {
             name: "ca-certs",
-            whole_since: WHOLE_71,
+            notes: PlanNotes {
+                whole_since: WHOLE_71,
+                ..UNDER_DATA.notes
+            },
             list_path: "/adns-resolver/v1/ca-certs",
             paging: ADNS_ONE_PAGE,
             strip: &["id", "download_path"],
             keep: Some(&["name", "certificate"]),
             sends: Some(&["name", "certificate"]),
-            download: Some(("download", "certificate")),
-            upload: Some(Upload {
-                json: None,
-                file: "cert",
-                file_name: "ca.pem",
-                kind: "application/x-pem-file",
-                named_by: None,
-                from: "certificate",
-                training: None,
-            }),
+            detail: DetailSpec {
+                download: Some(("download", "certificate")),
+                ..UNDER_DATA.detail
+            },
+            request: RequestSpec {
+                upload: Some(Upload {
+                    json: None,
+                    file: "cert",
+                    file_name: "ca.pem",
+                    kind: "application/x-pem-file",
+                    named_by: None,
+                    from: "certificate",
+                    training: None,
+                }),
+                create_reply: Reply::Under("item"),
+                ..UNDER_DATA.request
+            },
             create_path: "/adns-resolver/v1/ca-certs:upload",
-            create_reply: Reply::Under("item"),
             delete_path: "/adns-resolver/v1/ca-certs",
-            changes: false,
-            reason: "the API has no request that replaces a CA certificate",
+            allow: Verbs {
+                changes: false,
+                reason: "the API has no request that replaces a CA certificate",
+                ..UNDER_DATA.allow
+            },
             noun: "CA certificate",
             ..UNDER_DATA
         },
@@ -105,55 +117,72 @@ pub static ADNS: TenantApi = TenantApi {
                 "is_expansion_enabled",
                 "ca_cert_id",
             ]),
-            // A listing never holds the password, only `has_password`.
-            secrets: &["password"],
-            secret_flags: &[("has_password", "password")],
-            secret_urls: &["url"],
+            secret: SecretSpec {
+                // A listing never holds the password, only `has_password`.
+                paths: &["password"],
+                flags: &[("has_password", "password")],
+                urls: &["url"],
+                ..UNDER_DATA.secret
+            },
             refs: &[IdRef::id("", "ca_cert_id", "ca-certs")],
             sends: Some(ADNS_EDL_KEYS),
             create_path: ADNS_EDLS,
             update_path: ADNS_EDLS,
             delete_path: ADNS_EDLS,
-            create_reply: Reply::Under("item"),
-            update_reply: Reply::Under("item"),
+            request: RequestSpec {
+                create_reply: Reply::Under("item"),
+                update_reply: Reply::Under("item"),
+                ..UNDER_DATA.request
+            },
             noun: "external dynamic list",
             ..UNDER_DATA
         },
         TenantCollection {
             name: "custom-fqdns",
-            whole_since: WHOLE_71,
+            notes: PlanNotes {
+                whole_since: WHOLE_71,
+                ..UNDER_DATA.notes
+            },
             list_path: "/adns-resolver/v1/custom-fqdns",
+
             // The answer by id holds the FQDNs as a page (`{data, limit,
             // offset, total}`) under `item`, and the client reads every
             // page. The total stays next to the FQDNs, so a list that
             // could not be read to its end shows as such.
             strip: &["id", "fqdns.limit", "fqdns.offset"],
             keep: Some(&["name", "description", "fqdns"]),
-            detail: &["fqdns"],
-            detail_under: Some("item"),
-            // `fqdn-limit` (default 100, maximum 1,000) and `fqdn-offset`
-            // of the spec.
-            detail_pages: Some(DetailPages {
-                key: "fqdns",
-                items: "data",
-                total: "total",
-                limit: ("fqdn-limit", 1000),
-                offset: "fqdn-offset",
-            }),
+            detail: DetailSpec {
+                keys: &["fqdns"],
+                under: Some("item"),
+
+                // `fqdn-limit` (default 100, maximum 1,000) and `fqdn-offset`
+                // of the spec.
+                pages: Some(DetailPages {
+                    key: "fqdns",
+                    items: "data",
+                    total: "total",
+                    limit: ("fqdn-limit", 1000),
+                    offset: "fqdn-offset",
+                }),
+                ..UNDER_DATA.detail
+            },
             sends: Some(&["name", "description", "fqdns"]),
-            upload: Some(Upload {
-                json: None,
-                file: "fqdns",
-                file_name: "fqdns.txt",
-                kind: "text/plain",
-                named_by: None,
-                from: "fqdns.data.fqdn",
-                training: None,
-            }),
+            request: RequestSpec {
+                upload: Some(Upload {
+                    json: None,
+                    file: "fqdns",
+                    file_name: "fqdns.txt",
+                    kind: "text/plain",
+                    named_by: None,
+                    from: "fqdns.data.fqdn",
+                    training: None,
+                }),
+                create_reply: Reply::Under("data"),
+                update_reply: Reply::Ignored,
+                ..UNDER_DATA.request
+            },
             create_path: "/adns-resolver/v1/custom-fqdns",
-            create_reply: Reply::Under("data"),
             update_path: "/adns-resolver/v1/custom-fqdns",
-            update_reply: Reply::Ignored,
             delete_path: "/adns-resolver/v1/custom-fqdns",
             noun: "custom FQDN list",
             ..UNDER_DATA
@@ -168,8 +197,11 @@ pub static ADNS: TenantApi = TenantApi {
             create_path: ADNS_INTERNAL,
             update_path: ADNS_INTERNAL,
             delete_path: ADNS_INTERNAL,
-            create_reply: Reply::Under("item"),
-            update_reply: Reply::Under("item"),
+            request: RequestSpec {
+                create_reply: Reply::Under("item"),
+                update_reply: Reply::Under("item"),
+                ..UNDER_DATA.request
+            },
             noun: "internal domain",
             ..UNDER_DATA
         },
@@ -183,8 +215,11 @@ pub static ADNS: TenantApi = TenantApi {
             create_path: ADNS_MISCONFIGURED,
             update_path: ADNS_MISCONFIGURED,
             delete_path: ADNS_MISCONFIGURED,
-            create_reply: Reply::Under("item"),
-            update_reply: Reply::Under("item"),
+            request: RequestSpec {
+                create_reply: Reply::Under("item"),
+                update_reply: Reply::Under("item"),
+                ..UNDER_DATA.request
+            },
             noun: "misconfigured domain",
             ..UNDER_DATA
         },
@@ -207,14 +242,20 @@ pub static ADNS: TenantApi = TenantApi {
                 adns_override("edl_overrides", "edls"),
                 adns_override("custom_fqdn_overrides", "custom-fqdns"),
             ],
-            // The spec does not say what a custom sinkhole id names.
-            id_keys: &["custom_sinkhole_id"],
+            links: LinkSpec {
+                // The spec does not say what a custom sinkhole id names.
+                id_keys: &["custom_sinkhole_id"],
+                ..UNDER_DATA.links
+            },
             sends: Some(ADNS_PROFILE_KEYS),
             create_path: ADNS_PROFILES,
             update_path: ADNS_PROFILES,
             delete_path: ADNS_PROFILES,
-            create_reply: Reply::Under("item"),
-            update_reply: Reply::Under("item"),
+            request: RequestSpec {
+                create_reply: Reply::Under("item"),
+                update_reply: Reply::Under("item"),
+                ..UNDER_DATA.request
+            },
             noun: "DNS profile",
             ..UNDER_DATA
         },
@@ -222,6 +263,7 @@ pub static ADNS: TenantApi = TenantApi {
             name: "connection-sources",
             list_path: ADNS_SOURCES,
             strip: &["id"],
+
             // `type` is set by the server. The one source the lab tenant
             // has is `Predefined` and names the read-only profile; the spec
             // gives no other value, so every type but `Custom` locks, and
@@ -231,12 +273,18 @@ pub static ADNS: TenantApi = TenantApi {
             locked: &[Lock::Other("type", &["Custom"]), Lock::Empty("type")],
             refs: &[IdRef::id("", "profile_id", "profiles")],
             sends: Some(&["name", "description", "is_dynamic_ip", "profile_id"]),
-            update_sends: Some(&["name", "description", "profile_id"]),
+            body: BodySpec {
+                update_sends: Some(&["name", "description", "profile_id"]),
+                ..UNDER_DATA.body
+            },
             create_path: ADNS_SOURCES,
             update_path: ADNS_SOURCES,
             delete_path: ADNS_SOURCES,
-            create_reply: Reply::Under("item"),
-            update_reply: Reply::Under("item"),
+            request: RequestSpec {
+                create_reply: Reply::Under("item"),
+                update_reply: Reply::Under("item"),
+                ..UNDER_DATA.request
+            },
             noun: "connection source",
             ..UNDER_DATA
         },
@@ -254,12 +302,22 @@ pub static ADNS: TenantApi = TenantApi {
             names: &[("connection_source_id", "connection-sources")],
             create_path: ADNS_SUBNETS,
             delete_path: ADNS_SUBNETS,
-            create_reply: Reply::Under("item"),
-            changes: false,
-            reason: "a subnet is only its address range and a name",
-            side_effect: "adds a subnet that is used only after someone opened its verification \
+            request: RequestSpec {
+                create_reply: Reply::Under("item"),
+                ..UNDER_DATA.request
+            },
+            allow: Verbs {
+                changes: false,
+                reason: "a subnet is only its address range and a name",
+                ..UNDER_DATA.allow
+            },
+            notes: PlanNotes {
+                side_effect:
+                    "adds a subnet that is used only after someone opened its verification \
                           address from that network (the resolver shows it), and a subnet larger \
                           than /28 needs a verified one first",
+                ..UNDER_DATA.notes
+            },
             noun: "connection source subnet",
             ..UNDER_DATA
         },
@@ -277,10 +335,16 @@ pub static ADNS: TenantApi = TenantApi {
                 "rule",
             ]),
             refs: &[IdRef::id("", "profile_id", "profiles")],
-            // A listing gives a directory group as `{id, value}`, and a
-            // request takes the value (`directory\group`).
-            from_listing: Some(dns_rule_listed),
-            whole_since: WHOLE_72,
+            content: Content {
+                // A listing gives a directory group as `{id, value}`, and a
+                // request takes the value (`directory\group`).
+                from_listing: Some(dns_rule_listed),
+                ..UNDER_DATA.content
+            },
+            notes: PlanNotes {
+                whole_since: WHOLE_72,
+                ..UNDER_DATA.notes
+            },
             sends: Some(&[
                 "name",
                 "description",
@@ -289,12 +353,18 @@ pub static ADNS: TenantApi = TenantApi {
                 "profile_id",
                 "rule",
             ]),
-            ranked: Some("priority"),
+            plan: PlanSpec {
+                ranked: Some("priority"),
+                ..UNDER_DATA.plan
+            },
             create_path: "/adns-resolver/v1/security-policy/rules",
             update_path: "/adns-resolver/v1/security-policy/rules",
             delete_path: "/adns-resolver/v1/security-policy/rules",
-            create_reply: Reply::Under("item"),
-            update_reply: Reply::Under("item"),
+            request: RequestSpec {
+                create_reply: Reply::Under("item"),
+                update_reply: Reply::Under("item"),
+                ..UNDER_DATA.request
+            },
             noun: "DNS security policy rule",
             ..UNDER_DATA
         },

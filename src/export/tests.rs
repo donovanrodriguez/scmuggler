@@ -6836,7 +6836,7 @@ mod predefined {
         for api in scope::TENANT_APIS {
             let dir = out.join(snapshot::tenant_dir(api.name));
             let mut locked: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-            for c in api.collections.iter().filter(|c| !c.lookup) {
+            for c in api.collections.iter().filter(|c| !c.list.lookup) {
                 let Some(items) = snapshot::read_collection_if_present(&dir, c.name).unwrap()
                 else {
                     continue;
@@ -6878,7 +6878,7 @@ mod predefined {
         for api in scope::TENANT_APIS {
             let dir = snapshot::tenant_dir(api.name);
             let mut locked: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-            for c in api.collections.iter().filter(|c| !c.lookup) {
+            for c in api.collections.iter().filter(|c| !c.list.lookup) {
                 let held = holds(&kept, &dir, c.name);
                 assert_eq!(held, holds(&out, &dir, c.name), "{}/{}", api.name, c.name);
                 if !held {
@@ -7669,7 +7669,7 @@ mod item_27 {
             let expected = expected.iter().filter(|f| f.0 == api.name).count();
             assert_eq!(asked.len(), expected, "{}", api.name);
             assert!(asked.iter().all(|r| r.method == crate::http::Method::Get));
-            for c in api.collections.iter().filter(|c| !c.lookup) {
+            for c in api.collections.iter().filter(|c| !c.list.lookup) {
                 let path = out.join(format!("tenant/{}/{}.yaml", api.name, c.name));
                 let text = read(&path);
                 assert!(!text.contains("example-secret-value"), "{text}");
@@ -7744,7 +7744,7 @@ mod item_27 {
         for api in &TENANT_APIS[ITEM_27..] {
             assert_eq!(t.api_requests(api.name).len(), 1, "{}", api.name);
             let entry = entry(&pulled.manifest, api.name);
-            let held = api.collections.iter().filter(|c| !c.lookup);
+            let held = api.collections.iter().filter(|c| !c.list.lookup);
             let all: Vec<String> = held.map(|c| c.name.to_string()).collect();
             assert_eq!(entry.collections, all, "{}", api.name);
             assert_eq!(entry.unavailable, all, "{}", api.name);
@@ -7977,7 +7977,7 @@ mod item_27 {
         let below = api
             .collections
             .iter()
-            .filter(|c| c.within.is_some() || c.view_of.is_some());
+            .filter(|c| c.within.is_some() || c.links.view_of.is_some());
         assert_eq!(
             t.api_requests("sdwan").len(),
             api.collections.len() - below.count()

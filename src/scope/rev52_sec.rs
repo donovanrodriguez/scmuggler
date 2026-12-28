@@ -30,7 +30,7 @@ fn rev52_sec_a_stored_form_at_a_tenant_level_secret_path_is_still_a_secret() {
     let mut checked = 0;
     for api in TENANT_APIS {
         for c in api.collections {
-            for path in c.secrets.iter().filter(|p| !p.contains(['*', '@'])) {
+            for path in c.secret.paths.iter().filter(|p| !p.contains(['*', '@'])) {
                 // The control: a typed text there is a secret.
                 if !c.has_secret(&at(path, Value::from("typed by hand"))) {
                     continue;

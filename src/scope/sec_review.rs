@@ -29,7 +29,7 @@ fn sec_review_a_profile_with_only_a_pkcs12_bundle_counts_as_holding_a_secret() {
 #[test]
 fn rev65_mut_a_null_secret_blocks_every_profile_that_does_not_use_the_made_secret_alone() {
     let c = crate::sdwan::SDWAN.collection("ipsecprofiles").unwrap();
-    let new = c.new_secret.expect("the profiles have a secret to make");
+    let new = c.secret.new.expect("the profiles have a secret to make");
     let psk = json!({"name": "p", "authentication": {"type": "psk", "secret": null}});
     assert!(new.applies(&psk));
     assert!(!c.secret_blocks(&psk, true) && !c.secret_blocks(&psk, false));
@@ -63,14 +63,17 @@ fn rev65_mut_a_null_secret_blocks_every_profile_that_does_not_use_the_made_secre
 fn rev65_mut_a_secret_url_blocks_an_object_that_uses_a_made_secret() {
     let c = TenantCollection {
         name: "made",
-        secrets: &["auth.secret"],
-        secret_urls: &["url"],
-        new_secret: Some(NewSecret {
-            path: "auth.secret",
-            when: ("auth.type", "psk"),
-            base64: false,
-            others: &[],
-        }),
+        secret: SecretSpec {
+            paths: &["auth.secret"],
+            urls: &["url"],
+            new: Some(NewSecret {
+                path: "auth.secret",
+                when: ("auth.type", "psk"),
+                base64: false,
+                others: &[],
+            }),
+            ..PLAIN.secret
+        },
         ..PLAIN
     };
     let plain = json!({"name": "p", "url": "https://host.example/list",
@@ -109,8 +112,11 @@ fn rev67_mut_serial_numbers_and_a_log_receiver_never_come_from_the_file() {
 fn rev67_mut_bug_a_path_below_a_list_of_objects_is_kept_out_too() {
     let c = TenantCollection {
         name: "made",
-        secrets: &["servers.token"],
-        not_given: &["servers.token"],
+        secret: SecretSpec {
+            paths: &["servers.token"],
+            not_given: &["servers.token"],
+            ..PLAIN.secret
+        },
         ..PLAIN
     };
     assert!(!c.may_be_given("servers[a].token"));

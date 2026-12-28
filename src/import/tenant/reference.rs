@@ -43,7 +43,7 @@ pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &W
     }
     let missing = c.referenced(wanted).into_iter().find(|(reference, name)| {
         // The parent of a folder has a check of its own below.
-        if reference.to == c.name && c.parent_key.is_some() {
+        if reference.to == c.name && c.content.parent_key.is_some() {
             return false;
         }
         // `names` holds what the tenant has and what this plan
@@ -72,6 +72,7 @@ pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &W
         return Err(Stop::Skip);
     }
     let parent = c
+        .content
         .parent_key
         .filter(|_| change.kind == Kind::Create)
         .and_then(|key| wanted.get(key))
@@ -126,22 +127,22 @@ pub(super) fn effects(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &Value) 
             shown.join(", ")
         ));
     }
-    if !c.opens.is_empty() {
+    if !c.notes.opens.is_empty() {
         st.notes.push(format!(
             "{label}: this {verb} changes {}; check it before applying (the {verb} stays \
              planned)",
-            c.opens
+            c.notes.opens
         ));
     }
-    if change.kind == Kind::Create && !c.side_effect.is_empty() {
+    if change.kind == Kind::Create && !c.notes.side_effect.is_empty() {
         st.notes.push(format!(
             "{label}: this create {} (the create stays planned)",
-            c.side_effect
+            c.notes.side_effect
         ));
     }
     // An object that an object of another collection lists: the
     // update request may not carry that membership.
-    if let (Kind::Update, Some(m)) = (change.kind, c.membership) {
+    if let (Kind::Update, Some(m)) = (change.kind, c.links.membership) {
         let by = api.collection(m.by);
         let listed = match by {
             Some(by) => Some(cx.listings.live(api, by)?),

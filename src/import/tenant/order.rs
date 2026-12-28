@@ -25,12 +25,12 @@ pub(super) fn write_order<'c, 'r>(
         .collect();
     let later = |ch: &TenantChange| {
         let flagged = |key| ch.wanted.and_then(|v| v.get(key)) == Some(&Value::Bool(true));
-        c.first.is_some_and(|key| !flagged(key))
+        c.plan.first.is_some_and(|key| !flagged(key))
     };
     let own_depth = own_depths(c, &mine);
     // One that takes a member another object gives up comes after it.
     let gains = |ch: &TenantChange| {
-        let Some((key, current)) = c.exclusive.zip(ch.current) else {
+        let Some((key, current)) = c.plan.exclusive.zip(ch.current) else {
             return false;
         };
         let had = strings(current.get(key));
@@ -40,7 +40,7 @@ pub(super) fn write_order<'c, 'r>(
     };
     order.sort_by_key(|(depth, ch)| {
         let own = own_depth.get(ch.name).copied().unwrap_or(0);
-        let rank = c.ranked.and_then(|key| ch.wanted?.get(key)?.as_u64());
+        let rank = c.plan.ranked.and_then(|key| ch.wanted?.get(key)?.as_u64());
         (*depth, gains(ch), later(ch), own, rank, ch.name)
     });
     mine = order.into_iter().map(|(_, ch)| ch).collect();
@@ -56,7 +56,7 @@ fn parent_depths<'r>(
     // An object is written after the one it names as its parent. The
     // depths are found once per object, and a loop of parents (which
     // the checks below refuse) ends the walk.
-    let parents: BTreeMap<&str, &str> = match c.parent_key {
+    let parents: BTreeMap<&str, &str> = match c.content.parent_key {
         Some(key) => mine
             .iter()
             .filter_map(|ch| Some((ch.name, ch.wanted?.get(key)?.as_str()?)))
@@ -103,7 +103,7 @@ fn own_depths<'r>(
     // them, at any depth. A loop ends the walk; the checks below leave
     // what it cannot order out.
     let mut own: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for ch in mine.iter().filter(|_| c.parent_key.is_none()) {
+    for ch in mine.iter().filter(|_| c.content.parent_key.is_none()) {
         let named = ch.wanted.map(|v| c.referenced(v)).unwrap_or_default();
         let names = named.into_iter().flat_map(|(r, name)| r.points(name));
         let names: Vec<&str> = names

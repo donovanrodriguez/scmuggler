@@ -3,7 +3,7 @@ use crate::json::json;
 
 fn upload(api: &str, c: &str) -> scope::Upload {
     let c = scope::api(api).unwrap().collection(c).unwrap();
-    c.upload.unwrap()
+    c.request.upload.unwrap()
 }
 
 /// RFC 2046 allows a boundary of 70 characters, and one that grows by

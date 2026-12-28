@@ -536,190 +536,40 @@ impl NewSecret {
     }
 }
 
-/// One tenant-level collection.
-#[derive(Debug)]
-pub struct TenantCollection {
-    /// Snapshot file name; unique within the API.
-    pub name: &'static str,
-    pub list_path: &'static str,
-    /// Key of the item array in a list response; empty when the answer is
-    /// the array itself.
-    pub list_key: &'static str,
-    /// The key of the object's name. A `.` walks into an object
-    /// (`destination.displayName`).
-    pub name_key: &'static str,
-    /// Empty when the listing gives no id.
-    pub id_key: &'static str,
-    /// Key of the revision counter the server keeps per object.
-    pub revision_key: Option<&'static str>,
-    /// True when a listing holds one item per stored revision of an object,
-    /// each with its own id. A snapshot keeps the highest revision.
-    pub every_revision_listed: bool,
-    /// Top-level keys the server assigns; a snapshot does not hold them and
-    /// a write does not send them. A key with a `.` is a path into the
-    /// item (an array on the way adds no part).
-    pub strip: &'static [&'static str],
-    pub refs: &'static [IdRef],
-    /// `POST <create_path>`.
-    pub create_path: &'static str,
-    /// `PUT <update_path>/<id>`.
-    pub update_path: &'static str,
-    /// `DELETE <delete_path>/<id>`.
-    pub delete_path: &'static str,
+/// When an update of a collection is sent among the operations of a plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewOrder {
+    /// With the other writes of its collection's rank.
+    WithWrites,
+    /// An update of this collection is sent after the deletes of the plan,
+    /// because it lists objects of a collection that comes before it and
+    /// must not leave out one that still exists.
+    AfterDeletes,
+    /// The API refuses the delete of an object that a list of this view
+    /// names (seen live for the rules of a NAT policy set). An update of
+    /// such a view is sent with the other writes, so before every delete,
+    /// and when the plan deletes an object the tenant's list names and
+    /// holds no update of the view (the viewed object goes too), an update
+    /// that takes those names out of the lists is sent right before the
+    /// deletes.
+    BeforeDeletes,
+}
+
+/// How a tenant-level collection is listed, besides its path, key, and paging.
+#[derive(Debug, Clone, Copy)]
+pub struct ListSpec {
+    /// Fixed query pairs of a list request.
+    pub query: &'static [(&'static str, &'static str)],
+    /// Request headers every request of this collection carries (a
+    /// preview header the spec requires).
+    pub headers: &'static [(&'static str, &'static str)],
     /// When set, only the items for which it is true are config of this
     /// collection; the rest of a listing is left out. The folders listing
     /// also holds the tenant's devices (`folders::is_config_folder`).
     pub only: Option<fn(&Value) -> bool>,
-    /// An item is locked when one of these rules holds for it. A locked
-    /// item is exported and compared and never written, and neither is the
-    /// config inside it (a predefined snippet).
-    pub locked: &'static [Lock],
-    /// False when `import` never deletes an object of this collection. The
-    /// client then refuses a delete before anything is sent.
-    pub deletes: bool,
-    /// The fields that `GET <list_path>/<id>` has and the listing leaves
-    /// out (a folder's `description`). When the list is not empty each item
-    /// is read by id as well, and only these keys are taken from the answer.
-    pub detail: &'static [&'static str],
-    /// When set, the only top-level keys a snapshot keeps of an item. A key
-    /// the server adds later, or one that describes a device, then never
-    /// reaches a file.
-    pub keep: Option<&'static [&'static str]>,
-    /// Fields that hold names of objects of other collections of the API,
-    /// as a string or an array of strings: the field and the collection.
-    pub names: &'static [(&'static str, &'static str)],
-    /// A field that names an object of the same collection which must
-    /// exist first (a folder's `parent`).
-    pub parent_key: Option<&'static str>,
-    /// Fields an update may change. `None` means the whole object is
-    /// sent; with a list, a difference in any other field is noted and
-    /// not written (a folder is never moved or renamed).
-    pub updates: Option<&'static [&'static str]>,
-    /// The keys a create or update sends. `None` means every key the
-    /// canonical object has.
-    pub sends: Option<&'static [&'static str]>,
-    /// What one object is called in a note (`folder`, `snippet`).
-    pub noun: &'static str,
-    /// True for the collection whose objects are the config folders. Its
-    /// names follow a `--map-folder` rename.
-    pub is_folders: bool,
-    /// The list shape when it differs from the API's.
-    pub paging: Option<Paging>,
-    /// Fixed query pairs of a list request.
-    pub query: &'static [(&'static str, &'static str)],
-    /// Paths of fields that hold a secret, written as in
-    /// `client::Collection::secrets`. A snapshot holds the placeholder
-    /// there, and an object with a value at one is never written.
-    pub secrets: &'static [&'static str],
-    /// Keys that hold, at any depth, the server id of another object (a
-    /// data profile, an EDM dataset). Such an id means nothing in another
-    /// tenant, so an object with a value under one is written only into the
-    /// tenant it was exported from.
-    pub id_keys: &'static [&'static str],
-    pub id_shape: IdShape,
-    /// False when `import` never creates an object of this collection.
-    pub creates: bool,
-    /// False when `import` never updates an object of this collection.
-    pub changes: bool,
-    /// Why some write is never planned; part of the note.
-    pub reason: &'static str,
-    /// The keys an update sends when they differ from `sends`.
-    pub update_sends: Option<&'static [&'static str]>,
-    /// A create or update sends an array of the one object.
-    pub wrap: bool,
-    /// How an update names its object (`PUT <update_path>...`).
-    pub update_at: At,
-    /// How a delete names its object (`DELETE <delete_path>...`).
-    pub delete_at: At,
-    pub create_reply: Reply,
-    pub update_reply: Reply,
-    /// The response header of `GET <list_path>/<id>` whose value an update
-    /// sends back in a request header of the same name.
-    pub etag: Option<&'static str>,
-    /// Two items of one name are one object when their canonical forms are
-    /// equal (a subnet listed once per network segment).
-    pub same_name_twice: bool,
-    /// A `parent_key` value that names no listed item names the top of the
-    /// tree, which every tenant names differently; it is removed.
-    pub top_parent: bool,
-    pub id_names: &'static [IdName],
-    /// Keys whose values identify an object together with its name, for a
-    /// collection whose names repeat (a posture check per platform).
-    pub key_also: &'static [&'static str],
-    /// Ids of other objects this collection's objects hold, which a delete
-    /// of such an object must not leave dangling.
-    pub id_links: &'static [IdLink],
     /// Items the server keeps after a delete (`status: deleted`): they are
     /// no config and are left out.
     pub archived: Option<fn(&Value) -> bool>,
-    /// A key that holds the id of the tenant (service group) an item
-    /// belongs to. An item of another one gets `INHERITED_FROM`.
-    pub tenant_key: Option<&'static str>,
-    /// Values a write grants that deserve a note: a path (an array on the
-    /// way adds no part) and the start of a string value there.
-    pub grants: &'static [(&'static str, &'static str)],
-    /// A listed flag that says the object has a secret the listing leaves
-    /// out (`has_password`), and the path of that secret. The flag is
-    /// removed, and a snapshot holds the placeholder at the path when the
-    /// flag was set, so the object is never written.
-    pub secret_flags: &'static [(&'static str, &'static str)],
-    /// `Some` for a secret the API never gives out and refuses a new
-    /// object without (seen live for the pre-shared key of a Prisma SD-WAN
-    /// IPsec profile): a create gets a fresh one, which an apply writes to
-    /// the passwords file. An update leaves the key as the tenant has it.
-    pub new_secret: Option<NewSecret>,
-    /// The method of an update request.
-    pub update_verb: Verb,
-    /// A key whose listed value is an object and whose request value is
-    /// one field of that object (a language as `{code, name}` and as its
-    /// code): the key and the field. A snapshot holds the field's value.
-    /// An array of such objects becomes an array of the field's values.
-    pub flatten: &'static [(&'static str, &'static str)],
-    /// Request headers every request of this collection carries (a
-    /// preview header the spec requires).
-    pub headers: &'static [(&'static str, &'static str)],
-    /// A key of the stored object that an update must send back with the
-    /// object's id (`_etag`). The object is read by id right before the
-    /// update, and the body is that object without its other `_` keys,
-    /// with the keys a write sends replaced by the snapshot's.
-    pub body_etag: Option<&'static str>,
-    /// A create must hold every attribute the API lists for an object of
-    /// the collection (Prisma SD-WAN answers HTTP 400 for a body that
-    /// lacks one, seen live). Before a create the client lists the
-    /// collection and adds the keys of a listed object that the body
-    /// lacks: `false` for a lock flag, `null` for any other.
-    pub whole_schema: bool,
-    /// True when the server makes objects of this collection itself, with
-    /// the object they belong to (the default hub cluster of a site, its
-    /// ciphers). A create first looks whether the server made one under
-    /// the name and then updates that one.
-    pub server_made: bool,
-    /// Lists whose order says nothing (a path like one of `refs`): the API
-    /// gives them in another order each time (seen live), so a snapshot
-    /// sorts them.
-    pub sets: &'static [&'static str],
-    /// The object is written as a form with a file (`Upload`).
-    pub upload: Option<Upload>,
-    /// The key that takes the text of `GET <list_path>/<id>/<segment>`:
-    /// the segment and the key (a certificate the listing only names).
-    pub download: Option<(&'static str, &'static str)>,
-    /// Attributes a create sends as `null` when the body lacks them: the
-    /// API refuses a create without them, and a snapshot does not hold
-    /// them (they name devices, or the listing never shows them).
-    pub create_nulls: &'static [&'static str],
-    /// Keys an update adds: the id of the object this one belongs to, or
-    /// of the tenant service group.
-    pub update_adds: &'static [(&'static str, Added)],
-    /// The flag of the objects that are written before the others of the
-    /// collection (the default cluster of a hub holds every spoke until
-    /// its update gives them up).
-    pub first: Option<&'static str>,
-    /// Changes a listed item before its ids become names, for an answer
-    /// whose form differs from the request's in more than keys.
-    pub from_listing: Option<fn(&mut Value)>,
-    /// Turns the body with its references filled in into what the request
-    /// takes.
-    pub to_request: Option<fn(&mut Value)>,
     /// Makes the items of this collection from the listing (the order of a
     /// policy from the list of its rules). An answer it cannot read is an
     /// error, never an empty listing.
@@ -731,62 +581,131 @@ pub struct TenantCollection {
     /// parameter that takes one, and the collection before this one that
     /// holds them.
     pub asks_for: Option<(&'static str, &'static str)>,
-    pub kind: Option<Kind>,
-    /// The method of a create request.
-    pub create_verb: Verb,
-    /// A delete is a `PUT` to the delete path with the body this gives for
-    /// the id (a member is taken out of a group).
-    pub delete_put: Option<fn(&str) -> Value>,
-    /// Secrets the API never lists: the placeholder is put at each path
-    /// whose object is there, so that the value is asked for in the file
-    /// of missing secrets.
-    pub unlisted_secrets: &'static [&'static str],
-    /// Keys an update takes from the tenant's own listing right before it
-    /// is sent: a snapshot leaves them out (they name devices), and the
-    /// request would remove them.
-    pub carried: &'static [&'static str],
-    /// The files objects of this collection name by an id.
-    pub assets: &'static [Asset],
-    /// Fixed query pairs of a create and an update.
-    pub write_query: &'static [(&'static str, &'static str)],
-    /// The key a request holds the id of the parent under, next to the one
-    /// in its path.
-    pub parent_in_body: Option<&'static str>,
-    /// The key whose text goes into the create path in place of `{named}`
-    /// and not into the body.
-    pub path_name: Option<&'static str>,
-    /// Keys an update sends as `null` when the tenant holds a value and the
-    /// snapshot none: without the key the API leaves the value.
-    pub update_nulls: &'static [&'static str],
-    /// What an object that only the tenant changed goes back to (the tags
-    /// and the classification of an application of the vendor's).
-    pub reset: Option<fn(&Value) -> Value>,
-    /// The number that gives the order of the objects: they are written
-    /// in that order, because the request inserts one at its number.
-    pub ranked: Option<&'static str>,
-    /// Names of objects of another API that the request must find: a path
-    /// to each and `<api>:<collection>`. That API is written first, and an
-    /// object that names one the tenant will not have is left out.
-    pub needs: &'static [(&'static str, &'static str)],
-    /// A list whose members belong to one object of the collection at a
-    /// time (the spokes of a hub): an object that gets a member is written
-    /// after the ones that give one up.
-    pub exclusive: Option<&'static str>,
-    /// The flag of an object that every place has and that is changed and
-    /// never deleted (the default cluster of a hub, the baseline rule of a
-    /// browser policy).
-    pub standing: Option<&'static str>,
-    /// The first version whose exports hold objects of this collection
-    /// whole. An older snapshot lacks a part of them (or holds ids in place
-    /// of names), so it is neither compared nor imported.
-    pub whole_since: (u32, u32),
+    /// For `Paging::Offset`: the `total` of an answer may count the items of
+    /// that page alone (the spec of the Device Security network segments
+    /// says "returned"). When the first page is full and its total equals
+    /// its item count, the listing goes on to a short page, and a later
+    /// total must equal that page's count or the first total.
+    pub page_total: bool,
+    /// True for a collection that no tenant was seen to answer although its
+    /// API was (the config below a Prisma SD-WAN site, built from the
+    /// spec). A listing of it that fails for a reason other than the
+    /// connection, the token, or the rate limit, or that scmuggler cannot
+    /// read, is left out of the snapshot with a warning and does not fail
+    /// the export of everything else, as for an API with `unseen`.
+    pub unseen: bool,
+    /// True for a collection that is listed only for the ids and names of
+    /// its objects, so that another collection's references to them can be
+    /// names in a snapshot (a catalog of thousands of application
+    /// definitions). It has no snapshot file, is not in the manifest, is
+    /// not compared, and is never written. A name two of its objects share
+    /// stands for neither.
+    pub lookup: bool,
+}
+
+/// What is read of an object besides its listing: the answer by id and a download.
+#[derive(Debug, Clone, Copy)]
+pub struct DetailSpec {
+    /// The fields that `GET <list_path>/<id>` has and the listing leaves
+    /// out (a folder's `description`). When the list is not empty each item
+    /// is read by id as well, and only these keys are taken from the answer.
+    pub keys: &'static [&'static str],
+    /// The path the answer by id is read from for `detail` (`GET
+    /// <detail_path>/<id>`), when it is not the list path (a rule of a
+    /// browser policy is listed with the policy and read below `rules`).
+    pub path: &'static str,
+    /// When set, only an item whose key holds this value is read by id (a
+    /// browser policy lists rules and sections, and only a rule has an
+    /// answer with a scope).
+    pub when: Option<(&'static str, &'static str)>,
+    /// The key the answer by id holds the object under (`item` for the
+    /// resolver).
+    pub under: Option<&'static str>,
+    /// A list inside the answer by id that the API gives in pages (the
+    /// FQDNs of a resolver custom FQDN list); see `DetailPages`.
+    pub pages: Option<DetailPages>,
     /// With `detail`: only the items that are not locked are read by id
     /// (a predefined posture check is kept as listed).
-    pub detail_unlocked: bool,
+    pub unlocked: bool,
+    /// The key that takes the text of `GET <list_path>/<id>/<segment>`:
+    /// the segment and the key (a certificate the listing only names).
+    pub download: Option<(&'static str, &'static str)>,
+}
+
+/// What identifies an object, besides its name key, its id key, and `key_also`.
+#[derive(Debug, Clone, Copy)]
+pub struct Identity {
+    pub id_shape: IdShape,
+    /// Key of the revision counter the server keeps per object.
+    pub revision_key: Option<&'static str>,
+    /// True when a listing holds one item per stored revision of an object,
+    /// each with its own id. A snapshot keeps the highest revision.
+    pub every_revision_listed: bool,
+    /// Two items of one name are one object when their canonical forms are
+    /// equal (a subnet listed once per network segment).
+    pub same_name_twice: bool,
+    /// A key that holds the id of the tenant (service group) an item
+    /// belongs to. An item of another one gets `INHERITED_FROM`.
+    pub tenant_key: Option<&'static str>,
+    /// True for the collection whose objects are the config folders. Its
+    /// names follow a `--map-folder` rename.
+    pub is_folders: bool,
+}
+
+/// How a listed object becomes its snapshot form, besides `keep` and `strip`.
+#[derive(Debug, Clone, Copy)]
+pub struct Content {
+    /// The only keys kept inside the object under a top-level key, for an
+    /// object the server may fill with more than the spec lists.
+    pub keep_in: &'static [(&'static str, &'static [&'static str])],
+    /// The only keys kept of an item whose `key` holds one of `values`
+    /// (see `KeepBy`); every other item keeps what `keep` says.
+    pub keep_by: Option<KeepBy>,
+    /// Lists whose order says nothing (a path like one of `refs`): the API
+    /// gives them in another order each time (seen live), so a snapshot
+    /// sorts them.
+    pub sets: &'static [&'static str],
+    /// A key whose listed value is an object and whose request value is
+    /// one field of that object (a language as `{code, name}` and as its
+    /// code): the key and the field. A snapshot holds the field's value.
+    /// An array of such objects becomes an array of the field's values.
+    pub flatten: &'static [(&'static str, &'static str)],
+    /// Changes a listed item before its ids become names, for an answer
+    /// whose form differs from the request's in more than keys.
+    pub from_listing: Option<fn(&mut Value)>,
+    /// A `parent_key` value that names no listed item names the top of the
+    /// tree, which every tenant names differently; it is removed.
+    pub top_parent: bool,
+    /// A field that names an object of the same collection which must
+    /// exist first (a folder's `parent`).
+    pub parent_key: Option<&'static str>,
+}
+
+/// The secrets the objects of a tenant-level collection hold.
+#[derive(Debug, Clone, Copy)]
+pub struct SecretSpec {
+    /// Paths of fields that hold a secret, written as in
+    /// `client::Collection::secrets`. A snapshot holds the placeholder
+    /// there, and an object with a value at one is never written.
+    pub paths: &'static [&'static str],
     /// Paths of URLs. A URL with user info (`https://user:password@host`)
     /// is a secret: a snapshot holds the placeholder in its place, and the
     /// object is never written.
-    pub secret_urls: &'static [&'static str],
+    pub urls: &'static [&'static str],
+    /// A listed flag that says the object has a secret the listing leaves
+    /// out (`has_password`), and the path of that secret. The flag is
+    /// removed, and a snapshot holds the placeholder at the path when the
+    /// flag was set, so the object is never written.
+    pub flags: &'static [(&'static str, &'static str)],
+    /// An object of secret flags and the path of a secret: when the object
+    /// still holds a flag that is set after the known `secret_flags` were
+    /// read, the placeholder goes to that path, so a flag this version
+    /// does not know also keeps the object from being written.
+    pub flag_objects: &'static [(&'static str, &'static str)],
+    /// Secrets the API never lists: the placeholder is put at each path
+    /// whose object is there, so that the value is asked for in the file
+    /// of missing secrets.
+    pub unlisted: &'static [&'static str],
     /// Paths among `secrets` that hold no secret of the config and are
     /// there to stay out of every snapshot (the serial numbers of devices).
     /// A snapshot holds the placeholder there also when it keeps secrets.
@@ -795,27 +714,29 @@ pub struct TenantCollection {
     /// (where logs are sent) and so never comes from the file of missing
     /// secrets, where the plan could not show it.
     pub not_given: &'static [&'static str],
-    /// The only keys kept inside the object under a top-level key, for an
-    /// object the server may fill with more than the spec lists.
-    pub keep_in: &'static [(&'static str, &'static [&'static str])],
-    /// An object of secret flags and the path of a secret: when the object
-    /// still holds a flag that is set after the known `secret_flags` were
-    /// read, the placeholder goes to that path, so a flag this version
-    /// does not know also keeps the object from being written.
-    pub secret_flag_objects: &'static [(&'static str, &'static str)],
-    /// What a write of this collection opens (who can reach an
-    /// application): a planned create or update gets a note with it.
-    pub opens: &'static str,
-    /// Set for a collection whose objects belong to an object of another
-    /// collection, and whose paths hold that object's id (see `Within`).
-    pub within: Option<Within>,
-    /// True for a collection that is listed only for the ids and names of
-    /// its objects, so that another collection's references to them can be
-    /// names in a snapshot (a catalog of thousands of application
-    /// definitions). It has no snapshot file, is not in the manifest, is
-    /// not compared, and is never written. A name two of its objects share
-    /// stands for neither.
-    pub lookup: bool,
+    /// `Some` for a secret the API never gives out and refuses a new
+    /// object without (seen live for the pre-shared key of a Prisma SD-WAN
+    /// IPsec profile): a create gets a fresh one, which an apply writes to
+    /// the passwords file. An update leaves the key as the tenant has it.
+    pub new: Option<NewSecret>,
+}
+
+/// What an object names of other collections, besides `refs`, `names`, and `within`.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkSpec {
+    /// Keys that hold, at any depth, the server id of another object (a
+    /// data profile, an EDM dataset). Such an id means nothing in another
+    /// tenant, so an object with a value under one is written only into the
+    /// tenant it was exported from.
+    pub id_keys: &'static [&'static str],
+    pub id_names: &'static [IdName],
+    /// Ids of other objects this collection's objects hold, which a delete
+    /// of such an object must not leave dangling.
+    pub id_links: &'static [IdLink],
+    /// Names of objects of another API that the request must find: a path
+    /// to each and `<api>:<collection>`. That API is written first, and an
+    /// object that names one the tenant will not have is left out.
+    pub needs: &'static [(&'static str, &'static str)],
     /// Set for a second view of the objects of another collection: the
     /// same listing path and the same ids, with other keys kept (the rule
     /// order of a policy set, which can be written only after the rules
@@ -823,18 +744,88 @@ pub struct TenantCollection {
     /// updated by the id of the object of that collection, which the plan
     /// may create; it is never created or deleted through the view.
     pub view_of: Option<&'static str>,
-    /// An update of this collection is sent after the deletes of the plan,
-    /// because it lists objects of a collection that comes before it and
-    /// must not leave out one that still exists.
-    pub after_deletes: bool,
-    /// The API refuses the delete of an object that a list of this view
-    /// names (seen live for the rules of a NAT policy set). An update of
-    /// such a view is sent with the other writes, so before every delete,
-    /// and when the plan deletes an object the tenant's list names and
-    /// holds no update of the view (the viewed object goes too), an update
-    /// that takes those names out of the lists is sent right before the
-    /// deletes. Never set together with `after_deletes`.
-    pub blocks_deletes: bool,
+    /// An update of an object that an object of another collection lists
+    /// gets a note (see `Membership`).
+    pub membership: Option<Membership>,
+    /// An object is never written when everything it holds under a key is
+    /// an object of another collection with a given value (see
+    /// `MemberLock`).
+    pub member_lock: Option<MemberLock>,
+}
+
+/// Which writes the API takes for the collection.
+#[derive(Debug, Clone, Copy)]
+pub struct Verbs {
+    /// False when `import` never creates an object of this collection.
+    pub creates: bool,
+    /// False when `import` never updates an object of this collection.
+    pub changes: bool,
+    /// False when `import` never deletes an object of this collection. The
+    /// client then refuses a delete before anything is sent.
+    pub deletes: bool,
+    /// Why some write is never planned; part of the note.
+    pub reason: &'static str,
+}
+
+/// How a write request is formed, besides its paths.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestSpec {
+    /// The method of a create request.
+    pub create_verb: Verb,
+    /// The method of an update request.
+    pub update_verb: Verb,
+    /// How an update names its object (`PUT <update_path>...`).
+    pub update_at: At,
+    /// How a delete names its object (`DELETE <delete_path>...`).
+    pub delete_at: At,
+    pub create_reply: Reply,
+    pub update_reply: Reply,
+    /// A create or update sends an array of the one object.
+    pub wrap: bool,
+    /// The response header of `GET <list_path>/<id>` whose value an update
+    /// sends back in a request header of the same name.
+    pub etag: Option<&'static str>,
+    /// A key of the stored object that an update must send back with the
+    /// object's id (`_etag`). The object is read by id right before the
+    /// update, and the body is that object without its other `_` keys,
+    /// with the keys a write sends replaced by the snapshot's.
+    pub body_etag: Option<&'static str>,
+    /// Fixed query pairs of a create and an update.
+    pub write_query: &'static [(&'static str, &'static str)],
+    /// The key a request holds the id of the parent under, next to the one
+    /// in its path.
+    pub parent_in_body: Option<&'static str>,
+    /// The key whose text goes into the create path in place of `{named}`
+    /// and not into the body.
+    pub path_name: Option<&'static str>,
+    pub kind: Option<Kind>,
+    /// The object is written as a form with a file (`Upload`).
+    pub upload: Option<Upload>,
+    /// The files objects of this collection name by an id.
+    pub assets: &'static [Asset],
+    /// Turns the body with its references filled in into what the request
+    /// takes.
+    pub to_request: Option<fn(&mut Value)>,
+    /// A delete is a `PUT` to the delete path with the body this gives for
+    /// the id (a member is taken out of a group).
+    pub delete_put: Option<fn(&str) -> Value>,
+    /// A create must hold every attribute the API lists for an object of
+    /// the collection (Prisma SD-WAN answers HTTP 400 for a body that
+    /// lacks one, seen live). Before a create the client lists the
+    /// collection and adds the keys of a listed object that the body
+    /// lacks: `false` for a lock flag, `null` for any other.
+    pub whole_schema: bool,
+}
+
+/// What the body of a write holds, besides `sends`.
+#[derive(Debug, Clone, Copy)]
+pub struct BodySpec {
+    /// The keys an update sends when they differ from `sends`.
+    pub update_sends: Option<&'static [&'static str]>,
+    /// Fields an update may change. `None` means the whole object is
+    /// sent; with a list, a difference in any other field is noted and
+    /// not written (a folder is never moved or renamed).
+    pub updates: Option<&'static [&'static str]>,
     /// Paths of values an update cannot change, written like a `refs` path
     /// (an array on the way adds no part), because the update request
     /// marks them read-only inside a key it does send (the `fqdn` of each
@@ -846,6 +837,63 @@ pub struct TenantCollection {
     /// in a write (seen live on 2026-12-25 for `ocr_enablement` of a DLP
     /// OCR setting, HTTP 400 `ocrEnablement must not be null`).
     pub update_needs: &'static [&'static str],
+    /// Keys an update sends as `null` when the tenant holds a value and the
+    /// snapshot none: without the key the API leaves the value.
+    pub update_nulls: &'static [&'static str],
+    /// Attributes a create sends as `null` when the body lacks them: the
+    /// API refuses a create without them, and a snapshot does not hold
+    /// them (they name devices, or the listing never shows them).
+    pub create_nulls: &'static [&'static str],
+    /// Keys an update adds: the id of the object this one belongs to, or
+    /// of the tenant service group.
+    pub update_adds: &'static [(&'static str, Added)],
+    /// Keys a write sends under another name than a listing gives them: a
+    /// path to the listed key and the name the request has for it. The
+    /// snapshot holds the listed name.
+    pub send_as: &'static [(&'static str, &'static str)],
+    /// Keys an update takes from the tenant's own listing right before it
+    /// is sent: a snapshot leaves them out (they name devices), and the
+    /// request would remove them.
+    pub carried: &'static [&'static str],
+}
+
+/// How the import planner treats the objects of the collection.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanSpec {
+    /// True when the server makes objects of this collection itself, with
+    /// the object they belong to (the default hub cluster of a site, its
+    /// ciphers). A create first looks whether the server made one under
+    /// the name and then updates that one.
+    pub server_made: bool,
+    /// The flag of the objects that are written before the others of the
+    /// collection (the default cluster of a hub holds every spoke until
+    /// its update gives them up).
+    pub first: Option<&'static str>,
+    /// A list whose members belong to one object of the collection at a
+    /// time (the spokes of a hub): an object that gets a member is written
+    /// after the ones that give one up.
+    pub exclusive: Option<&'static str>,
+    /// The flag of an object that every place has and that is changed and
+    /// never deleted (the default cluster of a hub, the baseline rule of a
+    /// browser policy).
+    pub standing: Option<&'static str>,
+    /// The number that gives the order of the objects: they are written
+    /// in that order, because the request inserts one at its number.
+    pub ranked: Option<&'static str>,
+    /// When an update of a view (`view_of`) is sent among the
+    /// operations of a plan.
+    pub order: ViewOrder,
+    /// What an object that only the tenant changed goes back to (the tags
+    /// and the classification of an application of the vendor's).
+    pub reset: Option<fn(&Value) -> Value>,
+}
+
+/// Texts of plan notes, and the version since which exports hold the objects whole.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanNotes {
+    /// What a write of this collection opens (who can reach an
+    /// application): a planned create or update gets a note with it.
+    pub opens: &'static str,
     /// What a plan with more than one delete of this collection is told,
     /// once (the vendor's guide asks for time between two deletes).
     pub many_deletes: &'static str,
@@ -856,47 +904,75 @@ pub struct TenantCollection {
     /// collection is told, once: an object under a new name is a delete
     /// and a create, and what that costs.
     pub no_rename: &'static str,
-    /// An object is never written when everything it holds under a key is
-    /// an object of another collection with a given value (see
-    /// `MemberLock`).
-    pub member_lock: Option<MemberLock>,
-    /// The only keys kept of an item whose `key` holds one of `values`
-    /// (see `KeepBy`); every other item keeps what `keep` says.
-    pub keep_by: Option<KeepBy>,
-    /// Keys a write sends under another name than a listing gives them: a
-    /// path to the listed key and the name the request has for it. The
-    /// snapshot holds the listed name.
-    pub send_as: &'static [(&'static str, &'static str)],
-    /// True for a collection that no tenant was seen to answer although its
-    /// API was (the config below a Prisma SD-WAN site, built from the
-    /// spec). A listing of it that fails for a reason other than the
-    /// connection, the token, or the rate limit, or that scmuggler cannot
-    /// read, is left out of the snapshot with a warning and does not fail
-    /// the export of everything else, as for an API with `unseen`.
-    pub unseen: bool,
-    /// The path the answer by id is read from for `detail` (`GET
-    /// <detail_path>/<id>`), when it is not the list path (a rule of a
-    /// browser policy is listed with the policy and read below `rules`).
-    pub detail_path: &'static str,
-    /// When set, only an item whose key holds this value is read by id (a
-    /// browser policy lists rules and sections, and only a rule has an
-    /// answer with a scope).
-    pub detail_when: Option<(&'static str, &'static str)>,
-    /// The key the answer by id holds the object under (`item` for the
-    /// resolver).
-    pub detail_under: Option<&'static str>,
-    /// A list inside the answer by id that the API gives in pages (the
-    /// FQDNs of a resolver custom FQDN list); see `DetailPages`.
-    pub detail_pages: Option<DetailPages>,
-    /// An update of an object that an object of another collection lists
-    /// gets a note (see `Membership`).
-    pub membership: Option<Membership>,
-    /// For `Paging::Offset`: the `total` of an answer may count the items of
-    /// that page alone (the spec of the Device Security network segments
-    /// says "returned"). When the first page is full and its total equals
-    /// its item count, the listing goes on to a short page, and a later
-    /// total must equal that page's count or the first total.
-    pub page_total: bool,
+    /// Values a write grants that deserve a note: a path (an array on the
+    /// way adds no part) and the start of a string value there.
+    pub grants: &'static [(&'static str, &'static str)],
+    /// The first version whose exports hold objects of this collection
+    /// whole. An older snapshot lacks a part of them (or holds ids in place
+    /// of names), so it is neither compared nor imported.
+    pub whole_since: (u32, u32),
+}
+
+/// One tenant-level collection.
+#[derive(Debug)]
+pub struct TenantCollection {
+    /// Snapshot file name; unique within the API.
+    pub name: &'static str,
+    pub list_path: &'static str,
+    /// Key of the item array in a list response; empty when the answer is
+    /// the array itself.
+    pub list_key: &'static str,
+    /// The list shape when it differs from the API's.
+    pub paging: Option<Paging>,
+    /// The key of the object's name. A `.` walks into an object
+    /// (`destination.displayName`).
+    pub name_key: &'static str,
+    /// Empty when the listing gives no id.
+    pub id_key: &'static str,
+    /// Keys whose values identify an object together with its name, for a
+    /// collection whose names repeat (a posture check per platform).
+    pub key_also: &'static [&'static str],
+    /// When set, the only top-level keys a snapshot keeps of an item. A key
+    /// the server adds later, or one that describes a device, then never
+    /// reaches a file.
+    pub keep: Option<&'static [&'static str]>,
+    /// Top-level keys the server assigns; a snapshot does not hold them and
+    /// a write does not send them. A key with a `.` is a path into the
+    /// item (an array on the way adds no part).
+    pub strip: &'static [&'static str],
+    pub refs: &'static [IdRef],
+    /// Fields that hold names of objects of other collections of the API,
+    /// as a string or an array of strings: the field and the collection.
+    pub names: &'static [(&'static str, &'static str)],
+    /// Set for a collection whose objects belong to an object of another
+    /// collection, and whose paths hold that object's id (see `Within`).
+    pub within: Option<Within>,
+    /// An item is locked when one of these rules holds for it. A locked
+    /// item is exported and compared and never written, and neither is the
+    /// config inside it (a predefined snippet).
+    pub locked: &'static [Lock],
+    /// The keys a create or update sends. `None` means every key the
+    /// canonical object has.
+    pub sends: Option<&'static [&'static str]>,
+    /// `POST <create_path>`.
+    pub create_path: &'static str,
+    /// `PUT <update_path>/<id>`.
+    pub update_path: &'static str,
+    /// `DELETE <delete_path>/<id>`.
+    pub delete_path: &'static str,
+    /// What one object is called in a note (`folder`, `snippet`).
+    pub noun: &'static str,
+    pub list: ListSpec,
+    pub detail: DetailSpec,
+    pub identity: Identity,
+    pub content: Content,
+    pub secret: SecretSpec,
+    pub links: LinkSpec,
+    pub allow: Verbs,
+    pub request: RequestSpec,
+    pub body: BodySpec,
+    pub plan: PlanSpec,
+    pub notes: PlanNotes,
 }
 
 /// The version since which the collections that item 71 made writable are
@@ -963,123 +1039,161 @@ pub enum Lock {
     Flag(&'static str),
 }
 
+impl TenantCollection {
+    /// True when an update of this collection is sent after the deletes
+    /// of the plan (`ViewOrder::AfterDeletes`).
+    pub const fn after_deletes(&self) -> bool {
+        matches!(self.plan.order, ViewOrder::AfterDeletes)
+    }
+
+    /// True when the API refuses the delete of an object that a list of
+    /// this view names (`ViewOrder::BeforeDeletes`).
+    pub const fn blocks_deletes(&self) -> bool {
+        matches!(self.plan.order, ViewOrder::BeforeDeletes)
+    }
+}
+
 /// The fields most collections leave at these values.
 pub(crate) const PLAIN: TenantCollection = TenantCollection {
     name: "",
     list_path: "",
     list_key: "",
+    paging: None,
     name_key: "name",
     id_key: "id",
-    revision_key: None,
-    every_revision_listed: false,
+    key_also: &[],
+    keep: None,
     strip: &[],
     refs: &[],
+    names: &[],
+    within: None,
+    locked: &[],
+    sends: None,
     create_path: "",
     update_path: "",
     delete_path: "",
-    only: None,
-    locked: &[],
-    deletes: true,
-    detail: &[],
-    keep: None,
-    names: &[],
-    parent_key: None,
-    updates: None,
-    sends: None,
     noun: "object",
-    is_folders: false,
-    paging: None,
-    query: &[],
-    secrets: &[],
-    id_keys: &[],
-    id_shape: IdShape::Uuid,
-    creates: true,
-    changes: true,
-    reason: "",
-    update_sends: None,
-    wrap: false,
-    update_at: At::IdInPath,
-    delete_at: At::IdInPath,
-    create_reply: Reply::Object,
-    update_reply: Reply::Object,
-    etag: None,
-    same_name_twice: false,
-    top_parent: false,
-    id_names: &[],
-    key_also: &[],
-    id_links: &[],
-    archived: None,
-    tenant_key: None,
-    grants: &[],
-    secret_flags: &[],
-    new_secret: None,
-    update_verb: Verb::Put,
-    flatten: &[],
-    headers: &[],
-    body_etag: None,
-    whole_schema: false,
-    server_made: false,
-    sets: &[],
-    upload: None,
-    download: None,
-    create_nulls: &[],
-    update_adds: &[],
-    first: None,
-    from_listing: None,
-    to_request: None,
-    gather: None,
-    reuse: None,
-    asks_for: None,
-    kind: None,
-    create_verb: Verb::Post,
-    delete_put: None,
-    unlisted_secrets: &[],
-    carried: &[],
-    assets: &[],
-    write_query: &[],
-    parent_in_body: None,
-    path_name: None,
-    update_nulls: &[],
-    reset: None,
-    ranked: None,
-    needs: &[],
-    exclusive: None,
-    standing: None,
-    whole_since: (0, 0),
-    detail_unlocked: false,
-    secret_urls: &[],
-    never_kept: &[],
-    not_given: &[],
-    keep_in: &[],
-    secret_flag_objects: &[],
-    opens: "",
-    within: None,
-    lookup: false,
-    view_of: None,
-    after_deletes: false,
-    blocks_deletes: false,
-    update_fixed: &[],
-    update_needs: &[],
-    many_deletes: "",
-    side_effect: "",
-    no_rename: "",
-    member_lock: None,
-    keep_by: None,
-    send_as: &[],
-    unseen: false,
-    detail_path: "",
-    detail_when: None,
-    detail_under: None,
-    detail_pages: None,
-    membership: None,
-    page_total: false,
+    list: ListSpec {
+        query: &[],
+        headers: &[],
+        only: None,
+        archived: None,
+        gather: None,
+        reuse: None,
+        asks_for: None,
+        page_total: false,
+        unseen: false,
+        lookup: false,
+    },
+    detail: DetailSpec {
+        keys: &[],
+        path: "",
+        when: None,
+        under: None,
+        pages: None,
+        unlocked: false,
+        download: None,
+    },
+    identity: Identity {
+        id_shape: IdShape::Uuid,
+        revision_key: None,
+        every_revision_listed: false,
+        same_name_twice: false,
+        tenant_key: None,
+        is_folders: false,
+    },
+    content: Content {
+        keep_in: &[],
+        keep_by: None,
+        sets: &[],
+        flatten: &[],
+        from_listing: None,
+        top_parent: false,
+        parent_key: None,
+    },
+    secret: SecretSpec {
+        paths: &[],
+        urls: &[],
+        flags: &[],
+        flag_objects: &[],
+        unlisted: &[],
+        never_kept: &[],
+        not_given: &[],
+        new: None,
+    },
+    links: LinkSpec {
+        id_keys: &[],
+        id_names: &[],
+        id_links: &[],
+        needs: &[],
+        view_of: None,
+        membership: None,
+        member_lock: None,
+    },
+    allow: Verbs {
+        creates: true,
+        changes: true,
+        deletes: true,
+        reason: "",
+    },
+    request: RequestSpec {
+        create_verb: Verb::Post,
+        update_verb: Verb::Put,
+        update_at: At::IdInPath,
+        delete_at: At::IdInPath,
+        create_reply: Reply::Object,
+        update_reply: Reply::Object,
+        wrap: false,
+        etag: None,
+        body_etag: None,
+        write_query: &[],
+        parent_in_body: None,
+        path_name: None,
+        kind: None,
+        upload: None,
+        assets: &[],
+        to_request: None,
+        delete_put: None,
+        whole_schema: false,
+    },
+    body: BodySpec {
+        update_sends: None,
+        updates: None,
+        update_fixed: &[],
+        update_needs: &[],
+        update_nulls: &[],
+        create_nulls: &[],
+        update_adds: &[],
+        send_as: &[],
+        carried: &[],
+    },
+    plan: PlanSpec {
+        server_made: false,
+        first: None,
+        exclusive: None,
+        standing: None,
+        ranked: None,
+        order: ViewOrder::WithWrites,
+        reset: None,
+    },
+    notes: PlanNotes {
+        opens: "",
+        many_deletes: "",
+        side_effect: "",
+        no_rename: "",
+        grants: &[],
+        whole_since: (0, 0),
+    },
 };
 
 /// A collection that is exported and compared and never written.
 pub(super) const READ_ONLY: TenantCollection = TenantCollection {
-    creates: false,
-    changes: false,
-    deletes: false,
+    allow: Verbs {
+        creates: false,
+        changes: false,
+        deletes: false,
+        ..PLAIN.allow
+    },
     ..PLAIN
 };
 
@@ -1089,7 +1203,10 @@ pub(crate) const OPTIONAL: &[u16] = &[403, 404];
 /// The key most collections of the APIs of item 27 list their items under.
 pub(super) const UNDER_DATA: TenantCollection = TenantCollection {
     list_key: "data",
-    id_shape: IdShape::Token,
+    identity: Identity {
+        id_shape: IdShape::Token,
+        ..PLAIN.identity
+    },
     ..PLAIN
 };
 

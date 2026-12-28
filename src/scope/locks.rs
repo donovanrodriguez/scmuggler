@@ -3,7 +3,7 @@ use super::*;
 impl TenantCollection {
     /// True when `v` belongs to this collection (see `only`).
     pub fn holds(&self, v: &Value) -> bool {
-        self.only.is_none_or(|config| config(v))
+        self.list.only.is_none_or(|config| config(v))
     }
 
     /// True when `v` is never written (see `locked`).
@@ -27,7 +27,7 @@ impl TenantCollection {
     /// never such content: the locked folders are the tree every other
     /// folder hangs from.
     pub fn ships(&self, v: &Value, locked_parents: &BTreeSet<String>) -> bool {
-        if self.is_folders {
+        if self.identity.is_folders {
             return false;
         }
         let parent = self.within.and_then(|within| v.get(within.key)?.as_str());
@@ -53,7 +53,7 @@ impl TenantCollection {
     /// else. For an object of such a collection that does not use that
     /// secret any other value at a secret path counts, a `null` too.
     pub fn secret_blocks(&self, v: &Value, create: bool) -> bool {
-        let uses_new = self.new_secret.filter(|new| new.applies(v));
+        let uses_new = self.secret.new.filter(|new| new.applies(v));
         let mut rest = v.clone();
         if let Some(new) = uses_new.filter(|new| new.made(v).is_some()) {
             if !create {
@@ -62,9 +62,9 @@ impl TenantCollection {
             new.set(&mut rest, Value::Null);
         }
         // The planner says what a `null` means for the other collections.
-        let null_is_none = uses_new.is_some() || self.new_secret.is_none();
+        let null_is_none = uses_new.is_some() || self.secret.new.is_none();
         self.secret_in_url(&rest)
-            || crate::snapshot::has_secret_value_where(&rest, self.secrets, &|at| {
+            || crate::snapshot::has_secret_value_where(&rest, self.secret.paths, &|at| {
                 !crate::snapshot::sendable_as_listed(at, null_is_none)
             })
     }
@@ -85,9 +85,10 @@ impl TenantCollection {
             }
         }
         !self
+            .secret
             .never_kept
             .iter()
-            .chain(self.not_given)
+            .chain(self.secret.not_given)
             .any(|kept_out| *kept_out == field || *kept_out == path)
     }
 
@@ -96,7 +97,7 @@ impl TenantCollection {
     /// there), which a create may carry.
     pub fn new_object_lacks_secret(&self, v: &Value) -> bool {
         self.secret_in_url(v)
-            || crate::snapshot::has_secret_value_where(v, self.secrets, &|at| {
+            || crate::snapshot::has_secret_value_where(v, self.secret.paths, &|at| {
                 !crate::snapshot::sendable_as_listed(at, true)
             })
     }
@@ -104,13 +105,13 @@ impl TenantCollection {
     /// As `has_secret`, without counting a secret in the plain form.
     pub fn has_secret_but_plain(&self, v: &Value) -> bool {
         self.secret_in_url(v)
-            || crate::snapshot::has_secret_value_where(v, self.secrets, &|at| {
+            || crate::snapshot::has_secret_value_where(v, self.secret.paths, &|at| {
                 !crate::snapshot::sendable_as_listed(at, false)
             })
     }
 
     fn secret_in_url(&self, v: &Value) -> bool {
-        self.secret_urls.iter().any(|path| {
+        self.secret.urls.iter().any(|path| {
             let path = parts(path);
             let Some((last, above)) = path.split_last() else {
                 return false;
@@ -127,14 +128,14 @@ impl TenantCollection {
 
     /// True when `v` has a value at one of the `secrets` paths.
     pub fn has_secret(&self, v: &Value) -> bool {
-        self.secret_in_url(v) || crate::snapshot::has_any_secret_value(v, self.secrets)
+        self.secret_in_url(v) || crate::snapshot::has_any_secret_value(v, self.secret.paths)
     }
 
     /// The values of `v` at the `grants` paths that start as they say,
     /// sorted and without repeats.
     pub fn granted(&self, v: &Value) -> Vec<String> {
         let mut out = Vec::new();
-        for (path, start) in self.grants {
+        for (path, start) in self.notes.grants {
             let mut found = Vec::new();
             let path = parts(path);
             let (last, above) = path.split_last().expect("a grant path is not empty");
@@ -163,7 +164,7 @@ impl TenantCollection {
     /// service group than `tsg` (see `tenant_key`): they get
     /// `INHERITED_FROM` with that group's id, which locks them.
     pub fn own_tenant(&self, raw: &mut [Value], tsg: &str) {
-        let Some(key) = self.tenant_key else {
+        let Some(key) = self.identity.tenant_key else {
             return;
         };
         for item in raw.iter_mut() {
@@ -181,14 +182,15 @@ impl TenantCollection {
     /// True for an object that is never deleted because every place has
     /// one (`standing`).
     pub fn stands(&self, v: &Value) -> bool {
-        self.standing
+        self.plan
+            .standing
             .is_some_and(|key| v.get(key) == Some(&Value::Bool(true)))
     }
 
     /// True when a key that is there to stay out of snapshots holds
     /// something else than the placeholder (typed by hand).
     pub fn holds_never_kept(&self, v: &Value) -> bool {
-        crate::snapshot::has_secret_value_where(v, self.never_kept, &|at| {
+        crate::snapshot::has_secret_value_where(v, self.secret.never_kept, &|at| {
             !matches!(at, Value::Null) && at.as_str() != Some(crate::snapshot::SECRET_PLACEHOLDER)
         })
     }
@@ -201,7 +203,7 @@ impl TenantCollection {
         v: &Value,
         field_of: &dyn Fn(&str, &str, &str) -> Option<String>,
     ) -> bool {
-        let Some(lock) = self.member_lock else {
+        let Some(lock) = self.links.member_lock else {
             return false;
         };
         let members = swap_values(RefForm::Id, v.get(lock.key));

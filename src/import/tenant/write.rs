@@ -72,7 +72,7 @@ impl<'c, 'r> Writing<'c, 'r> {
             _ => "update",
         };
         let snippets = api.name == scope::SETUP.name && c.name == scope::SETUP_SNIPPETS;
-        let viewed = c.view_of.filter(|_| change.kind == Kind::Create);
+        let viewed = c.links.view_of.filter(|_| change.kind == Kind::Create);
         Writing {
             api,
             c,
@@ -137,7 +137,7 @@ impl CollectionWrites<'_> {
         if w.viewed.is_some() {
             return;
         }
-        if w.c.is_folders {
+        if w.c.identity.is_folders {
             self.planned_folders
                 .insert(name.trim().to_ascii_lowercase());
         }
@@ -158,7 +158,7 @@ pub(super) fn plan_writes<'c, 'r>(
     let mut names = cx.held[c.name].clone().unwrap_or_default();
     let deleted = changes
         .iter()
-        .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind == Kind::Delete && c.deletes);
+        .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind == Kind::Delete && c.allow.deletes);
     for change in deleted {
         names.remove(change.name);
     }
@@ -301,7 +301,7 @@ fn emit<'c, 'r>(
         ));
     }
     // What the request holds besides the body the plan prints.
-    if matches!(op, Op::Create { .. }) && c.whole_schema {
+    if matches!(op, Op::Create { .. }) && c.request.whole_schema {
         st.plan.info.push(format!(
             "{label}: the request also carries, as `null`, every other attribute the \
              tenant lists for an object of this family (a lock flag as `false`), \
@@ -323,7 +323,7 @@ fn emit<'c, 'r>(
             renamed.join(", ")
         ));
     }
-    match (c.after_deletes, c.ranked) {
+    match (c.after_deletes(), c.plan.ranked) {
         (true, _) => st.plan.late.push(op),
         // Behind the deletes of its own collection, which move the
         // numbers too, and before those of what it names.

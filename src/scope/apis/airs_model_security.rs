@@ -65,11 +65,17 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
             list_key: "security_groups",
             id_key: "uuid",
             strip: &["uuid", "tsg_id", "created_at", "updated_at"],
-            archived: Some(is_tombstone),
+            list: ListSpec {
+                archived: Some(is_tombstone),
+                ..UNDER_DATA.list
+            },
             keep: Some(&["name", "description", "source_type", "artifact_type"]),
             sends: Some(&["name", "description", "source_type"]),
-            // The update request takes a name and a description alone.
-            update_sends: Some(&["name", "description"]),
+            body: BodySpec {
+                // The update request takes a name and a description alone.
+                update_sends: Some(&["name", "description"]),
+                ..UNDER_DATA.body
+            },
             create_path: AIMS_GROUPS,
             update_path: AIMS_GROUPS,
             delete_path: AIMS_GROUPS,
@@ -81,6 +87,7 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
             list_path: AIMS_SUPPLY_CHAIN,
             list_key: "supply_chain_security_groups",
             id_key: "uuid",
+
             // The member groups are only in the answer by id. Their rule
             // count, state, and version change on their own.
             strip: &[
@@ -96,14 +103,20 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
                 "skill_security_groups.state",
                 "skill_security_groups.version",
             ],
-            archived: Some(is_tombstone),
+            list: ListSpec {
+                archived: Some(is_tombstone),
+                ..UNDER_DATA.list
+            },
             keep: Some(&[
                 "name",
                 "description",
                 "model_security_groups",
                 "skill_security_groups",
             ]),
-            detail: &["model_security_groups", "skill_security_groups"],
+            detail: DetailSpec {
+                keys: &["model_security_groups", "skill_security_groups"],
+                ..UNDER_DATA.detail
+            },
             refs: &[
                 IdRef::id(
                     "model_security_groups",
@@ -120,7 +133,10 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
             create_path: AIMS_SUPPLY_CHAIN,
             update_path: AIMS_SUPPLY_CHAIN,
             delete_path: AIMS_SUPPLY_CHAIN,
-            update_verb: Verb::Patch,
+            request: RequestSpec {
+                update_verb: Verb::Patch,
+                ..UNDER_DATA.request
+            },
             noun: "supply chain security group",
             ..UNDER_DATA
         },
@@ -130,21 +146,30 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
             list_key: "custom_rules",
             id_key: "uuid",
             strip: &["uuid", "tsg_id", "created_at", "updated_at"],
-            archived: Some(is_archived_rule),
+            list: ListSpec {
+                archived: Some(is_archived_rule),
+                ..UNDER_DATA.list
+            },
             keep: Some(AIMS_RULE_KEYS),
             sends: Some(AIMS_RULE_KEYS),
-            update_sends: Some(&[
-                "name",
-                "description",
-                "condition",
-                "remediation_message",
-                "rule_action",
-                "violation_message",
-            ]),
+            body: BodySpec {
+                update_sends: Some(&[
+                    "name",
+                    "description",
+                    "condition",
+                    "remediation_message",
+                    "rule_action",
+                    "violation_message",
+                ]),
+                ..UNDER_DATA.body
+            },
             create_path: AIMS_CUSTOM_RULES,
             update_path: AIMS_CUSTOM_RULES,
-            deletes: false,
-            reason: "the API archives a custom rule and has no delete request",
+            allow: Verbs {
+                deletes: false,
+                reason: "the API archives a custom rule and has no delete request",
+                ..UNDER_DATA.allow
+            },
             noun: "custom rule",
             ..UNDER_DATA
         },
@@ -164,12 +189,18 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
             names: &[("custom_rule", "custom-rules"), ("name", "security-groups")],
             refs: &[IdRef::id("", "name", "security-groups")],
             sends: Some(&["name", "rule_state"]),
-            to_request: Some(assignment_request),
+            request: RequestSpec {
+                to_request: Some(assignment_request),
+                create_reply: Reply::Results,
+                ..UNDER_DATA.request
+            },
             create_path: AIMS_ASSIGNMENTS,
             delete_path: AIMS_ASSIGNMENTS,
-            create_reply: Reply::Results,
-            changes: false,
-            reason: "the state of an assigned rule is the one of its rule instance",
+            allow: Verbs {
+                changes: false,
+                reason: "the state of an assigned rule is the one of its rule instance",
+                ..UNDER_DATA.allow
+            },
             noun: "custom rule assignment",
             ..UNDER_DATA
         },
@@ -191,21 +222,34 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
                 "state",
                 "field_values",
             ]),
-            flatten: &[("rule", "name"), ("custom_rule", "name")],
+            content: Content {
+                flatten: &[("rule", "name"), ("custom_rule", "name")],
+                ..UNDER_DATA.content
+            },
             within: Some(Within {
                 parent: "security-groups",
                 key: "security_group",
             }),
             names: &[("security_group", "security-groups")],
+
             // The API makes an instance with its group, or with the
             // assignment of a custom rule, so it is only changed.
             sends: Some(&["state", "field_values"]),
-            parent_in_body: Some("security_group_uuid"),
+            request: RequestSpec {
+                parent_in_body: Some("security_group_uuid"),
+                ..UNDER_DATA.request
+            },
             update_path: "/aims/mgmt/v1/security-groups/{parent}/rule-instances",
             create_path: "/aims/mgmt/v1/security-groups/{parent}/rule-instances",
-            server_made: true,
-            deletes: false,
-            reason: "a rule instance goes with its security group",
+            plan: PlanSpec {
+                server_made: true,
+                ..UNDER_DATA.plan
+            },
+            allow: Verbs {
+                deletes: false,
+                reason: "a rule instance goes with its security group",
+                ..UNDER_DATA.allow
+            },
             noun: "rule instance",
             ..UNDER_DATA
         },

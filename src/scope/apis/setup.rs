@@ -63,15 +63,21 @@ pub static SETUP: TenantApi = TenantApi {
         TenantCollection {
             name: "labels",
             list_path: LABELS_PATH,
-            to_request: Some(label_request),
+            request: RequestSpec {
+                to_request: Some(label_request),
+                ..PLAIN.request
+            },
             list_key: "data",
             strip: &["id"],
             keep: Some(&["name", "description"]),
             create_path: LABELS_PATH,
             update_path: LABELS_PATH,
-            // The API does not mark the labels a tenant comes with, so a
-            // label the snapshot lacks is left alone.
-            deletes: false,
+            allow: Verbs {
+                // The API does not mark the labels a tenant comes with, so a
+                // label the snapshot lacks is left alone.
+                deletes: false,
+                ..PLAIN.allow
+            },
             noun: "label",
             ..PLAIN
         },
@@ -79,18 +85,23 @@ pub static SETUP: TenantApi = TenantApi {
             name: SETUP_SNIPPETS,
             list_path: SNIPPETS_PATH,
             list_key: "data",
+
             // `folders` repeats what the folders say, and the other three
             // are set by the server.
             strip: &["id", "last_update", "created_in", "shared_in", "folders"],
             create_path: SNIPPETS_PATH,
             update_path: SNIPPETS_PATH,
+
             // A custom snippet is listed without a `type` (seen live), and
             // the spec's value for one is `custom`. Any other value locks.
             locked: &[
                 Lock::Other("type", &["custom"]),
                 Lock::In("name", &[PREDEFINED_SNIPPET]),
             ],
-            deletes: false,
+            allow: Verbs {
+                deletes: false,
+                ..PLAIN.allow
+            },
             keep: Some(&[
                 "name",
                 "display_name",
@@ -111,7 +122,11 @@ pub static SETUP: TenantApi = TenantApi {
             strip: &["id"],
             create_path: FOLDERS_PATH,
             update_path: FOLDERS_PATH,
-            only: Some(crate::folders::is_config_folder),
+            list: ListSpec {
+                only: Some(crate::folders::is_config_folder),
+                ..PLAIN.list
+            },
+
             // A cloud folder is part of Prisma Access, the root has no
             // parent, and three containers come with the tenant; none of
             // them is ever made or changed by an import.
@@ -120,8 +135,15 @@ pub static SETUP: TenantApi = TenantApi {
                 Lock::Empty("parent"),
                 Lock::In("name", DEFAULT_CONTAINERS),
             ],
-            deletes: false,
-            detail: &["description", "labels", "snippets"],
+            allow: Verbs {
+                deletes: false,
+                ..PLAIN.allow
+            },
+            detail: DetailSpec {
+                keys: &["description", "labels", "snippets"],
+                ..PLAIN.detail
+            },
+
             // The answer by id also has `children`, device data, and
             // timestamps, which are no config of the folder.
             keep: Some(&[
@@ -134,12 +156,24 @@ pub static SETUP: TenantApi = TenantApi {
                 "snippets",
             ]),
             names: &[("labels", "labels"), ("snippets", "snippets")],
-            parent_key: Some("parent"),
-            updates: Some(&["description", "labels", "snippets"]),
+            content: Content {
+                parent_key: Some("parent"),
+                ..PLAIN.content
+            },
+            body: BodySpec {
+                updates: Some(&["description", "labels", "snippets"]),
+                ..PLAIN.body
+            },
             sends: Some(&["name", "parent", "description", "labels", "snippets"]),
             noun: "folder",
-            is_folders: true,
-            to_request: Some(folder_request),
+            identity: Identity {
+                is_folders: true,
+                ..PLAIN.identity
+            },
+            request: RequestSpec {
+                to_request: Some(folder_request),
+                ..PLAIN.request
+            },
             ..PLAIN
         },
     ],

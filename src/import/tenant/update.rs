@@ -48,6 +48,7 @@ pub(super) fn against_current(
         // snapshot has none: the API has no request that takes
         // the value away again.
         let unset: Vec<&str> = c
+            .body
             .update_needs
             .iter()
             .copied()
@@ -65,7 +66,7 @@ pub(super) fn against_current(
         }
         // A key a create sends and an update does not cannot be
         // changed on an object that exists.
-        if let Some(changeable) = c.update_sends {
+        if let Some(changeable) = c.body.update_sends {
             let created = c.sent(w.sendable());
             let existing = c.sent(&theirs);
             let keys: BTreeSet<&String> = [&created, &existing]
@@ -88,7 +89,7 @@ pub(super) fn against_current(
                 ));
             }
         }
-        if c.updates.is_some() {
+        if c.body.updates.is_some() {
             *body = only_allowed(cx, st, w, current, &old);
         }
         // A part that was left as it is has its own note.
@@ -120,7 +121,7 @@ pub(super) fn against_current(
 /// them. Notes what is left as it is.
 fn only_allowed(cx: &ApiCx, st: &mut ApiState, w: &Writing, current: &Value, old: &Value) -> Value {
     let c = w.c;
-    let allowed = c.updates.unwrap_or_default();
+    let allowed = c.body.updates.unwrap_or_default();
     let wanted = w.wanted;
     let label = &w.label;
     let mut new = old.clone();

@@ -19983,7 +19983,7 @@ mod item_26 {
     /// (`TenantCollection::within`).
     fn asked(api: &str, collection: &str, edits: &[Edit]) -> usize {
         let found = scope::api(api).unwrap().collection(collection).unwrap();
-        if found.reuse.is_some() {
+        if found.list.reuse.is_some() {
             return 0;
         }
         let Some(within) = found.within else {
@@ -19998,8 +19998,9 @@ mod item_26 {
         });
         let listed = crate::json::parse(&listed).unwrap();
         // An object the export leaves out holds nothing that is listed.
-        let counts =
-            |item: &&Value| holder.holds(item) && !holder.archived.is_some_and(|gone| gone(item));
+        let counts = |item: &&Value| {
+            holder.holds(item) && !holder.list.archived.is_some_and(|gone| gone(item))
+        };
         let items = listed[holder.list_key].as_array();
         items.map_or(0, |items| items.iter().filter(counts).count())
     }
@@ -27006,7 +27007,7 @@ mod item_28 {
         let newer = api
             .collections
             .iter()
-            .filter(|c| c.within.is_some() || c.view_of.is_some());
+            .filter(|c| c.within.is_some() || c.links.view_of.is_some());
         for c in newer {
             let line = format!("      - {}\n", c.name);
             assert!(text.contains(&line), "{line}");
@@ -27225,7 +27226,7 @@ mod audit {
             collections: api
                 .collections
                 .iter()
-                .filter(|c| !c.lookup)
+                .filter(|c| !c.list.lookup)
                 .map(|c| c.name.to_string())
                 .collect(),
             unavailable: Vec::new(),
@@ -27235,7 +27236,7 @@ mod audit {
         for c in client::all_collections().filter(|c| m.may_hold(c.name)) {
             canonical.push(("All".to_string(), c.name, Vec::new()));
         }
-        for c in api.collections.iter().filter(|c| !c.lookup) {
+        for c in api.collections.iter().filter(|c| !c.list.lookup) {
             let items = files
                 .iter()
                 .find(|(n, _)| *n == c.name)

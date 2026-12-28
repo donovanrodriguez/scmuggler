@@ -164,7 +164,7 @@ impl ApiCx<'_> {
     pub(super) fn held_back(&self, c: &TenantCollection, name: &str) -> Option<&'static str> {
         let member_locked = &self.member_locked;
         let locked = member_locked.get(c.name).is_some_and(|n| n.contains(name));
-        c.member_lock.filter(|_| locked).map(|lock| lock.why)
+        c.links.member_lock.filter(|_| locked).map(|lock| lock.why)
     }
 
     /// True when the tenant holds the object now.
@@ -239,7 +239,10 @@ pub(super) fn folder_names(
     };
     let mut tenant_folder_names: BTreeSet<String> = ["All".to_string()].into();
     let setup = api.name == scope::SETUP.name;
-    let folders_of = scope::SETUP.collections.iter().find(|c| c.is_folders);
+    let folders_of = scope::SETUP
+        .collections
+        .iter()
+        .find(|c| c.identity.is_folders);
     if let (true, Some(c)) = (setup, folders_of) {
         for item in listings.live(&scope::SETUP, c)?.items() {
             tenant_folder_names.extend(c.name_of(item).map(str::to_string));
@@ -273,7 +276,7 @@ pub(super) fn holdings(
     // What the tenant holds now, by collection: `None` when it listed none.
     let mut held: BTreeMap<&'static str, Option<BTreeSet<String>>> = BTreeMap::new();
     for c in api.collections {
-        let names = match c.lookup {
+        let names = match c.list.lookup {
             // Such a collection has no file; the pull recorded its names.
             true => Some(
                 ids.tenant_objects(api.name, c.name)
@@ -348,7 +351,9 @@ pub(super) fn find_member_locked(
 ) -> Result<BTreeMap<&'static str, BTreeSet<String>>> {
     let mut member_locked: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
     for c in api.collections {
-        let Some(lock) = c.member_lock else { continue };
+        let Some(lock) = c.links.member_lock else {
+            continue;
+        };
         let Some(of) = api.collection(lock.of) else {
             continue;
         };
@@ -415,7 +420,7 @@ pub(super) fn usable_in(api: &TenantApi, ids: &IdMap, collection: &str, name: &s
     // are two objects (two entries of the browser's catalog), and a
     // reference by that name cannot say which one is meant.
     let ids_of: BTreeSet<&str> = listed.iter().map(|l| l.id.as_str()).collect();
-    if !c.every_revision_listed && ids_of.len() > 1 {
+    if !c.identity.every_revision_listed && ids_of.len() > 1 {
         return false;
     }
     listed.last().is_some_and(|l| c.usable_id(&l.id))
@@ -434,7 +439,7 @@ pub(super) fn two_of_a_name(
     let mut sides = sides.into_iter().flatten();
     let numbered = |v: &Value| v.get(scope::COPY).is_some();
     let to_copy = |v: &Value| {
-        c.id_names.iter().any(|n| {
+        c.links.id_names.iter().any(|n| {
             let name = v.get(n.into).and_then(Value::as_str);
             name.is_some_and(|name| scope::without_copy(name) != name)
         })

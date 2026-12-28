@@ -436,10 +436,10 @@ struct Rules {
 /// paths its secret flags stand for, and what an update carries from the
 /// tenant's listing (serial numbers of firewalls).
 fn tenant_paths(c: &crate::scope::TenantCollection) -> impl Iterator<Item = &'static str> {
-    let flagged = c.secret_flags.iter().map(|(_, path)| *path);
-    let objects = c.secret_flag_objects.iter().map(|(_, path)| *path);
-    let carried = c.carried.iter().copied();
-    let secrets = c.secrets.iter().copied();
+    let flagged = c.secret.flags.iter().map(|(_, path)| *path);
+    let objects = c.secret.flag_objects.iter().map(|(_, path)| *path);
+    let carried = c.body.carried.iter().copied();
+    let secrets = c.secret.paths.iter().copied();
     secrets.chain(flagged).chain(objects).chain(carried)
 }
 
@@ -1964,9 +1964,9 @@ mod sec_review {
         }
         for api in crate::scope::TENANT_APIS {
             for c in api.collections {
-                let flagged = c.secret_flags.iter().map(|(_, path)| path);
-                let objects = c.secret_flag_objects.iter().map(|(_, path)| path);
-                for path in c.secrets.iter().chain(flagged).chain(objects) {
+                let flagged = c.secret.flags.iter().map(|(_, path)| path);
+                let objects = c.secret.flag_objects.iter().map(|(_, path)| path);
+                for path in c.secret.paths.iter().chain(flagged).chain(objects) {
                     if hidden(&at(path, SECRET)).to_string().contains(SECRET) {
                         escaped.push(format!("{}/{}: {path}", api.name, c.name));
                     }

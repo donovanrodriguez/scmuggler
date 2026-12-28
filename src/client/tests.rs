@@ -7405,7 +7405,7 @@ mod item_20 {
     #[test]
     fn a_delete_in_the_setup_api_is_refused_before_anything_is_sent() {
         for c in scope::SETUP.collections {
-            assert!(!c.deletes && c.delete_path.is_empty(), "{}", c.name);
+            assert!(!c.allow.deletes && c.delete_path.is_empty(), "{}", c.name);
             let t = FakeTransport::default();
             let err = client(&t, 200)
                 .tenant_delete(&scope::SETUP, c, UUID_A, "a")
@@ -9236,19 +9236,20 @@ mod item_27 {
         for api in &scope::TENANT_APIS[scope::ITEM_27..] {
             for coll in api.collections {
                 let body = json!({"name": "x"});
-                if !coll.creates {
+                if !coll.allow.creates {
                     let err = c.tenant_create(api, coll, &body).unwrap_err();
                     assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
                 }
-                if !coll.changes {
+                if !coll.allow.changes {
                     let err = c.tenant_update(api, coll, "id-1", "x", &body).unwrap_err();
                     assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
                 }
-                if !coll.deletes {
+                if !coll.allow.deletes {
                     let err = c.tenant_delete(api, coll, "id-1", "x").unwrap_err();
                     assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
                 }
-                if coll.changes && coll.uses_id() && coll.update_at != scope::At::Path {
+                if coll.allow.changes && coll.uses_id() && coll.request.update_at != scope::At::Path
+                {
                     let err = c.tenant_update(api, coll, "../x", "x", &body).unwrap_err();
                     assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
                 }
@@ -9399,7 +9400,10 @@ mod item_27 {
         let kept = adapters.canonicalize(vec![listed]).remove(0);
         assert!(
             kept.get("network_broker_channel_uuid").is_some()
-                || adapters.carried.contains(&"network_broker_channel_uuid"),
+                || adapters
+                    .body
+                    .carried
+                    .contains(&"network_broker_channel_uuid"),
             "{kept:?}"
         );
     }
@@ -9513,10 +9517,12 @@ mod item_27 {
             create_path: "/adns-resolver/v1/read-only",
             update_path: "/adns-resolver/v1/read-only",
             delete_path: "/adns-resolver/v1/read-only",
-            creates: false,
-            changes: false,
-            deletes: false,
-            reason: "made for a test",
+            allow: scope::Verbs {
+                creates: false,
+                changes: false,
+                deletes: false,
+                reason: "made for a test",
+            },
             noun: "read-only object",
             ..scope::PLAIN
         };
@@ -9875,7 +9881,7 @@ mod rev71_mut {
     /// The boundary depends on every part, and no part holds it.
     #[test]
     fn rev71_mut_no_part_of_a_form_holds_its_boundary() {
-        let upload = of(&DLP, "dictionaries").upload.unwrap();
+        let upload = of(&DLP, "dictionaries").request.upload.unwrap();
         let kind_of = |name: &str, word: &str| {
             let body = json!({"name": (name), "keywords": [(word)]});
             let (kind, form) = form_of(upload, &body).unwrap();
@@ -10545,7 +10551,7 @@ mod sec_review_1215 {
                 matches!(value, Value::Null | Value::Bool(false)),
                 "the fill copied a value: {key}: {value}"
             );
-            assert!(!apn.id_keys.contains(&key.as_str()), "{key}");
+            assert!(!apn.links.id_keys.contains(&key.as_str()), "{key}");
         }
         assert!(apn.holds_ids(&sent) == apn.holds_ids(&planned), "{sent}");
     }
@@ -11406,7 +11412,7 @@ mod rev72_mut {
     fn rev72_mut_a_collection_that_reuses_a_listing_comes_after_it() {
         for api in scope::TENANT_APIS {
             for (i, c) in api.collections.iter().enumerate() {
-                let Some(of) = c.reuse else { continue };
+                let Some(of) = c.list.reuse else { continue };
                 let at = api.collections.iter().position(|d| d.name == of);
                 assert!(at.is_some_and(|at| at < i), "{}/{}", api.name, c.name);
                 assert_eq!(

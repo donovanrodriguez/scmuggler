@@ -93,7 +93,7 @@ impl ScmClient {
                     | ClientError::TenantApiUnavailable {
                         status: 400 | 404, ..
                     }),
-                ) if c.unseen => {
+                ) if c.list.unseen => {
                     first_refusal.get_or_insert(e);
                     refused.push(name.clone());
                     if !answered && refused.len() >= REFUSALS_IN_A_ROW {
@@ -131,11 +131,11 @@ impl ScmClient {
         if self.workers.is_none() || parents.len() < 2 {
             return Ok(());
         }
-        if api.region_header.is_some() || !c.headers.is_empty() {
+        if api.region_header.is_some() || !c.list.headers.is_empty() {
             return Ok(());
         }
         let size = self.tenant_page_size.unwrap_or(api.page_size).to_string();
-        let mut query = c.query.to_vec();
+        let mut query = c.list.query.to_vec();
         match c.paging.unwrap_or(api.paging) {
             Paging::Whole | Paging::Object | Paging::Single { size: None, .. } => {}
             Paging::Single {
@@ -181,7 +181,7 @@ impl ScmClient {
                 let path = self.list_path_of(c);
                 let absent =
                     |status| api.absent(status) || (status == 401 && api.refused_token_is_absent());
-                let listed = self.list_paged_in(&path, c.query, &absent);
+                let listed = self.list_paged_in(&path, c.list.query, &absent);
                 self.page_size = usual;
                 listed
             }
@@ -265,7 +265,7 @@ impl ScmClient {
             } else if name.contains(',') {
                 let path = format!("{}/{}", c.list_path, crate::http::percent_encode(name));
                 self.list_parent = Some(path);
-                let body = self.tenant_page(api, c, c.query, false);
+                let body = self.tenant_page(api, c, c.list.query, false);
                 self.list_parent = None;
                 let body = match body {
                     Err(ClientError::Status { status: 404, .. }) => {
@@ -276,7 +276,7 @@ impl ScmClient {
                 };
                 (body["name"].as_str() == Some(name)).then(|| body["values"].clone())
             } else {
-                let mut query = c.query.to_vec();
+                let mut query = c.list.query.to_vec();
                 query.push((param, name));
                 let body = self.tenant_page(api, c, &query, false)?;
                 body["data"].get(name).cloned()
@@ -304,7 +304,7 @@ impl ScmClient {
         api: &TenantApi,
         c: &TenantCollection,
     ) -> Result<Vec<Value>, ClientError> {
-        let body = self.tenant_page(api, c, c.query, true)?;
+        let body = self.tenant_page(api, c, c.list.query, true)?;
         let Value::Object(mut fields) = body else {
             return Err(ClientError::InvalidJson {
                 method: Method::Get,
@@ -334,7 +334,7 @@ impl ScmClient {
         let path = c.list_path;
         let limit = self.tenant_page_size.unwrap_or(api.page_size);
         let shown = limit.to_string();
-        let mut query = c.query.to_vec();
+        let mut query = c.list.query.to_vec();
         if let Some(param) = size {
             query.push((param, shown.as_str()));
         }
@@ -412,7 +412,7 @@ impl ScmClient {
         let mut ids = std::collections::HashSet::new();
         for page_number in 0..self.max_pages {
             let shown = page_number.to_string();
-            let mut query = c.query.to_vec();
+            let mut query = c.list.query.to_vec();
             query.extend([("page", shown.as_str()), ("size", size.as_str())]);
             if !c.id_key.is_empty() {
                 query.push(("sort", sort.as_str()));
@@ -529,7 +529,7 @@ impl ScmClient {
         for _ in 0..self.max_pages {
             let offset = items.len();
             let off = offset.to_string();
-            let mut query = c.query.to_vec();
+            let mut query = c.list.query.to_vec();
             query.extend([(skip, off.as_str()), (limit, shown.as_str())]);
             let mut body = self.tenant_page(api, c, &query, offset == 0)?;
             let total = body.get("total").and_then(Value::as_u64).or_else(|| {
@@ -543,7 +543,7 @@ impl ScmClient {
             match (first_total, total) {
                 (None, Some(total)) => {
                     first_total = Some(total);
-                    per_page = c.page_total && page.len() == size && total == counted;
+                    per_page = c.list.page_total && page.len() == size && total == counted;
                 }
                 (Some(first), Some(total)) if per_page => {
                     if total != counted && total != first {
@@ -624,7 +624,7 @@ impl ScmClient {
         // The first page says how many items exist, when it says so.
         let mut total: Option<u64> = None;
         for _ in 0..self.max_pages {
-            let mut query = c.query.to_vec();
+            let mut query = c.list.query.to_vec();
             query.push(("limit", size.as_str()));
             if let Some(cursor) = &cursor {
                 query.push(("cursor", cursor.as_str()));
@@ -701,7 +701,7 @@ impl ScmClient {
         for _ in 0..self.max_pages {
             let offset = items.len();
             let off = offset.to_string();
-            let mut query = c.query.to_vec();
+            let mut query = c.list.query.to_vec();
             query.extend([("offset", off.as_str()), ("limit", limit.as_str())]);
             let mut body = self.tenant_page(api, c, &query, offset == 0)?;
             let pagination = body.get("pagination");
@@ -814,7 +814,7 @@ impl ScmClient {
         c: &TenantCollection,
         items: &mut [Value],
     ) -> Result<Vec<String>, ClientError> {
-        if let Some((segment, key)) = c.download {
+        if let Some((segment, key)) = c.detail.download {
             for item in items.iter_mut() {
                 let id = item.get(c.id_key).and_then(Value::as_str);
                 let Some(id) = id.and_then(|id| id_segment(c, id).ok()) else {
@@ -828,10 +828,10 @@ impl ScmClient {
                 }
             }
         }
-        if c.detail.is_empty() {
+        if c.detail.keys.is_empty() {
             return Ok(Vec::new());
         }
-        let first_query: Vec<(&str, String)> = match c.detail_pages {
+        let first_query: Vec<(&str, String)> = match c.detail.pages {
             Some(pages) => vec![
                 (pages.limit.0, pages.limit.1.to_string()),
                 (pages.offset, "0".to_string()),
@@ -851,7 +851,7 @@ impl ScmClient {
                     .and_then(|id| id_segment(c, id).ok());
                 // A folder the listing gives without an id keeps what the
                 // listing says of it; discovery reads the same listing.
-                if id.is_none() && c.is_folders {
+                if id.is_none() && c.identity.is_folders {
                     return Ok(None);
                 }
                 let id = id.ok_or_else(|| ClientError::InvalidJson {
@@ -861,10 +861,10 @@ impl ScmClient {
                         "item {i} has no `{}` of the form the collection's ids have, so it \
                              cannot be read by id for {}",
                         c.id_key,
-                        c.detail.join(", ")
+                        c.detail.keys.join(", ")
                     ),
                 })?;
-                let below = match c.detail_path {
+                let below = match c.detail.path {
                     "" => c.list_path,
                     path => path,
                 };
@@ -897,7 +897,7 @@ impl ScmClient {
             let resp = self.send_to(api.base_url, Method::Get, path, &borrowed, None)?;
             let detail = parse_body(Method::Get, path, &resp)?;
             c.merge_detail(item, detail).map_err(unreadable)?;
-            let Some(pages) = c.detail_pages else {
+            let Some(pages) = c.detail.pages else {
                 continue;
             };
             // The first page is in the item now. The pages after it are
@@ -1030,14 +1030,14 @@ impl ScmClient {
         parent: Option<&str>,
         body: &Value,
     ) -> Result<Option<Value>, ClientError> {
-        if !c.creates || c.create_path.is_empty() {
+        if !c.allow.creates || c.create_path.is_empty() {
             return Err(never(api, c, "creates"));
         }
         tenant_body(c, body, true)?;
         let path = placed(api, c, c.create_path, parent)?;
         let mut body = body.clone();
         let mut path = kinded(c, &path, Some(&mut body), "")?;
-        if let (Some(key), Some(fields)) = (c.path_name, body.as_object_mut()) {
+        if let (Some(key), Some(fields)) = (c.request.path_name, body.as_object_mut()) {
             let named = fields.remove(key);
             let named = named.as_ref().and_then(Value::as_str).unwrap_or("");
             if named.trim().is_empty() || !scope::is_path_name(named) {
@@ -1049,17 +1049,17 @@ impl ScmClient {
             path = path.replace(scope::NAMED, &crate::http::percent_encode(named));
         }
         if let Some(fields) = body.as_object_mut() {
-            for key in c.create_nulls {
+            for key in c.body.create_nulls {
                 fields.entry(key.to_string()).or_insert(Value::Null);
             }
         }
-        if c.whole_schema {
+        if c.request.whole_schema {
             self.fill_schema(api, c, parent, &mut body)?;
         }
         self.decode_given(c, &mut body);
         // A secret scmuggler made goes out in the encoding the request
         // wants; the plan and the passwords file hold the secret itself.
-        if let Some(new) = c.new_secret.filter(|new| new.base64) {
+        if let Some(new) = c.secret.new.filter(|new| new.base64) {
             let encoded = new
                 .made(&body)
                 .and_then(Value::as_str)
@@ -1077,20 +1077,27 @@ impl ScmClient {
         let sent = wrapped(c, body);
         let headers = self.headers_of(api, c)?;
         let base = api.base_url;
-        let trained = c.upload.is_some_and(|u| u.training.is_some());
+        let trained = c.request.upload.is_some_and(|u| u.training.is_some());
         // What is there before the create is never cleaned up after it.
         let before = match trained {
             true => self.ids_of(api, c, parent)?,
             false => BTreeSet::new(),
         };
-        self.uploading = c.upload;
-        let method = method_of(c.create_verb);
-        let resp = self.send_with(base, method, &path, c.write_query, Some(&sent), &headers);
+        self.uploading = c.request.upload;
+        let method = method_of(c.request.create_verb);
+        let resp = self.send_with(
+            base,
+            method,
+            &path,
+            c.request.write_query,
+            Some(&sent),
+            &headers,
+        );
         self.uploading = None;
         if trained && matches!(&resp, Err(ClientError::Status { status: 400, .. })) {
             self.drop_half_made(api, c, parent, &sent, &before);
         }
-        tenant_reply(c, c.create_reply, method, &path, &resp?)
+        tenant_reply(c, c.request.create_reply, method, &path, &resp?)
     }
 
     /// Uploads each file `body` names by its path (`scope::Asset`: where
@@ -1235,7 +1242,7 @@ impl ScmClient {
     /// server answer that quotes the request.
     fn decode_given(&mut self, c: &TenantCollection, body: &mut Value) {
         let mut given = false;
-        crate::snapshot::each_secret_mut(body, c.secrets, &[], &mut |_, value| {
+        crate::snapshot::each_secret_mut(body, c.secret.paths, &[], &mut |_, value| {
             let text = crate::snapshot::plain_text(value)?;
             given = true;
             Some(Value::from(text))
@@ -1258,7 +1265,7 @@ impl ScmClient {
         // The texts, and the credential parts of a URL among them.
         if given {
             self.also_hidden
-                .extend(crate::snapshot::secrets_to_hide(body, c.secrets));
+                .extend(crate::snapshot::secrets_to_hide(body, c.secret.paths));
         }
     }
 
@@ -1302,7 +1309,7 @@ impl ScmClient {
             // registry never sends); the plan says so in a note.
             let mut probe = json::Map::new();
             probe.insert(key.clone(), Value::Null);
-            if c.id_keys.contains(&key.as_str()) || c.has_secret(&Value::Object(probe)) {
+            if c.links.id_keys.contains(&key.as_str()) || c.has_secret(&Value::Object(probe)) {
                 continue;
             }
             let flag = c
@@ -1395,7 +1402,7 @@ impl ScmClient {
         name: &str,
         body: &Value,
     ) -> Result<Option<Value>, ClientError> {
-        if !c.changes || c.update_path.is_empty() {
+        if !c.allow.changes || c.update_path.is_empty() {
             return Err(never(api, c, "updates"));
         }
         tenant_body(c, body, false)?;
@@ -1403,16 +1410,16 @@ impl ScmClient {
         let list_path = placed(api, c, c.list_path, parent)?;
         let mut body = body.clone();
         let update_path = kinded(c, &update_path, Some(&mut body), name)?;
-        let (path, query, extra) = addressed(c, c.update_at, &update_path, id, name)?;
+        let (path, query, extra) = addressed(c, c.request.update_at, &update_path, id, name)?;
         if let (Some(extra), Some(fields)) = (extra, body.as_object_mut()) {
             fields.extend(extra);
         }
         if let (Some(key), Some(parent), Some(fields)) =
-            (c.parent_in_body, parent, body.as_object_mut())
+            (c.request.parent_in_body, parent, body.as_object_mut())
         {
             fields.insert(key.to_string(), Value::from(parent));
         }
-        if !c.carried.is_empty() {
+        if !c.body.carried.is_empty() {
             let listed = self.list_tenant_in(api, c, parent)?;
             let own = listed.iter().find(|v| {
                 c.paging == Some(scope::Paging::Object)
@@ -1422,11 +1429,11 @@ impl ScmClient {
                 return Err(ClientError::BadArgument(format!(
                     "the tenant no longer lists this {}, and the request needs its `{}`",
                     c.noun,
-                    c.carried.join("`, `")
+                    c.body.carried.join("`, `")
                 )));
             };
             if let Some(fields) = body.as_object_mut() {
-                for key in c.carried {
+                for key in c.body.carried {
                     if let Some(value) = own.get(key) {
                         // Serial numbers of firewalls, for one: no server
                         // answer that quotes them may show them.
@@ -1439,8 +1446,8 @@ impl ScmClient {
             }
         }
         let mut headers: Vec<(&str, String)> = self.headers_of(api, c)?;
-        if let Some(key) = c.body_etag {
-            let read = match c.update_at {
+        if let Some(key) = c.request.body_etag {
+            let read = match c.request.update_at {
                 At::Path => update_path.clone(),
                 _ => format!("{update_path}/{}", id_segment(c, id)?),
             };
@@ -1461,7 +1468,7 @@ impl ScmClient {
                     merged.insert(name.clone(), value.clone());
                 }
             }
-            for name in c.update_sends.or(c.sends).into_iter().flatten() {
+            for name in c.body.update_sends.or(c.sends).into_iter().flatten() {
                 merged.remove(*name);
             }
             c.carry_stripped(&stored, &mut body);
@@ -1470,10 +1477,10 @@ impl ScmClient {
             }
             merged.insert(key.to_string(), tag.clone());
             // An object named by its path has the id it was read with.
-            if c.update_at != At::Path {
+            if c.request.update_at != At::Path {
                 merged.insert(c.id_key.to_string(), Value::from(id));
             }
-            for (key, added) in c.update_adds {
+            for (key, added) in c.body.update_adds {
                 let value = match (added, parent) {
                     (scope::Added::Parent, Some(id)) => id.to_string(),
                     (scope::Added::Parent, None) => continue,
@@ -1486,7 +1493,7 @@ impl ScmClient {
         self.decode_given(c, &mut body);
         self.upload_assets(api, c, &mut body)?;
         let sent = wrapped(c, body.clone());
-        if let Some(header) = c.etag {
+        if let Some(header) = c.request.etag {
             let read = format!("{list_path}/{}", id_segment(c, id)?);
             let resp = self.send_to(api.base_url, Method::Get, &read, &[], None)?;
             let Some(tag) = resp.header(header).map(str::to_string) else {
@@ -1497,12 +1504,12 @@ impl ScmClient {
             headers.push((header, tag));
         }
         let mut query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        query.extend(c.write_query);
-        let method = method_of(c.update_verb);
-        self.uploading = c.upload.filter(|u| u.training.is_none());
+        query.extend(c.request.write_query);
+        let method = method_of(c.request.update_verb);
+        self.uploading = c.request.upload.filter(|u| u.training.is_none());
         let resp = self.send_with(api.base_url, method, &path, &query, Some(&sent), &headers);
         self.uploading = None;
-        tenant_reply(c, c.update_reply, method, &path, &resp?)
+        tenant_reply(c, c.request.update_reply, method, &path, &resp?)
     }
 
     /// Deletes an object of a tenant-level collection, named as
@@ -1532,19 +1539,19 @@ impl ScmClient {
         id: &str,
         name: &str,
     ) -> Result<(), ClientError> {
-        if !c.deletes || c.delete_path.is_empty() {
+        if !c.allow.deletes || c.delete_path.is_empty() {
             return Err(never(api, c, "deletes"));
         }
         let delete_path = placed(api, c, c.delete_path, parent)?;
         let delete_path = kinded(c, &delete_path, None, name)?;
-        if let Some(body_of) = c.delete_put {
+        if let Some(body_of) = c.request.delete_put {
             let body = body_of(id_segment(c, id)?);
             let headers = self.headers_of(api, c)?;
             let base = api.base_url;
             self.send_with(base, Method::Put, &delete_path, &[], Some(&body), &headers)?;
             return Ok(());
         }
-        let (path, query, body) = addressed(c, c.delete_at, &delete_path, id, name)?;
+        let (path, query, body) = addressed(c, c.request.delete_at, &delete_path, id, name)?;
         let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let body = body.map(Value::Object);
         let headers = self.headers_of(api, c)?;
@@ -1640,7 +1647,7 @@ fn kinded(
     body: Option<&mut Value>,
     name: &str,
 ) -> Result<String, ClientError> {
-    let Some(kind) = c.kind else {
+    let Some(kind) = c.request.kind else {
         return Ok(path.to_string());
     };
     let segment = kind.segment(body.as_deref(), name);
@@ -1816,7 +1823,7 @@ pub fn open_waiting_for_nobody(path: &std::path::Path) -> std::io::Result<std::f
 
 /// `body`, or an array of it for a collection whose writes send arrays.
 fn wrapped(c: &TenantCollection, body: Value) -> Value {
-    match c.wrap {
+    match c.request.wrap {
         true => Value::Array(vec![body]),
         false => body,
     }
@@ -1825,13 +1832,13 @@ fn wrapped(c: &TenantCollection, body: Value) -> Value {
 /// `id` as a path segment or body value, when it has the collection's
 /// id shape.
 fn id_segment<'a>(c: &TenantCollection, id: &'a str) -> Result<&'a str, ClientError> {
-    let good = match c.id_shape {
+    let good = match c.identity.id_shape {
         IdShape::Uuid => is_uuid(id),
         IdShape::Token => scope::is_token(id),
     };
     match good {
         true => Ok(id),
-        false => Err(ClientError::BadArgument(match c.id_shape {
+        false => Err(ClientError::BadArgument(match c.identity.id_shape {
             IdShape::Uuid => "the object id must be a UUID".to_string(),
             IdShape::Token => {
                 "the object id must be 1 to 128 letters, digits, `-`, `_`, and `.`".to_string()

@@ -134,29 +134,53 @@ const BROWSER_POLICY: TenantCollection = TenantCollection {
     key_also: &["type"],
     strip: &["id"],
     refs: browser::RULE_REFS,
-    from_listing: Some(browser::policy_listed),
-    to_request: Some(browser::policy_request),
-    kind: Some(browser::POLICY_KIND),
-    secret_urls: BROWSER_RULE_URLS,
-    id_keys: &[
-        "authProfileId",
-        "scanConfigurationId",
-        "allowedApplicationIds",
-        "backgroundImageId",
-        "browserIconId",
-        "companyLogoId",
-        "contentId",
-        "idpAppsProviderId",
-        "shortcutIconId",
-        "pacFileId",
-        "webAppIconId",
-    ],
-    assets: BROWSER_ASSETS,
-    detail_when: Some(("type", "Rule")),
-    standing: Some("isBaseline"),
-    update_nulls: &["description"],
-    whole_since: WHOLE_72,
-    update_verb: Verb::Patch,
+    content: Content {
+        from_listing: Some(browser::policy_listed),
+        ..UNDER_DATA.content
+    },
+    request: RequestSpec {
+        to_request: Some(browser::policy_request),
+        kind: Some(browser::POLICY_KIND),
+        assets: BROWSER_ASSETS,
+        update_verb: Verb::Patch,
+        ..UNDER_DATA.request
+    },
+    secret: SecretSpec {
+        urls: BROWSER_RULE_URLS,
+        ..UNDER_DATA.secret
+    },
+    links: LinkSpec {
+        id_keys: &[
+            "authProfileId",
+            "scanConfigurationId",
+            "allowedApplicationIds",
+            "backgroundImageId",
+            "browserIconId",
+            "companyLogoId",
+            "contentId",
+            "idpAppsProviderId",
+            "shortcutIconId",
+            "pacFileId",
+            "webAppIconId",
+        ],
+        ..UNDER_DATA.links
+    },
+    detail: DetailSpec {
+        when: Some(("type", "Rule")),
+        ..UNDER_DATA.detail
+    },
+    plan: PlanSpec {
+        standing: Some("isBaseline"),
+        ..UNDER_DATA.plan
+    },
+    body: BodySpec {
+        update_nulls: &["description"],
+        ..UNDER_DATA.body
+    },
+    notes: PlanNotes {
+        whole_since: WHOLE_72,
+        ..UNDER_DATA.notes
+    },
     noun: "policy rule or section",
     ..UNDER_DATA
 };
@@ -165,14 +189,26 @@ const BROWSER_POLICY: TenantCollection = TenantCollection {
 /// rule is in. The request must hold every rule and section but the
 /// baseline (seen live), so it is sent after the deletes.
 const BROWSER_ORDER: TenantCollection = TenantCollection {
-    gather: Some(browser::policy_order),
+    list: ListSpec {
+        gather: Some(browser::policy_order),
+        ..UNDER_DATA.list
+    },
     keep: Some(&["name", "positions"]),
     sends: Some(&["positions"]),
-    update_at: At::Path,
-    after_deletes: true,
-    creates: false,
-    deletes: false,
-    reason: "a policy has one order, which is only changed",
+    request: RequestSpec {
+        update_at: At::Path,
+        ..UNDER_DATA.request
+    },
+    plan: PlanSpec {
+        order: ViewOrder::AfterDeletes,
+        ..UNDER_DATA.plan
+    },
+    allow: Verbs {
+        creates: false,
+        deletes: false,
+        reason: "a policy has one order, which is only changed",
+        ..UNDER_DATA.allow
+    },
     noun: "policy order",
     ..UNDER_DATA
 };
@@ -207,14 +243,18 @@ pub static BROWSER: TenantApi = TenantApi {
             name: "user-groups",
             list_path: BROWSER_USER_GROUPS,
             strip: &["id", "lastUpdated", "createdAt"],
+
             // A group of the identity provider is not made here.
             locked: &[Lock::Other("provider", &["local"]), Lock::Empty("provider")],
             keep: Some(&["name", "provider"]),
             sends: Some(&["name"]),
             create_path: BROWSER_USER_GROUPS,
             delete_path: BROWSER_USER_GROUPS,
-            changes: false,
-            reason: "a group is only its name; its members are in user-group-members",
+            allow: Verbs {
+                changes: false,
+                reason: "a group is only its name; its members are in user-group-members",
+                ..UNDER_DATA.allow
+            },
             noun: "user group",
             ..UNDER_DATA
         },
@@ -225,11 +265,16 @@ pub static BROWSER: TenantApi = TenantApi {
             list_path: "/seb-api/v1/users",
             name_key: "email",
             keep: Some(&["email"]),
-            lookup: true,
-            creates: false,
-            changes: false,
-            deletes: false,
-            reason: "people come from the identity provider",
+            list: ListSpec {
+                lookup: true,
+                ..UNDER_DATA.list
+            },
+            allow: Verbs {
+                creates: false,
+                changes: false,
+                deletes: false,
+                reason: "people come from the identity provider",
+            },
             noun: "user",
             ..UNDER_DATA
         },
@@ -238,8 +283,11 @@ pub static BROWSER: TenantApi = TenantApi {
         TenantCollection {
             name: "user-group-members",
             list_path: "/seb-api/v1/user-groups/{parent}/members",
-            // The spec marks this listing as a preview that needs this.
-            headers: &[("x-prisma-browser-preview", "user-group-members")],
+            list: ListSpec {
+                // The spec marks this listing as a preview that needs this.
+                headers: &[("x-prisma-browser-preview", "user-group-members")],
+                ..UNDER_DATA.list
+            },
             name_key: "email",
             keep: Some(&["group", "email"]),
             sends: Some(&["email"]),
@@ -258,32 +306,47 @@ pub static BROWSER: TenantApi = TenantApi {
             }),
             key_also: &["group"],
             names: &[("group", "user-groups")],
-            to_request: Some(browser::member_added),
-            create_verb: Verb::Put,
+            request: RequestSpec {
+                to_request: Some(browser::member_added),
+                create_verb: Verb::Put,
+                delete_put: Some(browser::member_removed),
+                create_reply: Reply::Ignored,
+                ..UNDER_DATA.request
+            },
             create_path: "/seb-api/v1/user-groups/{parent}",
             delete_path: "/seb-api/v1/user-groups/{parent}",
-            delete_put: Some(browser::member_removed),
-            create_reply: Reply::Ignored,
-            changes: false,
-            reason: "a member is only its address",
+            allow: Verbs {
+                changes: false,
+                reason: "a member is only its address",
+                ..UNDER_DATA.allow
+            },
             noun: "group member",
             ..UNDER_DATA
         },
         TenantCollection {
             name: "tags",
             list_path: BROWSER_TAGS,
-            // The spec marks the tag requests as a preview that needs this.
-            headers: &[("x-prisma-browser-preview", "application-tags")],
+            list: ListSpec {
+                // The spec marks the tag requests as a preview that needs this.
+                headers: &[("x-prisma-browser-preview", "application-tags")],
+                ..UNDER_DATA.list
+            },
             strip: &["id"],
             keep: Some(&["name"]),
             sends: Some(&["name"]),
             create_path: BROWSER_TAGS,
             delete_path: BROWSER_TAGS,
-            changes: false,
-            reason: "an application tag is only its name, and scmuggler does not send the \
+            allow: Verbs {
+                changes: false,
+                reason: "an application tag is only its name, and scmuggler does not send the \
                      rename request",
-            no_rename: "a tag under another name is a delete and a create, which takes the \
+                ..UNDER_DATA.allow
+            },
+            notes: PlanNotes {
+                no_rename: "a tag under another name is a delete and a create, which takes the \
                         tag off the applications that carry it",
+                ..UNDER_DATA.notes
+            },
             noun: "application tag",
             ..UNDER_DATA
         },
@@ -291,13 +354,36 @@ pub static BROWSER: TenantApi = TenantApi {
             name: "applications",
             list_path: "/seb-api/v1/applications",
             strip: &["id", "metadata", "iconId"],
-            flatten: &[("tags", "id")],
+            content: Content {
+                flatten: &[("tags", "id")],
+                from_listing: Some(browser::application_listed),
+
+                // The catalog is the vendor's directory of applications, which
+                // changes on its own: an entry keeps only what a tenant sets on
+                // it and what a group needs to name it.
+                keep_by: Some(KeepBy {
+                    key: "type",
+                    values: &["catalog", "localdesktopcatalog"],
+                    keep: &["name", "type", "classification", "tags"],
+                }),
+                ..UNDER_DATA.content
+            },
             refs: &[IdRef::id("", "tags", "tags")],
-            from_listing: Some(browser::application_listed),
-            to_request: Some(browser::application_request),
-            update_nulls: &["category", "description", "domainSuffix"],
-            kind: Some(browser::APPLICATION_KIND),
-            whole_since: WHOLE_72,
+            request: RequestSpec {
+                to_request: Some(browser::application_request),
+                kind: Some(browser::APPLICATION_KIND),
+                update_verb: Verb::Patch,
+                ..UNDER_DATA.request
+            },
+            body: BodySpec {
+                update_nulls: &["category", "description", "domainSuffix"],
+                update_fixed: &["type"],
+                ..UNDER_DATA.body
+            },
+            notes: PlanNotes {
+                whole_since: WHOLE_72,
+                ..UNDER_DATA.notes
+            },
             keep: Some(&[
                 "name",
                 "description",
@@ -319,14 +405,7 @@ pub static BROWSER: TenantApi = TenantApi {
                 "tenant_condition_key",
                 "executables",
             ]),
-            // The catalog is the vendor's directory of applications, which
-            // changes on its own: an entry keeps only what a tenant sets on
-            // it and what a group needs to name it.
-            keep_by: Some(KeepBy {
-                key: "type",
-                values: &["catalog", "localdesktopcatalog"],
-                keep: &["name", "type", "classification", "tags"],
-            }),
+
             // The catalog types are the vendor's, read-only per the spec,
             // which names the four types a tenant can create. Any other
             // type is shipped content: it is never written and a snapshot
@@ -336,11 +415,17 @@ pub static BROWSER: TenantApi = TenantApi {
                 Lock::Other("type", BROWSER_OWN_APPLICATIONS),
                 Lock::Empty("type"),
             ],
-            // Two catalog entries can have one name (26 names on that
-            // tenant); they differ in their catalog and are kept as copies.
-            same_name_twice: true,
-            // A URL can carry user info, as the URL of a resolver EDL can.
-            secret_urls: &["urls", "primaryUrl", "address"],
+            identity: Identity {
+                // Two catalog entries can have one name (26 names on that
+                // tenant); they differ in their catalog and are kept as copies.
+                same_name_twice: true,
+                ..UNDER_DATA.identity
+            },
+            secret: SecretSpec {
+                // A URL can carry user info, as the URL of a resolver EDL can.
+                urls: &["urls", "primaryUrl", "address"],
+                ..UNDER_DATA.secret
+            },
             sends: Some(&[
                 "name",
                 "description",
@@ -360,11 +445,9 @@ pub static BROWSER: TenantApi = TenantApi {
                 "bypassRdsGatewayForLocalAddresses",
                 "executables",
             ]),
-            update_fixed: &["type"],
             create_path: "/seb-api/v1/applications/type/{kind}",
             update_path: "/seb-api/v1/applications/type/{kind}",
             delete_path: "/seb-api/v1/applications",
-            update_verb: Verb::Patch,
             noun: "application",
             ..UNDER_DATA
         },
@@ -372,23 +455,44 @@ pub static BROWSER: TenantApi = TenantApi {
         TenantCollection {
             name: "catalog-applications",
             list_path: "/seb-api/v1/applications",
-            reuse: Some("applications"),
-            reset: Some(browser::catalog_reset),
-            view_of: Some("applications"),
-            only: Some(browser::is_changed_catalog),
+            list: ListSpec {
+                reuse: Some("applications"),
+                only: Some(browser::is_changed_catalog),
+                ..UNDER_DATA.list
+            },
+            plan: PlanSpec {
+                reset: Some(browser::catalog_reset),
+                ..UNDER_DATA.plan
+            },
+            links: LinkSpec {
+                view_of: Some("applications"),
+                ..UNDER_DATA.links
+            },
             strip: &["id"],
-            flatten: &[("tags", "id")],
+            content: Content {
+                flatten: &[("tags", "id")],
+                ..UNDER_DATA.content
+            },
             refs: &[IdRef::id("", "tags", "tags")],
             keep: Some(&["name", "type", "classification", "tags"]),
             sends: Some(&["type", "classification", "tags"]),
-            to_request: Some(browser::application_request),
-            kind: Some(browser::APPLICATION_KIND),
-            same_name_twice: true,
+            request: RequestSpec {
+                to_request: Some(browser::application_request),
+                kind: Some(browser::APPLICATION_KIND),
+                update_verb: Verb::Patch,
+                ..UNDER_DATA.request
+            },
+            identity: Identity {
+                same_name_twice: true,
+                ..UNDER_DATA.identity
+            },
             update_path: "/seb-api/v1/applications/type/{kind}",
-            update_verb: Verb::Patch,
-            creates: false,
-            deletes: false,
-            reason: "the application belongs to the vendor's catalog",
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason: "the application belongs to the vendor's catalog",
+                ..UNDER_DATA.allow
+            },
             noun: "catalog application",
             ..UNDER_DATA
         },
@@ -396,28 +500,37 @@ pub static BROWSER: TenantApi = TenantApi {
             name: "application-groups",
             list_path: BROWSER_APP_GROUPS,
             strip: &["id", "metadata"],
-            // A listing gives `{id, name, type}` per application and a
-            // request takes the ids.
-            flatten: &[("applications", "id")],
+            content: Content {
+                // A listing gives `{id, name, type}` per application and a
+                // request takes the ids.
+                flatten: &[("applications", "id")],
+                ..UNDER_DATA.content
+            },
             refs: &[IdRef::id("", "applications", "applications")],
             keep: Some(&["name", "description", "applications"]),
             sends: Some(&["name", "description", "applications"]),
             create_path: BROWSER_APP_GROUPS,
             update_path: BROWSER_APP_GROUPS,
             delete_path: BROWSER_APP_GROUPS,
-            update_verb: Verb::Patch,
-            // The product ships two groups it manages itself, of catalog
-            // applications, whose membership cannot be edited (guide). No
-            // field marks them, so this rule stands in for one.
-            member_lock: Some(MemberLock {
-                key: "applications",
-                of: "applications",
-                field: "type",
-                open: BROWSER_OWN_APPLICATIONS,
-                why: "every application it holds is of the browser's catalog, as in the two \
+            request: RequestSpec {
+                update_verb: Verb::Patch,
+                ..UNDER_DATA.request
+            },
+            links: LinkSpec {
+                // The product ships two groups it manages itself, of catalog
+                // applications, whose membership cannot be edited (guide). No
+                // field marks them, so this rule stands in for one.
+                member_lock: Some(MemberLock {
+                    key: "applications",
+                    of: "applications",
+                    field: "type",
+                    open: BROWSER_OWN_APPLICATIONS,
+                    why: "every application it holds is of the browser's catalog, as in the two \
                       groups the product manages itself, which no field tells apart from a \
                       group someone made, so scmuggler never writes such a group",
-            }),
+                }),
+                ..UNDER_DATA.links
+            },
             noun: "application group",
             ..UNDER_DATA
         },
@@ -432,12 +545,15 @@ pub static BROWSER: TenantApi = TenantApi {
                 "createdAt",
                 "updatedAt",
             ],
-            // The serial numbers of devices are no config to copy.
-            secrets: &[
-                "attributes.serialNumber.serials",
-                "attributes.mobileDeviceManagement.systems.configurationValue",
-            ],
-            never_kept: &["attributes.serialNumber.serials"],
+            secret: SecretSpec {
+                // The serial numbers of devices are no config to copy.
+                paths: &[
+                    "attributes.serialNumber.serials",
+                    "attributes.mobileDeviceManagement.systems.configurationValue",
+                ],
+                never_kept: &["attributes.serialNumber.serials"],
+                ..UNDER_DATA.secret
+            },
             keep: Some(&["name", "platform", "attributes"]),
             sends: Some(&["name", "platform", "attributes"]),
             create_path: BROWSER_DEVICE_GROUPS,
@@ -457,17 +573,29 @@ pub static BROWSER: TenantApi = TenantApi {
             name_key: "displayName",
             strip: &["id", "status"],
             keep: Some(&["displayName", "type", "microsoft", "google"]),
-            // No answer holds the secret, so it comes from the file of missing
-            // secrets; nothing else of the two objects is kept.
-            keep_in: &[
-                ("microsoft", &["tenantId", "clientId", "clientSecret"]),
-                ("google", &["emailAddress", "serviceAccountKey"]),
-            ],
-            secrets: &["microsoft.clientSecret", "google.serviceAccountKey"],
-            whole_since: WHOLE_72,
-            unlisted_secrets: &["microsoft.clientSecret", "google.serviceAccountKey"],
+            content: Content {
+                // No answer holds the secret, so it comes from the file of missing
+                // secrets; nothing else of the two objects is kept.
+                keep_in: &[
+                    ("microsoft", &["tenantId", "clientId", "clientSecret"]),
+                    ("google", &["emailAddress", "serviceAccountKey"]),
+                ],
+                ..UNDER_DATA.content
+            },
+            secret: SecretSpec {
+                paths: &["microsoft.clientSecret", "google.serviceAccountKey"],
+                unlisted: &["microsoft.clientSecret", "google.serviceAccountKey"],
+                ..UNDER_DATA.secret
+            },
+            notes: PlanNotes {
+                whole_since: WHOLE_72,
+                ..UNDER_DATA.notes
+            },
             sends: Some(&["displayName", "type", "microsoft", "google"]),
-            update_sends: Some(&["microsoft", "google"]),
+            body: BodySpec {
+                update_sends: Some(&["microsoft", "google"]),
+                ..UNDER_DATA.body
+            },
             create_path: "/seb-api/v1/integrations/cloud-storage",
             update_path: "/seb-api/v1/integrations/cloud-storage",
             delete_path: "/seb-api/v1/integrations/cloud-storage",
@@ -478,8 +606,11 @@ pub static BROWSER: TenantApi = TenantApi {
             name: "sign-in-policy",
             list_path: "/seb-api/v1/policy/sign-in",
             keep: Some(browser_policy_keys!("action")),
-            detail: &["scope", "action"],
-            detail_path: "/seb-api/v1/policy/sign-in/rules",
+            detail: DetailSpec {
+                keys: &["scope", "action"],
+                path: "/seb-api/v1/policy/sign-in/rules",
+                ..BROWSER_POLICY.detail
+            },
             sends: Some(browser_policy_sends!("action")),
             create_path: "/seb-api/v1/policy/sign-in/{kind}",
             update_path: "/seb-api/v1/policy/sign-in/{kind}",
@@ -489,7 +620,10 @@ pub static BROWSER: TenantApi = TenantApi {
         TenantCollection {
             name: "sign-in-policy-order",
             list_path: "/seb-api/v1/policy/sign-in",
-            reuse: Some("sign-in-policy"),
+            list: ListSpec {
+                reuse: Some("sign-in-policy"),
+                ..BROWSER_ORDER.list
+            },
             refs: &[
                 IdRef::id("positions", "id", "sign-in-policy"),
                 IdRef::id("positions", "sectionId", "sign-in-policy"),
@@ -501,8 +635,11 @@ pub static BROWSER: TenantApi = TenantApi {
             name: "security-policy",
             list_path: "/seb-api/v1/policy/security",
             keep: Some(browser_policy_keys!("controls")),
-            detail: &["scope", "controls"],
-            detail_path: "/seb-api/v1/policy/security/rules",
+            detail: DetailSpec {
+                keys: &["scope", "controls"],
+                path: "/seb-api/v1/policy/security/rules",
+                ..BROWSER_POLICY.detail
+            },
             sends: Some(browser_policy_sends!("controls")),
             create_path: "/seb-api/v1/policy/security/{kind}",
             update_path: "/seb-api/v1/policy/security/{kind}",
@@ -512,7 +649,10 @@ pub static BROWSER: TenantApi = TenantApi {
         TenantCollection {
             name: "security-policy-order",
             list_path: "/seb-api/v1/policy/security",
-            reuse: Some("security-policy"),
+            list: ListSpec {
+                reuse: Some("security-policy"),
+                ..BROWSER_ORDER.list
+            },
             refs: &[
                 IdRef::id("positions", "id", "security-policy"),
                 IdRef::id("positions", "sectionId", "security-policy"),
@@ -532,17 +672,20 @@ pub static BROWSER: TenantApi = TenantApi {
                 "loginControls",
                 "tracking"
             )),
-            detail: &[
-                "scope",
-                "access",
-                "applications",
-                "authenticationState",
-                "dataControls",
-                "dlp",
-                "loginControls",
-                "tracking",
-            ],
-            detail_path: "/seb-api/v1/policy/access-and-data/rules",
+            detail: DetailSpec {
+                keys: &[
+                    "scope",
+                    "access",
+                    "applications",
+                    "authenticationState",
+                    "dataControls",
+                    "dlp",
+                    "loginControls",
+                    "tracking",
+                ],
+                path: "/seb-api/v1/policy/access-and-data/rules",
+                ..BROWSER_POLICY.detail
+            },
             sends: Some(browser_policy_sends!(
                 "access",
                 "applications",
@@ -555,13 +698,19 @@ pub static BROWSER: TenantApi = TenantApi {
             create_path: "/seb-api/v1/policy/access-and-data/{kind}",
             update_path: "/seb-api/v1/policy/access-and-data/{kind}",
             delete_path: "/seb-api/v1/policy/access-and-data/{kind}",
-            secrets: BROWSER_RULE_SECRETS,
+            secret: SecretSpec {
+                paths: BROWSER_RULE_SECRETS,
+                ..BROWSER_POLICY.secret
+            },
             ..BROWSER_POLICY
         },
         TenantCollection {
             name: "access-and-data-policy-order",
             list_path: "/seb-api/v1/policy/access-and-data",
-            reuse: Some("access-and-data-policy"),
+            list: ListSpec {
+                reuse: Some("access-and-data-policy"),
+                ..BROWSER_ORDER.list
+            },
             refs: &[
                 IdRef::id("positions", "id", "access-and-data-policy"),
                 IdRef::id("positions", "sectionId", "access-and-data-policy"),
@@ -573,19 +722,28 @@ pub static BROWSER: TenantApi = TenantApi {
             name: "customization-policy",
             list_path: "/seb-api/v1/policy/customization",
             keep: Some(browser_policy_keys!("controls")),
-            detail: &["scope", "controls"],
-            detail_path: "/seb-api/v1/policy/customization/rules",
+            detail: DetailSpec {
+                keys: &["scope", "controls"],
+                path: "/seb-api/v1/policy/customization/rules",
+                ..BROWSER_POLICY.detail
+            },
             sends: Some(browser_policy_sends!("controls")),
             create_path: "/seb-api/v1/policy/customization/{kind}",
             update_path: "/seb-api/v1/policy/customization/{kind}",
             delete_path: "/seb-api/v1/policy/customization/{kind}",
-            secrets: BROWSER_RULE_SECRETS,
+            secret: SecretSpec {
+                paths: BROWSER_RULE_SECRETS,
+                ..BROWSER_POLICY.secret
+            },
             ..BROWSER_POLICY
         },
         TenantCollection {
             name: "customization-policy-order",
             list_path: "/seb-api/v1/policy/customization",
-            reuse: Some("customization-policy"),
+            list: ListSpec {
+                reuse: Some("customization-policy"),
+                ..BROWSER_ORDER.list
+            },
             refs: &[
                 IdRef::id("positions", "id", "customization-policy"),
                 IdRef::id("positions", "sectionId", "customization-policy"),

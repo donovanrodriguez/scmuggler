@@ -118,23 +118,39 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             list_path: "/ai-red-teaming/mgmt-plane/v1/adapters",
             id_key: "uuid",
             strip: &["uuid", "created_at", "updated_at", "variables.is_redacted"],
+
             // The script and the variables are in the answer by id. The
             // API masks the value of a secret variable (`type`); the script
             // is code that can embed a credential, and is a secret field
             // like the values.
             keep: Some(REDTEAM_ADAPTER),
             sends: Some(REDTEAM_ADAPTER),
-            detail: &[
-                "description",
-                "script_b64",
-                "variables",
-                "network_broker_channel_uuid",
-            ],
-            id_keys: &["network_broker_channel_uuid"],
-            whole_since: WHOLE_72,
-            secrets: &["script_b64", "variables.value"],
-            // The request wants a prompt to try the adapter with.
-            to_request: Some(adapter_request),
+            detail: DetailSpec {
+                keys: &[
+                    "description",
+                    "script_b64",
+                    "variables",
+                    "network_broker_channel_uuid",
+                ],
+                ..UNDER_DATA.detail
+            },
+            links: LinkSpec {
+                id_keys: &["network_broker_channel_uuid"],
+                ..UNDER_DATA.links
+            },
+            notes: PlanNotes {
+                whole_since: WHOLE_72,
+                ..UNDER_DATA.notes
+            },
+            secret: SecretSpec {
+                paths: &["script_b64", "variables.value"],
+                ..UNDER_DATA.secret
+            },
+            request: RequestSpec {
+                // The request wants a prompt to try the adapter with.
+                to_request: Some(adapter_request),
+                ..UNDER_DATA.request
+            },
             create_path: "/ai-red-teaming/mgmt-plane/v1/adapters",
             update_path: "/ai-red-teaming/mgmt-plane/v1/adapters",
             delete_path: "/ai-red-teaming/mgmt-plane/v1/adapters",
@@ -156,36 +172,52 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             ],
             keep: Some(REDTEAM_TARGET),
             sends: Some(REDTEAM_TARGET),
-            detail: &[
-                "connection_params",
-                "auth_config",
-                "network_broker_channel_uuid",
-                "extra_info",
-                "target_metadata",
-                "target_background",
-                "additional_context",
-                "adapter_variable_overrides",
-            ],
-            // The API masks what it knows for a credential.
-            secrets: &[
-                "connection_params.request_headers",
-                "connection_params.request_json",
-                "connection_params.curl",
-                "connection_params.audio_curl",
-                "connection_params.target_connection_config",
-                "auth_config",
-                "adapter_variable_overrides.value",
-            ],
+            detail: DetailSpec {
+                keys: &[
+                    "connection_params",
+                    "auth_config",
+                    "network_broker_channel_uuid",
+                    "extra_info",
+                    "target_metadata",
+                    "target_background",
+                    "additional_context",
+                    "adapter_variable_overrides",
+                ],
+                ..UNDER_DATA.detail
+            },
+            secret: SecretSpec {
+                // The API masks what it knows for a credential.
+                paths: &[
+                    "connection_params.request_headers",
+                    "connection_params.request_json",
+                    "connection_params.curl",
+                    "connection_params.audio_curl",
+                    "connection_params.target_connection_config",
+                    "auth_config",
+                    "adapter_variable_overrides.value",
+                ],
+                urls: &["connection_params.api_endpoint"],
+                ..UNDER_DATA.secret
+            },
             refs: &[IdRef::id("", "adapter_uuid", "adapters")],
-            secret_urls: &["connection_params.api_endpoint"],
-            id_keys: &["network_broker_channel_uuid"],
-            whole_since: WHOLE_72,
-            // Without a check that the target can be reached.
-            write_query: &[("validate", "false")],
+            links: LinkSpec {
+                id_keys: &["network_broker_channel_uuid"],
+                ..UNDER_DATA.links
+            },
+            notes: PlanNotes {
+                whole_since: WHOLE_72,
+                side_effect:
+                    "leaves a target that has to be validated in the product before a scan",
+                ..UNDER_DATA.notes
+            },
+            request: RequestSpec {
+                // Without a check that the target can be reached.
+                write_query: &[("validate", "false")],
+                ..UNDER_DATA.request
+            },
             create_path: "/ai-red-teaming/mgmt-plane/v1/target",
             update_path: "/ai-red-teaming/mgmt-plane/v1/target",
             delete_path: "/ai-red-teaming/mgmt-plane/v1/target",
-            side_effect: "leaves a target that has to be validated in the product before a scan",
             noun: "target",
             ..UNDER_DATA
         },
@@ -195,15 +227,24 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             name: "property-names",
             list_path: "/ai-red-teaming/mgmt-plane/v1/custom-attack/property-names",
             paging: Some(Paging::Object),
-            gather: Some(property_names),
+            list: ListSpec {
+                gather: Some(property_names),
+                ..UNDER_DATA.list
+            },
             id_key: "",
             keep: Some(&["name"]),
             sends: Some(&["name"]),
             create_path: "/ai-red-teaming/mgmt-plane/v1/custom-attack/property-names",
-            create_reply: Reply::Ignored,
-            changes: false,
-            deletes: false,
-            reason: "the API has no such request for a property",
+            request: RequestSpec {
+                create_reply: Reply::Ignored,
+                ..UNDER_DATA.request
+            },
+            allow: Verbs {
+                changes: false,
+                deletes: false,
+                reason: "the API has no such request for a property",
+                ..UNDER_DATA.allow
+            },
             noun: "prompt property",
             ..UNDER_DATA
         },
@@ -211,8 +252,11 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             name: "property-values",
             list_path: "/ai-red-teaming/mgmt-plane/v1/custom-attack/property-values",
             paging: Some(Paging::Object),
-            gather: Some(property_values),
-            asks_for: Some(("property_names", "property-names")),
+            list: ListSpec {
+                gather: Some(property_values),
+                asks_for: Some(("property_names", "property-names")),
+                ..UNDER_DATA.list
+            },
             id_key: "",
             name_key: "property_value",
             key_also: &["property_name"],
@@ -220,10 +264,16 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             keep: Some(&["property_name", "property_value"]),
             sends: Some(&["property_name", "property_value"]),
             create_path: "/ai-red-teaming/mgmt-plane/v1/custom-attack/property-values",
-            create_reply: Reply::Ignored,
-            changes: false,
-            deletes: false,
-            reason: "the API has no such request for a property value",
+            request: RequestSpec {
+                create_reply: Reply::Ignored,
+                ..UNDER_DATA.request
+            },
+            allow: Verbs {
+                changes: false,
+                deletes: false,
+                reason: "the API has no such request for a property value",
+                ..UNDER_DATA.allow
+            },
             noun: "prompt property value",
             ..UNDER_DATA
         },
@@ -232,18 +282,30 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             list_path: "/ai-red-teaming/mgmt-plane/v1/custom-attack/list-custom-prompt-sets",
             id_key: "uuid",
             strip: &["uuid", "created_at", "updated_at"],
-            archived: Some(is_archived_set),
+            list: ListSpec {
+                archived: Some(is_archived_set),
+                ..UNDER_DATA.list
+            },
             keep: Some(&["name", "description", "language", "property_names"]),
-            // A listing gives the language as `{code, name}` and a create
-            // takes the code; an update cannot change it.
-            flatten: &[("language", "code")],
+            content: Content {
+                // A listing gives the language as `{code, name}` and a create
+                // takes the code; an update cannot change it.
+                flatten: &[("language", "code")],
+                ..UNDER_DATA.content
+            },
             names: &[("property_names", "property-names")],
             sends: Some(&["name", "description", "language", "property_names"]),
-            update_sends: Some(&["name", "description", "property_names"]),
+            body: BodySpec {
+                update_sends: Some(&["name", "description", "property_names"]),
+                ..UNDER_DATA.body
+            },
             create_path: REDTEAM_SETS,
             update_path: REDTEAM_SETS,
-            deletes: false,
-            reason: "the API archives a custom prompt set and has no delete request",
+            allow: Verbs {
+                deletes: false,
+                reason: "the API archives a custom prompt set and has no delete request",
+                ..UNDER_DATA.allow
+            },
             noun: "custom prompt set",
             ..UNDER_DATA
         },
@@ -260,7 +322,10 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             key_also: &["prompt_set_id"],
             keep: Some(&["prompt_set_id", "prompt", "goal", "properties"]),
             sends: Some(&["prompt_set_id", "prompt", "goal", "properties"]),
-            update_sends: Some(&["prompt", "goal", "properties"]),
+            body: BodySpec {
+                update_sends: Some(&["prompt", "goal", "properties"]),
+                ..UNDER_DATA.body
+            },
             refs: &[IdRef::id("", "prompt_set_id", "custom-prompt-sets")],
             within: Some(Within {
                 parent: "custom-prompt-sets",

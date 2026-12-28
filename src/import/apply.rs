@@ -82,6 +82,7 @@ pub(super) fn send_tenant(
     let record = |known: &mut TenantIds, stored: &Value| {
         let key = (api.name, c.name, at.name.clone());
         let revision = c
+            .identity
             .revision_key
             .and_then(|k| stored.get(k))
             .and_then(Value::as_u64);
@@ -126,9 +127,10 @@ pub(super) fn send_tenant(
             }
             // The server may have made an object of this name together with
             // the one it belongs to: then that one is changed.
-            if c.server_made {
+            if c.plan.server_made {
                 let flagged = |v: &Value| {
-                    c.first
+                    c.plan
+                        .first
                         .is_some_and(|key| v.get(key) == Some(&Value::Bool(true)))
                 };
                 let listed = client.list_tenant_in(api, c, parent)?;
@@ -188,7 +190,7 @@ pub(super) fn send_tenant(
             Ok(())
         }
         Op::Update { id, body, .. } => {
-            let id = match (id.is_empty(), c.view_of) {
+            let id = match (id.is_empty(), c.links.view_of) {
                 (true, Some(viewed)) => id_of(known, viewed, &at.name)?,
                 _ => id.clone(),
             };

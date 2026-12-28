@@ -9,14 +9,17 @@ impl TenantCollection {
     /// update that left the key out would leave it where the tenant has it.
     /// The spec reads a `null` parent as the top.
     pub fn sent_for(&self, update: bool, v: &Value) -> Value {
-        let mut sent = match (update, self.update_sends) {
+        let mut sent = match (update, self.body.update_sends) {
             (true, Some(keys)) => keep_keys(v, keys),
             _ => self.sent(v),
         };
-        if let (true, true, Some(key), Value::Object(fields)) =
-            (update, self.top_parent, self.parent_key, &mut sent)
-        {
-            let sends = self.update_sends.or(self.sends);
+        if let (true, true, Some(key), Value::Object(fields)) = (
+            update,
+            self.content.top_parent,
+            self.content.parent_key,
+            &mut sent,
+        ) {
+            let sends = self.body.update_sends.or(self.sends);
             if sends.is_some_and(|keys| keys.contains(&key)) && v.get(key).is_none() {
                 fields.insert(key.to_string(), Value::Null);
             }
@@ -35,9 +38,10 @@ impl TenantCollection {
             }
             At::NameInPath | At::NameInQuery(_) | At::Path => false,
         };
-        (self.changes && by_id(self.update_at))
-            || (self.deletes && by_id(self.delete_at))
-            || (self.changes && (self.etag.is_some() || self.body_etag.is_some()))
+        (self.allow.changes && by_id(self.request.update_at))
+            || (self.allow.deletes && by_id(self.request.delete_at))
+            || (self.allow.changes
+                && (self.request.etag.is_some() || self.request.body_etag.is_some()))
     }
 
     /// True when `id` can be sent for an object of this collection. A
@@ -46,7 +50,7 @@ impl TenantCollection {
         if !self.uses_id() {
             return true;
         }
-        match self.id_shape {
+        match self.identity.id_shape {
             IdShape::Uuid => crate::client::is_uuid(id),
             IdShape::Token => is_token(id),
         }
@@ -55,14 +59,16 @@ impl TenantCollection {
     /// True when an update or a delete names its object by its name, so that
     /// it cannot say which of two objects of that name it means.
     pub fn addressed_by_name(&self) -> bool {
-        [self.update_at, self.delete_at].iter().any(|at| match at {
-            At::NameInPath | At::NameInQuery(_) => true,
-            At::Body(parts) => {
-                let by_name = |p| matches!(p, Part::Name | Part::NameList);
-                parts.iter().any(|(_, p)| by_name(*p))
-            }
-            At::Path | At::IdInPath | At::IdInQuery(_) => false,
-        })
+        [self.request.update_at, self.request.delete_at]
+            .iter()
+            .any(|at| match at {
+                At::NameInPath | At::NameInQuery(_) => true,
+                At::Body(parts) => {
+                    let by_name = |p| matches!(p, Part::Name | Part::NameList);
+                    parts.iter().any(|(_, p)| by_name(*p))
+                }
+                At::Path | At::IdInPath | At::IdInQuery(_) => false,
+            })
     }
 
     /// True when `name` can name an object in a request. A name that
@@ -70,7 +76,7 @@ impl TenantCollection {
     /// path, and a name a request carries must not be empty or only
     /// whitespace.
     pub fn name_ok(&self, name: &str) -> bool {
-        let in_path = [self.update_at, self.delete_at].contains(&At::NameInPath);
+        let in_path = [self.request.update_at, self.request.delete_at].contains(&At::NameInPath);
         let named = |at: At| match at {
             At::NameInPath | At::NameInQuery(_) => true,
             At::Body(parts) => parts
@@ -81,7 +87,7 @@ impl TenantCollection {
         let usable = !name.trim().is_empty();
         match in_path {
             true => usable && is_path_name(name),
-            false if named(self.update_at) || named(self.delete_at) => usable,
+            false if named(self.request.update_at) || named(self.request.delete_at) => usable,
             false => true,
         }
     }
@@ -145,8 +151,8 @@ impl TenantCollection {
                 _ => {}
             }
         }
-        if !self.assets.is_empty() {
-            walk(v, &mut String::new(), self.assets, f);
+        if !self.request.assets.is_empty() {
+            walk(v, &mut String::new(), self.request.assets, f);
         }
     }
 
@@ -193,10 +199,10 @@ impl TenantCollection {
     /// none: an upload replaces what the tenant has, so a list that was
     /// read in part, or that is not there, is never sent.
     pub fn upload_text(&self, v: &Value) -> Result<Option<String>, String> {
-        let Some(upload) = self.upload.filter(|u| u.training.is_none()) else {
+        let Some(upload) = self.request.upload.filter(|u| u.training.is_none()) else {
             return Ok(None);
         };
-        if let Some(pages) = self.detail_pages {
+        if let Some(pages) = self.detail.pages {
             let list = v.get(pages.key);
             let read = list
                 .and_then(|l| l.get(pages.items)?.as_array())
@@ -255,7 +261,8 @@ impl TenantCollection {
         // listed it as text (the last two are in the plain form). Any
         // other text at a secret path is the placeholder.
         let made = self
-            .new_secret
+            .secret
+            .new
             .and_then(|new| new.made(object).cloned().map(|secret| (new, secret)));
         let mut body = self.sendable_one(object.clone());
         if let Some((new, secret)) = made {
@@ -338,11 +345,11 @@ impl TenantCollection {
                 Ok(())
             })?;
         }
-        if let Some(change) = self.to_request {
+        if let Some(change) = self.request.to_request {
             change(&mut body);
         }
         // A key the request names differently goes under that name.
-        for (path, name) in self.send_as {
+        for (path, name) in self.body.send_as {
             let path = parts(path);
             if let Some((last, above)) = path.split_last() {
                 each_mut(&mut body, above, &mut |holder| {
@@ -368,7 +375,7 @@ impl TenantCollection {
             each(body, above, &mut holders);
             holders.iter().any(|holder| holder.get(last).is_some())
         };
-        let renamed = self.send_as.iter().filter(|(path, _)| held(path));
+        let renamed = self.body.send_as.iter().filter(|(path, _)| held(path));
         renamed.copied().collect()
     }
 
@@ -384,7 +391,8 @@ impl TenantCollection {
             let found = holders.iter().map(|h| h.get(last).cloned());
             found.map(|v| v.unwrap_or(Value::Null)).collect()
         };
-        self.update_fixed
+        self.body
+            .update_fixed
             .iter()
             .copied()
             .filter(|path| at(a, path) != at(b, path))

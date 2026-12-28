@@ -6,7 +6,7 @@ pub(super) fn covered(at: &Target, body: &Value) -> Value {
     let tenant = at.tenant.as_ref();
     let c = tenant.and_then(|t| scope::api(t.api)?.collection(at.collection));
     match c {
-        Some(c) => snapshot::disguised(body, c.secrets),
+        Some(c) => snapshot::disguised(body, c.secret.paths),
         None => body.clone(),
     }
 }
@@ -15,7 +15,7 @@ pub(super) fn covered(at: &Target, body: &Value) -> Value {
 /// hidden like secrets, and where they point decides what a write does.
 pub(super) fn hosts_at(c: &TenantCollection, v: &Value) -> BTreeSet<String> {
     let mut hosts = BTreeSet::new();
-    snapshot::each_secret_mut(&mut v.clone(), c.not_given, &[], &mut |_, value| {
+    snapshot::each_secret_mut(&mut v.clone(), c.secret.not_given, &[], &mut |_, value| {
         if let Some(url) = snapshot::plain_text(value) {
             hosts.insert(scope::url_host(&url).to_string());
         }
@@ -101,7 +101,7 @@ pub(super) fn a(noun: &str) -> String {
 /// The reason a note gives for a write a collection never takes, as a
 /// clause that starts with ` (`, or nothing.
 pub(super) fn because(c: &TenantCollection) -> String {
-    match c.reason {
+    match c.allow.reason {
         "" => String::new(),
         reason => format!(" ({reason})"),
     }

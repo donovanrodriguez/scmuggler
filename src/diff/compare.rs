@@ -831,9 +831,9 @@ fn compare_tenant(
             };
             // Two older snapshots hold the same part and are compared.
             let old = |side: &Snapshot| {
-                !snapshot::written_since(&side.manifest.tool_version, c.whole_since)
+                !snapshot::written_since(&side.manifest.tool_version, c.notes.whole_since)
             };
-            if c.whole_since > (0, 0) && old(a) != old(b) {
+            if c.notes.whole_since > (0, 0) && old(a) != old(b) {
                 items.push(Item::TenantNotCompared {
                     api: api.name.to_string(),
                     collection: Some(c.name),
@@ -1314,7 +1314,7 @@ pub(super) fn same_but_files(
     first: &[Value],
     second: Vec<Value>,
 ) -> Vec<Value> {
-    if c.assets.is_empty() {
+    if c.request.assets.is_empty() {
         return second;
     }
     let by_key: BTreeMap<String, &Value> = first
@@ -1347,7 +1347,9 @@ pub(super) fn same_but_files(
 /// object holds there is masked, whatever its form.
 pub(super) fn secret_paths(place: &Place) -> &'static [&'static str] {
     match place.scope {
-        Scope::Tenant => place.tenant_collection().map_or(&[][..], |c| c.secrets),
+        Scope::Tenant => place
+            .tenant_collection()
+            .map_or(&[][..], |c| c.secret.paths),
         _ => client::collection_named(place.collection).map_or(&[][..], |(_, c)| c.secret.paths),
     }
 }

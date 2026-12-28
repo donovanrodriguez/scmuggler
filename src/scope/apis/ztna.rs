@@ -9,8 +9,11 @@ const ZTNA_WILDCARDS: &str = "/sse/connector/v2.0/api/wildcards";
 /// `oid`, and writes whose answers hold nothing.
 const ZTNA_OBJECT: TenantCollection = TenantCollection {
     id_key: "oid",
-    create_reply: Reply::Ignored,
-    update_reply: Reply::Ignored,
+    request: RequestSpec {
+        create_reply: Reply::Ignored,
+        update_reply: Reply::Ignored,
+        ..UNDER_DATA.request
+    },
     ..UNDER_DATA
 };
 
@@ -115,13 +118,19 @@ pub static ZTNA: TenantApi = TenantApi {
             strip: &["oid", "token_active", "token_secret"],
             keep: Some(ZTNA_GROUP_KEYS),
             sends: Some(ZTNA_GROUP_KEYS),
-            // The update request marks every other key read-only.
-            update_sends: Some(&["description", "pba_project_name"]),
+            body: BodySpec {
+                // The update request marks every other key read-only.
+                update_sends: Some(&["description", "pba_project_name"]),
+                ..ZTNA_OBJECT.body
+            },
             create_path: ZTNA_GROUPS,
             update_path: ZTNA_GROUPS,
-            deletes: false,
-            reason: "a connector group holds deployed connectors, which a snapshot does not \
+            allow: Verbs {
+                deletes: false,
+                reason: "a connector group holds deployed connectors, which a snapshot does not \
                      know of",
+                ..ZTNA_OBJECT.allow
+            },
             noun: "connector group",
             ..ZTNA_OBJECT
         },
@@ -132,14 +141,23 @@ pub static ZTNA: TenantApi = TenantApi {
             keep: Some(&["name", "description", "group"]),
             refs: &[IdRef::id("", "group", "connector-groups")],
             sends: Some(&["name", "description", "group"]),
-            // The update request marks the name and the group read-only.
-            update_sends: Some(&["description"]),
+            body: BodySpec {
+                // The update request marks the name and the group read-only.
+                update_sends: Some(&["description"]),
+                ..ZTNA_OBJECT.body
+            },
             create_path: ZTNA_CONNECTORS,
             update_path: ZTNA_CONNECTORS,
-            deletes: false,
-            reason: "a connector is a deployed virtual machine, which has to be removed first",
-            side_effect: "makes a connector whose virtual machine has to be deployed with the \
+            allow: Verbs {
+                deletes: false,
+                reason: "a connector is a deployed virtual machine, which has to be removed first",
+                ..ZTNA_OBJECT.allow
+            },
+            notes: PlanNotes {
+                side_effect: "makes a connector whose virtual machine has to be deployed with the \
                           new token the product shows for it",
+                ..ZTNA_OBJECT.notes
+            },
             noun: "connector",
             ..ZTNA_OBJECT
         },
@@ -149,15 +167,21 @@ pub static ZTNA: TenantApi = TenantApi {
             strip: &["oid", "anycast_ip"],
             keep: Some(ZTNA_APP_KEYS),
             refs: ZTNA_BY_GROUP,
-            opens: "what the connectors of its groups make reachable",
-            sends: Some(ZTNA_APP_KEYS),
-            // The update request marks the `fqdn` of a `spec` entry
-            // read-only (`fqdn_rule-existing`), as it does a wildcard's.
-            update_fixed: &["spec.fqdn"],
-            many_deletes: "the admin guide of the ZTNA Connector says to space each delete at \
+            notes: PlanNotes {
+                opens: "what the connectors of its groups make reachable",
+                many_deletes: "the admin guide of the ZTNA Connector says to space each delete at \
                            least 30 seconds apart and that deletes without that spacing may \
                            behave unexpectedly; scmuggler sends them one right after the \
                            other, so apply them in separate runs or delete by hand",
+                ..ZTNA_OBJECT.notes
+            },
+            sends: Some(ZTNA_APP_KEYS),
+            body: BodySpec {
+                // The update request marks the `fqdn` of a `spec` entry
+                // read-only (`fqdn_rule-existing`), as it does a wildcard's.
+                update_fixed: &["spec.fqdn"],
+                ..ZTNA_OBJECT.body
+            },
             create_path: ZTNA_APPS,
             update_path: ZTNA_APPS,
             delete_path: ZTNA_APPS,
@@ -170,7 +194,10 @@ pub static ZTNA: TenantApi = TenantApi {
             strip: &["oid"],
             keep: Some(ZTNA_SUBNET_KEYS),
             refs: ZTNA_BY_GROUP,
-            opens: "what the connectors of its groups make reachable",
+            notes: PlanNotes {
+                opens: "what the connectors of its groups make reachable",
+                ..ZTNA_OBJECT.notes
+            },
             sends: Some(ZTNA_SUBNET_KEYS),
             create_path: ZTNA_SUBNETS,
             update_path: ZTNA_SUBNETS,
@@ -182,16 +209,23 @@ pub static ZTNA: TenantApi = TenantApi {
             name: "wildcards",
             list_path: ZTNA_WILDCARDS,
             id_key: "id",
+
             // `applications` lists what the wildcard discovered.
             strip: &["id", "applications"],
             keep: Some(ZTNA_WILDCARD_KEYS),
             refs: ZTNA_BY_GROUP,
-            opens: "what the connectors of its groups make reachable",
-            sends: Some(ZTNA_WILDCARD_KEYS),
-            update_sends: Some(ZTNA_WILDCARD_CHANGES),
-            side_effect: "can set off a commit on the Prisma Access side (mobile users or \
+            notes: PlanNotes {
+                opens: "what the connectors of its groups make reachable",
+                side_effect: "can set off a commit on the Prisma Access side (mobile users or \
                           remote networks) that adds or removes DNS proxy forwarding rules; the \
                           admin guide says so for the UI, and the API is taken to do the same",
+                ..ZTNA_OBJECT.notes
+            },
+            sends: Some(ZTNA_WILDCARD_KEYS),
+            body: BodySpec {
+                update_sends: Some(ZTNA_WILDCARD_CHANGES),
+                ..ZTNA_OBJECT.body
+            },
             create_path: ZTNA_WILDCARDS,
             update_path: ZTNA_WILDCARDS,
             delete_path: ZTNA_WILDCARDS,

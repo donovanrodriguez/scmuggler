@@ -9,7 +9,8 @@ impl ScmClient {
     ) -> Result<Vec<(&'static str, String)>, ClientError> {
         let mut headers = self.api_headers(api)?;
         headers.extend(
-            c.headers
+            c.list
+                .headers
                 .iter()
                 .map(|(name, value)| (*name, value.to_string())),
         );

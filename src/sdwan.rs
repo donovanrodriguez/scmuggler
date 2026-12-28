@@ -45,25 +45,39 @@
 //! The families that hold keys or name people are not read.
 
 use crate::scope::{
-    Added, At, Effect, IdRef, IdShape, Lock, Paging, TenantApi, TenantCollection, Within, PLAIN,
+    Added, At, BodySpec, Content, Effect, IdRef, IdShape, Identity, LinkSpec, ListSpec, Lock,
+    Paging, PlanNotes, PlanSpec, RequestSpec, SecretSpec, TenantApi, TenantCollection, Verbs,
+    ViewOrder, Within, PLAIN,
 };
 
 /// What every family shares: `{count, items}` in one answer, an `id`, and
 /// an `_etag` that an update sends back.
 const SDWAN_OBJECT: TenantCollection = TenantCollection {
     list_key: "items",
-    id_shape: IdShape::Token,
+    identity: Identity {
+        id_shape: IdShape::Token,
+        ..PLAIN.identity
+    },
     strip: &["id", "_etag"],
-    body_etag: Some("_etag"),
-    whole_schema: true,
+    request: RequestSpec {
+        body_etag: Some("_etag"),
+        whole_schema: true,
+        ..PLAIN.request
+    },
     ..PLAIN
 };
 
 /// A family no tenant showed config of before its first write: a listing
 /// scmuggler cannot read is left out with a warning.
 const SDWAN_SITE: TenantCollection = TenantCollection {
-    unseen: true,
-    whole_since: crate::scope::WHOLE_71,
+    list: ListSpec {
+        unseen: true,
+        ..SDWAN_OBJECT.list
+    },
+    notes: PlanNotes {
+        whole_since: crate::scope::WHOLE_71,
+        ..SDWAN_OBJECT.notes
+    },
     ..SDWAN_OBJECT
 };
 
@@ -402,7 +416,10 @@ pub static SDWAN: TenantApi = TenantApi {
                     "ipfixcollectorcontexts",
                 ),
             ],
-            id_keys: &["app_def_ids", "src_prefixes_id", "dst_prefixes_id"],
+            links: LinkSpec {
+                id_keys: &["app_def_ids", "src_prefixes_id", "dst_prefixes_id"],
+                ..SDWAN_OBJECT.links
+            },
             create_path: "/sdwan/v2.0/api/ipfixprofiles",
             update_path: "/sdwan/v2.0/api/ipfixprofiles",
             delete_path: "/sdwan/v2.0/api/ipfixprofiles",
@@ -634,10 +651,13 @@ pub static SDWAN: TenantApi = TenantApi {
                 IdRef::id("", "probe_profile_id", "probeprofiles"),
                 IdRef::id("l3_reachability", "probe_config_ids", "probeconfigs"),
             ],
-            creates: false,
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason: "the API has no create or delete request for it",
+                ..SDWAN_OBJECT.allow
+            },
             update_path: "/sdwan/v2.6/api/waninterfacelabels",
-            deletes: false,
-            reason: "the API has no create or delete request for it",
             noun: "waninterfacelabels entry",
             ..SDWAN_OBJECT
         },
@@ -1006,9 +1026,12 @@ pub static SDWAN: TenantApi = TenantApi {
                 "description",
                 "name",
             ]),
-            // `clear_password` is a boolean of the spec (whether the
-            // password is sent in clear), no secret.
-            secrets: &["password"],
+            secret: SecretSpec {
+                // `clear_password` is a boolean of the spec (whether the
+                // password is sent in clear), no secret.
+                paths: &["password"],
+                ..SDWAN_OBJECT.secret
+            },
             create_path: "/sdwan/v2.0/api/apnprofiles",
             update_path: "/sdwan/v2.0/api/apnprofiles",
             delete_path: "/sdwan/v2.0/api/apnprofiles",
@@ -1042,13 +1065,16 @@ pub static SDWAN: TenantApi = TenantApi {
                 "description",
                 "name",
             ]),
-            secrets: &[
-                "v3_config.snmp_privacy_password_encrypted",
-                "v3_config.snmp_privacy_password",
-                "v3_config.snmp_auth_password_encrypted",
-                "v3_config.snmp_auth_password",
-                "v2_config.snmp_community_string",
-            ],
+            secret: SecretSpec {
+                paths: &[
+                    "v3_config.snmp_privacy_password_encrypted",
+                    "v3_config.snmp_privacy_password",
+                    "v3_config.snmp_auth_password_encrypted",
+                    "v3_config.snmp_auth_password",
+                    "v2_config.snmp_community_string",
+                ],
+                ..SDWAN_OBJECT.secret
+            },
             create_path: "/sdwan/v2.0/api/deviceidprofiles",
             update_path: "/sdwan/v2.0/api/deviceidprofiles",
             delete_path: "/sdwan/v2.0/api/deviceidprofiles",
@@ -1082,35 +1108,61 @@ pub static SDWAN: TenantApi = TenantApi {
                 "description",
                 "name",
             ]),
-            secrets: &[
-                "authentication.ppk_config.ppk_secret_hash",
-                "authentication.ppk_config.ppk_secret_encrypted",
-                "authentication.ppk_config.ppk_secret",
-                "authentication.ikev1_params.xauth_secret_encrypted",
-                "authentication.ikev1_params.xauth_secret_hash",
-                "authentication.ikev1_params.xauth_secret",
-                "authentication.x509Objects.passphrase",
-                "authentication.x509Objects.private_key",
-                "authentication.passphrase_encrypted",
-                "authentication.passphrase",
-                "authentication.private_key_encrypted",
-                "authentication.private_key",
-                "authentication.secret_encrypted",
-                "authentication.secret_hash",
-                "authentication.secret",
-                "authentication.x509Objects.pkcs12_certificate",
-                "authentication.x509Objects.keyPair",
-                "authentication.x509Objects.certHolder",
-            ],
-            id_keys: &[
-                "ppk_key_id",
-                "certificate_profile_id",
-                "local_pa_certificate_id",
-                "pa_master_key_id",
-            ],
+            secret: SecretSpec {
+                paths: &[
+                    "authentication.ppk_config.ppk_secret_hash",
+                    "authentication.ppk_config.ppk_secret_encrypted",
+                    "authentication.ppk_config.ppk_secret",
+                    "authentication.ikev1_params.xauth_secret_encrypted",
+                    "authentication.ikev1_params.xauth_secret_hash",
+                    "authentication.ikev1_params.xauth_secret",
+                    "authentication.x509Objects.passphrase",
+                    "authentication.x509Objects.private_key",
+                    "authentication.passphrase_encrypted",
+                    "authentication.passphrase",
+                    "authentication.private_key_encrypted",
+                    "authentication.private_key",
+                    "authentication.secret_encrypted",
+                    "authentication.secret_hash",
+                    "authentication.secret",
+                    "authentication.x509Objects.pkcs12_certificate",
+                    "authentication.x509Objects.keyPair",
+                    "authentication.x509Objects.certHolder",
+                ],
+
+                // Seen live on 2026-12-24: a create with `secret: null`, or
+                // without the key, answers HTTP 400
+                // `IPSECCONFIG_AUTH_SECRET_NULL` for the type `psk`; an update
+                // with `secret: null` answers 200, and so does one with a new
+                // secret. No listing, read by id, or query gives the key. A
+                // secret that is no base64 text answers HTTP 400
+                // `IPSECCONFIG_INVALID_ENCODED_AUTH_SECRET` ("Authentication
+                // secret should be encoded in base64").
+                new: Some(crate::scope::NewSecret {
+                    path: "authentication.secret",
+                    when: ("authentication.type", "psk"),
+                    base64: true,
+                    // The spec's flags for the post-quantum key and for XAuth.
+                    others: &[
+                        "authentication.ppk_config.ppk_secret_configured",
+                        "authentication.ikev1_params.xauth_type",
+                    ],
+                }),
+                ..SDWAN_OBJECT.secret
+            },
+            links: LinkSpec {
+                id_keys: &[
+                    "ppk_key_id",
+                    "certificate_profile_id",
+                    "local_pa_certificate_id",
+                    "pa_master_key_id",
+                ],
+                ..SDWAN_OBJECT.links
+            },
             create_path: "/sdwan/v2.3/api/ipsecprofiles",
             update_path: "/sdwan/v2.3/api/ipsecprofiles",
             delete_path: "/sdwan/v2.3/api/ipsecprofiles",
+
             // Seen live on 2026-12-25: an update of the profile Prisma
             // Access makes itself answers HTTP 400
             // `IPSECCONFIG_AUTO_CREATED` ("IPSec Profile auto created and
@@ -1118,24 +1170,6 @@ pub static SDWAN: TenantApi = TenantApi {
             // marks it (its description says `Auto Generated by Prisma
             // Access`), so it is locked by its name.
             locked: &[Lock::In("name", &["Auto_PA_SDWAN_IPSecCrypto"])],
-            // Seen live on 2026-12-24: a create with `secret: null`, or
-            // without the key, answers HTTP 400
-            // `IPSECCONFIG_AUTH_SECRET_NULL` for the type `psk`; an update
-            // with `secret: null` answers 200, and so does one with a new
-            // secret. No listing, read by id, or query gives the key. A
-            // secret that is no base64 text answers HTTP 400
-            // `IPSECCONFIG_INVALID_ENCODED_AUTH_SECRET` ("Authentication
-            // secret should be encoded in base64").
-            new_secret: Some(crate::scope::NewSecret {
-                path: "authentication.secret",
-                when: ("authentication.type", "psk"),
-                base64: true,
-                // The spec's flags for the post-quantum key and for XAuth.
-                others: &[
-                    "authentication.ppk_config.ppk_secret_configured",
-                    "authentication.ikev1_params.xauth_type",
-                ],
-            }),
             noun: "ipsecprofiles entry",
             ..SDWAN_OBJECT
         },
@@ -1156,7 +1190,10 @@ pub static SDWAN: TenantApi = TenantApi {
                 "description",
                 "name",
             ]),
-            secrets: &["tacacs_plus_servers.secret"],
+            secret: SecretSpec {
+                paths: &["tacacs_plus_servers.secret"],
+                ..SDWAN_OBJECT.secret
+            },
             create_path: "/sdwan/v2.0/api/tacacs_plus_profiles",
             update_path: "/sdwan/v2.0/api/tacacs_plus_profiles",
             delete_path: "/sdwan/v2.0/api/tacacs_plus_profiles",
@@ -1191,7 +1228,10 @@ pub static SDWAN: TenantApi = TenantApi {
                 "description",
                 "name",
             ]),
-            id_keys: &["peer_site_id"],
+            links: LinkSpec {
+                id_keys: &["peer_site_id"],
+                ..SDWAN_OBJECT.links
+            },
             create_path: "/sdwan/v2.1/api/multicastpeergroups",
             update_path: "/sdwan/v2.1/api/multicastpeergroups",
             delete_path: "/sdwan/v2.1/api/multicastpeergroups",
@@ -1207,7 +1247,10 @@ pub static SDWAN: TenantApi = TenantApi {
             update_path: "/sdwan/v2.0/api/securitypolicysets",
             create_path: "/sdwan/v2.0/api/securitypolicysets",
             delete_path: "/sdwan/v2.0/api/securitypolicysets",
-            create_nulls: &["clone_from", "policyrule_order"],
+            body: BodySpec {
+                create_nulls: &["clone_from", "policyrule_order"],
+                ..SDWAN_SITE.body
+            },
             ..SDWAN_SITE
         },
         TenantCollection {
@@ -1233,7 +1276,10 @@ pub static SDWAN: TenantApi = TenantApi {
             update_path: "/sdwan/v3.0/api/policysets",
             create_path: "/sdwan/v3.0/api/policysets",
             delete_path: "/sdwan/v3.0/api/policysets",
-            create_nulls: &["clone_from"],
+            body: BodySpec {
+                create_nulls: &["clone_from"],
+                ..SDWAN_SITE.body
+            },
             ..SDWAN_SITE
         },
         TenantCollection {
@@ -1307,9 +1353,15 @@ pub static SDWAN: TenantApi = TenantApi {
                 IdRef::id("", "security_policyset_id", "securitypolicysets"),
                 IdRef::id("", "policy_set_id", "policysets"),
             ],
-            whole_since: crate::scope::WHOLE_71,
-            deletes: false,
-            reason: "a site is where devices are deployed, so scmuggler never deletes one",
+            notes: PlanNotes {
+                whole_since: crate::scope::WHOLE_71,
+                ..SDWAN_OBJECT.notes
+            },
+            allow: Verbs {
+                deletes: false,
+                reason: "a site is where devices are deployed, so scmuggler never deletes one",
+                ..SDWAN_OBJECT.allow
+            },
             create_path: "/sdwan/v4.13/api/sites",
             update_path: "/sdwan/v4.13/api/sites",
             noun: "sites entry",
@@ -1350,7 +1402,10 @@ pub static SDWAN: TenantApi = TenantApi {
                 "tags",
             ]),
             locked: &[Lock::Flag("is_sase")],
-            secret_urls: &["liveliness_probe.http.url"],
+            secret: SecretSpec {
+                urls: &["liveliness_probe.http.url"],
+                ..SDWAN_OBJECT.secret
+            },
             refs: &[IdRef::id("", "site_id", "sites")],
             create_path: "/sdwan/v3.1/api/serviceendpoints",
             update_path: "/sdwan/v3.1/api/serviceendpoints",
@@ -1369,7 +1424,10 @@ pub static SDWAN: TenantApi = TenantApi {
                 "is_default",
             ]),
             sends: Some(&["service_bindings", "description", "name", "tags"]),
-            sets: &["service_bindings.service_endpoint_ids"],
+            content: Content {
+                sets: &["service_bindings.service_endpoint_ids"],
+                ..SDWAN_OBJECT.content
+            },
             locked: &[Lock::Flag("is_default")],
             refs: &[
                 IdRef::id(
@@ -1395,11 +1453,20 @@ pub static SDWAN: TenantApi = TenantApi {
             sends: Some(&["service_binding"]),
             refs: &[IdRef::id("", "service_binding", "servicebindingmaps")],
             update_path: "/sdwan/v4.13/api/sites",
-            view_of: Some("sites"),
-            creates: false,
-            deletes: false,
-            whole_schema: false,
-            reason: "the service binding is a part of the site, which is created as such",
+            links: LinkSpec {
+                view_of: Some("sites"),
+                ..SDWAN_OBJECT.links
+            },
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason: "the service binding is a part of the site, which is created as such",
+                ..SDWAN_OBJECT.allow
+            },
+            request: RequestSpec {
+                whole_schema: false,
+                ..SDWAN_OBJECT.request
+            },
             noun: "sites-service-binding entry",
             ..SDWAN_OBJECT
         },
@@ -1430,12 +1497,15 @@ pub static SDWAN: TenantApi = TenantApi {
                 "name",
                 "site_id",
             ]),
-            secrets: &[
-                "authentication.passphrase",
-                "authentication.local_private_key",
-                "authentication.collector_secret_encrypted",
-                "authentication.collector_secret",
-            ],
+            secret: SecretSpec {
+                paths: &[
+                    "authentication.passphrase",
+                    "authentication.local_private_key",
+                    "authentication.collector_secret_encrypted",
+                    "authentication.collector_secret",
+                ],
+                ..SDWAN_OBJECT.secret
+            },
             refs: &[IdRef::id("", "site_id", "sites")],
             create_path: "/sdwan/v2.0/api/useridagents",
             update_path: "/sdwan/v2.0/api/useridagents",
@@ -1450,13 +1520,21 @@ pub static SDWAN: TenantApi = TenantApi {
             list_path: "/sdwan/v2.6/api/appdefs",
             name_key: "display_name",
             keep: Some(&["display_name"]),
-            lookup: true,
-            only: Some(is_system_appdef),
-            creates: false,
-            changes: false,
-            deletes: false,
-            whole_schema: false,
-            reason: "application definitions are read only to name the ones a rule uses",
+            list: ListSpec {
+                lookup: true,
+                only: Some(is_system_appdef),
+                ..SDWAN_OBJECT.list
+            },
+            allow: Verbs {
+                creates: false,
+                changes: false,
+                deletes: false,
+                reason: "application definitions are read only to name the ones a rule uses",
+            },
+            request: RequestSpec {
+                whole_schema: false,
+                ..SDWAN_OBJECT.request
+            },
             noun: "appdefs entry",
             ..SDWAN_OBJECT
         },
@@ -1507,8 +1585,11 @@ pub static SDWAN: TenantApi = TenantApi {
                 IdRef::id("udp_rules", "dest_filters", "globalprefixfilters")
                     .or(&["localprefixfilters"]),
             ],
-            only: Some(is_custom_appdef),
-            unseen: false,
+            list: ListSpec {
+                only: Some(is_custom_appdef),
+                unseen: false,
+                ..SDWAN_SITE.list
+            },
             noun: "appdefs-custom entry",
             sends: Some(&[
                 "supported_base_software_version",
@@ -1603,12 +1684,15 @@ pub static SDWAN: TenantApi = TenantApi {
                     "servicelabels",
                 ),
             ],
-            id_keys: &[
-                "dest_device_ids",
-                "src_device_ids",
-                "user_group_ids",
-                "user_ids",
-            ],
+            links: LinkSpec {
+                id_keys: &[
+                    "dest_device_ids",
+                    "src_device_ids",
+                    "user_group_ids",
+                    "user_ids",
+                ],
+                ..SDWAN_OBJECT.links
+            },
             within: Some(Within {
                 parent: "networkpolicysets",
                 key: "policyset",
@@ -1669,12 +1753,15 @@ pub static SDWAN: TenantApi = TenantApi {
                     .or(&["prioritypolicylocalprefixes"]),
                 IdRef::id("", "network_context_id", "networkcontexts"),
             ],
-            id_keys: &[
-                "dest_device_ids",
-                "src_device_ids",
-                "user_group_ids",
-                "user_ids",
-            ],
+            links: LinkSpec {
+                id_keys: &[
+                    "dest_device_ids",
+                    "src_device_ids",
+                    "user_group_ids",
+                    "user_ids",
+                ],
+                ..SDWAN_OBJECT.links
+            },
             within: Some(Within {
                 parent: "prioritypolicysets",
                 key: "policyset",
@@ -1791,12 +1878,15 @@ pub static SDWAN: TenantApi = TenantApi {
                 IdRef::id("", "source_zone_ids", "securityzones"),
                 IdRef::id("", "security_profile_group_id", "securityprofilegroups"),
             ],
-            id_keys: &[
-                "dest_device_ids",
-                "src_device_ids",
-                "user_group_ids",
-                "user_ids",
-            ],
+            links: LinkSpec {
+                id_keys: &[
+                    "dest_device_ids",
+                    "src_device_ids",
+                    "user_group_ids",
+                    "user_ids",
+                ],
+                ..SDWAN_OBJECT.links
+            },
             within: Some(Within {
                 parent: "ngfwsecuritypolicysets",
                 key: "policyset",
@@ -1874,12 +1964,25 @@ pub static SDWAN: TenantApi = TenantApi {
                 IdRef::id("", "source_zone_policyrule_order", "natpolicyrules"),
             ],
             update_path: "/sdwan/v2.0/api/natpolicysets",
-            view_of: Some("natpolicysets"),
-            blocks_deletes: true,
-            creates: false,
-            deletes: false,
-            whole_schema: false,
-            reason: "the order is a part of the policy set, which is created and deleted as such",
+            links: LinkSpec {
+                view_of: Some("natpolicysets"),
+                ..SDWAN_OBJECT.links
+            },
+            plan: PlanSpec {
+                order: ViewOrder::BeforeDeletes,
+                ..SDWAN_OBJECT.plan
+            },
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason:
+                    "the order is a part of the policy set, which is created and deleted as such",
+                ..SDWAN_OBJECT.allow
+            },
+            request: RequestSpec {
+                whole_schema: false,
+                ..SDWAN_OBJECT.request
+            },
             noun: "natpolicyset-order entry",
             ..SDWAN_OBJECT
         },
@@ -1891,12 +1994,25 @@ pub static SDWAN: TenantApi = TenantApi {
             locked: &[Lock::Flag("defaultrule_policyset")],
             refs: &[IdRef::id("", "policyrule_order", "ngfwsecuritypolicyrules")],
             update_path: "/sdwan/v2.0/api/ngfwsecuritypolicysets",
-            view_of: Some("ngfwsecuritypolicysets"),
-            after_deletes: true,
-            creates: false,
-            deletes: false,
-            whole_schema: false,
-            reason: "the order is a part of the policy set, which is created and deleted as such",
+            links: LinkSpec {
+                view_of: Some("ngfwsecuritypolicysets"),
+                ..SDWAN_OBJECT.links
+            },
+            plan: PlanSpec {
+                order: ViewOrder::AfterDeletes,
+                ..SDWAN_OBJECT.plan
+            },
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason:
+                    "the order is a part of the policy set, which is created and deleted as such",
+                ..SDWAN_OBJECT.allow
+            },
+            request: RequestSpec {
+                whole_schema: false,
+                ..SDWAN_OBJECT.request
+            },
             noun: "ngfwsecuritypolicyset-order entry",
             ..SDWAN_OBJECT
         },
@@ -1916,12 +2032,25 @@ pub static SDWAN: TenantApi = TenantApi {
                 "perfmgmtpolicyrules",
             )],
             update_path: "/sdwan/v2.0/api/perfmgmtpolicysets",
-            view_of: Some("perfmgmtpolicysets"),
-            after_deletes: true,
-            creates: false,
-            deletes: false,
-            whole_schema: false,
-            reason: "the order is a part of the policy set, which is created and deleted as such",
+            links: LinkSpec {
+                view_of: Some("perfmgmtpolicysets"),
+                ..SDWAN_OBJECT.links
+            },
+            plan: PlanSpec {
+                order: ViewOrder::AfterDeletes,
+                ..SDWAN_OBJECT.plan
+            },
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason:
+                    "the order is a part of the policy set, which is created and deleted as such",
+                ..SDWAN_OBJECT.allow
+            },
+            request: RequestSpec {
+                whole_schema: false,
+                ..SDWAN_OBJECT.request
+            },
             noun: "perfmgmtpolicyset-order entry",
             ..SDWAN_OBJECT
         },
@@ -1970,7 +2099,10 @@ pub static SDWAN: TenantApi = TenantApi {
             update_path: "/sdwan/v2.0/api/securitypolicysets/{parent}/securitypolicyrules",
             create_path: "/sdwan/v2.0/api/securitypolicysets/{parent}/securitypolicyrules",
             delete_path: "/sdwan/v2.0/api/securitypolicysets/{parent}/securitypolicyrules",
-            server_made: true,
+            plan: PlanSpec {
+                server_made: true,
+                ..SDWAN_SITE.plan
+            },
             ..SDWAN_SITE
         },
         TenantCollection {
@@ -1978,14 +2110,24 @@ pub static SDWAN: TenantApi = TenantApi {
             list_path: "/sdwan/v2.0/api/securitypolicysets",
             keep: Some(&["name", "policyrule_order"]),
             refs: &[IdRef::id("", "policyrule_order", "securitypolicyrules")],
-            view_of: Some("securitypolicysets"),
+            links: LinkSpec {
+                view_of: Some("securitypolicysets"),
+                ..SDWAN_SITE.links
+            },
             noun: "securitypolicyset-order entry",
             sends: Some(&["policyrule_order"]),
             update_path: "/sdwan/v2.0/api/securitypolicysets",
-            creates: false,
-            deletes: false,
-            after_deletes: true,
-            reason: "the order is a part of the policy set, which is created and deleted as such",
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason:
+                    "the order is a part of the policy set, which is created and deleted as such",
+                ..SDWAN_SITE.allow
+            },
+            plan: PlanSpec {
+                order: ViewOrder::AfterDeletes,
+                ..SDWAN_SITE.plan
+            },
             ..SDWAN_SITE
         },
         TenantCollection {
@@ -2018,7 +2160,10 @@ pub static SDWAN: TenantApi = TenantApi {
                     "servicelabels",
                 ),
             ],
-            id_keys: &["lan_network_ids"],
+            links: LinkSpec {
+                id_keys: &["lan_network_ids"],
+                ..SDWAN_SITE.links
+            },
             locked: &[Lock::Flag("default_rule")],
             within: Some(Within {
                 parent: "policysets",
@@ -2064,7 +2209,10 @@ pub static SDWAN: TenantApi = TenantApi {
             update_path: "/sdwan/v2.0/api/eventcorrelationpolicysets",
             create_path: "/sdwan/v2.0/api/eventcorrelationpolicysets",
             delete_path: "/sdwan/v2.0/api/eventcorrelationpolicysets",
-            create_nulls: &["clone_from", "policyrule_order"],
+            body: BodySpec {
+                create_nulls: &["clone_from", "policyrule_order"],
+                ..SDWAN_SITE.body
+            },
             ..SDWAN_SITE
         },
         TenantCollection {
@@ -2129,14 +2277,24 @@ pub static SDWAN: TenantApi = TenantApi {
                 "policyrule_order",
                 "eventcorrelationpolicyrules",
             )],
-            view_of: Some("eventcorrelationpolicysets"),
+            links: LinkSpec {
+                view_of: Some("eventcorrelationpolicysets"),
+                ..SDWAN_SITE.links
+            },
             noun: "eventcorrelationpolicyset-order entry",
             sends: Some(&["policyrule_order"]),
             update_path: "/sdwan/v2.0/api/eventcorrelationpolicysets",
-            creates: false,
-            deletes: false,
-            after_deletes: true,
-            reason: "the order is a part of the policy set, which is created and deleted as such",
+            allow: Verbs {
+                creates: false,
+                deletes: false,
+                reason:
+                    "the order is a part of the policy set, which is created and deleted as such",
+                ..SDWAN_SITE.allow
+            },
+            plan: PlanSpec {
+                order: ViewOrder::AfterDeletes,
+                ..SDWAN_SITE.plan
+            },
             ..SDWAN_SITE
         },
         TenantCollection {
@@ -2151,10 +2309,16 @@ pub static SDWAN: TenantApi = TenantApi {
             noun: "enterprise prefix set",
             sends: Some(&["ipv4_enterprise_prefixes", "ipv6_enterprise_prefixes"]),
             update_path: "/sdwan/v2.1/api/enterpriseprefixset",
-            deletes: false,
-            reason: "the server keeps one, which is only changed",
-            creates: false,
-            update_at: At::Path,
+            allow: Verbs {
+                deletes: false,
+                reason: "the server keeps one, which is only changed",
+                creates: false,
+                ..SDWAN_SITE.allow
+            },
+            request: RequestSpec {
+                update_at: At::Path,
+                ..SDWAN_SITE.request
+            },
             ..SDWAN_SITE
         },
         TenantCollection {
@@ -2355,11 +2519,17 @@ pub static SDWAN: TenantApi = TenantApi {
             update_path: "/sdwan/v4.0/api/sites/{parent}/hubclusters",
             create_path: "/sdwan/v4.0/api/sites/{parent}/hubclusters",
             delete_path: "/sdwan/v4.0/api/sites/{parent}/hubclusters",
-            server_made: true,
-            first: Some("default_cluster"),
-            exclusive: Some("peer_sites"),
-            standing: Some("default_cluster"),
-            create_nulls: &["elements"],
+            plan: PlanSpec {
+                server_made: true,
+                first: Some("default_cluster"),
+                exclusive: Some("peer_sites"),
+                standing: Some("default_cluster"),
+                ..SDWAN_SITE.plan
+            },
+            body: BodySpec {
+                create_nulls: &["elements"],
+                ..SDWAN_SITE.body
+            },
             ..SDWAN_SITE
         },
         TenantCollection {
@@ -2413,7 +2583,10 @@ pub static SDWAN: TenantApi = TenantApi {
             update_path: "/sdwan/v2.1/api/sites/{parent}/sitesecurityzones",
             create_path: "/sdwan/v2.1/api/sites/{parent}/sitesecurityzones",
             delete_path: "/sdwan/v2.1/api/sites/{parent}/sitesecurityzones",
-            create_nulls: &["element_interfaces"],
+            body: BodySpec {
+                create_nulls: &["element_interfaces"],
+                ..SDWAN_SITE.body
+            },
             ..SDWAN_SITE
         },
         TenantCollection {
@@ -2591,10 +2764,19 @@ pub static SDWAN: TenantApi = TenantApi {
             sends: Some(&["adem_enabled"]),
             update_path: "/sdwan/v2.0/api/sites/{parent}/demsiteconfigs",
             create_path: "/sdwan/v2.0/api/sites/{parent}/demsiteconfigs",
-            deletes: false,
-            reason: "the server keeps one, which is only changed",
-            server_made: true,
-            update_adds: &[("tenant_id", Added::Tenant), ("site_id", Added::Parent)],
+            allow: Verbs {
+                deletes: false,
+                reason: "the server keeps one, which is only changed",
+                ..SDWAN_SITE.allow
+            },
+            plan: PlanSpec {
+                server_made: true,
+                ..SDWAN_SITE.plan
+            },
+            body: BodySpec {
+                update_adds: &[("tenant_id", Added::Tenant), ("site_id", Added::Parent)],
+                ..SDWAN_SITE.body
+            },
             ..SDWAN_SITE
         },
         TenantCollection {
@@ -2612,9 +2794,15 @@ pub static SDWAN: TenantApi = TenantApi {
             sends: Some(&["deviceid_profile_id", "cfg_device_id_enabled"]),
             update_path: "/sdwan/v2.1/api/sites/{parent}/deviceidconfigs",
             create_path: "/sdwan/v2.1/api/sites/{parent}/deviceidconfigs",
-            deletes: false,
-            reason: "the server keeps one, which is only changed",
-            server_made: true,
+            allow: Verbs {
+                deletes: false,
+                reason: "the server keeps one, which is only changed",
+                ..SDWAN_SITE.allow
+            },
+            plan: PlanSpec {
+                server_made: true,
+                ..SDWAN_SITE.plan
+            },
             ..SDWAN_SITE
         },
         TenantCollection {
@@ -2622,7 +2810,10 @@ pub static SDWAN: TenantApi = TenantApi {
             list_path: "/sdwan/v2.0/api/sites/{parent}/extensions",
             keep: Some(&["site", "name", "namespace", "disabled", "conf", "entity_id"]),
             refs: &[IdRef::id("", "entity_id", "sites")],
-            secrets: &["conf"],
+            secret: SecretSpec {
+                paths: &["conf"],
+                ..SDWAN_SITE.secret
+            },
             within: Some(Within {
                 parent: "sites",
                 key: "site",
@@ -2763,10 +2954,19 @@ pub static SDWAN: TenantApi = TenantApi {
             ]),
             update_path: "/sdwan/v2.1/api/sites/{parent}/siteciphers",
             create_path: "/sdwan/v2.1/api/sites/{parent}/siteciphers",
-            deletes: false,
-            reason: "the server keeps one, which is only changed",
-            server_made: true,
-            update_at: At::Path,
+            allow: Verbs {
+                deletes: false,
+                reason: "the server keeps one, which is only changed",
+                ..SDWAN_SITE.allow
+            },
+            plan: PlanSpec {
+                server_made: true,
+                ..SDWAN_SITE.plan
+            },
+            request: RequestSpec {
+                update_at: At::Path,
+                ..SDWAN_SITE.request
+            },
             paging: Some(Paging::Object),
             ..SDWAN_SITE
         },

@@ -12,9 +12,12 @@ const LOG_PROFILE: TenantCollection = TenantCollection {
     strip: &["profileId", "status"],
     keep: Some(&["destination", "logtypes"]),
     sends: Some(&["destination", "logtypes"]),
-    create_reply: Reply::Id,
-    update_reply: Reply::Ignored,
-    etag: Some("etag"),
+    request: RequestSpec {
+        create_reply: Reply::Id,
+        update_reply: Reply::Ignored,
+        etag: Some("etag"),
+        ..PLAIN.request
+    },
     noun: "profile",
     ..PLAIN
 };
@@ -46,7 +49,10 @@ pub static LOG_FORWARDING: TenantApi = TenantApi {
         TenantCollection {
             name: "syslog-profiles",
             list_path: LOG_SYSLOG,
-            secrets: &["destination.profileToken"],
+            secret: SecretSpec {
+                paths: &["destination.profileToken"],
+                ..LOG_PROFILE.secret
+            },
             create_path: LOG_SYSLOG,
             update_path: LOG_SYSLOG,
             delete_path: LOG_SYSLOG,
@@ -56,19 +62,22 @@ pub static LOG_FORWARDING: TenantApi = TenantApi {
         TenantCollection {
             name: "https-profiles",
             list_path: LOG_HTTPS,
-            // A URI can carry user info or a token.
-            secrets: &[
-                "destination.uri",
-                "destination.profileToken",
-                "destination.clientAuth.password",
-                "destination.clientAuth.hecToken",
-                "destination.clientAuth.primaryKey",
-                "destination.clientAuth.serviceAccount",
-            ],
+            secret: SecretSpec {
+                // A URI can carry user info or a token.
+                paths: &[
+                    "destination.uri",
+                    "destination.profileToken",
+                    "destination.clientAuth.password",
+                    "destination.clientAuth.hecToken",
+                    "destination.clientAuth.primaryKey",
+                    "destination.clientAuth.serviceAccount",
+                ],
+                not_given: &["destination.uri"],
+                ..LOG_PROFILE.secret
+            },
             create_path: LOG_HTTPS,
             update_path: LOG_HTTPS,
             delete_path: LOG_HTTPS,
-            not_given: &["destination.uri"],
             noun: "HTTPS profile",
             ..LOG_PROFILE
         },

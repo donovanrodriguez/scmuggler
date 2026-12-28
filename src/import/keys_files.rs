@@ -155,7 +155,7 @@ pub(super) fn ask_for_training_files(
 ) -> Result<()> {
     for api in scope::TENANT_APIS {
         for c in api.collections {
-            let Some(parts_of) = c.upload.and_then(|u| u.training) else {
+            let Some(parts_of) = c.request.upload.and_then(|u| u.training) else {
                 continue;
             };
             let (Some(wanted), Some(held)) =
@@ -224,7 +224,11 @@ pub(super) fn ask_for_uploaded_files(
     notices: &mut dyn Write,
 ) -> Result<()> {
     for api in scope::TENANT_APIS {
-        for c in api.collections.iter().filter(|c| !c.assets.is_empty()) {
+        for c in api
+            .collections
+            .iter()
+            .filter(|c| !c.request.assets.is_empty())
+        {
             let (Some(wanted), Some(held)) =
                 (snap.tenant_listing(api, c)?, live.tenant_listing(api, c)?)
             else {
@@ -325,7 +329,7 @@ pub(super) fn without_null_files(v: &mut Value, c: &scope::TenantCollection) {
     match v {
         Value::Object(fields) => {
             fields.retain(|key, child| {
-                !(matches!(child, Value::Null) && c.assets.iter().any(|a| a.key == key))
+                !(matches!(child, Value::Null) && c.request.assets.iter().any(|a| a.key == key))
             });
             fields
                 .values_mut()

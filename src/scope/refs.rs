@@ -28,7 +28,7 @@ impl TenantCollection {
             }
         }
         let mut out = Vec::new();
-        for link in self.id_links {
+        for link in self.links.id_links {
             let start = match link.under {
                 "" => Some(v),
                 key => v.get(key),
@@ -62,7 +62,7 @@ impl TenantCollection {
                 _ => false,
             }
         }
-        (!self.id_keys.is_empty() && walk(v, self.id_keys))
+        (!self.links.id_keys.is_empty() && walk(v, self.links.id_keys))
             || !self.unresolved_ids(v).is_empty()
             || self.holds_number_id(v)
     }
@@ -131,7 +131,7 @@ impl TenantCollection {
         name_of: &dyn Fn(&str, &str) -> Option<String>,
         has_name: &dyn Fn(&str, &str) -> bool,
     ) -> Result<(), String> {
-        if let (true, Some(key)) = (self.top_parent, self.parent_key) {
+        if let (true, Some(key)) = (self.content.top_parent, self.content.parent_key) {
             let names: std::collections::BTreeSet<String> = raw
                 .iter()
                 .filter_map(|v| self.name_of(v))
@@ -151,7 +151,7 @@ impl TenantCollection {
             let Some(fields) = item.as_object_mut() else {
                 continue;
             };
-            for rule in self.id_names {
+            for rule in self.links.id_names {
                 let id = match fields.remove(rule.key) {
                     Some(Value::String(id)) if !id.is_empty() => id,
                     Some(Value::Null | Value::String(_)) | None => continue,
@@ -167,7 +167,7 @@ impl TenantCollection {
                 };
                 fields.insert(rule.into.to_string(), Value::from(name));
             }
-            for path in self.unlisted_secrets {
+            for path in self.secret.unlisted {
                 let path = parts(path);
                 if let Some((last, above)) = path.split_last() {
                     let hidden = Value::from(crate::snapshot::SECRET_PLACEHOLDER);
@@ -179,7 +179,7 @@ impl TenantCollection {
                     }
                 }
             }
-            for (key, inner) in self.flatten {
+            for (key, inner) in self.content.flatten {
                 match fields.get_mut(*key) {
                     Some(Value::Array(members)) => {
                         for member in members.iter_mut() {
@@ -196,14 +196,14 @@ impl TenantCollection {
                     None => {}
                 }
             }
-            for (flag, path) in self.secret_flags {
+            for (flag, path) in self.secret.flags {
                 let flag = take_at(fields, &parts(flag));
                 if !matches!(flag, None | Some(Value::Null | Value::Bool(false))) {
                     let hidden = Value::from(crate::snapshot::SECRET_PLACEHOLDER);
                     put_at(fields, &parts(path), hidden);
                 }
             }
-            for (flags, path) in self.secret_flag_objects {
+            for (flags, path) in self.secret.flag_objects {
                 let unset = |v: &Value| matches!(v, Value::Null | Value::Bool(false));
                 let set = match take_at(fields, &parts(flags)) {
                     None => false,
@@ -216,7 +216,7 @@ impl TenantCollection {
                 }
             }
         }
-        if let Some(change) = self.from_listing {
+        if let Some(change) = self.content.from_listing {
             raw.iter_mut().for_each(change);
         }
         for reference in self.refs.iter().filter(|r| r.swaps()) {
@@ -347,6 +347,7 @@ impl TenantCollection {
             None => return None,
         };
         let revision = self
+            .identity
             .revision_key
             .and_then(|k| raw.get(k))
             .and_then(Value::as_u64);

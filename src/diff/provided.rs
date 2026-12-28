@@ -603,7 +603,11 @@ pub(super) fn without_server_defaults(collection: &str, theirs: &Value, ours: &V
 /// (`tenant/setup/folders.yaml`, or the setup listing of a tenant side)
 /// name, by config name; empty when the side holds no definitions.
 fn other_parents(side: &Snapshot) -> Result<BTreeMap<String, String>> {
-    let Some(c) = scope::SETUP.collections.iter().find(|c| c.is_folders) else {
+    let Some(c) = scope::SETUP
+        .collections
+        .iter()
+        .find(|c| c.identity.is_folders)
+    else {
         return Ok(BTreeMap::new());
     };
     let Some(defined) = side.shared_tenant_listing(&scope::SETUP, c)? else {

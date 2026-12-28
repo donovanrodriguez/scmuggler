@@ -38,9 +38,11 @@ pub static COMPLIANCE: TenantApi = TenantApi {
     collections: &[TenantCollection {
         name: "definitions",
         list_path: COMPLIANCE_DEFINITIONS,
+
         // `status` and `releasable` say whether a revision is released,
         // which scmuggler never does.
         strip: &["id", "status", "releasable", "created_at", "updated_at"],
+
         // `PCF` is a framework of Palo Alto Networks and `CCF` a custom one.
         locked: &[Lock::Other("category", &["CCF"]), Lock::Empty("category")],
         keep: Some(FRAMEWORK_KEYS),
@@ -48,9 +50,12 @@ pub static COMPLIANCE: TenantApi = TenantApi {
         create_path: COMPLIANCE_DEFINITIONS,
         update_path: COMPLIANCE_DEFINITIONS,
         delete_path: COMPLIANCE_DEFINITIONS,
-        // The answers repeat the request and hold no id.
-        create_reply: Reply::Ignored,
-        update_reply: Reply::Ignored,
+        request: RequestSpec {
+            // The answers repeat the request and hold no id.
+            create_reply: Reply::Ignored,
+            update_reply: Reply::Ignored,
+            ..UNDER_DATA.request
+        },
         noun: "compliance framework",
         ..UNDER_DATA
     }],

@@ -63,24 +63,37 @@ pub static IOT: TenantApi = TenantApi {
             name: "groups",
             list_path: "/iot/pub/v1/organization",
             list_key: "list",
-            query: &[("type", "group")],
+            list: ListSpec {
+                query: &[("type", "group")],
+                only: Some(is_org_group),
+                ..PLAIN.list
+            },
             id_key: "",
-            only: Some(is_org_group),
             strip: &["type", "path"],
             keep: Some(&["name", "parent"]),
-            parent_key: Some("parent"),
-            top_parent: true,
+            content: Content {
+                parent_key: Some("parent"),
+                top_parent: true,
+                ..PLAIN.content
+            },
             sends: Some(&["name", "parent"]),
-            update_sends: Some(&["parent"]),
-            // A group is never renamed: the name is what identifies it.
-            updates: Some(&["parent"]),
+            body: BodySpec {
+                update_sends: Some(&["parent"]),
+
+                // A group is never renamed: the name is what identifies it.
+                updates: Some(&["parent"]),
+                ..PLAIN.body
+            },
             create_path: IOT_GROUPS,
             update_path: IOT_GROUPS,
             delete_path: IOT_GROUPS,
-            update_at: At::Body(&[("group", Part::Name)]),
-            delete_at: At::Body(&[("group", Part::Name)]),
-            create_reply: Reply::Ignored,
-            update_reply: Reply::Ignored,
+            request: RequestSpec {
+                update_at: At::Body(&[("group", Part::Name)]),
+                delete_at: At::Body(&[("group", Part::Name)]),
+                create_reply: Reply::Ignored,
+                update_reply: Reply::Ignored,
+                ..PLAIN.request
+            },
             noun: "group",
             ..PLAIN
         },
@@ -90,19 +103,25 @@ pub static IOT: TenantApi = TenantApi {
             list_key: "list",
             name_key: "external_id",
             id_key: "siteid",
-            id_shape: IdShape::Token,
+            identity: Identity {
+                id_shape: IdShape::Token,
+                ..PLAIN.identity
+            },
             strip: &["siteid", "segmentIdsList"],
             keep: Some(SITE_KEYS),
             names: &[("group", "groups")],
             sends: Some(SITE_KEYS),
-            wrap: true,
+            request: RequestSpec {
+                wrap: true,
+                update_at: At::Body(&[]),
+                delete_at: At::NameInQuery("external_id"),
+                create_reply: Reply::Ignored,
+                update_reply: Reply::Ignored,
+                ..PLAIN.request
+            },
             create_path: IOT_SITES,
             update_path: IOT_SITES,
             delete_path: IOT_SITES,
-            update_at: At::Body(&[]),
-            delete_at: At::NameInQuery("external_id"),
-            create_reply: Reply::Ignored,
-            update_reply: Reply::Ignored,
             noun: "site",
             ..PLAIN
         },
@@ -114,9 +133,19 @@ pub static IOT: TenantApi = TenantApi {
                 limit: "pagelength",
             }),
             id_key: "segmentId",
-            id_shape: IdShape::Token,
-            page_total: true,
-            id_names: BY_SITE_ID,
+            identity: Identity {
+                id_shape: IdShape::Token,
+                ..PLAIN.identity
+            },
+            list: ListSpec {
+                page_total: true,
+                ..PLAIN.list
+            },
+            links: LinkSpec {
+                id_names: BY_SITE_ID,
+                ..PLAIN.links
+            },
+
             // `firewallsList` and `firewall` name firewalls by serial number.
             strip: &[
                 "_id",
@@ -129,16 +158,22 @@ pub static IOT: TenantApi = TenantApi {
             keep: Some(&["name", "description", "site"]),
             names: &[("site", "sites")],
             sends: Some(&["name", "description", "site"]),
-            wrap: true,
+            request: RequestSpec {
+                wrap: true,
+                delete_at: At::Body(&[("segmentIdsList", Part::IdList)]),
+                create_reply: Reply::Ignored,
+                update_at: At::Body(&[("segmentId", Part::Id)]),
+                update_reply: Reply::Ignored,
+                ..PLAIN.request
+            },
             create_path: IOT_SEGMENTS,
             delete_path: IOT_SEGMENTS,
-            delete_at: At::Body(&[("segmentIdsList", Part::IdList)]),
-            create_reply: Reply::Ignored,
             update_path: IOT_SEGMENTS,
-            update_at: At::Body(&[("segmentId", Part::Id)]),
-            update_reply: Reply::Ignored,
-            // The firewalls of the tenant's segment stay as they are.
-            carried: &["firewallsList"],
+            body: BodySpec {
+                // The firewalls of the tenant's segment stay as they are.
+                carried: &["firewallsList"],
+                ..PLAIN.body
+            },
             noun: "network segment",
             ..PLAIN
         },
@@ -146,27 +181,40 @@ pub static IOT: TenantApi = TenantApi {
             name: "subnets",
             list_path: IOT_SUBNETS,
             list_key: "subnets",
-            query: &[("flat", "true")],
+            list: ListSpec {
+                query: &[("flat", "true")],
+                ..PLAIN.list
+            },
             paging: Some(Paging::Offset {
                 limit: "pagelength",
             }),
             name_key: "prefix",
             id_key: "",
-            id_names: BY_SITE_ID,
+            links: LinkSpec {
+                id_names: BY_SITE_ID,
+                ..PLAIN.links
+            },
+
             // A shared block is listed once per segment it is shared into.
             strip: &["segmentId", "parent"],
             keep: Some(SUBNET_KEYS),
-            same_name_twice: true,
+            identity: Identity {
+                same_name_twice: true,
+                ..PLAIN.identity
+            },
             names: &[("site", "sites")],
             sends: Some(SUBNET_KEYS),
-            wrap: true,
+            request: RequestSpec {
+                wrap: true,
+                update_at: At::Body(&[]),
+                delete_at: At::Body(&[("subnetPrefixList", Part::NameList)]),
+                create_reply: Reply::Ignored,
+                update_reply: Reply::Ignored,
+                ..PLAIN.request
+            },
             create_path: IOT_SUBNETS,
             update_path: IOT_SUBNETS,
             delete_path: IOT_SUBNETS,
-            update_at: At::Body(&[]),
-            delete_at: At::Body(&[("subnetPrefixList", Part::NameList)]),
-            create_reply: Reply::Ignored,
-            update_reply: Reply::Ignored,
             noun: "subnet",
             ..PLAIN
         },
@@ -181,10 +229,19 @@ pub static IOT: TenantApi = TenantApi {
             }),
             name_key: "filterName",
             id_key: "filterId",
-            id_shape: IdShape::Token,
+            identity: Identity {
+                id_shape: IdShape::Token,
+                ..READ_ONLY.identity
+            },
             keep: Some(&["filterName"]),
-            lookup: true,
-            reason: "saved filters are read only to name the ones an attribute uses",
+            list: ListSpec {
+                lookup: true,
+                ..READ_ONLY.list
+            },
+            allow: Verbs {
+                reason: "saved filters are read only to name the ones an attribute uses",
+                ..READ_ONLY.allow
+            },
             noun: "saved filter",
             ..READ_ONLY
         },
@@ -192,14 +249,20 @@ pub static IOT: TenantApi = TenantApi {
             name: "custom-attributes",
             list_path: "/iot/pub/v1/customAttributes",
             list_key: "fields",
-            query: &[("type", "user")],
+            list: ListSpec {
+                query: &[("type", "user")],
+                ..PLAIN.list
+            },
             paging: Some(Paging::Single {
                 size: None,
                 count: None,
             }),
             name_key: "customAttributeName",
             id_key: "customAttributeId",
-            id_shape: IdShape::Token,
+            identity: Identity {
+                id_shape: IdShape::Token,
+                ..PLAIN.identity
+            },
             keep: Some(&["customAttributeName", "defaultValue", "ruleOrders"]),
             sends: Some(&["customAttributeName", "defaultValue", "ruleOrders"]),
             strip: &[
@@ -208,15 +271,24 @@ pub static IOT: TenantApi = TenantApi {
                 "ruleOrders.ruleId",
             ],
             refs: &[IdRef::id("ruleOrders", "filterId", "filters")],
-            send_as: &[("ruleOrders", "valueFilterMapping")],
-            whole_since: WHOLE_72,
+            body: BodySpec {
+                send_as: &[("ruleOrders", "valueFilterMapping")],
+                ..PLAIN.body
+            },
+            notes: PlanNotes {
+                whole_since: WHOLE_72,
+                ..PLAIN.notes
+            },
             create_path: IOT_ATTRIBUTE,
             update_path: IOT_ATTRIBUTE,
             delete_path: IOT_ATTRIBUTE,
-            update_at: At::Body(&[("customAttributeId", Part::Id)]),
-            delete_at: At::IdInQuery("customAttributeId"),
-            create_reply: Reply::Ignored,
-            update_reply: Reply::Ignored,
+            request: RequestSpec {
+                update_at: At::Body(&[("customAttributeId", Part::Id)]),
+                delete_at: At::IdInQuery("customAttributeId"),
+                create_reply: Reply::Ignored,
+                update_reply: Reply::Ignored,
+                ..PLAIN.request
+            },
             noun: "custom attribute",
             ..PLAIN
         },

@@ -5440,7 +5440,7 @@ mod item_28 {
         let newer: Vec<&str> = crate::sdwan::SDWAN
             .collections
             .iter()
-            .filter(|c| c.within.is_some() || c.view_of.is_some())
+            .filter(|c| c.within.is_some() || c.links.view_of.is_some())
             .map(|c| c.name)
             .collect();
         assert_eq!(newer.len(), 35);
@@ -6142,7 +6142,7 @@ mod reveff_kept {
                 let c = api
                     .collections
                     .iter()
-                    .find(|c| c.secrets.contains(&"destination.profileToken"))?;
+                    .find(|c| c.secret.paths.contains(&"destination.profileToken"))?;
                 Some((*api, c))
             })
             .expect("a collection with a token of its receiver")

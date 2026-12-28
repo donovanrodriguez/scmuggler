@@ -38,16 +38,23 @@ pub static POSTURE: TenantApi = TenantApi {
         name: "checks",
         list_path: POSTURE_CHECKS,
         list_key: "data",
-        id_shape: IdShape::Token,
+        identity: Identity {
+            id_shape: IdShape::Token,
+            same_name_twice: true,
+            ..PLAIN.identity
+        },
         strip: &["id", "created_at", "updated_at"],
+
         // The live listing repeats a name for each platform (live,
         // 2026-12-15); both keys are in the create request.
         key_also: &["management_type", "object_type"],
-        // The listing leaves `data` and `sub_type` out of a check (live,
-        // 2026-12-15); the answer by id has them.
-        detail: &["data", "sub_type"],
-        detail_unlocked: true,
-        same_name_twice: true,
+        detail: DetailSpec {
+            // The listing leaves `data` and `sub_type` out of a check (live,
+            // 2026-12-15); the answer by id has them.
+            keys: &["data", "sub_type"],
+            unlocked: true,
+            ..PLAIN.detail
+        },
         locked: &[Lock::Other("type", &["custom"]), Lock::Empty("type")],
         keep: Some(&[
             "name",

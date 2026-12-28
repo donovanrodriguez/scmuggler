@@ -356,7 +356,7 @@ pub(super) fn new_passwords(plan: &Plan) -> Vec<Value> {
         let password = match &at.tenant {
             Some(tenant) => crate::scope::api(tenant.api)
                 .and_then(|api| api.collections.iter().find(|c| c.name == at.collection))
-                .and_then(|c| c.new_secret)
+                .and_then(|c| c.secret.new)
                 .and_then(|new| new.made(body)),
             None => client::collection_named(at.collection)
                 .and_then(|(_, c)| c.secret.new_secret)

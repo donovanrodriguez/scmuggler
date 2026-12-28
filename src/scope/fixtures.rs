@@ -339,7 +339,7 @@ pub fn detail(api: &str, collection: &str) -> Option<&'static str> {
 pub fn download_at(method: &crate::http::Method, url: &str) -> Option<&'static str> {
     let asks = super::TENANT_APIS.iter().any(|a| {
         a.collections.iter().any(|c| {
-            c.download.is_some_and(|(segment, _)| {
+            c.detail.download.is_some_and(|(segment, _)| {
                 url.starts_with(&format!("{}{}/", a.base_url, c.list_path))
                     && url.ends_with(&format!("/{segment}"))
             })
@@ -353,11 +353,11 @@ pub fn download_at(method: &crate::http::Method, url: &str) -> Option<&'static s
 /// an object of `api`, by the collection whose detail path it is below.
 pub fn detail_at(api: &str, path: &str) -> Option<&'static str> {
     let found = super::api(api)?.collections.iter().find(|c| {
-        let below = match c.detail_path {
+        let below = match c.detail.path {
             "" => c.list_path,
             path => path,
         };
-        !c.detail.is_empty()
+        !c.detail.keys.is_empty()
             && path
                 .strip_prefix(below)
                 .and_then(|rest| rest.strip_prefix('/'))
@@ -369,7 +369,7 @@ pub fn detail_at(api: &str, path: &str) -> Option<&'static str> {
 #[test]
 fn every_collection_that_takes_details_has_a_detail_fixture() {
     for api in &super::TENANT_APIS[2..] {
-        for c in api.collections.iter().filter(|c| !c.detail.is_empty()) {
+        for c in api.collections.iter().filter(|c| !c.detail.keys.is_empty()) {
             assert!(
                 detail(api.name, c.name).is_some(),
                 "{}/{}",
@@ -381,7 +381,7 @@ fn every_collection_that_takes_details_has_a_detail_fixture() {
     for (api, collection, body) in DETAILS {
         let c = super::api(api).and_then(|a| a.collection(collection));
         assert!(
-            c.is_some_and(|c| !c.detail.is_empty()),
+            c.is_some_and(|c| !c.detail.keys.is_empty()),
             "{api}/{collection}"
         );
         crate::json::parse(body).unwrap();
@@ -400,7 +400,7 @@ pub fn body(api: &str, collection: &str) -> &'static str {
 /// `TenantCollection::lookup`).
 pub fn has_file(api: &str, collection: &str) -> bool {
     let c = super::api(api).and_then(|a| a.collection(collection));
-    c.is_some_and(|c| !c.lookup)
+    c.is_some_and(|c| !c.list.lookup)
 }
 
 /// What a parent of a `within` collection answers that holds nothing.
@@ -420,7 +420,7 @@ pub fn listings() -> Vec<&'static (&'static str, &'static str, &'static str)> {
             .unwrap()
             .collection(fixture.1)
             .unwrap();
-        if c.reuse.is_none() {
+        if c.list.reuse.is_none() {
             all.push(fixture);
         }
         if fixture.1 == EMPTY.1 {

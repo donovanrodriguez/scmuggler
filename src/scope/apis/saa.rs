@@ -71,6 +71,7 @@ pub static SAA: TenantApi = TenantApi {
             name: "applications",
             list_path: SAA_APPS,
             id_key: "app_id",
+
             // The groups say which applications they hold (`app_ids`).
             strip: &[
                 "app_id",
@@ -81,81 +82,91 @@ pub static SAA: TenantApi = TenantApi {
                 "webapp_settings.access_domains.fqdn_id",
                 "webapp_settings.access_domains.generated_cname",
             ],
-            // A listing gives the subdomain of a web application as
-            // `assigned_subdomain` (read-only) and a request takes
-            // `subdomain`. They are taken to be one value; no tenant showed
-            // it.
-            send_as: &[(
-                "webapp_settings.access_domains.assigned_subdomain",
-                "subdomain",
-            )],
-            membership: Some(Membership {
-                by: "application-groups",
-                key: "app_ids",
-                note: "the update request holds no `app_group_ids`, which the request schema \
+            body: BodySpec {
+                // A listing gives the subdomain of a web application as
+                // `assigned_subdomain` (read-only) and a request takes
+                // `subdomain`. They are taken to be one value; no tenant showed
+                // it.
+                send_as: &[(
+                    "webapp_settings.access_domains.assigned_subdomain",
+                    "subdomain",
+                )],
+                ..UNDER_DATA.body
+            },
+            links: LinkSpec {
+                membership: Some(Membership {
+                    by: "application-groups",
+                    key: "app_ids",
+                    note: "the update request holds no `app_group_ids`, which the request schema \
                        has, so the update may take the application out of its groups",
-            }),
+                }),
+                ..UNDER_DATA.links
+            },
             keep: Some(SAA_APP_KEYS),
-            // A listing never holds these; `has_credentials` says which exist.
-            secrets: &[
-                "rdp_settings.credentials.password",
-                "ssh_settings.credentials.password",
-                "ssh_settings.passphrase",
-                "ssh_settings.private_key",
-                "vnc_settings.credentials.password",
-                "vnc_settings.sftp_password",
-                "vnc_settings.sftp_passphrase",
-                "vnc_settings.sftp_private_key",
-            ],
-            secret_flags: &[
-                (
-                    "rdp_settings.has_credentials.has_password",
+            secret: SecretSpec {
+                // A listing never holds these; `has_credentials` says which exist.
+                paths: &[
                     "rdp_settings.credentials.password",
-                ),
-                (
-                    "ssh_settings.has_credentials.has_password",
                     "ssh_settings.credentials.password",
-                ),
-                (
-                    "ssh_settings.has_credentials.has_passphrase",
                     "ssh_settings.passphrase",
-                ),
-                (
-                    "ssh_settings.has_credentials.has_private_key",
                     "ssh_settings.private_key",
-                ),
-                (
-                    "vnc_settings.has_credentials.has_password",
                     "vnc_settings.credentials.password",
-                ),
-                (
-                    "vnc_settings.has_credentials.has_sftp_password",
                     "vnc_settings.sftp_password",
-                ),
-                (
-                    "vnc_settings.has_credentials.has_sftp_passphrase",
                     "vnc_settings.sftp_passphrase",
-                ),
-                (
-                    "vnc_settings.has_credentials.has_sftp_private_key",
                     "vnc_settings.sftp_private_key",
-                ),
-            ],
-            // A flag this version does not know still marks a secret.
-            secret_flag_objects: &[
-                (
-                    "rdp_settings.has_credentials",
-                    "rdp_settings.credentials.password",
-                ),
-                (
-                    "ssh_settings.has_credentials",
-                    "ssh_settings.credentials.password",
-                ),
-                (
-                    "vnc_settings.has_credentials",
-                    "vnc_settings.credentials.password",
-                ),
-            ],
+                ],
+                flags: &[
+                    (
+                        "rdp_settings.has_credentials.has_password",
+                        "rdp_settings.credentials.password",
+                    ),
+                    (
+                        "ssh_settings.has_credentials.has_password",
+                        "ssh_settings.credentials.password",
+                    ),
+                    (
+                        "ssh_settings.has_credentials.has_passphrase",
+                        "ssh_settings.passphrase",
+                    ),
+                    (
+                        "ssh_settings.has_credentials.has_private_key",
+                        "ssh_settings.private_key",
+                    ),
+                    (
+                        "vnc_settings.has_credentials.has_password",
+                        "vnc_settings.credentials.password",
+                    ),
+                    (
+                        "vnc_settings.has_credentials.has_sftp_password",
+                        "vnc_settings.sftp_password",
+                    ),
+                    (
+                        "vnc_settings.has_credentials.has_sftp_passphrase",
+                        "vnc_settings.sftp_passphrase",
+                    ),
+                    (
+                        "vnc_settings.has_credentials.has_sftp_private_key",
+                        "vnc_settings.sftp_private_key",
+                    ),
+                ],
+
+                // A flag this version does not know still marks a secret.
+                flag_objects: &[
+                    (
+                        "rdp_settings.has_credentials",
+                        "rdp_settings.credentials.password",
+                    ),
+                    (
+                        "ssh_settings.has_credentials",
+                        "ssh_settings.credentials.password",
+                    ),
+                    (
+                        "vnc_settings.has_credentials",
+                        "vnc_settings.credentials.password",
+                    ),
+                ],
+                ..UNDER_DATA.secret
+            },
             sends: Some(SAA_APP_KEYS),
             create_path: SAA_APPS,
             update_path: SAA_APPS,
@@ -188,9 +199,15 @@ pub static SAA: TenantApi = TenantApi {
                 IdRef::id("", "app_ids", "applications"),
                 IdRef::id("", "app_group_ids", "application-groups"),
             ],
-            // The users and groups of a rule come from the tenant's directory.
-            id_keys: &["users", "user_groups"],
-            opens: "who can reach which application without an agent",
+            links: LinkSpec {
+                // The users and groups of a rule come from the tenant's directory.
+                id_keys: &["users", "user_groups"],
+                ..UNDER_DATA.links
+            },
+            notes: PlanNotes {
+                opens: "who can reach which application without an agent",
+                ..UNDER_DATA.notes
+            },
             sends: Some(SAA_POLICY_KEYS),
             create_path: SAA_POLICIES,
             update_path: SAA_POLICIES,

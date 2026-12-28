@@ -34,7 +34,7 @@ pub(super) fn fill_in<'r>(cx: &ApiCx, st: &mut ApiState, w: &Writing<'_, 'r>) ->
     // live for the pre-shared key alone); a profile with a
     // certificate, one that changes its kind, and one with a
     // second secret are objects with a secret like any other.
-    let both_use = c.new_secret.is_some_and(|new| {
+    let both_use = c.secret.new.is_some_and(|new| {
         new.applies(wanted) && change.current.is_none_or(|current| new.applies(current))
     });
     let creates = change.kind == Kind::Create;
@@ -58,9 +58,9 @@ pub(super) fn fill_in<'r>(cx: &ApiCx, st: &mut ApiState, w: &Writing<'_, 'r>) ->
     // A new object goes out with `null` where the API listed no
     // secret. The API also lists `null` for a secret it hides, so
     // the plan says that such a field is not carried.
-    if !both_use && c.new_secret.is_none() {
+    if !both_use && c.secret.new.is_none() {
         let nulls = std::cell::Cell::new(0usize);
-        snapshot::has_secret_value_where(wanted_given, c.secrets, &|at| {
+        snapshot::has_secret_value_where(wanted_given, c.secret.paths, &|at| {
             nulls.set(nulls.get() + usize::from(matches!(at, Value::Null)));
             false
         });
@@ -85,7 +85,7 @@ pub(super) fn fill_in<'r>(cx: &ApiCx, st: &mut ApiState, w: &Writing<'_, 'r>) ->
     let mut theirs = BTreeSet::new();
     if let Some(current) = change.current {
         let mut probe = current.clone();
-        snapshot::each_secret_mut(&mut probe, c.secrets, &[], &mut |path, value| {
+        snapshot::each_secret_mut(&mut probe, c.secret.paths, &[], &mut |path, value| {
             if value.as_str() == Some(snapshot::SECRET_PLACEHOLDER) {
                 theirs.insert(path.to_string());
             }
@@ -119,11 +119,11 @@ fn blocks(c: &TenantCollection, both_use: bool, creates: bool, v: &Value) -> boo
         // A `null` of a new object is a secret it does not use,
         // unless the collection is known to list a secret it
         // holds as `null` (the one with `new_secret`).
-        (false, true) if c.new_secret.is_none() => c.new_object_lacks_secret(v),
+        (false, true) if c.secret.new.is_none() => c.new_object_lacks_secret(v),
         (false, true) => c.has_secret_but_plain(v),
         // An update of an object that is read right before it is
         // sent (`body_etag`) puts back a `null` the API listed.
-        (false, false) if c.new_secret.is_none() && c.body_etag.is_some() => {
+        (false, false) if c.secret.new.is_none() && c.request.body_etag.is_some() => {
             c.new_object_lacks_secret(v)
         }
         (false, false) => c.has_secret_but_plain(v),
@@ -146,7 +146,7 @@ pub(super) fn fill_from_file(
     let Some(file) = snap.missing_secrets() else {
         return filled;
     };
-    snapshot::each_secret_mut(v, c.secrets, &[], &mut |path, value| {
+    snapshot::each_secret_mut(v, c.secret.paths, &[], &mut |path, value| {
         let unread = value.as_str() == Some(snapshot::SECRET_PLACEHOLDER);
         if !unread || !c.may_be_given(path) {
             return None;

@@ -91,9 +91,9 @@ fn staying<'r>(cx: &ApiCx, changes: &[TenantChange<'r>]) -> Result<(Named<'r>, B
     // so its lack of the children is no statement about them either.
     let mut staying: BTreeSet<(&'static str, &'r str)> = changes
         .iter()
-        .filter(|ch| ch.kind == Kind::Delete && ch.c.view_of.is_none())
+        .filter(|ch| ch.kind == Kind::Delete && ch.c.links.view_of.is_none())
         .filter(|ch| {
-            !ch.c.deletes
+            !ch.c.allow.deletes
                 || ch
                     .current
                     .is_some_and(|v| ch.c.is_locked(v) || ch.c.stands(v))
@@ -122,7 +122,10 @@ fn staying<'r>(cx: &ApiCx, changes: &[TenantChange<'r>]) -> Result<(Named<'r>, B
                     staying.contains(&(w.parent, p)) || cx.locked[w.parent].contains(p)
                 })
             });
-            let by_view = c.view_of.is_some_and(|of| staying.contains(&(of, ch.name)));
+            let by_view = c
+                .links
+                .view_of
+                .is_some_and(|of| staying.contains(&(of, ch.name)));
             if by_parent || by_view {
                 staying.insert((c.name, ch.name));
             }
@@ -172,10 +175,10 @@ fn delete_collection<'r>(
     st.plan
         .deletes
         .extend(st.ranked.remove(c.name).unwrap_or_default());
-    if deleted > 1 && !c.many_deletes.is_empty() {
+    if deleted > 1 && !c.notes.many_deletes.is_empty() {
         st.notes.push(format!(
             "{subject}: {deleted} deletes are planned, and {} (the deletes stay planned)",
-            c.many_deletes
+            c.notes.many_deletes
         ));
     }
     let created = st.plan.writes.iter().any(|op| {
@@ -183,10 +186,10 @@ fn delete_collection<'r>(
         let api_here = here.tenant.as_ref().is_some_and(|t| t.api == api.name);
         matches!(op, Op::Create { .. }) && api_here && here.collection == c.name
     });
-    if created && deleted > 0 && !c.no_rename.is_empty() {
+    if created && deleted > 0 && !c.notes.no_rename.is_empty() {
         st.notes.push(format!(
             "{subject}: this plan creates and deletes objects, and {} (both stay planned)",
-            c.no_rename
+            c.notes.no_rename
         ));
     }
     Ok(())
@@ -261,12 +264,12 @@ fn delete_steps<'r>(
     let stored = ids.revisions(api.name, c.name, change.name);
     // Without revisions, two entries are copies of one object (a
     // subnet listed once per segment), and one delete removes it.
-    let stored = match c.every_revision_listed {
+    let stored = match c.identity.every_revision_listed {
         true => stored,
         false => &stored[stored.len().saturating_sub(1)..],
     };
     for stored in stored {
-        let revision = match c.every_revision_listed {
+        let revision = match c.identity.every_revision_listed {
             true => stored.revision,
             false => None,
         };
@@ -275,10 +278,10 @@ fn delete_steps<'r>(
             id: stored.id.clone(),
         });
     }
-    if !c.side_effect.is_empty() {
+    if !c.notes.side_effect.is_empty() {
         st.notes.push(format!(
             "{label}: this delete {} (the delete stays planned)",
-            c.side_effect
+            c.notes.side_effect
         ));
     }
     Ok(())
@@ -304,7 +307,7 @@ fn left_alone<'r>(
     }
     // A view goes with the object it is a view of, which has a
     // change of its own.
-    if c.view_of.is_some() {
+    if c.links.view_of.is_some() {
         return Err(Stop::Skip);
     }
     // What goes with the object it is told by needs no line.
@@ -315,10 +318,10 @@ fn left_alone<'r>(
                 del.deleting.contains(&(*to, p)) && !del.staying.contains(&(*to, p))
             })
     });
-    if !c.deletes && goes_along {
+    if !c.allow.deletes && goes_along {
         return Err(Stop::Skip);
     }
-    if !c.deletes {
+    if !c.allow.deletes {
         st.notes.push(format!(
             "{label}: in the tenant and not in {}; scmuggler never deletes {}{}, so it \
              is left alone",
@@ -399,13 +402,17 @@ fn referrers(
     let mut unread: Vec<&'static str> = Vec::new();
     for referrer in api.collections {
         let by_name = referrer.names.iter().any(|(_, to)| *to == c.name);
-        let by_id = referrer.id_links.iter().any(|l| l.to.contains(&c.name));
+        let by_id = referrer
+            .links
+            .id_links
+            .iter()
+            .any(|l| l.to.contains(&c.name));
         if !referrer.refs.iter().any(|r| r.names(c.name)) && !by_name && !by_id {
             continue;
         }
         // The API takes a deleted object out of an order that is
         // written after the deletes.
-        if referrer.after_deletes {
+        if referrer.after_deletes() {
             continue;
         }
         let links_it = |v: &Value| {
@@ -438,7 +445,7 @@ fn referrers(
             let key = (referrer.name, name);
             // What cannot be deleted by itself goes with the object
             // it is told by (a value of a tag, a rule instance).
-            let part_of = !referrer.deletes
+            let part_of = !referrer.allow.deletes
                 && referrer.names.iter().any(|(field, to)| {
                     *to == c.name
                         && (referrer.key_also.contains(field) || referrer.name_key == *field)
@@ -454,7 +461,7 @@ fn referrers(
             // planned, so a written referrer no longer names it.
             // The same goes for a write of another view of it.
             let rewritten = written.iter().any(|w| {
-                let view = [w.c.reuse, w.c.view_of].contains(&Some(referrer.name));
+                let view = [w.c.list.reuse, w.c.links.view_of].contains(&Some(referrer.name));
                 (std::ptr::eq(w.c, referrer) || view) && w.name == name
             });
             if !rewritten && names_it(item) {
@@ -511,7 +518,8 @@ fn release_before(cx: &ApiCx, st: &mut ApiState, changes: &[TenantChange], first
     let mut releases: Vec<Op> = Vec::new();
     for change in changes.iter().filter(|ch| ch.kind == Kind::Delete) {
         let c = change.c;
-        let (true, Some(_), Some(current)) = (c.blocks_deletes, c.view_of, change.current) else {
+        let (true, Some(_), Some(current)) = (c.blocks_deletes(), c.links.view_of, change.current)
+        else {
             continue;
         };
         let old = c.sent_for(true, &c.sendable_one(current.clone()));
@@ -535,7 +543,7 @@ fn release_before(cx: &ApiCx, st: &mut ApiState, changes: &[TenantChange], first
             "{label}: it is updated before the deletes although it goes with its {}: the API \
              refuses the delete of an object that this list names (seen live), so the names \
              of the objects this plan deletes are taken out of it first",
-            c.view_of.unwrap_or_default()
+            c.links.view_of.unwrap_or_default()
         ));
         releases.push(Op::Update {
             at: cx.at(c, change, None),

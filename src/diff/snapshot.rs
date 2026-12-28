@@ -485,7 +485,11 @@ impl Snapshot {
         if self.tree.is_some() {
             return Ok(self.tree.clone());
         }
-        let Some(c) = scope::SETUP.collections.iter().find(|c| c.is_folders) else {
+        let Some(c) = scope::SETUP
+            .collections
+            .iter()
+            .find(|c| c.identity.is_folders)
+        else {
             return Ok(None);
         };
         let Some(defined) = self.shared_tenant_listing(&scope::SETUP, c)? else {
@@ -782,13 +786,18 @@ impl Snapshot {
     /// The parent of each folder this side defines (`tenant/setup`).
     pub fn defined_parents(&self) -> Result<BTreeMap<String, String>> {
         let mut parents = BTreeMap::new();
-        let Some(c) = scope::SETUP.collections.iter().find(|c| c.is_folders) else {
+        let Some(c) = scope::SETUP
+            .collections
+            .iter()
+            .find(|c| c.identity.is_folders)
+        else {
             return Ok(parents);
         };
         let defined = self.shared_tenant_listing(&scope::SETUP, c)?;
         for item in defined.iter().flat_map(|items| items.iter()) {
             let name = item.get("name").and_then(Value::as_str);
             let parent = c
+                .content
                 .parent_key
                 .and_then(|k| item.get(k))
                 .and_then(Value::as_str);
@@ -860,10 +869,13 @@ impl Snapshot {
             }
         };
         for api in scope::TENANT_APIS {
-            for c in api.collections.iter().filter(|c| c.is_folders) {
+            for c in api.collections.iter().filter(|c| c.identity.is_folders) {
                 let key = (snapshot::tenant_dir(api.name), c.name.to_string());
                 for item in files.get_mut(&key).into_iter().flatten() {
-                    for field in [Some(c.name_key), c.parent_key].into_iter().flatten() {
+                    for field in [Some(c.name_key), c.content.parent_key]
+                        .into_iter()
+                        .flatten()
+                    {
                         let now = item.get(field).and_then(Value::as_str);
                         let to = now.and_then(|n| pairs.iter().find(|(config, _)| config == n));
                         if let (Some((_, listed)), Some(fields)) = (to, item.as_object_mut()) {
@@ -952,8 +964,14 @@ impl Snapshot {
                 let TenantHave::Items(mut items) = self.tenant_have(api, c)? else {
                     continue;
                 };
-                for item in items.iter_mut().filter(|_| c.is_folders && definitions) {
-                    for key in [Some(c.name_key), c.parent_key].into_iter().flatten() {
+                for item in items
+                    .iter_mut()
+                    .filter(|_| c.identity.is_folders && definitions)
+                {
+                    for key in [Some(c.name_key), c.content.parent_key]
+                        .into_iter()
+                        .flatten()
+                    {
                         let Some(now) = item.get(key).and_then(Value::as_str) else {
                             continue;
                         };

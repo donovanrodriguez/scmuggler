@@ -27,8 +27,13 @@ fn rev53_sec_the_serial_numbers_of_a_device_group_stay_out_of_a_snapshot_that_ke
 fn every_never_kept_path_is_a_secret_path() {
     for api in TENANT_APIS {
         for c in api.collections {
-            for path in c.never_kept {
-                assert!(c.secrets.contains(path), "{}/{}: {path}", api.name, c.name);
+            for path in c.secret.never_kept {
+                assert!(
+                    c.secret.paths.contains(path),
+                    "{}/{}: {path}",
+                    api.name,
+                    c.name
+                );
             }
         }
     }

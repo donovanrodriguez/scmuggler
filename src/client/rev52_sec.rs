@@ -15,7 +15,7 @@ fn rev52_sec_the_client_refuses_a_tenant_level_body_with_a_stored_secret() {
     let c = crate::scope::LOG_FORWARDING
         .collections
         .iter()
-        .find(|c| c.secrets.contains(&"destination.profileToken"))
+        .find(|c| c.secret.paths.contains(&"destination.profileToken"))
         .expect("a log forwarding collection with a token");
     let typed = json!({"destination": {"displayName": "d", "profileToken": "typed by hand"}});
     assert!(tenant_body(c, &typed, true).is_err(), "the control");

@@ -21,7 +21,7 @@ fn an_airs_profile_names_dlp_profiles_by_name() {
     assert!(text.contains("PCI") && !text.contains("11995"), "{text}");
     let body = profiles.write_body(&item, &|_, _| None).unwrap();
     assert_eq!(body["policy"]["dlp-data-profiles"], json!([]));
-    assert_eq!(texts_at(&body, profiles.needs[0].0), ["PCI"]);
+    assert_eq!(texts_at(&body, profiles.links.needs[0].0), ["PCI"]);
 }
 
 /// A resolver connection source that is listed without `type` is not

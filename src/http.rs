@@ -681,11 +681,11 @@ pub mod fake {
         let path = req.url.split('?').next().unwrap_or_default();
         let api = crate::scope::api(tenant_api(&req.url)?)?;
         let by_id = api.collections.iter().any(|c| {
-            !c.detail.is_empty()
+            !c.detail.keys.is_empty()
                 && path
                     .strip_prefix(api.base_url)
                     .and_then(|rest| {
-                        rest.strip_prefix(match c.detail_path {
+                        rest.strip_prefix(match c.detail.path {
                             "" => c.list_path,
                             path => path,
                         })

@@ -36,8 +36,11 @@ pub static AIRS: TenantApi = TenantApi {
             list_key: "custom_topics",
             name_key: "topic_name",
             id_key: "topic_id",
-            revision_key: Some("revision"),
-            every_revision_listed: false,
+            identity: Identity {
+                revision_key: Some("revision"),
+                every_revision_listed: false,
+                ..PLAIN.identity
+            },
             strip: &[
                 "topic_id",
                 "revision",
@@ -61,8 +64,11 @@ pub static AIRS: TenantApi = TenantApi {
             list_key: "ai_profiles",
             name_key: "profile_name",
             id_key: "profile_id",
-            revision_key: Some("revision"),
-            every_revision_listed: true,
+            identity: Identity {
+                revision_key: Some("revision"),
+                every_revision_listed: true,
+                ..PLAIN.identity
+            },
             strip: &[
                 "profile_id",
                 "revision",
@@ -74,14 +80,26 @@ pub static AIRS: TenantApi = TenantApi {
             ],
             refs: &[AIRS_TOPIC_REF],
             keep: Some(&["profile_name", "active", "policy"]),
-            from_listing: Some(airs_profile_listed),
-            whole_since: WHOLE_72,
-            to_request: Some(airs_profile_request),
-            needs: &[(
-                "policy.ai-security-profiles.model-configuration.data-protection.\
+            content: Content {
+                from_listing: Some(airs_profile_listed),
+                ..PLAIN.content
+            },
+            notes: PlanNotes {
+                whole_since: WHOLE_72,
+                ..PLAIN.notes
+            },
+            request: RequestSpec {
+                to_request: Some(airs_profile_request),
+                ..PLAIN.request
+            },
+            links: LinkSpec {
+                needs: &[(
+                    "policy.ai-security-profiles.model-configuration.data-protection.\
                  data-leak-detection.member.text",
-                "dlp:data-profiles",
-            )],
+                    "dlp:data-profiles",
+                )],
+                ..PLAIN.links
+            },
             create_path: "/aisec/v1/mgmt/profile",
             update_path: "/aisec/v1/mgmt/profile/uuid",
             delete_path: "/aisec/v1/mgmt/profile",
