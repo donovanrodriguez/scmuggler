@@ -240,14 +240,14 @@ pub(super) fn stub_rules(
 /// Adds the notes about changes the item loop only saw: a copy that differs
 /// while its home listing does not, the differences of a snippet that is
 /// not written, and the changes to objects without a name.
-pub(super) fn copies_and_counts(seen: Seen, snap: &Snapshot, st: &mut PassState) {
-    let Seen {
+pub(super) fn copies_and_counts(unplanned: Unplanned, snap: &Snapshot, st: &mut PassState) {
+    let Unplanned {
         at_home,
         away,
         snippet_away,
         snippet_changes,
         nameless,
-    } = seen;
+    } = unplanned;
     for (collection, key) in away {
         if at_home.contains(&(collection, key.clone())) {
             continue;

@@ -12,32 +12,44 @@ use crate::diff::NOT_WRITTEN;
 /// made a plan of many addresses quadratic.
 type OwnNames = std::collections::HashMap<(bool, String, String, String), BTreeSet<String>>;
 
-/// What the walks of the report find.
+/// What the first walk of the report finds in the items that are no object
+/// to plan.
 #[derive(Default)]
-pub(super) struct Found<'r> {
-    /// What each change means for the tenant, by collection and object.
-    pub(super) planned: BTreeMap<(&'static str, ObjectKey), Kind>,
-    /// The operations before the plan is put in order.
-    pub(super) pending: Vec<Pending>,
+pub(super) struct Classified<'r> {
     /// The folders only one side has, whose objects are not planned.
     pub(super) one_sided: BTreeSet<&'r str>,
     /// The places whose rule order a side did not record.
     pub(super) unordered: BTreeSet<Place>,
     /// The places where the comparison found the order changed.
     pub(super) reordered: Vec<(String, &'static str)>,
+}
+
+/// What the item loop plans.
+#[derive(Default)]
+pub(super) struct ItemPlan {
+    /// What each change means for the tenant, by collection and object.
+    pub(super) planned: BTreeMap<(&'static str, ObjectKey), Kind>,
+    /// The operations before the plan is put in order.
+    pub(super) pending: Vec<Pending>,
+}
+
+/// Listings of the two sides that the item loop reads when it first asks
+/// for them and keeps for the rest of the pass.
+#[derive(Default)]
+struct ListingCache {
+    /// The names of the own objects of a container in a collection of a
+    /// side.
+    own_names: OwnNames,
     /// The keys the snapshot holds in the other rulebase file of a place,
-    /// each with whether that copy has a `position`; read when first asked.
+    /// each with whether that copy has a `position`.
     other_rulebase: BTreeMap<Place, BTreeMap<ObjectKey, bool>>,
-    /// Where the snapshot's listing of a place has each object; read when
-    /// first asked.
+    /// Where the snapshot's listing of a place has each object.
     snapshot_order: BTreeMap<Place, BTreeMap<ObjectKey, usize>>,
-    /// The changes that are counted or noted and not planned.
-    pub(super) seen: Seen<'r>,
 }
 
 /// Changes the item loop does not plan where it meets them.
 #[derive(Default)]
-pub(super) struct Seen<'r> {
+pub(super) struct Unplanned<'r> {
     /// Changes seen in the listing of the folder that defines the object.
     pub(super) at_home: BTreeSet<(&'static str, ObjectKey)>,
     /// Changes seen only in the copy a folder below it lists.
@@ -52,7 +64,7 @@ pub(super) struct Seen<'r> {
 }
 
 /// Indexes of the report that the item loop asks for every item.
-pub(super) struct Indexes<'r> {
+pub(super) struct ReportIndex<'r> {
     /// The places of a collection whose new entries the server names where
     /// the snapshot holds an entry the tenant lacks.
     unmatched_entries: BTreeSet<(&'r str, &'r str)>,
@@ -62,9 +74,9 @@ pub(super) struct Indexes<'r> {
     updated_to: BTreeMap<(&'static str, &'r str, &'r str), &'r Value>,
 }
 
-impl<'r> Indexes<'r> {
+impl<'r> ReportIndex<'r> {
     /// Reads the indexes from the report.
-    pub(super) fn of(report: &'r diff::Report) -> Indexes<'r> {
+    pub(super) fn of(report: &'r diff::Report) -> ReportIndex<'r> {
         // The places of a collection whose new entries the server names where
         // the snapshot holds an entry the tenant lacks. `diff` has paired the
         // entries that differ only in their name already, so an entry the
@@ -126,7 +138,7 @@ impl<'r> Indexes<'r> {
                 _ => None,
             })
             .collect();
-        Indexes {
+        ReportIndex {
             unmatched_entries,
             doomed,
             updated_to,
@@ -136,45 +148,58 @@ impl<'r> Indexes<'r> {
 
 /// What the item loop reads.
 pub(super) struct ItemPlanner<'c, 'a, 'r> {
-    pub(super) pass: Pass<'c, 'a>,
-    pub(super) indexes: &'c Indexes<'r>,
-    own_names: std::cell::RefCell<OwnNames>,
+    pass: Pass<'c, 'a>,
+    index: &'c ReportIndex<'r>,
+    /// The folders only one side has, whose objects are not planned.
+    one_sided: &'c BTreeSet<&'r str>,
+    cache: ListingCache,
+    /// The changes that are counted or noted and not planned.
+    unplanned: Unplanned<'r>,
+    plan: ItemPlan,
 }
 
 impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
-    /// A planner over the indexes of one report.
-    pub(super) fn new(pass: Pass<'c, 'a>, indexes: &'c Indexes<'r>) -> Self {
+    /// A planner over the index of one report. `unplanned` holds what the
+    /// first walk of the report counted already.
+    pub(super) fn new(
+        pass: Pass<'c, 'a>,
+        index: &'c ReportIndex<'r>,
+        one_sided: &'c BTreeSet<&'r str>,
+        unplanned: Unplanned<'r>,
+    ) -> Self {
         ItemPlanner {
             pass,
-            indexes,
-            own_names: Default::default(),
+            index,
+            one_sided,
+            cache: ListingCache::default(),
+            unplanned,
+            plan: ItemPlan::default(),
         }
     }
 
-    /// Plans every added, changed, or deleted object of the report.
+    /// Plans every added, changed, or deleted object of the report. Returns
+    /// the planned operations and the changes that were only counted.
     pub(super) fn plan_items(
-        &self,
+        mut self,
         report: &'r diff::Report,
-        found: &mut Found<'r>,
         st: &mut PassState,
-    ) -> Result<()> {
+    ) -> Result<(ItemPlan, Unplanned<'r>)> {
         for item in &report.items {
-            self.plan_item(item, found, st)?;
+            self.plan_item(item, st)?;
         }
-        Ok(())
+        Ok((self.plan, self.unplanned))
     }
 
     /// Plans one item of the report: a pending operation, a note, a count,
     /// or nothing.
-    fn plan_item(&self, item: &'r Item, found: &mut Found<'r>, st: &mut PassState) -> Result<()> {
-        let Some(s) = self.locate(item, found, st) else {
+    fn plan_item(&mut self, item: &'r Item, st: &mut PassState) -> Result<()> {
+        let Some(s) = self.locate(item, st) else {
             return Ok(());
         };
-        if self.snippet_copy(&s, found, st) || self.inherited_copy(&s, found, st) {
+        if self.snippet_copy(&s, st) || self.inherited_copy(&s, st) {
             return Ok(());
         }
-        found
-            .seen
+        self.unplanned
             .at_home
             .insert((s.place.collection, s.object.clone()));
         if let Some(note) = self.registry_refusal(&s) {
@@ -188,23 +213,18 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         {
             return Ok(());
         }
-        self.write(s, found, st)
+        self.write(s, st)
     }
 
     /// Finds where an item is planned: the container, the key there, and the
     /// name. `None` for an item that is not planned as an object, which is
     /// counted or reported here where that is due.
-    fn locate(
-        &self,
-        item: &'r Item,
-        found: &mut Found<'r>,
-        st: &mut PassState,
-    ) -> Option<Subject<'r>> {
+    fn locate(&mut self, item: &'r Item, st: &mut PassState) -> Option<Subject<'r>> {
         let cx = self.pass.cx;
-        let one_sided = &found.one_sided;
-        let at_home = &mut found.seen.at_home;
-        let snippet_changes = &mut found.seen.snippet_changes;
-        let nameless = &mut found.seen.nameless;
+        let one_sided = self.one_sided;
+        let at_home = &mut self.unplanned.at_home;
+        let snippet_changes = &mut self.unplanned.snippet_changes;
+        let nameless = &mut self.unplanned.nameless;
         let (place, key, kind) = match item {
             Item::Added { place, key, .. } => (place, key, Kind::Create),
             Item::Modified { place, key, .. } => (place, key, Kind::Update),
@@ -308,7 +328,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
 
     /// Handles the copy a folder lists of a snippet's object. True when the
     /// item is such a copy, which is planned where the snippet holds it.
-    fn snippet_copy(&self, s: &Subject<'r>, found: &mut Found<'r>, st: &mut PassState) -> bool {
+    fn snippet_copy(&mut self, s: &Subject<'r>, st: &mut PassState) -> bool {
         let item = s.item;
         let place = s.place;
         let in_snippet = s.in_snippet;
@@ -317,7 +337,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let live = self.pass.inp.live;
         let snap = self.pass.inp.snap;
         let cx = self.pass.cx;
-        let snippet_away = &mut found.seen.snippet_away;
+        let snippet_away = &mut self.unplanned.snippet_away;
         // The copy a folder lists of a snippet's object. The object is
         // compared, and planned or noted, where the snippet holds it.
         if let Some(snippet) = object.snippet.as_deref().filter(|_| !in_snippet) {
@@ -379,7 +399,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
 
     /// Handles the copy a folder lists of an object a folder above defines.
     /// True when the item is such a copy.
-    fn inherited_copy(&self, s: &Subject<'r>, found: &mut Found<'r>, st: &mut PassState) -> bool {
+    fn inherited_copy(&mut self, s: &Subject<'r>, st: &mut PassState) -> bool {
         let item = s.item;
         let place = s.place;
         let key = s.key;
@@ -390,7 +410,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let snap = self.pass.inp.snap;
         let cx = self.pass.cx;
         let tree = &self.pass.cx.tree;
-        let away = &mut found.seen.away;
+        let away = &mut self.unplanned.away;
         // A new folder lists what it inherits, which is no change.
         if !in_snippet && object.folder != place.folder && cx.is_new_folder(&place.folder) {
             return true;
@@ -603,20 +623,20 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// The own objects of this container that a side lists in a
     /// collection under this name. A snippet's own listing holds them
     /// with `snippet` and no `folder`.
-    fn own(&self, s: &Subject, side: &Snapshot, collection: &str) -> Result<bool> {
+    fn own(&mut self, s: &Subject, side: &Snapshot, collection: &str) -> Result<bool> {
         let place = s.place;
         let in_snippet = s.in_snippet;
         let folder_key = &s.folder_key;
         let name = &s.name;
         let live = self.pass.inp.live;
-        let own_names = &self.own_names;
+        let own_names = &mut self.cache.own_names;
         let cached = (
             std::ptr::eq(side, live),
             folder_key.clone(),
             collection.to_string(),
             place.folder.clone(),
         );
-        if let Some(names) = own_names.borrow().get(&cached) {
+        if let Some(names) = own_names.get(&cached) {
             return Ok(names.contains(name.as_str()));
         }
         let listing = listing_of(side, folder_key, collection)?.unwrap_or_default();
@@ -634,20 +654,20 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
             .collect();
         let found = names.contains(name.as_str());
-        own_names.borrow_mut().insert(cached, names);
+        own_names.insert(cached, names);
         Ok(found)
     }
 
     /// Leaves an object alone that the snapshot holds in one collection and
     /// the tenant in another that shares its names. True when it is one.
-    fn shared_name_swap(&self, s: &Subject, st: &mut PassState) -> Result<bool> {
+    fn shared_name_swap(&mut self, s: &Subject, st: &mut PassState) -> Result<bool> {
         let kind = s.kind;
         let folder_key = &s.folder_key;
         let name = &s.name;
         let c = s.c;
         let live = self.pass.inp.live;
         let snap = self.pass.inp.snap;
-        let own = |side: &Snapshot, collection: &str| self.own(s, side, collection);
+        let mut own = |side: &Snapshot, collection: &str| self.own(s, side, collection);
         // An object that the snapshot holds in one collection and the
         // tenant in another collection that shares its names (an address
         // that became an address group) can be neither created, while the
@@ -692,7 +712,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
 
     /// Leaves out the create or delete of a rule whose other rulebase stands
     /// in the way. True when the item is left out.
-    fn rulebase_change(&self, s: &Subject, st: &mut PassState) -> Result<bool> {
+    fn rulebase_change(&mut self, s: &Subject, st: &mut PassState) -> Result<bool> {
         let kind = s.kind;
         let in_snippet = s.in_snippet;
         let folder_key = &s.folder_key;
@@ -702,7 +722,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let live = self.pass.inp.live;
         let held_back = self.pass.inp.held_back;
         let scope = self.pass.scope;
-        let own = |side: &Snapshot, collection: &str| self.own(s, side, collection);
+        let mut own = |side: &Snapshot, collection: &str| self.own(s, side, collection);
         // A rule name is unique over both rulebases of a folder (seen
         // live). A snippet has one list of rules per path.
         if let Some(other) = c.other_rulebase().filter(|_| !in_snippet) {
@@ -848,12 +868,12 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
 
     /// Builds the operation of an object that is planned and adds it to the
     /// pending operations, or notes why it is not planned.
-    fn write(&self, s: Subject<'r>, found: &mut Found<'r>, st: &mut PassState) -> Result<()> {
+    fn write(&mut self, s: Subject<'r>, st: &mut PassState) -> Result<()> {
         let mut sent_old: Option<Value> = None;
         let mut after_delete: Option<(String, String, String)> = None;
         let (op, value) = match s.item {
             Item::Added { value, .. } => {
-                let Some((op, holder)) = self.create(&s, value, found, st)? else {
+                let Some((op, holder)) = self.create(&s, value, st)? else {
                     return Ok(());
                 };
                 after_delete = holder;
@@ -874,7 +894,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             }
             _ => unreachable!("only adds, changes, and deletes reach this point"),
         };
-        self.push(s, op, value, (sent_old, after_delete), found)
+        self.push(s, op, value, (sent_old, after_delete))
     }
 
     /// The id an update or a delete names its object by, or a problem. Only
@@ -914,13 +934,12 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// with a note. Next to the operation it gives the holder of a value
     /// the object needs, when the delete of that holder goes first.
     fn create(
-        &self,
+        &mut self,
         s: &Subject,
         value: &Value,
-        found: &mut Found,
         st: &mut PassState,
     ) -> Result<Option<(Op, Option<AfterDelete>)>> {
-        if !self.creatable(s, value, found, st)? {
+        if !self.creatable(s, value, st)? {
             return Ok(None);
         }
         let Some(after_delete) = self.unique_value(s, value, st)? else {
@@ -978,20 +997,14 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// The checks of a create that need no listing of the tenant: a rule
     /// without content, a rule whose rulebase the snapshot does not say, and
     /// an entry the server names. False when the create is not planned.
-    fn creatable(
-        &self,
-        s: &Subject,
-        value: &Value,
-        found: &mut Found,
-        st: &mut PassState,
-    ) -> Result<bool> {
+    fn creatable(&mut self, s: &Subject, value: &Value, st: &mut PassState) -> Result<bool> {
         let place = s.place;
         let key = s.key;
         let in_snippet = s.in_snippet;
         let c = s.c;
         let label = &s.label;
         let snap = self.pass.inp.snap;
-        let other_rulebase = &mut found.other_rulebase;
+        let other_rulebase = &mut self.cache.other_rulebase;
         let stub_note = |verb: &str| s.stub_note(verb);
         if is_stub(c, value) {
             st.note_once(stub_note("created"));
@@ -1074,10 +1087,10 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         Ok(true)
     }
 
-    /// A folder this plan creates starts with what the first
-    /// folder above it that the tenant has lists.
     /// Gives what the tenant lists in the collection for the object's line,
-    /// for a collection with a value the API takes once along a line.
+    /// for a collection with a value the API takes once along a line. A
+    /// folder this plan creates starts with what the first folder above it
+    /// that the tenant has lists.
     fn line_listing(&self, s: &Subject, st: &mut PassState) -> Result<Vec<Value>> {
         let folder_key = &s.folder_key;
         let c = s.c;
@@ -1138,8 +1151,8 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let c = s.c;
         let label = &s.label;
         let held_back = self.pass.inp.held_back;
-        let doomed = &self.indexes.doomed;
-        let updated_to = &self.indexes.updated_to;
+        let doomed = &self.index.doomed;
+        let updated_to = &self.index.updated_to;
         let tenant_listing = self.line_listing(s, st)?;
         let mut after_delete: Option<AfterDelete> = None;
         let mut swapped: Option<(String, String)> = None;
@@ -1441,7 +1454,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let label = &s.label;
         let sent_folder = &s.sent_folder;
         let snap = self.pass.inp.snap;
-        let unmatched_entries = &self.indexes.unmatched_entries;
+        let unmatched_entries = &self.index.unmatched_entries;
         let id = |problems: &mut Vec<String>, verb: &str| self.id(s, problems, verb);
         let as_sent = |body: Value| s.as_sent(body);
         let unwritable = |body: &Value| s.unwritable(body);
@@ -1495,12 +1508,11 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
 
     /// Ranks an operation and adds it to the pending ones.
     fn push(
-        &self,
+        &mut self,
         s: Subject,
         op: Op,
         value: &Value,
         (sent_old, after_delete): (Option<Value>, Option<AfterDelete>),
-        found: &mut Found,
     ) -> Result<()> {
         let Subject {
             kind,
@@ -1512,8 +1524,8 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             ..
         } = s;
         let (snap, cx) = (self.pass.inp.snap, self.pass.cx);
-        let (planned, pending) = (&mut found.planned, &mut found.pending);
-        let snapshot_order = &mut found.snapshot_order;
+        let (planned, pending) = (&mut self.plan.planned, &mut self.plan.pending);
+        let snapshot_order = &mut self.cache.snapshot_order;
         // A rulebase without a move request keeps its rules in the order
         // they were created, so the creates follow the snapshot's order.
         // So do the creates in a container that is new.
@@ -1662,22 +1674,21 @@ pub(in crate::import) fn is_stub(c: &Collection, value: &Value) -> bool {
 /// The first walk of the report, for the items that are no object to plan:
 /// what was not compared becomes a note, a changed order and a folder only
 /// one side has are recorded, and the changes of a snippet that is not
-/// written are counted.
+/// written are counted in `unplanned`.
 pub(super) fn classify<'r>(
     report: &'r diff::Report,
     pass: Pass,
-    found: &mut Found<'r>,
+    unplanned: &mut Unplanned<'r>,
     st: &mut PassState,
-) {
+) -> Classified<'r> {
     let (live, snap, cx) = (pass.inp.live, pass.inp.snap, pass.cx);
-    let Found {
+    let mut classified = Classified::default();
+    let Classified {
         one_sided,
         unordered,
         reordered,
-        seen,
-        ..
-    } = found;
-    let snippet_changes = &mut seen.snippet_changes;
+    } = &mut classified;
+    let snippet_changes = &mut unplanned.snippet_changes;
     let shown = |side: &Which| match side {
         Which::A => live.shown(),
         Which::B => snap.shown(),
@@ -1792,4 +1803,5 @@ pub(super) fn classify<'r>(
             _ => {}
         }
     }
+    classified
 }

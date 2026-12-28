@@ -287,19 +287,17 @@ fn plan_pass(
         cx: &cx,
     };
     let tree = &cx.tree;
-    let mut found = Found::default();
-    classify(&report, pass, &mut found, &mut st);
-    let indexes = Indexes::of(&report);
-    ItemPlanner::new(pass, &indexes).plan_items(&report, &mut found, &mut st)?;
-    let Found {
-        planned,
-        pending,
+    let mut unplanned = Unplanned::default();
+    let Classified {
+        one_sided,
         unordered,
         reordered,
-        seen,
-        ..
-    } = found;
-    notes::copies_and_counts(seen, snap, &mut st);
+    } = classify(&report, pass, &mut unplanned, &mut st);
+    let index = ReportIndex::of(&report);
+    let (items, unplanned) =
+        ItemPlanner::new(pass, &index, &one_sided, unplanned).plan_items(&report, &mut st)?;
+    let ItemPlan { planned, pending } = items;
+    notes::copies_and_counts(unplanned, snap, &mut st);
 
     notes::unread_for_deletes(live, tree, &pending, &mut st.notes);
 

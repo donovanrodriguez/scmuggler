@@ -341,10 +341,9 @@ pub(in crate::import) enum Kind {
 
 /// An operation before the plan is put in order.
 pub(super) struct Pending {
-    /// Collection index, folder index, and name: the order when no
-    /// reference says otherwise.
-    /// Collection rank, folder index, place in the snapshot's rulebase (for
-    /// a create in a rulebase without a move request, else 0), and name.
+    /// The order when no reference says otherwise: collection rank, folder
+    /// index, place in the snapshot's rulebase (for a create in a rulebase
+    /// without a move request, else 0), and name.
     pub(super) rank: (usize, usize, usize, String),
     pub(super) kind: Kind,
     pub(super) key: ObjectKey,
