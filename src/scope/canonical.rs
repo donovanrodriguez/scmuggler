@@ -1,0 +1,388 @@
+use super::*;
+
+impl TenantCollection {
+    /// True when `item` of a listing is also read by id for its `detail`:
+    /// the collection takes details, the item is of the kind that has an
+    /// answer by id (`detail_when`), and it is not a locked one of a
+    /// collection that reads only the others (`detail_unlocked`).
+    pub fn reads_detail(&self, item: &Value) -> bool {
+        if self.detail.is_empty() || (self.detail_unlocked && self.is_locked(item)) {
+            return false;
+        }
+        self.detail_when
+            .is_none_or(|(key, value)| item.get(key).and_then(Value::as_str) == Some(value))
+    }
+
+    /// Adds to `item` the `detail` keys of `answer`, the answer by id of
+    /// that item, where the listing left them out; a key the listing gave
+    /// is kept, and every other key of the answer is dropped. An answer
+    /// that is no object, that lacks the key it holds the object under
+    /// (`detail_under`), or that holds none of the detail keys is an error:
+    /// it is no answer by id this version knows, and taking it for an
+    /// object without details would give a file that looks complete.
+    pub fn merge_detail(&self, item: &mut Value, answer: Value) -> Result<(), String> {
+        let found = match (self.detail_under, answer) {
+            (Some(under), Value::Object(mut outer)) => match outer.remove(under) {
+                Some(Value::Object(found)) => found,
+                _ => return Err(format!("the answer has no object under `{under}`")),
+            },
+            (None, Value::Object(found)) => found,
+            _ => return Err("the answer is no JSON object".to_string()),
+        };
+        if !self.detail.iter().any(|key| found.contains_key(*key)) {
+            let keys: Vec<String> = self.detail.iter().map(|k| format!("`{k}`")).collect();
+            return Err(format!("the answer holds none of {}", keys.join(", ")));
+        }
+        let Some(fields) = item.as_object_mut() else {
+            return Ok(());
+        };
+        for (key, value) in found {
+            if self.detail.contains(&key.as_str()) {
+                fields.entry(key).or_insert(value);
+            }
+        }
+        Ok(())
+    }
+
+    /// What identifies an object of this collection: its name, followed by
+    /// the values of `key_also` in parentheses when the collection has any
+    /// (`name (cloud, security_rule)`). A missing value shows as `-`.
+    pub fn key_of(&self, v: &Value) -> Option<String> {
+        let key = self.key_without_copy(v)?;
+        Some(match v.get(COPY).and_then(Value::as_u64) {
+            Some(n) => format!("{key} (copy {n})"),
+            None => key,
+        })
+    }
+
+    /// Numbers the objects of a listing that have one name: the second and
+    /// every later one gets `COPY`, in the order of their content, so that
+    /// each has a key of its own. Copies that are kept as they are (locked
+    /// ones, and equal ones of a collection that may list an object twice)
+    /// get none.
+    pub fn number_copies(&self, raw: &mut [Value]) {
+        if self.every_revision_listed || self.lookup {
+            return;
+        }
+        let mut by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, item) in raw.iter().enumerate() {
+            if let Some(key) = self.key_without_copy(item) {
+                by_key.entry(key).or_default().push(i);
+            }
+        }
+        let taken: BTreeSet<String> = by_key.keys().cloned().collect();
+        for (key, all) in by_key.iter().filter(|(_, copies)| copies.len() > 1) {
+            // Shipped content keeps the plain name.
+            let copies = all.iter().filter(|i| !self.is_locked(&raw[**i]));
+            let copies: Vec<usize> = copies.copied().collect();
+            let plain = usize::from(copies.len() == all.len());
+            let id = |v: &Value| v.get(self.id_key).map(Value::to_string);
+            let mut order: Vec<(String, Option<String>, usize)> = copies
+                .iter()
+                .map(|i| {
+                    let text = self.canonical_one(raw[*i].clone()).to_string();
+                    (text, id(&raw[*i]), *i)
+                })
+                .collect();
+            order.sort();
+            if self.same_name_twice {
+                order.dedup_by(|a, b| a.0 == b.0);
+            }
+            // An object really named `x (copy 2)` keeps that key.
+            let mut free = (2u64..).filter(|n| !taken.contains(&format!("{key} (copy {n})")));
+            for (_, _, i) in order.iter().skip(plain) {
+                if let (Some(fields), Some(n)) = (raw[*i].as_object_mut(), free.next()) {
+                    fields.insert(COPY.to_string(), Value::from(n));
+                }
+            }
+        }
+    }
+
+    fn key_without_copy(&self, v: &Value) -> Option<String> {
+        let name = self.name_of(v)?;
+        if self.key_also.is_empty() {
+            return Some(name.to_string());
+        }
+        let parts: Vec<String> = self
+            .key_also
+            .iter()
+            .map(|k| {
+                // A raw item holds the id a snapshot has a name for.
+                let raw = self.id_names.iter().find(|n| n.into == *k);
+                let value = v.get(k).or_else(|| v.get(raw?.key))?;
+                let flat = self.flatten.iter().find(|(path, _)| path == k);
+                match (flat, value) {
+                    (Some((_, field)), Value::Object(held)) => held.get(*field),
+                    _ => Some(value),
+                }
+            })
+            .map(|value| match value {
+                Some(Value::String(s)) => s.clone(),
+                None | Some(Value::Null) => "-".to_string(),
+                Some(other) => other.to_string(),
+            })
+            .collect();
+        Some(format!("{name} ({})", parts.join(", ")))
+    }
+
+    /// The keys of `key_of`, for a message.
+    pub fn key_names(&self) -> String {
+        let all: Vec<String> = std::iter::once(self.name_key)
+            .chain(self.key_also.iter().copied())
+            .map(|k| format!("`{k}`"))
+            .collect();
+        match all.as_slice() {
+            [one] => one.clone(),
+            [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+            [] => String::new(),
+        }
+    }
+
+    /// The object's name, when it has a string one.
+    pub fn name_of<'v>(&self, v: &'v Value) -> Option<&'v str> {
+        let mut at = v;
+        for key in self.name_key.split('.') {
+            at = at.as_object()?.get(key)?;
+        }
+        at.as_str()
+    }
+
+    /// The raw items a snapshot is built from. For a collection that lists
+    /// every revision, that is the highest revision of each name; an item
+    /// without an integer revision, or two items with one name and one
+    /// revision, is an error, because nothing says which one is current.
+    /// For any other collection two items with one name are an error. The
+    /// message gives the item index and never the name.
+    pub fn current(&self, mut raw: Vec<Value>) -> Result<Vec<Value>, String> {
+        if let Some(archived) = self.archived {
+            raw.retain(|v| !archived(v));
+        }
+        let mut best: BTreeMap<String, (Option<u64>, usize)> = BTreeMap::new();
+        // Copies of one key that are all kept: locked ones with other content.
+        let mut kept: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, item) in raw.iter().enumerate() {
+            let Some(name) = self.key_of(item) else {
+                continue;
+            };
+            let revision = self
+                .revision_key
+                .and_then(|k| item.get(k))
+                .and_then(Value::as_u64);
+            if self.every_revision_listed && revision.is_none() {
+                return Err(format!("item {i} has no integer revision"));
+            }
+            let copies = kept.get(&name).map(Vec::as_slice).unwrap_or_default();
+            match best.get(&name) {
+                None => {
+                    best.insert(name.clone(), (revision, i));
+                    kept.insert(name, vec![i]);
+                }
+                Some(_)
+                    if self.same_name_twice
+                        && copies.iter().any(|at| self.same_object(&raw[*at], item)) => {}
+                Some(_)
+                    if !self.every_revision_listed
+                        && self.is_locked(item)
+                        && copies.iter().all(|at| self.is_locked(&raw[*at])) =>
+                {
+                    kept.entry(name).or_default().push(i);
+                }
+                Some(_) if !self.every_revision_listed => {
+                    return Err(format!("item {i} has the name of an earlier item"));
+                }
+                Some((earlier, _)) if *earlier == revision => {
+                    return Err(format!(
+                        "item {i} has the name and the revision of an earlier item"
+                    ));
+                }
+                Some((earlier, _)) if *earlier < revision => {
+                    best.insert(name.clone(), (revision, i));
+                    kept.insert(name, vec![i]);
+                }
+                Some(_) => {}
+            }
+        }
+        let keep: Vec<bool> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, item)| match self.key_of(item) {
+                Some(name) => kept.get(&name).is_some_and(|at| at.contains(&i)),
+                None => true,
+            })
+            .collect();
+        let mut keep = keep.into_iter();
+        Ok(raw
+            .into_iter()
+            .filter(|_| keep.next().unwrap_or(false))
+            .collect())
+    }
+
+    /// True when two raw items have the same canonical form.
+    fn same_object(&self, a: &Value, b: &Value) -> bool {
+        self.canonical_one(a.clone()) == self.canonical_one(b.clone())
+    }
+
+    /// Canonical form of the current items: without the keys the server
+    /// assigns (`strip` at the top level, the id and revision of each
+    /// reference), sorted by name and then by the item's JSON text.
+    pub fn canonicalize(&self, items: Vec<Value>) -> Vec<Value> {
+        self.canonicalize_keeping(items, false)
+    }
+
+    /// As `canonicalize`; with `keep_secrets` the values at the `secrets`
+    /// paths stay as the API listed them.
+    pub fn canonicalize_keeping(&self, mut items: Vec<Value>, keep_secrets: bool) -> Vec<Value> {
+        if let Some(archived) = self.archived {
+            items.retain(|v| !archived(v));
+        }
+        let mut items: Vec<Value> = items
+            .into_iter()
+            .map(|v| self.canonical_one_keeping(v, keep_secrets))
+            .collect();
+        items.sort_by_cached_key(|v| (self.key_of(v).unwrap_or_default(), v.to_string()));
+        items
+    }
+
+    /// The canonical form of one item, also of one `archived` leaves out
+    /// of a listing.
+    pub fn canonical_one(&self, item: Value) -> Value {
+        self.canonical_one_keeping(item, false)
+    }
+
+    /// `item` with the placeholder at every `secrets` path, as a side
+    /// that does not compare tenant-level secrets hands it out.
+    pub fn without_secrets(&self, mut item: Value) -> Value {
+        crate::snapshot::hide_secret_values(&mut item, self.secrets);
+        self.each_secret_url(&mut item, &mut |url| {
+            crate::snapshot::plain_text(&Value::from(url))
+                .map(|_| crate::snapshot::SECRET_PLACEHOLDER.to_string())
+        });
+        item
+    }
+
+    /// Calls `f` with every text at a `secret_urls` path of `v`, and puts
+    /// what it returns in its place.
+    pub fn each_secret_url(&self, v: &mut Value, f: &mut dyn FnMut(&str) -> Option<String>) {
+        for path in self.secret_urls {
+            let path = parts(path);
+            if let Some((last, above)) = path.split_last() {
+                let _ = each_mut(v, above, &mut |holder| {
+                    // A request holds some of them one level deeper, as
+                    // `{url}` (`browser::application_request`).
+                    let mut deeper = |v: &mut Value| {
+                        if let Some(Value::String(url)) = v.get_mut("url") {
+                            if let Some(now) = f(url) {
+                                *url = now;
+                            }
+                        }
+                    };
+                    match holder.get_mut(*last) {
+                        Some(Value::Array(members)) => members.iter_mut().for_each(deeper),
+                        Some(v) => deeper(v),
+                        None => {}
+                    }
+                    swap_each(RefForm::Id, true, holder, last, &mut |url| {
+                        Ok(f(url).unwrap_or_else(|| url.to_string()))
+                    })
+                });
+            }
+        }
+    }
+
+    /// As `canonical_one`, with the secrets a write can carry (texts in
+    /// the plain form) in place.
+    pub fn sendable_one(&self, item: Value) -> Value {
+        let mut body = self.canonical_one_keeping(item, true);
+        crate::snapshot::each_secret_mut(&mut body, self.secrets, &[], &mut |_, value| {
+            match crate::snapshot::plain_text(value) {
+                Some(_) => None,
+                None => Some(Value::from(crate::snapshot::SECRET_PLACEHOLDER)),
+            }
+        });
+        body
+    }
+
+    /// `item` as an import hands it out when both sides hold the secrets
+    /// the API listed (`snapshot::listed_form`).
+    pub fn with_listed_secrets(&self, mut item: Value) -> Value {
+        crate::snapshot::listed_form(&mut item, self.secrets);
+        item
+    }
+
+    /// As `canonical_one`; with `keep_secrets` the values at the `secrets`
+    /// paths stay.
+    pub fn canonical_one_keeping(&self, mut item: Value, keep_secrets: bool) -> Value {
+        {
+            let item = &mut item;
+            if let Some(fields) = item.as_object_mut() {
+                for key in self.strip.iter().filter(|key| !key.contains('.')) {
+                    fields.remove(*key);
+                }
+                if let Some(keep) = self.keep {
+                    fields.retain(|key, _| keep.contains(&key.as_str()) || key == COPY);
+                }
+                if let Some(by) = self.keep_by {
+                    let fewer = fields
+                        .get(by.key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|found| by.values.contains(&found));
+                    if fewer {
+                        fields.retain(|key, _| by.keep.contains(&key.as_str()));
+                    }
+                }
+            }
+            for path in self.strip.iter().filter(|key| key.contains('.')) {
+                remove_at(item, &parts(path));
+            }
+            if let Some(fields) = item.as_object_mut() {
+                for (key, inner) in self.keep_in {
+                    if let Some(Value::Object(held)) = fields.get_mut(*key) {
+                        held.retain(|name, _| inner.contains(&name.as_str()));
+                    }
+                }
+            }
+            match keep_secrets {
+                true => crate::snapshot::hide_secret_values(item, self.never_kept),
+                false => crate::snapshot::hide_secret_values(item, self.secrets),
+            }
+            for path in self.secret_urls {
+                let path = parts(path);
+                if let Some((last, above)) = path.split_last() {
+                    let _ = each_mut(item, above, &mut |holder| {
+                        swap_each(RefForm::Id, true, holder, last, &mut |url| {
+                            // Kept like every secret the API lists as text:
+                            // in the plain form, which a print masks and a
+                            // request holds as the text.
+                            Ok(match (is_secret_url(url), keep_secrets) {
+                                (true, false) => crate::snapshot::SECRET_PLACEHOLDER.to_string(),
+                                (true, true) => crate::snapshot::plain(url),
+                                (false, _) => url.to_string(),
+                            })
+                        })
+                    });
+                }
+            }
+            for path in self.sets {
+                let path = parts(path);
+                if let Some((last, above)) = path.split_last() {
+                    let _ = each_mut(item, above, &mut |holder| {
+                        if let Some(Value::Array(members)) = holder.get_mut(*last) {
+                            members.sort_by_cached_key(Value::to_string);
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            for reference in self.refs.iter().filter(|r| !r.swaps()) {
+                let _ = each_mut(item, &parts(reference.path), &mut |holder| {
+                    holder.remove(reference.id_key);
+                    if let Some(key) = reference.revision_key {
+                        holder.remove(key);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        item
+    }
+}
