@@ -8,8 +8,7 @@ use crate::config::Config;
 use crate::error::{bail, Context, Error, Result};
 use crate::folders;
 use crate::json::Value;
-use crate::scope;
-use crate::snapshot::{self, FolderEntry, IdMap, Manifest, SnippetEntry, Snippets};
+use crate::snapshot::{self, IdMap, Manifest};
 use crate::text;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -22,11 +21,21 @@ mod tenant;
 mod time;
 
 pub(crate) use keys::*;
-pub use pull::*;
-use rulebases::*;
+pub use pull::pull;
 use staging::*;
-use tenant::*;
 pub use time::*;
+
+// What the test modules reach through `super::*`.
+#[cfg(test)]
+use {
+    crate::scope,
+    crate::snapshot::FolderEntry,
+    rulebases::{
+        content_warning, inferred_rules, position_warning, rulebase, split_listings,
+        split_position, Listed,
+    },
+    tenant::is_soft,
+};
 
 /// Exports the folders named in `only` and every folder below them (with
 /// `exact`, the named folders alone), or every config folder of the tenant

@@ -1,4 +1,5 @@
-use super::{first_names, warn, PullCx, PullOut, RefusedParents, Working};
+use super::pull::{PullCx, PullOut, Working};
+use super::{first_names, warn, RefusedParents};
 use crate::client::{ClientError, ScmClient};
 use crate::error::{bail, Context, Error, Result};
 use crate::json::Value;
