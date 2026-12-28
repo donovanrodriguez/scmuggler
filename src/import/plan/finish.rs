@@ -53,3 +53,22 @@ pub(super) fn lone_recreate_deletes(ops: &[Op], held_back: &HeldBack, st: &mut P
         }
     }
 }
+
+/// The `note:` line that counts and names the rules a plan leaves out
+/// because they name an object it does not write, when there is one.
+pub(super) fn rules_left_info(rules_left: &[String]) -> Option<String> {
+    if !rules_left.is_empty() {
+        let more = rules_left.len().saturating_sub(3);
+        let mut names = rules_left[..rules_left.len().min(3)].join(", ");
+        if more > 0 {
+            names.push_str(&format!(", and {more} more"));
+        }
+        return Some(format!(
+            "{} rule(s) are left out because they name an object this plan does not \
+             write ({names}); the other rules of their rulebases are created without \
+             them, so check the rulebase before you push",
+            rules_left.len()
+        ));
+    }
+    None
+}

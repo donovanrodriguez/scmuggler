@@ -350,19 +350,7 @@ fn plan_pass(
             let mut info = tenant.info;
             info.append(&mut order_info);
             info.append(&mut content_info);
-            if !st.rules_left.is_empty() {
-                let more = st.rules_left.len().saturating_sub(3);
-                let mut names = st.rules_left[..st.rules_left.len().min(3)].join(", ");
-                if more > 0 {
-                    names.push_str(&format!(", and {more} more"));
-                }
-                info.push(format!(
-                    "{} rule(s) are left out because they name an object this plan does not \
-                     write ({names}); the other rules of their rulebases are created without \
-                     them, so check the rulebase before you push",
-                    st.rules_left.len()
-                ));
-            }
+            info.extend(finish::rules_left_info(&st.rules_left));
             info
         },
         quiet: st.quiet,
