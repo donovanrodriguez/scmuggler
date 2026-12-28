@@ -1020,6 +1020,17 @@ impl Key {
 pub(super) struct Loaded {
     pub(super) objects: BTreeMap<Key, Value>,
     pub(super) order: Vec<Key>,
+    /// The indexes of `order` sorted by their key (equal keys in file
+    /// order), built at the first `position` and dropped by whatever
+    /// changes `order` afterwards.
+    sorted: std::cell::OnceCell<Vec<usize>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread built the position index of a `Loaded`.
+    pub(super) static POSITION_INDEXES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 impl Loaded {
@@ -1033,13 +1044,31 @@ impl Loaded {
 
     /// Where `key` sits in this file, for the line of an added or deleted
     /// rule: its 1-based position and the rule right above it.
-    fn position(&self, key: &Key, folder: &str) -> Option<Position> {
-        let at = self.order.iter().position(|k| k == key)?;
+    pub(super) fn position(&self, key: &Key, folder: &str) -> Option<Position> {
+        let at = self.index_of(key)?;
         Some(Position {
             index: at + 1,
             of: self.order.len(),
             after: at.checked_sub(1).map(|i| self.order[i].label(folder)),
         })
+    }
+}
+
+impl Loaded {
+    /// The first index of `key` in `order`, by a search of the sorted
+    /// indexes and not of the file.
+    fn index_of(&self, key: &Key) -> Option<usize> {
+        let sorted = self.sorted.get_or_init(|| {
+            #[cfg(test)]
+            POSITION_INDEXES.with(|n| n.set(n.get() + 1));
+            let mut sorted: Vec<usize> = (0..self.order.len()).collect();
+            // Stable, so of two equal keys the first in the file is first.
+            sorted.sort_by(|&i, &j| self.order[i].cmp(&self.order[j]));
+            sorted
+        });
+        let from = sorted.partition_point(|&i| self.order[i] < *key);
+        let at = *sorted.get(from)?;
+        (self.order[at] == *key).then_some(at)
     }
 }
 
@@ -1070,6 +1099,7 @@ impl Loaded {
             objects.extend(value.map(|v| (key.clone(), v)));
         }
         self.objects = objects;
+        self.sorted = std::cell::OnceCell::new();
     }
 }
 
@@ -1164,7 +1194,7 @@ fn pair_server_names(a: &Loaded, b: &mut Loaded) {
 
 /// Gives each entry of `b` that `renamed` names the key and the name it maps
 /// to.
-fn rename_entries(b: &mut Loaded, renamed: &BTreeMap<Key, Key>) {
+pub(super) fn rename_entries(b: &mut Loaded, renamed: &BTreeMap<Key, Key>) {
     for (old, new) in renamed {
         let Some(mut value) = b.objects.remove(old) else {
             continue;
@@ -1179,6 +1209,7 @@ fn rename_entries(b: &mut Loaded, renamed: &BTreeMap<Key, Key>) {
             *k = new.clone();
         }
     }
+    b.sorted = std::cell::OnceCell::new();
 }
 
 /// The rules of both sides as text, one per line from top to bottom. A line

@@ -5937,3 +5937,99 @@ mod kept_listings {
         }
     }
 }
+
+/// The place of an added or deleted rule comes from an index of its
+/// rulebase that is built once, and is the place a scan of the file gives.
+mod position_index {
+    use super::*;
+
+    fn rules(n: usize) -> Vec<Value> {
+        // Not in name order, so the file order and the key order differ.
+        (0..n)
+            .map(|i| json!({"name": (format!("rule-{}", (i * 7919) % n)), "action": "allow"}))
+            .collect()
+    }
+
+    fn built() -> usize {
+        POSITION_INDEXES.with(|n| n.get())
+    }
+
+    #[test]
+    fn the_places_of_many_added_rules_come_from_one_index() {
+        const N: usize = 3000;
+        let listed = rules(N);
+        let names: Vec<&str> = listed.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        let none = memory_of("none", "security-rules", Vec::new());
+        let full = memory_of("full", "security-rules", listed.clone());
+        for (a, b, added) in [(&none, &full, true), (&full, &none, false)] {
+            let before = built();
+            let report = compare(a, b, &[]).unwrap();
+            assert_eq!(built() - before, 1);
+            let mut seen = 0;
+            for item in &report.items {
+                let (key, position) = match item {
+                    Item::Added { key, position, .. } if added => (key, position),
+                    Item::Deleted { key, position, .. } if !added => (key, position),
+                    other => panic!("{other:?}"),
+                };
+                let name = key.object.name.as_deref().unwrap();
+                let at = names.iter().position(|n| *n == name).unwrap();
+                let expected = Position {
+                    index: at + 1,
+                    of: N,
+                    after: at.checked_sub(1).map(|i| names[i].to_string()),
+                };
+                assert_eq!(position.as_ref(), Some(&expected));
+                seen += 1;
+            }
+            assert_eq!(seen, N);
+        }
+    }
+
+    #[test]
+    fn the_index_gives_the_first_place_of_a_key_and_none_for_a_stranger() {
+        let side = memory_of("m", "security-rules", Vec::new());
+        let place = Place {
+            folder: "Shared".to_string(),
+            collection: "security-rules",
+            scope: Scope::Folder,
+        };
+        let items = vec![
+            json!({"name": "c"}),
+            json!({"name": "a"}),
+            json!({"name": "b"}),
+        ];
+        let mut loaded = side.load(items, &place, false, &mut Vec::new()).unwrap();
+        let stranger = side
+            .load(vec![json!({"name": "z"})], &place, false, &mut Vec::new())
+            .unwrap();
+        let linear = |l: &Loaded, k: &Key| l.order.iter().position(|o| o == k).map(|i| i + 1);
+        let keys: Vec<Key> = loaded
+            .order
+            .iter()
+            .chain(&stranger.order)
+            .cloned()
+            .collect();
+        for key in &keys {
+            let found = loaded.position(key, "Shared").map(|p| p.index);
+            assert_eq!(found, linear(&loaded, key));
+        }
+        // A change of the order drops the index.
+        let renamed = BTreeMap::from([(keys[0].clone(), keys[3].clone())]);
+        rename_entries(&mut loaded, &renamed);
+        assert_eq!(
+            loaded.position(&keys[3], "Shared").map(|p| p.index),
+            Some(1)
+        );
+        assert_eq!(loaded.position(&keys[0], "Shared"), None);
+        // Of two equal keys the first in the file counts, as in a scan.
+        loaded.order.push(keys[1].clone());
+        loaded.order.swap(0, 3);
+        let mut again = Loaded::default();
+        again.order = loaded.order.clone();
+        for key in &keys {
+            let found = again.position(key, "Shared").map(|p| p.index);
+            assert_eq!(found, linear(&again, key));
+        }
+    }
+}
