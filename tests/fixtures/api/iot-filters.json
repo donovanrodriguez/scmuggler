@@ -1,0 +1,11 @@
+{
+  "ver": "v4.0",
+  "filters": [
+    {
+      "filterName": "example-filter",
+      "filterId": "0000000000000000000000e1",
+      "createdAt": "2026-01-01T00:00:00Z",
+      "filter": {}
+    }
+  ]
+}

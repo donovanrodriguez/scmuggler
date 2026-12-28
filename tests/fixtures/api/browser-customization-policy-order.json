@@ -1,0 +1,37 @@
+{
+  "pageInfo": {
+    "hasNextPage": false
+  },
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-00000000041d",
+      "position": 1,
+      "name": "example-customization-rule",
+      "type": "Rule",
+      "description": "example-description",
+      "mode": "active",
+      "isBaseline": false,
+      "evaluationOrder": 1
+    },
+    {
+      "id": "00000000-0000-4000-8000-00000000041c",
+      "position": 2,
+      "name": "example-section",
+      "type": "Section"
+    },
+    {
+      "id": "00000000-0000-4000-8000-00000000041f",
+      "position": 3,
+      "name": "example-baseline-rule",
+      "type": "Rule",
+      "description": "example-description",
+      "mode": "active",
+      "isBaseline": true,
+      "evaluationOrder": 2,
+      "section": {
+        "id": "00000000-0000-4000-8000-00000000041c",
+        "name": "example-section"
+      }
+    }
+  ]
+}

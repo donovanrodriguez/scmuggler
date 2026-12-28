@@ -5718,7 +5718,7 @@ mod secrets52 {
         let plan = import_into(&target, &kept, false);
         plan.result.as_ref().unwrap();
         assert!(
-            plan.notices.contains("1 secret(s) are needed"),
+            plan.notices.contains("1 value(s) are needed"),
             "{}",
             plan.notices
         );
@@ -8539,6 +8539,99 @@ mod certificates54 {
         assert_eq!(exports(&plain_sim), 0);
     }
 
+    /// A renewed certificate is replaced under its name while a profile
+    /// names it, and a certificate the tenant holds without its key gets
+    /// the key of the snapshot, both by the import request (seen live).
+    #[test]
+    fn a_certificate_is_replaced_in_place_and_gets_its_key() {
+        let base = Scratch::new("cert72-replace");
+        let dir = base.join("snap");
+        export_keeping(&source(), &dir, true);
+        for held in [CA, PEM] {
+            let target = Sim::new(&[("All", ""), ("Mid", "All")]);
+            for (name, pem) in [("server", held), ("ca", CA)] {
+                target.seed(
+                    "certificates",
+                    Home::folder("All"),
+                    &json!({"name": name, "public_key": pem}),
+                );
+            }
+            target.seed(
+                "tls-service-profiles",
+                Home::folder("Mid"),
+                &json!({"name": "tls", "certificate": "server"}),
+            );
+            target.know(["server".to_string()]);
+            let run = import_into(&target, &dir, true);
+            assert!(run.result.is_ok(), "{:?}\n{}", run.result, run.out);
+            let sent: Vec<String> = target
+                .written()
+                .into_iter()
+                .filter(|w| !w.url.ends_with(":export"))
+                .map(|w| w.url)
+                .collect();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(sent[0].ends_with("/certificates:import"), "{sent:?}");
+            assert!(target.has_key("server"));
+            let again = import_into(&target, &dir, false);
+            assert!(again.out.contains("nothing to do"), "{}", again.out);
+        }
+    }
+
+    /// What an older snapshot did not read is a `?` line and exit status 1,
+    /// as for every other collection an older export lacks, and never a
+    /// silent `no differences`.
+    #[test]
+    fn rev72_bug_a_segment_an_older_snapshot_did_not_read_gets_a_line() {
+        let base = Scratch::new("rev72-segments-diff");
+        let dir = base.join("snap");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        export_to(&sim, &dir);
+        let manifest = dir.join("manifest.yaml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let version = format!("tool_version: \"{}\"", env!("CARGO_PKG_VERSION"));
+        std::fs::write(&manifest, text.replace(&version, "tool_version: \"0.3.0\"")).unwrap();
+        sim.seed(
+            "device-context-segments",
+            Home::folder("Mid"),
+            &json!({"name": "seg"}),
+        );
+        let out = diff_of(&dir, &sim);
+        assert!(out.contains("Mid/device-context-segments"), "{out}");
+    }
+
+    /// Before 0.4 an export read the device context segments for the root
+    /// folder alone, so such a snapshot plans no delete of one elsewhere.
+    #[test]
+    fn an_older_snapshot_says_nothing_about_a_segment_below_the_root() {
+        let base = Scratch::new("item72-segments");
+        let dir = base.join("snap");
+        let sim = Sim::new(&[("All", ""), ("Mid", "All")]);
+        export_to(&sim, &dir);
+        sim.seed(
+            "device-context-segments",
+            Home::folder("Mid"),
+            &json!({"name": "seg"}),
+        );
+        let now = import_into(&sim, &dir, false);
+        assert!(
+            now.out.contains("delete Mid/device-context-segments/seg"),
+            "{}",
+            now.out
+        );
+        let manifest = dir.join("manifest.yaml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let version = format!("tool_version: \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(text.contains(&version), "{text}");
+        std::fs::write(&manifest, text.replace(&version, "tool_version: \"0.3.0\"")).unwrap();
+        let old = import_into(&sim, &dir, false);
+        assert!(
+            !old.out.contains("delete Mid/device-context-segments/seg"),
+            "{}",
+            old.out
+        );
+    }
+
     /// The API encrypts a key anew for every export. A second export into
     /// the same directory keeps the key it already holds for an unchanged
     /// certificate, so the snapshot stays byte-identical, and the tenant
@@ -9891,8 +9984,17 @@ mod rev60_bugs {
         run.result
             .as_ref()
             .unwrap_or_else(|e| panic!("{e:?}\n{}\n{}", run.out, run.notices));
-        assert!(target.written().is_empty(), "{:?}", target.written());
-        assert_eq!(run.notes().len(), 2, "{:?}", run.notes());
+        // The allocation goes, with the names the server keeps with it.
+        let sent = target.written();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0]
+                .url
+                .ends_with("bandwidth-allocations?name=region&spn_name_list=spn-1"),
+            "{}",
+            sent[0].url
+        );
+        assert_eq!(run.notes().len(), 1, "{:?}", run.notes());
     }
 }
 
@@ -9947,22 +10049,16 @@ mod rev60_mut {
             .as_ref()
             .unwrap_or_else(|e| panic!("{e:?}\n{}\n{}", run.out, run.notices));
         assert!(
-            run.out.contains("applied all 3 operation(s)"),
+            run.out.contains("applied all 4 operation(s)"),
             "{}",
             run.out
         );
-        assert_eq!(
-            run.notes(),
-            [
-                "? Remote Networks/bandwidth-allocations/extra: the snapshot holds no such \
-                 object, and removing an allocation removes the remote network capacity of its \
-                 region, so it is made by hand; not planned"
-            ]
-        );
+        assert!(run.notes().is_empty(), "{:?}", run.notes());
         check_writes(&target);
         let sent: Vec<(Method, String, Value)> = target
             .written()
             .into_iter()
+            .filter(|w| w.method != Method::Delete)
             .map(|w| {
                 (
                     w.method,
@@ -9991,8 +10087,6 @@ mod rev60_mut {
                 ),
             ]
         );
-        // The tenant now differs from the snapshot only in the allocation
-        // that is never deleted.
         let diff = diff_of(&dir, &target);
         let lines: Vec<&str> = diff
             .lines()
@@ -10002,10 +10096,10 @@ mod rev60_mut {
                     .any(|p| l.starts_with(p))
             })
             .collect();
-        assert_eq!(lines, ["A Remote Networks/bandwidth-allocations/extra"]);
+        assert!(lines.is_empty(), "{lines:?}");
         let again = import_into(&target, &dir, false);
         again.result.as_ref().unwrap();
-        assert_eq!(again.notes().len(), 1, "{}", again.out);
+        assert_eq!(again.notes().len(), 0, "{}", again.out);
         assert!(
             !again.out.lines().any(|l| {
                 ["create ", "update ", "delete "]
@@ -10017,10 +10111,10 @@ mod rev60_mut {
         );
     }
 
-    /// An entry of the infrastructure settings under another name is
-    /// neither created nor deleted, and nothing is sent.
+    /// The one entry of the infrastructure settings is the same entry under
+    /// another name, so equal content is no difference.
     #[test]
-    fn rev60_mut_an_infrastructure_entry_of_another_name_is_noted_and_nothing_is_sent() {
+    fn rev60_mut_an_infrastructure_entry_of_another_name_is_the_same_entry() {
         let source = tenant();
         source.seed(
             INFRA,
@@ -10041,19 +10135,7 @@ mod rev60_mut {
         run.result
             .as_ref()
             .unwrap_or_else(|e| panic!("{e:?}\n{}\n{}", run.out, run.notices));
-        let mut notes = run.notes();
-        notes.sort_unstable();
-        const WHY: &str = "a tenant has one such entry, which exists once Mobile Users is set \
-                           up, so it is only updated; not planned";
-        assert_eq!(
-            notes,
-            [
-                format!("? Mobile Users/{INFRA}/ours: the tenant holds no such object, and {WHY}"),
-                format!(
-                    "? Mobile Users/{INFRA}/theirs: the snapshot holds no such object, and {WHY}"
-                ),
-            ]
-        );
+        assert!(run.notes().is_empty(), "{:?}", run.notes());
         assert!(target.written().is_empty(), "{:?}", target.written());
     }
 
@@ -11079,6 +11161,55 @@ mod rev66_sec {
                 l.contains(snapshot::MISSING_SECRETS_FILE) && l.contains("radius-server-profiles/r")
             });
             assert!(told, "brief {brief}:\n{}", plan.out);
+        }
+    }
+}
+
+/// Mutation review of item 72 against the model.
+mod rev72_mut {
+    use super::*;
+
+    const BOTH: [&str; 2] = [
+        "device-context-segments",
+        "device-context-segment-association",
+    ];
+
+    fn older(dir: &std::path::Path) {
+        let manifest = dir.join("manifest.yaml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let version = format!("tool_version: \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(text.contains(&version), "{text}");
+        std::fs::write(&manifest, text.replace(&version, "tool_version: \"0.3.0\"")).unwrap();
+    }
+
+    /// A snapshot from before 0.4 says nothing about either device context
+    /// collection below the root folder, and still says what it holds of
+    /// the root folder.
+    #[test]
+    fn rev72_mut_an_older_snapshot_speaks_of_the_root_folder_alone() {
+        let base = Scratch::new("rev72-mut-everywhere");
+        let dir = base.join("snap");
+        let source = Sim::new(&[("All", ""), ("Mid", "All")]);
+        let target = Sim::new(&[("All", ""), ("Mid", "All")]);
+        for c in BOTH {
+            source.seed(c, Home::folder("All"), &json!({"name": "wanted"}));
+            target.seed(c, Home::folder("All"), &json!({"name": "extra"}));
+            target.seed(c, Home::folder("Mid"), &json!({"name": "below"}));
+        }
+        export_to(&source, &dir);
+        let now = import_into(&target, &dir, false).out;
+        older(&dir);
+        let old = import_into(&target, &dir, false).out;
+        for c in BOTH {
+            assert!(now.contains(&format!("delete Mid/{c}/below")), "{now}");
+            assert!(!old.contains(&format!("delete Mid/{c}/below")), "{old}");
+            for line in [
+                format!("create All/{c}/wanted"),
+                format!("delete All/{c}/extra"),
+            ] {
+                assert!(now.contains(&line), "{line}\n{now}");
+                assert!(old.contains(&line), "{line}\n{old}");
+            }
         }
     }
 }

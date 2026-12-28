@@ -659,7 +659,7 @@ fn the_registry_table_in_claude_md_matches_the_source() {
     assert_eq!(declared.len(), source.len());
     let count = |kind: &str| declared.iter().filter(|d| d.2 == kind).count();
     assert_eq!((count("moves"), count("no move")), (10, 10));
-    assert_eq!(declared.iter().filter(|d| d.1 == "listed").count(), 68);
+    assert_eq!(declared.iter().filter(|d| d.1 == "listed").count(), 70);
     declared.sort();
     columns.sort();
     assert_eq!(columns, declared);

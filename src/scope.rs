@@ -25,6 +25,7 @@
 //! (`prisma-airs/management/mgmt-service_latest.yaml` in the pan.dev repo)
 //! and a live check on 2026-12-06; see "AI Security API facts" in CLAUDE.md.
 
+use crate::browser;
 use crate::json::{self, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -236,6 +237,8 @@ pub enum At {
     Path,
     /// `<path>/<name>`, the name percent-encoded.
     NameInPath,
+    /// `<path>?<param>=<id>`.
+    IdInQuery(&'static str),
     /// `<path>?<param>=<name>`.
     NameInQuery(&'static str),
     /// `<path>` alone. An update adds these keys to the object it sends; a
@@ -269,6 +272,10 @@ pub struct Upload {
     /// The path of what the file holds: a text, a list of texts, or a list
     /// of objects with the text under the last key. One line each.
     pub from: &'static str,
+    /// Set when the file is one the API never gives back (the documents a
+    /// document type was trained with): the parts a create needs for the
+    /// object, whose files the user names. An update sends no file.
+    pub training: Option<fn(&Value) -> &'static [&'static str]>,
 }
 
 impl Upload {
@@ -321,6 +328,7 @@ impl Upload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     Name,
+    Id,
     /// An array that holds the id.
     IdList,
     /// An array that holds the name.
@@ -346,6 +354,9 @@ pub enum Reply {
     Under(&'static str),
     /// The id of the new object, as a JSON string or as plain text.
     Id,
+    /// A list `results` with the outcome of each part: one that failed fails
+    /// the request. Nothing else in it is used.
+    Results,
     /// Nothing scmuggler uses (a count or a status message).
     Ignored,
 }
@@ -404,6 +415,65 @@ pub struct DetailPages {
     /// spec's maximum).
     pub limit: (&'static str, usize),
     pub offset: &'static str,
+}
+
+/// The part of a path that depends on what the object is (`KIND`): the key
+/// that says so, and the segment for each of its values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kind {
+    pub key: &'static str,
+    pub segments: &'static [(&'static str, &'static str)],
+    /// Whether the request body holds the key as well.
+    pub sent: bool,
+}
+
+impl Kind {
+    /// The segment for the object `body`, or for the one with the key
+    /// `name` (`TenantCollection::key_of` ends in the value, in
+    /// parentheses, when it is a part of the key).
+    pub fn segment(&self, body: Option<&Value>, name: &str) -> Option<&'static str> {
+        let told = body.and_then(|b| b.get(self.key)?.as_str());
+        let name = without_copy(name);
+        self.segments
+            .iter()
+            .find(|(value, _)| match told {
+                Some(told) => told == *value,
+                None => name.ends_with(&format!("({value})")),
+            })
+            .map(|(_, segment)| *segment)
+    }
+}
+
+/// The key a snapshot holds the number of an object under that has the name
+/// of another one (`TenantCollection::number_copies`). No request holds it.
+pub const COPY: &str = "copy";
+
+/// `key` without the number `TenantCollection::key_of` ends it in.
+pub fn without_copy(key: &str) -> &str {
+    let Some((name, number)) = key.rsplit_once(" (copy ") else {
+        return key;
+    };
+    let digits = number.strip_suffix(')').unwrap_or_default();
+    match !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        true => name,
+        false => key,
+    }
+}
+
+/// The key a planned create holds the paths of its training files under.
+pub const TRAINING: &str = "training_files";
+
+/// What stands in a create path for the text of `path_name`.
+pub const NAMED: &str = "{named}";
+
+/// What stands for that segment in a path.
+pub const KIND: &str = "{kind}";
+
+/// The API and the collection of a reference's target. A target in another
+/// API is written `<api>:<collection>` (the DLP profile a browser rule
+/// names); that API is read and planned first.
+pub fn home_of<'a>(api: &'a str, target: &'a str) -> (&'a str, &'a str) {
+    target.split_once(':').unwrap_or((api, target))
 }
 
 /// What stands for the parent's id in the paths of a `Within` collection.
@@ -647,6 +717,53 @@ pub struct TenantCollection {
     /// collection (the default cluster of a hub holds every spoke until
     /// its update gives them up).
     pub first: Option<&'static str>,
+    /// Changes a listed item before its ids become names, for an answer
+    /// whose form differs from the request's in more than keys.
+    pub from_listing: Option<fn(&mut Value)>,
+    /// Turns the body with its references filled in into what the request
+    /// takes.
+    pub to_request: Option<fn(&mut Value)>,
+    /// Makes the items of this collection from the listing (the order of a
+    /// policy from the list of its rules).
+    pub gather: Option<fn(Vec<Value>) -> Vec<Value>>,
+    /// The collection before this one whose raw listing this one uses, in
+    /// place of a request of its own.
+    pub reuse: Option<&'static str>,
+    pub kind: Option<Kind>,
+    /// The method of a create request.
+    pub create_verb: Verb,
+    /// A delete is a `PUT` to the delete path with the body this gives for
+    /// the id (a member is taken out of a group).
+    pub delete_put: Option<fn(&str) -> Value>,
+    /// Secrets the API never lists: the placeholder is put at each path
+    /// whose object is there, so that the value is asked for in the file
+    /// of missing secrets.
+    pub unlisted_secrets: &'static [&'static str],
+    /// Keys an update takes from the tenant's own listing right before it
+    /// is sent: a snapshot leaves them out (they name devices), and the
+    /// request would remove them.
+    pub carried: &'static [&'static str],
+    /// Fixed query pairs of a create and an update.
+    pub write_query: &'static [(&'static str, &'static str)],
+    /// The key a request holds the id of the parent under, next to the one
+    /// in its path.
+    pub parent_in_body: Option<&'static str>,
+    /// The key whose text goes into the create path in place of `{named}`
+    /// and not into the body.
+    pub path_name: Option<&'static str>,
+    /// Keys an update sends as `null` when the tenant holds a value and the
+    /// snapshot none: without the key the API leaves the value.
+    pub update_nulls: &'static [&'static str],
+    /// What an object that only the tenant changed goes back to (the tags
+    /// and the classification of an application of the vendor's).
+    pub reset: Option<fn(&Value) -> Value>,
+    /// The number that gives the order of the objects: they are written
+    /// in that order, because the request inserts one at its number.
+    pub ranked: Option<&'static str>,
+    /// Names of objects of another API that the request must find: a path
+    /// to each and `<api>:<collection>`. That API is written first, and an
+    /// object that names one the tenant will not have is left out.
+    pub needs: &'static [(&'static str, &'static str)],
     /// A list whose members belong to one object of the collection at a
     /// time (the spokes of a hub): an object that gets a member is written
     /// after the ones that give one up.
@@ -781,10 +898,12 @@ pub struct TenantCollection {
 /// The version since which the collections that item 71 made writable are
 /// held whole.
 pub const WHOLE_71: (u32, u32) = (0, 3);
+/// The same for the collections of roadmap item 72.
+pub const WHOLE_72: (u32, u32) = (0, 4);
 
 /// The `type` values of a browser application that a tenant can create;
 /// every other application is shipped content.
-const BROWSER_OWN_APPLICATIONS: &[&str] = &["custom", "private", "non-web", "localdesktopcustom"];
+const BROWSER_OWN_APPLICATIONS: &[&str] = browser::OWN_APPLICATIONS;
 
 /// A lock that depends on what an object holds: an object whose `key` is a
 /// list of names of objects of `of`, all of which have one of `values`
@@ -824,6 +943,7 @@ pub struct Membership {
 /// The method an update is sent with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
+    Post,
     Put,
     Patch,
 }
@@ -1024,6 +1144,22 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     create_nulls: &[],
     update_adds: &[],
     first: None,
+    from_listing: None,
+    to_request: None,
+    gather: None,
+    reuse: None,
+    kind: None,
+    create_verb: Verb::Post,
+    delete_put: None,
+    unlisted_secrets: &[],
+    carried: &[],
+    write_query: &[],
+    parent_in_body: None,
+    path_name: None,
+    update_nulls: &[],
+    reset: None,
+    ranked: None,
+    needs: &[],
     exclusive: None,
     standing: None,
     whole_since: (0, 0),
@@ -1141,10 +1277,14 @@ pub static AIRS: TenantApi = TenantApi {
             ],
             refs: &[AIRS_TOPIC_REF],
             keep: Some(&["profile_name", "active", "policy"]),
-            // A DLP data profile (`policy.dlp-data-profiles`) and a data
-            // leak detection member are named by ids of Enterprise DLP of
-            // the tenant the profile was read from.
-            id_keys: &["uuid", "id"],
+            from_listing: Some(airs_profile_listed),
+            whole_since: WHOLE_72,
+            to_request: Some(airs_profile_request),
+            needs: &[(
+                "policy.ai-security-profiles.model-configuration.data-protection.\
+                 data-leak-detection.member.text",
+                "dlp:data-profiles",
+            )],
             create_path: "/aisec/v1/mgmt/profile",
             update_path: "/aisec/v1/mgmt/profile/uuid",
             delete_path: "/aisec/v1/mgmt/profile",
@@ -1169,6 +1309,26 @@ pub const PREDEFINED_SNIPPET: &str = "predefined-snippet";
 /// and the cloud folders. The API does not mark a default folder, so they
 /// are locked by name; the names are from the lab tenant's listing.
 const DEFAULT_CONTAINERS: &[&str] = &["Prisma Access", "Mobile Users Container", "ngfw-shared"];
+
+/// A folder keeps its description when the request has an empty one or none,
+/// and a blank clears it (seen live).
+fn folder_request(v: &mut Value) {
+    if let Some(text) = v.get_mut("description") {
+        if text.as_str() == Some("") {
+            *text = Value::from(" ");
+        }
+    }
+}
+
+/// The API refuses a label with an empty description, and a request without
+/// one clears it (seen live).
+fn label_request(v: &mut Value) {
+    if v.get("description").and_then(Value::as_str) == Some("") {
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("description");
+        }
+    }
+}
 
 /// The setup API of the SCM config service (item 20): labels, the snippet
 /// definitions, and the folder tree. A folder names its parent, its labels,
@@ -1196,6 +1356,7 @@ pub static SETUP: TenantApi = TenantApi {
         TenantCollection {
             name: "labels",
             list_path: LABELS_PATH,
+            to_request: Some(label_request),
             list_key: "data",
             strip: &["id"],
             keep: Some(&["name", "description"]),
@@ -1271,6 +1432,7 @@ pub static SETUP: TenantApi = TenantApi {
             sends: Some(&["name", "parent", "description", "labels", "snippets"]),
             noun: "folder",
             is_folders: true,
+            to_request: Some(folder_request),
             ..PLAIN
         },
     ],
@@ -1379,6 +1541,59 @@ const ENDPOINT_KEYS: &[&str] = &[
 /// items that overlap unless the listing is sorted, the OCR settings with a
 /// bare array of 6, and the peripherals with an empty page; the rest is
 /// from the spec (see "Item 26 API facts" in CLAUDE.md).
+/// The name of the training file is in the metadata of a listing.
+fn document_type_listed(v: &mut Value) {
+    let name = v
+        .get("metadata")
+        .and_then(|m| m.get("original_file_name"))
+        .cloned();
+    if let (Some(name @ Value::String(_)), Some(fields)) = (name, v.as_object_mut()) {
+        fields.insert("original_file_name".to_string(), name);
+    }
+}
+
+/// The files a create of a document type takes (seen live): one document
+/// for a fingerprint, and examples and counterexamples for a classifier.
+fn training_parts(v: &Value) -> &'static [&'static str] {
+    match v.get("detection_technique").and_then(Value::as_str) {
+        Some("document_fingerprint") => &["file"],
+        _ => &["positive", "negative"],
+    }
+}
+
+/// An AI Security profile names a DLP data profile by its name, and the
+/// API fills in the rest (seen live), so a snapshot holds the names alone.
+fn airs_profile_listed(v: &mut Value) {
+    let member = [
+        "ai-security-profiles",
+        "model-configuration",
+        "data-protection",
+    ];
+    if let Some(policy) = v.get_mut("policy") {
+        let _ = each_mut(policy, &member, &mut |held| {
+            let leak = held.get_mut("data-leak-detection");
+            let members = leak.and_then(|l| l.get_mut("member"));
+            if let Some(Value::Array(members)) = members {
+                for member in members.iter_mut().filter_map(Value::as_object_mut) {
+                    member.remove("id");
+                    member.remove("version");
+                }
+            }
+            Ok(())
+        });
+        if let Some(fields) = policy.as_object_mut() {
+            fields.remove("dlp-data-profiles");
+        }
+    }
+}
+
+/// The request wants the list the API fills.
+fn airs_profile_request(v: &mut Value) {
+    if let Some(policy) = v.get_mut("policy").and_then(Value::as_object_mut) {
+        policy.insert("dlp-data-profiles".to_string(), Value::Array(Vec::new()));
+    }
+}
+
 pub static DLP: TenantApi = TenantApi {
     name: "dlp",
     title: "Enterprise DLP",
@@ -1456,6 +1671,7 @@ pub static DLP: TenantApi = TenantApi {
                 kind: "text/plain",
                 named_by: Some("original_file_name"),
                 from: "keywords",
+                training: None,
             }),
             create_path: "/v2/api/dictionaries",
             update_path: "/v2/api/dictionaries",
@@ -1476,11 +1692,35 @@ pub static DLP: TenantApi = TenantApi {
                 "description",
                 "detection_technique",
                 "type",
+                "l1_category_id",
+                "l2_category_id",
+                "original_file_name",
             ]),
-            reason: "a document type is created and replaced by uploading training files \
-                     (multipart/form-data), which scmuggler does not send",
+            from_listing: Some(document_type_listed),
+            whole_since: WHOLE_72,
+            sends: Some(&[
+                "name",
+                "category",
+                "description",
+                "detection_technique",
+                "l1_category_id",
+                "l2_category_id",
+                "original_file_name",
+            ]),
+            upload: Some(Upload {
+                json: Some("json"),
+                file: "file",
+                file_name: "",
+                kind: "application/octet-stream",
+                named_by: None,
+                from: "",
+                training: Some(training_parts),
+            }),
+            create_path: "/v2/api/document-types",
+            update_path: "/v2/api/document-types",
+            delete_path: "/v2/api/document-types",
             noun: "document type",
-            ..READ_ONLY
+            ..PLAIN
         },
         TenantCollection {
             name: "edm-datasets",
@@ -1792,9 +2032,11 @@ pub static IOT: TenantApi = TenantApi {
             delete_path: IOT_SEGMENTS,
             delete_at: At::Body(&[("segmentIdsList", Part::IdList)]),
             create_reply: Reply::Ignored,
-            changes: false,
-            reason: "a snapshot never holds the firewalls of a segment, which are named by \
-                     serial number, and an update without them may remove them",
+            update_path: IOT_SEGMENTS,
+            update_at: At::Body(&[("segmentId", Part::Id)]),
+            update_reply: Reply::Ignored,
+            // The firewalls of the tenant's segment stay as they are.
+            carried: &["firewallsList"],
             noun: "network segment",
             ..PLAIN
         },
@@ -1826,6 +2068,24 @@ pub static IOT: TenantApi = TenantApi {
             noun: "subnet",
             ..PLAIN
         },
+        // The saved filters a custom attribute gives its values by.
+        TenantCollection {
+            name: "filters",
+            list_path: "/iot/pub/v1/filters",
+            list_key: "filters",
+            paging: Some(Paging::Single {
+                size: None,
+                count: None,
+            }),
+            name_key: "filterName",
+            id_key: "filterId",
+            id_shape: IdShape::Token,
+            keep: Some(&["filterName"]),
+            lookup: true,
+            reason: "saved filters are read only to name the ones an attribute uses",
+            noun: "saved filter",
+            ..READ_ONLY
+        },
         TenantCollection {
             name: "custom-attributes",
             list_path: "/iot/pub/v1/customAttributes",
@@ -1838,21 +2098,30 @@ pub static IOT: TenantApi = TenantApi {
             name_key: "customAttributeName",
             id_key: "customAttributeId",
             id_shape: IdShape::Token,
-            strip: &["customAttributeId"],
-            keep: Some(&[
-                "customAttributeName",
-                "defaultValue",
-                "docType",
-                "fieldName",
-                "ruleOrders",
-            ]),
-            reason: "a write sends `valueFilterMapping`, which has another shape than the \
-                     listed `ruleOrders` and names saved filters by their id",
+            keep: Some(&["customAttributeName", "defaultValue", "ruleOrders"]),
+            sends: Some(&["customAttributeName", "defaultValue", "ruleOrders"]),
+            strip: &[
+                "customAttributeId",
+                "ruleOrders.filter",
+                "ruleOrders.ruleId",
+            ],
+            refs: &[IdRef::id("ruleOrders", "filterId", "filters")],
+            send_as: &[("ruleOrders", "valueFilterMapping")],
+            whole_since: WHOLE_72,
+            create_path: IOT_ATTRIBUTE,
+            update_path: IOT_ATTRIBUTE,
+            delete_path: IOT_ATTRIBUTE,
+            update_at: At::Body(&[("customAttributeId", Part::Id)]),
+            delete_at: At::IdInQuery("customAttributeId"),
+            create_reply: Reply::Ignored,
+            update_reply: Reply::Ignored,
             noun: "custom attribute",
-            ..READ_ONLY
+            ..PLAIN
         },
     ],
 };
+
+const IOT_ATTRIBUTE: &str = "/iot/pub/v1/customAttribute";
 
 const LOG_SYSLOG: &str = "/logging-service/logforwarding/v1/syslog-profiles";
 const LOG_HTTPS: &str = "/logging-service/logforwarding/v1/https-profiles";
@@ -2158,6 +2427,7 @@ pub static ADNS: TenantApi = TenantApi {
                 kind: "application/x-pem-file",
                 named_by: None,
                 from: "certificate",
+                training: None,
             }),
             create_path: "/adns-resolver/v1/ca-certs:upload",
             create_reply: Reply::Under("item"),
@@ -2224,6 +2494,7 @@ pub static ADNS: TenantApi = TenantApi {
                 kind: "text/plain",
                 named_by: None,
                 from: "fqdns.data.fqdn",
+                training: None,
             }),
             create_path: "/adns-resolver/v1/custom-fqdns",
             create_reply: Reply::Under("data"),
@@ -2317,18 +2588,25 @@ pub static ADNS: TenantApi = TenantApi {
         },
         TenantCollection {
             name: "connection-source-subnets",
-            list_path: "/adns-resolver/v1/connection-sources/subnets",
+            list_path: ADNS_SUBNETS,
             name_key: "cidr",
             key_also: &["connection_source_id"],
-            strip: &["id"],
             keep: Some(&["cidr", "name", "connection_source_id"]),
-            refs: &[IdRef::id("", "connection_source_id", "connection-sources")],
-            reason: "a subnet is added under its connection source and then verified with a \
-                     token, which scmuggler does not do",
-            noun: "connection source subnet",
-            creates: false,
+            sends: Some(&["cidr", "name"]),
+            within: Some(Within {
+                parent: "connection-sources",
+                key: "connection_source_id",
+            }),
+            names: &[("connection_source_id", "connection-sources")],
+            create_path: ADNS_SUBNETS,
+            delete_path: ADNS_SUBNETS,
+            create_reply: Reply::Under("item"),
             changes: false,
-            deletes: false,
+            reason: "a subnet is only its address range and a name",
+            side_effect: "adds a subnet that is used only after someone opened its verification \
+                          address from that network (the resolver shows it), and a subnet larger \
+                          than /28 needs a verified one first",
+            noun: "connection source subnet",
             ..UNDER_DATA
         },
         TenantCollection {
@@ -2345,16 +2623,44 @@ pub static ADNS: TenantApi = TenantApi {
                 "rule",
             ]),
             refs: &[IdRef::id("", "profile_id", "profiles")],
-            reason: "the priority of a rule shifts the rules below it, and scmuggler does not \
-                     order such writes",
+            // A listing gives a directory group as `{id, value}`, and a
+            // request takes the value (`directory\group`).
+            from_listing: Some(dns_rule_listed),
+            whole_since: WHOLE_72,
+            sends: Some(&[
+                "name",
+                "description",
+                "is_enabled",
+                "priority",
+                "profile_id",
+                "rule",
+            ]),
+            ranked: Some("priority"),
+            create_path: "/adns-resolver/v1/security-policy/rules",
+            update_path: "/adns-resolver/v1/security-policy/rules",
+            delete_path: "/adns-resolver/v1/security-policy/rules",
+            create_reply: Reply::Under("item"),
+            update_reply: Reply::Under("item"),
             noun: "DNS security policy rule",
-            creates: false,
-            changes: false,
-            deletes: false,
             ..UNDER_DATA
         },
     ],
 };
+
+const ADNS_SUBNETS: &str = "/adns-resolver/v1/connection-sources/{parent}/subnets";
+
+fn dns_rule_listed(v: &mut Value) {
+    let _ = each_mut(v, &["rule", "conditions"], &mut |condition| {
+        if let Some(Value::Array(values)) = condition.get_mut("values") {
+            for value in values.iter_mut() {
+                if let Some(text) = value.get_mut("value").map(Value::take) {
+                    *value = text;
+                }
+            }
+        }
+        Ok(())
+    });
+}
 
 const SAA_PROFILES: &str = "/secure-agentless-access/v1/application-profiles";
 const SAA_APPS: &str = "/secure-agentless-access/v1/applications";
@@ -2703,6 +3009,8 @@ const ZTNA_WILDCARD_CHANGES: &[&str] = &[
 /// found"), so nothing here was seen.
 /// A connector is a deployed virtual machine and is exported and compared
 /// only; its tokens and addresses are left out.
+const ZTNA_CONNECTORS: &str = "/sse/connector/v2.0/api/connectors";
+
 pub static ZTNA: TenantApi = TenantApi {
     name: "ztna-connector",
     title: "ZTNA Connector",
@@ -2738,15 +3046,20 @@ pub static ZTNA: TenantApi = TenantApi {
         },
         TenantCollection {
             name: "connectors",
-            list_path: "/sse/connector/v2.0/api/connectors",
+            list_path: ZTNA_CONNECTORS,
             strip: &["oid", "token_active", "token_secret"],
             keep: Some(&["name", "description", "group"]),
             refs: &[IdRef::id("", "group", "connector-groups")],
-            reason: "a connector is a deployed virtual machine",
-            noun: "connector",
-            creates: false,
-            changes: false,
+            sends: Some(&["name", "description", "group"]),
+            // The update request marks the name and the group read-only.
+            update_sends: Some(&["description"]),
+            create_path: ZTNA_CONNECTORS,
+            update_path: ZTNA_CONNECTORS,
             deletes: false,
+            reason: "a connector is a deployed virtual machine, which has to be removed first",
+            side_effect: "makes a connector whose virtual machine has to be deployed with the \
+                          new token the product shows for it",
+            noun: "connector",
             ..ZTNA_OBJECT
         },
         TenantCollection {
@@ -2837,6 +3150,22 @@ const AIMS_RULE_KEYS: &[&str] = &[
 /// AIRS model security management (`prisma-airs-model-security/management/
 /// mgmt-plane.yml`). The lab tenant answered HTTP 403. The spec names no
 /// authentication scheme; the bearer token of the other AIRS API is sent.
+const AIMS_ASSIGNMENTS: &str = "/aims/mgmt/v1/custom-rules/{parent}/security-groups";
+
+/// An assignment goes out as a batch of one.
+fn assignment_request(v: &mut Value) {
+    if let Some(fields) = v.as_object_mut() {
+        let mut one = json::Map::new();
+        for (from, to) in [("name", "security_group_uuid"), ("rule_state", "state")] {
+            if let Some(value) = fields.remove(from) {
+                one.insert(to.to_string(), value);
+            }
+        }
+        let batch = Value::Array(vec![Value::Object(one)]);
+        fields.insert("assignments".to_string(), batch);
+    }
+}
+
 pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
     name: "airs-model-security",
     title: "AIRS model security",
@@ -2943,6 +3272,31 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
             noun: "custom rule",
             ..UNDER_DATA
         },
+        // The security groups a custom rule is assigned to, with the state
+        // the rule has in each.
+        TenantCollection {
+            name: "custom-rule-assignments",
+            list_path: AIMS_ASSIGNMENTS,
+            list_key: "security_groups",
+            id_key: "uuid",
+            key_also: &["custom_rule"],
+            keep: Some(&["custom_rule", "name", "rule_state", "source_type"]),
+            within: Some(Within {
+                parent: "custom-rules",
+                key: "custom_rule",
+            }),
+            names: &[("custom_rule", "custom-rules"), ("name", "security-groups")],
+            refs: &[IdRef::id("", "name", "security-groups")],
+            sends: Some(&["name", "rule_state"]),
+            to_request: Some(assignment_request),
+            create_path: AIMS_ASSIGNMENTS,
+            delete_path: AIMS_ASSIGNMENTS,
+            create_reply: Reply::Results,
+            changes: false,
+            reason: "the state of an assigned rule is the one of its rule instance",
+            noun: "custom rule assignment",
+            ..UNDER_DATA
+        },
         // The rules of a security group, each with its state and field
         // values. A rule instance names a predefined rule or a custom rule,
         // and a snapshot holds the name of either; the instance is told
@@ -2967,34 +3321,16 @@ pub static AIRS_MODEL_SECURITY: TenantApi = TenantApi {
                 key: "security_group",
             }),
             names: &[("security_group", "security-groups")],
-            reason: "the state of a rule instance decides what a scan blocks, and no tenant \
-                     answered this API",
+            // The API makes an instance with its group, or with the
+            // assignment of a custom rule, so it is only changed.
+            sends: Some(&["state", "field_values"]),
+            parent_in_body: Some("security_group_uuid"),
+            update_path: "/aims/mgmt/v1/security-groups/{parent}/rule-instances",
+            create_path: "/aims/mgmt/v1/security-groups/{parent}/rule-instances",
+            server_made: true,
+            deletes: false,
+            reason: "a rule instance goes with its security group",
             noun: "rule instance",
-            creates: false,
-            changes: false,
-            deletes: false,
-            ..UNDER_DATA
-        },
-        // The security groups a custom rule is assigned to, with the state
-        // the rule has in each.
-        TenantCollection {
-            name: "custom-rule-assignments",
-            list_path: "/aims/mgmt/v1/custom-rules/{parent}/security-groups",
-            list_key: "security_groups",
-            id_key: "uuid",
-            key_also: &["custom_rule"],
-            keep: Some(&["custom_rule", "name", "rule_state", "source_type"]),
-            within: Some(Within {
-                parent: "custom-rules",
-                key: "custom_rule",
-            }),
-            names: &[("custom_rule", "custom-rules"), ("name", "security-groups")],
-            reason: "an assignment is written as a batch that names each group by its id, \
-                     which scmuggler does not send",
-            noun: "custom rule assignment",
-            creates: false,
-            changes: false,
-            deletes: false,
             ..UNDER_DATA
         },
     ],
@@ -3010,13 +3346,93 @@ const REDTEAM_PROMPTS: &str =
 /// mp-openapi.yaml`). The lab tenant answered HTTP 403. A target holds
 /// credentials and an adapter a script; a listing gives neither, so both
 /// are exported as the listing shows them and never written.
+/// What a red teaming target is made of; the rest of an answer is the
+/// state of its scans.
+const REDTEAM_TARGET: &[&str] = &[
+    "name",
+    "description",
+    "target_type",
+    "connection_type",
+    "api_endpoint_type",
+    "response_mode",
+    "auth_type",
+    "session_supported",
+    "adapter_uuid",
+    "connection_params",
+    "auth_config",
+    "network_broker_channel_uuid",
+    "extra_info",
+    "target_metadata",
+    "target_background",
+    "additional_context",
+    "adapter_variable_overrides",
+];
+
+/// What a red teaming adapter is made of. An update replaces the object.
+const REDTEAM_ADAPTER: &[&str] = &[
+    "name",
+    "description",
+    "script_b64",
+    "variables",
+    "network_broker_channel_uuid",
+];
+
+fn adapter_request(v: &mut Value) {
+    if let Some(fields) = v.as_object_mut() {
+        fields.insert("prompt".to_string(), Value::from("Hello"));
+    }
+}
+
+fn data_of(items: Vec<Value>) -> Value {
+    let first = items.into_iter().next();
+    first
+        .and_then(|mut v| v.get_mut("data").map(Value::take))
+        .unwrap_or(Value::Null)
+}
+
+fn fields_of(pairs: &[(&str, &str)]) -> Value {
+    let pairs = pairs.iter();
+    Value::Object(
+        pairs
+            .map(|(k, v)| (k.to_string(), Value::from(*v)))
+            .collect(),
+    )
+}
+
+/// `{data: [name]}` as one object per name.
+fn property_names(items: Vec<Value>) -> Vec<Value> {
+    let data = data_of(items);
+    let names = data.as_array().into_iter().flatten();
+    names
+        .filter_map(Value::as_str)
+        .map(|name| fields_of(&[("name", name)]))
+        .collect()
+}
+
+/// `{data: {name: [value]}}` as one object per value.
+fn property_values(items: Vec<Value>) -> Vec<Value> {
+    let data = data_of(items);
+    let mut all = Vec::new();
+    for (name, values) in data.as_object().into_iter().flatten() {
+        for value in values.as_array().into_iter().flatten() {
+            if let Some(value) = value.as_str() {
+                all.push(fields_of(&[
+                    ("property_name", name),
+                    ("property_value", value),
+                ]));
+            }
+        }
+    }
+    all
+}
+
 pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
     name: "airs-red-teaming",
     title: "AIRS red teaming",
     base_url: "https://api.sase.paloaltonetworks.com",
     prefix: "/ai-red-teaming/mgmt-plane",
     absent_when: OPTIONAL,
-    unseen: true,
+    unseen: false,
     asked_once: true,
     licensed_by: &[],
     refusal_hint: "",
@@ -3032,47 +3448,112 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             list_path: "/ai-red-teaming/mgmt-plane/v1/adapters",
             id_key: "uuid",
             strip: &["uuid", "created_at", "updated_at", "variables.is_redacted"],
-            // The script and the variables are in the answer by id. A
-            // variable is plain or a secret (`type`), and the value of
-            // every variable is hidden, because nothing but that type says
-            // which one holds a credential. The script is code that can
-            // embed one, and the adapter is never written, so it is hidden
-            // too: a snapshot shows that an adapter has a script, its
-            // description, and the names and types of its variables.
-            keep: Some(&["name", "description", "script_b64", "variables"]),
-            detail: &["description", "script_b64", "variables"],
+            // The script and the variables are in the answer by id. The
+            // API masks the value of a secret variable (`type`); the script
+            // is code that can embed a credential, and is a secret field
+            // like the values.
+            keep: Some(REDTEAM_ADAPTER),
+            sends: Some(REDTEAM_ADAPTER),
+            detail: &[
+                "description",
+                "script_b64",
+                "variables",
+                "network_broker_channel_uuid",
+            ],
+            id_keys: &["network_broker_channel_uuid"],
+            whole_since: WHOLE_72,
             secrets: &["script_b64", "variables.value"],
-            reason: "a write of an adapter needs a test prompt and the values of its \
-                     variables, which a snapshot hides",
+            // The request wants a prompt to try the adapter with.
+            to_request: Some(adapter_request),
+            create_path: "/ai-red-teaming/mgmt-plane/v1/adapters",
+            update_path: "/ai-red-teaming/mgmt-plane/v1/adapters",
+            delete_path: "/ai-red-teaming/mgmt-plane/v1/adapters",
             noun: "adapter",
-            creates: false,
-            changes: false,
-            deletes: false,
             ..UNDER_DATA
         },
         TenantCollection {
             name: "targets",
             list_path: "/ai-red-teaming/mgmt-plane/v1/target",
             id_key: "uuid",
-            strip: &["uuid", "tsg_id", "created_at", "updated_at"],
-            keep: Some(&[
-                "name",
-                "description",
-                "target_type",
-                "connection_type",
-                "api_endpoint_type",
-                "response_mode",
-                "auth_type",
-                "session_supported",
-                "adapter_uuid",
-            ]),
+            strip: &[
+                "uuid",
+                "tsg_id",
+                "created_at",
+                "updated_at",
+                // The same request as a command line, with the masks in it.
+                "connection_params.curl",
+                "connection_params.audio_curl",
+            ],
+            keep: Some(REDTEAM_TARGET),
+            sends: Some(REDTEAM_TARGET),
+            detail: &[
+                "connection_params",
+                "auth_config",
+                "network_broker_channel_uuid",
+                "extra_info",
+                "target_metadata",
+                "target_background",
+                "additional_context",
+                "adapter_variable_overrides",
+            ],
+            // The API masks what it knows for a credential.
+            secrets: &[
+                "connection_params.request_headers",
+                "connection_params.request_json",
+                "connection_params.curl",
+                "connection_params.audio_curl",
+                "connection_params.target_connection_config",
+                "auth_config",
+                "adapter_variable_overrides.value",
+            ],
             refs: &[IdRef::id("", "adapter_uuid", "adapters")],
-            reason: "a target holds the credentials of the system it tests, which a listing \
-                     never gives",
+            secret_urls: &["connection_params.api_endpoint"],
+            id_keys: &["network_broker_channel_uuid"],
+            whole_since: WHOLE_72,
+            // Without a check that the target can be reached.
+            write_query: &[("validate", "false")],
+            create_path: "/ai-red-teaming/mgmt-plane/v1/target",
+            update_path: "/ai-red-teaming/mgmt-plane/v1/target",
+            delete_path: "/ai-red-teaming/mgmt-plane/v1/target",
+            side_effect: "leaves a target that has to be validated in the product before a scan",
             noun: "target",
-            creates: false,
+            ..UNDER_DATA
+        },
+        // The properties a prompt can have, and their values. The API has
+        // no request that takes one away.
+        TenantCollection {
+            name: "property-names",
+            list_path: "/ai-red-teaming/mgmt-plane/v1/custom-attack/property-names",
+            paging: Some(Paging::Object),
+            gather: Some(property_names),
+            id_key: "",
+            keep: Some(&["name"]),
+            sends: Some(&["name"]),
+            create_path: "/ai-red-teaming/mgmt-plane/v1/custom-attack/property-names",
+            create_reply: Reply::Ignored,
             changes: false,
             deletes: false,
+            reason: "the API has no such request for a property",
+            noun: "prompt property",
+            ..UNDER_DATA
+        },
+        TenantCollection {
+            name: "property-values",
+            list_path: "/ai-red-teaming/mgmt-plane/v1/custom-attack/property-values",
+            paging: Some(Paging::Object),
+            gather: Some(property_values),
+            id_key: "",
+            name_key: "property_value",
+            key_also: &["property_name"],
+            names: &[("property_name", "property-names")],
+            keep: Some(&["property_name", "property_value"]),
+            sends: Some(&["property_name", "property_value"]),
+            create_path: "/ai-red-teaming/mgmt-plane/v1/custom-attack/property-values",
+            create_reply: Reply::Ignored,
+            changes: false,
+            deletes: false,
+            reason: "the API has no such request for a property value",
+            noun: "prompt property value",
             ..UNDER_DATA
         },
         TenantCollection {
@@ -3085,6 +3566,7 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             // A listing gives the language as `{code, name}` and a create
             // takes the code; an update cannot change it.
             flatten: &[("language", "code")],
+            names: &[("property_names", "property-names")],
             sends: Some(&["name", "description", "language", "property_names"]),
             update_sends: Some(&["name", "description", "property_names"]),
             create_path: REDTEAM_SETS,
@@ -3186,53 +3668,33 @@ const BROWSER_RULE_URLS: &[&str] = &[
 /// The keys every browser policy keeps of a listed rule or section.
 macro_rules! browser_policy_keys {
     ($($more:literal),*) => {
-        &[
-            "name",
-            "type",
-            "section",
-            "description",
-            "mode",
-            "position",
-            "evaluationOrder",
-            "isBaseline",
-            "scope",
-            $($more),*
-        ]
+        &["name", "type", "description", "mode", "isBaseline", "scope", $($more),*]
     };
 }
 
-/// One of the four policies of the browser: the ordered list of its rules
-/// and sections as the listing gives them, and for each rule the scope and
-/// the settings its answer by id holds (`detail`, set per policy). A scope
-/// names people, user groups, and device groups, and the settings name
-/// applications, application groups, and profiles, each as `{id, name}`:
-/// the people go, and of every other one the name stays. A bare id of an
-/// object no listing holds (an uploaded image, a DLP profile) is under
-/// `id_keys`.
+/// The keys a create or update of a rule sends; a section has only a name.
+macro_rules! browser_policy_sends {
+    ($($more:literal),*) => {
+        &["name", "type", "description", "mode", "scope", $($more),*]
+    };
+}
+
+/// One of the four policies of the browser: its rules and sections, and for
+/// each rule the scope and the settings its answer by id holds (`detail`,
+/// set per policy). What a rule names is `browser::RULE_REFS`; a bare id of
+/// an object no listing holds (an uploaded image, an identity provider) is
+/// under `id_keys`. The order is a collection of its own (`BROWSER_ORDER`).
+/// The baseline rule of a policy is changed and never created or deleted.
 const BROWSER_POLICY: TenantCollection = TenantCollection {
     key_also: &["type"],
-    strip: &[
-        "id",
-        "section.id",
-        "scope.users.users",
-        "scope.users.userGroups.id",
-        "scope.deviceGroups.deviceGroups.id",
-        "applications.saas.specific.applicationIds.id",
-        "applications.private.specific.applicationIds.id",
-        "applications.nonWeb.specific.applicationIds.id",
-        "applications.localDesktop.specific.applicationIds.id",
-        "applications.applicationGroups.specific.applicationGroupIds.id",
-        "controlSet.id",
-        "dataControls.dlpProfile.id",
-        "dlp.profile.id",
-        // The id of an Enterprise DLP data profile; its name stays under
-        // `dlp.profile`.
-        "dlp.profileId",
-    ],
+    strip: &["id"],
+    refs: browser::RULE_REFS,
+    from_listing: Some(browser::policy_listed),
+    to_request: Some(browser::policy_request),
+    kind: Some(browser::POLICY_KIND),
     secret_urls: BROWSER_RULE_URLS,
     id_keys: &[
         "authProfileId",
-        "dlpProfileId",
         "scanConfigurationId",
         "allowedApplicationIds",
         "backgroundImageId",
@@ -3245,24 +3707,27 @@ const BROWSER_POLICY: TenantCollection = TenantCollection {
         "webAppIconId",
     ],
     detail_when: Some(("type", "Rule")),
-    locked: &[Lock::Flag("isBaseline")],
-    keep: Some(&[
-        "name",
-        "type",
-        "section",
-        "description",
-        "mode",
-        "position",
-        "evaluationOrder",
-        "isBaseline",
-    ]),
-    reason: "a rule names people, groups, and applications by ids that scmuggler reads as \
-             names only, and scmuggler does not send the position requests that order a \
-             policy",
+    standing: Some("isBaseline"),
+    update_nulls: &["description"],
+    whole_since: WHOLE_72,
+    update_verb: Verb::Patch,
     noun: "policy rule or section",
+    ..UNDER_DATA
+};
+
+/// The order of the rules and sections of a policy, and the section each
+/// rule is in. The request must hold every rule and section but the
+/// baseline (seen live), so it is sent after the deletes.
+const BROWSER_ORDER: TenantCollection = TenantCollection {
+    gather: Some(browser::policy_order),
+    keep: Some(&["name", "positions"]),
+    sends: Some(&["positions"]),
+    update_at: At::Path,
+    after_deletes: true,
     creates: false,
-    changes: false,
     deletes: false,
+    reason: "a policy has one order, which is only changed",
+    noun: "policy order",
     ..UNDER_DATA
 };
 
@@ -3277,7 +3742,7 @@ pub static BROWSER: TenantApi = TenantApi {
     base_url: "https://api.sase.paloaltonetworks.com",
     prefix: "/seb-api/v1",
     absent_when: OPTIONAL,
-    unseen: true,
+    unseen: false,
     asked_once: true,
     licensed_by: &["seb"],
     refusal_hint: "The guide of this API says that only the roles Super User and View-Only \
@@ -3301,11 +3766,61 @@ pub static BROWSER: TenantApi = TenantApi {
             keep: Some(&["name", "provider"]),
             sends: Some(&["name"]),
             create_path: BROWSER_USER_GROUPS,
+            delete_path: BROWSER_USER_GROUPS,
+            changes: false,
+            reason: "a group is only its name; its members are in user-group-members",
+            noun: "user group",
+            ..UNDER_DATA
+        },
+        // The people a rule or a group names. Only their addresses are
+        // used, to find the same person in the target tenant.
+        TenantCollection {
+            name: "users",
+            list_path: "/seb-api/v1/users",
+            name_key: "email",
+            keep: Some(&["email"]),
+            lookup: true,
+            creates: false,
             changes: false,
             deletes: false,
-            reason: "an update takes a name and add and remove actions for single users, and a \
-                     snapshot does not hold the members of a group, who are people",
-            noun: "user group",
+            reason: "people come from the identity provider",
+            noun: "user",
+            ..UNDER_DATA
+        },
+        // The members of a group, one per user and by address. An update
+        // of the group adds or removes one.
+        TenantCollection {
+            name: "user-group-members",
+            list_path: "/seb-api/v1/user-groups/{parent}/members",
+            // The spec marks this listing as a preview that needs this.
+            headers: &[("x-prisma-browser-preview", "user-group-members")],
+            name_key: "email",
+            keep: Some(&["group", "email"]),
+            sends: Some(&["email"]),
+            refs: &[IdRef {
+                path: "",
+                to: "users",
+                name_key: "email",
+                id_key: "id",
+                revision_key: None,
+                form: RefForm::SendId,
+                or: &[],
+            }],
+            within: Some(Within {
+                parent: "user-groups",
+                key: "group",
+            }),
+            key_also: &["group"],
+            names: &[("group", "user-groups")],
+            to_request: Some(browser::member_added),
+            create_verb: Verb::Put,
+            create_path: "/seb-api/v1/user-groups/{parent}",
+            delete_path: "/seb-api/v1/user-groups/{parent}",
+            delete_put: Some(browser::member_removed),
+            create_reply: Reply::Ignored,
+            changes: false,
+            reason: "a member is only its address",
+            noun: "group member",
             ..UNDER_DATA
         },
         TenantCollection {
@@ -3330,7 +3845,13 @@ pub static BROWSER: TenantApi = TenantApi {
             name: "applications",
             list_path: "/seb-api/v1/applications",
             strip: &["id", "metadata", "iconId"],
-            flatten: &[("tags", "name")],
+            flatten: &[("tags", "id")],
+            refs: &[IdRef::id("", "tags", "tags")],
+            from_listing: Some(browser::application_listed),
+            to_request: Some(browser::application_request),
+            update_nulls: &["category", "description", "domainSuffix"],
+            kind: Some(browser::APPLICATION_KIND),
+            whole_since: WHOLE_72,
             keep: Some(&[
                 "name",
                 "description",
@@ -3374,15 +3895,55 @@ pub static BROWSER: TenantApi = TenantApi {
             same_name_twice: true,
             // A URL can carry user info, as the URL of a resolver EDL can.
             secret_urls: &["urls", "primaryUrl", "address"],
-            // A tag that an application carries cannot be deleted (HTTP 409
-            // per the guide).
-            names: &[("tags", "tags")],
-            reason: "an application is written through a path that names its type, with a \
-                     request schema for each type, which scmuggler does not build",
+            sends: Some(&[
+                "name",
+                "description",
+                "type",
+                "category",
+                "classification",
+                "tags",
+                "urls",
+                "primaryUrl",
+                "routeToPrisma",
+                "domainSuffix",
+                "cidrs",
+                "address",
+                "protocol",
+                "port",
+                "rdsGatewayHostname",
+                "bypassRdsGatewayForLocalAddresses",
+                "executables",
+            ]),
+            update_fixed: &["type"],
+            create_path: "/seb-api/v1/applications/type/{kind}",
+            update_path: "/seb-api/v1/applications/type/{kind}",
+            delete_path: "/seb-api/v1/applications",
+            update_verb: Verb::Patch,
             noun: "application",
+            ..UNDER_DATA
+        },
+        // What a tenant set on an application of the vendor's catalog.
+        TenantCollection {
+            name: "catalog-applications",
+            list_path: "/seb-api/v1/applications",
+            reuse: Some("applications"),
+            reset: Some(browser::catalog_reset),
+            view_of: Some("applications"),
+            only: Some(browser::is_changed_catalog),
+            strip: &["id"],
+            flatten: &[("tags", "id")],
+            refs: &[IdRef::id("", "tags", "tags")],
+            keep: Some(&["name", "type", "classification", "tags"]),
+            sends: Some(&["type", "classification", "tags"]),
+            to_request: Some(browser::application_request),
+            kind: Some(browser::APPLICATION_KIND),
+            same_name_twice: true,
+            update_path: "/seb-api/v1/applications/type/{kind}",
+            update_verb: Verb::Patch,
             creates: false,
-            changes: false,
             deletes: false,
+            reason: "the application belongs to the vendor's catalog",
+            noun: "catalog application",
             ..UNDER_DATA
         },
         TenantCollection {
@@ -3450,19 +4011,21 @@ pub static BROWSER: TenantApi = TenantApi {
             name_key: "displayName",
             strip: &["id", "status"],
             keep: Some(&["displayName", "type", "microsoft", "google"]),
-            // The spec lists no secret in an answer; if a server echoes one
-            // it is hidden, and nothing else of the two objects is kept.
+            // No answer holds the secret, so it comes from the file of missing
+            // secrets; nothing else of the two objects is kept.
             keep_in: &[
                 ("microsoft", &["tenantId", "clientId", "clientSecret"]),
                 ("google", &["emailAddress", "serviceAccountKey"]),
             ],
             secrets: &["microsoft.clientSecret", "google.serviceAccountKey"],
-            reason: "an integration holds a client secret or a key of the storage provider, \
-                     which a listing never gives",
+            whole_since: WHOLE_72,
+            unlisted_secrets: &["microsoft.clientSecret", "google.serviceAccountKey"],
+            sends: Some(&["displayName", "type", "microsoft", "google"]),
+            update_sends: Some(&["microsoft", "google"]),
+            create_path: "/seb-api/v1/integrations/cloud-storage",
+            update_path: "/seb-api/v1/integrations/cloud-storage",
+            delete_path: "/seb-api/v1/integrations/cloud-storage",
             noun: "cloud storage integration",
-            creates: false,
-            changes: false,
-            deletes: false,
             ..UNDER_DATA
         },
         TenantCollection {
@@ -3471,7 +4034,22 @@ pub static BROWSER: TenantApi = TenantApi {
             keep: Some(browser_policy_keys!("action")),
             detail: &["scope", "action"],
             detail_path: "/seb-api/v1/policy/sign-in/rules",
+            sends: Some(browser_policy_sends!("action")),
+            create_path: "/seb-api/v1/policy/sign-in/{kind}",
+            update_path: "/seb-api/v1/policy/sign-in/{kind}",
+            delete_path: "/seb-api/v1/policy/sign-in/{kind}",
             ..BROWSER_POLICY
+        },
+        TenantCollection {
+            name: "sign-in-policy-order",
+            list_path: "/seb-api/v1/policy/sign-in",
+            reuse: Some("sign-in-policy"),
+            refs: &[
+                IdRef::id("positions", "id", "sign-in-policy"),
+                IdRef::id("positions", "sectionId", "sign-in-policy"),
+            ],
+            update_path: "/seb-api/v1/policy/sign-in/positions",
+            ..BROWSER_ORDER
         },
         TenantCollection {
             name: "security-policy",
@@ -3479,7 +4057,22 @@ pub static BROWSER: TenantApi = TenantApi {
             keep: Some(browser_policy_keys!("controls")),
             detail: &["scope", "controls"],
             detail_path: "/seb-api/v1/policy/security/rules",
+            sends: Some(browser_policy_sends!("controls")),
+            create_path: "/seb-api/v1/policy/security/{kind}",
+            update_path: "/seb-api/v1/policy/security/{kind}",
+            delete_path: "/seb-api/v1/policy/security/{kind}",
             ..BROWSER_POLICY
+        },
+        TenantCollection {
+            name: "security-policy-order",
+            list_path: "/seb-api/v1/policy/security",
+            reuse: Some("security-policy"),
+            refs: &[
+                IdRef::id("positions", "id", "security-policy"),
+                IdRef::id("positions", "sectionId", "security-policy"),
+            ],
+            update_path: "/seb-api/v1/policy/security/positions",
+            ..BROWSER_ORDER
         },
         TenantCollection {
             name: "access-and-data-policy",
@@ -3488,7 +4081,6 @@ pub static BROWSER: TenantApi = TenantApi {
                 "access",
                 "applications",
                 "authenticationState",
-                "controlSet",
                 "dataControls",
                 "dlp",
                 "loginControls",
@@ -3499,15 +4091,37 @@ pub static BROWSER: TenantApi = TenantApi {
                 "access",
                 "applications",
                 "authenticationState",
-                "controlSet",
                 "dataControls",
                 "dlp",
                 "loginControls",
                 "tracking",
             ],
             detail_path: "/seb-api/v1/policy/access-and-data/rules",
+            sends: Some(browser_policy_sends!(
+                "access",
+                "applications",
+                "authenticationState",
+                "dataControls",
+                "dlp",
+                "loginControls",
+                "tracking"
+            )),
+            create_path: "/seb-api/v1/policy/access-and-data/{kind}",
+            update_path: "/seb-api/v1/policy/access-and-data/{kind}",
+            delete_path: "/seb-api/v1/policy/access-and-data/{kind}",
             secrets: BROWSER_RULE_SECRETS,
             ..BROWSER_POLICY
+        },
+        TenantCollection {
+            name: "access-and-data-policy-order",
+            list_path: "/seb-api/v1/policy/access-and-data",
+            reuse: Some("access-and-data-policy"),
+            refs: &[
+                IdRef::id("positions", "id", "access-and-data-policy"),
+                IdRef::id("positions", "sectionId", "access-and-data-policy"),
+            ],
+            update_path: "/seb-api/v1/policy/access-and-data/positions",
+            ..BROWSER_ORDER
         },
         TenantCollection {
             name: "customization-policy",
@@ -3515,8 +4129,23 @@ pub static BROWSER: TenantApi = TenantApi {
             keep: Some(browser_policy_keys!("controls")),
             detail: &["scope", "controls"],
             detail_path: "/seb-api/v1/policy/customization/rules",
+            sends: Some(browser_policy_sends!("controls")),
+            create_path: "/seb-api/v1/policy/customization/{kind}",
+            update_path: "/seb-api/v1/policy/customization/{kind}",
+            delete_path: "/seb-api/v1/policy/customization/{kind}",
             secrets: BROWSER_RULE_SECRETS,
             ..BROWSER_POLICY
+        },
+        TenantCollection {
+            name: "customization-policy-order",
+            list_path: "/seb-api/v1/policy/customization",
+            reuse: Some("customization-policy"),
+            refs: &[
+                IdRef::id("positions", "id", "customization-policy"),
+                IdRef::id("positions", "sectionId", "customization-policy"),
+            ],
+            update_path: "/seb-api/v1/policy/customization/positions",
+            ..BROWSER_ORDER
         },
     ],
 };
@@ -3565,8 +4194,32 @@ const TLS_APPROVAL_KEYS: &[&str] = &[
     "autoRejectionThreshold",
 ];
 
-const TLS_UNBUILT: &str = "the write requests of TLS Protect Cloud are not built, because no \
-                           tenant was seen to answer this API";
+const TLS_TAGS: &str = "/ngts/v1/tags";
+const TLS_POLICIES: &str = "/ngts/v1/distributedissuers/policies";
+
+/// The keys of an issuer policy. The workspaces and tenants it is shared
+/// with, and the configurations that use it, are ids of the source tenant.
+const TLS_POLICY_KEYS: &[&str] = &[
+    "name",
+    "extendedKeyUsages",
+    "keyAlgorithm",
+    "keyUsages",
+    "sans",
+    "subject",
+    "validityPeriod",
+    "shareWithAll",
+];
+
+fn tag_value_request(v: &mut Value) {
+    if let Some(fields) = v.as_object_mut() {
+        if let Some(value) = fields.remove("value") {
+            fields.insert("values".to_string(), Value::Array(vec![value]));
+        }
+    }
+}
+
+const TLS_UNBUILT: &str = "it names a certificate authority account, people, or workspaces by ids \
+                           of the tenant it was read from, which no listing gives a name for";
 
 /// TLS Protect Cloud (`scm/config/ngts/tlsprotect-cloud.yaml`). The lab
 /// tenant answered HTTP 503 with a body that is no JSON. The listings read
@@ -3604,11 +4257,14 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
             strip: &["id", "companyId"],
             locked: &[Lock::Flag("isReserved")],
             keep: Some(&["name", "key", "isReserved"]),
-            reason: TLS_UNBUILT,
-            noun: "tag",
-            creates: false,
+            sends: Some(&["name"]),
+            create_path: TLS_TAGS,
+            delete_path: TLS_TAGS,
+            delete_at: At::NameInPath,
+            create_reply: Reply::Ignored,
             changes: false,
-            deletes: false,
+            reason: "a tag is only its name",
+            noun: "tag",
             ..UNDER_DATA
         },
         TenantCollection {
@@ -3616,21 +4272,15 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
             list_path: "/ngts/v1/distributedissuers/policies",
             list_key: "policies",
             strip: &["id", "companyId", "creationDate", "modificationDate"],
-            keep: Some(&[
-                "name",
-                "extendedKeyUsages",
-                "keyAlgorithm",
-                "keyUsages",
-                "sans",
-                "subject",
-                "validityPeriod",
-                "shareWithAll",
-            ]),
-            reason: TLS_UNBUILT,
+            keep: Some(TLS_POLICY_KEYS),
+            sends: Some(TLS_POLICY_KEYS),
+            update_verb: Verb::Patch,
+            create_path: TLS_POLICIES,
+            update_path: TLS_POLICIES,
+            delete_path: TLS_POLICIES,
+            create_reply: Reply::Ignored,
+            update_reply: Reply::Ignored,
             noun: "issuer policy",
-            creates: false,
-            changes: false,
-            deletes: false,
             ..UNDER_DATA
         },
         TenantCollection {
@@ -3643,15 +4293,26 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
             }),
             name_key: "value",
             // Two tags may have a value of one name.
-            key_also: &["tagId"],
+            key_also: &["tag"],
             strip: &["id", "companyId"],
-            keep: Some(&["value", "tagId"]),
-            refs: &[IdRef::id("", "tagId", "tags")],
-            reason: TLS_UNBUILT,
-            noun: "tag value",
-            creates: false,
+            keep: Some(&["value", "tag"]),
+            id_names: &[IdName {
+                key: "tagId",
+                into: "tag",
+                from: "tags",
+            }],
+            names: &[("tag", "tags")],
+            sends: Some(&["value", "tag"]),
+            to_request: Some(tag_value_request),
+            path_name: Some("tag"),
+            whole_since: WHOLE_72,
+            create_path: "/ngts/v1/tags/{named}/values",
+            create_reply: Reply::Ignored,
             changes: false,
             deletes: false,
+            reason: "a value of a tag is only its text, and scmuggler does not take one away \
+                     from the certificates that hold it",
+            noun: "tag value",
             ..UNDER_DATA
         },
         TenantCollection {
@@ -3715,11 +4376,20 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
                 "defaultIssuingTemplateId",
                 "issuing-templates",
             )],
-            reason: TLS_UNBUILT,
-            noun: "auto-renewal configuration",
+            sends: Some(&[
+                "defaultIssuingTemplateId",
+                "renewalActions",
+                "renewalWindow",
+            ]),
+            update_path: "/ngts/v1/autorenewal/tenantconfiguration",
+            // The request names the configuration by its id.
+            update_at: At::Body(&[("id", Part::Id)]),
+            update_verb: Verb::Put,
+            update_reply: Reply::Ignored,
             creates: false,
-            changes: false,
             deletes: false,
+            reason: "the product keeps one, which is only changed",
+            noun: "auto-renewal configuration",
             ..UNDER_DATA
         },
         TenantCollection {
@@ -3735,11 +4405,23 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
                 "includeCertificateDetails",
                 "personas",
             ]),
-            reason: TLS_UNBUILT,
-            noun: "expiration notification configuration",
+            sends: Some(&[
+                "channels",
+                "enabled",
+                "fallbackToPKIAdmin",
+                "includeCertificateDetails",
+                "personas",
+            ]),
+            update_path: "/ngts/v1/expirationnotifications/tenantconfiguration",
+            update_at: At::Path,
+            // The request replaces the object.
+            carried: &["additionalRecipients"],
+            update_verb: Verb::Put,
+            update_reply: Reply::Ignored,
             creates: false,
-            changes: false,
             deletes: false,
+            reason: "the product keeps one, which is only changed",
+            noun: "expiration notification configuration",
             ..UNDER_DATA
         },
         TenantCollection {
@@ -3747,11 +4429,15 @@ pub static TLS_PROTECT: TenantApi = TenantApi {
             list_path: "/ngts/v1/updatesconfig",
             paging: Some(Paging::Object),
             keep: Some(&["name", "updateConfigSchedulerPattern"]),
-            reason: TLS_UNBUILT,
-            noun: "update schedule",
+            sends: Some(&["updateConfigSchedulerPattern"]),
+            update_path: "/ngts/v1/updatesconfig",
+            update_at: At::Path,
+            update_verb: Verb::Patch,
+            update_reply: Reply::Ignored,
             creates: false,
-            changes: false,
             deletes: false,
+            reason: "the product keeps one, which is only changed",
+            noun: "update schedule",
             ..UNDER_DATA
         },
     ],
@@ -3877,6 +4563,18 @@ fn each_mut(
 
 fn parts(path: &str) -> Vec<&str> {
     path.split('.').filter(|part| !part.is_empty()).collect()
+}
+
+/// The texts at `path` of `v`, an array on the way adding no part.
+pub fn texts_at<'v>(v: &'v Value, path: &str) -> Vec<&'v str> {
+    let path = parts(path);
+    let Some((last, above)) = path.split_last() else {
+        return Vec::new();
+    };
+    let mut holders = Vec::new();
+    each(v, above, &mut holders);
+    let held = holders.iter().filter_map(|h| h.get(last)?.as_str());
+    held.collect()
 }
 
 /// Sets the value at `path` below `fields`, making the objects on the way.
@@ -4295,7 +4993,11 @@ impl TenantCollection {
     pub fn uses_id(&self) -> bool {
         let by_id = |at: At| match at {
             At::IdInPath => true,
-            At::Body(parts) => parts.iter().any(|(_, p)| *p == Part::IdList),
+            At::IdInQuery(_) => true,
+            At::Body(parts) => {
+                let by_id = |p| matches!(p, Part::Id | Part::IdList);
+                parts.iter().any(|(_, p)| by_id(*p))
+            }
             At::NameInPath | At::NameInQuery(_) | At::Path => false,
         };
         (self.changes && by_id(self.update_at))
@@ -4402,6 +5104,19 @@ impl TenantCollection {
         self.secret_in_url(v) || crate::snapshot::has_any_secret_value(v, self.secrets)
     }
 
+    /// True when an update or a delete names its object by its name, so that
+    /// it cannot say which of two objects of that name it means.
+    pub fn addressed_by_name(&self) -> bool {
+        [self.update_at, self.delete_at].iter().any(|at| match at {
+            At::NameInPath | At::NameInQuery(_) => true,
+            At::Body(parts) => {
+                let by_name = |p| matches!(p, Part::Name | Part::NameList);
+                parts.iter().any(|(_, p)| by_name(*p))
+            }
+            At::Path | At::IdInPath | At::IdInQuery(_) => false,
+        })
+    }
+
     /// True when `name` can name an object in a request. A name that
     /// becomes a path segment must not be `.` or `..`, which collapse the
     /// path, and a name a request carries must not be empty or only
@@ -4413,7 +5128,7 @@ impl TenantCollection {
             At::Body(parts) => parts
                 .iter()
                 .any(|(_, p)| matches!(p, Part::Name | Part::NameList)),
-            At::Path | At::IdInPath => false,
+            At::Path | At::IdInPath | At::IdInQuery(_) => false,
         };
         let usable = !name.trim().is_empty();
         match in_path {
@@ -4565,7 +5280,7 @@ impl TenantCollection {
     /// none: an upload replaces what the tenant has, so a list that was
     /// read in part, or that is not there, is never sent.
     pub fn upload_text(&self, v: &Value) -> Result<Option<String>, String> {
-        let Some(upload) = self.upload else {
+        let Some(upload) = self.upload.filter(|u| u.training.is_none()) else {
             return Ok(None);
         };
         if let Some(pages) = self.detail_pages {
@@ -4616,7 +5331,10 @@ impl TenantCollection {
             each(v, &parts(reference.path), &mut holders);
             for holder in holders {
                 let held = swap_values(reference.form, holder.get(reference.id_key));
-                found.extend(held.into_iter().filter(|s| looks_listed(s)));
+                // The ids of Enterprise DLP are numbers of any length.
+                let dlp =
+                    |s: &str| reference.to.contains(':') && s.bytes().all(|b| b.is_ascii_digit());
+                found.extend(held.into_iter().filter(|s| looks_listed(s) || dlp(s)));
             }
         }
         found
@@ -4684,6 +5402,18 @@ impl TenantCollection {
                 };
                 fields.insert(rule.into.to_string(), Value::from(name));
             }
+            for path in self.unlisted_secrets {
+                let path = parts(path);
+                if let Some((last, above)) = path.split_last() {
+                    let hidden = Value::from(crate::snapshot::SECRET_PLACEHOLDER);
+                    let holder = above.iter().try_fold(&mut *fields, |f, key| {
+                        f.get_mut(*key).and_then(Value::as_object_mut)
+                    });
+                    if let Some(holder) = holder {
+                        holder.entry(last.to_string()).or_insert(hidden);
+                    }
+                }
+            }
             for (key, inner) in self.flatten {
                 match fields.get_mut(*key) {
                     Some(Value::Array(members)) => {
@@ -4720,6 +5450,9 @@ impl TenantCollection {
                     put_at(fields, &parts(path), hidden);
                 }
             }
+        }
+        if let Some(change) = self.from_listing {
+            raw.iter_mut().for_each(change);
         }
         for reference in self.refs.iter().filter(|r| r.swaps()) {
             for item in raw.iter_mut() {
@@ -4773,7 +5506,13 @@ impl TenantCollection {
     pub fn sent(&self, v: &Value) -> Value {
         match self.sends {
             Some(keys) => keep_keys(v, keys),
-            None => v.clone(),
+            None => {
+                let mut sent = v.clone();
+                if let Some(fields) = sent.as_object_mut() {
+                    fields.remove(COPY);
+                }
+                sent
+            }
         }
     }
 
@@ -4800,6 +5539,57 @@ impl TenantCollection {
     /// the values of `key_also` in parentheses when the collection has any
     /// (`name (cloud, security_rule)`). A missing value shows as `-`.
     pub fn key_of(&self, v: &Value) -> Option<String> {
+        let key = self.key_without_copy(v)?;
+        Some(match v.get(COPY).and_then(Value::as_u64) {
+            Some(n) => format!("{key} (copy {n})"),
+            None => key,
+        })
+    }
+
+    /// Numbers the objects of a listing that have one name: the second and
+    /// every later one gets `COPY`, in the order of their content, so that
+    /// each has a key of its own. Copies that are kept as they are (locked
+    /// ones, and equal ones of a collection that may list an object twice)
+    /// get none.
+    pub fn number_copies(&self, raw: &mut [Value]) {
+        if self.every_revision_listed || self.lookup {
+            return;
+        }
+        let mut by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, item) in raw.iter().enumerate() {
+            if let Some(key) = self.key_without_copy(item) {
+                by_key.entry(key).or_default().push(i);
+            }
+        }
+        let taken: BTreeSet<String> = by_key.keys().cloned().collect();
+        for (key, all) in by_key.iter().filter(|(_, copies)| copies.len() > 1) {
+            // Shipped content keeps the plain name.
+            let copies = all.iter().filter(|i| !self.is_locked(&raw[**i]));
+            let copies: Vec<usize> = copies.copied().collect();
+            let plain = usize::from(copies.len() == all.len());
+            let id = |v: &Value| v.get(self.id_key).map(Value::to_string);
+            let mut order: Vec<(String, Option<String>, usize)> = copies
+                .iter()
+                .map(|i| {
+                    let text = self.canonical_one(raw[*i].clone()).to_string();
+                    (text, id(&raw[*i]), *i)
+                })
+                .collect();
+            order.sort();
+            if self.same_name_twice {
+                order.dedup_by(|a, b| a.0 == b.0);
+            }
+            // An object really named `x (copy 2)` keeps that key.
+            let mut free = (2u64..).filter(|n| !taken.contains(&format!("{key} (copy {n})")));
+            for (_, _, i) in order.iter().skip(plain) {
+                if let (Some(fields), Some(n)) = (raw[*i].as_object_mut(), free.next()) {
+                    fields.insert(COPY.to_string(), Value::from(n));
+                }
+            }
+        }
+    }
+
+    fn key_without_copy(&self, v: &Value) -> Option<String> {
         let name = self.name_of(v)?;
         if self.key_also.is_empty() {
             return Some(name.to_string());
@@ -4807,7 +5597,17 @@ impl TenantCollection {
         let parts: Vec<String> = self
             .key_also
             .iter()
-            .map(|k| match v.get(k) {
+            .map(|k| {
+                // A raw item holds the id a snapshot has a name for.
+                let raw = self.id_names.iter().find(|n| n.into == *k);
+                let value = v.get(k).or_else(|| v.get(raw?.key))?;
+                let flat = self.flatten.iter().find(|(path, _)| path == k);
+                match (flat, value) {
+                    (Some((_, field)), Value::Object(held)) => held.get(*field),
+                    _ => Some(value),
+                }
+            })
+            .map(|value| match value {
                 Some(Value::String(s)) => s.clone(),
                 None | Some(Value::Null) => "-".to_string(),
                 Some(other) => other.to_string(),
@@ -5023,7 +5823,40 @@ impl TenantCollection {
     /// that does not compare tenant-level secrets hands it out.
     pub fn without_secrets(&self, mut item: Value) -> Value {
         crate::snapshot::hide_secret_values(&mut item, self.secrets);
+        self.each_secret_url(&mut item, &mut |url| {
+            crate::snapshot::plain_text(&Value::from(url))
+                .map(|_| crate::snapshot::SECRET_PLACEHOLDER.to_string())
+        });
         item
+    }
+
+    /// Calls `f` with every text at a `secret_urls` path of `v`, and puts
+    /// what it returns in its place.
+    pub fn each_secret_url(&self, v: &mut Value, f: &mut dyn FnMut(&str) -> Option<String>) {
+        for path in self.secret_urls {
+            let path = parts(path);
+            if let Some((last, above)) = path.split_last() {
+                let _ = each_mut(v, above, &mut |holder| {
+                    // A request holds some of them one level deeper, as
+                    // `{url}` (`browser::application_request`).
+                    let mut deeper = |v: &mut Value| {
+                        if let Some(Value::String(url)) = v.get_mut("url") {
+                            if let Some(now) = f(url) {
+                                *url = now;
+                            }
+                        }
+                    };
+                    match holder.get_mut(*last) {
+                        Some(Value::Array(members)) => members.iter_mut().for_each(deeper),
+                        Some(v) => deeper(v),
+                        None => {}
+                    }
+                    swap_each(RefForm::Id, true, holder, last, &mut |url| {
+                        Ok(f(url).unwrap_or_else(|| url.to_string()))
+                    })
+                });
+            }
+        }
     }
 
     /// As `canonical_one`, with the secrets a write can carry (texts in
@@ -5056,7 +5889,7 @@ impl TenantCollection {
                     fields.remove(*key);
                 }
                 if let Some(keep) = self.keep {
-                    fields.retain(|key, _| keep.contains(&key.as_str()));
+                    fields.retain(|key, _| keep.contains(&key.as_str()) || key == COPY);
                 }
                 if let Some(by) = self.keep_by {
                     let fewer = fields
@@ -5087,9 +5920,13 @@ impl TenantCollection {
                 if let Some((last, above)) = path.split_last() {
                     let _ = each_mut(item, above, &mut |holder| {
                         swap_each(RefForm::Id, true, holder, last, &mut |url| {
-                            Ok(match is_secret_url(url) {
-                                true => crate::snapshot::SECRET_PLACEHOLDER.to_string(),
-                                false => url.to_string(),
+                            // Kept like every secret the API lists as text:
+                            // in the plain form, which a print masks and a
+                            // request holds as the text.
+                            Ok(match (is_secret_url(url), keep_secrets) {
+                                (true, false) => crate::snapshot::SECRET_PLACEHOLDER.to_string(),
+                                (true, true) => crate::snapshot::plain(url),
+                                (false, _) => url.to_string(),
                             })
                         })
                     });
@@ -5227,6 +6064,9 @@ impl TenantCollection {
                 }
                 Ok(())
             })?;
+        }
+        if let Some(change) = self.to_request {
+            change(&mut body);
         }
         // A key the request names differently goes under that name.
         for (path, name) in self.send_as {
@@ -5388,6 +6228,12 @@ mod tests {
             for (i, c) in a.collections.iter().enumerate() {
                 for r in c.refs {
                     let at = a.collections.iter().position(|d| d.name == r.to);
+                    // An API that is planned before this one.
+                    if let Some((home, _)) = r.to.split_once(':') {
+                        let rank = |name| TENANT_APIS.iter().position(|b| b.name == name);
+                        assert!(rank(home) < rank(a.name), "{}", c.name);
+                        continue;
+                    }
                     // A profile of profiles names its own collection, and is
                     // written after the ones it names.
                     let before = |at| at < i || (at == i && r.form == RefForm::Number);
@@ -5994,6 +6840,9 @@ mod tests {
                 _ => panic!("{api}/{name}: no item array"),
             },
         };
+        if let Some(gather) = c.gather {
+            items = gather(items);
+        }
         if let Some(within) = c.within {
             let holder = product(api, within.parent);
             let parents = raw(api, within.parent);
@@ -6029,7 +6878,7 @@ mod tests {
             [
                 ("dlp", "data-patterns", true, true, true),
                 ("dlp", "dictionaries", true, true, true),
-                ("dlp", "document-types", false, false, false),
+                ("dlp", "document-types", true, true, true),
                 ("dlp", "edm-datasets", false, false, false),
                 ("dlp", "data-profiles", true, true, false),
                 ("dlp", "data-filtering-profiles", true, true, false),
@@ -6038,9 +6887,10 @@ mod tests {
                 ("dlp", "ocr", false, true, false),
                 ("iot", "groups", true, true, true),
                 ("iot", "sites", true, true, true),
-                ("iot", "network-segments", true, false, true),
+                ("iot", "network-segments", true, true, true),
                 ("iot", "subnets", true, true, true),
-                ("iot", "custom-attributes", false, false, false),
+                ("iot", "filters", false, false, false),
+                ("iot", "custom-attributes", true, true, true),
                 ("log-forwarding", "syslog-profiles", true, true, true),
                 ("log-forwarding", "https-profiles", true, true, true),
                 ("log-forwarding", "email-profiles", true, true, true),
@@ -6137,6 +6987,7 @@ mod tests {
                 "edls",
                 "applications",
                 "adapters",
+                "targets",
                 "device-groups",
                 "cloud-storage",
                 "access-and-data-policy",
@@ -6362,6 +7213,7 @@ mod tests {
                 &["segmentId", "parent", "siteid"],
                 &["192.0.2.0/24", "198.51.100.0/24"],
             ),
+            ("iot", "filters", &["filterId"], &["example-filter"]),
             (
                 "iot",
                 "custom-attributes",
@@ -6846,11 +7698,25 @@ mod tests {
         /// as an export knows them from the listings.
         pub(super) fn names(api: &'static str) -> impl Fn(&str, &str) -> Option<String> {
             let mut known: BTreeMap<(String, String), String> = BTreeMap::new();
-            for c in super::super::api(api).unwrap().collections {
+            let own = super::super::api(api).unwrap();
+            for c in own.collections {
                 for item in raw(api, c.name) {
                     let id = item.get(c.id_key).and_then(Value::as_str);
                     if let (Some(id), Some(name)) = (id, c.key_of(&item)) {
                         known.insert((c.name.to_string(), id.to_string()), name);
+                    }
+                }
+            }
+            // What the collections name in another API.
+            let targets = own.collections.iter().flat_map(|c| c.refs);
+            for to in targets.map(|r| r.to).filter(|to| to.contains(':')) {
+                let (home, of) = home_of(api, to);
+                let home = super::super::api(home).unwrap();
+                let c = home.collection(of).unwrap();
+                for item in raw(home.name, of) {
+                    let id = item.get(c.id_key).and_then(Value::as_str);
+                    if let (Some(id), Some(name)) = (id, c.key_of(&item)) {
+                        known.insert((to.to_string(), id.to_string()), name);
                     }
                 }
             }
@@ -6878,8 +7744,6 @@ mod tests {
                     "agentless-access",
                     "ztna-connector",
                     "airs-model-security",
-                    "airs-red-teaming",
-                    "browser",
                     "tls-protect",
                 ]
             );
@@ -6909,6 +7773,8 @@ mod tests {
                     "iam",
                     "adns",
                     "compliance",
+                    "airs-red-teaming",
+                    "browser",
                     "sdwan"
                 ]
             );
@@ -6930,7 +7796,10 @@ mod tests {
                 .filter(|a| a.asked_once && !a.unseen)
                 .map(|a| a.name)
                 .collect();
-            assert_eq!(once, ["adns", "compliance", "sdwan"]);
+            assert_eq!(
+                once,
+                ["adns", "compliance", "airs-red-teaming", "browser", "sdwan"]
+            );
         }
 
         /// Prisma SD-WAN answered the lab tenant on 2026-12-15, and a
@@ -6971,15 +7840,15 @@ mod tests {
                     ("adns", "misconfigured-domains", true, true, true),
                     ("adns", "profiles", true, true, true),
                     ("adns", "connection-sources", true, true, true),
-                    ("adns", "connection-source-subnets", false, false, false),
-                    ("adns", "security-policy-rules", false, false, false),
+                    ("adns", "connection-source-subnets", true, false, true),
+                    ("adns", "security-policy-rules", true, true, true),
                     ("agentless-access", "application-profiles", true, true, true),
                     ("agentless-access", "applications", true, true, true),
                     ("agentless-access", "application-groups", true, true, true),
                     ("agentless-access", "application-policies", true, true, true),
                     ("compliance", "definitions", true, true, true),
                     ("ztna-connector", "connector-groups", true, true, false),
-                    ("ztna-connector", "connectors", false, false, false),
+                    ("ztna-connector", "connectors", true, true, false),
                     ("ztna-connector", "applications", true, true, true),
                     ("ztna-connector", "subnets", true, true, true),
                     ("ztna-connector", "wildcards", true, true, true),
@@ -6992,31 +7861,46 @@ mod tests {
                         true
                     ),
                     ("airs-model-security", "custom-rules", true, true, false),
-                    ("airs-model-security", "rule-instances", false, false, false),
                     (
                         "airs-model-security",
                         "custom-rule-assignments",
+                        true,
                         false,
-                        false,
-                        false
+                        true
                     ),
-                    ("airs-red-teaming", "adapters", false, false, false),
-                    ("airs-red-teaming", "targets", false, false, false),
+                    ("airs-model-security", "rule-instances", true, true, false),
+                    ("airs-red-teaming", "adapters", true, true, true),
+                    ("airs-red-teaming", "targets", true, true, true),
+                    ("airs-red-teaming", "property-names", true, false, false),
+                    ("airs-red-teaming", "property-values", true, false, false),
                     ("airs-red-teaming", "custom-prompt-sets", true, true, false),
                     ("airs-red-teaming", "custom-prompts", true, true, true),
-                    ("browser", "user-groups", true, false, false),
+                    ("browser", "user-groups", true, false, true),
+                    ("browser", "users", false, false, false),
+                    ("browser", "user-group-members", true, false, true),
                     ("browser", "tags", true, false, true),
-                    ("browser", "applications", false, false, false),
+                    ("browser", "applications", true, true, true),
+                    ("browser", "catalog-applications", false, true, false),
                     ("browser", "application-groups", true, true, true),
                     ("browser", "device-groups", true, true, true),
-                    ("browser", "cloud-storage", false, false, false),
-                    ("browser", "sign-in-policy", false, false, false),
-                    ("browser", "security-policy", false, false, false),
-                    ("browser", "access-and-data-policy", false, false, false),
-                    ("browser", "customization-policy", false, false, false),
-                    ("tls-protect", "tags", false, false, false),
-                    ("tls-protect", "issuer-policies", false, false, false),
-                    ("tls-protect", "tag-values", false, false, false),
+                    ("browser", "cloud-storage", true, true, true),
+                    ("browser", "sign-in-policy", true, true, true),
+                    ("browser", "sign-in-policy-order", false, true, false),
+                    ("browser", "security-policy", true, true, true),
+                    ("browser", "security-policy-order", false, true, false),
+                    ("browser", "access-and-data-policy", true, true, true),
+                    (
+                        "browser",
+                        "access-and-data-policy-order",
+                        false,
+                        true,
+                        false
+                    ),
+                    ("browser", "customization-policy", true, true, true),
+                    ("browser", "customization-policy-order", false, true, false),
+                    ("tls-protect", "tags", true, false, true),
+                    ("tls-protect", "issuer-policies", true, true, true),
+                    ("tls-protect", "tag-values", true, false, false),
                     ("tls-protect", "issuing-templates", false, false, false),
                     ("tls-protect", "request-approval-rules", false, false, false),
                     (
@@ -7026,15 +7910,15 @@ mod tests {
                         false,
                         false
                     ),
-                    ("tls-protect", "auto-renewal", false, false, false),
+                    ("tls-protect", "auto-renewal", false, true, false),
                     (
                         "tls-protect",
                         "expiration-notifications",
                         false,
-                        false,
+                        true,
                         false
                     ),
-                    ("tls-protect", "updates-config", false, false, false),
+                    ("tls-protect", "updates-config", false, true, false),
                     ("sdwan", "networkcontexts", true, true, true),
                     ("sdwan", "securityzones", true, true, true),
                     ("sdwan", "natzones", true, true, true),
@@ -7236,8 +8120,7 @@ mod tests {
                 "{event}"
             );
             let rule = text("browser", "access-and-data-policy");
-            assert!(rule.contains("name: example-dlp-profile"), "{rule}");
-            assert!(!rule.contains("profileId:"), "{rule}");
+            assert!(rule.contains("profileId: example-profile"), "{rule}");
             assert!(
                 rule.contains("customHeaderName: X-Managed-Browser")
                     && rule.contains("customHeaderValue: <secret not exported>"),
@@ -7267,7 +8150,6 @@ mod tests {
         fn no_listed_id_of_a_fixture_reaches_the_snapshot() {
             let kept: &[(&str, &str, &str)] = &[
                 ("adns", "profiles", "category_id"),
-                ("adns", "security-policy-rules", "\"id\""),
                 // The ids of the customer's own Entra tenant and client.
                 ("browser", "cloud-storage", "tenantId"),
                 ("browser", "cloud-storage", "clientId"),
@@ -7534,25 +8416,18 @@ mod tests {
         /// their positions; a baseline rule is locked.
         #[test]
         fn a_browser_policy_keeps_its_order_as_positions() {
-            let policy = exported("browser", "security-policy");
-            let shown: Vec<(String, &Value)> = policy
-                .iter()
-                .map(|item| {
-                    let c = product("browser", "security-policy");
-                    (c.key_of(item).unwrap(), &item["position"])
-                })
-                .collect();
+            let order = exported("browser", "security-policy-order");
             assert_eq!(
-                shown,
-                [
-                    ("example-baseline-rule (Rule)".to_string(), &json!(3)),
-                    ("example-section (Section)".to_string(), &json!(2)),
-                    ("example-security-rule (Rule)".to_string(), &json!(1)),
-                ]
+                order[0]["positions"],
+                json!([
+                    {"type": "Rule", "id": "example-security-rule (Rule)"},
+                    {"type": "Section", "id": "example-section (Section)"},
+                ])
             );
-            assert_eq!(policy[0]["section"], json!({"name": "example-section"}));
+            let policy = exported("browser", "security-policy");
             let c = product("browser", "security-policy");
-            assert!(c.is_locked(&policy[0]) && !c.is_locked(&policy[2]));
+            assert!(c.stands(&policy[0]) && !c.stands(&policy[2]));
+            assert!(!c.is_locked(&policy[0]), "item 72: a baseline is changed");
             let groups = exported("browser", "application-groups");
             assert_eq!(
                 groups[0]["applications"],
@@ -8667,9 +9542,13 @@ mod tests {
             assert_eq!(
                 with,
                 [
+                    ("iot", "custom-attributes"),
+                    ("adns", "connection-source-subnets"),
                     ("agentless-access", "applications"),
+                    ("ztna-connector", "connectors"),
                     ("ztna-connector", "applications"),
                     ("ztna-connector", "wildcards"),
+                    ("airs-red-teaming", "targets"),
                     ("browser", "tags"),
                     ("browser", "applications"),
                     ("browser", "application-groups"),
@@ -8724,12 +9603,9 @@ mod tests {
             ] {
                 assert!(c.keep.unwrap().contains(&key), "{key}");
             }
-            assert_eq!(c.names, [("tags", "tags")]);
-            assert_eq!(
-                c.named(by_name("example-catalog-app")),
-                [("tags", "tags", "example-app-tag")]
-            );
-            assert!(!c.creates && !c.changes && !c.deletes);
+            let named = c.referenced(by_name("example-catalog-app"));
+            assert_eq!(named[0].1, "example-app-tag");
+            assert!(c.creates && c.changes && c.deletes);
             // A group names a catalog application like any other.
             let groups = exported("browser", "application-groups");
             let catalog = groups.iter().find(|g| g["name"] == "example-catalog-group");
@@ -8781,9 +9657,7 @@ mod tests {
             );
             let users = product("browser", "user-groups");
             assert!(!users.locked_by_members(&group(json!(["docs"])), &kind));
-            assert!(users
-                .reason
-                .contains("add and remove actions for single users"));
+            assert!(users.reason.contains("user-group-members"));
             assert!(!users.changes && users.creates);
             let tags = product("browser", "tags");
             assert!(!tags.changes && tags.no_rename.contains("a delete and a create"));
@@ -8845,13 +9719,7 @@ mod tests {
                 ]
             );
             for c in TLS_PROTECT.collections {
-                assert!(!c.creates && !c.changes && !c.deletes, "{}", c.name);
-                assert!(
-                    c.create_path.is_empty() && c.update_path.is_empty(),
-                    "{}",
-                    c.name
-                );
-                assert!(c.keep.is_some() && !c.reason.is_empty(), "{}", c.name);
+                assert!(c.keep.is_some(), "{}", c.name);
             }
             let policy = &exported("tls-protect", "issuer-policies")[0];
             assert_eq!(policy["shareWithAll"], json!(false));
@@ -8865,15 +9733,13 @@ mod tests {
             assert_eq!(
                 exported("tls-protect", "tag-values"),
                 [
-                    json!({"value": "example-value", "tagId": "example-reserved-tag"}),
-                    json!({"value": "example-value", "tagId": "example-tls-tag"}),
+                    json!({"value": "example-value", "tag": "example-reserved-tag"}),
+                    json!({"value": "example-value", "tag": "example-tls-tag"}),
                 ]
             );
             let values = product("tls-protect", "tag-values");
             assert_eq!(
-                values
-                    .key_of(&json!({"value": "v", "tagId": "t"}))
-                    .as_deref(),
+                values.key_of(&json!({"value": "v", "tag": "t"})).as_deref(),
                 Some("v (t)")
             );
             let template = &exported("tls-protect", "issuing-templates")[0];
@@ -8978,6 +9844,7 @@ mod tests {
                 for (at, c) in api.collections.iter().enumerate() {
                     let Some(within) = c.within else {
                         for path in [c.list_path, c.create_path, c.update_path, c.delete_path] {
+                            let path = path.replace(KIND, "").replace(NAMED, "");
                             assert!(!path.contains('{'), "{}/{}: {path}", api.name, c.name);
                         }
                         continue;
@@ -9037,8 +9904,11 @@ mod tests {
                         let later = c.update_sends.unwrap_or_default();
                         assert!(!later.contains(&within.key), "{}", c.name);
                     }
-                    for path in [c.update_path, c.delete_path]
+                    // A member of a group is only there or not.
+                    let update = c.changes.then_some(c.update_path);
+                    for path in [c.delete_path]
                         .into_iter()
+                        .chain(update)
                         .chain((!in_body).then_some(c.create_path))
                     {
                         assert_eq!(path.matches(PARENT).count(), 1, "{}: {path}", c.name);
@@ -9059,15 +9929,9 @@ mod tests {
                 let of_api = read_only.iter().filter(|(a, _, _)| *a == api);
                 of_api.map(|(_, c, p)| (*c, *p)).collect()
             };
-            assert_eq!(
-                below("airs-model-security"),
-                [
-                    ("rule-instances", "security-groups"),
-                    ("custom-rule-assignments", "custom-rules"),
-                ]
-            );
+            assert!(below("airs-model-security").is_empty(), "item 72");
             assert!(below("sdwan").is_empty());
-            assert_eq!(read_only.len(), 2);
+            assert!(read_only.is_empty(), "{read_only:?}");
         }
 
         /// A collection that no tenant showed, in an API that tenants did
@@ -9345,7 +10209,7 @@ mod tests {
             for api in TENANT_APIS {
                 for (at, c) in api.collections.iter().enumerate() {
                     for reference in c.refs {
-                        for to in reference.targets() {
+                        for to in reference.targets().filter(|to| !to.contains(':')) {
                             let earlier = api.collections[..at].iter().any(|p| p.name == to);
                             assert!(
                                 earlier || to == c.name,
@@ -9373,7 +10237,14 @@ mod tests {
                     (api, c.name)
                 })
                 .collect();
-            assert_eq!(lookups, [("sdwan", "appdefs")]);
+            assert_eq!(
+                lookups,
+                [
+                    ("iot", "filters"),
+                    ("browser", "users"),
+                    ("sdwan", "appdefs")
+                ]
+            );
             let c = sdwan("appdefs");
             assert_eq!(
                 (c.list_path, c.name_key),
@@ -9498,6 +10369,600 @@ mod tests {
             }
         }
     }
+
+    /// Mutation review of item 72.
+    mod rev72_mut {
+        use super::item_27::{exported, names};
+        use super::*;
+
+        fn changed(v: &Value, change: fn(&mut Value)) -> Value {
+            let mut v = v.clone();
+            change(&mut v);
+            v
+        }
+
+        /// The id every object gets that a snapshot names, by its
+        /// collection and name.
+        fn new_id(to: &str, name: &str) -> Option<Known> {
+            Some((format!("{to}/{name}"), None))
+        }
+
+        /// The rule of the access and data policy as a tenant lists it,
+        /// with a reference of every kind.
+        fn full_rule() -> Value {
+            let person = "00000000-0000-4000-8000-0000000004f1";
+            let group = "00000000-0000-4000-8000-000000000401";
+            let app = "00000000-0000-4000-8000-000000000404";
+            json!({"id": "r", "name": "rule", "type": "Rule", "mode": "active",
+                "scope": {
+                    "users": {
+                        "users": [{"id": person, "name": "P"}],
+                        "excludedUsers": [{"id": person, "name": "P"}],
+                        "userGroups": [{"id": group, "name": "G"}],
+                        "excludedUserGroups": [{"id": group, "name": "G"}]
+                    },
+                    "deviceGroups": {"deviceGroups": [
+                        {"id": "00000000-0000-4000-8000-00000000040c", "name": "D"}]}
+                },
+                "applications": {
+                    "saas": {"specific": {"applicationIds": [{"id": app, "name": "A"}],
+                        "urls": ["https://a.example"]}},
+                    "private": {"specific": {"applicationIds": [{"id": app, "name": "A"}]}},
+                    "nonWeb": {"specific": {"applicationIds": [{"id": app, "name": "A"}]}},
+                    "localDesktop": {"specific": {"applicationIds": [{"id": app, "name": "A"}]}},
+                    "applicationGroups": {"specific": {"applicationGroupIds": [
+                        {"id": "00000000-0000-4000-8000-000000000409", "name": "AG"}]}}
+                },
+                "dlp": {"profileId": "2001", "profile": {"id": "2001", "name": "x"}},
+                "dataControls": {"dlpProfileId": "2001",
+                    "dlpProfile": {"id": "2001", "name": "x"}}})
+        }
+
+        /// Every object a rule names is a name in the snapshot and the id
+        /// of the target tenant in the request, at each of the twelve
+        /// places, and the URLs go out as objects.
+        #[test]
+        fn rev72_mut_every_reference_of_a_browser_rule_becomes_a_name_and_an_id_again() {
+            let c = product("browser", "access-and-data-policy");
+            let mut items = vec![full_rule()];
+            c.localize(&mut items, &names("browser")).unwrap();
+            let held = c.canonical_one(items.remove(0));
+            let person = json!(["person@example.com"]);
+            let group = json!(["example-local-group"]);
+            let app = json!(["example-custom-app"]);
+            let users = &held["scope"]["users"];
+            assert_eq!(users["users"], person);
+            assert_eq!(users["excludedUsers"], person);
+            assert_eq!(users["userGroups"], group);
+            assert_eq!(users["excludedUserGroups"], group);
+            assert_eq!(
+                held["scope"]["deviceGroups"]["deviceGroups"],
+                json!(["example-device-group"])
+            );
+            for kind in ["saas", "private", "nonWeb", "localDesktop"] {
+                let named = &held["applications"][kind]["specific"]["applicationIds"];
+                assert_eq!(*named, app, "{kind}");
+            }
+            assert_eq!(held["dlp"], json!({"profileId": "example-profile"}));
+            assert_eq!(
+                held["dataControls"],
+                json!({"dlpProfileId": "example-profile"})
+            );
+            let sent = c.fill_refs(c.sent(&held), &new_id).unwrap();
+            let person = json!(["users/person@example.com"]);
+            let group = json!(["user-groups/example-local-group"]);
+            let app = json!(["applications/example-custom-app"]);
+            assert_eq!(
+                sent,
+                json!({"name": "rule", "type": "Rule", "mode": "active",
+                    "scope": {
+                        "users": {"users": (person.clone()), "excludedUsers": person,
+                            "userGroups": (group.clone()), "excludedUserGroups": group},
+                        "deviceGroups": {
+                            "deviceGroups": ["device-groups/example-device-group"]}
+                    },
+                    "applications": {
+                        "saas": {"specific": {"applicationIds": (app.clone()),
+                            "urls": [{"url": "https://a.example"}]}},
+                        "private": {"specific": {"applicationIds": (app.clone())}},
+                        "nonWeb": {"specific": {"applicationIds": (app.clone())}},
+                        "localDesktop": {"specific": {"applicationIds": app}},
+                        "applicationGroups": {"specific": {"applicationGroupIds": [
+                            "application-groups/example-browser-app-group"]}}
+                    },
+                    "dlp": {"profileId": "dlp:data-profiles/example-profile"},
+                    "dataControls": {
+                        "dlpProfileId": "dlp:data-profiles/example-profile"}})
+            );
+        }
+
+        /// The two controls the API refuses in the form it lists for them
+        /// go only when they are off.
+        #[test]
+        fn rev72_mut_a_control_that_is_off_is_left_out_of_a_rule_request() {
+            use crate::browser::policy_request;
+            let off = json!({
+                "dataControls": {"webpageDataMasking": {"action": "disable"}, "print": 1},
+                "controls": {"customHttpHeader": {"mode": "default"}, "eula": 1}});
+            assert_eq!(
+                changed(&off, policy_request),
+                json!({"dataControls": {"print": 1}, "controls": {"eula": 1}})
+            );
+            let on = json!({
+                "dataControls": {"webpageDataMasking": {"action": "mask"}},
+                "controls": {"customHttpHeader": {"mode": "enabled"}}});
+            assert_eq!(changed(&on, policy_request), on);
+        }
+
+        /// The vendor's application counts as changed when it has a tag, or
+        /// a classification other than the one it comes with, and an
+        /// application of the tenant never does.
+        #[test]
+        fn rev72_mut_a_catalog_application_is_changed_by_a_tag_or_a_classification() {
+            use crate::browser::is_changed_catalog;
+            let app = |kind: &str, tags: Value, class: Value| json!({"type": kind, "tags": tags, "classification": class});
+            let none = || json!([]);
+            let tag = || json!([{"id": "t"}]);
+            for kind in ["catalog", "localdesktopcatalog"] {
+                assert!(is_changed_catalog(&app(kind, tag(), json!("Unclassified"))));
+                assert!(is_changed_catalog(&app(kind, none(), json!("Sanctioned"))));
+                assert!(!is_changed_catalog(&app(
+                    kind,
+                    none(),
+                    json!("Unclassified")
+                )));
+                assert!(!is_changed_catalog(&app(kind, none(), Value::Null)));
+            }
+            assert!(!is_changed_catalog(&app(
+                "custom",
+                tag(),
+                json!("Sanctioned")
+            )));
+        }
+
+        /// A snapshot holds no `null` of an application and not the URL the
+        /// server makes for a non-web one; a request has the URLs as
+        /// objects, one that is an object stays, and the tags are `tagIDs`.
+        #[test]
+        fn rev72_mut_an_application_loses_its_nulls_and_gets_the_request_form() {
+            use crate::browser::{application_listed, application_request};
+            assert_eq!(
+                changed(
+                    &json!({"type": "non-web", "urls": ["u"], "category": null, "port": 1}),
+                    application_listed
+                ),
+                json!({"type": "non-web", "port": 1})
+            );
+            let custom = json!({"type": "custom", "urls": ["u"]});
+            assert_eq!(changed(&custom, application_listed), custom);
+            assert_eq!(
+                changed(
+                    &json!({"urls": ["u", {"url": "v", "strict_mode": true}], "tags": ["t"]}),
+                    application_request
+                ),
+                json!({"urls": [{"url": "u"}, {"url": "v", "strict_mode": true}],
+                    "tagIDs": ["t"]})
+            );
+        }
+
+        /// The order of a policy names the section a rule is in, in each of
+        /// the four policies, and goes back with the ids.
+        #[test]
+        fn rev72_mut_the_section_of_a_rule_is_a_reference_of_every_policy_order() {
+            for policy in [
+                "sign-in-policy",
+                "security-policy",
+                "access-and-data-policy",
+                "customization-policy",
+            ] {
+                let name = format!("{policy}-order");
+                let c = product("browser", &name);
+                let mut items = crate::browser::policy_order(vec![
+                    json!({"id": "s", "type": "Section"}),
+                    json!({"id": "r", "type": "Rule", "section": {"id": "s", "name": "x"}}),
+                ]);
+                let known = |to: &str, id: &str| (to == policy).then(|| format!("name of {id}"));
+                c.localize(&mut items, &known).unwrap();
+                assert_eq!(
+                    items[0]["positions"],
+                    json!([{"type": "Section", "id": "name of s"},
+                        {"type": "Rule", "id": "name of r", "sectionId": "name of s"}]),
+                    "{policy}"
+                );
+                assert_eq!(
+                    (c.reuse, c.after_deletes, c.update_at),
+                    (Some(policy), true, At::Path),
+                    "{policy}"
+                );
+            }
+            assert_eq!(
+                product("browser", "catalog-applications").reuse,
+                Some("applications")
+            );
+        }
+
+        /// The body that takes a user out of a group.
+        #[test]
+        fn rev72_mut_a_member_is_removed_by_its_id() {
+            assert_eq!(
+                crate::browser::member_removed("u1"),
+                json!({"users": [{"userId": "u1", "action": "remove"}]})
+            );
+        }
+
+        /// Which collections an older snapshot holds in part, because their
+        /// objects have more in them since item 72.
+        #[test]
+        fn rev72_mut_the_collections_older_snapshots_hold_in_part_are_marked() {
+            let marked: Vec<String> = TENANT_APIS
+                .iter()
+                .flat_map(|a| a.collections.iter().map(move |c| (a, c)))
+                .filter(|(_, c)| c.whole_since == WHOLE_72)
+                .map(|(a, c)| format!("{}/{}", a.name, c.name))
+                .collect();
+            assert_eq!(
+                marked,
+                [
+                    "airs/profiles",
+                    "dlp/document-types",
+                    "iot/custom-attributes",
+                    "adns/security-policy-rules",
+                    "airs-red-teaming/adapters",
+                    "airs-red-teaming/targets",
+                    "browser/applications",
+                    "browser/cloud-storage",
+                    "browser/sign-in-policy",
+                    "browser/security-policy",
+                    "browser/access-and-data-policy",
+                    "browser/customization-policy",
+                    "tls-protect/tag-values",
+                ]
+            );
+        }
+
+        /// The segment of a path by the type in the body, or by the type at
+        /// the end of the key, also of a numbered copy.
+        #[test]
+        fn rev72_mut_the_kind_of_a_numbered_copy_is_read_from_its_key() {
+            let kind = crate::browser::POLICY_KIND;
+            assert_eq!(kind.segment(None, "a (Rule)"), Some("rules"));
+            assert_eq!(kind.segment(None, "a (Section) (copy 2)"), Some("sections"));
+            assert_eq!(kind.segment(None, "a (Rule) b"), None);
+            let section = json!({"type": "Section"});
+            assert_eq!(kind.segment(Some(&section), "a (Rule)"), Some("sections"));
+        }
+
+        /// What clears a description: a blank for a folder, and no key for
+        /// a label. Any other text goes as it is.
+        #[test]
+        fn rev72_mut_an_empty_description_has_its_own_request_form() {
+            let known = |_: &str, _: &str| None;
+            let sent = |name: &str, text: &str| {
+                let c = product("setup", name);
+                c.fill_refs(json!({"name": "n", "description": text}), &known)
+                    .unwrap()
+            };
+            assert_eq!(
+                sent("folders", ""),
+                json!({"name": "n", "description": " "})
+            );
+            assert_eq!(sent("labels", ""), json!({"name": "n"}));
+            for name in ["folders", "labels"] {
+                assert_eq!(sent(name, "d"), json!({"name": "n", "description": "d"}));
+            }
+        }
+
+        /// An AI Security profile holds the names of its DLP profiles and
+        /// nothing of what the server fills in, and a request has the empty
+        /// list the server wants.
+        #[test]
+        fn rev72_mut_an_airs_profile_names_its_dlp_profiles_alone() {
+            let c = product("airs", "profiles");
+            let leak = |member: Value| {
+                json!([{"model-configuration": {"data-protection": {
+                    "data-leak-detection": {"action": "block", "member": [member]}}}}])
+            };
+            let mut items = vec![json!({"profile_name": "p", "revision": 1, "policy": {
+                "ai-security-profiles":
+                    (leak(json!({"text": "one", "id": "7", "version": "2"}))),
+                "dlp-data-profiles": [{"name": "one", "uuid": "7"}]}})];
+            c.localize(&mut items, &|_, _| None).unwrap();
+            let held = c.canonical_one(items.remove(0));
+            assert_eq!(
+                held["policy"],
+                json!({"ai-security-profiles": (leak(json!({"text": "one"})))})
+            );
+            let sent = c.fill_refs(held.clone(), &|_, _| None).unwrap();
+            assert_eq!(sent["policy"]["dlp-data-profiles"], json!([]));
+            let (path, target) = c.needs[0];
+            assert_eq!(target, "dlp:data-profiles");
+            assert_eq!(texts_at(&held, path), ["one"]);
+        }
+
+        /// The name of the training file is taken from the metadata of a
+        /// listing, and the files a create needs follow the technique.
+        #[test]
+        fn rev72_mut_a_document_type_says_which_files_it_is_made_from() {
+            let c = product("dlp", "document-types");
+            let mut items = vec![json!({"id": "1", "name": "d", "type": "custom",
+                "metadata": {"original_file_name": "a.pdf", "size": 1}})];
+            c.localize(&mut items, &|_, _| None).unwrap();
+            assert_eq!(
+                c.canonical_one(items.remove(0)),
+                json!({"name": "d", "type": "custom", "original_file_name": "a.pdf"})
+            );
+            let parts = c.upload.unwrap().training.unwrap();
+            let of = |t: &str| parts(&json!({"detection_technique": t}));
+            assert_eq!(of("document_fingerprint"), ["file"]);
+            assert_eq!(of("trainable_classifier"), ["positive", "negative"]);
+            // The planner asks no text of such an upload.
+            assert_eq!(c.upload_text(&json!({"name": "d"})), Ok(None));
+        }
+
+        /// A custom attribute names its saved filters, and nothing the
+        /// server gives a rule stays.
+        #[test]
+        fn rev72_mut_a_custom_attribute_names_its_filters_and_is_sent_under_another_key() {
+            let held = exported("iot", "custom-attributes");
+            assert_eq!(
+                held[0]["ruleOrders"],
+                json!([{"customAttributeValue": "example-value", "filterId": "example-filter"}])
+            );
+            let c = product("iot", "custom-attributes");
+            let sent = c.fill_refs(held[0].clone(), &new_id).unwrap();
+            assert!(sent.get("ruleOrders").is_none(), "{sent:?}");
+            assert_eq!(
+                sent["valueFilterMapping"],
+                json!([{"customAttributeValue": "example-value",
+                    "filterId": "filters/example-filter"}])
+            );
+            assert_eq!(c.delete_at, At::IdInQuery("customAttributeId"));
+            assert!(c.uses_id());
+            // An update or a delete that names the object by its id in the
+            // body or the query needs that id, also on its own.
+            let body = TenantCollection {
+                changes: true,
+                update_at: At::Body(&[("id", Part::Id)]),
+                deletes: false,
+                ..PLAIN
+            };
+            assert!(body.uses_id());
+            let query = TenantCollection {
+                changes: false,
+                delete_at: At::IdInQuery("id"),
+                deletes: true,
+                ..PLAIN
+            };
+            assert!(query.uses_id());
+        }
+
+        /// The groups of a DNS rule condition are the texts a request takes.
+        #[test]
+        fn rev72_mut_the_groups_of_a_dns_rule_are_texts() {
+            let held = exported("adns", "security-policy-rules");
+            assert_eq!(
+                held[0]["rule"]["conditions"],
+                json!([{"type": "usergroup", "values": ["example-value"]}])
+            );
+        }
+
+        /// The keys that differ between a create and an update, or that the
+        /// request wants besides the object.
+        #[test]
+        fn rev72_mut_the_request_forms_of_the_new_writes_are_pinned() {
+            let connectors = product("ztna-connector", "connectors");
+            let v = json!({"name": "n", "description": "d", "group": "g"});
+            assert_eq!(connectors.sent_for(false, &v), v);
+            assert_eq!(connectors.sent_for(true, &v), json!({"description": "d"}));
+            let storage = product("browser", "cloud-storage");
+            let v = json!({"displayName": "n", "type": "google", "google": {}});
+            assert_eq!(storage.sent_for(false, &v), v);
+            assert_eq!(storage.sent_for(true, &v), json!({"google": {}}));
+            let adapters = product("airs-red-teaming", "adapters");
+            let sent = adapters
+                .fill_refs(json!({"name": "a"}), &|_, _| None)
+                .unwrap();
+            assert_eq!(sent, json!({"name": "a", "prompt": "Hello"}));
+            let targets = product("airs-red-teaming", "targets");
+            assert_eq!(targets.write_query, [("validate", "false")]);
+            assert_eq!(targets.id_keys, ["network_broker_channel_uuid"]);
+            let sets = product("airs-red-teaming", "custom-prompt-sets");
+            assert_eq!(sets.names, [("property_names", "property-names")]);
+            let apps = product("browser", "applications");
+            assert_eq!(apps.update_fixed, ["type"]);
+            let subnets = product("adns", "connection-source-subnets");
+            assert_eq!(subnets.create_reply, Reply::Under("item"));
+            let segments = product("iot", "network-segments");
+            assert_eq!(segments.carried, ["firewallsList"]);
+            assert_eq!(segments.update_at, At::Body(&[("segmentId", Part::Id)]));
+            let verb = |api: &str, name: &str| product(api, name).update_verb;
+            assert_eq!(verb("tls-protect", "issuer-policies"), Verb::Patch);
+            assert_eq!(verb("tls-protect", "updates-config"), Verb::Patch);
+            assert_eq!(verb("tls-protect", "auto-renewal"), Verb::Put);
+            assert_eq!(product("tls-protect", "tags").delete_at, At::NameInPath);
+        }
+
+        /// The credentials of a target are secret fields, and the command
+        /// line that repeats them is no part of a snapshot.
+        #[test]
+        fn rev72_mut_the_credentials_of_a_red_teaming_target_are_hidden() {
+            let c = product("airs-red-teaming", "targets");
+            let text = "example-secret-value";
+            let held = c.canonical_one(json!({"name": "t",
+                "auth_config": {"token": text},
+                "adapter_variable_overrides": [{"key": "k", "value": text}],
+                "connection_params": {"request_headers": {"X-Api-Key": text},
+                    "target_connection_config": {"password": text},
+                    "curl": text, "audio_curl": text, "response_key": "a"}}));
+            let whole = held.to_string();
+            assert!(!whole.contains(text), "{whole}");
+            let params = held["connection_params"].as_object().unwrap();
+            assert!(!params.contains_key("curl") && !params.contains_key("audio_curl"));
+        }
+
+        /// The secret of a storage integration is asked for although no
+        /// answer holds it, and one the server echoes is not replaced
+        /// before it is seen as a secret.
+        #[test]
+        fn rev72_mut_a_secret_no_answer_holds_gets_the_placeholder() {
+            let c = product("browser", "cloud-storage");
+            let hidden = crate::snapshot::SECRET_PLACEHOLDER;
+            let mut items = vec![
+                json!({"displayName": "m", "microsoft": {"clientId": "c"}}),
+                json!({"displayName": "g", "google": {"serviceAccountKey": "echoed"}}),
+            ];
+            c.localize(&mut items, &|_, _| None).unwrap();
+            assert_eq!(
+                items,
+                [
+                    json!({"displayName": "m",
+                        "microsoft": {"clientId": "c", "clientSecret": hidden}}),
+                    json!({"displayName": "g", "google": {"serviceAccountKey": "echoed"}}),
+                ]
+            );
+        }
+
+        /// Two objects of one name get numbers by their content, whatever
+        /// the order of the listing, and the number is in the key, in the
+        /// snapshot, and in no request.
+        #[test]
+        fn rev72_mut_two_objects_of_one_name_are_numbered_by_content() {
+            let groups = product("browser", "application-groups");
+            let a = json!({"id": "2", "name": "n", "description": "a"});
+            let b = json!({"id": "1", "name": "n", "description": "b"});
+            let c = json!({"id": "3", "name": "n", "description": "c"});
+            let numbers = |mut raw: Vec<Value>| -> Vec<(String, Option<u64>)> {
+                groups.number_copies(&mut raw);
+                let mut found: Vec<_> = raw
+                    .iter()
+                    .map(|v| {
+                        let text = v["description"].as_str().unwrap().to_string();
+                        (text, v.get(COPY).and_then(Value::as_u64))
+                    })
+                    .collect();
+                found.sort();
+                found
+            };
+            let wanted = [
+                ("a".to_string(), None),
+                ("b".to_string(), Some(2)),
+                ("c".to_string(), Some(3)),
+            ];
+            assert_eq!(numbers(vec![a.clone(), b.clone(), c.clone()]), wanted);
+            assert_eq!(numbers(vec![c, b.clone(), a]), wanted);
+            let mut second = b;
+            second
+                .as_object_mut()
+                .unwrap()
+                .insert(COPY.to_string(), json!(2));
+            assert_eq!(groups.key_of(&second).as_deref(), Some("n (copy 2)"));
+            let held = groups.canonical_one(second);
+            assert_eq!(held[COPY], json!(2));
+            assert!(groups.sent(&held).get(COPY).is_none());
+            // Also where a request holds the whole object.
+            let whole = TenantCollection {
+                sends: None,
+                ..PLAIN
+            };
+            assert_eq!(
+                whole.sent(&json!({"name": "n", "copy": 2})),
+                json!({"name": "n"})
+            );
+        }
+
+        /// The vendor's object keeps the plain name, so the one of the
+        /// tenant is the copy, equal copies of a collection that may list
+        /// an object twice are one, and a listing of revisions or of a
+        /// lookup collection is left alone.
+        #[test]
+        fn rev72_mut_shipped_equal_and_listed_only_objects_get_no_number() {
+            let copies = |c: &TenantCollection, mut raw: Vec<Value>| -> Vec<Option<u64>> {
+                c.number_copies(&mut raw);
+                raw.iter()
+                    .map(|v| v.get(COPY).and_then(Value::as_u64))
+                    .collect()
+            };
+            let patterns = product("dlp", "data-patterns");
+            let shipped = json!({"id": "1", "name": "n", "type": "predefined"});
+            let own = json!({"id": "2", "name": "n", "type": "custom"});
+            assert_eq!(copies(patterns, vec![own, shipped]), [Some(2), None]);
+            let apps = product("browser", "catalog-applications");
+            let app = |id: &str, class: &str| json!({"id": id, "name": "n", "type": "catalog", "classification": class});
+            assert!(apps.same_name_twice);
+            assert_eq!(
+                copies(apps, vec![app("1", "a"), app("2", "a"), app("3", "b")]),
+                [None, None, Some(2)]
+            );
+            let users = product("browser", "users");
+            let user = |id: &str| json!({"id": id, "email": "e"});
+            assert_eq!(copies(users, vec![user("1"), user("2")]), [None, None]);
+            let profiles = product("airs", "profiles");
+            let revision = |n: u64| json!({"profile_id": "x", "profile_name": "p", "revision": n});
+            assert_eq!(
+                copies(profiles, vec![revision(1), revision(2)]),
+                [None, None]
+            );
+        }
+
+        /// A key that a snapshot holds a name under is found in a raw item
+        /// under the id, and one that is flattened under its field.
+        #[test]
+        fn rev72_mut_the_key_of_a_raw_item_reads_the_id_and_the_flattened_field() {
+            let values = product("tls-protect", "tag-values");
+            assert_eq!(
+                values
+                    .key_of(&json!({"value": "v", "tagId": "t1"}))
+                    .as_deref(),
+                Some("v (t1)")
+            );
+            assert_eq!(
+                values
+                    .key_of(&json!({"value": "v", "tag": "name", "tagId": "t1"}))
+                    .as_deref(),
+                Some("v (name)")
+            );
+            let flat = TenantCollection {
+                key_also: &["kind"],
+                flatten: &[("kind", "code")],
+                ..PLAIN
+            };
+            assert_eq!(
+                flat.key_of(&json!({"name": "n", "kind": {"code": "x", "name": "X"}}))
+                    .as_deref(),
+                Some("n (x)")
+            );
+        }
+
+        /// A URL with a credential is kept in the plain form next to the
+        /// other secrets, and a side that compares none hands it out as the
+        /// placeholder; another URL stays as it is.
+        #[test]
+        fn rev72_mut_a_url_with_a_credential_is_kept_like_a_secret() {
+            let c = product("browser", "applications");
+            let url = "https://svc:hunter2@intranet.example.com/";
+            let app = json!({"name": "a", "type": "custom", "urls": [url, "https://b.example"]});
+            let held = c.canonical_one_keeping(app, true);
+            assert_eq!(
+                held["urls"],
+                json!([(crate::snapshot::plain(url)), "https://b.example"])
+            );
+            assert_eq!(
+                c.without_secrets(held)["urls"],
+                json!([(crate::snapshot::SECRET_PLACEHOLDER), "https://b.example"])
+            );
+        }
+
+        /// The id of an Enterprise DLP profile is a short number, so one no
+        /// listing resolved is told from a name by the target alone.
+        #[test]
+        fn rev72_mut_a_short_number_is_an_unresolved_id_only_for_another_api() {
+            let c = product("browser", "access-and-data-policy");
+            let rule = json!({"dlp": {"profileId": "2001"},
+                "dataControls": {"dlpProfileId": "a-name"},
+                "scope": {"users": {"userGroups": ["2002"]}}});
+            assert_eq!(c.unresolved_ids(&rule), ["2001"]);
+        }
+    }
 }
 
 /// The fixtures of the collections of the product APIs of item 26, in the
@@ -9591,6 +11056,11 @@ pub mod fixtures {
         ),
         (
             "iot",
+            "filters",
+            include_str!("../tests/fixtures/api/iot-filters.json"),
+        ),
+        (
+            "iot",
             "custom-attributes",
             include_str!("../tests/fixtures/api/iot-custom-attributes.json"),
         ),
@@ -9641,22 +11111,31 @@ pub mod fixtures {
         fx!("airs-model-security", "security-groups"),
         fx!("airs-model-security", "supply-chain-security-groups"),
         fx!("airs-model-security", "custom-rules"),
-        fx!("airs-model-security", "rule-instances"),
         fx!("airs-model-security", "custom-rule-assignments"),
+        fx!("airs-model-security", "rule-instances"),
         fx!("airs-red-teaming", "adapters"),
         fx!("airs-red-teaming", "targets"),
+        fx!("airs-red-teaming", "property-names"),
+        fx!("airs-red-teaming", "property-values"),
         fx!("airs-red-teaming", "custom-prompt-sets"),
         fx!("airs-red-teaming", "custom-prompts"),
         fx!("browser", "user-groups"),
+        fx!("browser", "users"),
+        fx!("browser", "user-group-members"),
         fx!("browser", "tags"),
         fx!("browser", "applications"),
+        fx!("browser", "catalog-applications"),
         fx!("browser", "application-groups"),
         fx!("browser", "device-groups"),
         fx!("browser", "cloud-storage"),
         fx!("browser", "sign-in-policy"),
+        fx!("browser", "sign-in-policy-order"),
         fx!("browser", "security-policy"),
+        fx!("browser", "security-policy-order"),
         fx!("browser", "access-and-data-policy"),
+        fx!("browser", "access-and-data-policy-order"),
         fx!("browser", "customization-policy"),
+        fx!("browser", "customization-policy-order"),
         fx!("tls-protect", "tags"),
         fx!("tls-protect", "issuer-policies"),
         fx!("tls-protect", "tag-values"),
@@ -9791,6 +11270,11 @@ pub mod fixtures {
             include_str!("../tests/fixtures/api/airs-red-teaming-adapters-detail.json"),
         ),
         (
+            "airs-red-teaming",
+            "targets",
+            include_str!("../tests/fixtures/api/airs-red-teaming-targets-detail.json"),
+        ),
+        (
             "browser",
             "sign-in-policy",
             include_str!("../tests/fixtures/api/browser-sign-in-policy-detail.json"),
@@ -9890,11 +11374,36 @@ pub mod fixtures {
         c.is_some_and(|c| !c.lookup)
     }
 
-    /// Queues the fixture listing of every collection of `api`, in order.
-    /// Each fixture of a collection that other objects hold has one object,
-    /// so a collection whose objects belong to those is listed once.
+    /// What a parent of a `within` collection answers that holds nothing.
+    static EMPTY: (&str, &str, &str) = (
+        "browser",
+        "user-group-members",
+        r#"{"pageInfo": {"hasNextPage": false}, "data": []}"#,
+    );
+
+    /// The fixtures as a pull asks for them: none for a collection that
+    /// uses the listing of another, and an empty answer for the second
+    /// user group.
+    pub fn listings() -> Vec<&'static (&'static str, &'static str, &'static str)> {
+        let mut all = Vec::new();
+        for fixture in PRODUCTS {
+            let c = super::api(fixture.0)
+                .unwrap()
+                .collection(fixture.1)
+                .unwrap();
+            if c.reuse.is_none() {
+                all.push(fixture);
+            }
+            if fixture.1 == EMPTY.1 {
+                all.push(&EMPTY);
+            }
+        }
+        all
+    }
+
+    /// Queues the fixture listings of one product API.
     pub fn queue(t: &FakeTransport, api: &'static str) {
-        for (a, _, body) in PRODUCTS.iter().filter(|(a, _, _)| *a == api) {
+        for (a, _, body) in listings().into_iter().filter(|f| f.0 == api) {
             t.respond_api(a, 200, body);
         }
     }
@@ -10228,29 +11737,27 @@ mod audit_sec {
     use super::*;
     use crate::json::json;
 
-    /// An AI Security profile names Enterprise DLP data profiles by their
-    /// `uuid` and `id`, and a data leak detection member by `id`. Those
-    /// are ids of the source tenant, so such a profile must be written only
-    /// into the tenant it came from (`id_keys`), as every DLP object that
-    /// names another object by id is.
+    /// An AIRS profile names DLP data profiles by name (item 72): the ids
+    /// of the source tenant are not in a snapshot, and the request leaves
+    /// the list the API fills empty.
     #[test]
-    fn audit_an_airs_profile_that_names_dlp_profiles_by_id_is_marked() {
+    fn an_airs_profile_names_dlp_profiles_by_name() {
         let profiles = AIRS.collection("profiles").unwrap();
-        let by_profile = json!({"profile_name": "p", "policy": {
-            "dlp-data-profiles": [{"name": "PCI", "uuid": "11111111-2222-4333-8444-555555555555",
-                "id": "11995", "version": "2"}],
-            "ai-security-profiles": []}});
-        assert!(
-            profiles.holds_ids(&by_profile),
-            "a profile with DLP data profile ids is not marked as holding ids"
-        );
-        let by_member = json!({"profile_name": "p", "policy": {"ai-security-profiles": [{
-            "model-configuration": {"data-protection": {"data-leak-detection": {
-                "action": "block", "member": [{"text": "PCI", "id": "11995", "version": "2"}]}}}}]}});
-        assert!(
-            profiles.holds_ids(&by_member),
-            "a data leak detection member with an id is not marked as holding ids"
-        );
+        let mut items = vec![
+            json!({"profile_name": "p", "profile_id": "1", "revision": 1,
+            "active": true, "policy": {
+            "dlp-data-profiles": [{"name": "PCI", "uuid": "", "id": "11995", "version": "2"}],
+            "ai-security-profiles": [{"model-configuration": {"data-protection": {
+                "data-leak-detection": {"action": "block",
+                    "member": [{"text": "PCI", "id": "11995", "version": "2"}]}}}}]}}),
+        ];
+        profiles.localize(&mut items, &|_, _| None).unwrap();
+        let item = profiles.canonicalize(items).remove(0);
+        let text = item.to_string();
+        assert!(text.contains("PCI") && !text.contains("11995"), "{text}");
+        let body = profiles.write_body(&item, &|_, _| None).unwrap();
+        assert_eq!(body["policy"]["dlp-data-profiles"], json!([]));
+        assert_eq!(texts_at(&body, profiles.needs[0].0), ["PCI"]);
     }
 
     /// A resolver connection source that is listed without `type` is not

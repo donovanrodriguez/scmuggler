@@ -103,16 +103,25 @@ snapshot from a version before them gets one `? tenant <product>` line.
   predefined DLP patterns, data profiles, and dictionaries, DLP objects that
   a parent tenant manages, and the predefined posture checks.
 - A DLP dictionary is sent as a file: `import` uploads the keywords the
-  snapshot holds. Document types need the training file and EDM datasets
-  have no create request, so neither is written. Data profiles and data
-  filtering profiles are created and updated and never deleted (the API
-  answers a delete of a data profile and keeps the profile). SCM makes the
-  data filtering profile of a new data profile itself, and `import` then
-  updates that one. The OCR settings are only updated, and Device Security
-  network segments are never updated, because a snapshot leaves out their
-  firewalls (listed by serial number). Device Security custom attributes
-  are never written. Each such case gets a `?` line in the plan that says
-  why.
+  snapshot holds. Data profiles and data filtering profiles are created and
+  updated and never deleted (the API answers a delete of a data profile and
+  keeps the profile). SCM makes the data filtering profile of a new data
+  profile itself, and `import` then updates that one. The OCR settings are
+  only updated. EDM datasets are never written, because the API has no request
+  that creates one.
+- A DLP document type is made from training files that the API never gives
+  back. A new one needs the path of each file: an `import --apply` at a
+  terminal asks for it, and `missing-secrets.yaml` takes it under `tenant
+  dlp/document-types/<name>/training_files.<part>`, where the part is `file`
+  for a fingerprint and `positive` and `negative` for a classifier. The plan
+  names every file it reads and sends. An update sends no file. When the API
+  refuses a file it keeps an untrained document type, which `import` deletes
+  again.
+- Device Security network segments, sites, subnets, groups, and custom
+  attributes are created, updated, and deleted. A snapshot leaves out the
+  firewalls of a segment (listed by serial number), so an update of a segment
+  sends the tenant's own list back. The values of a custom attribute name
+  their saved filters by name; a filter has to exist in the tenant.
 - A DLP data profile, endpoint policy, or data filtering profile names
   other DLP objects. A snapshot holds their names and an import puts the
   ids of the target tenant back. A name that a data pattern, a dictionary,
@@ -167,12 +176,12 @@ snapshot from a version before them gets one `? tenant <product>` line.
 
 An export of every folder also asks nine product APIs that were built from
 the OpenAPI specs. The lab tenant refused one list request to each of them
-at first, so their list shapes, keys, and write requests come from the specs
-and were tested only against a fake server. Three of them have answered the
-lab tenant since: Prisma SD-WAN, and, read-only, the ADNS resolver and the
-compliance frameworks. Treat a snapshot of the other six, and an import into
-any of the nine, as unverified until you have checked it against your
-tenant.
+at first, so their list shapes, keys, and write requests come from the specs.
+Five of them have answered a lab tenant since. Prisma SD-WAN, the ADNS
+resolver, the compliance frameworks, and Prisma Access Browser were written
+through `import`, and AIRS red teaming was read (its license had expired, so
+the API refused writes). Treat a snapshot of the other four, and an import
+into them, as unverified until you have checked it against your tenant.
 
 | Directory | Product | Files |
 |---|---|---|
@@ -181,8 +190,8 @@ tenant.
 | `tenant/compliance` | compliance frameworks | `definitions` |
 | `tenant/ztna-connector` | ZTNA Connector | `connector-groups`, `connectors`, `applications`, `subnets`, `wildcards` |
 | `tenant/airs-model-security` | AIRS model security | `security-groups`, `supply-chain-security-groups` (with their member groups), `custom-rules`, `rule-instances` (the rules of each security group with their state), `custom-rule-assignments` |
-| `tenant/airs-red-teaming` | AIRS red teaming | `adapters` (with variable names and types), `targets`, `custom-prompt-sets`, `custom-prompts` |
-| `tenant/browser` | Prisma Access Browser | `user-groups`, `tags`, `applications`, `application-groups`, `device-groups`, `cloud-storage`, `sign-in-policy`, `security-policy`, `access-and-data-policy`, `customization-policy` |
+| `tenant/airs-red-teaming` | AIRS red teaming | `adapters`, `targets`, `property-names`, `property-values`, `custom-prompt-sets`, `custom-prompts` |
+| `tenant/browser` | Prisma Access Browser | `user-groups`, `user-group-members`, `tags`, `applications`, `catalog-applications`, `application-groups`, `device-groups`, `cloud-storage`, `sign-in-policy`, `security-policy`, `access-and-data-policy`, `customization-policy`, and the order of each policy (`sign-in-policy-order` and so on) |
 | `tenant/tls-protect` | TLS Protect Cloud | `tags`, `issuer-policies`, `tag-values`, `issuing-templates`, `request-approval-rules`, `revocation-approval-rules`, `auto-renewal`, `expiration-notifications`, `updates-config` |
 | `tenant/sdwan` | Prisma SD-WAN | 55 tenant-scoped families, among them the policy sets and policy set stacks, prefixes, zones, contexts, IPFIX, DNS service, path groups, WAN networks, VRF contexts, probes, service labels, endpoints, and binding maps, and `sites`; the rules of the network, priority, NAT, security, and performance policy sets (`networkpolicyrules`, `prioritypolicyrules`, `natpolicyrules`, `ngfwsecuritypolicyrules`, `perfmgmtpolicyrules`); and the rule order of the NAT, security, and performance sets (`natpolicyset-order`, `ngfwsecuritypolicyset-order`, `perfmgmtpolicyset-order`). Also the legacy and event policies (`securitypolicysets`, `securitypolicyrules`, `securitypolicyset-order`, `policysets`, `policyrules`, `eventcorrelationpolicysets`, `eventcorrelationpolicyrules`, `eventcorrelationpolicyset-order`), `sites-service-binding` (the service binding map each site uses), `enterpriseprefixset`, `appdefs-custom` (the application definitions a tenant made), and 21 files of config below a site, each named `site-...` (WAN interfaces, LAN networks, DHCP servers, hub and spoke clusters, zones, the prefixes of the five local prefix kinds, prefix filters, multicast, ADEM, device ID, extensions, path prefix distribution, Prisma Access config, and ciphers) |
 
@@ -190,21 +199,21 @@ What differs from the products above:
 
 - Nothing says what these APIs answer a tenant that does not have the
   product. The lab tenant got HTTP 403, 404, 400, 424, and 503 from them. So
-  for the six products that never answered, a list request that fails, or
+  for the four products that never answered, a list request that fails, or
   whose answer scmuggler cannot read, is recorded as not available with a
   warning that holds the status or the reason, and the export goes on. A
   network error, an authentication failure, and HTTP 429 still stop the
-  export. For the ADNS resolver, the compliance frameworks, and Prisma
-  SD-WAN, which were seen to answer, only HTTP 403 and 404 (and HTTP 400 of
+  export. For the five
+  that were seen to answer, only HTTP 403 and 404 (and HTTP 400 of
   the SD-WAN profile call) mean that the product or one of its collections
   is not there; a server error stops the export. Each product costs a tenant
   without it one request (two for Prisma SD-WAN). A collection that the
   snapshot in `--out` already holds stops the export when it turns
   unavailable, as for every other product.
-- A resolver connection source whose `type` is anything but `Custom`, or
-  that has no `type`, is exported and compared and never written. The same
-  holds for a browser user group without a `provider`. The lab tenant's only source is
-  `Predefined`; what type a source someone made has was not seen.
+- A resolver connection source whose `type` is anything but `Custom`, or that
+  has no `type`, is exported and compared and never written. The same holds
+  for a browser user group without a `provider`. A source that scmuggler made
+  was listed as `Custom` on the lab tenant.
 - The ZTNA Connector and the compliance frameworks need `region` in the
   config file (see [Config file](commands.md#config-file)). scmuggler does not look it
   up; the Aggregate Monitoring APIs list the tenant hierarchy with it.
@@ -217,27 +226,38 @@ What differs from the products above:
   the tenant it was exported from, or not at all.
 - A listing that says an object has a secret without showing it (a resolver
   EDL with a password, an agentless application with a password or key) puts
-  `<secret not exported>` into the snapshot, and `import` never writes that
-  object. The serial numbers a browser device group lists are hidden the
-  same way.
+  `<secret not exported>` into the snapshot. `import` writes that object only
+  with the secret from `missing-secrets.yaml`. The same holds for a secret
+  that the API masks: the secret variables of a red teaming adapter, the
+  credentials of a red teaming target, and the client secret of a browser
+  cloud storage integration. The serial numbers a browser device group lists
+  are hidden, and such a group is never written.
 - A resolver CA certificate and a custom FQDN list are sent as files, made
   from the snapshot. A certificate cannot be changed, only created and
   deleted. An FQDN list that an export could read only in part is not sent,
   because an upload replaces the whole list.
-- Exported and compared, and never written: resolver subnets and security
-  policy rules; ZTNA connectors, which are deployed virtual machines; red
-  teaming targets, which hold credentials, and adapters; AIRS rule
-  instances and custom rule assignments; browser applications, cloud
-  storage integrations, and the rules and sections of the four browser
-  policies; and the nine TLS Protect Cloud collections. The plan prints a
-  `?` line with the reason.
+- Exported and compared, and never written: the issuing templates and the
+  approval rules of TLS Protect Cloud, which name accounts, people, or
+  workspaces by ids that no listing gives a name for. A rule instance of AIRS
+  model security is only changed, because the API makes it with its group or
+  with the assignment of a custom rule. Properties of red teaming prompts and
+  their values are only created, because the API has no other request for
+  them.
+- A resolver subnet is created under its connection source. It is used only
+  after someone opened its verification address, which the resolver shows,
+  from that network, and the plan says so. A subnet larger than /28 needs a
+  verified one first. DNS security policy rules are written in the order of
+  their priority.
+- A ZTNA connector is created with its name, its description, and its group,
+  and its virtual machine then has to be deployed with the token the product
+  shows for it. A connector is never deleted.
 - Of TLS Protect Cloud a snapshot holds config without the ids of accounts,
-  workspaces, applications, teams, and people. An approval rule therefore
-  has its name, type, priority, and thresholds, and not its approvers,
-  conditions, or exceptions, and the expiration notifications have no
-  additional recipients. The three settings objects (`auto-renewal`,
+  workspaces, applications, teams, and people. An approval rule therefore has
+  its name, type, priority, and thresholds, and not its approvers, conditions,
+  or exceptions. An update of the expiration notifications sends the tenant's
+  own additional recipients back. The three settings objects (`auto-renewal`,
   `expiration-notifications`, `updates-config`) are one item each, named
-  `settings`.
+  `settings`, and are only updated.
 - A Prisma Access Browser snapshot is the draft configuration, which all
   admins of the tenant share, so it may hold another admin's edits that
   were never published. The service account needs the role Super User or
@@ -246,13 +266,13 @@ What differs from the products above:
   then blocks for one to two minutes without a `Retry-After`, which is
   longer than scmuggler waits.
 - The applications of the browser's catalog (the types `catalog` and
-  `localdesktopcatalog`, and any type other than the four a tenant can
-  create) are content the vendor ships: an export leaves them out unless
-  `--with-predefined` is given, and they are never written. One tenant
-  listed 75,915 applications, of which 6 were its own. The listing is read
-  1,000 at a time. A tenant can set the classification and the tags of a
-  catalog application; a change there shows only between snapshots made
-  with `--with-predefined`.
+  `localdesktopcatalog`, and any type other than the four a tenant can create)
+  are content the vendor ships: an export leaves them out unless
+  `--with-predefined` is given. One tenant listed 75,915 applications, of
+  which 6 were its own. The listing is read 1,000 at a time. A catalog
+  application whose classification or tags someone changed is in
+  `catalog-applications.yaml` with just those two, and an import sets them in
+  the target tenant.
 - An application of the browser's catalog keeps only its name, type,
   classification, and tags in a snapshot, because the catalog changes on
   its own. An application group whose applications are all of the catalog
@@ -270,35 +290,40 @@ What differs from the products above:
   `assigned_subdomain` and sent as `subdomain`, on the reading that they are
   one value. An update of an application that a group lists gets a `?` line,
   because the request holds no group list and may take it out of its groups.
-- A browser policy is exported as the ordered list of its rules and sections
-  with the scope and the settings of each rule, which scmuggler reads from
-  the rule's own answer. User groups, device groups, applications, and
-  application groups are names. The people a scope lists are left out, so a
-  rule that names single users shows only its groups. A rule is compared and
-  never written. The value of a custom HTTP header, the extra user agent
-  text, the configuration of a forced extension, the value of an enterprise
-  browser policy, and the two preference texts are secret fields: they are
-  in the snapshot as listed and `diff` prints `<secret>` for them. A URL of
-  a rule that carries a user name is replaced by `<secret not exported>`. A supply chain security group has its member groups from the answer
-  by id, and a red teaming adapter its description and the names and types
-  of its variables. The adapter's script is a secret field, because code can hold a
-  credential.
+- A browser policy is exported as its rules and sections with the scope and
+  the settings of each rule, which scmuggler reads from the rule's own answer,
+  and a second file (`sign-in-policy-order`, for example) holds their order.
+  Users (by email address), user groups, device groups, applications,
+  application groups, and DLP profiles are names, and an import puts the ids
+  of the target tenant back. A baseline rule is changed and never created or
+  deleted. A rule that names an uploaded file (a logo, an icon, a PAC file, a
+  license text) by its id is written only into the tenant it came from,
+  because the API takes such a file and never gives it back.
+- The value of a custom HTTP header, the extra user agent text, the
+  configuration of a forced extension, the value of an enterprise browser
+  policy, and the two preference texts of a browser rule are secret fields:
+  they are in the snapshot as listed, `diff` prints `<secret>` for them, and
+  an import sends them.
+- A supply chain security group has its member groups from the answer by id,
+  and an import sends its name and description alone. A red teaming adapter
+  has its script, which is a secret field because code can hold a credential,
+  and a target has its connection settings.
 - Writes to Prisma Access Browser change its draft, and writes to a
   compliance framework land in a revision that is not released. scmuggler
   never publishes or releases. The plan, the question before an apply, and
   the report say so.
 - Predefined and default objects are never written: read-only resolver and
-  agentless profiles, the compliance frameworks of Palo Alto Networks,
-  browser user groups of the identity provider and baseline rules, and the
-  SD-WAN objects a listing marks as default or predefined.
+  agentless profiles, the compliance frameworks of Palo Alto Networks, browser
+  user groups of the identity provider, and the SD-WAN objects a listing marks
+  as default or predefined.
 - A planned create or update of an agentless application policy, or of a
   ZTNA application, subnet, or wildcard, gets a `?` line that says it
   changes who or what can be reached. The operation stays in the plan.
 - A URL with a user and password in it (a resolver EDL, an SD-WAN liveness
   probe), also in the forms `scheme:/user:pw@host` and `//user:pw@host`, and
   a URL with a query, fragment, or path parameter named like a credential is
-  replaced by `<secret not exported>`, and the object is never written. A
-  name counts, percent-decoded and in any letter case, when it holds
+  a secret: `diff` and a plan print `<secret>` for it, and a plan names its
+  host. A name counts, percent-decoded and in any letter case, when it holds
   `token`, `secret`, `password`, `passwd`, `passphrase`, `credential`,
   `apikey`, `accesskey`, `privatekey`, `authkey`, `signature`, `sessionid`,
   `authorization`, `jwt`, `bearer`, `passcode`, or `sessid` anywhere (`authToken`,

@@ -19,7 +19,7 @@ request.
 | Certificates and identity | `certificates`, `certificate-profiles`, `ocsp-responders`, `scep-profiles`, `tls-service-profiles`, `kerberos-server-profiles`, `ldap-server-profiles`, `radius-server-profiles`, `saml-server-profiles`, `tacacs-server-profiles`, `mfa-servers`, `local-users`, `local-user-groups`, `authentication-profiles`, `authentication-sequences` |
 | Log settings | `config-match-list`, `globalprotect-match-list`, `hipmatch-match-list`, `iptag-match-list`, `system-match-list`, `userid-match-list` |
 | Network | `interface-management-profiles`, `zone-protection-profiles`, `lldp-profiles`, `link-tags`, `ethernet-interfaces`, `aggregate-interfaces`, `layer2-subinterfaces`, `layer3-subinterfaces`, `vlan-interfaces`, `loopback-interfaces`, `tunnel-interfaces`, `dhcp-interfaces`, `zones`, `ike-crypto-profiles`, `ipsec-crypto-profiles`, `ike-gateways`, `ipsec-tunnels`, `gre-tunnels`, `dns-proxies`, `qos-profiles`, `network_packet_broker_profiles`, `bgp-auth-profiles`, `bgp-address-family-profiles`, `route-community-lists`, `route-path-access-lists`, `bgp-route-maps`, `bgp-route-map-redistributions`, `bgp-filtering-profiles`, `bgp-redistribution-profiles`, `ospf-auth-profiles`, `logical-routers`, `virtual-routers`, `sdwan-path-quality-profiles`, `sdwan-saas-quality-profiles`, `sdwan-error-correction-profiles`, `sdwan-traffic-distribution-profiles` |
-| Security | `anti-spyware-profiles`, `vulnerability-protection-profiles`, `wildfire-anti-virus-profiles`, `dns-security-profiles`, `file-blocking-profiles`, `url-access-profiles`, `data-objects`, `data-filtering-profiles`, `decryption-profiles`, `dos-protection-profiles`, `http-header-profiles`, `decryption-exclusions`, `profile-groups`, `saas-tenant-restrictions` (never written) |
+| Security | `anti-spyware-profiles`, `vulnerability-protection-profiles`, `wildfire-anti-virus-profiles`, `dns-security-profiles`, `file-blocking-profiles`, `url-access-profiles`, `data-objects`, `data-filtering-profiles`, `decryption-profiles`, `dos-protection-profiles`, `http-header-profiles`, `decryption-exclusions`, `profile-groups`, `saas-tenant-restrictions` |
 | Rulebases | `security-rules` (the pre rulebase) and `security-rules-post`, `decryption-rules` and `decryption-rules-post`, `authentication-rules` and `authentication-rules-post`, `app-override-rules` and `app-override-rules-post`, `qos-policy-rules` and `qos-policy-rules-post`, `nat-rules` and `nat-rules-post`, `pbf-rules` and `pbf-rules-post`, `dos-protection-rules` and `dos-protection-rules-post`, `sdwan-rules` and `sdwan-rules-post`, `network_packet_broker_rules` and `network_packet_broker_rules-post` |
 
 ## Settings and other shapes
@@ -53,14 +53,15 @@ these ways, and scmuggler handles each as the table says.
 | Area | Collections | Kind |
 |---|---|---|
 | Device settings | `authentication-settings`, `content-id-settings`, `device-redistribution-collector`, `general-settings`, `management-interface`, `motd-banner-settings`, `service-route`, `service-settings`, `session-settings`, `session-timeouts`, `tcp-settings`, `update-schedule`, `vpn-settings`, `autoscale` (written by folder) | settings object per folder |
-| Identity and decryption | `authentication-portals`, `ssl-decryption-settings` (written by folder), `url-admin-override` (created and deleted, never updated) | settings object per folder |
+| Identity and decryption | `authentication-portals`, `ssl-decryption-settings` (written by folder), `url-admin-override` (an update deletes the settings and creates them again) | settings object per folder |
+| Device context | `device-context-segments`, `device-context-segment-association` | named objects per folder |
 | Routing | `route-access-lists`, `route-prefix-lists` | named objects per folder |
 | Threat signatures | `anti-spyware-signatures`, and on request `vulnerability-protection-signatures` | identified by `threat_id`; the predefined vulnerability signatures are left out |
-| Prisma Access, folder `Remote Networks` | `remote-networks`, `sites`, `bandwidth-allocations` (updated and created, never deleted) | named objects |
+| Prisma Access, folder `Remote Networks` | `remote-networks`, `sites`, `bandwidth-allocations` (written by name) | named objects |
 | Prisma Access, folder `Service Connections` | `service-connections`, `service-connection-groups`, `traffic-steering-rules` (ordered), `bgp-routing` (one object, replaced whole) | named objects and one settings object |
 | Prisma Access, folder `Shared` | `internal-dns-servers`, `shared-infrastructure-settings` (one object, updated in four fields) | named objects and one settings object |
 | Mobile agent, folder `Mobile Users` | `agent-profiles` (ordered), `tunnel-profiles` (ordered), `mobile-agent-authentication-settings` (ordered), `forwarding-profile-destinations`, `forwarding-profile-source-applications`, `forwarding-profile-user-locations`, `forwarding-profile-regional-and-custom-proxies`, `forwarding-profiles`, `mobile-agent-global-settings` (one object, replaced whole), `mobile-agent-infrastructure-settings` (one entry, only updated), `mobile-agent-locations` (one object, replaced whole) | named objects and settings objects |
-| Whole tenant, stored under `All` | `auto-vpn-clusters`, `auto-vpn-settings` (one object, replaced whole), `device-context-segments`, `device-context-segment-association` | named objects and one settings object |
+| Whole tenant, stored under `All` | `auto-vpn-clusters`, `auto-vpn-settings` (one object, replaced whole) | named objects and one settings object |
 
 Every collection is written by `import` in some way. Three are written in
 a way of their own, each seen on a lab tenant:
@@ -68,7 +69,7 @@ a way of their own, each seen on a lab tenant:
 | Collection | How it is written |
 |---|---|
 | `saas-tenant-restrictions` | created, updated by its name, and deleted by its id |
-| `url-admin-override` | created and deleted; the API has no update request, so settings that differ get a `?` line that says to delete them in the tenant and run the import again |
+| `url-admin-override` | created and deleted; the API has no update request, so settings that differ are deleted and created again, and the plan says so |
 | `shared-infrastructure-settings` | only updated, and only in the infrastructure subnet, the BGP AS number, and the connector blocks; the other fields are the server's. A change provisions Prisma Access infrastructure once it is pushed |
 
 The decryption settings and the autoscale settings are settings that their
@@ -80,14 +81,15 @@ as the folder's own object. On a lab tenant both were created and deleted
 through `import` in a test folder; the replace request ran against the model
 tenant only.
 
-Three infrastructure collections are written in part. A bandwidth allocation
-is updated and created by its name and never deleted. The mobile user
-infrastructure settings are one entry per tenant that is only updated, and
-only when the snapshot's entry has the name of the tenant's, which is the
-portal host name, so between two tenants it gets a `?` line. The mobile user
-locations are one object that is replaced. On a lab tenant a bandwidth
-allocation and the infrastructure settings were changed and restored through
-`import`; the locations request was sent with the listed object only.
+Three infrastructure collections have rules of their own. A bandwidth
+allocation is updated, created, and deleted by its name; an update or a delete
+sends the names of its service nodes as the tenant lists them. The mobile user
+infrastructure settings are one entry per tenant, named after its portal host.
+That entry is only updated: it gets the settings of the snapshot's entry,
+whatever that one is called, and keeps its own name and portal host name. The
+mobile user locations are one object that is replaced. On a lab tenant a
+bandwidth allocation and the infrastructure settings were changed and restored
+through `import`; the locations request was sent with the listed object only.
 
 The collections in this section were written to a real tenant on test
 objects: custom threat signatures, remote networks, sites, service
@@ -125,9 +127,8 @@ What the lab tenant showed for these collections:
 - A write that names its object by name (agent profiles, tunnel profiles,
   authentication settings) stops the run when the API answers with an
   object of another name. The report counts it as applied (`UNREAD`).
-- The device context segments are stored under `All` only, although the API
-  lists them for every folder, so a segment that is defined in a lower
-  folder is not exported.
+- A snapshot from before 0.4 holds the device context segments of `All`
+  alone, so for every other folder they get a `?` line.
 
 These fields hold a secret. A value the API lists in its stored form
 (`-AQ==...`) is kept, and so is the password hash of a local user. Any

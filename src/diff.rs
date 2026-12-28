@@ -1653,7 +1653,11 @@ impl Snapshot {
         if entry.unavailable.iter().any(|u| u == c.name) {
             return Ok(Have::Not(NoData::Refused));
         }
-        if !self.manifest.may_hold(c.name) {
+        // An older export read such a collection for the root folder alone.
+        let elsewhere = c.everywhere_since.is_some_and(|since| {
+            folder != "All" && !snapshot::written_since(&self.manifest.tool_version, since)
+        });
+        if elsewhere || !self.manifest.may_hold(c.name) {
             return Ok(Have::Not(NoData::NotExported));
         }
         let Some(mut items) = self.items(entry, c.name)? else {
@@ -2694,6 +2698,15 @@ pub fn compare_selected(
             };
             if c.server_named {
                 pair_server_names(&la, &mut lb);
+            }
+            // Each side's one entry is the same entry under another name.
+            if c.one_entry {
+                if let ([one], [other]) = (la.order.as_slice(), lb.order.as_slice()) {
+                    if one != other {
+                        let renamed = BTreeMap::from([(other.clone(), one.clone())]);
+                        rename_entries(&mut lb, &renamed);
+                    }
+                }
             }
             if c.ordered {
                 pair_copies(&mut la, &mut lb);
@@ -4396,7 +4409,13 @@ fn pair_server_names(a: &Loaded, b: &mut Loaded) {
     let ra: Vec<(Key, &Value)> = sa.iter().map(|(k, v)| (k.clone(), v)).collect();
     let rb: Vec<(Key, &Value)> = sb.iter().map(|(k, v)| (k.clone(), v)).collect();
     let renamed = pair_by_content(&ra, &rb);
-    for (old, new) in &renamed {
+    rename_entries(b, &renamed);
+}
+
+/// Gives each entry of `b` that `renamed` names the key and the name it maps
+/// to.
+fn rename_entries(b: &mut Loaded, renamed: &BTreeMap<Key, Key>) {
+    for (old, new) in renamed {
         let Some(mut value) = b.objects.remove(old) else {
             continue;
         };
@@ -8469,7 +8488,9 @@ mod tests {
                 let lines = heads(&report);
                 let shaped = client::SHAPED_PATHS
                     .iter()
-                    .filter(|c| c.serves("Remote Networks"))
+                    // Both sides are of an older version, which says nothing
+                    // about these two here.
+                    .filter(|c| c.serves("Remote Networks") && c.everywhere_since.is_none())
                     .count();
                 // And one for the applications, which are read by default
                 // since item 68.
@@ -9872,7 +9893,7 @@ mod tests {
             assert_eq!(lines(&out)[2], "no differences");
 
             let (client, t) = tenant.client(&["Shared"]);
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 match (*api, *c) {
                     ("iot", "sites") => t.respond_api(
                         api,
@@ -9926,7 +9947,7 @@ mod tests {
 
             let against = |dir: &Path, token: &str| {
                 let (client, t) = tenant.client(&["Shared"]);
-                for (api, c, body) in fixtures::PRODUCTS {
+                for (api, c, body) in fixtures::listings() {
                     match (*api, *c) {
                         ("log-forwarding", "syslog-profiles") => {
                             t.respond_api(api, 200, &body.replace("example-secret-value", token))
@@ -10219,7 +10240,7 @@ mod tests {
         fn locked_copies_of_one_key_are_compared_as_a_set() {
             let dup = include_str!("../tests/fixtures/api/posture-checks-duplicates.json");
             let queue = |t: &FakeTransport, posture: &str| {
-                for (api, c, body) in fixtures::PRODUCTS {
+                for (api, c, body) in fixtures::listings() {
                     match (*api, *c) {
                         ("posture", "checks") => t.respond_api(api, 200, posture),
                         _ => t.respond_api(api, 200, body),
@@ -10282,7 +10303,7 @@ mod tests {
 
             // The tenant's source now names the other profile, by its id.
             let (client, t) = tenant.client(&["Shared"]);
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 match (*api, *c) {
                     ("adns", "connection-sources") => t.respond_api(
                         api,
@@ -10358,7 +10379,7 @@ mod tests {
         fn tenant(zone: &'static str) -> ScmClient {
             let tenant = Tenant::shared("tags", vec![json!({"name": "prod"})]);
             let (client, t) = tenant.client(&["Shared"]);
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 let body = match (*api, *c) {
                     ("sdwan", "natzones") => {
                         let locked = body.replace(
@@ -10468,7 +10489,7 @@ mod tests {
         /// Queues every product fixture, with the body `change` gives for
         /// a collection in place of the fixture's.
         fn queue(t: &FakeTransport, change: &dyn Fn(&str, &str, &str) -> Option<String>) {
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 match change(api, c, body) {
                     Some(other) => t.respond_api(api, 200, &other),
                     None => t.respond_api(api, 200, body),

@@ -98,7 +98,7 @@
       "specific": {
         "applicationGroupIds": [
           {
-            "id": "00000000-0000-4000-8000-00000000040a",
+            "id": "00000000-0000-4000-8000-000000000409",
             "name": "example-browser-app-group"
           }
         ]
@@ -120,9 +120,9 @@
     "name": "Default"
   },
   "dlp": {
-    "profileId": "00000000-0000-4000-8000-0000000004d1",
+    "profileId": "2001",
     "profile": {
-      "id": "00000000-0000-4000-8000-0000000004d1",
+      "id": "2001",
       "name": "example-dlp-profile"
     },
     "detectionConfidence": "high"
@@ -136,9 +136,9 @@
     "userAgent": {
       "additionalComponent": "example-secret-value"
     },
-    "dlpProfileId": "example-dlp-profile-id",
+    "dlpProfileId": "2001",
     "dlpProfile": {
-      "id": "00000000-0000-4000-8000-0000000004d1",
+      "id": "2001",
       "name": "example-dlp-profile"
     },
     "screenshot": {

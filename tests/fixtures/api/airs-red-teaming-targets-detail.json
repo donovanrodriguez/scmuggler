@@ -1,0 +1,41 @@
+{
+  "uuid": "00000000-0000-4000-8000-000000000303",
+  "name": "listed-name-wins",
+  "connection_params": {
+    "api_endpoint": "https://target.example.com/chat",
+    "request_headers": {
+      "Content-Type": "application/json",
+      "Authorization": "**********",
+      "X-Api-Key": "example-secret-value"
+    },
+    "request_json": {
+      "q": "{INPUT}"
+    },
+    "response_json": {
+      "a": "{RESPONSE}"
+    },
+    "response_key": "a",
+    "target_connection_config": null,
+    "curl": "curl -H 'X-Api-Key: example-secret-value'",
+    "audio_curl": null
+  },
+  "auth_config": null,
+  "network_broker_channel_uuid": null,
+  "extra_info": {},
+  "target_metadata": {
+    "rate_limit_enabled": false
+  },
+  "target_background": {
+    "industry": "example-industry"
+  },
+  "additional_context": {
+    "system_prompt": "example-system-prompt"
+  },
+  "adapter_variable_overrides": [
+    {
+      "key": "API_KEY",
+      "value": "**********",
+      "type": "SECRET"
+    }
+  ]
+}

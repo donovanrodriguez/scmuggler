@@ -854,7 +854,13 @@ impl State {
         if c.address != Address::Name {
             return error(405, "E405", "Method Not Allowed");
         }
-        let (Some(name), Some(folder)) = (param(query, "name"), param(query, "folder")) else {
+        // A bandwidth allocation is named with its SPN names and without a
+        // folder (seen live).
+        let place = match c.path.ends_with("/bandwidth-allocations") {
+            true => param(query, "spn_name_list").map(|_| "Remote Networks"),
+            false => param(query, "folder"),
+        };
+        let (Some(name), Some(folder)) = (param(query, "name"), place) else {
             return error(400, "API_I00035", "name and folder are required");
         };
         let home = Home::folder(folder);
@@ -899,6 +905,27 @@ impl State {
             }
         }
         object.insert("public_key".to_string(), Value::from(pem.trim()));
+        // A name the place has is replaced under its id, with its key when
+        // the request holds none (seen live on 2026-12-27).
+        let home = match (text("folder"), text("snippet")) {
+            (Some(folder), _) => Some(Home::folder(folder)),
+            (_, Some(snippet)) => Some(Home::Snippet(snippet.to_string())),
+            _ => None,
+        };
+        let held = self.objects.iter_mut().find(|o| {
+            o.path == CERTIFICATES
+                && Some(&o.home) == home.as_ref()
+                && Some(o.name()) == text("name")
+        });
+        if let Some(held) = held {
+            held.value
+                .insert("public_key".to_string(), Value::from(pem.trim()));
+            if key.is_some() {
+                let id = held.id.clone();
+                self.keys.insert(id);
+            }
+            return answer(200, &Value::Object(Map::new()));
+        }
         let mut created = self.create(CERTIFICATES, &[], &Value::Object(object));
         if created.status == 201 {
             created.status = 200;
@@ -1159,7 +1186,7 @@ impl State {
                     id,
                     name: name.clone(),
                     parent,
-                    description: text(&fields, "description"),
+                    description: text(&fields, "description").trim().to_string(),
                     labels: labels(&fields),
                     snippets: Vec::new(),
                 });
@@ -1177,7 +1204,12 @@ impl State {
                 {
                     return Some(error(400, "API_I00035", "the model does not move a folder"));
                 }
-                self.folders[at].description = text(&fields, "description");
+                // An empty description changes nothing and a blank clears it
+                // (seen live).
+                let told = text(&fields, "description");
+                if !told.is_empty() {
+                    self.folders[at].description = told.trim().to_string();
+                }
                 self.folders[at].labels = labels(&fields);
                 self.set_snippets(&name, names(&fields));
                 answer(200, &Self::folder_item(&self.folders[at], true))

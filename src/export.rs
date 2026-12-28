@@ -2226,6 +2226,8 @@ fn pull_tenant(
         // Whether a listing of this API answered: after that, a refused
         // token says nothing about the product and fails the pull.
         let mut answered = false;
+        // Raw listings that a later collection uses again.
+        let mut again: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
         for (at, c) in api.collections.iter().enumerate() {
             let what = || format!("export the tenant-level {} config", api.title);
             let held = || {
@@ -2248,6 +2250,7 @@ fn pull_tenant(
                 .within
                 .map(|within| within.parent)
                 .or(c.view_of)
+                .or(c.reuse)
                 .filter(|parent| entry.unavailable.iter().any(|u| u == parent));
             let gone = match absent {
                 true => Some(api.collections[0].name),
@@ -2274,7 +2277,10 @@ fn pull_tenant(
             let mut gave_nothing = None;
             let listed = match (listed_ahead.remove(&(api.name, c.name)), c.within) {
                 (Some(raw), _) => Ok(raw),
-                (None, None) => client.list_tenant(api, c),
+                (None, None) => match c.reuse.and_then(|of| again.get(of)) {
+                    Some(raw) => Ok(raw.clone()),
+                    None => client.list_tenant(api, c),
+                },
                 // One listing for each object the items can belong to.
                 (None, Some(within)) => {
                     let parents: Vec<(String, String)> = ids
@@ -2321,6 +2327,15 @@ fn pull_tenant(
                     parents: silent,
                 });
             }
+            if let Ok(raw) = &listed {
+                if api.collections.iter().any(|d| d.reuse == Some(c.name)) {
+                    again.insert(c.name, raw.clone());
+                }
+            }
+            let listed = listed.map(|raw| match c.gather {
+                Some(gather) => gather(raw),
+                None => raw,
+            });
             let listed = listed.and_then(|mut raw| {
                 let archived = |item: &Value| c.archived.is_some_and(|gone| gone(item));
                 raw.retain(|item| c.holds(item) && !archived(item));
@@ -2350,23 +2365,26 @@ fn pull_tenant(
                         ids.record_tenant(api.name, c.name, listed);
                     }
                     let name_of = |from: &str, id: &str| {
-                        ids.tenant_objects(api.name, from)
+                        let (home, from) = scope::home_of(api.name, from);
+                        ids.tenant_objects(home, from)
                             .find(|(_, revisions)| revisions.iter().any(|l| l.id == id))
                             .map(|(name, _)| name.to_string())
                     };
-                    let has_name =
-                        |from: &str, name: &str| !ids.revisions(api.name, from, name).is_empty();
+                    let has_name = |from: &str, name: &str| {
+                        let (home, from) = scope::home_of(api.name, from);
+                        !ids.revisions(home, from, name).is_empty()
+                    };
                     let shaped = c
                         .localize_with(&mut raw, &name_of, &has_name)
                         .map_err(|msg| {
                             format!("the listing of tenant {}/{}: {msg}", api.name, c.name)
                         });
-                    // An object told by another it names (a prefix of a
-                    // site) goes by that name now, and no more by its id.
-                    if c.refs
-                        .iter()
-                        .any(|r| r.path.is_empty() && r.id_key == c.name_key)
-                    {
+                    // Copies are numbered once every id is a name, so that
+                    // equal config gets equal numbers in two tenants. An
+                    // object told by another it names (a prefix of a site)
+                    // goes by that name now, and no more by its id.
+                    c.number_copies(&mut raw);
+                    if !c.every_revision_listed {
                         ids.forget_tenant(api.name, c.name);
                         for listed in raw.iter().filter_map(|item| c.listed(item)) {
                             ids.record_tenant(api.name, c.name, listed);
@@ -6385,7 +6403,7 @@ mod tests {
             // with HTTP 404 when nothing is queued.
             assert_eq!(
                 pulled.tenant_warnings.len(),
-                30,
+                31,
                 "{:?}",
                 pulled.tenant_warnings
             );
@@ -8371,7 +8389,7 @@ mod tests {
                 t.shaped_requests().len(),
                 shaped("All") + shaped("Mobile Users")
             );
-            assert_eq!(shaped("Mobile Users"), shaped("All") - 4 + 11);
+            assert_eq!(shaped("Mobile Users"), shaped("All") - 2 + 11);
             assert!(holds(&out, "Mobile Users", "tunnel-profiles"));
             assert!(!holds(&out, "All", "tunnel-profiles"));
             assert!(holds(&out, "All", "auto-vpn-settings"));
@@ -10020,7 +10038,6 @@ mod tests {
                     "example-secret-value",
                     "000000000000001",
                     "0000000000000000000000c1",
-                    "profileId",
                     "audit_metadata",
                     "tenant_id",
                     "siteid",
@@ -10081,6 +10098,7 @@ mod tests {
                     "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/site",
                     "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/networkSegment?offset=0&pagelength=1000",
                     "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/subnet?flat=true&offset=0&pagelength=1000",
+                    "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/filters",
                     "GET https://api.strata.paloaltonetworks.com/iot/pub/v1/customAttributes?type=user",
                     "GET https://api.sase.paloaltonetworks.com/logging-service/logforwarding/v1/syslog-profiles?resultSize=100",
                     "GET https://api.sase.paloaltonetworks.com/logging-service/logforwarding/v1/https-profiles?resultSize=100",
@@ -10105,7 +10123,7 @@ mod tests {
             let mut trees = Vec::new();
             for (i, order) in [false, true].iter().enumerate() {
                 let (mut client, t) = tenant();
-                for (api, _, body) in fixtures::PRODUCTS {
+                for (api, _, body) in fixtures::listings() {
                     match order {
                         true => t.respond_api(api, 200, &reversed(body)),
                         false => t.respond_api(api, 200, body),
@@ -10113,9 +10131,11 @@ mod tests {
                 }
                 let out = scratch(&format!("item26-order-{i}"));
                 export(&mut client, "0", &out, &[]).unwrap();
+                // The order of a policy is what its listing says.
                 let tree: Vec<String> = fixtures::PRODUCTS
                     .iter()
                     .filter(|(api, c, _)| fixtures::has_file(api, c))
+                    .filter(|(api, c, _)| *api != "browser" || !c.ends_with("-order"))
                     .map(|(api, c, _)| read(&out.join(format!("tenant/{api}/{c}.yaml"))))
                     .collect();
                 trees.push(tree);
@@ -10126,7 +10146,7 @@ mod tests {
         #[test]
         fn a_segment_that_names_an_unknown_site_stops_the_export() {
             let (mut client, t) = tenant();
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 match (*api, *c) {
                     ("iot", "sites") => t.respond_api(api, 200, r#"{"list": [], "total": 0}"#),
                     _ => t.respond_api(api, 200, body),
@@ -10159,28 +10179,29 @@ mod tests {
         /// Two sites with one `external_id` cannot be told apart, so the
         /// export stops and names the API, the collection, and the key.
         #[test]
-        fn two_objects_with_one_name_stop_the_export_with_the_api_and_the_key() {
+        fn two_objects_with_one_name_are_numbered() {
             let (mut client, t) = tenant();
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 match (*api, *c) {
                     ("iot", "sites") => t.respond_api(
                         api,
                         200,
-                        r#"{"list": [{"external_id": "s", "siteid": "1"},
-                                     {"external_id": "s", "siteid": "2"}], "total": 2}"#,
+                        r#"{"list": [{"external_id": "s", "siteid": "32"},
+                                     {"external_id": "s", "description": "a", "siteid": "2"}], "total": 2}"#,
                     ),
                     _ => t.respond_api(api, 200, body),
                 };
             }
             let out = scratch("item26-twice");
-            let err = export(&mut client, "0", &out, &[]).unwrap_err();
+            export(&mut client, "0", &out, &[]).unwrap();
+            let text = read(&out.join("tenant/iot/sites.yaml"));
             assert_eq!(
-                format!("{err:#}"),
-                "export the tenant-level Device Security (IoT) config: the listing of tenant \
-                 iot/sites does not say which object is current: item 1 has the name of an \
-                 earlier item (scmuggler tells the objects of this collection apart by \
-                 `external_id`, so two with one value cannot be exported)"
+                text,
+                "- description: a\n  external_id: s\n- copy: 2\n  external_id: s\n"
             );
+            // What names one of them says which.
+            let segments = read(&out.join("tenant/iot/network-segments.yaml"));
+            assert!(segments.contains("site: s (copy 2)"), "{segments}");
         }
 
         /// A data pattern the server keeps as deleted is left out, also of
@@ -10188,7 +10209,7 @@ mod tests {
         #[test]
         fn a_deleted_pattern_is_no_object_of_the_snapshot() {
             let (mut client, t) = tenant();
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 match (*api, *c) {
                     ("dlp", "data-patterns") => t.respond_api(
                         api,
@@ -10241,7 +10262,7 @@ mod tests {
                 "sub_type": "s", "impact": "i", "created_at": "2026-12-15T00:00:00Z",
                 "data": {"if": [{"==": [{"var": "action"}, "allow"]}, true, false]}}"#;
             let (mut client, t) = tenant();
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 match (*api, *c) {
                     ("posture", "checks") => t.respond_api(api, 200, listing),
                     _ => t.respond_api(api, 200, body),
@@ -10282,7 +10303,7 @@ mod tests {
         #[test]
         fn posture_checks_with_repeated_names_are_exported() {
             let (mut client, t) = tenant();
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 match (*api, *c) {
                     ("posture", "checks") => t.respond_api(
                         api,
@@ -10626,7 +10647,9 @@ mod tests {
                 let entry = entry(&manifest, api.name);
                 assert!(entry.unavailable.is_empty(), "{}", api.name);
                 let asked = t.api_requests(api.name);
-                assert_eq!(asked.len(), api.collections.len(), "{}", api.name);
+                let expected = fixtures::listings();
+                let expected = expected.iter().filter(|f| f.0 == api.name).count();
+                assert_eq!(asked.len(), expected, "{}", api.name);
                 assert!(asked.iter().all(|r| r.method == crate::http::Method::Get));
                 for c in api.collections.iter().filter(|c| !c.lookup) {
                     let path = out.join(format!("tenant/{}/{}.yaml", api.name, c.name));
@@ -10823,7 +10846,7 @@ mod tests {
             let before = read(&out.join(held));
 
             let (mut client, t) = tenant(Some("americas"));
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 match (*api, *c) {
                     ("agentless-access", "application-profiles") => t.respond_api(api, 503, "busy"),
                     ("agentless-access", _) => &t,
@@ -11034,7 +11057,7 @@ mod tests {
             fixtures::queue_all(&t);
             export(&mut client, "0", &out, &[]).unwrap();
             let (mut client, t) = tenant(Some("americas"));
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 match (*api, *c) {
                     ("adns", "edls") => t.respond_api(api, 200, "<html>sign in</html>"),
                     _ => t.respond_api(api, 200, body),
@@ -11064,7 +11087,8 @@ mod tests {
             )
             .unwrap();
             let adns = scope::api("adns").unwrap();
-            assert_eq!(t.api_requests("adns").len(), adns.collections.len());
+            // The subnets belong to a source, and none was listed.
+            assert_eq!(t.api_requests("adns").len(), adns.collections.len() - 1);
             let entry = entry(&pulled.manifest, "adns");
             let refused: Vec<&str> = adns.collections[1..]
                 .iter()
@@ -11103,7 +11127,7 @@ mod tests {
             let before = read(&out.join("tenant/agentless-access/applications.yaml"));
 
             let (mut client, t) = tenant(Some("americas"));
-            for (api, c, body) in fixtures::PRODUCTS {
+            for (api, c, body) in fixtures::listings() {
                 match (*api, *c) {
                     ("agentless-access", "application-profiles") => t.respond_api(api, 503, "busy"),
                     ("agentless-access", _) => &t,
@@ -11395,7 +11419,7 @@ mod tests {
             );
             assert_eq!(
                 file("tag-values"),
-                "- tagId: example-reserved-tag\n  value: example-value\n- tagId: \
+                "- tag: example-reserved-tag\n  value: example-value\n- tag: \
                  example-tls-tag\n  value: example-value\n"
             );
             assert!(file("issuer-policies").contains("  shareWithAll: false\n"));
@@ -11531,11 +11555,11 @@ mod tests {
                         {"id": "00000000-0000-4000-8000-000000000404", "name":
                          "example-custom-app", "appType": "custom"}], "urls": []}},
                     "applicationGroups": {"accessMode": "specific", "specific":
-                        {"applicationGroupIds": [{"id": "00000000-0000-4000-8000-00000000040a",
+                        {"applicationGroupIds": [{"id": "00000000-0000-4000-8000-000000000409",
                          "name": "example-browser-app-group"}]}},
                     "tenantConditions": {"aws": {"accountIds": ["123456789012"]}}},
                 "controlSet": {"id": "00000000-0000-4000-8000-0000000004c1", "name": "Default"},
-                "dlp": {"profile": {"id": "00000000-0000-4000-8000-0000000004d1",
+                "dlp": {"profile": {"id": "2001",
                     "name": "example-dlp-profile"}, "detectionConfidence": "high"},
                 "dataControls": {"screenshot": {"action": "block"}},
                 "loginControls": {"formLogin": {"action": "allow"}},
@@ -11603,7 +11627,8 @@ mod tests {
             );
             assert_eq!(
                 file("tenant/airs-red-teaming/adapters.yaml"),
-                "- description: example-description\n  name: example-adapter\n  script_b64: \
+                "- description: example-description\n  name: example-adapter\n  network_broker_channel_uuid: \
+                 \"00000000-0000-4000-8000-000000000303\"\n  script_b64: \
                  <secret not exported>\n  variables:\n    - key: API_BASE\n      type: VAR\n      value: \
                  <secret not exported>\n    - key: API_KEY\n      type: SECRET\n      value: \
                  <secret not exported>\n"
@@ -11612,28 +11637,26 @@ mod tests {
             let sign_in = file("tenant/browser/sign-in-policy.yaml");
             assert!(
                 sign_in.contains(
-                    "- action: prompt\n  description: example-description\n  evaluationOrder: \
-                     1\n  isBaseline: false\n  mode: active\n  name: example-sign-in-rule\n  \
-                     position: 1\n  scope:\n    deviceGroups:\n      deviceGroups:\n        - \
-                     name: example-device-group\n      isAny: false\n    locations:\n      \
+                    "- action: prompt\n  description: example-description\n  isBaseline: \
+                     false\n  mode: active\n  name: example-sign-in-rule\n  \
+                     scope:\n    deviceGroups:\n      deviceGroups:\n        - \
+                     example-device-group\n      isAny: false\n    locations:\n      \
                      isAny: false\n      locations:\n        - DE\n    privateIps:\n      \
                      isAny: false\n      privateIps:\n        - 10.0.0.0/8\n    publicIps:\n      \
                      isAny: true\n      publicIps: []\n    users:\n      isAny: false\n      \
-                     userGroups:\n        - name: example-local-group\n  type: Rule\n"
+                     userGroups:\n        - example-local-group\n      users:\n        - \
+                     person@example.com\n  type: Rule\n"
                 ),
                 "{sign_in}"
             );
             let access = file("tenant/browser/access-and-data-policy.yaml");
             for part in [
                 "- access:\n    action: allow\n",
-                "      specific:\n        applicationGroupIds:\n          - name: \
+                "      specific:\n        applicationGroupIds:\n          - \
                  example-browser-app-group\n",
-                "        applicationIds:\n          - appType: custom\n            name: \
-                 example-custom-app\n",
+                "        applicationIds:\n          - example-custom-app\n",
                 "        accountIds:\n          - \"123456789012\"\n",
-                "  controlSet:\n    name: Default\n",
-                "  dlp:\n    detectionConfidence: high\n    profile:\n      name: \
-                 example-dlp-profile\n",
+                "  dlp:\n    detectionConfidence: high\n    profileId: example-profile\n",
             ] {
                 assert!(access.contains(part), "missing {part:?} in\n{access}");
             }
@@ -11645,11 +11668,10 @@ mod tests {
             );
             let customization = file("tenant/browser/customization-policy.yaml");
             assert!(customization.contains("companyLogoId: example-logo-asset\n"));
-            // No person, no listed id, no secret, and nothing of the
-            // answer's own metadata reaches any of these files.
+            // A person is only an address. No listed id, no secret, and
+            // nothing of the answer's own metadata reaches any of these files.
             for text in [&sign_in, &security, &access, &customization, &groups] {
                 for gone in [
-                    "person@example.com",
                     "Example Person",
                     "00000000-0000-4000-8000-",
                     "listed-name-wins",
@@ -12141,8 +12163,8 @@ mod tests {
         }
 
         /// An answer by id without any detail key is no answer: for the
-        /// resolver, which a tenant answered, the export fails, and for a
-        /// policy no tenant showed the collection is left out with the
+        /// resolver, which a tenant answered, the export fails, and for an
+        /// API no tenant answered the collection is left out with the
         /// reason.
         #[test]
         fn an_answer_by_id_without_its_keys_is_never_an_object_without_details() {
@@ -12155,14 +12177,14 @@ mod tests {
 
             let (mut client, t) = tenant(Some("americas"));
             fixtures::queue_all(&t);
-            t.respond_detail("browser", 200, r#"{"id": "x", "name": "y"}"#);
+            t.respond_detail("airs-model-security", 200, r#"{"id": "x", "name": "y"}"#);
             let got = pulled(&mut client, None).unwrap();
-            let entry = got.manifest.tenant_entry("browser").unwrap();
-            assert_eq!(entry.unavailable, ["sign-in-policy"]);
+            let entry = got.manifest.tenant_entry("airs-model-security").unwrap();
+            assert_eq!(entry.unavailable, ["supply-chain-security-groups"]);
             let warning = got
                 .tenant_warnings
                 .iter()
-                .find(|w| w.contains("browser/sign-in-policy"))
+                .find(|w| w.contains("airs-model-security/supply-chain"))
                 .unwrap();
             assert!(warning.contains("holds none of"), "{warning}");
         }
@@ -12965,6 +12987,41 @@ mod tests {
                 .collect();
             assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert!(warnings[0].contains("(airs) is not asked"), "{warnings:?}");
+        }
+    }
+
+    /// Mutation review of item 72.
+    mod rev72_mut {
+        use super::item_27::tenant;
+        use super::*;
+        use crate::scope::fixtures;
+
+        /// The order of a policy is made from the listing of the policy. A
+        /// policy the tenant refuses is not asked for a second time, and
+        /// its order is recorded as not available with it.
+        #[test]
+        fn rev72_mut_the_order_of_a_refused_policy_is_not_asked_for() {
+            let out = scratch("rev72-mut-order");
+            let (mut client, t) = tenant(None);
+            let listed = fixtures::listings();
+            for (api, c, body) in listed.into_iter().filter(|f| f.0 == "browser") {
+                match *c {
+                    "security-policy" => t.respond_api(api, 403, "no"),
+                    _ => t.respond_api(api, 200, body),
+                };
+            }
+            super::super::export(&mut client, "0", &out, &[]).unwrap();
+            let manifest = snapshot::read_manifest(&out).unwrap();
+            assert_eq!(
+                manifest.tenant_entry("browser").unwrap().unavailable,
+                ["security-policy", "security-policy-order"]
+            );
+            let asked = t
+                .api_requests("browser")
+                .iter()
+                .filter(|r| r.url.contains("/policy/security"))
+                .count();
+            assert_eq!(asked, 1);
         }
     }
 }

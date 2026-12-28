@@ -115,16 +115,31 @@ mislead.
   the lab tenant (47 of those added first, and 28 of the 47 settings,
   deployment, and mobile agent collections added last), so their content was
   checked against the API spec only.
-- The ZTNA Connector, Prisma Access Browser, Secure Agentless Access, and TLS
-  Protect Cloud will not be licensed on the lab tenant, so nothing of their
-  writes was ever sent. Their rules follow the specs and the vendor's
-  guides. Known gaps: scmuggler sends two ZTNA application deletes without
-  the 30 seconds the admin guide asks for (the plan says so); it cannot wait
-  out the browser's rate limit of 600 requests a minute; it never updates
-  the members of a browser user group and never renames a browser tag; it
-  never writes a browser application group that holds only catalog
-  applications, also one you made; and TLS Protect Cloud is export and diff
-  only, without approvers, conditions, recipients, and every other id.
+- No lab tenant has the ZTNA Connector, TLS Protect Cloud, AIRS model
+  security, or the applications and groups of Secure Agentless Access, so none
+  of their writes was ever sent. Their rules follow the specs and the vendor's
+  guides. scmuggler sends two ZTNA application deletes without the 30 seconds
+  the admin guide asks for (the plan says so), and a ZTNA connector it creates
+  still needs its virtual machine. Of TLS Protect Cloud the issuing templates
+  and the approval rules are only compared.
+- scmuggler cannot wait out the rate limit of Prisma Access Browser (600
+  requests a minute). It never writes a browser application group that holds
+  only catalog applications, also one you made. A browser rule that uses an
+  uploaded file (a logo, an icon, a PAC file, a license text) is written only
+  into the tenant it came from. The members of a browser user group were never
+  written on a lab tenant, because neither has browser users.
+- A DLP document type cannot be copied without its training files, and a DLP
+  EDM dataset cannot be created through the API at all. The credentials of a
+  red teaming target and the secret variables of an adapter are masked by the
+  API and come from `missing-secrets.yaml`; writes to red teaming were never
+  sent, because the license of the lab tenant had expired. Device Security
+  custom attributes could not be written on a lab tenant either (HTTP 403).
+- Two objects of one tenant-level collection that have the same name are kept
+  as `copy: 2` and so on in the order of their content. When one of them
+  changes, the numbers can change places, and an import then updates both. An
+  object that names one of them holds the number with the name. Where the API
+  names an object by its name alone (a Device Security site, group, or subnet,
+  for example), such an object is compared and not written.
 - Of Prisma SD-WAN, a site is created and updated and never deleted, and
   nothing of a single device (an element) is read. A site prefix filter
   could not be created on the lab tenant (every body that was tried was
@@ -148,10 +163,7 @@ mislead.
   kind the tenant does not serve costs three requests. A site that refuses
   a kind while others answer is named in a warning, and an export into a
   snapshot that holds config of that site there stops.
-- A browser policy rule is read with its scope and settings and is never
-  written; the single users of a scope are left out. A browser makes one
-  more request for every rule of its four policies, and the browser's rate
-  limit of 600 requests a minute is not waited out.
+- A browser makes one more request for every rule of its four policies.
 - A red teaming prompt is identified by its text, so two prompts with the
   same text in one prompt set make that file unreadable, and it is left out
   with a warning. A plan line shows the first 80 characters of a prompt.
@@ -159,10 +171,6 @@ mislead.
   of red teaming adapters, the scopes of browser policy rules with group
   names, and the network plan of each Prisma SD-WAN site with addresses.
   Keep it where you would keep the tenant's config.
-- A red teaming adapter's script and the free-form settings of a browser
-  policy rule (custom header values, extension configuration, enterprise
-  policy values, preferences) are not in a snapshot, so `diff` cannot show
-  a change in them.
 - A Cloud NGFW managed by Strata Cloud Manager is covered through the same
   API as an NGFW folder and was never run against a tenant. Its API spec has
   66 of the 157 collections; a folder that holds a Cloud NGFW may refuse the
@@ -171,10 +179,10 @@ mislead.
   managed natively in AWS or Azure (local rulestacks) or by Panorama is not
   covered. An entry of the folder listing with a serial number, a model, or
   the device-only flag is never taken for a folder, whatever its type.
-- Of the settings, deployment, and mobile agent collections, three are never
-  written at all, a bandwidth allocation is never deleted, the mobile user
-  infrastructure settings are only updated, and a mobile authentication setting is never created
-  (see [Settings
+- The mobile user infrastructure settings are only updated: a tenant has one
+  entry, which gets the settings of the snapshot and keeps its own name and
+  portal host name. A mobile authentication setting is never created (see
+  [Settings
 and other shapes](collections.md#settings-and-other-shapes)). A snapshot made before 2026-12-14 holds the id of a remote
   network inside each site, and `diff` shows such a site as modified until
   it is exported again.
@@ -249,8 +257,9 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   profile with a certificate or a second secret is not created, and a
   profile whose kind of authentication changes is not updated. A certificate is exported with its
   private key and created with it, which was tested on one lab tenant into
-  the same tenant; a certificate is never updated, and an export sends one
-  more request for each certificate. The
+  the same tenant; a certificate that differs is replaced under
+  its name by the same request, which keeps the old private key when the
+  snapshot holds none. An export sends one more request for each certificate. The
   round trip of the stored form was tested on one lab tenant for five kinds
   of object, into the same tenant; an import into another tenant was not.
   Secret fields are found by a list per collection.
@@ -292,7 +301,7 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - AI Security: see the limits at the end of [AI Security](tenant-level.md#ai-security).
 - Without `--snippet`, a predefined snippet is exported only when it is
   attached to an exported folder or to a folder above it, and an export of
-  the whole tenant reads every snippet you made, with 121 list requests for
+  the whole tenant reads every snippet you made, with 123 list requests for
   each, so a tenant with many custom snippets takes long to export.
   `--snippet` reads only the snippets it names.
 - `--snippet` was built against the fake transport and the model tenant and
@@ -479,7 +488,7 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - Rate limits of the API were not observed, also not with four requests at a
   time. Apart from the predefined regions, no listing on the lab tenant held
   more than 200 items, which is one page.
-- Six product APIs are built from their specs alone and were never checked
+- Four product APIs are built from their specs alone and were never checked
   against a tenant (see [Products built from the specs alone](tenant-level.md#products-built-from-the-specs-alone)). A failure of
   a list request to one of them, an HTTP 5xx or an unreadable answer
   included, leaves that part out of a new snapshot with a warning instead

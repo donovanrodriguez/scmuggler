@@ -32,6 +32,7 @@ use crate::reqwest_transport::ReqwestTransport;
 use crate::retry::RetryTransport;
 use crate::scope::{self, At, IdShape, Paging, Part, Reply, TenantApi, TenantCollection};
 use crate::trace::Traced;
+use std::collections::BTreeSet;
 use std::fmt;
 
 pub(crate) const BASE_URL: &str = "https://api.strata.paloaltonetworks.com";
@@ -233,6 +234,18 @@ pub struct Collection {
     /// `Some` with the reason when the API has no request that changes an
     /// object of the collection; `import` notes a changed object.
     pub no_update: Option<&'static str>,
+    /// Set when the API has no update request and one object per folder: an
+    /// update deletes the object and creates it again.
+    pub recreated: bool,
+    /// Set when an object is capacity that a delete frees.
+    pub takes_capacity: bool,
+    /// Set when a tenant has one entry under a name of its own: the entry
+    /// of each side is the same one, whatever its name.
+    pub one_entry: bool,
+    /// The first scmuggler version whose exports read this collection in
+    /// every folder. Before it they read it for the root folder alone, so
+    /// an older snapshot says nothing about any other folder.
+    pub everywhere_since: Option<(u32, u32)>,
     /// Why an object of the collection is never deleted, for the note.
     pub no_delete: Option<&'static str>,
     /// Why an object of the collection is never created, for the note.
@@ -450,6 +463,26 @@ impl Collection {
 
     const fn no_update(mut self, why: &'static str) -> Self {
         self.no_update = Some(why);
+        self
+    }
+
+    const fn one_entry(mut self) -> Self {
+        self.one_entry = true;
+        self
+    }
+
+    const fn takes_capacity(mut self) -> Self {
+        self.takes_capacity = true;
+        self
+    }
+
+    const fn recreated(mut self) -> Self {
+        self.recreated = true;
+        self
+    }
+
+    const fn everywhere_since(mut self, version: (u32, u32)) -> Self {
+        self.everywhere_since = Some(version);
         self
     }
 
@@ -1053,10 +1086,6 @@ const VIRTUAL_ROUTER_SECRETS: &[&str] = &[
     "protocol.rip.auth_profile.md5.key",
 ];
 
-const CERTIFICATES_NO_UPDATE: &str =
-    "the API has no request that changes a certificate; delete it in the tenant and run the \
-     import again to replace it";
-
 /// How an object with a private key is exported and imported: `POST
 /// <path>/<id><export>` with `format: pem` and a passphrase answers the
 /// PEM text under `answer`, with an encrypted key block when the object
@@ -1223,6 +1252,10 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         keyed: None,
         new_secret: None,
         no_update: None,
+        recreated: false,
+        takes_capacity: false,
+        one_entry: false,
+        everywhere_since: None,
         no_delete: None,
         no_create: None,
         server_kept: &[],
@@ -1310,18 +1343,12 @@ const INFRASTRUCTURE_SENDS: &[(&str, &str)] = &[
 /// listing shows the change; a `POST` under the name of an allocation that
 /// exists is refused. The delete (a query with the name and the SPN names,
 /// spec only) was never sent.
-const BANDWIDTH_NO_DELETE: &str =
-    "removing an allocation removes the remote network capacity of its region, so it is made \
-     by hand";
 /// The mobile user infrastructure settings: one entry that the tenant has
 /// once Mobile Users is set up. Seen live on 2026-12-24: `PUT
 /// <path>?folder=Mobile Users` with the listed entry without `id` and
 /// `folder` answers 200 with the stored object.
 const ONE_PER_TENANT: &str =
     "a tenant has one such entry, which exists once Mobile Users is set up, so it is only updated";
-const NO_UPDATE: &str = "the API has no update request for it (seen live: HTTP 403); delete \
-     it in the tenant and run the import again to replace it";
-
 const REMOTE_NETWORKS: &[&str] = &["Remote Networks"];
 const SERVICE_CONNECTIONS: &[&str] = &["Service Connections"];
 const MOBILE_USERS: &[&str] = &["Mobile Users"];
@@ -1434,8 +1461,7 @@ pub const EXPORT_PATHS: &[Collection] = &[
     collection("schedules", "/config/objects/v1/schedules"),
     collection("certificates", "/config/identity/v1/certificates")
         .secrets(&["private_key", "passphrase"])
-        .keyed(CERTIFICATE_KEYS)
-        .no_update(CERTIFICATES_NO_UPDATE),
+        .keyed(CERTIFICATE_KEYS),
     collection(
         "certificate-profiles",
         "/config/identity/v1/certificate-profiles",
@@ -2055,7 +2081,7 @@ pub const SHAPED_PATHS: &[Collection] = &[
     // stored form, with an id), a second `POST` answers "Object already
     // exists", `PUT <path>` and `PUT <path>/<id>` answer 403, and `DELETE
     // <path>/<id>` deletes them.
-    .no_update(NO_UPDATE),
+    .recreated(),
     device_setting(
         "authentication-settings",
         "/config/device/v1/authentication-settings",
@@ -2108,12 +2134,20 @@ pub const SHAPED_PATHS: &[Collection] = &[
         "device-context-segments",
         "/config/objects/v1/device-context-segments",
     )
-    .bound_to(ROOT),
+    .by_listed_folder_name()
+    // Listed by folder with inheritance (seen live); `location` is the
+    // folder again and `type` says that it is one.
+    .strip(&["location", "type"])
+    .everywhere_since((0, 4)),
     collection(
         "device-context-segment-association",
         "/config/device/v1/device-context-segment-association",
     )
-    .bound_to(ROOT),
+    .by_listed_folder_name()
+    // Listed by folder with inheritance (seen live); `location` is the
+    // folder again and `type` says that it is one.
+    .strip(&["location", "type"])
+    .everywhere_since((0, 4)),
     collection("auto-vpn-clusters", "/config/network/v1/auto-vpn-clusters")
         .bound_to(ROOT)
         .folder_in(FolderIn::Nowhere)
@@ -2157,8 +2191,9 @@ pub const SHAPED_PATHS: &[Collection] = &[
     // Seen live on 2026-12-24: an update without `spn_name_list` answers
     // HTTP 400 (`spn_name_list is required when update by region`). The
     // names are the server's, so an update sends the tenant's list.
+    // A delete names them too (seen live on 2026-12-25).
     .server_kept(&["spn_name_list"])
-    .no_delete(BANDWIDTH_NO_DELETE),
+    .takes_capacity(),
     collection("remote-networks", "/config/deployment/v1/remote-networks")
         .bound_to(REMOTE_NETWORKS)
         .strip(&["details"])
@@ -2230,6 +2265,10 @@ pub const SHAPED_PATHS: &[Collection] = &[
         &["tls-service-profiles"],
     )])
     .by_name()
+    // The name is the tenant's portal host name, so the entries of two
+    // tenants are one, and an update leaves the tenant's portal as it is.
+    .one_entry()
+    .server_kept(&["portal_hostname"])
     .no_create(ONE_PER_TENANT)
     .no_delete(ONE_PER_TENANT),
     mobile_agent(
@@ -2557,6 +2596,8 @@ pub enum ClientError {
     /// It can leave the object behind without its key (seen live for a
     /// certificate), so the outcome is not known.
     KeyRefused(Box<ClientError>),
+    /// The settings were deleted to be created again, and the create failed.
+    NotReplaced(Box<ClientError>),
     /// A read request that was not sent, because the run was asked to
     /// stop (`interrupt::Interrupt`).
     Interrupted {
@@ -2615,6 +2656,11 @@ impl fmt::Display for ClientError {
                  header, and the config file has no `region` for this tenant"
             )?,
             ClientError::BadArgument(msg) => write!(f, "request not sent: {msg}")?,
+            ClientError::NotReplaced(inner) => write!(
+                f,
+                "{inner}; the old settings were deleted first, so the tenant has none now (run \
+                 the import again to create them)"
+            )?,
             ClientError::KeyRefused(inner) => write!(
                 f,
                 "{inner}. The API can leave the object behind without its private key when it \
@@ -2669,7 +2715,7 @@ impl ClientError {
             ClientError::InvalidJson { method, .. } if *method != Method::Get => {
                 WriteOutcome::Applied
             }
-            ClientError::KeyRefused(_) => WriteOutcome::Unknown,
+            ClientError::KeyRefused(_) | ClientError::NotReplaced(_) => WriteOutcome::Unknown,
             _ => WriteOutcome::NotApplied,
         }
     }
@@ -3711,6 +3757,25 @@ impl ScmClient {
         if collection.address != Address::Id {
             return Err(no_request(collection, "update by id"));
         }
+        // An import under a name the folder has replaces the certificate
+        // in place: it keeps its id and what names it, a key in the request
+        // is added, and without one the old key stays (seen live).
+        if let Some(keyed) = collection.keyed {
+            self.may_send(collection, object)?;
+            let body = write_body_in(collection, container, object)?;
+            return self.import_keyed(collection, keyed, &body);
+        }
+        if collection.recreated {
+            self.may_send(collection, object)?;
+            write_body_in(collection, container, object)?;
+            self.delete(collection, id)?;
+            return self.create_in(collection, container, object).map_err(|e| {
+                match e.write_outcome() {
+                    WriteOutcome::Applied => e,
+                    _ => ClientError::NotReplaced(Box::new(e)),
+                }
+            });
+        }
         // A made secret belongs to a new object alone.
         if let Some(key) = collection.new_secret {
             if object
@@ -3785,7 +3850,24 @@ impl ScmClient {
             ));
         }
         named(Some(name))?;
-        let query = [("name", name), ("folder", folder)];
+        let mut query = vec![("name", name.to_string())];
+        if collection.folder_in == FolderIn::Query || collection.server_kept.is_empty() {
+            query.push(("folder", folder.to_string()));
+        }
+        // What the server keeps with the object goes into the request, as
+        // the tenant lists it now.
+        if !collection.server_kept.is_empty() {
+            let listed = self.list_collection(collection, folder)?;
+            let own = listed
+                .iter()
+                .find(|v| v.get("name").and_then(Value::as_str) == Some(name));
+            for key in collection.server_kept {
+                let held = own.and_then(|v| v.get(key)?.as_array());
+                let texts = held.into_iter().flatten().filter_map(Value::as_str);
+                query.push((key, texts.collect::<Vec<_>>().join(",")));
+            }
+        }
+        let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
         self.send(Method::Delete, collection.path, &query, None)?;
         Ok(())
     }
@@ -4923,6 +5005,18 @@ impl ScmClient {
         tenant_body(c, body, true)?;
         let path = placed(api, c, c.create_path, parent)?;
         let mut body = body.clone();
+        let mut path = kinded(c, &path, Some(&mut body), "")?;
+        if let (Some(key), Some(fields)) = (c.path_name, body.as_object_mut()) {
+            let named = fields.remove(key);
+            let named = named.as_ref().and_then(Value::as_str).unwrap_or("");
+            if named.trim().is_empty() || !scope::is_path_name(named) {
+                return Err(ClientError::BadArgument(format!(
+                    "a {} names no usable `{key}`",
+                    c.noun
+                )));
+            }
+            path = path.replace(scope::NAMED, &crate::http::percent_encode(named));
+        }
         if let Some(fields) = body.as_object_mut() {
             for key in c.create_nulls {
                 fields.entry(key.to_string()).or_insert(Value::Null);
@@ -4951,10 +5045,61 @@ impl ScmClient {
         let sent = wrapped(c, body);
         let headers = self.headers_of(api, c)?;
         let base = api.base_url;
+        let trained = c.upload.is_some_and(|u| u.training.is_some());
+        // What is there before the create is never cleaned up after it.
+        let before = match trained {
+            true => self.ids_of(api, c, parent)?,
+            false => BTreeSet::new(),
+        };
         self.uploading = c.upload;
-        let resp = self.send_with(base, Method::Post, &path, &[], Some(&sent), &headers);
+        let method = method_of(c.create_verb);
+        let resp = self.send_with(base, method, &path, c.write_query, Some(&sent), &headers);
         self.uploading = None;
-        tenant_reply(c, c.create_reply, Method::Post, &path, &resp?)
+        if trained && matches!(&resp, Err(ClientError::Status { status: 400, .. })) {
+            self.drop_half_made(api, c, parent, &sent, &before);
+        }
+        tenant_reply(c, c.create_reply, method, &path, &resp?)
+    }
+
+    /// Deletes the object that a refused create with training files left
+    /// behind: the DLP API answers HTTP 400 for a file it cannot use and
+    /// keeps the document type, untrained (seen live), and the next run
+    /// would take it for the snapshot's. Only one object of that name that
+    /// was not there right before the create (`before`) is deleted. A
+    /// failure here changes nothing about the refusal that is reported.
+    fn drop_half_made(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        parent: Option<&str>,
+        sent: &Value,
+        before: &BTreeSet<String>,
+    ) {
+        let Some(name) = c.key_of(sent) else { return };
+        let Ok(listed) = self.list_tenant_in(api, c, parent) else {
+            return;
+        };
+        let new: Vec<&str> = listed
+            .iter()
+            .filter(|v| !c.is_locked(v) && c.key_of(v).as_deref() == Some(name.as_str()))
+            .filter_map(|v| v.get(c.id_key)?.as_str())
+            .filter(|id| !before.contains(*id))
+            .collect();
+        if let [id] = new.as_slice() {
+            let _ = self.tenant_delete_in(api, c, parent, id, &name);
+        }
+    }
+
+    /// The ids of the objects a tenant-level collection holds now.
+    fn ids_of(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        parent: Option<&str>,
+    ) -> Result<BTreeSet<String>, ClientError> {
+        let listed = self.list_tenant_in(api, c, parent)?;
+        let ids = listed.iter().filter_map(|v| v.get(c.id_key)?.as_str());
+        Ok(ids.map(str::to_string).collect())
     }
 
     /// Turns the secrets of a tenant-level body that are in the plain form
@@ -4968,6 +5113,21 @@ impl ScmClient {
             given = true;
             Some(Value::from(text))
         });
+        let mut urls = Vec::new();
+        c.each_secret_url(body, &mut |url| {
+            let text = crate::snapshot::plain_text(&Value::from(url))?;
+            urls.push(text.clone());
+            Some(text)
+        });
+        if !urls.is_empty() {
+            let mut held = json::Map::new();
+            let urls = urls.into_iter().map(Value::from).collect();
+            held.insert("url".to_string(), Value::Array(urls));
+            self.also_hidden.extend(crate::snapshot::secrets_to_hide(
+                &Value::Object(held),
+                &["url"],
+            ));
+        }
         // The texts, and the credential parts of a URL among them.
         if given {
             self.also_hidden
@@ -5114,10 +5274,42 @@ impl ScmClient {
         tenant_body(c, body, false)?;
         let update_path = placed(api, c, c.update_path, parent)?;
         let list_path = placed(api, c, c.list_path, parent)?;
-        let (path, query, extra) = addressed(c, c.update_at, &update_path, id, name)?;
         let mut body = body.clone();
+        let update_path = kinded(c, &update_path, Some(&mut body), name)?;
+        let (path, query, extra) = addressed(c, c.update_at, &update_path, id, name)?;
         if let (Some(extra), Some(fields)) = (extra, body.as_object_mut()) {
             fields.extend(extra);
+        }
+        if let (Some(key), Some(parent), Some(fields)) =
+            (c.parent_in_body, parent, body.as_object_mut())
+        {
+            fields.insert(key.to_string(), Value::from(parent));
+        }
+        if !c.carried.is_empty() {
+            let listed = self.list_tenant_in(api, c, parent)?;
+            let own = listed.iter().find(|v| {
+                c.paging == Some(scope::Paging::Object)
+                    || v.get(c.id_key).and_then(Value::as_str) == Some(id)
+            });
+            let Some(own) = own else {
+                return Err(ClientError::BadArgument(format!(
+                    "the tenant no longer lists this {}, and the request needs its `{}`",
+                    c.noun,
+                    c.carried.join("`, `")
+                )));
+            };
+            if let Some(fields) = body.as_object_mut() {
+                for key in c.carried {
+                    if let Some(value) = own.get(key) {
+                        // Serial numbers of firewalls, for one: no server
+                        // answer that quotes them may show them.
+                        let texts = value.as_array().into_iter().flatten();
+                        self.also_hidden
+                            .extend(texts.filter_map(Value::as_str).map(str::to_string));
+                        fields.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
         }
         let mut headers: Vec<(&str, String)> = self.headers_of(api, c)?;
         if let Some(key) = c.body_etag {
@@ -5176,12 +5368,10 @@ impl ScmClient {
             };
             headers.push((header, tag));
         }
-        let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let method = match c.update_verb {
-            scope::Verb::Put => Method::Put,
-            scope::Verb::Patch => Method::Patch,
-        };
-        self.uploading = c.upload;
+        let mut query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        query.extend(c.write_query);
+        let method = method_of(c.update_verb);
+        self.uploading = c.upload.filter(|u| u.training.is_none());
         let resp = self.send_with(api.base_url, method, &path, &query, Some(&sent), &headers);
         self.uploading = None;
         tenant_reply(c, c.update_reply, method, &path, &resp?)
@@ -5218,6 +5408,14 @@ impl ScmClient {
             return Err(never(api, c, "deletes"));
         }
         let delete_path = placed(api, c, c.delete_path, parent)?;
+        let delete_path = kinded(c, &delete_path, None, name)?;
+        if let Some(body_of) = c.delete_put {
+            let body = body_of(id_segment(c, id)?);
+            let headers = self.headers_of(api, c)?;
+            let base = api.base_url;
+            self.send_with(base, Method::Put, &delete_path, &[], Some(&body), &headers)?;
+            return Ok(());
+        }
         let (path, query, body) = addressed(c, c.delete_at, &delete_path, id, name)?;
         let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let body = body.map(Value::Object);
@@ -5663,8 +5861,15 @@ fn tenant_body(c: &TenantCollection, body: &Value, create: bool) -> Result<(), C
 
 /// The refusal of a write a tenant-level collection never takes.
 fn never(api: &TenantApi, c: &TenantCollection, verb: &str) -> ClientError {
+    let article = match c
+        .noun
+        .starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U'])
+    {
+        true => "an",
+        false => "a",
+    };
     ClientError::BadArgument(format!(
-        "scmuggler never {verb} a {} of tenant {}",
+        "scmuggler never {verb} {article} {} of tenant {}",
         c.noun, api.name
     ))
 }
@@ -5702,15 +5907,91 @@ fn placed(
     }
 }
 
+fn method_of(verb: scope::Verb) -> Method {
+    match verb {
+        scope::Verb::Post => Method::Post,
+        scope::Verb::Put => Method::Put,
+        scope::Verb::Patch => Method::Patch,
+    }
+}
+
+/// `path` with the segment for the kind of object `body` is
+/// (`TenantCollection::kind`), or the object `name` when there is no body.
+/// The key goes out of a body whose request does not take it.
+fn kinded(
+    c: &TenantCollection,
+    path: &str,
+    body: Option<&mut Value>,
+    name: &str,
+) -> Result<String, ClientError> {
+    let Some(kind) = c.kind else {
+        return Ok(path.to_string());
+    };
+    let segment = kind.segment(body.as_deref(), name);
+    if let (false, Some(fields)) = (kind.sent, body.and_then(Value::as_object_mut)) {
+        fields.remove(kind.key);
+    }
+    if !path.contains(scope::KIND) {
+        return Ok(path.to_string());
+    }
+    let segment = segment.ok_or_else(|| {
+        ClientError::BadArgument(format!(
+            "a {} has a `{}` that no request path is known for",
+            c.noun, kind.key
+        ))
+    })?;
+    Ok(path.replace(scope::KIND, segment))
+}
+
 /// `body` as `multipart/form-data` (see `scope::Upload`): the content type
 /// with its boundary, and the bytes. The boundary is the digest of the
 /// parts, so no part holds it.
 fn form_of(upload: scope::Upload, body: &Value) -> Result<(String, Vec<u8>), String> {
-    let file = upload.text(body)?;
+    // Each part: its name line, its content type line, and its bytes.
+    let mut files: Vec<(String, String, Vec<u8>)> = Vec::new();
     let mut rest = body.clone();
-    let mut parts: Vec<(String, String, String)> = Vec::new();
+    let kind = format!("Content-Type: {}\r\n", upload.kind);
+    match upload.training {
+        Some(parts_of) => {
+            for part in parts_of(body) {
+                let given = body.get(scope::TRAINING).and_then(|files| files.get(part));
+                let told = |key: &str| given.and_then(|file| file.get(key)?.as_str());
+                let (Some(path), Some(digest)) = (told("path"), told("sha256")) else {
+                    return Err(format!("no training file is named for `{part}`"));
+                };
+                let file = training_file(path)?;
+                if file.path != path || file.digest != digest {
+                    return Err(format!(
+                        "{} changed since the plan was made",
+                        crate::text::printable(path)
+                    ));
+                }
+                let TrainingFile { name, bytes, .. } = file;
+                files.push((
+                    format!("name=\"{part}\"; filename=\"{name}\""),
+                    kind.clone(),
+                    bytes,
+                ));
+                if let Some(fields) = rest.as_object_mut() {
+                    fields
+                        .entry("original_file_name".to_string())
+                        .or_insert_with(|| Value::from(name));
+                }
+            }
+        }
+        None => files.push((
+            format!(
+                "name=\"{}\"; filename=\"{}\"",
+                upload.file, upload.file_name
+            ),
+            kind,
+            upload.text(body)?.into_bytes(),
+        )),
+    }
+    let mut parts: Vec<(String, String, Vec<u8>)> = Vec::new();
     if let Some(fields) = rest.as_object_mut() {
         fields.remove(upload.from.split('.').next().unwrap_or_default());
+        fields.remove(scope::TRAINING);
         if let Some(key) = upload.named_by {
             fields
                 .entry(key.to_string())
@@ -5719,38 +6000,102 @@ fn form_of(upload: scope::Upload, body: &Value) -> Result<(String, Vec<u8>), Str
         match upload.json {
             Some(part) => {
                 let json = "Content-Type: application/json\r\n".to_string();
-                parts.push((format!("name=\"{part}\""), json, rest.to_string()));
+                let text = rest.to_string().into_bytes();
+                parts.push((format!("name=\"{part}\""), json, text));
             }
             None => {
                 for (key, value) in fields.iter() {
                     if let Some(text) = value.as_str() {
-                        parts.push((format!("name=\"{key}\""), String::new(), text.to_string()));
+                        let text = text.as_bytes().to_vec();
+                        parts.push((format!("name=\"{key}\""), String::new(), text));
                     }
                 }
             }
         }
     }
-    parts.push((
-        format!(
-            "name=\"{}\"; filename=\"{}\"",
-            upload.file, upload.file_name
-        ),
-        format!("Content-Type: {}\r\n", upload.kind),
-        file,
-    ));
-    let texts: Vec<&[u8]> = parts.iter().map(|(_, _, text)| text.as_bytes()).collect();
+    parts.append(&mut files);
+    let texts: Vec<&[u8]> = parts.iter().map(|(_, _, text)| text.as_slice()).collect();
     let boundary = crate::sha256::hex(&crate::sha256::sha256(&texts));
-    let mut form = String::new();
+    let mut form = Vec::new();
     for (name, kind, text) in &parts {
-        form.push_str(&format!(
-            "--{boundary}\r\nContent-Disposition: form-data; {name}\r\n{kind}\r\n{text}\r\n"
-        ));
+        form.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; {name}\r\n{kind}\r\n")
+                .as_bytes(),
+        );
+        form.extend_from_slice(text);
+        form.extend_from_slice(b"\r\n");
     }
-    form.push_str(&format!("--{boundary}--\r\n"));
-    Ok((
-        format!("multipart/form-data; boundary={boundary}"),
-        form.into_bytes(),
-    ))
+    form.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok((format!("multipart/form-data; boundary={boundary}"), form))
+}
+
+/// The largest training file that is sent.
+const MAX_TRAINING_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A training file as it is now: its real path (a link is followed once,
+/// here, so the plan names the file that is read), its bytes, and their
+/// digest, which the plan holds and the request is checked against.
+#[cfg_attr(test, derive(Debug))]
+pub struct TrainingFile {
+    pub path: String,
+    name: String,
+    bytes: Vec<u8>,
+    pub digest: String,
+}
+
+/// Reads the training file at `path`. The name goes into a header of the
+/// form, so one that could end the header is refused.
+pub fn training_file(path: &str) -> Result<TrainingFile, String> {
+    use std::io::Read;
+    let shown = crate::text::printable(path);
+    let cannot = |e: std::io::Error| format!("cannot read {shown}: {e}");
+    let real = std::fs::canonicalize(path).map_err(cannot)?;
+    let name = real.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.is_empty() || name.contains(|c: char| c == '"' || c == '\\' || c.is_control()) {
+        return Err(format!("{shown} is no file name a request can carry"));
+    }
+    let file = open_waiting_for_nobody(&real).map_err(cannot)?;
+    if !file.metadata().map_err(cannot)?.is_file() {
+        return Err(format!("{shown} is no regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_TRAINING_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(cannot)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_TRAINING_BYTES {
+        return Err(format!("{shown} is empty or larger than 64 MiB"));
+    }
+    let digest = crate::sha256::hex(&crate::sha256::sha256(&[bytes.as_slice()]));
+    Ok(TrainingFile {
+        path: real.to_str().unwrap_or_default().to_string(),
+        name: name.to_string(),
+        bytes,
+        digest,
+    })
+}
+
+/// Opens a file for reading without waiting for the writer of a FIFO
+/// (`O_NONBLOCK`). The numbers are those of the `libc` crate, as in
+/// `trace.rs`.
+pub fn open_waiting_for_nobody(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(0o4000);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(0x4);
+    }
+    open.open(path)
 }
 
 /// `body`, or an array of it for a collection whose writes send arrays.
@@ -5799,6 +6144,11 @@ fn addressed(
     match at {
         At::IdInPath => Ok((format!("{path}/{}", id_segment(c, id)?), Vec::new(), None)),
         At::Path => Ok((path.to_string(), Vec::new(), None)),
+        At::IdInQuery(param) => Ok((
+            path.to_string(),
+            vec![(param, id_segment(c, id)?.to_string())],
+            None,
+        )),
         At::NameInPath if !scope::is_path_name(name) => Err(ClientError::BadArgument(
             "a name of `.` or `..` cannot be a path segment".to_string(),
         )),
@@ -5817,6 +6167,7 @@ fn addressed(
             for (key, part) in parts {
                 let value = match part {
                     Part::Name => Value::from(usable_name()?),
+                    Part::Id => Value::from(id_segment(c, id)?),
                     Part::IdList => Value::Array(vec![Value::from(id_segment(c, id)?)]),
                     Part::NameList => Value::Array(vec![Value::from(usable_name()?)]),
                 };
@@ -5840,6 +6191,24 @@ fn tenant_reply(
     match reply {
         Reply::Ignored => Ok(None),
         Reply::Object => parse_object(method, path, resp).map(Some),
+        Reply::Results => {
+            let answer = parse_object(method, path, resp)?;
+            let results = answer.get("results").and_then(Value::as_array);
+            let failed = results.into_iter().flatten().any(|one| {
+                let error = one.get("error").is_some_and(|e| !matches!(e, Value::Null));
+                let status = one.get("status").and_then(Value::as_str);
+                error || status.is_some_and(|s| s.eq_ignore_ascii_case("error"))
+            });
+            match failed {
+                true => Err(ClientError::Status {
+                    method,
+                    path: path.to_string(),
+                    status: resp.status,
+                    body: resp.body_snippet_hiding(&[]),
+                }),
+                false => Ok(None),
+            }
+        }
         Reply::Under(key) => {
             let mut answer = parse_object(method, path, resp)?;
             match answer.get_mut(key).map(Value::take) {
@@ -8104,11 +8473,6 @@ mod tests {
                 "saas-tenant-restrictions has no delete by name request",
             ),
             (
-                c.update(of("url-admin-override"), ID, "Shared", &never)
-                    .map(|_| ()),
-                "url-admin-override has no update request",
-            ),
-            (
                 c.create(of("shared-infrastructure-settings"), "Shared", &never)
                     .map(|_| ()),
                 "shared-infrastructure-settings has no create request",
@@ -8119,8 +8483,8 @@ mod tests {
                 format!("request not sent: {why}")
             );
         }
-        // A certificate is created by its import request and never
-        // updated. An object without the PEM text, a key without its
+        // A certificate is created and replaced by its import request. An
+        // object without the PEM text, a key without its
         // passphrase, a key that is no PEM block, and a passphrase the API
         // would refuse are all stopped here.
         const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
@@ -8158,12 +8522,6 @@ mod tests {
             assert!(err.contains(why), "{err}");
             assert!(write_refusal(certs, "Shared", &cert).is_some());
         }
-        let whole = json!({"name": "a", "public_key": PEM});
-        let err = c.update(certs, ID, "Shared", &whole).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "request not sent: certificates has no update request"
-        );
         let placeholder = crate::snapshot::SECRET_PLACEHOLDER;
         for secret in [json!(placeholder), json!(null), json!("typed by hand")] {
             let user = json!({"name": "u", "password": secret});
@@ -10069,13 +10427,15 @@ mod tests {
             "tcp-settings",
             "update-schedule",
             "vpn-settings",
+            "device-context-segments",
+            "device-context-segment-association",
         ];
         let actual: Vec<&str> = all_collections()
             .filter(|c| c.listed_folder_name)
             .map(|c| c.name)
             .collect();
         assert_eq!(actual, expected);
-        assert_eq!(actual.len(), 68);
+        assert_eq!(actual.len(), 70);
     }
 
     #[test]
@@ -11690,14 +12050,14 @@ mod tests {
                 ("tcp-settings", Bare, single, Id, Body, any, false),
                 ("update-schedule", Bare, single, Id, Body, any, false),
                 ("vpn-settings", Bare, single, Id, Body, any, false),
-                ("device-context-segments", Paged, name, Id, Body, all, false),
+                ("device-context-segments", Paged, name, Id, Body, any, false),
                 (
                     "device-context-segment-association",
                     Paged,
                     name,
                     Id,
                     Body,
-                    all,
+                    any,
                     false,
                 ),
                 ("auto-vpn-clusters", Paged, name, Id, Nowhere, all, false),
@@ -11999,12 +12359,12 @@ mod tests {
             assert!(!networks.serves("Shared"));
             assert!(of("addresses").serves("anything"));
             let asked = |folder: &str| asked_in(folder).len();
-            assert_eq!(asked("x"), default_collections().count() - 24);
+            assert_eq!(asked("x"), default_collections().count() - 22);
             assert_eq!(asked("Mobile Users"), asked("x") + 11);
             assert_eq!(asked("Service Connections"), asked("x") + 4);
             assert_eq!(asked("Remote Networks"), asked("x") + 3);
             assert_eq!(asked("Shared"), asked("x") + 2);
-            assert_eq!(asked("All"), asked("x") + 4);
+            assert_eq!(asked("All"), asked("x") + 2);
         }
 
         /// A device setting answers HTTP 500 when `limit` and `offset` are
@@ -12354,7 +12714,9 @@ mod tests {
                 .filter(|c| !c.strip.is_empty())
                 .map(|c| (c.name, c.strip))
                 .collect();
-            let expected: [(&str, &[&str]); 2] = [
+            let expected: [(&str, &[&str]); 4] = [
+                ("device-context-segments", &["location", "type"]),
+                ("device-context-segment-association", &["location", "type"]),
                 ("remote-networks", &["details"]),
                 ("sites", &["members.id"]),
             ];
@@ -12488,22 +12850,41 @@ mod tests {
             }
         }
 
+        /// A create that answered 2xx was applied, whatever its body: the
+        /// report must not say that the tenant has no settings now.
+        #[test]
+        fn rev72_bug_an_unread_answer_to_the_second_create_is_no_loss() {
+            let t = FakeTransport::default();
+            let mut c = shaped_client(&t);
+            let settings = json!({"mode": {"transparent": {}}});
+            t.respond_shaped(200, "").respond_shaped(201, "");
+            let err = c
+                .update(of("url-admin-override"), ID, "Mid", &settings)
+                .unwrap_err();
+            assert_eq!(err.write_outcome(), WriteOutcome::Applied, "{err}");
+            assert!(!err.to_string().contains("has none now"), "{err}");
+        }
+
         /// The URL admin override settings are created and deleted by id
         /// and have no update, and the shared infrastructure settings send
         /// only the keys the request takes, the connector blocks under
         /// their hyphenated names (seen live on 2026-12-24).
         #[test]
-        fn the_override_settings_have_no_update_and_the_infrastructure_sends_its_own_keys() {
+        fn the_override_settings_are_made_again_and_the_infrastructure_sends_its_own_keys() {
             let t = FakeTransport::default();
             let mut c = shaped_client(&t);
             let uao = of("url-admin-override");
             let settings = json!({"mode": {"transparent": {}}});
             t.respond_shaped(201, r#"{"id": "x"}"#);
             c.create(uao, "Mid", &settings).unwrap();
+            // An update is a delete and a create.
+            t.respond_shaped(200, "")
+                .respond_shaped(201, r#"{"id": "y"}"#);
+            c.update(uao, ID, "Mid", &settings).unwrap();
+            t.respond_shaped(200, "").respond_shaped(400, "no");
             let err = c.update(uao, ID, "Mid", &settings).unwrap_err();
-            assert!(err.to_string().ends_with("has no update request"), "{err}");
-            t.respond_shaped(200, "");
-            c.delete(uao, ID).unwrap();
+            assert_eq!(err.write_outcome(), WriteOutcome::Unknown);
+            assert!(err.to_string().contains("the tenant has none now"), "{err}");
             let infra = of("shared-infrastructure-settings");
             let listed = json!({
                 "folder": "Shared",
@@ -12518,8 +12899,9 @@ mod tests {
             });
             t.respond_shaped(200, "{}");
             c.replace(infra, "Shared", &listed).unwrap();
-            let sent = t.shaped_requests();
-            assert_eq!(sent.len(), 3);
+            let mut sent = t.shaped_requests();
+            assert_eq!(sent.len(), 6);
+            sent.drain(2..5);
             assert_eq!(sent[0].method, Method::Post);
             assert_eq!(
                 body_text(&sent[0]),
@@ -12909,10 +13291,6 @@ mod tests {
             let err = c.create(infra, "Mobile Users", &o).unwrap_err();
             assert!(err.to_string().ends_with("has no create request"), "{err}");
             let err = c.delete_named(infra, "Mobile Users", "a").unwrap_err();
-            assert!(err.to_string().ends_with("has no delete request"), "{err}");
-            let err = c
-                .delete_named(of("bandwidth-allocations"), "Remote Networks", "a")
-                .unwrap_err();
             assert!(err.to_string().ends_with("has no delete request"), "{err}");
             assert!(t.all_requests().is_empty(), "not even a token request");
         }
@@ -13424,7 +13802,7 @@ mod tests {
                 }
             }
             let held = snippet_collections(&default_collections().collect::<Vec<_>>());
-            assert_eq!(held.len(), 121);
+            assert_eq!(held.len(), 123);
             assert_eq!(held.iter().filter(|c| c.ordered).count(), 10);
         }
 
@@ -13725,16 +14103,13 @@ mod tests {
             let t = FakeTransport::default();
             fixtures::queue_all(&t);
             let mut c = product_client(&t, 100);
-            for (name, _, body) in fixtures::PRODUCTS {
+            for (name, found, body) in fixtures::listings() {
                 let api = scope::api(name).unwrap();
-                let coll = api
-                    .collections
-                    .iter()
-                    .find(|c| fixtures::body(api.name, c.name) == *body)
-                    .unwrap();
+                let coll = api.collection(found).unwrap();
                 let parent = coll.within.map(|_| "7");
                 let items = c.list_tenant_in(api, coll, parent).unwrap();
-                assert!(!items.is_empty(), "{}/{}", api.name, coll.name);
+                let empty = body.contains("\"data\": []");
+                assert!(empty || !items.is_empty(), "{}/{}", api.name, coll.name);
             }
         }
 
@@ -14183,11 +14558,11 @@ mod tests {
             let any = json!({"name": "x"});
             let secret = json!({"destination": {"displayName": "s", "profileToken": "t"}});
             let errors = [
-                c.tenant_create(&DLP, of(&DLP, "document-types"), &any),
+                c.tenant_create(&DLP, of(&DLP, "ocr"), &any),
                 c.tenant_create(&DLP, of(&DLP, "edm-datasets"), &any),
                 c.tenant_create(&DLP, of(&DLP, "ocr"), &any),
-                c.tenant_update(&IOT, of(&IOT, "network-segments"), "s1", "x", &any),
-                c.tenant_update(&IOT, of(&IOT, "custom-attributes"), "a1", "x", &any),
+                c.tenant_update(&DLP, of(&DLP, "edm-datasets"), "s1", "x", &any),
+                c.tenant_update(&IOT, of(&IOT, "filters"), "a1", "x", &any),
                 c.tenant_create(
                     &LOG_FORWARDING,
                     of(&LOG_FORWARDING, "syslog-profiles"),
@@ -14208,7 +14583,7 @@ mod tests {
             }
             assert_eq!(
                 errors[0].to_string(),
-                "request not sent: scmuggler never creates a document type of tenant dlp"
+                "request not sent: scmuggler never creates an OCR setting of tenant dlp"
             );
             assert!(t.all_requests().is_empty());
         }
@@ -15446,13 +15821,113 @@ mod tests {
             assert_eq!(sent(&t), ["POST access_token", "GET profile", "DELETE 17"]);
         }
 
+        /// A URL with a credential that an export kept in the plain form
+        /// goes out as its text, also where the request wants the URL as
+        /// an object.
+        #[test]
+        fn rev72_bug_a_kept_url_of_a_browser_application_goes_out_as_its_text() {
+            let api = scope::api("browser").unwrap();
+            let apps = of(api, "applications");
+            let url = "https://user:example-secret-value@app.example.com/";
+            let item = json!({"name": "a", "type": "custom", "classification": "Sanctioned",
+                "tags": [], "urls": [(crate::snapshot::plain(url))]});
+            let body = apps.write_body(&item, &|_, _| None).unwrap();
+            let t = FakeTransport::default();
+            t.respond_api("browser", 201, r#"{"id": "x"}"#);
+            with_region(&t, 2).tenant_create(api, apps, &body).unwrap();
+            let sent = t.api_requests("browser").pop().unwrap();
+            let sent = json::parse_bytes(&sent.body).unwrap();
+            assert_eq!(sent["urls"], json!([{"url": url}]));
+        }
+
+        /// The docs say what the code does since item 72.
+        #[test]
+        fn rev72_bug_the_docs_say_what_is_written_now() {
+            let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let collections = one_line(include_str!("../docs/collections.md"));
+            let commands = one_line(include_str!("../docs/commands.md"));
+            let limitations = one_line(include_str!("../docs/limitations.md"));
+            let mut stale = Vec::new();
+            for (text, gone) in [
+                (
+                    &collections,
+                    "the API has no update request, so settings that differ get a `?` line",
+                ),
+                (
+                    &collections,
+                    "The device context segments are stored under `All` only",
+                ),
+                (&collections, "`saas-tenant-restrictions` (never written)"),
+                (
+                    &commands,
+                    "The API has no request that changes a certificate.",
+                ),
+                (
+                    &limitations,
+                    "Six product APIs are built from their specs alone",
+                ),
+                (
+                    &limitations,
+                    "policy values, preferences) are not in a snapshot",
+                ),
+            ] {
+                if text.contains(gone) {
+                    stale.push(gone);
+                }
+            }
+            assert!(stale.is_empty(), "{stale:#?}");
+        }
+
+        /// The spec requires the preview header on the members listing.
+        #[test]
+        fn rev72_bug_the_members_of_a_group_are_asked_with_the_preview_header() {
+            let api = scope::api("browser").unwrap();
+            let members = of(api, "user-group-members");
+            let t = FakeTransport::default();
+            t.respond_api(
+                "browser",
+                200,
+                r#"{"pageInfo": {"hasNextPage": false}, "data": []}"#,
+            );
+            with_region(&t, 2)
+                .list_tenant_in(api, members, Some("g1"))
+                .unwrap();
+            let asked = t.api_requests("browser").pop().unwrap();
+            let header = asked
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-prisma-browser-preview"));
+            assert_eq!(
+                header.map(|(_, value)| value.as_str()),
+                Some("user-group-members")
+            );
+        }
+
+        /// An adapter's PUT replaces the object, and the channel it is
+        /// reached through is neither kept in a snapshot nor carried over,
+        /// so an update takes it off the tenant's adapter.
+        #[test]
+        fn rev72_bug_an_adapter_update_does_not_drop_its_broker_channel() {
+            let api = scope::api("airs-red-teaming").unwrap();
+            let adapters = of(api, "adapters");
+            let listed = json!({"uuid": "u", "name": "a", "script_b64": "eA==",
+                "variables": [],
+                "network_broker_channel_uuid": "00000000-0000-4000-8000-000000000999"});
+            let kept = adapters.canonicalize(vec![listed]).remove(0);
+            assert!(
+                kept.get("network_broker_channel_uuid").is_some()
+                    || adapters.carried.contains(&"network_broker_channel_uuid"),
+                "{kept:?}"
+            );
+        }
+
         /// Seen live on 2026-12-15: the resolver lists no subnets as
         /// `"data": null` with a total of 0. A null with any other total,
         /// or without one, is still no listing.
         #[test]
         fn a_null_item_array_with_a_total_of_zero_is_an_empty_listing() {
             let api = &scope::ADNS;
-            let subnets = of(api, "connection-source-subnets");
+            let subnets = of(api, "connection-sources");
             let t = FakeTransport::default();
             t.respond_api(
                 "adns",
@@ -16938,6 +17413,537 @@ mod tests {
                     matches!(got, Err(ClientError::Pagination { .. })),
                     "{got:?}"
                 );
+            }
+        }
+    }
+
+    /// Mutation review of item 72: the requests of the new writes.
+    mod rev72_mut {
+        use super::*;
+        use crate::scope::{fixtures, AIRS_RED_TEAMING, BROWSER, DLP, IOT, TLS_PROTECT};
+        use crate::snapshot;
+
+        const ID: &str = "00000000-0000-4000-8000-0000000000aa";
+        const SEB: &str = "https://api.sase.paloaltonetworks.com/seb-api/v1";
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+
+        fn fresh(t: &FakeTransport) -> ScmClient {
+            t.respond(200, &token_body("tok-1", 900));
+            client(t, 200)
+        }
+
+        fn of(api: &'static TenantApi, name: &str) -> &'static TenantCollection {
+            api.collection(name).unwrap()
+        }
+
+        fn json_of(r: &Request) -> Value {
+            crate::json::parse_bytes(&r.body).unwrap()
+        }
+
+        fn line(r: &Request) -> String {
+            format!("{} {}", r.method, r.url)
+        }
+
+        /// The request body for the snapshot object `v`, whose references
+        /// all have the id `ID`.
+        fn body_of(c: &TenantCollection, v: &Value) -> Value {
+            c.write_body(v, &|_, _| Some((ID.to_string(), None)))
+                .unwrap()
+        }
+
+        fn bad_argument(result: Result<Value, ClientError>) -> String {
+            match result.unwrap_err() {
+                ClientError::BadArgument(msg) => msg,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// The type of an application is a part of its path and stays in
+        /// the body, and the URLs and tags go out in the request's form. A
+        /// type no path is known for is refused before anything is sent.
+        #[test]
+        fn rev72_mut_an_application_goes_to_the_path_of_its_type() {
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            let apps = of(&BROWSER, "applications");
+            let app = json!({"name": "a", "type": "non-web", "urls": ["https://a.example"],
+                "tags": ["example-tag"]});
+            t.respond_api("browser", 201, r#"{"id": "x"}"#);
+            c.tenant_create(&BROWSER, apps, &body_of(apps, &app))
+                .unwrap();
+            let odd = json!({"name": "a", "type": "other"});
+            let err = c.tenant_create(&BROWSER, apps, &odd).unwrap_err();
+            assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
+            let sent = t.api_requests("browser");
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                line(&sent[0]),
+                format!("POST {SEB}/applications/type/non-web")
+            );
+            assert_eq!(
+                json_of(&sent[0]),
+                json!({"name": "a", "type": "non-web", "tagIDs": [ID],
+                    "urls": [{"url": "https://a.example"}]})
+            );
+        }
+
+        /// A URL with a credential is in a snapshot in the plain form, and
+        /// the request holds the URL itself.
+        #[test]
+        fn rev72_mut_bug_an_application_url_with_a_credential_is_sent_as_the_url() {
+            let url = "https://svc:hunter2-long@intranet.example.com/";
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            let apps = of(&BROWSER, "applications");
+            let held = apps
+                .canonical_one_keeping(json!({"name": "a", "type": "custom", "urls": [url]}), true);
+            t.respond_api("browser", 201, r#"{"id": "x"}"#);
+            c.tenant_create(&BROWSER, apps, &body_of(apps, &held))
+                .unwrap();
+            let sent = json_of(&t.api_requests("browser")[0]);
+            assert_eq!(sent["urls"], json!([{"url": url}]));
+        }
+
+        /// The same for a URL that a rule of the access and data policy
+        /// applies to.
+        #[test]
+        fn rev72_mut_bug_a_rule_url_with_a_credential_is_sent_as_the_url() {
+            let url = "https://svc:hunter2-long@intranet.example.com/";
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            let policy = of(&BROWSER, "access-and-data-policy");
+            let held = policy.canonical_one_keeping(
+                json!({"name": "r", "type": "Rule",
+                    "applications": {"saas": {"specific": {"urls": [url]}}}}),
+                true,
+            );
+            t.respond_api("browser", 201, r#"{"id": "x"}"#);
+            c.tenant_create(&BROWSER, policy, &body_of(policy, &held))
+                .unwrap();
+            let sent = json_of(&t.api_requests("browser")[0]);
+            assert_eq!(
+                sent["applications"]["saas"]["specific"]["urls"],
+                json!([{"url": url}])
+            );
+        }
+
+        /// A text at a URL field that is no list goes out as the URL, and a
+        /// refusal that quotes only its password shows none of it.
+        #[test]
+        fn rev72_mut_a_url_with_a_credential_is_decoded_and_hidden_from_a_refusal() {
+            let url = "https://svc:hunter2-long@intranet.example.com/";
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            let apps = of(&BROWSER, "applications");
+            let held = apps.canonical_one_keeping(
+                json!({"name": "a", "type": "private", "primaryUrl": url}),
+                true,
+            );
+            t.respond_api("browser", 400, "the password hunter2-long is not allowed");
+            let err = c
+                .tenant_create(&BROWSER, apps, &body_of(apps, &held))
+                .unwrap_err();
+            assert_eq!(json_of(&t.api_requests("browser")[0])["primaryUrl"], url);
+            assert!(!err.to_string().contains("hunter2-long"), "{err}");
+        }
+
+        /// The settings that are deleted and created again are checked
+        /// before the delete, so a refusal leaves them in place.
+        #[test]
+        fn rev72_mut_nothing_is_deleted_for_settings_that_cannot_be_created() {
+            let uao = crate::client::collection_named("url-admin-override")
+                .unwrap()
+                .1;
+            let stored = json!({"mode": {"transparent": {}}, "password":
+                "-AQ==MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3OA=="});
+            let hidden = json!({"mode": {"transparent": {}},
+                "password": (snapshot::SECRET_PLACEHOLDER)});
+            for (settings, keeps) in [(&stored, false), (&hidden, false), (&hidden, true)] {
+                let t = FakeTransport::default();
+                let mut c = fresh(&t).with_stored_secrets(keeps);
+                // Answers for a client that sends it all the same.
+                t.respond_shaped(200, "").respond_shaped(201, "{}");
+                let err = c.update(uao, ID, "Mid", settings);
+                assert!(matches!(err, Err(ClientError::BadArgument(_))), "{err:?}");
+                assert!(t.shaped_requests().is_empty(), "{settings:?} {keeps}");
+            }
+        }
+
+        /// A certificate with its key is imported over the old one only by
+        /// a run that works with secrets.
+        #[test]
+        fn rev72_mut_a_certificate_key_is_not_sent_by_a_run_without_secrets() {
+            let certs = crate::client::collection_named("certificates").unwrap().1;
+            let object = json!({"name": "c", "public_key": PEM,
+                "private_key": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nBBBB\n-----END ENCRYPTED PRIVATE KEY-----",
+                "passphrase": (snapshot::key_passphrase(&[7; 12]))});
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond(200, r#"{"name": "c"}"#);
+            let msg = bad_argument(c.update(certs, ID, "Mid", &object));
+            assert!(msg.contains("stored secret"), "{msg}");
+            assert!(t.requests().is_empty(), "{:?}", t.requests());
+            let t = FakeTransport::default();
+            let mut c = fresh(&t).with_stored_secrets(true);
+            t.respond(200, r#"{"name": "c"}"#);
+            c.update(certs, ID, "Mid", &object).unwrap();
+            let sent = t.requests();
+            assert!(sent[1].url.ends_with("/certificates:import"));
+        }
+
+        /// The delete of a bandwidth allocation names what the tenant lists
+        /// for that allocation, all of it, and no folder.
+        #[test]
+        fn rev72_mut_a_bandwidth_delete_names_the_spns_of_its_own_allocation() {
+            let bandwidth = crate::client::collection_named("bandwidth-allocations")
+                .unwrap()
+                .1;
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_shaped(
+                200,
+                r#"{"data": [{"name": "x", "spn_name_list": ["spn-x"]},
+                    {"name": "y", "spn_name_list": ["spn-1", "spn-2"]}],
+                    "limit": 200, "offset": 0, "total": 2}"#,
+            )
+            .respond_shaped(200, "");
+            c.delete_named(bandwidth, "Remote Networks", "y").unwrap();
+            let sent = t.shaped_requests();
+            assert_eq!(sent[1].method, Method::Delete);
+            let query = sent[1].url.split_once('?').unwrap().1;
+            assert_eq!(query, "name=y&spn_name_list=spn-1%2Cspn-2");
+        }
+
+        /// The tag a value belongs to is one segment of the path, whatever
+        /// its name, and a name that is no segment is refused.
+        #[test]
+        fn rev72_mut_a_tag_value_goes_below_its_encoded_tag() {
+            let values = of(&TLS_PROTECT, "tag-values");
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_api("tls-protect", 201, "");
+            c.tenant_create(
+                &TLS_PROTECT,
+                values,
+                &json!({"tag": "a/b c", "values": ["v"]}),
+            )
+            .unwrap();
+            let sent = t.api_requests("tls-protect");
+            assert!(
+                sent[0].url.ends_with("/ngts/v1/tags/a%2Fb%20c/values"),
+                "{}",
+                sent[0].url
+            );
+            assert_eq!(json_of(&sent[0]), json!({"values": ["v"]}));
+            for tag in [".", ".."] {
+                let body = json!({"tag": tag, "values": ["v"]});
+                let err = c.tenant_create(&TLS_PROTECT, values, &body).unwrap_err();
+                assert!(
+                    err.to_string().contains("names no usable `tag`"),
+                    "{tag}: {err}"
+                );
+            }
+            assert_eq!(t.api_requests("tls-protect").len(), 1);
+        }
+
+        /// A value that names no tag has no path, and the refusal the client
+        /// has for it is what comes back.
+        #[test]
+        fn rev72_mut_bug_a_tag_value_without_a_tag_is_refused() {
+            let values = of(&TLS_PROTECT, "tag-values");
+            for body in [
+                json!({"values": ["v"]}),
+                json!({"tag": "", "values": ["v"]}),
+            ] {
+                let t = FakeTransport::default();
+                let mut c = fresh(&t);
+                t.respond_api("tls-protect", 201, "");
+                let result = c.tenant_create(&TLS_PROTECT, values, &body);
+                let sent: Vec<String> = t.api_requests("tls-protect").iter().map(line).collect();
+                assert!(
+                    matches!(result, Err(ClientError::BadArgument(_))),
+                    "{result:?} {sent:?}"
+                );
+                assert!(sent.is_empty(), "{sent:?}");
+            }
+        }
+
+        /// A target is written without the check that it can be reached, by
+        /// a create and by an update.
+        #[test]
+        fn rev72_mut_a_target_is_written_without_a_check() {
+            let targets = of(&AIRS_RED_TEAMING, "targets");
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            let answer = r#"{"uuid": "x", "name": "t"}"#;
+            t.respond_api("airs-red-teaming", 201, answer).respond_api(
+                "airs-red-teaming",
+                200,
+                answer,
+            );
+            let body = json!({"name": "t"});
+            c.tenant_create(&AIRS_RED_TEAMING, targets, &body).unwrap();
+            c.tenant_update(&AIRS_RED_TEAMING, targets, ID, "t", &body)
+                .unwrap();
+            let base = "https://api.sase.paloaltonetworks.com/ai-red-teaming/mgmt-plane/v1/target";
+            let sent: Vec<String> = t
+                .api_requests("airs-red-teaming")
+                .iter()
+                .map(line)
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    format!("POST {base}?validate=false"),
+                    format!("PUT {base}/{ID}?validate=false"),
+                ]
+            );
+        }
+
+        fn half_made(listing: &str) -> Vec<String> {
+            let dir = crate::scratch::Scratch::new("rev72-mut-half");
+            std::fs::create_dir_all(&*dir).unwrap();
+            let file = dir.join("a.txt");
+            std::fs::write(&file, "text").unwrap();
+            let read = training_file(&file.display().to_string()).unwrap();
+            let types = of(&DLP, "document-types");
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            // What the tenant holds before the create.
+            let none = r#"{"content": [], "number": 0, "size": 50, "total_elements": 0}"#;
+            t.respond_api("dlp", 200, none)
+                .respond_api("dlp", 400, "too short")
+                .respond_api("dlp", 200, listing)
+                .respond_api("dlp", 204, "");
+            let body = json!({"name": "d", "detection_technique": "document_fingerprint",
+                "training_files": {"file": {"path": (read.path.as_str()), "sha256": (read.digest.as_str())}}});
+            let err = c.tenant_create(&DLP, types, &body).unwrap_err();
+            assert!(
+                matches!(err, ClientError::Status { status: 400, .. }),
+                "{err:?}"
+            );
+            t.api_requests("dlp").iter().map(line).collect()
+        }
+
+        /// After a refused training file the half-made type goes, and only
+        /// when the tenant holds exactly one of that name that can be
+        /// written.
+        #[test]
+        fn rev72_mut_only_the_one_half_made_document_type_is_deleted() {
+            let page = |items: &str, n: usize| {
+                format!(
+                    r#"{{"content": [{items}], "number": 0, "size": 50, "total_elements": {n}}}"#
+                )
+            };
+            let own = r#"{"id": "7", "name": "d", "type": "custom"}"#;
+            let twin = r#"{"id": "8", "name": "d", "type": "custom"}"#;
+            let shipped = r#"{"id": "9", "name": "d", "type": "predefined"}"#;
+            let other = r#"{"id": "6", "name": "e", "type": "custom"}"#;
+            let sent = half_made(&page(&format!("{other}, {shipped}, {own}"), 3));
+            assert_eq!(sent.len(), 4, "{sent:?}");
+            assert_eq!(
+                sent[3],
+                "DELETE https://api.dlp.paloaltonetworks.com/v2/api/document-types/7"
+            );
+            for listing in [
+                page(&format!("{own}, {twin}"), 2),
+                page(shipped, 1),
+                page(other, 1),
+            ] {
+                let sent = half_made(&listing);
+                assert_eq!(sent.len(), 3, "{listing}: {sent:?}");
+            }
+        }
+
+        /// The firewalls of the segment that is changed are read from the
+        /// tenant and sent back, not the ones of another segment.
+        #[test]
+        fn rev72_mut_a_segment_update_carries_its_own_firewalls() {
+            let segments = of(&IOT, "network-segments");
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_api(
+                "iot",
+                200,
+                r#"{"networkSegments": [
+                    {"segmentId": "s1", "name": "a", "firewallsList": ["f1"]},
+                    {"segmentId": "s2", "name": "b", "firewallsList": ["f2"]}], "total": 2}"#,
+            )
+            .respond_api("iot", 200, "{}");
+            c.tenant_update(&IOT, segments, "s2", "b", &json!({"name": "b"}))
+                .unwrap();
+            let sent = t.api_requests("iot");
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[1].method, Method::Put);
+            assert_eq!(
+                json_of(&sent[1]),
+                json!([{"name": "b", "segmentId": "s2", "firewallsList": ["f2"]}])
+            );
+        }
+
+        /// The recipients of the expiration notices are the tenant's, and
+        /// the one settings object has no id to find it by.
+        #[test]
+        fn rev72_mut_the_notices_carry_the_recipients_of_the_tenant() {
+            let notices = of(&TLS_PROTECT, "expiration-notifications");
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_api(
+                "tls-protect",
+                200,
+                r#"{"enabled": true, "additionalRecipients": [{"id": "p"}]}"#,
+            )
+            .respond_api("tls-protect", 200, "");
+            c.tenant_update(
+                &TLS_PROTECT,
+                notices,
+                "",
+                "settings",
+                &json!({"enabled": false}),
+            )
+            .unwrap();
+            assert_eq!(
+                json_of(&t.api_requests("tls-protect")[1]),
+                json!({"enabled": false, "additionalRecipients": [{"id": "p"}]})
+            );
+        }
+
+        /// The update of a document type is JSON without a file.
+        #[test]
+        fn rev72_mut_the_update_of_a_document_type_is_json() {
+            let types = of(&DLP, "document-types");
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_api("dlp", 200, r#"{"id": "7", "name": "d"}"#);
+            let body = json!({"name": "d", "description": "x"});
+            c.tenant_update(&DLP, types, "7", "d", &body).unwrap();
+            let sent = t.api_requests("dlp");
+            assert_eq!(
+                sent[0].header_value("Content-Type"),
+                Some("application/json")
+            );
+            assert_eq!(json_of(&sent[0]), body);
+        }
+
+        /// A delete finds the path of the kind in the key of the object, a
+        /// member goes with a PUT to its group, and a custom attribute is
+        /// named by its id in the query.
+        #[test]
+        fn rev72_mut_the_three_new_forms_of_a_delete() {
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_api("browser", 204, "")
+                .respond_api("browser", 204, "")
+                .respond_api("browser", 200, "")
+                .respond_api("iot", 200, "");
+            let policy = of(&BROWSER, "security-policy");
+            for name in ["a (Rule)", "b (Section) (copy 2)"] {
+                c.tenant_delete(&BROWSER, policy, ID, name).unwrap();
+            }
+            let members = of(&BROWSER, "user-group-members");
+            let group = "00000000-0000-4000-8000-0000000000bb";
+            c.tenant_delete_in(&BROWSER, members, Some(group), ID, "p@example.com (g)")
+                .unwrap();
+            let attributes = of(&IOT, "custom-attributes");
+            c.tenant_delete(&IOT, attributes, "a1", "owner").unwrap();
+            let sent = t.api_requests("browser");
+            assert_eq!(
+                sent.iter().map(line).collect::<Vec<_>>(),
+                [
+                    format!("DELETE {SEB}/policy/security/rules/{ID}"),
+                    format!("DELETE {SEB}/policy/security/sections/{ID}"),
+                    format!("PUT {SEB}/user-groups/{group}"),
+                ]
+            );
+            assert_eq!(
+                json_of(&sent[2]),
+                json!({"users": [{"userId": ID, "action": "remove"}]})
+            );
+            assert_eq!(
+                line(&t.api_requests("iot")[0]),
+                "DELETE https://api.strata.paloaltonetworks.com/iot/pub/v1/customAttribute\
+                 ?customAttributeId=a1"
+            );
+        }
+
+        /// An update names the object by its id in the body where the
+        /// request wants it there.
+        #[test]
+        fn rev72_mut_a_custom_attribute_is_updated_by_the_id_in_its_body() {
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_api("iot", 200, "");
+            let attributes = of(&IOT, "custom-attributes");
+            let body = json!({"customAttributeName": "owner"});
+            c.tenant_update(&IOT, attributes, "a1", "owner", &body)
+                .unwrap();
+            assert_eq!(
+                json_of(&t.api_requests("iot")[0]),
+                json!({"customAttributeName": "owner", "customAttributeId": "a1"})
+            );
+        }
+
+        /// The refusal of a write that is never made reads as a sentence.
+        #[test]
+        fn rev72_mut_a_refused_write_has_the_article_of_its_noun() {
+            let said = |api, name| never(api, of(api, name), "deletes").to_string();
+            assert!(said(&TLS_PROTECT, "expiration-notifications")
+                .contains("never deletes an expiration notification configuration"));
+            assert!(said(&TLS_PROTECT, "tag-values").contains("never deletes a tag value"));
+        }
+
+        /// What a training file must be: a regular file that holds
+        /// something, of at most 64 MiB, under a name that cannot leave the
+        /// header line it goes into.
+        #[test]
+        fn rev72_mut_a_training_file_is_checked_before_it_is_read() {
+            let dir = crate::scratch::Scratch::new("rev72-mut-training");
+            std::fs::create_dir_all(&*dir).unwrap();
+            let write = |name: &str, text: &str| {
+                let path = dir.join(name);
+                std::fs::write(&path, text).unwrap();
+                path.display().to_string()
+            };
+            let read = training_file(&write("a b.txt", "text")).unwrap();
+            assert_eq!(
+                (read.name.as_str(), read.bytes),
+                ("a b.txt", b"text".to_vec())
+            );
+            let why = |path: &str| training_file(path).unwrap_err();
+            assert!(why(&write("empty.txt", "")).contains("is empty"));
+            assert!(why(&dir.join("none").display().to_string()).starts_with("cannot read"));
+            #[cfg(unix)]
+            for name in ["a\"b", "a\\b", "a\nb"] {
+                let said = why(&write(name, "text"));
+                assert!(said.contains("no file name a request can carry"), "{said}");
+            }
+            let below = dir.join("folder");
+            std::fs::create_dir(&below).unwrap();
+            assert!(why(&below.display().to_string()).contains("no regular file"));
+            let big = write("big", "");
+            let file = std::fs::File::options().write(true).open(&big).unwrap();
+            file.set_len(MAX_TRAINING_BYTES + 1).unwrap();
+            assert!(why(&big).contains("larger than 64 MiB"));
+        }
+
+        /// The fixtures and the registry agree on which listing is used a
+        /// second time.
+        #[test]
+        fn rev72_mut_a_collection_that_reuses_a_listing_comes_after_it() {
+            for api in scope::TENANT_APIS {
+                for (i, c) in api.collections.iter().enumerate() {
+                    let Some(of) = c.reuse else { continue };
+                    let at = api.collections.iter().position(|d| d.name == of);
+                    assert!(at.is_some_and(|at| at < i), "{}/{}", api.name, c.name);
+                    assert_eq!(
+                        api.collections[at.unwrap()].list_path,
+                        c.list_path,
+                        "{}/{}",
+                        api.name,
+                        c.name
+                    );
+                    assert!(fixtures::has_file(api.name, c.name));
+                }
             }
         }
     }

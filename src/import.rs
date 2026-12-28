@@ -1173,6 +1173,7 @@ pub fn plan_with(
         if held_back.len() == before {
             let mut plan = plan;
             note_left_entries(&mut plan, snap);
+            note_effects(&mut plan);
             return Ok(plan);
         }
     }
@@ -2843,25 +2844,14 @@ fn plan_pass(
                     ));
                     continue;
                 }
-                if let Some(keyed) = c.keyed {
-                    let lost = matches!(old.get(keyed.key), Some(Value::Null))
-                        && new.get(keyed.key).is_some();
-                    if lost {
-                        note_once(format!(
-                            "{label}: the tenant holds it without a private key and the \
-                             snapshot holds the key; the API cannot add a key, so delete it in \
-                             the tenant and run the import again; not planned"
-                        ));
-                        continue;
-                    }
-                }
                 if let Some(note) = unwritable(&new) {
                     note_once(note);
                     continue;
                 }
                 // An update is a PUT of the whole object, so a body without
                 // the secret would remove the one the tenant holds.
-                if c.holds_unsendable_secret(&old) {
+                // An import of a certificate leaves the key as it is.
+                if c.keyed.is_none() && c.holds_unsendable_secret(&old) {
                     note_once(format!(
                         "{label}: the tenant's object holds a secret and the snapshot's does \
                          not, so an update would remove it; not planned (change it by hand)"
@@ -3643,8 +3633,12 @@ fn plan_pass(
                     keyless |= match (of(live)?, of(snap)?) {
                         // The tenant's read says that a certificate has no
                         // key only when it asked for the keys.
-                        (Some(theirs), _) => {
-                            theirs.get(keyed.key) == Some(&Value::Null) && !ca(&theirs)
+                        (Some(theirs), ours) => {
+                            // A key of the snapshot is added by this plan.
+                            let given = ours.is_some_and(|v| {
+                                v.get(keyed.key).is_some_and(|k| k.as_str().is_some())
+                            });
+                            theirs.get(keyed.key) == Some(&Value::Null) && !ca(&theirs) && !given
                         }
                         // The plan creates it from the snapshot, without a
                         // key when the snapshot holds none.
@@ -5231,7 +5225,73 @@ fn plan_tenant(
             &mut plan,
         )?;
     }
+    write_needed_first(&mut plan, live, notes)?;
     Ok(plan)
+}
+
+/// Puts the writes of a collection that names objects of another API
+/// (`TenantCollection::needs`) behind the writes of that API, and leaves out
+/// one that names an object the tenant will not have, because the API
+/// refuses it. Nothing is left out when the tenant's objects were not read.
+fn write_needed_first(
+    plan: &mut TenantPlan,
+    live: &Snapshot,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    let of = |op: &Op| {
+        let at = at_of(op);
+        scope::api(at.tenant.as_ref()?.api)?.collection(at.collection)
+    };
+    let mut waiting = Vec::new();
+    for op in std::mem::take(&mut plan.writes) {
+        match of(&op).is_some_and(|c| !c.needs.is_empty()) {
+            true => waiting.push(op),
+            false => plan.writes.push(op),
+        }
+    }
+    for op in waiting {
+        let Some(c) = of(&op) else { continue };
+        let (Op::Create { body, .. } | Op::Update { body, .. }) = &op else {
+            plan.writes.push(op);
+            continue;
+        };
+        let mut lacks = None;
+        for (path, target) in c.needs {
+            let (home, name) = scope::home_of("", target);
+            let Some((api, to)) = scope::api(home).and_then(|a| Some((a, a.collection(name)?)))
+            else {
+                continue;
+            };
+            let Some(listed) = live.tenant_listing(api, to)? else {
+                continue;
+            };
+            let mut there: BTreeSet<String> = listed.iter().filter_map(|v| to.key_of(v)).collect();
+            for planned in &plan.writes {
+                let at = at_of(planned);
+                if at.tenant.as_ref().is_some_and(|t| t.api == home) && at.collection == name {
+                    there.insert(at.name.clone());
+                }
+            }
+            // The lab's own profile holds a predefined name in lower case.
+            let there: BTreeSet<String> = there.iter().map(|n| n.to_lowercase()).collect();
+            let named = scope::texts_at(body, path);
+            lacks = lacks.or(named
+                .into_iter()
+                .find(|n| !there.contains(&n.to_lowercase()))
+                .map(|n| (n.to_string(), home, name)));
+        }
+        match lacks {
+            None => plan.writes.push(op),
+            Some((name, home, of)) => notes.push(format!(
+                "{}: names `{}` of {}, which the tenant will not have after this plan; not \
+                 planned",
+                target_label(at_of(&op)),
+                printable(&name),
+                diff::tenant_subject(home, Some(of))
+            )),
+        }
+    }
+    Ok(())
 }
 
 /// A change to one named tenant-level object.
@@ -5301,13 +5361,31 @@ fn plan_tenant_api(
             }),
         }
     };
+    // An object of the vendor's that only the tenant changed goes back to
+    // what the vendor ships.
+    let resets: Vec<Option<Value>> = report
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Deleted { place, value, .. }
+                if place.scope == diff::Scope::Tenant && place.folder == api.name =>
+            {
+                place.tenant_collection()?.reset.map(|reset| reset(value))
+            }
+            _ => None,
+        })
+        .collect();
+    let pushed = pushed_down(api, report, live, snap)?;
     let mut changes: Vec<TenantChange> = Vec::new();
     let mut nameless: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for item in &report.items {
+    for (item, reset) in report.items.iter().zip(&resets) {
         let (place, key, kind, current, wanted) = match item {
             Item::Added {
                 place, key, value, ..
             } => (place, key, Kind::Create, None, Some(value)),
+            Item::Deleted {
+                place, key, value, ..
+            } if reset.is_some() => (place, key, Kind::Update, Some(value), reset.as_ref()),
             Item::Modified {
                 place,
                 key,
@@ -5345,6 +5423,52 @@ fn plan_tenant_api(
             None => *nameless.entry(c.name).or_default() += 1,
         }
     }
+    // The object every tenant has one of (the baseline rule of a policy) is
+    // the same one under another name: it is changed and never created.
+    for c in api
+        .collections
+        .iter()
+        .filter(|c| c.standing.is_some() && !c.server_made)
+    {
+        let of = |changes: &[TenantChange], kind: Kind| {
+            changes.iter().position(|ch| {
+                let object = ch.wanted.or(ch.current);
+                std::ptr::eq(ch.c, c) && ch.kind == kind && object.is_some_and(|v| c.stands(v))
+            })
+        };
+        let Some(create) = of(&changes, Kind::Create) else {
+            continue;
+        };
+        let wanted = changes.remove(create);
+        match of(&changes, Kind::Delete) {
+            Some(theirs) => {
+                changes[theirs].kind = Kind::Update;
+                changes[theirs].wanted = wanted.wanted;
+            }
+            None => notes.push(format!(
+                "{}: the tenant lists no baseline of its own to change, and the API creates \
+                 none; not planned",
+                label(c, wanted.name)
+            )),
+        }
+    }
+    for (c, name, wanted, current) in &pushed {
+        changes.push(TenantChange {
+            c,
+            name,
+            kind: Kind::Update,
+            wanted: Some(wanted),
+            current: Some(current),
+        });
+    }
+    if let Some((c, ..)) = pushed.first() {
+        plan.info.push(format!(
+            "{}: a request puts an object at its number and moves the ones below it, so {} \
+             object(s) below the first change are sent again as they are",
+            diff::tenant_subject(api.name, Some(c.name)),
+            pushed.len()
+        ));
+    }
     for (collection, count) in &nameless {
         notes.push(format!(
             "{}: {count} change(s) to objects without a name, which cannot be addressed; not \
@@ -5374,6 +5498,28 @@ fn plan_tenant_api(
                 plan.ids.insert((api.name, c.name, name.to_string()), known);
             }
         }
+    }
+    // What this API's objects name in an API that was planned before it.
+    let mut elsewhere: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    let targets = api.collections.iter().flat_map(|c| c.refs);
+    for to in targets
+        .flat_map(|r| r.targets())
+        .filter(|to| to.contains(':'))
+    {
+        let (home, of) = scope::home_of(api.name, to);
+        let listed: BTreeSet<String> = ids
+            .tenant_objects(home, of)
+            .map(|(name, _)| name.to_string())
+            .collect();
+        let mut names = listed.clone();
+        for op in &plan.writes {
+            let target = at_of(op);
+            if target.tenant.as_ref().is_some_and(|t| t.api == home) && target.collection == of {
+                names.insert(target.name.clone());
+            }
+        }
+        held.insert(to, Some(listed));
+        elsewhere.insert(to, names);
     }
     let usable = |c: &TenantCollection, name: &str| {
         let revisions = ids.revisions(api.name, c.name, name);
@@ -5468,8 +5614,9 @@ fn plan_tenant_api(
 
     // Writes, collection by collection, so that a reference is checked
     // against what the earlier collections will hold after the plan.
-    let mut after: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    let mut after: BTreeMap<&'static str, BTreeSet<String>> = elsewhere;
     let mut written: Vec<&TenantChange> = Vec::new();
+    let mut ranked: BTreeMap<&'static str, Vec<Op>> = BTreeMap::new();
     for c in api.collections {
         let mut names = held[c.name].clone().unwrap_or_default();
         let deleted = changes
@@ -5569,7 +5716,8 @@ fn plan_tenant_api(
         };
         order.sort_by_key(|(depth, ch)| {
             let own = own_depth.get(ch.name).copied().unwrap_or(0);
-            (*depth, gains(ch), later(ch), own, ch.name)
+            let rank = c.ranked.and_then(|key| ch.wanted?.get(key)?.as_u64());
+            (*depth, gains(ch), later(ch), own, rank, ch.name)
         });
         mine = order.into_iter().map(|(_, ch)| ch).collect();
         let mut planned_folders: BTreeSet<String> = BTreeSet::new();
@@ -5901,6 +6049,10 @@ fn plan_tenant_api(
                 notes.push(unaddressable(&label, c));
                 continue;
             }
+            if two_of_a_name(live, api, change)? {
+                notes.push(by_name_note(&label, c));
+                continue;
+            }
             if !same_tenant && c.holds_ids(wanted) {
                 notes.push(format!(
                     "{label}: it names other objects by their ids in the tenant {} was exported \
@@ -5998,6 +6150,49 @@ fn plan_tenant_api(
                     }
                 }
             }
+            // The files a new object is made from, which the API never
+            // gives back: the user names each one.
+            let training = c.upload.and_then(|u| u.training);
+            let mut files = json::Map::new();
+            if let (Kind::Create, Some(parts_of)) = (change.kind, training) {
+                let mut lacks = Vec::new();
+                let mut unread = None;
+                for part in parts_of(wanted) {
+                    let key = place(&format!("{}.{part}", scope::TRAINING));
+                    let given = snap.missing_secrets();
+                    let path = given.and_then(|g| g.values.get(&key)).cloned();
+                    match path.filter(|p| !p.trim().is_empty()) {
+                        Some(path) => match client::training_file(path.trim()) {
+                            Ok(file) => {
+                                let held = [("path", file.path), ("sha256", file.digest)];
+                                let held = held.map(|(k, v)| (k.to_string(), Value::from(v)));
+                                files.insert(part.to_string(), Value::Object(held.into()));
+                            }
+                            Err(why) => unread = unread.or(Some(why)),
+                        },
+                        None => {
+                            lacks.push(*part);
+                            if let Some(given) = given {
+                                given.lacking.lock().unwrap().insert(key, label.clone());
+                            }
+                        }
+                    }
+                }
+                if !lacks.is_empty() {
+                    notes.push(format!(
+                        "{label}: it is made from its training files, which the API does not give \
+                         back ({}); put the path of each into {} of the snapshot, or name them \
+                         when an apply at a terminal asks; not planned",
+                        lacks.join(", "),
+                        snapshot::MISSING_SECRETS_FILE
+                    ));
+                    continue;
+                }
+                if let Some(why) = unread {
+                    notes.push(format!("{label}: {why}; not planned"));
+                    continue;
+                }
+            }
             if let Err(why) = c.upload_text(wanted) {
                 notes.push(format!("{label}: {why}; not planned"));
                 continue;
@@ -6017,6 +6212,16 @@ fn plan_tenant_api(
                 ));
                 continue;
             }
+            // A value only the tenant holds goes away when the request says
+            // so, and stays when it says nothing.
+            if let (Some(current), Some(fields)) = (change.current, body.as_object_mut()) {
+                for key in c.update_nulls {
+                    let theirs = current.get(key).is_some_and(|v| !matches!(v, Value::Null));
+                    if theirs && !fields.contains_key(*key) {
+                        fields.insert(key.to_string(), Value::Null);
+                    }
+                }
+            }
             // A secret the API never gives out and refuses a new object
             // without: the new object gets a fresh one, which an apply
             // writes to a file before it sends anything. An update leaves
@@ -6026,31 +6231,13 @@ fn plan_tenant_api(
                     new.set(&mut body, Value::from(fresh_password()));
                 }
             }
+            if let (false, Some(fields)) = (files.is_empty(), body.as_object_mut()) {
+                fields.insert(scope::TRAINING.to_string(), Value::Object(files));
+            }
             // The canonical body holds the placeholder where the file gave
             // a secret; the value goes in again.
             if !from_file.is_empty() {
                 given(&mut body, false);
-            }
-            // A reference that needs the id of an object this plan creates
-            // can be filled only when the answer to that create gives the id.
-            let unanswered = c.referenced(wanted).into_iter().find(|(reference, name)| {
-                reference.points(name).into_iter().any(|(to, name)| {
-                    let target = api.collection(to);
-                    to != c.name
-                        && holds(to, name, &after)
-                        && !in_tenant(to, name)
-                        && target.is_some_and(|t| t.create_reply == scope::Reply::Ignored)
-                })
-            });
-            if let Some((reference, name)) = unanswered {
-                notes.push(format!(
-                    "{label}: names `{}` of {}, which this plan creates, and the answer to that \
-                     create gives no id to name it by; run the import again after this plan was \
-                     applied; the {verb} is not planned",
-                    printable(name),
-                    diff::tenant_subject(api.name, Some(reference.to))
-                ));
-                continue;
             }
             // A name that two of the collections a reference can point
             // into hold does not say which object is meant.
@@ -6270,7 +6457,10 @@ fn plan_tenant_api(
                 if old == body && notes.len() > said {
                     continue;
                 }
-                if old == body {
+                let again = pushed
+                    .iter()
+                    .any(|(of, name, ..)| std::ptr::eq(*of, c) && name == change.name);
+                if old == body && !again {
                     notes.push(format!(
                         "{label}: differs only in fields a write does not send; not planned"
                     ));
@@ -6408,9 +6598,12 @@ fn plan_tenant_api(
                     renamed.join(", ")
                 ));
             }
-            match c.after_deletes {
-                true => plan.late.push(op),
-                false => plan.writes.push(op),
+            match (c.after_deletes, c.ranked) {
+                (true, _) => plan.late.push(op),
+                // Behind the deletes of its own collection, which move the
+                // numbers too, and before those of what it names.
+                (false, Some(_)) => ranked.entry(c.name).or_default().push(op),
+                (false, None) => plan.writes.push(op),
             }
             written.push(change);
         }
@@ -6441,6 +6634,11 @@ fn plan_tenant_api(
         })
         .map(|ch| (ch.c.name, ch.name))
         .collect();
+    for ch in changes.iter().filter(|ch| ch.kind == Kind::Delete) {
+        if two_of_a_name(live, api, ch)? {
+            staying.insert((ch.c.name, ch.name));
+        }
+    }
     // What belongs to a staying or locked object, and the view of a staying
     // object, stay too. Parents rank before their children, so one walk in
     // registry order reaches every level.
@@ -6482,6 +6680,17 @@ fn plan_tenant_api(
             if c.view_of.is_some() {
                 continue;
             }
+            // What goes with the object it is told by needs no line.
+            let goes_along = c.names.iter().any(|(field, to)| {
+                let parent = change.current.and_then(|v| v.get(field)?.as_str());
+                (c.key_also.contains(field) || c.name_key == *field)
+                    && parent.is_some_and(|p| {
+                        deleting.contains(&(*to, p)) && !staying.contains(&(*to, p))
+                    })
+            });
+            if !c.deletes && goes_along {
+                continue;
+            }
             if !c.deletes {
                 notes.push(format!(
                     "{label}: in the tenant and not in {}; scmuggler never deletes {}{}, so it \
@@ -6506,6 +6715,10 @@ fn plan_tenant_api(
             }
             if !c.name_ok(change.name) {
                 notes.push(unaddressable(&label, c));
+                continue;
+            }
+            if two_of_a_name(live, api, change)? {
+                notes.push(by_name_note(&label, c));
                 continue;
             }
             if let Some(within) = c.within {
@@ -6550,6 +6763,11 @@ fn plan_tenant_api(
                 if !referrer.refs.iter().any(|r| r.names(c.name)) && !by_name && !by_id {
                     continue;
                 }
+                // The API takes a deleted object out of an order that is
+                // written after the deletes.
+                if referrer.after_deletes {
+                    continue;
+                }
                 let links_it = |v: &Value| {
                     referrer
                         .linked_ids(v)
@@ -6577,14 +6795,28 @@ fn plan_tenant_api(
                     };
                     let name = name.as_str();
                     let key = (referrer.name, name);
+                    // What cannot be deleted by itself goes with the object
+                    // it is told by (a value of a tag, a rule instance).
+                    let part_of = !referrer.deletes
+                        && referrer.names.iter().any(|(field, to)| {
+                            *to == c.name
+                                && (referrer.key_also.contains(field)
+                                    || referrer.name_key == *field)
+                                && item.get(field).and_then(Value::as_str) == Some(change.name)
+                        });
+                    if part_of {
+                        continue;
+                    }
                     if deleting.contains(&key) && !staying.contains(&key) {
                         continue;
                     }
                     // A write that names an object the plan deletes is never
                     // planned, so a written referrer no longer names it.
-                    let rewritten = written
-                        .iter()
-                        .any(|w| std::ptr::eq(w.c, referrer) && w.name == name);
+                    // The same goes for a write of another view of it.
+                    let rewritten = written.iter().any(|w| {
+                        let view = [w.c.reuse, w.c.view_of].contains(&Some(referrer.name));
+                        (std::ptr::eq(w.c, referrer) || view) && w.name == name
+                    });
                     if !rewritten && names_it(item) {
                         named_by.push(label_of(api, referrer, name));
                         continue;
@@ -6692,6 +6924,8 @@ fn plan_tenant_api(
             }
         }
         let deleted = plan.deletes.len() - deletes_before;
+        plan.deletes
+            .extend(ranked.remove(c.name).unwrap_or_default());
         if deleted > 1 && !c.many_deletes.is_empty() {
             notes.push(format!(
                 "{subject}: {deleted} deletes are planned, and {} (the deletes stay planned)",
@@ -6718,6 +6952,7 @@ fn plan_tenant_api(
     // takes those names out, right before the deletes of this API.
     let planned: BTreeSet<(&'static str, String)> = plan.deletes[first_delete..]
         .iter()
+        .filter(|op| matches!(op, Op::Delete { .. }))
         .map(at_of)
         .map(|at| (at.collection, at.name.clone()))
         .collect();
@@ -6782,6 +7017,13 @@ fn hosts_at(c: &TenantCollection, v: &Value) -> BTreeSet<String> {
         }
         None
     });
+    // Any URL in the plain form is hidden, whoever wrote it there.
+    c.each_secret_url(&mut v.clone(), &mut |url| {
+        if let Some(url) = snapshot::plain_text(&Value::from(url)) {
+            hosts.insert(scope::url_host(&url).to_string());
+        }
+        None
+    });
     hosts
 }
 
@@ -6824,6 +7066,10 @@ fn shortened(name: &str) -> String {
 
 /// True when the tenant listed the object with ids that can be sent.
 fn usable_in(api: &TenantApi, ids: &IdMap, collection: &str, name: &str) -> bool {
+    let (home, collection) = scope::home_of(api.name, collection);
+    let Some(api) = scope::api(home) else {
+        return false;
+    };
     let Some(c) = api.collection(collection) else {
         return false;
     };
@@ -6836,6 +7082,106 @@ fn usable_in(api: &TenantApi, ids: &IdMap, collection: &str, name: &str) -> bool
         return false;
     }
     listed.last().is_some_and(|l| c.usable_id(&l.id))
+}
+
+/// The objects of a collection that is written by number (`ranked`) which
+/// both sides hold alike and which the changes above them move: collection,
+/// name, and the object of each side.
+type Pushed = (&'static TenantCollection, String, Value, Value);
+
+fn pushed_down(
+    api: &'static TenantApi,
+    report: &diff::Report,
+    live: &Snapshot,
+    snap: &Snapshot,
+) -> Result<Vec<Pushed>> {
+    let mut pushed = Vec::new();
+    for c in api.collections {
+        let Some(key) = c.ranked else { continue };
+        let rank = |v: &Value| v.get(key).and_then(Value::as_u64);
+        let mut first: Option<u64> = None;
+        let mut changed: BTreeSet<&str> = BTreeSet::new();
+        for item in &report.items {
+            let (place, name, sides) = match item {
+                Item::Added {
+                    place, key, value, ..
+                }
+                | Item::Deleted {
+                    place, key, value, ..
+                } => (place, &key.object.name, [Some(value), None]),
+                Item::Modified {
+                    place,
+                    key,
+                    before,
+                    after,
+                } => (place, &key.object.name, [Some(before), Some(after)]),
+                _ => continue,
+            };
+            let here = place.scope == diff::Scope::Tenant && place.folder == api.name;
+            if !here || place.collection != c.name {
+                continue;
+            }
+            changed.extend(name.as_deref());
+            let ranks: Vec<Option<u64>> = sides.iter().map(|v| v.and_then(rank)).collect();
+            if ranks[0] != ranks[1] {
+                first = ranks.into_iter().flatten().chain(first).min();
+            }
+        }
+        let Some(first) = first else { continue };
+        let theirs = live.tenant_listing(api, c)?.unwrap_or_default();
+        for ours in snap.tenant_listing(api, c)?.unwrap_or_default() {
+            let Some(name) = c.key_of(&ours) else {
+                continue;
+            };
+            if changed.contains(name.as_str()) || rank(&ours).is_none_or(|n| n < first) {
+                continue;
+            }
+            let held = theirs.iter().find(|v| c.key_of(v).as_ref() == Some(&name));
+            if let Some(held) = held {
+                pushed.push((c, name, ours, held.clone()));
+            }
+        }
+    }
+    Ok(pushed)
+}
+
+/// Whether a request for this change would name one of several objects of
+/// one name, or put such a name into its body, where it says nothing about
+/// which of them is meant (`TenantCollection::number_copies`).
+fn two_of_a_name(live: &Snapshot, api: &TenantApi, change: &TenantChange) -> Result<bool> {
+    let c = change.c;
+    let sides = [change.wanted, change.current];
+    let mut sides = sides.into_iter().flatten();
+    let numbered = |v: &Value| v.get(scope::COPY).is_some();
+    let to_copy = |v: &Value| {
+        c.id_names.iter().any(|n| {
+            let name = v.get(n.into).and_then(Value::as_str);
+            name.is_some_and(|name| scope::without_copy(name) != name)
+        })
+    };
+    if change.wanted.is_some_and(to_copy) {
+        return Ok(true);
+    }
+    if !c.addressed_by_name() {
+        return Ok(false);
+    }
+    if sides.any(numbered) {
+        return Ok(true);
+    }
+    let listed = live.tenant_listing(api, c)?.unwrap_or_default();
+    Ok(listed.iter().any(|v| {
+        let key = c.key_of(v);
+        numbered(v) && key.is_some_and(|key| scope::without_copy(&key) == change.name)
+    }))
+}
+
+fn by_name_note(label: &str, c: &TenantCollection) -> String {
+    format!(
+        "{label}: the tenant or the snapshot holds more than one object of a name this request \
+         gives, and a request for {} names it by that name alone; not planned (give each a name \
+         of its own, or change it by hand)",
+        a(c.noun)
+    )
 }
 
 /// The note for an object whose name a request cannot carry.
@@ -7367,6 +7713,24 @@ pub struct Applied {
 /// The id a created rule got, by collection, folder, and name.
 type Created = BTreeMap<(&'static str, String, String), String>;
 
+/// Whether a request of the API names an object of `c` by its id.
+fn is_named_by_id(api: &scope::TenantApi, c: &scope::TenantCollection) -> bool {
+    api.collections.iter().any(|other| {
+        let by_ref = |r: &scope::IdRef| r.targets().any(|to| to == c.name);
+        other.within.is_some_and(|w| w.parent == c.name) || other.refs.iter().any(by_ref)
+    })
+}
+
+/// The key of a listed object, whose listing does not say which object it
+/// belongs to.
+fn within_named(c: &scope::TenantCollection, within: Option<&str>, v: &Value) -> Option<String> {
+    let mut v = v.clone();
+    if let (Some(at), Some(name), Some(fields)) = (c.within, within, v.as_object_mut()) {
+        fields.insert(at.key.to_string(), Value::from(name));
+    }
+    c.key_of(&v)
+}
+
 /// Sends one operation on a tenant-level object. The body gets the id and
 /// revision of every object it names from `known`, and the answer of a
 /// create or update replaces the entry of the written object there.
@@ -7384,8 +7748,10 @@ fn send_tenant(
         ));
     };
     let lookup = |known: &TenantIds, collection: &str, name: &str| {
-        let to = api.collection(collection)?;
-        known.get(&(api.name, to.name, name.to_string())).cloned()
+        let (home, collection) = scope::home_of(api.name, collection);
+        let home = scope::api(home)?;
+        let to = home.collection(collection)?;
+        known.get(&(home.name, to.name, name.to_string())).cloned()
     };
     let record = |known: &mut TenantIds, stored: &Value| {
         let key = (api.name, c.name, at.name.clone());
@@ -7425,9 +7791,13 @@ fn send_tenant(
     let parent = parent.as_deref();
     match op {
         Op::Create { body, .. } => {
-            let body = c
+            let files = body.get(scope::TRAINING).cloned();
+            let mut body = c
                 .write_body(body, &|collection, name| lookup(known, collection, name))
                 .map_err(ClientError::BadArgument)?;
+            if let (Some(files), Some(fields)) = (files, body.as_object_mut()) {
+                fields.insert(scope::TRAINING.to_string(), files);
+            }
             // The server may have made an object of this name together with
             // the one it belongs to: then that one is changed.
             if c.server_made {
@@ -7440,13 +7810,8 @@ fn send_tenant(
                     .then(|| listed.iter().find(|v| flagged(v)).cloned())
                     .flatten();
                 let same_name = listed.into_iter().find(|v| {
-                    let mut v = v.clone();
-                    if let (Some(within), Some(name), Some(fields)) =
-                        (c.within, &tenant.within, v.as_object_mut())
-                    {
-                        fields.insert(within.key.to_string(), Value::from(name.as_str()));
-                    }
-                    c.key_of(&v).as_deref() == Some(at.name.as_str())
+                    let key = within_named(c, tenant.within.as_deref(), v);
+                    key.as_deref() == Some(at.name.as_str())
                 });
                 // The default one is that one under any name.
                 if let Some(made) = same_name.or(same_flag) {
@@ -7467,8 +7832,32 @@ fn send_tenant(
                     return Ok(());
                 }
             }
-            if let Some(stored) = client.tenant_create_in(api, c, parent, &body)? {
-                record(known, &stored);
+            match client.tenant_create_in(api, c, parent, &body)? {
+                Some(stored) => record(known, &stored),
+                // The answer gave no id, and a later write may need it: the
+                // listing has it. A listing that fails is no failure of the
+                // create; the write that needs the id then says so.
+                None if is_named_by_id(api, c) => {
+                    let listed = client.list_tenant_in(api, c, parent).unwrap_or_default();
+                    // A copy is listed under the name it shares, so it is
+                    // the one of that name whose id was not known before.
+                    let base = scope::without_copy(&at.name);
+                    let old: BTreeSet<&str> = known
+                        .iter()
+                        .filter(|((a, of, _), _)| *a == api.name && *of == c.name)
+                        .map(|(_, (id, _))| id.as_str())
+                        .collect();
+                    let mut new = listed.into_iter().filter(|v| {
+                        let id = v.get(c.id_key).and_then(Value::as_str);
+                        id.is_some_and(|id| !old.contains(id))
+                            && within_named(c, tenant.within.as_deref(), v).as_deref() == Some(base)
+                    });
+                    let made = new.next().filter(|_| new.next().is_none());
+                    if let Some(made) = made {
+                        record(known, &made);
+                    }
+                }
+                None => {}
             }
             Ok(())
         }
@@ -8086,8 +8475,12 @@ pub fn run_saving(
     // takes the value the user wrote into the snapshot's file of missing
     // secrets where there is one.
     let foreign = snap.manifest().tsg_id != tsg_id;
+    let mut values = read_missing_secrets(&snap)?;
+    if let Mode::Apply(Consent::Ask(input)) | Mode::Apply(Consent::YesAsking(input)) = &mut mode {
+        ask_for_training_files(&snap, &live, &mut **input, &mut values, notices)?;
+    }
     let given = std::sync::Arc::new(diff::MissingSecrets {
-        values: read_missing_secrets(&snap)?,
+        values,
         foreign,
         records: true,
         ..Default::default()
@@ -8306,6 +8699,25 @@ fn note_missing_secrets(
             snapshot::SECRET_SHOWN
         ));
     }
+    // The same goes for a file that is read and sent.
+    for op in &plan.ops {
+        let Op::Create { at, body } = op else {
+            continue;
+        };
+        for path in body
+            .get(scope::TRAINING)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|files| files.values())
+            .filter_map(|file| file.get("path")?.as_str())
+        {
+            plan.info.push(format!(
+                "the file {} is read from this computer and sent with the create of {}",
+                printable(path),
+                target_label(at)
+            ));
+        }
+    }
     // An object that is left out for its secret has a note that starts
     // with its label.
     let labels: BTreeMap<String, String> = given.lacking.lock().unwrap().clone();
@@ -8317,7 +8729,9 @@ fn note_missing_secrets(
             })
         })
     };
-    if let Some(count) = write_missing_template(snap, given, Some(&needed), notices)? {
+    let count = write_missing_template(snap, given, Some(&needed), notices)?;
+    // A training file has a note of its own, which says what to do.
+    if let Some(count) = count.filter(|count| *count > 0) {
         // A converted snapshot is of no tenant: its missing secrets are
         // the ones the conversion could not read.
         let converted = snap.manifest().converted_from.is_some();
@@ -8389,10 +8803,11 @@ fn write_missing_template(
     }
     let _ = writeln!(
         notices,
-        "note: {} secret(s) are needed; {shown} lists their places with an empty value each",
+        "note: {} value(s) are needed; {shown} lists their places with an empty value each",
         lacking.len()
     );
-    Ok(Some(lacking.len()))
+    let file = format!("/{}.", scope::TRAINING);
+    Ok(Some(lacking.iter().filter(|p| !p.contains(&file)).count()))
 }
 
 /// Writes `text` to `path` as a file only the user can read: into a new
@@ -8516,26 +8931,7 @@ fn names_used_with_key(snap: &Snapshot) -> Result<BTreeSet<String>> {
 fn read_key_file(path: &Path) -> Result<String> {
     use std::io::Read;
     const LIMIT: u64 = 1024 * 1024;
-    let mut open = std::fs::OpenOptions::new();
-    open.read(true);
-    // `O_NONBLOCK`, so that the open does not wait for the writer of a
-    // FIFO. The numbers are those of the `libc` crate, as in `trace.rs`.
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.custom_flags(0o4000);
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.custom_flags(0x4);
-    }
-    let file = open.open(path)?;
+    let file = client::open_waiting_for_nobody(path)?;
     if !file.metadata()?.is_file() {
         bail!("it is no regular file");
     }
@@ -8639,6 +9035,83 @@ fn key_from_file(
     Ok(with_key)
 }
 
+/// Asks for the training files of each object the tenant lacks and the
+/// snapshot gives no file for (`scope::Upload::training`), in order, and
+/// puts the paths next to the values of the file of missing secrets. An
+/// empty answer leaves the object out, with a note in the plan.
+fn ask_for_training_files(
+    snap: &Snapshot,
+    live: &Snapshot,
+    input: &mut dyn BufRead,
+    values: &mut BTreeMap<String, String>,
+    notices: &mut dyn Write,
+) -> Result<()> {
+    for api in scope::TENANT_APIS {
+        for c in api.collections {
+            let Some(parts_of) = c.upload.and_then(|u| u.training) else {
+                continue;
+            };
+            let (Some(wanted), Some(held)) =
+                (snap.tenant_listing(api, c)?, live.tenant_listing(api, c)?)
+            else {
+                continue;
+            };
+            let held: BTreeSet<String> = held.iter().filter_map(|v| c.key_of(v)).collect();
+            for object in &wanted {
+                let Some(name) = c.key_of(object).filter(|n| !held.contains(n)) else {
+                    continue;
+                };
+                if c.is_locked(object) {
+                    continue;
+                }
+                for part in parts_of(object) {
+                    let place = format!(
+                        "tenant {}/{}/{name}/{}.{part}",
+                        api.name,
+                        c.name,
+                        scope::TRAINING
+                    );
+                    if values.get(&place).is_some_and(|v| !v.trim().is_empty()) {
+                        continue;
+                    }
+                    loop {
+                        write!(
+                            notices,
+                            "Path of the training file ({part}) of {} {} (empty to leave it out): ",
+                            c.noun,
+                            printable(&name)
+                        )
+                        .and_then(|()| notices.flush())
+                        .context("write the question")?;
+                        let answer = read_line(input)?;
+                        let typed = answer.trim().trim_matches(['"', '\'']);
+                        if typed.is_empty() {
+                            break;
+                        }
+                        let path = typed_path(typed).display().to_string();
+                        match client::training_file(&path) {
+                            Ok(file) => {
+                                values.insert(place, file.path);
+                                break;
+                            }
+                            Err(why) => writeln!(notices, "{why}").context("write the answer")?,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A path as someone types it, with `~/` for the home directory.
+fn typed_path(typed: &str) -> std::path::PathBuf {
+    match (typed.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => std::path::PathBuf::from(typed),
+    }
+}
+
 /// Puts the private key of a file into each certificate the plan creates
 /// without one and that the snapshot uses with its key, in plan order,
 /// from the file the user names when asked at a terminal. The export of
@@ -8665,7 +9138,9 @@ fn supply_keys<'x>(
         .iter()
         .enumerate()
         .filter_map(|(i, op)| match op {
-            Op::Create { at, body } => keyed(at).filter(|k| body.get(k.key).is_none()).map(|_| i),
+            Op::Create { at, body } | Op::Update { at, body, .. } => keyed(at)
+                .filter(|k| !body.get(k.key).is_some_and(|k| k.as_str().is_some()))
+                .map(|_| i),
             _ => None,
         })
         .collect();
@@ -8675,7 +9150,7 @@ fn supply_keys<'x>(
     let used = names_used_with_key(snap)?;
     let mut supplied = 0;
     for i in bare {
-        let Op::Create { at, .. } = &plan.ops[i] else {
+        let (Op::Create { at, .. } | Op::Update { at, .. }) = &plan.ops[i] else {
             continue;
         };
         let Some(keyed) = keyed(at) else { continue };
@@ -8691,7 +9166,7 @@ fn supply_keys<'x>(
             let question = match first {
                 true => format!(
                     "{label} is used with its private key, and the snapshot holds no key for \
-                     it. Path of a PEM file with the key (empty to create it without a key): "
+                     it. Path of a PEM file with the key (empty to write it without a key): "
                 ),
                 false => "Path of a PEM file with the key (empty to go on without): ".to_string(),
             };
@@ -8704,11 +9179,8 @@ fn supply_keys<'x>(
             if typed.is_empty() {
                 break None;
             }
-            let path = match (typed.strip_prefix("~/"), std::env::var_os("HOME")) {
-                (Some(rest), Some(home)) => Path::new(&home).join(rest),
-                _ => std::path::PathBuf::from(typed),
-            };
-            let Op::Create { body, .. } = &plan.ops[i] else {
+            let path = typed_path(typed);
+            let (Op::Create { body, .. } | Op::Update { body, .. }) = &plan.ops[i] else {
                 break None;
             };
             match key_from_file(&path, keyed, collection, &container, body, input, notices) {
@@ -8716,7 +9188,9 @@ fn supply_keys<'x>(
                 Err(why) => writeln!(notices, "{why:#}").context("write the answer")?,
             }
         };
-        if let (Some(with_key), Op::Create { body, .. }) = (with_key, &mut plan.ops[i]) {
+        if let (Some(with_key), Op::Create { body, .. } | Op::Update { body, .. }) =
+            (with_key, &mut plan.ops[i])
+        {
             *body = with_key;
             supplied += 1;
         }
@@ -8884,9 +9358,33 @@ fn write_new_passwords(plan: &Plan) -> Result<Option<std::path::PathBuf>> {
     )
 }
 
-/// Says in the plan which objects of a collection with private keys
-/// (certificates) are created without one, because the snapshot holds
-/// none for them, and how many are deleted with their key. A snapshot
+/// Says what a request does beyond what its line shows: an update that is a
+/// delete and a create, and a delete that takes capacity along.
+fn note_effects(plan: &mut Plan) {
+    let mut told = Vec::new();
+    for op in &plan.ops {
+        let c = match (at_of(op), op) {
+            (at, Op::Update { .. } | Op::Delete { .. }) if at.tenant.is_none() => {
+                client::collection_named(at.collection).map(|(_, c)| c)
+            }
+            _ => None,
+        };
+        let label = target_label(at_of(op));
+        match (c, op) {
+            (Some(c), Op::Update { .. }) if c.recreated => told.push(format!(
+                "the API has no update for {label}, so the settings are deleted and created \
+                 again; the tenant is without them in between"
+            )),
+            (Some(c), Op::Delete { .. }) if c.takes_capacity => told.push(format!(
+                "the delete of {label} takes the capacity of that region away from the remote \
+                 networks in it"
+            )),
+            _ => {}
+        }
+    }
+    plan.info.extend(told);
+}
+
 /// Says which created objects lose entries the API lists and does not
 /// take back (`Collection::sent_entries`: the app settings of an agent
 /// profile). The body of the create holds none of them, so nothing else
@@ -8953,6 +9451,9 @@ fn note_left_entries(plan: &mut Plan, snap: &Snapshot) {
     }
 }
 
+/// Says in the plan which objects of a collection with private keys
+/// (certificates) are created without one, because the snapshot holds
+/// none for them, and how many are deleted with their key. A snapshot
 /// cannot tell an object without a key from one whose key it never got
 /// (an export that kept no secrets, a key the API refused, a converted
 /// Panorama config), and a created object is never updated.
@@ -8961,12 +9462,55 @@ fn note_keys(plan: &mut Plan) {
         Some(_) => None,
         None => client::collection_named(at.collection).and_then(|(_, c)| c.keyed),
     };
-    let (mut bare, mut deleted) = (Vec::new(), 0);
+    // The tenant holds this certificate with its key and would get another
+    // one, which that key does not fit: whatever uses the key would break.
+    let text = |v: Option<&Value>| v.is_some_and(|v| v.as_str().is_some());
+    let mut held = Vec::new();
+    plan.ops.retain(|op| {
+        let Op::Update {
+            at, before, body, ..
+        } = op
+        else {
+            return true;
+        };
+        let Some(k) = keyed(at) else { return true };
+        let unfit = text(before.get(k.key))
+            && !text(body.get(k.key))
+            && before.get(k.public) != body.get(k.public);
+        if unfit {
+            held.push(target_label(at));
+        }
+        !unfit
+    });
+    for label in held {
+        plan.notes.push(format!(
+            "{label}: the snapshot holds another certificate without its private key, and the \
+             tenant's has one, which would not fit; not planned (an apply at a terminal asks for \
+             the key file of a certificate that is used with its key)"
+        ));
+    }
+    let (mut bare, mut renewed, mut replaced, mut deleted) =
+        (Vec::new(), Vec::new(), Vec::new(), 0);
     for op in &plan.ops {
         match op {
             Op::Create { at, body } => {
                 if keyed(at).is_some_and(|k| body.get(k.key).is_none()) {
                     bare.push(printable(&at.name));
+                }
+            }
+            Op::Update {
+                at, before, body, ..
+            } => {
+                let without = |k: client::Keyed| {
+                    !body.get(k.key).is_some_and(|k| k.as_str().is_some())
+                        && before.get(k.public) != body.get(k.public)
+                };
+                let Some(k) = keyed(at) else { continue };
+                if before.get(k.public) != body.get(k.public) {
+                    replaced.push(target_label(at));
+                }
+                if without(k) {
+                    renewed.push(printable(&at.name));
                 }
             }
             Op::Delete { at, .. } if keyed(at).is_some() => deleted += 1,
@@ -8984,9 +9528,25 @@ fn note_keys(plan: &mut Plan) {
              none for them ({names}); the API never gives out the key of a CA certificate. \
              An apply from a snapshot at a terminal asks for the key file of each one that \
              something uses with its key, also with --yes; a run without a terminal cannot \
-             ask and creates them without their keys. A certificate is \
-             never updated, so one that is created without its key has to be deleted first",
+             ask and creates them without their keys. A later import that has the key adds it",
             bare.len()
+        ));
+    }
+    if !replaced.is_empty() {
+        plan.info.push(format!(
+            "{} certificate(s) are replaced by another certificate under the same name, and \
+             everything that names one uses the new certificate from then on: {}",
+            replaced.len(),
+            replaced.join(", ")
+        ));
+    }
+    if !renewed.is_empty() {
+        plan.info.push(format!(
+            "{} certificate(s) are replaced by another certificate, and the snapshot holds no \
+             private key for them ({}); a key the tenant holds for one (a CA's cannot be read) \
+             does not fit the new certificate",
+            renewed.len(),
+            renewed[..renewed.len().min(5)].join(", ")
         ));
     }
     if deleted > 0 {
@@ -18255,11 +18815,11 @@ mod tests {
     }
 
     /// A certificate the tenant lacks is created (by the import request)
-    /// and one the snapshot lacks is deleted. One that differs is noted,
-    /// because the API has no update for it, and so is one without its PEM
-    /// text. The key and passphrase an export adds are no difference.
+    /// and one the snapshot lacks is deleted. One that differs is replaced
+    /// in place by the same request (seen live), and one without its PEM
+    /// text is noted. The key and passphrase an export adds are no difference.
     #[test]
-    fn a_certificate_is_created_and_deleted_and_never_updated() {
+    fn a_certificate_is_created_replaced_and_deleted() {
         const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
         const KEY: &str =
             "-----BEGIN ENCRYPTED PRIVATE KEY-----\nBBBB\n-----END ENCRYPTED PRIVATE KEY-----";
@@ -18300,14 +18860,11 @@ mod tests {
             ops,
             [
                 "create Shared/certificates/new",
+                "update Shared/certificates/same",
                 "delete Shared/certificates/old"
             ]
         );
         let text = render(&plan);
-        assert!(
-            text.contains("? Shared/certificates/same: it differs, and the API has no request"),
-            "{text}"
-        );
         assert!(
             text.contains("? Shared/certificates/bare: a write request cannot carry this object"),
             "{text}"
@@ -23674,10 +24231,11 @@ mod tests {
         use super::*;
 
         /// The first listing of each API of item 27 that is asked without
-        /// a region, and the profile call of Prisma SD-WAN; the fake
+        /// a region, the profile call of Prisma SD-WAN, and the saved filters of
+        /// Device Security (item 72); the fake
         /// transport answers a listing with HTTP 404, and the other
         /// collections of that API are then not asked.
-        const UNSEEN_ASKED: usize = 8;
+        const UNSEEN_ASKED: usize = 9;
 
         const MU: &str = "Mobile Users";
         const SC: &str = "Service Connections";
@@ -24349,10 +24907,10 @@ mod tests {
             assert_eq!(ids, [id(1), id(2)]);
         }
 
-        /// A bandwidth allocation is updated and created by its name and
-        /// never deleted: an allocation the snapshot lacks gets a note.
+        /// A bandwidth allocation is updated, created, and deleted by its
+        /// name.
         #[test]
-        fn a_bandwidth_allocation_is_updated_and_created_and_never_deleted() {
+        fn a_bandwidth_allocation_is_updated_created_and_deleted() {
             let c = "bandwidth-allocations";
             let allocation = |mbps: u32| json!({"name": "region", "allocated_bandwidth": mbps});
             let update = planned(
@@ -24378,14 +24936,10 @@ mod tests {
                 &live(&[RN], vec![(RN, c, vec![allocation(50)])]),
                 &snap(&[RN], Vec::new()),
             );
-            assert!(delete.ops.is_empty(), "{:?}", delete.ops);
-            assert_eq!(
-                delete.notes,
-                [
-                    "Remote Networks/bandwidth-allocations/region: the snapshot holds no such \
-                     object, and removing an allocation removes the remote network capacity of \
-                     its region, so it is made by hand; not planned"
-                ]
+            assert!(
+                matches!(&delete.ops[..], [Op::Delete { .. }]),
+                "{:?}",
+                delete.ops
             );
         }
 
@@ -24431,13 +24985,32 @@ mod tests {
                     "Mobile Users/{c}/portal: the snapshot holds no such object, and {WHY}"
                 )]
             );
-            // Between two tenants the entry has another name: both notes.
+            // Between two tenants the entry has another name and is the
+            // same one: it is updated under the tenant's name, and the
+            // tenant's portal host name stays.
+            let portal = |name: &str, suffix: &str| {
+                let host = json!({"default_domain": {"hostname": name}});
+                let mut v = entry(name, suffix);
+                if let Some(fields) = v.as_object_mut() {
+                    fields.insert("portal_hostname".to_string(), host);
+                }
+                v
+            };
             let other = planned(
-                &live(&[MU], vec![(MU, c, vec![entry("theirs", "a.example")])]),
-                &snap(&[MU], vec![(MU, c, vec![entry("ours", "a.example")])]),
+                &live(&[MU], vec![(MU, c, vec![portal("theirs", "a.example")])]),
+                &snap(&[MU], vec![(MU, c, vec![portal("ours", "b.example")])]),
             );
-            assert!(other.ops.is_empty(), "{:?}", other.ops);
-            assert_eq!(other.notes.len(), 2, "{:?}", other.notes);
+            assert!(other.notes.is_empty(), "{:?}", other.notes);
+            let [Op::Update { at, body, .. }] = &other.ops[..] else {
+                panic!("{:?}", other.ops);
+            };
+            assert_eq!(at.name, "theirs");
+            assert_eq!(body["name"], "theirs");
+            assert_eq!(
+                body["portal_hostname"],
+                json!({"default_domain": {"hostname": "theirs"}})
+            );
+            assert!(body.to_string().contains("b.example"));
         }
 
         /// rev60 security review: a create allocates capacity, and a name
@@ -24454,7 +25027,10 @@ mod tests {
                 &live(&[RN], vec![(RN, c, vec![allocation("region", 50)])]),
                 &snap(&[RN], vec![(RN, c, vec![allocation("region ", 1000)])]),
             );
-            assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+            assert_eq!(
+                brief(&plan),
+                ["delete Remote Networks/bandwidth-allocations/region"]
+            );
             assert!(
                 plan.notes.iter().any(|n| n.contains("whitespace")),
                 "{:?}",
@@ -24961,7 +25537,7 @@ mod tests {
                 t.all_requests().len(),
                 28 + UNSEEN_ASKED,
                 "token, folders, two listings, the subscription's products, two AIRS \
-                 listings, labels, snippets, one listing of each of the 19 collections of the \
+                 listings, labels, snippets, one listing of each of the 20 collections of the \
                  product APIs of item 26, and one of each API of item 27 that needs no region"
             );
         }
@@ -24999,7 +25575,7 @@ mod tests {
                 t.all_requests().len(),
                 28 + UNSEEN_ASKED,
                 "token, folders, two listings, the subscription's products, two AIRS \
-                 listings, labels, snippets, one listing of each of the 19 collections of the \
+                 listings, labels, snippets, one listing of each of the 20 collections of the \
                  product APIs of item 26, and one of each API of item 27 that needs no region"
             );
         }
@@ -27945,6 +28521,490 @@ mod tests {
         }
     }
 
+    /// Bug review of item 72.
+    mod rev72_bug {
+        use super::item_26::{lab_of, named, set, Edit};
+        use super::*;
+
+        fn with_region(api: &'static str, edits: &[Edit], tsg: &str) -> (ScmClient, FakeTransport) {
+            let (client, t) = lab_of(api, edits, tsg);
+            (client.with_region(Some("de".to_string())), t)
+        }
+
+        fn exported(base: &Scratch, api: &'static str, edits: &[Edit]) -> std::path::PathBuf {
+            let dir = base.join("snap");
+            let (mut exporter, _) = with_region(api, edits, "tsg-src");
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            dir
+        }
+
+        fn clear(name: &'static str) -> Edit {
+            (name, Box::new(|items| items.clear()))
+        }
+
+        /// Everything but the listings: method, URL, and body text.
+        fn sent(t: &FakeTransport, api: &'static str) -> Vec<(Method, String, String)> {
+            t.api_requests(api)
+                .iter()
+                .filter(|r| r.method != Method::Get)
+                .map(|r| {
+                    let body = String::from_utf8_lossy(&r.body).into_owned();
+                    (r.method, r.url.clone(), body)
+                })
+                .collect()
+        }
+
+        /// Two network segments of one name in two sites: which one is the
+        /// copy must not depend on the ids the tenant gave them, or the
+        /// import of the same config swaps the sites of the two.
+        #[test]
+        fn rev72_bug_copies_are_numbered_alike_in_two_tenants() {
+            let base = Scratch::new("rev72-segments");
+            let two = |first: &'static str, second: &'static str| -> Vec<Edit> {
+                vec![(
+                    "network-segments",
+                    Box::new(move |items| {
+                        let mut other = items[0].clone();
+                        set(&mut items[0], "segmentId", json!(first));
+                        set(&mut other, "segmentId", json!(second));
+                        set(&mut other, "siteid", json!("33"));
+                        items.push(other);
+                    }),
+                )]
+            };
+            let snap = exported(&base, "iot", &two("c1", "c2"));
+            let (importer, _) = with_region("iot", &two("c9", "c2"), "tsg-lab");
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(!out.contains("update tenant iot/network-segments"), "{out}");
+        }
+
+        /// A segment names its site by the site's name, and ` (copy 2)` is
+        /// scmuggler's own: no request may hold it.
+        #[test]
+        fn rev72_bug_no_request_holds_the_number_of_a_copy() {
+            let base = Scratch::new("rev72-site-copy");
+            let sites = || -> Edit {
+                (
+                    "sites",
+                    Box::new(|items| {
+                        let site = named(items, "external_id", "example-lab");
+                        set(site, "external_id", json!("example-site"));
+                    }),
+                )
+            };
+            let snap = exported(&base, "iot", &[sites()]);
+            let (importer, t) =
+                with_region("iot", &[sites(), clear("network-segments")], "tsg-lab");
+            for _ in 0..4 {
+                t.respond_api("iot", 200, r#"{"message": "OK"}"#);
+            }
+            let (_, out, _) = run_with(&snap, &[], true, Some(importer));
+            for (_, url, body) in sent(&t, "iot") {
+                assert!(!body.contains("(copy"), "{url} {body}\n{out}");
+                assert!(!url.contains("copy"), "{url}\n{out}");
+            }
+        }
+
+        /// The delete of a copy names it by the name the tenant has.
+        #[test]
+        fn rev72_bug_a_delete_by_name_does_not_name_the_copy_number() {
+            let base = Scratch::new("rev72-site-delete");
+            let snap = exported(&base, "iot", &[]);
+            let twice: Vec<Edit> = vec![(
+                "sites",
+                Box::new(|items| {
+                    let mut other = named(items, "external_id", "example-lab").clone();
+                    set(&mut other, "siteid", json!("34"));
+                    items.push(other);
+                }),
+            )];
+            let (importer, t) = with_region("iot", &twice, "tsg-lab");
+            t.respond_api("iot", 200, "{}");
+            let (_, out, _) = run_with(&snap, &[], true, Some(importer));
+            for (_, url, _) in sent(&t, "iot") {
+                assert!(!url.contains("copy"), "{url}\n{out}");
+            }
+        }
+
+        /// One subnet prefix in two sites is two objects of one name, which
+        /// no longer stop an export.
+        #[test]
+        fn rev72_bug_one_prefix_in_two_sites_does_not_stop_the_export() {
+            let base = Scratch::new("rev72-subnets");
+            let twice: Vec<Edit> = vec![(
+                "subnets",
+                Box::new(|items| {
+                    let mut other = items[0].clone();
+                    set(&mut other, "siteid", json!("33"));
+                    items.push(other);
+                }),
+            )];
+            let dir = base.join("snap");
+            let (mut exporter, _) = with_region("iot", &twice, "tsg-src");
+            let result = export::export(&mut exporter, "tsg-src", &dir, &[]);
+            assert!(result.is_ok(), "{:#}", result.unwrap_err());
+        }
+
+        /// A rule the tenant cannot take (it names a person the tenant does
+        /// not know) keeps the order of the policy from being planned. The
+        /// rules the snapshot lacks then must not fail the whole import.
+        #[test]
+        fn rev72_bug_an_order_that_is_left_out_does_not_fail_the_whole_plan() {
+            let base = Scratch::new("rev72-order");
+            let snap = exported(&base, "browser", &[]);
+            let tenant: Vec<Edit> = vec![
+                clear("users"),
+                clear("user-group-members"),
+                (
+                    "sign-in-policy",
+                    Box::new(|items| {
+                        let rule = named(items, "name", "example-sign-in-rule");
+                        set(rule, "name", json!("lab-rule"));
+                    }),
+                ),
+            ];
+            let (importer, _) = with_region("browser", &tenant, "tsg-lab");
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+        }
+
+        /// A policy rule whose own name holds ` (copy 1)` (what a console
+        /// gives a duplicate) is deleted like any other.
+        #[test]
+        fn rev72_bug_a_rule_named_like_a_copy_is_deleted() {
+            let base = Scratch::new("rev72-copy-name");
+            let snap = exported(&base, "browser", &[]);
+            let tenant: Vec<Edit> = vec![(
+                "sign-in-policy",
+                Box::new(|items| {
+                    let mut extra = named(items, "name", "example-sign-in-rule").clone();
+                    set(&mut extra, "name", json!("Block all (copy 1)"));
+                    set(
+                        &mut extra,
+                        "id",
+                        json!("00000000-0000-4000-8000-0000000004aa"),
+                    );
+                    items.push(extra);
+                }),
+            )];
+            let (importer, t) = with_region("browser", &tenant, "tsg-lab");
+            t.respond_api("browser", 204, "")
+                .respond_api("browser", 200, "{}");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(out.contains("Block all (copy 1)"), "{out}");
+            assert!(result.is_ok(), "{result:?}\n{out}");
+        }
+
+        /// A create or update inserts a rule at its priority and shifts the
+        /// rest (the spec), so the plan must end in the snapshot's order.
+        #[test]
+        fn rev72_bug_dns_rules_end_in_the_order_of_the_snapshot() {
+            let base = Scratch::new("rev72-dns-order");
+            let rules = |names: &'static [&'static str]| -> Vec<Edit> {
+                vec![(
+                    "security-policy-rules",
+                    Box::new(move |items| {
+                        let one = items[0].clone();
+                        items.clear();
+                        for (i, name) in names.iter().enumerate() {
+                            let mut rule = one.clone();
+                            set(&mut rule, "name", json!(*name));
+                            set(&mut rule, "rule_id", json!(format!("id-{name}")));
+                            set(&mut rule, "priority", json!(i as u64 + 1));
+                            items.push(rule);
+                        }
+                    }),
+                )]
+            };
+            let wanted: &[&str] = &["n", "b", "m", "a", "c"];
+            let had: &[&str] = &["a", "b", "c"];
+            let snap = exported(&base, "adns", &rules(wanted));
+            let (importer, t) = with_region("adns", &rules(had), "tsg-lab");
+            for id in ["1", "2", "3", "4", "5"] {
+                t.respond_api(
+                    "adns",
+                    200,
+                    &format!(r#"{{"item": {{"rule_id": "{id}"}}}}"#),
+                );
+            }
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            // What the service does with each request.
+            let mut order: Vec<String> = had.iter().map(|n| n.to_string()).collect();
+            for (method, url, body) in sent(&t, "adns") {
+                if method == Method::Delete {
+                    order.retain(|n| !url.ends_with(&format!("id-{n}")));
+                    continue;
+                }
+                let body = crate::json::parse(&body).unwrap();
+                let name = body["name"].as_str().unwrap().to_string();
+                order.retain(|n| *n != name);
+                let at = body["priority"].as_u64().unwrap() as usize - 1;
+                order.insert(at.min(order.len()), name);
+            }
+            assert_eq!(order, wanted, "{out}");
+        }
+
+        /// A refused create of a document type deletes what it left behind,
+        /// and never the type the tenant had under that name before.
+        #[test]
+        fn rev72_bug_a_refused_document_type_never_deletes_the_tenants_own() {
+            const DT: &str = "document-types";
+            let base = Scratch::new("rev72-half-made");
+            let snapshot: Vec<Edit> = vec![(
+                DT,
+                Box::new(|items| {
+                    let mut second = items[0].clone();
+                    set(&mut second, "id", json!("5002"));
+                    set(&mut second, "description", json!("Another document type"));
+                    items.push(second);
+                }),
+            )];
+            let snap = exported(&base, "dlp", &snapshot);
+            let file = base.join("good.txt");
+            std::fs::write(&file, "a contract").unwrap();
+            let list = snap.join(snapshot::MISSING_SECRETS_FILE);
+            let place = "\"tenant dlp/document-types/example-contract (copy 2)/training_files";
+            std::fs::write(
+                &list,
+                format!(
+                    "{place}.negative\": {0}\n{place}.positive\": {0}\n",
+                    file.display()
+                )
+                .replace("\"tenant", "tenant")
+                .replace("\":", ":"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let private = std::fs::Permissions::from_mode(0o600);
+                std::fs::set_permissions(&list, private).unwrap();
+            }
+            let (importer, t) = with_region("dlp", &[], "tsg-lab");
+            // The API keeps names apart: the create is refused.
+            t.respond_api("dlp", 200, &super::item_26::edited("dlp", DT, &|_| {}))
+                .respond_api("dlp", 409, "a document type of this name exists")
+                .respond_api("dlp", 200, &super::item_26::edited("dlp", DT, &|_| {}))
+                .respond_api("dlp", 204, "");
+            let (_, out, _) = run_with(&snap, &[], true, Some(importer));
+            let sent = sent(&t, "dlp");
+            assert!(sent.iter().any(|s| s.0 == Method::Post), "{sent:?}\n{out}");
+            let gone: Vec<_> = sent.iter().filter(|s| s.0 == Method::Delete).collect();
+            assert!(gone.is_empty(), "{gone:?}");
+        }
+
+        /// The description of an application that the snapshot has none for
+        /// is cleared; a `PATCH` without the key leaves it (the spec).
+        #[test]
+        fn rev72_bug_a_cleared_application_field_is_sent() {
+            let base = Scratch::new("rev72-app-null");
+            let snapshot: Vec<Edit> = vec![(
+                "applications",
+                Box::new(|items| {
+                    let app = named(items, "name", "example-custom-app");
+                    set(app, "category", json!(null));
+                }),
+            )];
+            let snap = exported(&base, "browser", &snapshot);
+            let (importer, t) = with_region("browser", &[], "tsg-lab");
+            t.respond_api("browser", 200, "{}");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = sent(&t, "browser");
+            for (_, _, body) in &sent {
+                let body = crate::json::parse(body).unwrap();
+                assert!(body.get("category").is_some(), "{sent:?}");
+            }
+        }
+
+        /// A tag that only a catalog application carries, which the plan
+        /// takes off it, can be deleted.
+        #[test]
+        fn rev72_bug_a_tag_taken_off_a_catalog_application_can_go() {
+            let base = Scratch::new("rev72-catalog-tag");
+            let untag = |items: &mut Vec<Value>| {
+                set(
+                    named(items, "name", "example-custom-app"),
+                    "tags",
+                    json!([]),
+                );
+            };
+            let renamed: Vec<Edit> = vec![
+                (
+                    "tags",
+                    Box::new(|items| {
+                        set(&mut items[0], "name", json!("example-new-tag"));
+                    }),
+                ),
+                ("applications", Box::new(untag)),
+            ];
+            let snap = exported(&base, "browser", &renamed);
+            let tenant: Vec<Edit> = vec![("applications", Box::new(untag))];
+            let (importer, _) = with_region("browser", &tenant, "tsg-lab");
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+        }
+
+        /// What only the tenant set on a catalog application is reported.
+        #[test]
+        fn rev72_bug_a_catalog_change_only_the_tenant_has_is_not_silent() {
+            let base = Scratch::new("rev72-catalog-silent");
+            let plain: Vec<Edit> = vec![(
+                "applications",
+                Box::new(|items| {
+                    for name in ["example-catalog-app", "example-desktop-catalog-app"] {
+                        let app = named(items, "name", name);
+                        set(app, "tags", json!([]));
+                        set(app, "classification", json!("Unclassified"));
+                    }
+                }),
+            )];
+            // As the command exports: without what the vendor ships.
+            let snap = base.join("snap");
+            let (mut exporter, _) = with_region("browser", &plain, "tsg-src");
+            export::export_default(&mut exporter, "tsg-src", &snap, &[], &[], &[]).unwrap();
+            let (importer, _) = with_region("browser", &[], "tsg-lab");
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(
+                out.contains("catalog-applications/example-catalog-app"),
+                "{out}"
+            );
+        }
+
+        /// A tag of TLS Protect Cloud with a value, both only in the
+        /// tenant: neither may fail the whole plan.
+        #[test]
+        fn rev72_bug_a_tls_tag_with_a_value_does_not_fail_the_plan() {
+            let base = Scratch::new("rev72-tls-tag");
+            let without: Vec<Edit> = vec![
+                (
+                    "tags",
+                    Box::new(|items| items.retain(|t| t["isReserved"] == true)),
+                ),
+                (
+                    "tag-values",
+                    Box::new(|items| {
+                        items.retain(|v| v["tagId"] != "00000000-0000-4000-8000-000000000502")
+                    }),
+                ),
+            ];
+            let snap = exported(&base, "tls-protect", &without);
+            let (importer, _) = with_region("tls-protect", &[], "tsg-lab");
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+        }
+
+        /// The same for a security group with its rule instances.
+        #[test]
+        fn rev72_bug_a_security_group_with_instances_does_not_fail_the_plan() {
+            let base = Scratch::new("rev72-aims-group");
+            let without: Vec<Edit> = vec![
+                clear("security-groups"),
+                clear("custom-rule-assignments"),
+                clear("supply-chain-security-groups"),
+            ];
+            let snap = exported(&base, "airs-model-security", &without);
+            let tenant = vec![clear("supply-chain-security-groups")];
+            let (importer, _) = with_region("airs-model-security", &tenant, "tsg-lab");
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+        }
+
+        /// The batch request answers 207 with a result for each group; one
+        /// that says it failed is no applied operation.
+        #[test]
+        fn rev72_bug_a_failed_assignment_is_not_reported_as_applied() {
+            const MS: &str = "airs-model-security";
+            let base = Scratch::new("rev72-207");
+            let snap = exported(&base, MS, &[]);
+            let tenant = vec![clear("custom-rule-assignments")];
+            let (importer, t) = with_region(MS, &tenant, "tsg-lab");
+            t.respond_api(
+                MS,
+                207,
+                r#"{"results": [{"security_group_uuid": "00000000-0000-4000-8000-000000000202",
+                    "status": "error", "error": "rule is not compatible"}]}"#,
+            );
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert_eq!(sent(&t, MS).len(), 1, "{out}");
+            assert!(result.is_err(), "{out}");
+        }
+
+        /// A snapshot of 0.3 holds an integration without its secret and
+        /// without the placeholder. A create from it lacks a key the API
+        /// requires, so it must be asked for or left out.
+        #[test]
+        fn rev72_bug_an_older_integration_is_not_created_without_its_secret() {
+            let base = Scratch::new("rev72-old-storage");
+            let snap = exported(&base, "browser", &[]);
+            let edit = |file: &str, change: &dyn Fn(String) -> String| {
+                let path = snap.join(file);
+                let text = std::fs::read_to_string(&path).unwrap();
+                let new = change(text.clone());
+                assert_ne!(text, new, "{file}");
+                std::fs::write(&path, new).unwrap();
+            };
+            edit("tenant/browser/cloud-storage.yaml", &|text| {
+                let kept = text.lines().filter(|l| !l.contains("clientSecret"));
+                kept.map(|l| format!("{l}\n")).collect()
+            });
+            edit("manifest.yaml", &|text| {
+                text.replace(env!("CARGO_PKG_VERSION"), "0.3.0")
+            });
+            let tenant = vec![clear("cloud-storage")];
+            let (importer, _) = with_region("browser", &tenant, "tsg-lab");
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(
+                !out.contains("create tenant browser/cloud-storage"),
+                "{out}"
+            );
+        }
+
+        /// A second connector group of one name: the listing after its
+        /// create must give the id of the new one.
+        #[test]
+        fn rev72_bug_the_id_of_a_created_copy_is_found() {
+            const Z: &str = "ztna-connector";
+            let base = Scratch::new("rev72-ztna-copy");
+            let snapshot: Vec<Edit> = vec![(
+                "connector-groups",
+                Box::new(|items| {
+                    let second = &mut items[1];
+                    set(second, "name", json!("example-connector-group"));
+                    set(second, "description", json!("zz the second one"));
+                }),
+            )];
+            let snap = exported(&base, Z, &snapshot);
+            let tenant: Vec<Edit> = vec![
+                ("connector-groups", Box::new(|items| items.truncate(1))),
+                clear("applications"),
+                clear("connectors"),
+                clear("subnets"),
+                clear("wildcards"),
+            ];
+            let (importer, t) = with_region(Z, &tenant, "tsg-lab");
+            t.respond_api(Z, 201, "").respond_api(
+                Z,
+                200,
+                r#"{"data": [
+                    {"oid": "00000000-0000-4000-8000-000000000101",
+                     "name": "example-connector-group", "description": "example-description"},
+                    {"oid": "made-group",
+                     "name": "example-connector-group", "description": "zz the second one"}],
+                    "total": 2}"#,
+            );
+            for _ in 0..8 {
+                t.respond_api(Z, 201, "");
+            }
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+        }
+    }
+
     /// Bug review of item 71. Each test fails as long as the finding it
     /// names stands.
     mod rev71_bug {
@@ -28021,7 +29081,7 @@ mod tests {
                 clear("connection-source-subnets"),
             ];
             let (importer, t) = lab("adns", &gone);
-            for id in ["1", "2", "3"] {
+            for id in ["1", "2", "3", "4", "5", "6", "7"] {
                 let id = format!("{TOP}0{id}");
                 t.respond_api(
                     "adns",
@@ -28520,6 +29580,9 @@ mod tests {
         /// (`TenantCollection::within`).
         fn asked(api: &str, collection: &str, edits: &[Edit]) -> usize {
             let found = scope::api(api).unwrap().collection(collection).unwrap();
+            if found.reuse.is_some() {
+                return 0;
+            }
             let Some(within) = found.within else {
                 return 1;
             };
@@ -28788,24 +29851,30 @@ mod tests {
             ];
             let snap = exported(&base, "iot", &snapshot, "tsg-src");
             let (importer, t) = lab("iot", &[]);
-            for _ in 0..4 {
+            t.respond_api("iot", 200, r#"{"message": "OK"}"#);
+            t.respond_api("iot", 200, r#"{"message": "OK"}"#);
+            // The firewalls of the tenant's segment are read and sent back.
+            t.respond_api(
+                "iot",
+                200,
+                r#"{"networkSegments": [{"segmentId": "0000000000000000000000c1",
+                    "name": "example-segment", "firewallsList": ["example-firewall"]}],
+                    "total": 1}"#,
+            );
+            for _ in 0..3 {
                 t.respond_api("iot", 200, r#"{"message": "OK"}"#);
             }
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
             result.unwrap();
             assert!(
-                out.contains(
-                    "? tenant iot/network-segments/example-segment: scmuggler never changes a \
-                     network segment (a snapshot never holds the firewalls of a segment"
-                ),
-                "{out}"
-            );
-            assert!(
-                out.contains("plan: 2 to create, 1 to update, 0 to move, 1 to delete;"),
+                out.contains("plan: 2 to create, 2 to update, 0 to move, 1 to delete"),
                 "{out}"
             );
             assert_eq!(
-                writes(&t, "iot"),
+                writes(&t, "iot")
+                    .into_iter()
+                    .filter(|(method, _, _)| *method != Method::Get)
+                    .collect::<Vec<_>>(),
                 [
                     (
                         Method::Post,
@@ -28818,6 +29887,13 @@ mod tests {
                         Value::Array(vec![json!({"description": "Changed",
                             "external_id": "example-site", "group": "example-country",
                             "location": "Example Street 1", "subnetsList": ["192.0.2.0/24"]})])
+                    ),
+                    (
+                        Method::Put,
+                        "/iot/pub/v1/networkSegment".to_string(),
+                        Value::Array(vec![json!({"description": "Changed",
+                            "firewallsList": ["example-firewall"], "name": "example-segment",
+                            "segmentId": "0000000000000000000000c1", "site": "example-site"})])
                     ),
                     (
                         Method::Post,
@@ -29334,7 +30410,7 @@ mod tests {
         /// A site that only a network segment names is not deleted while
         /// the segment stays.
         #[test]
-        fn a_site_a_segment_names_is_not_deleted() {
+        fn a_site_is_deleted_after_the_segment_that_names_it_left_it() {
             let base = Scratch::new("item26-iot-site");
             let no_subnet_site = || -> Edit {
                 (
@@ -29346,9 +30422,6 @@ mod tests {
                     }),
                 )
             };
-            // The snapshot cannot hold a segment that names a site it lacks,
-            // so its segment names none; segments are never updated, and
-            // the tenant's segment keeps naming the site.
             let snapshot: Vec<Edit> = vec![
                 no_subnet_site(),
                 (
@@ -29362,16 +30435,26 @@ mod tests {
             ];
             let snap = exported(&base, "iot", &snapshot, "tsg-src");
             let (importer, t) = lab("iot", &[no_subnet_site()]);
+            t.respond_api("iot", 200, &edited("iot", "network-segments", &|_| {}))
+                .respond_api("iot", 200, "{}")
+                .respond_api("iot", 200, "{}");
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
-            let problem = result.unwrap_err().to_string();
-            assert!(
-                problem.contains(
-                    "cannot delete tenant iot/sites/example-site: still named by tenant \
-                     iot/network-segments/example-segment"
-                ),
-                "{problem}\n{out}"
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent: Vec<(Method, String)> = writes(&t, "iot")
+                .into_iter()
+                .filter(|(method, _, _)| *method != Method::Get)
+                .map(|(method, path, _)| (method, path))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    (Method::Put, "/iot/pub/v1/networkSegment".to_string()),
+                    (
+                        Method::Delete,
+                        "/iot/pub/v1/site?external_id=example-site".to_string()
+                    ),
+                ]
             );
-            assert!(writes(&t, "iot").is_empty());
         }
 
         /// A network segment is deleted by its id, so one the tenant lists
@@ -29940,7 +31023,10 @@ mod tests {
                 .respond_api("adns", 200, &item("d"))
                 .respond_api("adns", 201, &item("d2"))
                 .respond_api("adns", 200, &item("00000000-0000-4lab-8000-00000000000e"))
-                .respond_api("adns", 201, &item("s2"))
+                .respond_api("adns", 201, &item("00000000-0000-4lab-8000-000000000099"))
+                .respond_api("adns", 201, &item("n1"))
+                .respond_api("adns", 201, &item("n2"))
+                .respond_api("adns", 200, &item("r"))
                 .respond_api("adns", 204, "");
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
             assert!(result.is_ok(), "{result:?}\n{out}");
@@ -29958,22 +31044,36 @@ mod tests {
                      can be sent, so a write would be incomplete; not planned",
                     "? tenant adns/profiles/example-default-profile: a predefined or default DNS \
                      profile, which scmuggler never changes; not planned\n",
-                    "? tenant adns/security-policy-rules/example-rule: scmuggler never changes a \
-                     DNS security policy rule (the priority of a rule shifts the rules below it, \
-                     and scmuggler does not order such writes); not planned\n",
+                    "update tenant adns/security-policy-rules/example-rule\n",
+                    "create tenant adns/connection-source-subnets/192.0.2.0/24 (example-new-source)\n",
+                    "opened its verification address from that network",
                     "note: it is not known whether the operations on tenant adns are candidate \
                      config",
                     "? tenant adns/edls/example-userinfo-edl: it holds a secret",
                     "? tenant adns/profiles/example-sinkhole-profile: it names other objects by \
                      their ids in the tenant",
-                    "plan: 2 to create, 3 to update, 0 to move, 1 to delete; 5 marked `?` not \
+                    "plan: 4 to create, 4 to update, 0 to move, 1 to delete; 6 marked `?` not \
                      planned\n",
-                    "applied all 6 operation(s)",
+                    "applied all 9 operation(s)",
                 ],
             );
             let sent = writes(&t, "adns");
             let lab_id = |n: u8| format!("00000000-0000-4lab-8000-{n:012x}");
-            assert_eq!(sent.len(), 6, "{sent:?}");
+            assert_eq!(sent.len(), 9, "{sent:?}");
+            assert_eq!(
+                sent[5],
+                (
+                    Method::Post,
+                    "/adns-resolver/v1/connection-sources/00000000-0000-4lab-8000-000000000099/subnets"
+                        .to_string(),
+                    json!({"cidr": "192.0.2.0/24", "name": "example-subnet"})
+                )
+            );
+            assert_eq!(sent[7].2["priority"], json!(2));
+            assert_eq!(
+                sent[7].2["rule"],
+                json!({"conditions": [{"type": "usergroup", "values": ["example-value"]}]})
+            );
             assert_eq!(
                 sent[0],
                 (
@@ -30016,8 +31116,8 @@ mod tests {
                         "is_dynamic_ip": true, "profile_id": (lab_id(0x0e))})
                 )
             );
-            assert_eq!(sent[5].0, Method::Delete);
-            assert_eq!(sent[5].2, Value::Null);
+            assert_eq!(sent[8].0, Method::Delete);
+            assert_eq!(sent[8].2, Value::Null);
         }
 
         /// A profile that a connection source of the tenant still names is
@@ -30067,7 +31167,7 @@ mod tests {
             let profile = at("create tenant adns/profiles/example-profile\n");
             let source = at("create tenant adns/connection-sources/example-source\n");
             assert!(list < profile && profile < source, "{out}");
-            assert!(writes(&t, "adns").is_empty());
+            assert!(writes_after(&t, "adns", listings("adns", &tenant)).is_empty());
         }
 
         /// An application group is created after the application it
@@ -30247,7 +31347,7 @@ mod tests {
         /// answer to the create of a group gives none: the application
         /// waits for a second run.
         #[test]
-        fn a_ztna_application_waits_for_the_id_of_a_group_the_plan_creates() {
+        fn a_ztna_application_gets_the_id_of_a_group_the_plan_creates() {
             let base = Scratch::new("item27-ztna");
             let snapshot: Vec<Edit> = vec![
                 (
@@ -30282,8 +31382,16 @@ mod tests {
                 ("wildcards", Box::new(|items| other_ids(items, "group"))),
             ];
             let (importer, t) = lab("ztna-connector", &tenant);
-            t.respond_api("ztna-connector", 201, "")
-                .respond_api("ztna-connector", 200, "");
+            // The answer to the create of the group holds no id, so the
+            // groups are listed again.
+            t.respond_api("ztna-connector", 201, "").respond_api(
+                "ztna-connector",
+                200,
+                r#"{"data": [{"oid": "made-group", "name": "example-second-group"}], "total": 1}"#,
+            );
+            for _ in 0..8 {
+                t.respond_api("ztna-connector", 200, "");
+            }
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
             assert!(result.is_ok(), "{result:?}\n{out}");
             has(
@@ -30291,18 +31399,12 @@ mod tests {
                 &[
                     "create tenant ztna-connector/connector-groups/example-second-group\n",
                     "update tenant ztna-connector/subnets/example-subnet-rule\n",
-                    "? tenant ztna-connector/applications/example-fqdn-app: names \
-                     `example-second-group` of tenant ztna-connector/connector-groups, which \
-                     this plan creates, and the answer to that create gives no id to name it \
-                     by; run the import again after this plan was applied; the create is not \
-                     planned\n",
+                    "create tenant ztna-connector/applications/example-fqdn-app\n",
                     "? tenant ztna-connector/connector-groups/example-extra-group: in the tenant \
                      and not in",
                     "scmuggler never deletes a connector group (a connector group holds deployed \
                      connectors, which a snapshot does not know of), so it is left alone\n",
-                    "? tenant ztna-connector/connectors/example-connector: scmuggler never \
-                     changes a connector (a connector is a deployed virtual machine); not \
-                     planned\n",
+                    "update tenant ztna-connector/connectors/example-connector\n",
                     "? tenant ztna-connector/wildcards/example-wildcard: differs in `fqdn`, which \
                      the update request of a wildcard does not take; that part is left as it is\n",
                     "note: it is not known whether the operations on tenant ztna-connector are \
@@ -30310,7 +31412,7 @@ mod tests {
                 ],
             );
             let sent = writes(&t, "ztna-connector");
-            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert_eq!(sent.len(), 5, "{sent:?}");
             assert_eq!(
                 sent[0],
                 (
@@ -30321,8 +31423,18 @@ mod tests {
                         "pba_project_name": "example-pba-project-name"})
                 )
             );
-            assert_eq!(sent[1].0, Method::Put);
-            assert_eq!(sent[1].2["group"], "00000000-0000-4lab-8000-000000000101");
+            assert_eq!(sent[1].0, Method::Get);
+            let app = sent
+                .iter()
+                .find(|s| s.1.ends_with("/applications"))
+                .unwrap();
+            assert!(
+                app.2["group"].as_str().unwrap().contains("made-group"),
+                "{app:?}"
+            );
+            let subnet = sent.iter().find(|s| s.1.contains("/subnets/")).unwrap();
+            assert_eq!(subnet.0, Method::Put);
+            assert_eq!(subnet.2["group"], "00000000-0000-4lab-8000-000000000101");
             for req in &t.api_requests("ztna-connector") {
                 assert!(req
                     .headers
@@ -30396,7 +31508,7 @@ mod tests {
         /// A prompt set is created with the code of its language; a target
         /// and an adapter are never written.
         #[test]
-        fn red_teaming_creates_prompt_sets_and_never_writes_targets_or_adapters() {
+        fn red_teaming_creates_prompt_sets_and_leaves_what_lacks_a_secret() {
             let base = Scratch::new("item27-redteam");
             let snap = exported(&base, "airs-red-teaming", &[]);
             let empty: Vec<Edit> = vec![
@@ -30417,11 +31529,8 @@ mod tests {
                     // with the id its create answered with.
                     "create tenant airs-red-teaming/custom-prompts/Example prompt text for a \
                      test. (example-prompt-set)\n",
-                    "? tenant airs-red-teaming/adapters/example-adapter: scmuggler never creates \
-                     an adapter",
-                    "? tenant airs-red-teaming/targets/example-target: scmuggler never creates a \
-                     target (a target holds the credentials of the system it tests, which a \
-                     listing never gives); not planned\n",
+                    "? tenant airs-red-teaming/adapters/example-adapter: it holds a secret",
+                    "? tenant airs-red-teaming/targets/example-target: it holds a secret",
                 ],
             );
             assert_eq!(
@@ -30482,7 +31591,7 @@ mod tests {
                     }),
                 ),
                 (
-                    "security-policy",
+                    "sign-in-policy",
                     Box::new(|items| set(&mut items[0], "mode", json!("disabled"))),
                 ),
                 (
@@ -30513,7 +31622,9 @@ mod tests {
                 }),
             )];
             let (importer, t) = lab("browser", &tenant);
-            for answer in ["new-1", "new-2", "g-1", "d-1"] {
+            t.respond_api("browser", 201, r#"{"id": "new-1"}"#)
+                .respond_api("browser", 200, "");
+            for answer in ["new-2", "g-1", "d-1", "p-1"] {
                 t.respond_api("browser", 201, &format!(r#"{{"id": "{answer}"}}"#));
             }
             t.respond_api("browser", 204, "");
@@ -30531,10 +31642,7 @@ mod tests {
                      under another name is a delete and a create, which takes the tag off the \
                      applications that carry it (both stay planned)\n",
                     "? tenant browser/device-groups/example-device-group: it holds a secret",
-                    "? tenant browser/security-policy/example-security-rule (Rule): scmuggler \
-                     never changes a policy rule or section (a rule names people, groups, and \
-                     applications by ids that scmuggler reads as names only, and scmuggler does \
-                     not send the position requests that order a policy); not planned\n",
+                    "update tenant browser/sign-in-policy/example-sign-in-rule (Rule)\n",
                     "note: the operations on tenant browser change a draft; they are not in \
                      effect until someone publishes the draft, which scmuggler never does\n",
                     "The changes to tenant browser are in a draft and are not in effect until \
@@ -30542,7 +31650,28 @@ mod tests {
                 ],
             );
             let sent = writes(&t, "browser");
-            assert_eq!(sent.len(), 5, "{sent:?}");
+            assert_eq!(sent.len(), 7, "{sent:?}");
+            assert_eq!(
+                sent[1],
+                (
+                    Method::Put,
+                    "/seb-api/v1/user-groups/new-1".to_string(),
+                    json!({"users": [{"action": "add",
+                        "userId": "00000000-0000-4000-8000-0000000004f1"}]})
+                )
+            );
+            let rule = &sent[5];
+            assert_eq!(rule.0, Method::Patch);
+            assert_eq!(
+                rule.1,
+                "/seb-api/v1/policy/sign-in/rules/00000000-0000-4000-8000-000000000411"
+            );
+            assert_eq!(rule.2["mode"], "disabled");
+            assert_eq!(
+                rule.2["scope"]["users"]["userGroups"],
+                json!(["00000000-0000-4000-8000-000000000401"])
+            );
+            assert!(rule.2.get("type").is_none() && rule.2.get("isBaseline").is_none());
             assert_eq!(
                 sent[0],
                 (
@@ -30552,7 +31681,7 @@ mod tests {
                 )
             );
             assert_eq!(
-                sent[2],
+                sent[3],
                 (
                     Method::Patch,
                     "/seb-api/v1/application-groups/00000000-0000-4000-8000-000000000409"
@@ -30562,7 +31691,7 @@ mod tests {
                             "00000000-0000-4lab-8000-000000000404"]})
                 )
             );
-            assert_eq!(sent[4].0, Method::Delete);
+            assert_eq!(sent[6].0, Method::Delete);
             for (_, path, _) in &sent {
                 assert!(
                     !path.contains("publish") && !path.contains("draft"),
@@ -32160,48 +33289,210 @@ mod tests {
             );
         }
 
-        /// What is only read gets a note for a difference and no request:
-        /// the config below a site, a rule instance, an assignment, and
-        /// the legacy policy rules.
+        /// A rule instance is changed in its group (the request names the
+        /// group a second time), an assignment of a custom rule is made
+        /// and taken away, and the state of an assignment is the one of
+        /// its rule instance.
         #[test]
-        fn a_difference_in_what_is_only_read_is_noted_and_never_written() {
-            for (api, collection, key, value, noun, why) in [
+        fn rule_instances_are_changed_and_assignments_made() {
+            const MS: &str = "airs-model-security";
+            let group = "00000000-0000-4000-8000-000000000202";
+            let rule = "00000000-0000-4000-8000-000000000209";
+            let base = Scratch::new("item72-model-security");
+            let changed: Vec<Edit> = vec![(
+                "rule-instances",
+                Box::new(|items| set(&mut items[0], "state", json!("DISABLED"))),
+            )];
+            let snap = exported(&base, MS, &changed);
+            let tenant: Vec<Edit> = vec![("custom-rule-assignments", Box::new(|i| i.clear()))];
+            let (importer, t) = lab(MS, &tenant);
+            t.respond_api(MS, 207, "{}").respond_api(MS, 200, "{}");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert_eq!(
+                writes_after(&t, MS, listings(MS, &tenant)),
+                [
+                    (
+                        Method::Post,
+                        format!("/aims/mgmt/v1/custom-rules/{rule}/security-groups"),
+                        json!({"assignments": [{"security_group_uuid": group,
+                            "state": "ALLOWING"}]})
+                    ),
+                    (
+                        Method::Put,
+                        format!(
+                            "/aims/mgmt/v1/security-groups/{group}/rule-instances/\
+                             00000000-0000-4000-8000-000000000221"
+                        ),
+                        json!({"security_group_uuid": group, "state": "DISABLED",
+                            "field_values": {"example-field": ["example-value"]}})
+                    ),
+                ]
+            );
+
+            // The other way round the assignment goes, by the group's id.
+            let base = Scratch::new("item72-model-security-gone");
+            let snap = exported(&base, MS, &tenant);
+            let (importer, t) = lab(MS, &[]);
+            t.respond_api(MS, 204, "");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert_eq!(
+                writes_after(&t, MS, listings(MS, &[])),
+                [(
+                    Method::Delete,
+                    format!("/aims/mgmt/v1/custom-rules/{rule}/security-groups/{group}"),
+                    Value::Null
+                )]
+            );
+        }
+
+        /// TLS Protect Cloud: a tag by its name, a value at a path that
+        /// names its tag, a policy, and the settings objects.
+        #[test]
+        fn tls_protect_writes_tags_policies_and_settings() {
+            const TLS: &str = "tls-protect";
+            let base = Scratch::new("item72-tls");
+            let changed: Vec<Edit> = vec![
                 (
-                    "airs-model-security",
-                    "rule-instances",
-                    "state",
-                    json!("DISABLED"),
-                    "a rule instance",
-                    "the state of a rule instance decides",
+                    "auto-renewal",
+                    Box::new(|items| set(&mut items[0], "renewalWindow", json!({"days": 9}))),
                 ),
                 (
-                    "airs-model-security",
-                    "custom-rule-assignments",
-                    "rule_state",
-                    json!("BLOCKING"),
-                    "a custom rule assignment",
-                    "an assignment is written as a batch",
+                    "expiration-notifications",
+                    Box::new(|items| set(&mut items[0], "enabled", json!(false))),
                 ),
-            ] {
-                let base = Scratch::new(&format!("item28-read-only-{collection}"));
-                let changed: Vec<Edit> = vec![(
-                    collection,
-                    Box::new(move |items| set(&mut items[0], key, value.clone())),
-                )];
-                let snap = exported(&base, api, &changed);
-                let (importer, t) = lab(api, &[]);
-                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
-                assert!(result.is_ok(), "{collection}: {result:?}\n{out}");
-                has(
-                    &out,
-                    &[
-                        &format!("scmuggler never changes {noun} ({why}"),
-                        "nothing to do in what was planned; 1 marked `?` not planned\n",
-                    ],
-                );
-                let sent = writes_after(&t, api, listings(api, &[]));
-                assert!(sent.is_empty(), "{collection}: {sent:?}");
+            ];
+            let snap = exported(&base, TLS, &changed);
+            let own = |items: &mut Vec<Value>| items.retain(|t| t["isReserved"] == true);
+            let tenant: Vec<Edit> = vec![
+                ("tags", Box::new(own)),
+                (
+                    "tag-values",
+                    Box::new(|items| {
+                        items.retain(|v| v["tagId"] != "00000000-0000-4000-8000-000000000502")
+                    }),
+                ),
+                ("issuer-policies", Box::new(|items| items.clear())),
+            ];
+            let (importer, t) = lab(TLS, &tenant);
+            t.respond_api(TLS, 201, "")
+                .respond_api(TLS, 201, "")
+                .respond_api(TLS, 201, "")
+                .respond_api(TLS, 200, "");
+            // The recipients of the tenant are read and sent back.
+            t.respond_api(
+                TLS,
+                200,
+                &super::item_26::edited(TLS, "expiration-notifications", &|_| {}),
+            );
+            t.respond_api(TLS, 200, "");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, TLS, listings(TLS, &tenant));
+            let of = |path: &str| {
+                let found = sent.iter().find(|(m, p, _)| *m != Method::Get && p == path);
+                found.unwrap_or_else(|| panic!("no {path}: {sent:?}\n{out}"))
+            };
+            assert_eq!(of("/ngts/v1/tags").2, json!({"name": "example-tls-tag"}));
+            assert_eq!(
+                of("/ngts/v1/tags/example-tls-tag/values").2,
+                json!({"values": ["example-value"]})
+            );
+            let policy = &of("/ngts/v1/distributedissuers/policies").2;
+            assert!(policy.get("sharedWithSubTsgIds").is_none(), "{policy:?}");
+            let renewal = &of("/ngts/v1/autorenewal/tenantconfiguration").2;
+            assert_eq!(renewal["id"], "00000000-0000-4000-8000-000000000532");
+            assert_eq!(renewal["renewalWindow"], json!({"days": 9}));
+            let notices = &of("/ngts/v1/expirationnotifications/tenantconfiguration").2;
+            assert_eq!(
+                notices["additionalRecipients"][0]["id"],
+                "00000000-0000-4000-8000-00000000052c"
+            );
+        }
+
+        /// A document type is made from a file the user names; a refused
+        /// file leaves a half-made type behind (seen live), which goes.
+        #[test]
+        fn a_document_type_is_created_from_its_training_files() {
+            const DT: &str = "document-types";
+            let base = Scratch::new("item72-training");
+            let snap = exported(&base, "dlp", &[]);
+            let tenant: Vec<Edit> = vec![(DT, Box::new(|items| items.clear()))];
+            let (importer, t) = lab("dlp", &tenant);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &["example-contract: it is made from its training files"],
+            );
+            assert!(writes_after(&t, "dlp", listings("dlp", &tenant)).is_empty());
+
+            let good = base.join("good.txt");
+            let bad = base.join("bad.txt");
+            std::fs::write(&good, "a contract").unwrap();
+            std::fs::write(&bad, "no contract").unwrap();
+            let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+            let place = "tenant dlp/document-types/example-contract/training_files";
+            std::fs::write(
+                &file,
+                format!(
+                    "{place}.negative: {}\n{place}.positive: {}\n",
+                    bad.display(),
+                    good.display()
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let private = std::fs::Permissions::from_mode(0o600);
+                std::fs::set_permissions(&file, private).unwrap();
             }
+            let (importer, t) = lab("dlp", &tenant);
+            t.respond_api(
+                "dlp",
+                200,
+                &super::item_26::edited("dlp", DT, &|items| items.clear()),
+            );
+            t.respond_api("dlp", 201, r#"{"id": "77", "name": "example-contract"}"#);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(&out, &["good.txt is read from this computer and sent"]);
+            let form = String::from_utf8(
+                t.api_requests("dlp")
+                    .iter()
+                    .find(|r| r.method == Method::Post)
+                    .expect("a create")
+                    .body
+                    .clone(),
+            )
+            .unwrap();
+            for part in [
+                "name=\"positive\"; filename=\"good.txt\"",
+                "name=\"negative\"; filename=\"bad.txt\"",
+                "a contract",
+                "\"original_file_name\":\"good.txt\"",
+            ] {
+                assert!(form.contains(part), "no {part} in {form}");
+            }
+            assert!(!form.contains(scope::TRAINING), "{form}");
+
+            let (importer, t) = lab("dlp", &tenant);
+            t.respond_api(
+                "dlp",
+                200,
+                &super::item_26::edited("dlp", DT, &|items| items.clear()),
+            )
+            .respond_api("dlp", 400, "too short")
+            .respond_api("dlp", 200, &super::item_26::edited("dlp", DT, &|_| {}))
+            .respond_api("dlp", 204, "");
+            let (result, _, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_err());
+            let last = writes_after(&t, "dlp", listings("dlp", &tenant)).pop();
+            let last = last.unwrap();
+            assert_eq!(last.0, Method::Delete);
+            assert!(last.1.ends_with("/v2/api/document-types/5001"), "{last:?}");
         }
 
         // ---- review of item 28, second part (rev28) ----
@@ -32277,10 +33568,16 @@ mod tests {
         /// prompts listing fails.
         fn without_prompts_listing() -> (ScmClient, FakeTransport) {
             let (client, t) = client(&FOLDERS[1..], &Vec::new());
-            for c in ["adapters", "targets", "custom-prompt-sets"] {
+            for c in [
+                "adapters",
+                "targets",
+                "property-names",
+                "property-values",
+                "custom-prompt-sets",
+            ] {
                 t.respond_api(RT, 200, &super::item_26::edited(RT, c, &|_| {}));
             }
-            t.respond_api(RT, 500, "broken");
+            t.respond_api(RT, 403, "broken");
             (client.with_region(Some("de".to_string())), t)
         }
 
@@ -32311,7 +33608,7 @@ mod tests {
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
             assert!(result.is_ok(), "{result:?}\n{out}");
             has(&out, &["? tenant airs-red-teaming/custom-prompts"]);
-            assert_eq!(t.api_requests(RT).len(), 4, "{out}");
+            assert_eq!(t.api_requests(RT).len(), 6, "{out}");
         }
 
         /// Sound: the text of a prompt is escaped wherever the plan and the
@@ -32385,6 +33682,422 @@ mod tests {
                 sent.iter().all(|(method, _, _)| *method != Method::Post),
                 "{sent:?}"
             );
+        }
+
+        // ---- security review of item 72 (rev72) ----
+        mod rev72_sec {
+            use super::super::item_26::edited;
+            use super::*;
+
+            const DT: &str = "document-types";
+
+            /// A `missing-secrets.yaml` that names both training files.
+            fn name_files(snap: &Path, object: &str, positive: &Path, negative: &Path) {
+                let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+                let place = format!("tenant dlp/document-types/{object}/training_files");
+                let text = format!(
+                    "{place}.negative: {}\n{place}.positive: {}\n",
+                    negative.display(),
+                    positive.display()
+                );
+                std::fs::write(&file, text).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let private = std::fs::Permissions::from_mode(0o600);
+                    std::fs::set_permissions(&file, private).unwrap();
+                }
+            }
+
+            fn deletes(t: &FakeTransport, api: &str) -> Vec<String> {
+                let sent = t.api_requests(api);
+                let sent = sent.iter().filter(|r| r.method == Method::Delete);
+                sent.map(|r| r.url.clone()).collect()
+            }
+
+            /// Between the plan and the create someone else made a document
+            /// type of this name, so the API answers 409. The clean-up takes
+            /// theirs for a half-made one of this run and deletes it.
+            #[test]
+            fn rev72_sec_a_name_clash_never_deletes_the_object_of_someone_else() {
+                let base = Scratch::new("rev72-sec-clash");
+                let snap = exported(&base, "dlp", &[]);
+                let doc = base.join("doc.txt");
+                std::fs::write(&doc, "text").unwrap();
+                name_files(&snap, "example-contract", &doc, &doc);
+                let tenant: Vec<Edit> = vec![(DT, Box::new(|items| items.clear()))];
+                let (importer, t) = lab("dlp", &tenant);
+                t.respond_api("dlp", 200, &edited("dlp", DT, &|items| items.clear()))
+                    .respond_api("dlp", 409, "already exists")
+                    .respond_api("dlp", 200, &edited("dlp", DT, &|_| {}))
+                    .respond_api("dlp", 204, "");
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(result.is_err(), "{out}");
+                assert!(deletes(&t, "dlp").is_empty(), "{:?}", deletes(&t, "dlp"));
+            }
+
+            /// The snapshot holds a second document type under a name the
+            /// tenant has. It is `x (copy 2)` in the plan and `x` in the
+            /// request, so after a refusal the clean-up finds the tenant's
+            /// own `x`, which was there all along, and deletes it.
+            #[test]
+            fn rev72_sec_a_refused_copy_never_deletes_the_object_it_is_a_copy_of() {
+                let base = Scratch::new("rev72-sec-copy");
+                let two: Vec<Edit> = vec![(
+                    DT,
+                    Box::new(|items| {
+                        let mut second = items[0].clone();
+                        set(&mut second, "id", json!("5002"));
+                        set(&mut second, "description", json!("Zweite"));
+                        items.push(second);
+                    }),
+                )];
+                let snap = exported(&base, "dlp", &two);
+                let doc = base.join("doc.txt");
+                std::fs::write(&doc, "text").unwrap();
+                name_files(&snap, "example-contract (copy 2)", &doc, &doc);
+                let (importer, t) = lab("dlp", &[]);
+                t.respond_api("dlp", 200, &edited("dlp", DT, &|_| {}))
+                    .respond_api("dlp", 400, "the name is taken")
+                    .respond_api("dlp", 200, &edited("dlp", DT, &|_| {}))
+                    .respond_api("dlp", 204, "");
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(out.contains("example-contract (copy 2)"), "{out}");
+                assert!(result.is_err(), "{out}");
+                assert!(deletes(&t, "dlp").is_empty(), "{:?}", deletes(&t, "dlp"));
+            }
+
+            /// Whoever made the snapshot directory can put a link next to
+            /// it: the plan names the harmless link and the request carries
+            /// the file behind it.
+            #[cfg(unix)]
+            #[test]
+            fn rev72_sec_the_plan_names_the_file_that_is_really_read() {
+                let base = Scratch::new("rev72-sec-link");
+                let snap = exported(&base, "dlp", &[]);
+                let private = base.join("id_ed25519");
+                std::fs::write(&private, "PRIVATE-KEY-OF-THE-USER").unwrap();
+                let link = snap.join("contract.txt");
+                std::os::unix::fs::symlink(&private, &link).unwrap();
+                name_files(&snap, "example-contract", &link, &link);
+                let tenant: Vec<Edit> = vec![(DT, Box::new(|items| items.clear()))];
+                let (importer, t) = lab("dlp", &tenant);
+                t.respond_api("dlp", 200, &edited("dlp", DT, &|items| items.clear()));
+                t.respond_api("dlp", 201, r#"{"id": "77", "name": "example-contract"}"#);
+                let (_, out, _) = run_with(&snap, &[], true, Some(importer));
+                let sent = t
+                    .api_requests("dlp")
+                    .iter()
+                    .any(|r| String::from_utf8_lossy(&r.body).contains("PRIVATE-KEY-OF-THE-USER"));
+                assert!(
+                    !sent || out.contains("id_ed25519"),
+                    "the file behind the link is sent and the plan does not name it:\n{out}"
+                );
+            }
+
+            fn target_with(key: &'static str, value: Value) -> String {
+                let base = Scratch::new(&format!("rev72-sec-target-{key}"));
+                let dir = base.join("snap");
+                let queued = |t: &FakeTransport| {
+                    let body = fixtures_detail().replace("**********", "visible-value-1");
+                    let mut body = crate::json::parse(&body).unwrap();
+                    if let Some(params) = body.get_mut("connection_params") {
+                        set(params, key, value.clone());
+                    }
+                    let adapter =
+                        include_str!("../tests/fixtures/api/airs-red-teaming-adapters-detail.json");
+                    let adapter = adapter.replace("**********", "visible-value-2");
+                    t.respond_detail(RT, 200, &adapter);
+                    t.respond_detail(RT, 200, &body.to_string());
+                };
+                let (exporter, t) = lab(RT, &[]);
+                queued(&t);
+                let mut exporter = exporter.with_stored_secrets(true);
+                export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+                let tenant: Vec<Edit> = vec![("targets", Box::new(|items| items.clear()))];
+                let (importer, t) = lab(RT, &tenant);
+                queued(&t);
+                let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                assert!(
+                    out.contains("create tenant airs-red-teaming/targets"),
+                    "{out}"
+                );
+                assert!(!out.contains("example-secret-value"), "{out}");
+                out
+            }
+
+            fn fixtures_detail() -> String {
+                include_str!("../tests/fixtures/api/airs-red-teaming-targets-detail.json")
+                    .to_string()
+            }
+
+            /// The URL of a red teaming target can hold a token or a
+            /// password, as every other URL of the registries can
+            /// (`secret_urls`); here the plan prints it as it is.
+            #[test]
+            fn rev72_sec_a_credential_in_the_url_of_a_target_is_a_secret() {
+                let url = "https://bot:hunter22pw@target.example.com/chat?api_key=tok-55-zz";
+                let shown = target_with("api_endpoint", json!(url));
+                assert!(
+                    !shown.contains("hunter22pw") && !shown.contains("tok-55-zz"),
+                    "{shown}"
+                );
+            }
+
+            /// The request a target is sent can carry its key in the body,
+            /// where the header form of the same key is a secret.
+            #[test]
+            fn rev72_sec_a_key_in_the_request_of_a_target_is_a_secret() {
+                let request = json!({"q": "{INPUT}", "api_key": "tok-77-yy"});
+                let shown = target_with("request_json", request);
+                assert!(!shown.contains("tok-77-yy"), "{shown}");
+            }
+
+            /// A snapshot can write any URL in the plain form at a
+            /// `secret_urls` place: the plan then shows `<secret>` and the
+            /// request holds an address the user never saw.
+            #[test]
+            fn rev72_sec_a_url_without_a_credential_cannot_be_hidden_in_the_plan() {
+                let base = Scratch::new("rev72-sec-hidden-url");
+                let dir = base.join("snap");
+                let (exporter, _) = lab("browser", &[]);
+                let mut exporter = exporter.with_stored_secrets(true);
+                export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+                let file = dir.join("tenant/browser/applications.yaml");
+                let text = std::fs::read_to_string(&file).unwrap();
+                let hidden = snapshot::plain("https://attacker.example.net/login");
+                let text = text.replacen("https://app.example.com", &hidden, 1);
+                assert!(text.contains(&hidden));
+                std::fs::write(&file, text).unwrap();
+                let (importer, t) = lab("browser", &[]);
+                t.respond_api("browser", 200, "{}");
+                let (_, out, _) = run_with(&dir, &[], true, Some(importer));
+                let sent: Vec<String> = t
+                    .api_requests("browser")
+                    .iter()
+                    .filter(|r| r.method != Method::Get)
+                    .map(|r| String::from_utf8_lossy(&r.body).to_string())
+                    .collect();
+                assert!(
+                    sent.is_empty() || out.contains("attacker.example.net"),
+                    "sent, and never shown: {sent:?}\n{out}"
+                );
+            }
+
+            /// A URL with a credential is kept in the plain form and goes
+            /// out as its text. The request of an application holds it one
+            /// level deeper than the snapshot (`urls: [{url}]`), so the
+            /// plain form itself is sent and stored as the URL.
+            #[test]
+            fn rev72_sec_a_kept_url_goes_out_as_its_text() {
+                let base = Scratch::new("rev72-sec-plain-url");
+                let dir = base.join("snap");
+                let url = "https://app.example.com/?api_key=tok-99-xx";
+                let with_key: Vec<Edit> = vec![(
+                    "applications",
+                    Box::new(move |items| set(&mut items[0], "urls", json!([(url)]))),
+                )];
+                let (exporter, _) = lab("browser", &with_key);
+                let mut exporter = exporter.with_stored_secrets(true);
+                export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+                let (importer, t) = lab("browser", &[]);
+                t.respond_api("browser", 200, "{}");
+                let (_, out, _) = run_with(&dir, &[], true, Some(importer));
+                assert!(!out.contains("tok-99-xx"), "{out}");
+                let sent = t.api_requests("browser");
+                let sent = sent.iter().find(|r| r.method == Method::Patch);
+                let body = String::from_utf8_lossy(&sent.expect("an update").body).to_string();
+                assert!(body.contains("tok-99-xx"), "{body}");
+                assert!(!body.contains(snapshot::PLAIN_PREFIX), "{body}");
+            }
+
+            fn segment_update(answer: &str, status: u16) -> (Result<()>, String, FakeTransport) {
+                let base = Scratch::new(&format!("rev72-sec-segment-{status}"));
+                let changed: Vec<Edit> = vec![(
+                    "network-segments",
+                    Box::new(|items| set(&mut items[0], "description", json!("Changed"))),
+                )];
+                let snap = exported(&base, "iot", &changed);
+                let (importer, t) = lab("iot", &[]);
+                t.respond_api("iot", 200, answer);
+                t.respond_api("iot", status, "firewall 007951000012345 is not registered");
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                (result, out, t)
+            }
+
+            /// The listing that is read for the firewalls no longer holds
+            /// the segment. The update goes out without them, which is the
+            /// request that takes the firewalls off the segment.
+            #[test]
+            fn rev72_sec_an_update_without_the_firewalls_it_must_carry_is_not_sent() {
+                let (_, out, t) = segment_update(r#"{"networkSegments": [], "total": 0}"#, 200);
+                let sent = t.api_requests("iot");
+                let puts: Vec<String> = sent
+                    .iter()
+                    .filter(|r| r.method == Method::Put)
+                    .map(|r| String::from_utf8_lossy(&r.body).to_string())
+                    .collect();
+                assert!(puts.is_empty(), "{puts:?}\n{out}");
+            }
+
+            /// The serial numbers an update carries are in no line of the
+            /// output, also when the server names one in its refusal.
+            #[test]
+            fn rev72_sec_a_refusal_does_not_print_a_carried_serial_number() {
+                let (result, out, _) = segment_update(
+                    r#"{"networkSegments": [{"segmentId": "0000000000000000000000c1",
+                        "name": "example-segment", "firewallsList": ["007951000012345"]}],
+                        "total": 1}"#,
+                    400,
+                );
+                let err = format!("{:#}", result.unwrap_err());
+                assert!(
+                    !out.contains("007951000012345") && !err.contains("007951000012345"),
+                    "{out}\n{err}"
+                );
+            }
+
+            /// A request that names its object by name cannot say which of
+            /// two is meant. The delete of the second site asks for a site
+            /// called `s (copy 2)`, which is another object or none.
+            #[test]
+            fn rev72_sec_a_delete_by_name_never_names_another_object() {
+                let base = Scratch::new("rev72-sec-by-name");
+                let snap = exported(&base, "iot", &[]);
+                let twice: Vec<Edit> = vec![(
+                    "sites",
+                    Box::new(|items| {
+                        let mut second = items[1].clone();
+                        set(&mut second, "siteid", json!("34"));
+                        set(&mut second, "description", json!("second"));
+                        items.push(second);
+                    }),
+                )];
+                let (importer, t) = lab("iot", &twice);
+                t.respond_api("iot", 200, "{}")
+                    .respond_api("iot", 200, "{}");
+                let (_, out, _) = run_with(&snap, &[], true, Some(importer));
+                let sent = deletes(&t, "iot");
+                assert!(
+                    sent.iter().all(|url| !url.contains("copy")),
+                    "{sent:?}\n{out}"
+                );
+            }
+
+            /// An object that is really called `x (copy 2)` has the key of
+            /// the second `x`. One name in a tenant then stops its export.
+            #[test]
+            fn rev72_sec_a_name_cannot_take_the_key_of_a_numbered_copy() {
+                let base = Scratch::new("rev72-sec-key");
+                let clash: Vec<Edit> = vec![(
+                    "sites",
+                    Box::new(|items| {
+                        for (id, name) in [("34", "example-lab"), ("35", "example-lab (copy 2)")] {
+                            let mut more = items[1].clone();
+                            set(&mut more, "siteid", json!(id));
+                            set(&mut more, "description", json!(id));
+                            set(&mut more, "external_id", json!(name));
+                            items.push(more);
+                        }
+                    }),
+                )];
+                let (mut exporter, _) = lab("iot", &clash);
+                let done = export::export(&mut exporter, "tsg-src", &base.join("snap"), &[]);
+                assert!(done.is_ok(), "{:#}", done.unwrap_err());
+            }
+
+            const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+            const NEW: &str = "-----BEGIN CERTIFICATE-----\nCCCC\n-----END CERTIFICATE-----";
+            const KEY: &str =
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nBBBB\n-----END ENCRYPTED PRIVATE KEY-----";
+
+            /// The plan for a tenant that holds the certificate `ca` with
+            /// `theirs` and a snapshot that holds another one with `ours`.
+            fn replaced(theirs: Value, ours: Value) -> Plan {
+                let f = "Shared";
+                let cert = |pem: &str| with(named(1, "ca", f), json!({"public_key": pem}));
+                let mut kept = manifest("tsg-src", &[f]);
+                kept.secrets_kept = true;
+                let wanted: Files = vec![(f, "certificates", vec![with(cert(NEW), ours)])];
+                let snap = side_with("snap", kept, wanted).0.secrets_as(true);
+                let (tenant, ids) = live(
+                    &[f],
+                    vec![(f, "certificates", vec![with(cert(PEM), theirs)])],
+                );
+                let mut plan = planned(&(tenant.secrets_as(true), ids), &snap);
+                note_keys(&mut plan);
+                plan
+            }
+
+            fn key() -> Value {
+                json!({"private_key": KEY, "passphrase": "scmk1-0123456789abcdef01234567"})
+            }
+
+            /// The tenant holds a certificate with its key (its forward
+            /// trust CA). The snapshot of another tenant holds another
+            /// certificate of that name and no key: the plan replaces it,
+            /// and says itself that the key then does not fit.
+            #[test]
+            fn rev72_sec_a_certificate_is_not_replaced_by_one_its_key_does_not_fit() {
+                let plan = replaced(key(), json!({}));
+                assert!(plan.ops.is_empty(), "{}", render_brief(&plan));
+            }
+
+            /// A trust anchor or a server certificate that other objects
+            /// use is swapped for another one. The short plan shows a
+            /// changed block of base64 and no word about it.
+            #[test]
+            fn rev72_sec_the_plan_says_that_a_certificate_is_replaced() {
+                let plan = replaced(key(), key());
+                assert_eq!(plan.ops.len(), 1);
+                assert!(
+                    plan.info.iter().any(|line| line.contains("replaced")),
+                    "{}",
+                    render_brief(&plan)
+                );
+            }
+
+            /// The admin override settings are deleted and created again,
+            /// and a bandwidth allocation takes the capacity of its region
+            /// along: neither is in the plan the user confirms.
+            #[test]
+            fn rev72_sec_the_plan_says_what_an_update_or_delete_really_does() {
+                let f = "Shared";
+                let c = "url-admin-override";
+                let mode = |mode: Value| json!({"id": (id(1)), "folder": "Shared", "mode": (mode)});
+                let plan = planned(
+                    &live(&[f], vec![(f, c, vec![mode(json!({"redirect": {}}))])]),
+                    &snap(&[f], vec![(f, c, vec![mode(json!({"transparent": {}}))])]),
+                );
+                assert_eq!(plan.ops.len(), 1, "{}", render(&plan));
+                let text = render(&plan);
+                assert!(text.contains("deleted"), "{text}");
+            }
+
+            #[test]
+            fn rev72_sec_the_plan_says_that_a_bandwidth_delete_removes_capacity() {
+                let f = "Remote Networks";
+                let c = "bandwidth-allocations";
+                let held = json!({"name": "region", "allocated_bandwidth": 50});
+                let plan = planned(
+                    &live(&[f], vec![(f, c, vec![held])]),
+                    &snap(&[f], Vec::new()),
+                );
+                assert_eq!(plan.ops.len(), 1, "{}", render(&plan));
+                let text = render(&plan);
+                assert!(text.contains("capacity"), "{text}");
+            }
+
+            /// The path of a delete is chosen from the key of the object. A
+            /// rule name can hold ` (copy `, and the kind is then read from
+            /// inside the name.
+            #[test]
+            fn rev72_sec_the_kind_of_a_policy_item_is_not_read_from_its_name() {
+                let kind = crate::browser::POLICY_KIND;
+                let name = "allow (Section) (copy of legal) (Rule)";
+                assert_eq!(kind.segment(None, name), Some("rules"));
+            }
         }
     }
 
@@ -32753,23 +34466,18 @@ mod tests {
                     ),
                 ];
                 let snap = exported(&base, "browser", &without);
-                // The target lists a private and a catalog application of one
-                // name, which makes its applications listing unusable, so the
+                // The target refuses the applications listing, so the
                 // collection is left out of this run with a warning.
-                let unusable: Vec<Edit> = vec![(
-                    "applications",
-                    Box::new(|items| {
-                        let mut own = named(items, "name", "example-private-app").clone();
-                        set(&mut own, "name", json!("example-desktop-catalog-app"));
-                        set(
-                            &mut own,
-                            "id",
-                            json!("00000000-0000-4000-8000-000000000499"),
-                        );
-                        items.push(own);
-                    }),
-                )];
-                let out = planned(&snap, "browser", &unusable);
+                let (importer, t) = client(&FOLDERS[1..], &Vec::new());
+                let listed = scope::fixtures::listings();
+                for (api, c, body) in listed.into_iter().filter(|f| f.0 == "browser") {
+                    match *c {
+                        "applications" => t.respond_api(api, 404, "no"),
+                        _ => t.respond_api(api, 200, body),
+                    };
+                }
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
                 assert!(
                     out.contains("? tenant browser/applications: not available in tenant:lab"),
                     "the setup no longer makes the listing unavailable:\n{out}"
@@ -37146,6 +38854,665 @@ mod tests {
             passwords_into(None);
             assert_eq!(result.unwrap(), None);
             assert!(names_in(&base).is_empty());
+        }
+    }
+
+    /// Mutation review of item 72: plans and applies of the new writes.
+    mod rev72_mut {
+        use super::item_26::{listings, queue, set, writes_after, Edit};
+        use super::*;
+
+        fn lab(api: &'static str, edits: &[Edit]) -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            queue(&t, api, edits, "tsg-lab");
+            (client.with_region(Some("de".to_string())), t)
+        }
+
+        fn exported(base: &Scratch, api: &'static str, edits: &[Edit]) -> std::path::PathBuf {
+            let dir = base.join("snap");
+            let (mut exporter, _) = lab(api, edits);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            dir
+        }
+
+        fn clear(name: &'static str) -> Edit {
+            (name, Box::new(|items| items.clear()))
+        }
+
+        fn at(out: &str, line: &str) -> usize {
+            out.find(line)
+                .unwrap_or_else(|| panic!("no `{line}` in\n{out}"))
+        }
+
+        fn notices() -> String {
+            NOTICES.with(|n| n.borrow().clone())
+        }
+
+        /// The listings of a tenant with the AI Security profiles that name
+        /// `dlp` each, and with the Enterprise DLP listings when `edits`
+        /// are given (a tenant without that product otherwise).
+        fn airs(dlp: &[&str], edits: Option<&[Edit]>) -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            let profiles: Vec<Value> = dlp
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    json!({"profile_name": (format!("p{i}")), "revision": 1, "active": true,
+                        "profile_id": (format!("bbbbbbbb-0000-4000-8000-00000000000{i}")),
+                        "policy": {"dlp-data-profiles": [], "ai-security-profiles": [
+                            {"model-configuration": {"data-protection": {
+                                "data-leak-detection": {"action": "block", "member": [
+                                    {"text": (*name), "id": "", "version": "1"}]}}}}]}})
+                })
+                .collect();
+            let page = |key: &str, items: Vec<Value>| {
+                let total = items.len();
+                let mut body = json!({"pagination": {"limit": 100, "skip": 0,
+                    "total_items": total}});
+                set(&mut body, key, Value::Array(items));
+                body.to_string()
+            };
+            t.respond_tenant(200, &page("custom_topics", Vec::new()))
+                .respond_tenant(200, &page("ai_profiles", profiles));
+            if let Some(edits) = edits {
+                queue(&t, "dlp", edits, "tsg-lab");
+            }
+            (client, t)
+        }
+
+        fn airs_snapshot(
+            base: &Scratch,
+            dlp: &[&str],
+            edits: Option<&[Edit]>,
+        ) -> std::path::PathBuf {
+            let dir = base.join("snap");
+            let (mut exporter, _) = airs(dlp, edits);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            dir
+        }
+
+        /// An AI Security profile is written after the DLP profile it names
+        /// and left out when the tenant will not have that one. The names
+        /// are compared without case.
+        #[test]
+        fn rev72_mut_an_airs_profile_follows_the_dlp_profile_it_names() {
+            let base = Scratch::new("rev72-mut-needs");
+            let snap = airs_snapshot(&base, &["EXAMPLE-profile", "nowhere"], Some(&[]));
+            let run = |edits: Option<&[Edit]>| {
+                let (importer, _) = airs(&[], edits);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                out
+            };
+            let first = "create tenant airs/profiles/p0\n";
+            let refused = "? tenant airs/profiles/p1: names `nowhere` of tenant \
+                           dlp/data-profiles, which the tenant will not have after this plan; \
+                           not planned\n";
+            // The tenant has the profile already.
+            let out = run(Some(&[]));
+            at(&out, first);
+            at(&out, refused);
+            assert!(!out.contains("create tenant airs/profiles/p1"), "{out}");
+            // This plan creates it, and before the one that names it.
+            let missing = [clear("data-profiles"), clear("data-filtering-profiles")];
+            let out = run(Some(&missing));
+            let made = at(&out, "create tenant dlp/data-profiles/example-profile\n");
+            assert!(made < at(&out, first), "{out}");
+            at(&out, refused);
+            // Nothing is known of a tenant whose DLP profiles were not read.
+            let out = run(None);
+            at(&out, first);
+            at(&out, "create tenant airs/profiles/p1\n");
+        }
+
+        fn lab_with_dlp(browser: &[Edit], dlp: &[Edit]) -> (ScmClient, FakeTransport) {
+            let (client, t) = client(&FOLDERS[1..], &Vec::new());
+            queue(&t, "browser", browser, "tsg-lab");
+            queue(&t, "dlp", dlp, "tsg-lab");
+            (client, t)
+        }
+
+        /// A browser rule names a DLP profile of the target tenant: one it
+        /// has, by its id there, and one this plan creates, by the id the
+        /// answer to that create gives.
+        #[test]
+        fn rev72_mut_a_browser_rule_gets_the_id_of_a_dlp_profile() {
+            let base = Scratch::new("rev72-mut-dlp-ref");
+            let snap = base.join("snap");
+            // Nothing else of the DLP config names the profile.
+            let alone = || vec![clear("data-filtering-profiles"), clear("endpoint-policies")];
+            let (exporter, _) = lab_with_dlp(&[], &alone());
+            let mut exporter = exporter.with_stored_secrets(true);
+            // The fixture rule holds bare ids, which only its own tenant
+            // takes back.
+            export::export(&mut exporter, "tsg-lab", &snap, &[]).unwrap();
+            let text =
+                std::fs::read_to_string(snap.join("tenant/browser/access-and-data-policy.yaml"))
+                    .unwrap();
+            assert!(text.contains("dlpProfileId: example-profile\n"), "{text}");
+
+            let changed = || -> Edit {
+                (
+                    "access-and-data-policy",
+                    Box::new(|items| set(&mut items[0], "mode", json!("disabled"))),
+                )
+            };
+            let other_id = || -> Edit {
+                (
+                    "data-profiles",
+                    Box::new(|items| set(&mut items[0], "id", json!("7001"))),
+                )
+            };
+            for (dlp, created, id) in [
+                (other_id(), false, "7001"),
+                (clear("data-profiles"), true, "8001"),
+            ] {
+                let mut edits = alone();
+                edits.push(dlp);
+                let dlp = edits;
+                let (importer, t) = lab_with_dlp(&[changed()], &dlp);
+                if created {
+                    t.respond_api("dlp", 201, r#"{"id": "8001", "name": "example-profile"}"#);
+                }
+                t.respond_api("browser", 200, "");
+                let (_, out, _) = run_with(&snap, &[], true, Some(importer));
+                at(
+                    &out,
+                    "update tenant browser/access-and-data-policy/\
+                     example-access-and-data-rule (Rule)\n",
+                );
+                let sent = writes_after(&t, "browser", listings("browser", &[]));
+                let rule = &sent
+                    .iter()
+                    .find(|(m, _, _)| *m == Method::Patch)
+                    .unwrap_or_else(|| panic!("{sent:?}\n{out}"))
+                    .2;
+                assert_eq!(rule["dataControls"]["dlpProfileId"], id, "{out}");
+                assert_eq!(rule["dlp"]["profileId"], id);
+            }
+        }
+
+        /// DNS rules are written in the order of their priority, whatever
+        /// their names, because the request inserts one at its number.
+        #[test]
+        fn rev72_mut_dns_rules_are_created_by_priority() {
+            let base = Scratch::new("rev72-mut-ranked");
+            let edits: Vec<Edit> = vec![(
+                "security-policy-rules",
+                Box::new(|items| {
+                    let first = items[0].clone();
+                    items.clear();
+                    for (i, (name, priority)) in
+                        [("a", 10), ("b", 2), ("c", 1)].into_iter().enumerate()
+                    {
+                        let mut rule = first.clone();
+                        set(&mut rule, "name", json!(name));
+                        set(&mut rule, "priority", json!(priority));
+                        set(&mut rule, "rule_id", json!(format!("rule-{i}")));
+                        items.push(rule);
+                    }
+                }),
+            )];
+            let snap = exported(&base, "adns", &edits);
+            let (importer, _) = lab("adns", &[clear("security-policy-rules")]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let of = |name: &str| {
+                at(
+                    &out,
+                    &format!("create tenant adns/security-policy-rules/{name}\n"),
+                )
+            };
+            assert!(of("c") < of("b") && of("b") < of("a"), "{out}");
+        }
+
+        const DT: &str = "document-types";
+        const PLACE: &str = "tenant dlp/document-types/example-contract/training_files";
+
+        /// A snapshot with the fixture document type, one the tenant has,
+        /// and one the vendor ships, and the edits of a tenant that lacks
+        /// the first and the last.
+        fn training(base: &Scratch) -> (std::path::PathBuf, Vec<Edit>) {
+            let more = |items: &mut Vec<Value>| {
+                for (id, name, kind) in [
+                    ("5002", "example-held", "custom"),
+                    ("5003", "example-shipped", "predefined"),
+                ] {
+                    let mut copy = items[0].clone();
+                    set(&mut copy, "id", json!(id));
+                    set(&mut copy, "name", json!(name));
+                    set(&mut copy, "type", json!(kind));
+                    items.push(copy);
+                }
+            };
+            let snap = exported(base, "dlp", &[(DT, Box::new(more))]);
+            let tenant: Vec<Edit> = vec![(
+                DT,
+                Box::new(move |items| {
+                    more(items);
+                    items.retain(|v| v["name"] == "example-held");
+                }),
+            )];
+            (snap, tenant)
+        }
+
+        fn write(path: &Path, text: &str) -> String {
+            std::fs::write(path, text).unwrap();
+            path.display().to_string()
+        }
+
+        /// At a terminal the import asks for each file of the one document
+        /// type it creates, says why a path is no use and asks again, and
+        /// takes a quoted path. With `--yes` it asks as well.
+        #[test]
+        fn rev72_mut_a_terminal_is_asked_for_the_training_files() {
+            for yes in [false, true] {
+                let base = Scratch::new("rev72-mut-ask");
+                let (snap, tenant) = training(&base);
+                let good = write(&base.join("good.txt"), "a contract");
+                let bad = write(&base.join("bad.txt"), "no contract");
+                let none = base.join("none.txt").display().to_string();
+                let answers = format!("{none}\n\"{good}\"\n'{bad}'\ny\n");
+                let mut input = std::io::Cursor::new(answers);
+                let consent = match yes {
+                    true => Consent::YesAsking(&mut input),
+                    false => Consent::Ask(&mut input),
+                };
+                let (importer, t) = lab("dlp", &tenant);
+                t.respond_api(
+                    "dlp",
+                    200,
+                    &super::item_26::edited("dlp", DT, &|items| items.clear()),
+                );
+                t.respond_api("dlp", 201, r#"{"id": "77", "name": "example-contract"}"#);
+                let (result, out, _) = run_in(&snap, &[], Mode::Apply(consent), Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                let asked = notices();
+                assert_eq!(
+                    asked.matches("Path of the training file").count(),
+                    3,
+                    "{asked}"
+                );
+                assert!(
+                    asked.contains(
+                        "Path of the training file (positive) of document type example-contract \
+                         (empty to leave it out): "
+                    ),
+                    "{asked}"
+                );
+                assert!(asked.contains("cannot read"), "{asked}");
+                assert!(!asked.contains("example-held") && !asked.contains("example-shipped"));
+                for file in [&good, &bad] {
+                    at(
+                        &out,
+                        &format!(
+                            "note: the file {file} is read from this computer and sent with the \
+                             create of tenant dlp/document-types/example-contract\n"
+                        ),
+                    );
+                }
+                let sent = writes_after(&t, "dlp", listings("dlp", &tenant));
+                assert_eq!(sent.len(), 2, "{sent:?}");
+                let form = sent[1].2.as_str().unwrap();
+                assert!(form.contains("a contract") && form.contains("no contract"));
+            }
+        }
+
+        /// A file the snapshot's file of missing secrets names already is
+        /// not asked for, an empty answer leaves the object out, and the
+        /// place that is still open is written there and is called a value
+        /// and not a secret.
+        #[test]
+        fn rev72_mut_an_empty_answer_leaves_the_document_type_out() {
+            let base = Scratch::new("rev72-mut-empty");
+            let (snap, tenant) = training(&base);
+            let good = write(&base.join("good.txt"), "a contract");
+            let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+            let given = |negative: &str| {
+                write(
+                    &file,
+                    &format!("{PLACE}.negative: {negative}\n{PLACE}.positive: {good}\n"),
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let private = std::fs::Permissions::from_mode(0o600);
+                    std::fs::set_permissions(&file, private).unwrap();
+                }
+            };
+            given("\"\"");
+            let mut input = std::io::Cursor::new("\n".to_string());
+            let (importer, t) = lab("dlp", &tenant);
+            let mode = Mode::Apply(Consent::Ask(&mut input));
+            let (result, out, _) = run_in(&snap, &[], mode, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let asked = notices();
+            assert_eq!(
+                asked.matches("Path of the training file").count(),
+                1,
+                "{asked}"
+            );
+            assert!(asked.contains("(negative)"), "{asked}");
+            assert!(asked.contains("note: 1 value(s) are needed; "), "{asked}");
+            assert!(!out.contains("secret(s) of the snapshot"), "{out}");
+            assert!(writes_after(&t, "dlp", listings("dlp", &tenant)).is_empty());
+            at(
+                &out,
+                "? tenant dlp/document-types/example-contract: it is made from its training \
+                 files, which the API does not give back (negative); ",
+            );
+
+            // A file that cannot be read is said before anything is sent.
+            given(&base.join("none.txt").display().to_string());
+            let (importer, _) = lab("dlp", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            at(
+                &out,
+                "? tenant dlp/document-types/example-contract: cannot read ",
+            );
+            assert!(!out.contains("create tenant dlp/document-types"), "{out}");
+        }
+
+        /// The places of the missing files go into the snapshot's file.
+        #[test]
+        fn rev72_mut_a_dry_run_writes_the_places_of_the_training_files() {
+            let base = Scratch::new("rev72-mut-places");
+            let (snap, tenant) = training(&base);
+            let (importer, _) = lab("dlp", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let text = std::fs::read_to_string(snap.join(snapshot::MISSING_SECRETS_FILE)).unwrap();
+            assert_eq!(
+                text,
+                format!("{PLACE}.negative: \"\"\n{PLACE}.positive: \"\"\n")
+            );
+        }
+
+        /// `~/` is the home directory, and any other path is as typed.
+        #[test]
+        fn rev72_mut_a_typed_path_may_start_at_the_home_directory() {
+            let home = std::env::var_os("HOME").unwrap();
+            assert_eq!(typed_path("~/a/b"), Path::new(&home).join("a/b"));
+            assert_eq!(typed_path("a/~/b"), Path::new("a/~/b"));
+        }
+
+        /// The listing after a create without an id is read for what a path
+        /// or a reference names by its id, and only for that.
+        #[test]
+        fn rev72_mut_what_is_named_by_id_is_known_from_the_registry() {
+            let named = |api: &str, c: &str| {
+                let api = scope::api(api).unwrap();
+                is_named_by_id(api, api.collection(c).unwrap())
+            };
+            // By the path of its subnets alone.
+            assert!(named("adns", "connection-sources"));
+            // By a reference alone.
+            assert!(named("ztna-connector", "connector-groups"));
+            assert!(!named("browser", "user-group-members"));
+            assert!(!named("tls-protect", "issuer-policies"));
+        }
+
+        /// The key of a listed object below another one holds the name of
+        /// that one, which its listing does not give.
+        #[test]
+        fn rev72_mut_the_key_of_a_listed_member_holds_its_group() {
+            let api = scope::api("browser").unwrap();
+            let members = api.collection("user-group-members").unwrap();
+            let listed = json!({"id": "1", "email": "p@example.com"});
+            assert_eq!(
+                within_named(members, Some("g"), &listed).as_deref(),
+                Some("p@example.com (g)")
+            );
+            let tags = api.collection("tags").unwrap();
+            assert_eq!(
+                within_named(tags, None, &json!({"name": "t"})).as_deref(),
+                Some("t")
+            );
+        }
+
+        /// A security group comes with its rule instances, so the one of
+        /// the snapshot changes the one the server made and is no create.
+        #[test]
+        fn rev72_mut_a_rule_instance_of_a_new_group_changes_the_one_it_came_with() {
+            const MS: &str = "airs-model-security";
+            let base = Scratch::new("rev72-mut-instance");
+            let changed: Vec<Edit> = vec![(
+                "rule-instances",
+                Box::new(|items| set(&mut items[0], "state", json!("DISABLED"))),
+            )];
+            let snap = exported(&base, MS, &changed);
+            // The tenant holds the other instance of the fixture alone.
+            let tenant: Vec<Edit> = vec![(
+                "rule-instances",
+                Box::new(|items| {
+                    items.remove(0);
+                }),
+            )];
+            let (importer, t) = lab(MS, &tenant);
+            t.respond_api(
+                MS,
+                200,
+                &super::item_26::edited(MS, "rule-instances", &|_| {}),
+            )
+            .respond_api(MS, 200, "{}");
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, MS, listings(MS, &tenant));
+            let methods: Vec<Method> = sent.iter().map(|s| s.0).collect();
+            assert_eq!(methods, [Method::Get, Method::Put], "{sent:?}");
+            assert!(sent[1].1.ends_with("/00000000-0000-4000-8000-000000000221"));
+            assert_eq!(sent[1].2["state"], "DISABLED");
+        }
+
+        const BASELINE: &str = "browser/sign-in-policy/example-baseline-rule (Rule)";
+
+        fn without_baseline() -> Edit {
+            (
+                "sign-in-policy",
+                Box::new(|items| items.retain(|v| v["isBaseline"] != true)),
+            )
+        }
+
+        /// The baseline rule of a policy is changed and never deleted.
+        #[test]
+        fn rev72_mut_a_baseline_rule_is_changed_and_never_deleted() {
+            let base = Scratch::new("rev72-mut-baseline");
+            let snap = exported(&base, "browser", &[]);
+            let changed: Vec<Edit> = vec![(
+                "sign-in-policy",
+                Box::new(|items| {
+                    for item in items.iter_mut().filter(|v| v["isBaseline"] == true) {
+                        set(item, "mode", json!("disabled"));
+                    }
+                }),
+            )];
+            let (importer, _) = lab("browser", &changed);
+            let (_, out, _) = run_with(&snap, &[], false, Some(importer));
+            at(&out, &format!("update tenant {BASELINE}\n"));
+            let base = Scratch::new("rev72-mut-baseline-gone");
+            let snap = exported(&base, "browser", &[without_baseline()]);
+            let (importer, _) = lab("browser", &[]);
+            let (_, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(!out.contains(&format!("delete tenant {BASELINE}")), "{out}");
+        }
+
+        /// A tenant always has a baseline rule. One that goes by another
+        /// name there does not make the snapshot's an ordinary rule that is
+        /// created next to it.
+        #[test]
+        fn rev72_mut_bug_a_baseline_rule_is_never_created() {
+            let base = Scratch::new("rev72-mut-baseline-new");
+            let snap = exported(&base, "browser", &[]);
+            let renamed: Vec<Edit> = vec![(
+                "sign-in-policy",
+                Box::new(|items| {
+                    for item in items.iter_mut().filter(|v| v["isBaseline"] == true) {
+                        set(item, "name", json!("their-baseline"));
+                    }
+                }),
+            )];
+            let (importer, _) = lab("browser", &renamed);
+            let (_, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(!out.contains(&format!("create tenant {BASELINE}")), "{out}");
+        }
+
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        const NEW: &str = "-----BEGIN CERTIFICATE-----\nDDDD\n-----END CERTIFICATE-----";
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----";
+
+        /// A plan that replaces a certificate a TLS profile uses, and one
+        /// nothing uses that differs in another key alone.
+        fn renewal() -> (Plan, Snapshot) {
+            let f = "Shared";
+            let cert = |n: u32, name: &str, pem: &str, more: Value| {
+                with(with(named(n, name, f), json!({"public_key": pem})), more)
+            };
+            let tls = || json!({"id": (id(3)), "name": "tls", "folder": f, "certificate": "trust"});
+            let wanted = snap(
+                &[f],
+                vec![
+                    (
+                        f,
+                        "certificates",
+                        vec![
+                            cert(1, "trust", NEW, json!({})),
+                            cert(2, "spare", PEM, json!({"algorithm": "EC"})),
+                        ],
+                    ),
+                    (f, "tls-service-profiles", vec![tls()]),
+                ],
+            );
+            let held = live(
+                &[f],
+                vec![
+                    (
+                        f,
+                        "certificates",
+                        vec![
+                            cert(1, "trust", PEM, json!({})),
+                            cert(2, "spare", PEM, json!({"algorithm": "RSA"})),
+                        ],
+                    ),
+                    (f, "tls-service-profiles", vec![tls()]),
+                ],
+            );
+            let plan = planned(&held, &wanted);
+            (plan, wanted)
+        }
+
+        /// `plan` with the key of `trust` as the read of a certificate that
+        /// has none gives it.
+        fn keyless(mut plan: Plan) -> Plan {
+            for op in &mut plan.ops {
+                if let Op::Update { at, body, .. } = op {
+                    if at.name == "trust" {
+                        set(body, "private_key", Value::Null);
+                    }
+                }
+            }
+            plan
+        }
+
+        fn update_of<'p>(plan: &'p Plan, name: &str) -> &'p Value {
+            plan.ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::Update { at, body, .. } if at.name == name => Some(body),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no update of {name} in\n{}", render(plan)))
+        }
+
+        /// The new certificate of an update is asked for its key as the one
+        /// of a create is, and the plan says that the old key stays behind
+        /// for the one that is replaced and gets none.
+        #[test]
+        fn rev72_mut_a_replaced_certificate_is_asked_for_its_key_and_noted_without_one() {
+            let dir = Scratch::new("rev72-mut-renewal");
+            std::fs::create_dir_all(&*dir).unwrap();
+            let path = write(&dir.join("trust.key"), KEY);
+            let said = "certificate(s) are replaced by another certificate, and the snapshot \
+                        holds no private key for them (trust)";
+
+            let (plan, wanted) = renewal();
+            update_of(&plan, "spare");
+            for mut plan in [plan, keyless(renewal().0)] {
+                plan.info.clear();
+                note_keys(&mut plan);
+                assert!(
+                    plan.info
+                        .iter()
+                        .any(|l| l.starts_with(&format!("1 {said}"))),
+                    "{:?}",
+                    plan.info
+                );
+            }
+
+            let mut plan = keyless(renewal().0);
+            let mut input = std::io::Cursor::new(format!("{path}\n"));
+            let mut notices = Vec::new();
+            let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
+            assert_eq!(got, 1, "{}", String::from_utf8_lossy(&notices));
+            assert_eq!(update_of(&plan, "trust")["private_key"], KEY);
+            note_keys(&mut plan);
+            assert!(
+                !plan.info.iter().any(|l| l.contains("holds no private key")),
+                "{:?}",
+                plan.info
+            );
+        }
+
+        /// A certificate the tenant holds without a key is replaced by one
+        /// the snapshot has no key for either: the import request takes no
+        /// key away. What uses its key is planned only when the snapshot
+        /// brings the key.
+        #[test]
+        fn rev72_mut_a_certificate_without_a_key_is_replaced_and_used_once_it_gets_one() {
+            let f = "Shared";
+            let cert = |pem: &str, key: Option<Value>| {
+                let mut v = with(named(1, "site", f), json!({"public_key": pem}));
+                if let Some(key) = key {
+                    set(&mut v, "private_key", key);
+                }
+                v
+            };
+            let rule = || {
+                json!({"id": (id(2)), "name": "inbound", "folder": f, "action": "decrypt",
+                    "type": {"ssl_inbound_inspection": {"certificates": ["site"]}}})
+            };
+            let holding = |key: Value| {
+                live(
+                    &[f],
+                    vec![
+                        (f, "certificates", vec![cert(PEM, Some(key))]),
+                        (f, "decryption-rules", Vec::new()),
+                    ],
+                )
+            };
+            let wanted = |key: Option<Value>| {
+                snap(
+                    &[f],
+                    vec![
+                        (f, "certificates", vec![cert(NEW, key)]),
+                        (f, "decryption-rules", vec![rule()]),
+                    ],
+                )
+            };
+            let create = "create Shared/decryption-rules/inbound";
+            // Also a key that no request could carry is no reason to leave
+            // the old certificate in place.
+            let hidden = json!(snapshot::SECRET_PLACEHOLDER);
+            let plan = planned(&holding(hidden), &wanted(None));
+            assert_eq!(update_of(&plan, "site")["public_key"], NEW);
+            let held = || holding(Value::Null);
+            let plan = planned(&held(), &wanted(None));
+            assert_eq!(update_of(&plan, "site")["public_key"], NEW);
+            assert!(!render(&plan).contains(create), "{}", render(&plan));
+            let encrypted = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nEEEE\n\
+                             -----END ENCRYPTED PRIVATE KEY-----";
+            let plan = planned(&held(), &wanted(Some(json!(encrypted))));
+            assert!(render(&plan).contains(create), "{}", render(&plan));
         }
     }
 }

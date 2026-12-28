@@ -1,0 +1,12 @@
+{
+  "pageInfo": {
+    "hasNextPage": false
+  },
+  "data": [
+    {
+      "id": "00000000-0000-4000-8000-0000000004f1",
+      "name": "Example Person",
+      "email": "person@example.com"
+    }
+  ]
+}

@@ -433,11 +433,14 @@ struct Rules {
 }
 
 /// The secret paths of a tenant-level collection: its `secrets`, and the
-/// paths its secret flags stand for.
+/// paths its secret flags stand for, and what an update carries from the
+/// tenant's listing (serial numbers of firewalls).
 fn tenant_paths(c: &crate::scope::TenantCollection) -> impl Iterator<Item = &'static str> {
     let flagged = c.secret_flags.iter().map(|(_, path)| *path);
     let objects = c.secret_flag_objects.iter().map(|(_, path)| *path);
-    c.secrets.iter().copied().chain(flagged).chain(objects)
+    let carried = c.carried.iter().copied();
+    let secrets = c.secrets.iter().copied();
+    secrets.chain(flagged).chain(objects).chain(carried)
 }
 
 /// Every secret path of every registry, for a body whose request names no
@@ -2852,5 +2855,69 @@ mod final_sec {
                 "level {level}: the trace holds the start of the sent secret: {text}"
             );
         }
+    }
+}
+
+/// Security review of item 72.
+#[cfg(test)]
+mod rev72_sec {
+    use super::*;
+    use crate::json::json;
+    use std::sync::Mutex as M;
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<M<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Canned(String);
+    impl Transport for Canned {
+        fn send(&self, _: &Request) -> std::result::Result<Response, HttpError> {
+            Ok(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: self.0.clone().into_bytes(),
+            })
+        }
+    }
+
+    fn traced(req: &Request, answer: &str) -> String {
+        let out = Shared::default();
+        let sink = Sink::to(Box::new(out.clone()), 3, "");
+        let t = Traced::new(Canned(answer.to_string()), Some(sink));
+        t.send(req).unwrap();
+        let text = out.0.lock().unwrap().clone();
+        String::from_utf8(text).unwrap()
+    }
+
+    /// An export now reads each red teaming target by id. The answer
+    /// repeats the request as a command line (`curl`), headers included:
+    /// a snapshot drops it, and the trace writes it with its key, next to
+    /// the same headers it hides.
+    #[test]
+    fn rev72_sec_the_command_line_of_a_target_is_not_traced_with_its_key() {
+        let answer = json!({"name": "t", "connection_params": {
+            "request_headers": {"X-Api-Key": "tok-33-ww"},
+            "curl": "curl -H 'X-Api-Key: tok-33-ww' https://target.example.com"}});
+        let url = "https://api.sase.paloaltonetworks.com/ai-red-teaming/mgmt-plane/v1/target/1";
+        let text = traced(&Request::get(url), &answer.to_string());
+        assert!(!text.contains("tok-33-ww"), "{text}");
+    }
+
+    /// The update of a network segment carries the serial numbers of its
+    /// firewalls, which every other place of the trace hides.
+    #[test]
+    fn rev72_sec_the_serial_numbers_an_update_carries_are_not_traced() {
+        let url = "https://api.strata.paloaltonetworks.com/iot/pub/v1/networkSegment";
+        let body = json!([{"segmentId": "c1", "firewallsList": ["007951000012345"]}]);
+        let text = traced(&Request::put(url).json(&body), "{}");
+        assert!(!text.contains("007951000012345"), "{text}");
     }
 }

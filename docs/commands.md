@@ -154,7 +154,7 @@ sent ahead on N connections that stay open for that folder, and the progress lin
 printed in the usual order. The listings of each snippet are sent ahead in
 the same way. On the lab tenant a full export sends 3,325 list requests
 and takes about 170 seconds with the default: 15 folders with up to
-131 collections each, and eleven snippets with 121 collections each. Before
+133 collections each, and eleven snippets with 123 collections each. Before
 snippets were read for more than their rules it sent 2,086 requests in about
 130 seconds.
 The API's rate limit is not documented; no request was refused for its rate
@@ -192,7 +192,7 @@ A snippet is exported like a folder. Export reads every collection that a
 snippet can hold, with or without a marker, and writes what the snippet
 itself defines to `snippets/<snippet>/<collection>.yaml` (`tags.yaml`,
 `addresses.yaml`, `security-rules.yaml`, and so on). A snippet holds the
-collections that are not tied to one folder, which are 121 of the 156 that
+collections that are not tied to one folder, which are 123 of the 156 that
 an export reads. Its rules are one list per rulebase, in the order the API
 lists them, in the file of the pre rulebase. A collection the snippet has
 nothing of gets an empty file. The objects that every snippet sees, such as
@@ -334,7 +334,7 @@ Left out by default:
 
 - Every snippet that the tenant's snippet definitions mark as predefined or
   read-only (any `type` other than `custom`, and `predefined-snippet`). It is
-  not read at all, which saves 121 list requests for each such snippet, and
+  not read at all, which saves 123 list requests for each such snippet, and
   it has no directory.
 - In the file of a folder, every object whose `snippet` field names such a
   snippet, or is `predefined` or `predefined-snippet` (the entries of the
@@ -433,15 +433,16 @@ and gave its key out again.
   and the API encrypts a key anew for every export. An export into a
   directory that already holds the key of an unchanged certificate keeps
   it, so the file does not change from run to run.
-- The API has no request that changes a certificate. One that differs from
-  the snapshot gets a `?` line; delete it in the tenant and run the import
-  again to replace it.
+- A certificate that differs is replaced in place by the same request, and
+  what names it uses the new one. The plan lists each replaced certificate.
+  When the tenant holds the old one with its private key and the snapshot
+  has no key for the new one, the certificate is left as it is with a `?`
+  line, because the key would not fit.
 - When the API refuses the import of a key, it can leave the certificate
   behind without its key (seen with a passphrase that was too long). The
   report says that the outcome is not known. An import asks the tenant for
-  the key of each certificate it has (one request each), so the next plan
-  names a certificate that lacks a key the snapshot holds; delete it in the
-  tenant and run the import again.
+  the key of each certificate it has (one request each), so the next
+  import adds the key to a certificate that lacks one the snapshot holds.
 - The API gives out the key of a leaf certificate and never the key of a CA
   certificate (seen on a lab tenant with a CA that SCM generated itself),
   and a converted Panorama config holds a key only when it is under the
@@ -509,7 +510,10 @@ and the field. Write the secret between the quotes and run the import
 again: the object is then created with it, and the plan shows `<secret>` in
 its place and names the objects that get a secret from the file. An object
 whose line is still empty is left out with a `?` line, and so is what names
-it. The file must be readable by you alone (`chmod 600`); an import refuses
+it. The file also takes the path of each training
+file of a DLP document type (see
+[Other tenant-level products](tenant-level.md#other-tenant-level-products)).
+The file must be readable by you alone (`chmod 600`); an import refuses
 one that others can read. With `--map-folder` a key holds the folder's new
 name, as the plan shows it. The file is read on every import of that snapshot,
 a later dry run adds the lines that are new and keeps the values, and a
@@ -572,7 +576,7 @@ definition of each named snippet, which lets an import create the snippet in
 a tenant that lacks it. Without `--folder` nothing else is exported: no
 folder, no label, no folder definition, and no other tenant-level config.
 The tenant is asked for its folders listing, its snippets listing, and the
-collections of the named snippets, which is 121 list requests for each
+collections of the named snippets, which is 123 list requests for each
 snippet with the default collections.
 
 ```
@@ -1167,7 +1171,8 @@ kept, a private key with its passphrase) is written with it. Create or
 change the others by hand. A delete of one is planned like any other. A
 value typed into a secret field of a snapshot file is never sent unless it
 is in one of those forms and the snapshot is one that holds secrets. A certificate is created with its private key when the
-snapshot holds the key (see [Secrets](#secrets)) and is never updated.
+snapshot holds the key (see [Secrets](#secrets)), and one that differs is
+replaced under its name while other objects keep naming it.
 
 About half of the collections know the folder `Shared` only under the name
 `Prisma Access`, and return that name in their objects. A snapshot holds
